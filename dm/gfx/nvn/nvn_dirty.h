@@ -12,7 +12,8 @@ void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed);    // Cumulative
 int nvn_dirty_tracked(const void *addr, size_t len);
 void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
 void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, for the pages behind a placement sparse tile or whole-uploaded sparse texture: a later write to one moves nvn_dirty_sparse_writes
-uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way
+uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way (plus shadow copy updates via nvn_dirty_note_sparse_write)
+uint64_t nvn_dirty_sparse_phys_writes(void);                       // Writes so far to physical pages armed with WATCH_SPARSE (excludes shadow copy updates)
 void nvn_dirty_note_sparse_write(void);                            // Record a write to sparse-backed storage that did not fault on a watched page (shadow copy update)
 void nvn_dirty_protect_shadow(const void *addr, size_t len);       // The same, for physical pages behind a misaligned sparse shadow copy: a later write moves nvn_dirty_shadow_writes
 uint64_t nvn_dirty_shadow_writes(void);                            // Writes so far to pages protected for shadow copies

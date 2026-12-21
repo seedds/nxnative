@@ -93,6 +93,7 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.HOST_CONSTANTS['dm_rop_fc'], (221, 0x80000000))   # dmsh_abi.h DMSH_BLEND_ROUND_FC: BLEND_FC_DYNAMIC in the pair archive so hybrid stand-ins serve every ROP state
             self.assertEqual(po.HOST_CONSTANTS['dm_pool_mark_off'], (218, False))   # dmsh_abi.h DMSH_POOL_MARK_FC: false in the pair archive so hybrid stand-ins keep pool read marks
             self.assertEqual(po.HOST_CONSTANTS['dm_sparse_off'], (219, True))   # dmsh_abi.h DMSH_SPARSE_OFF_FC: true in the pair/compute archive to match the common non-sparse fast path (nvn_mtl.m pre_fn, warm_task)
+            self.assertEqual(po.HOST_CONSTANTS['dm_sb_fits'], (223, True))   # dmsh_abi.h DMSH_SB_FITS_FC: true in the pair/compute archive for eligible c[0] storage shaders (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
             self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
@@ -206,6 +207,28 @@ class Plan(unittest.TestCase):
             {'id_type': 'FunctionConstantIndex', 'id': {'data': 221}, 'value_type': 'ConstantUInt', 'value': {'data': 0x80000000}},
         ])
 
+    def test_sb_fits_specialized_once_per_pair_and_kernel(self):
+        # Eligible c[0] storage shaders declare dm_sb_fits -> specialized True (one base per pulling pair, matching pre_fn and dm_sparse_off);
+        # SBUFU / SBUFQ shaders do not declare dm_sb_fits -> untouched.
+        fc = ('dm_border_off', 'dm_sb_fits')
+        self.shader('pull', {'pull': {'entry': 'main0'}, 'vertex_inputs': [{'location': 0}]}, {'_b': [('main0', fc)], '_bp': [('main0', fc)]})
+        self.shader('fs', {}, {'_b': [('main0', ('dm_border_off',))]})
+        self.shader('ks', {'stage': 'cs'}, {'_b': [('main0', fc)]})
+        bases, rest, _ = po.plan(self.d, CHAIN, [('pull', 'fs')], False)
+        pipes, _ = po.plan_compute(self.d, CHAIN, ['ks_b'])
+        self.assertEqual(rest, [])
+        self.assertEqual(bases, [('pull_bp', 'main0', 'fs_b', 'main0')])
+        self.assertEqual(pipes, [('ks_b', 'main0')])
+        j = po.script(self.d, bases, pipes)
+        specs = {s['label']: s['constant_values'] for s in j['function_descriptors']['specialized_function_descriptors']}
+        want_sb = [
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': po.abi.BORDER_FC}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': po.abi.SB_FITS_FC}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+        ]
+        self.assertEqual(specs['pull_bp.main0.host'], want_sb)
+        self.assertEqual(specs['ks_b.main0.host'], want_sb)
+        self.assertEqual(specs['fs_b.main0.host'], want_sb[:1])
+
     def test_a_specialized_function_after_the_first_has_a_library_of_its_own(self):   # metal-tt fails on it ("cannot find private metadata at offset '8'"): needs_cut
         both = [('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',))]
         self.shader('pull', {'entry_z': 'main0_z', 'pull': {'entry': 'main0'}, 'vertex_inputs': [{'location': 0}]}, {'_b': both, '_bp': both})
@@ -315,6 +338,52 @@ class Compute(unittest.TestCase):
         self.assertEqual(j['pipeline_descriptors']['compute_pipeline_descriptors'],   # the function alone: what the host's lookup names (cps_bundle)
                          [{'compute_function_descriptor': 'fnd:c_b.main0'}, {'compute_function_descriptor': 'fnd:d_b.main0'}])
         self.assertNotIn('compute_pipeline_descriptors', po.script(self.d, [('v_bp', 'main0', 'f_b', 'main0')])['pipeline_descriptors'])   # bases alone: the script as before
+
+    def test_pool_mark_off_manifest_compute_dual_variant(self):
+        # Manifest C shaders declaring dm_pool_mark_off emit both marks-on (probe/startup) and marks-off (steady-frame) variants;
+        # map-only shaders and shaders without dm_pool_mark_off keep a single variant so undispatched kernels are not doubled (#4162).
+        self.shader('cm', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off', 'dm_pool_mark_off', 'dm_sparse_off'))]})
+        self.shader('cu', {'stage': 'cs'}, {'_b': [('main0', ('dm_pool_mark_off',))]})
+        self.shader('cp', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off',))]})
+        m, l = self.d / 'shader_map.tsv', self.d / 'pso_manifest.tsv'
+        m.write_text('package\tindex\tstage\tdm_ctl_sha16\tsource\ncs\t0\tcompute\tcm\tx\ncs\t1\tcompute\tcu\tx\ncs\t2\tcompute\tcp\tx\n')
+        l.write_text('C\tcm_b\nC\tcp_b\n')
+        self.assertEqual(po.read_manifest_computes([l]), {'cm_b', 'cp_b'})
+        shaders = po.read_computes([m], [l])
+        pipes, left = po.plan_compute(self.d, CHAIN, shaders, pool_mark_off_shaders=po.read_manifest_computes([l]))
+        self.assertEqual(pipes, [('cm_b', 'main0'), ('cm_b', 'main0', 'pool_mark_off'), ('cp_b', 'main0'), ('cu_b', 'main0')])
+        self.assertEqual(left, {'reflection': 0, 'library': 0, 'entry': 0, 'constants': 0})
+        j = po.script(self.d, [], pipes, po.host_constants('macos', '27.0'))
+        self.assertEqual(j['pipeline_descriptors']['compute_pipeline_descriptors'], [
+            {'compute_function_descriptor': 'fnd:cm_b.main0.host'},
+            {'compute_function_descriptor': 'fnd:cm_b.main0.host.pm'},
+            {'compute_function_descriptor': 'fnd:cp_b.main0.host'},
+            {'compute_function_descriptor': 'fnd:cu_b.main0.host'},
+        ])
+        specs = {s['label']: s['constant_values'] for s in j['function_descriptors']['specialized_function_descriptors']}
+        self.assertEqual(specs['cm_b.main0.host'], [
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 216}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 218}, 'value_type': 'ConstantBool', 'value': {'data': False}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 219}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+        ])
+        self.assertEqual(specs['cm_b.main0.host.pm'], [
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 216}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 218}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 219}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+        ])
+        # Distinct DMPSOIX3 keys, plus sparse_off_false fallback and failed/sparse file round-trips for 3-tuple compute items.
+        keys = po.bundle_keys3(self.d, [], pipes, po.host_constants('macos', '27.0'))
+        self.assertEqual(len(set(keys)), 4)
+        sp_fb = {('c', ('cm_b', 'main0', 'pool_mark_off'))}
+        j_fb = po.script(self.d, [], pipes, po.host_constants('macos', '27.0'), sparse_off_false=sp_fb)
+        self.assertEqual(j_fb['pipeline_descriptors']['compute_pipeline_descriptors'][1], {'compute_function_descriptor': 'fnd:cm_b.main0.host.pm.sp'})
+        keys_fb = po.bundle_keys3(self.d, [], pipes, po.host_constants('macos', '27.0'), sparse_off_false=sp_fb)
+        self.assertNotEqual(keys_fb[1], keys[1])
+        self.assertEqual(keys_fb[0], keys[0])
+        po.write_failed(self.d, 'applegpu_g18p', [], [('cm_b', 'main0', 'pool_mark_off')])
+        self.assertEqual(po.read_failed(self.d, 'applegpu_g18p'), ([], [('cm_b', 'main0', 'pool_mark_off')]))
+        po.write_sparse_fallback(self.d, 'applegpu_g18p', sp_fb)
+        self.assertEqual(po.read_sparse_fallback(self.d, 'applegpu_g18p'), sp_fb)
 
     def test_groups(self):
         b, c = [('v', f'e{i}', 'f', 'main0') for i in range(3)], [(f'c{i}_b', 'main0') for i in range(3)]
@@ -1061,14 +1130,20 @@ class Build(BuildCase):
         self.assertEqual(po.part_name('applegpu_g13s', 1), 'applegpu_g13s.mtl4a')
         self.assertEqual(po.part_name('applegpu_g13s', 1, 4), 'applegpu_g13s-part-01-of-04.mtl4a')
         self.assertEqual(po.part_name('applegpu_g13s', 2, 4), 'applegpu_g13s-part-02-of-04.mtl4a')
-        # Mach-O pre-__metallib bytes bound 32-bit AIR_OBJECT / section_64 offsets independently of total size; wrapped section_64.offset is detected
-        m1, m2, bad = d / 'm1.mtl4a', d / 'm2.mtl4a', d / 'bad.mtl4a'
+        # Mach-O pre-__metallib bytes bound 32-bit AIR_OBJECT / section_64 offsets independently of total size; wrapped section_64.offset and files >= 4 GiB are detected
+        self.assertEqual(po.ARCHIVE_MAX_BYTES, 1 << 32)
+        self.assertLess(po.PART_BYTES, po.ARCHIVE_MAX_BYTES)
+        m1, m2, bad, over4g = d / 'm1.mtl4a', d / 'm2.mtl4a', d / 'bad.mtl4a', d / 'over4g.mtl4a'
         m1.write_bytes(self._fake_macho(2000, 1000))
         m2.write_bytes(self._fake_macho(2000, 1000))
         bad.write_bytes(self._fake_macho(2000, 1000, wrapped=True))
+        over4g.write_bytes(self._fake_macho(2000, 1000))
+        os.truncate(over4g, po.ARCHIVE_MAX_BYTES)
         self.assertEqual(po.pre_metallib_bytes(m1), 2000)
         self.assertTrue(po.macho_offsets_ok(m1))
         self.assertFalse(po.macho_offsets_ok(bad))
+        self.assertFalse(po.macho_offsets_ok(over4g))
+        over4g.unlink()
         with mock.patch.object(po, 'PART_BYTES', 10000), mock.patch.object(po, 'PART_OBJECT_BYTES', 3000), mock.patch.object(po, 'PART_PIPELINES', 100):
             self.assertEqual([[p.stem for p in c] for c in po.parts_of([m1, m2], [1, 1])], [['m1'], ['m2']])
 
@@ -1515,6 +1590,155 @@ class Prewarm(BuildCase):
         for i in range(4):
             self.assertEqual((self.out / f'applegpu_g18p-prewarm-{i:02d}.keys').read_bytes(),
                              b'DMPSOIX2' + struct.pack('<IIQ', 1, 1, 0x11 + i))
+
+    def partial_build(self, doc, gpu='g16g', size=10):
+        self.host.write_bytes(json.dumps(doc).encode())
+        self.tt.clear()
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.assertEqual(self.main('--platform', 'macos', '--gpu', gpu, '--batch-size', str(size), '--prewarm-host', str(self.host)), 0)
+        return [label for gpu, labels in self.tt if gpu != 'pack' for label in labels]
+
+    def full_group(self, size=10):
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        for i in range(size - len(pipes)):
+            pipes.append(dict(pipes[0], key=f'{32+i:016x}', desc=dict(pipes[0]['desc'], label=f'extra{i}')))
+        self.partial_build(doc, size=size)
+        return doc
+
+    def test_partial_prewarm_keeps_the_binary_but_only_publishes_current_keys(self):
+        doc = self.full_group()
+        archive = self.out / 'applegpu_g16g-prewarm-00.mtl4a'
+        original = archive.stat().st_ino
+        pipes = doc['pipelines']
+        old = pipes.pop(0)
+        pipes.append(dict(old, key='100', desc=dict(old['desc'], label='new')))
+        self.assertEqual(self.partial_build(doc), ['new'])
+        self.assertEqual(archive.stat().st_ino, original)
+        self.assertEqual(po.prewarm_index(archive.with_suffix('.keys'), 9), tuple(int(e['key'], 16) for e in pipes[:-1]))
+        self.assertEqual(self.partial_build(doc), [])
+        pipes[-1] = old
+        self.assertEqual(self.partial_build(doc), [])
+        self.assertEqual(archive.stat().st_ino, original)
+        self.assertEqual(len(po.prewarm_index(archive.with_suffix('.keys'), 10)), 10)
+
+    def test_partial_prewarm_keeps_batch_positions_when_the_new_tail_is_full(self):
+        doc = self.full_group()
+        pipes = doc['pipelines']
+        old = pipes.pop()
+        pipes.extend(dict(old, key=f'{256+i:x}', desc=dict(old['desc'], label=f'new{i}')) for i in range(11))
+        self.assertEqual(len(self.partial_build(doc)), 11)
+        def published():
+            return {p.name: p.stat().st_ino for p in self.out.glob('*-prewarm-*')}
+        before = published()
+        self.assertEqual(self.partial_build(doc), [])
+        self.assertEqual(published(), before)
+
+    def test_partial_prewarm_populates_members_on_full_cache_hit(self):
+        doc = self.full_group()
+        members = self.work / 'prewarm/applegpu_g16g/batch-00.members'
+        members.unlink()
+        self.assertEqual(self.partial_build(doc), [])
+        self.assertTrue(members.is_file())
+        doc['pipelines'].pop()
+        self.assertEqual(self.partial_build(doc), [])
+
+    def test_partial_prewarm_does_not_rehash_valid_members_on_unchanged_repeat(self):
+        doc = self.full_group()
+        with mock.patch.object(po, 'prewarm_member_digest') as digest:
+            self.assertEqual(self.partial_build(doc), [])
+            digest.assert_not_called()
+
+    def test_partial_prewarm_refreshes_members_when_host_keys_change_with_same_metal_batch(self):
+        doc = self.full_group()
+        for i, e in enumerate(doc['pipelines']):
+            e['key'] = f'{0x1000 + i:016x}'
+        self.assertEqual(self.partial_build(doc), [])
+        doc['pipelines'].pop(0)
+        self.assertEqual(self.partial_build(doc), [])
+        self.assertEqual(po.prewarm_index(self.out / 'applegpu_g16g-prewarm-00.keys', 9),
+                         tuple(int(e['key'], 16) for e in doc['pipelines']))
+
+    def test_partial_prewarm_rechecks_inputs_and_compacts_sparse_archives(self):
+        doc = self.full_group()
+        pipes = doc['pipelines']
+        pipes.pop(0)
+        self.assertEqual(self.partial_build(doc), [])
+        pipes[0]['desc']['label'] = 'changed'
+        self.assertCountEqual(self.partial_build(doc), [p['desc']['label'] for p in pipes])
+
+    def test_partial_prewarm_recompiles_a_changed_function_with_the_same_host_key(self):
+        doc = self.full_group(size=20)
+        pipes = doc['pipelines']
+        pipes.pop(0)
+        doc['function_descriptors']['library_function_descriptors'][1]['name'] = 'other'
+        self.assertEqual(self.partial_build(doc, size=20), ['p01'])
+        # One pipeline disappeared. Only the changed one must move to the new archive.
+        archive = self.out / 'applegpu_g16g-prewarm-00.keys'
+        self.assertEqual(po.prewarm_index(archive, 18), tuple(int(e['key'], 16) for e in pipes[1:]))
+        self.assertEqual(po.prewarm_index(self.out / 'applegpu_g16g-prewarm-01.keys', 1), (0x12,))
+        self.assertEqual(self.partial_build(doc, size=20), [])
+
+    def test_partial_prewarm_rejects_incomplete_or_unverifiable_archives(self):
+        self.tt_fail = ('p01',)
+        doc = self.full_group()
+        self.tt_fail = ()
+        self.assertFalse((self.work / 'prewarm/applegpu_g16g/batch-00.members').exists())
+        doc['pipelines'].pop(1)
+        self.assertEqual(len(self.partial_build(doc)), 9)
+
+    def test_partial_prewarm_rejects_an_archive_with_sparse_fallbacks(self):
+        doc = self.full_group()
+        key, = (self.work / 'prewarm/applegpu_g16g').glob('*.key')
+        key.with_suffix('.sparse').write_text('0\trender_pipeline_descriptors\n')
+        doc['pipelines'].pop()
+        self.assertEqual(len(self.partial_build(doc)), 9)
+        self.assertEqual(self.partial_build(doc), [])
+
+    def test_partial_prewarm_discards_damaged_member_index(self):
+        doc = self.full_group()
+        doc['pipelines'].pop()
+        self.assertEqual(self.partial_build(doc), [])
+        index = self.work / 'prewarm/applegpu_g16g/batch-00.members'
+        data = index.read_bytes()
+        index.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        self.assertEqual(len(self.partial_build(doc)), 9)
+
+    def test_partial_prewarm_does_not_project_across_gpus(self):
+        doc = self.full_group()
+        doc['pipelines'].pop()
+        self.assertEqual(len(self.partial_build(doc, 'g16g,g17p')), 18)
+
+    def test_partial_prewarm_survives_cancelled_update_and_tail_interrupt(self):
+        doc = self.full_group()
+        pipes = doc['pipelines']
+        old = pipes.pop(0)
+        with mock.patch.object(po, 'prewarm_compile', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt): self.partial_build(doc)
+        pipes.append(dict(old, key='100', desc=dict(old['desc'], label='new')))
+        with mock.patch.object(po, 'compile_prewarm_batch', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt): self.partial_build(doc)
+        po.clear_prewarm(self.out)
+        self.assertEqual(self.partial_build(doc), ['new'])
+        self.assertEqual(self.partial_build(doc), [])
+
+    def test_partial_prewarm_rechecks_compiler_on_a_later_build(self):
+        doc = self.full_group()
+        doc['pipelines'].pop()
+        self.assertEqual(self.partial_build(doc), [])
+        self.compiler = 'another compiler'
+        self.assertEqual(len(self.partial_build(doc)), 9)
+
+    def test_partial_prewarm_cannot_shrink_past_the_original_threshold(self):
+        doc = self.full_group()
+        pipes = doc['pipelines']
+        old = pipes.pop()
+        self.assertEqual(self.partial_build(doc), [])
+        pipes.pop()
+        self.assertEqual(len(self.partial_build(doc)), 8)
+        self.assertFalse(list((self.work / 'prewarm/applegpu_g16g').glob('*.members')))
+        pipes.append(old)
+        self.assertEqual(len(self.partial_build(doc)), 9)
 
     def test_prewarm_removal_keeps_last_full_batch(self):
         args = ('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host))

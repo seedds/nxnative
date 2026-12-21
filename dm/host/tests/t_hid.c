@@ -76,6 +76,8 @@ void dm_gfx_texlist(int target) { (void)target; }
 // small host buffer as a fake guest range so it can exercise the observation's bounds checks.
 static uintptr_t g_test_guest_lo, g_test_guest_hi;
 int dm_guest_as_contains(uintptr_t a) { return a >= g_test_guest_lo && a < g_test_guest_hi; }
+void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; } // no dirty-page tracking in this isolated test
+
 // hle_hid.c registers its observation at load time; retain that callback for the isolated test.
 static void (*g_test_obs)(uint64_t *regs, int param);
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param)) {

@@ -1227,8 +1227,12 @@ int main(int argc, char **argv) {
                 execl(argv[0], argv[0], "--check-lock", LA, (char *)NULL);
                 _exit(11);
             }
-            int stx = 0; waitpid(px, &stx, 0);
-            CHECK(WIFEXITED(stx) && WEXITSTATUS(stx) == 0, "lock: O_CLOEXEC releases store lock across execve so relaunched host can mount");
+            int stx = 0;
+            pid_t wp;
+            do { wp = waitpid(px, &stx, 0); } while (wp < 0 && errno == EINTR);
+            CHECK(wp == px && WIFEXITED(stx) && WEXITSTATUS(stx) == 0,
+                  "lock: O_CLOEXEC releases store lock across execve so relaunched host can mount (wp=%d px=%d st=0x%x exited=%d code=%d sig=%d)",
+                  (int)wp, (int)px, (unsigned)stx, WIFEXITED(stx), WIFEXITED(stx) ? WEXITSTATUS(stx) : -1, WIFSIGNALED(stx) ? WTERMSIG(stx) : 0);
         }
 
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_CONTROL_NACP");

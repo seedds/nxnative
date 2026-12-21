@@ -25038,6 +25038,18 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
             if (t_ops != t_ops_stk) free(t_ops);
             break;   // leave the snapshot and its lists untouched for the rebuild path below
         }
+        if (entry_fast && !samp && atomic_load(&g_ser_gen) != sg) {
+            // Stamp-deduping ids[] removes duplicate entries that otherwise absorbed self-emitted
+            // own_note(serial) bumps from textures materialized during this patch. Sync pending
+            // notes and re-latch view_ser on touched IDs whose cached view still matches its base.
+            uint64_t ep_ = treg_ep();
+            for (size_t k = 0; k < nid; k++) {
+                int id_ = ids[k], i = id_ - base;
+                if (i < 0 || i >= nn || id_ < 0 || id_ >= g_ntreg) continue;
+                const treg_t *r = &g_treg[id_];
+                if (r->ok && !r->gone && r->view && r->view_ser != ep_) (void)tex_by_id_ref(id_);
+            }
+        }
         g_stat_pool_pchg += pools; g_stat_pool_schg += stale;
         uint64_t pt_tk = 0, pt_dk = 0, pt_add = 0, pt_del = 0, pt_idx = 0, pt_cmp = 0, pt_st = 0;
         if (keep_dead) {

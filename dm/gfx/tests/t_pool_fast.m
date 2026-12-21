@@ -236,21 +236,31 @@ int main(void) { @autoreleasepool {
     CHECK(entry(tabbuf, ID_2D)  == dummy(tabbuf), "Buffer table skips 2D");
 
     // -------------------------------------------------------------------------
-    // PART 2: ids[] deduplication in pool_walk
+    // PART 2: ids[] deduplication in pool_walk + self-note view_ser coherence
     // -------------------------------------------------------------------------
     tex_t t_dup_a = make_tex(&p1, 9 * SLOT,  980020, NVN_TEXTURE_TARGET_2D, 16, 16, 1, 0x31);
     tex_t t_dup_b = make_tex(&p1, 10 * SLOT, 980021, NVN_TEXTURE_TARGET_2D, 16, 16, 1, 0x32);
-    const int ID_DUP = 20;
+    tex_t t_dup_c = make_tex(&p1, 17 * SLOT, 980022, NVN_TEXTURE_TARGET_2D, 16, 16, 1, 0x33);
+    const int ID_DUP = 20, ID_DUP2 = 21;
     uint64_t dedup_before = atomic_load(&g_pef_dedup_drop);
-    // Register ID_DUP repeatedly (4 reg notes + 2 serial notes on same ID) before one pool_walk patch
+    // Register ID_DUP and ID_DUP2 repeatedly (reg notes + serial notes on same IDs) before one pool_walk patch
     mtl_reg_tex(ID_DUP, &t_dup_a, NULL);
     mtl_reg_tex(ID_DUP, &t_dup_b, NULL);
     mtl_reg_tex(ID_DUP, &t_dup_a, NULL);
     mtl_reg_tex(ID_DUP, &t_dup_b, NULL);
+    mtl_reg_tex(ID_DUP2, &t_dup_c, NULL);
     own_note(t_dup_b.serial);
     own_note(t_dup_b.serial);
+    own_note(t_dup_c.serial);
     tab2d = table(MTLTextureType2D);
-    CHECK(entry(tab2d, ID_DUP) != dummy(tab2d), "deduped ID_DUP resolves cleanly");
+    CHECK(entry(tab2d, ID_DUP) != dummy(tab2d) && entry(tab2d, ID_DUP2) != dummy(tab2d), "deduped ID_DUP and ID_DUP2 resolve cleanly");
+    os_unfair_lock_lock(&g_rmu);
+    {
+        uint64_t ep = treg_ep();
+        CHECK(g_treg[ID_DUP].view_ser == ep && g_treg[ID_DUP2].view_ser == ep,
+              "deduped freshly materialized textures keep view_ser == treg_ep() after pool_walk");
+    }
+    os_unfair_lock_unlock(&g_rmu);
     if (efast_mode == 1) {
         CHECK(atomic_load(&g_pef_dedup_drop) > dedup_before, "pool_walk stamp-dedup dropped duplicate IDs");
     }
@@ -463,7 +473,7 @@ int main(void) { @autoreleasepool {
     for (int id_ = ID_2D; id_ <= ID_DEAD; id_++) mtl_reg_tex(id_, NULL, NULL);
     mtl_tex_release(&t_2d); mtl_tex_release(&t_2dbr); mtl_tex_release(&t_2da); mtl_tex_release(&t_3d);
     mtl_tex_release(&t_cube); mtl_tex_release(&t_cubev); mtl_tex_release(&t_cubea); mtl_tex_release(&t_buf);
-    mtl_tex_release(&t_rect); mtl_tex_release(&t_2dbr0); mtl_tex_release(&t_dup_a); mtl_tex_release(&t_dup_b);
+    mtl_tex_release(&t_rect); mtl_tex_release(&t_2dbr0); mtl_tex_release(&t_dup_a); mtl_tex_release(&t_dup_b); mtl_tex_release(&t_dup_c);
     mtl_tex_release(&t_live); mtl_tex_release(&t_repl); mtl_tex_release(&t_dead);
     mtl_pool_del(mem1); mtl_pool_del(mem2); mtl_drain();
     munmap(mem1, LEN1); munmap(mem2, LEN2);

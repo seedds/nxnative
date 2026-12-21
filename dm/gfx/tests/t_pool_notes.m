@@ -561,6 +561,50 @@ int main(void) { @autoreleasepool {
         free(gts); free(gsers); munmap(gm, glen);
     }
 
+    // Bindless-only COMPRESSIBLE textures: unwritten render targets still hold the dummy (avoiding
+    // Ocarina of Time's transient RT bloat), while CPU-written / packaged COMPRESSIBLE textures
+    // resolve in pool_entry and pool_seen_scan instead of staying dummy forever.
+    {
+        uint8_t *cm = pages();
+        pool_t cpool = {0};
+        pool_builder_t cpb = {.mem = cm, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&cpool, (const NVNmemoryPoolBuilder *)&cpb), "compressible bindless pool initialized");
+        NVNtextureBuilder ctb = {0}; h_nvnTextureBuilderSetDefaults(&ctb);
+        h_nvnTextureBuilderSetFormat(&ctb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&ctb, 8); h_nvnTextureBuilderSetHeight(&ctb, 8);
+        h_nvnTextureBuilderSetFlags(&ctb, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        NVNtexture tc_rt = {0}, tc_cpu = {0}, tc_seen = {0};
+        h_nvnTextureBuilderSetStorage(&ctb, (NVNmemoryPool *)&cpool, 0);
+        CHECK(h_nvnTextureInitialize(&tc_rt, &ctb), "unwritten COMPRESSIBLE texture initialized");
+        h_nvnTextureBuilderSetStorage(&ctb, (NVNmemoryPool *)&cpool, 16384);
+        CHECK(h_nvnTextureInitialize(&tc_cpu, &ctb), "CPU-written COMPRESSIBLE texture initialized");
+        h_nvnTextureBuilderSetStorage(&ctb, (NVNmemoryPool *)&cpool, 32768);
+        CHECK(h_nvnTextureInitialize(&tc_seen, &ctb), "seen-scan CPU-written COMPRESSIBLE texture initialized");
+        uint8_t px[8 * 8 * 4]; memset(px, 0x55, sizeof px);
+        NVNcopyRegion r8 = {0, 0, 0, 8, 8, 1};
+        h_nvnTextureWriteTexels(&tc_cpu, NULL, &r8, px);
+        h_nvnTextureWriteTexels(&tc_seen, NULL, &r8, px);
+        mtl_reg_tex(10, (const tex_t *)&tc_rt, NULL);
+        mtl_reg_tex(11, (const tex_t *)&tc_cpu, NULL);
+        id<MTLBuffer> cb0 = table();
+        CHECK(pool_unwritten_target((const tex_t *)&tc_rt) == 1 && entry(cb0, 10) == dummy_of(cb0),
+              "unwritten COMPRESSIBLE render target still holds dummy in bindless pool table");
+        CHECK(pool_unwritten_target((const tex_t *)&tc_cpu) == 0 && entry(cb0, 11) != dummy_of(cb0),
+              "CPU-written COMPRESSIBLE texture resolves in bindless pool table instead of dummy");
+        // Exercise pool_seen_scan directly on an unmade CPU-written COMPRESSIBLE ID marked seen by a shader.
+        mtl_reg_tex(12, (const tex_t *)&tc_seen, NULL);
+        g_treg[12].evicted = 1;   // prevent initial walk from making it before pool_seen_scan runs
+        (void)pool_seen_gpu();
+        ((uint32_t *)g_seen_buf.contents)[12 / 32] |= 1u << (12 % 32);
+        id<MTLBuffer> cb1 = table();
+        CHECK(entry(cb1, 12) != dummy_of(cb1) && own_peek_ref(((const tex_t *)&tc_seen)->serial) != NULL,
+              "pool_seen_scan resolves CPU-written COMPRESSIBLE texture instead of dropping it");
+        mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(12, NULL, NULL);
+        h_nvnTextureFinalize(&tc_rt); h_nvnTextureFinalize(&tc_cpu); h_nvnTextureFinalize(&tc_seen);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool);
+        munmap(cm, LEN);
+    }
+
     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);
     printf("t_pool_notes: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

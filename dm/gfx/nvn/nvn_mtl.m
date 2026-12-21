@@ -4235,6 +4235,8 @@ typedef struct { _Alignas(128) uint64_t page[GW_WAYS]; uint64_t fence[GW_WAYS], 
 _Static_assert(sizeof(gw_set) == 128 && _Alignof(gw_set) == 128, "gw_set fits one 128-byte cache line");
 static gw_set g_gwx[GW_SETS];   // GPU writes of running submissions except inline updates remembered in g_um (um_ent): what a uniform shadow cannot read from memory; gw_live checks g_gwx, g_um and hw_live
 static uint64_t g_gw_all;                            // every page counts as written until this fence completes (a submission whose writes could not all be listed)
+static uint64_t g_gw_evict_fence;                    // highest completed fence evicted from g_gwx / g_gww / g_um / g_hwr (always <= g_done)
+static inline void gw_note_evict(uint64_t f) { if (f > g_gw_evict_fence) g_gw_evict_fence = f; }
 static uint64_t g_ubp_made, g_ubp_reused, g_ubp_refused;   // partial shadows made / taken from the cache / refused (the pass ended), for the residency set line
 static uint64_t g_ubp_why[6];   // why ubp_get refused: 0 too large or off, 1 other GPU writes in this submission (sbw), 2 GPU writes of an earlier submission still running, 3 a copy, fill or feedback write queued, 4 unreadable or too many writes, 5 a report of an earlier submission still to land (hw_live)
 static inline unsigned gw_slot_b(uint64_t pg, unsigned bits) { return (unsigned)((pg * 0x9E3779B97F4A7C15ull) >> (64 - bits)) & ((1u << bits) - 1); }
@@ -4246,7 +4248,7 @@ static struct { uint64_t lo, hi, fence; } g_gww[GWW_N];
 static void gww_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
     int free_slot = -1;
     for (int i = 0; i < GWW_N; i++) { if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; return; } if (free_slot < 0 && g_gww[i].fence <= done) free_slot = i; }
-    if (free_slot >= 0) { g_gww[free_slot].lo = lo; g_gww[free_slot].hi = hi; g_gww[free_slot].fence = fence; }
+    if (free_slot >= 0) { gw_note_evict(g_gww[free_slot].fence); g_gww[free_slot].lo = lo; g_gww[free_slot].hi = hi; g_gww[free_slot].fence = fence; }
     else if (fence > g_gw_all) g_gw_all = fence;
 }
 // ---------- Submit-time uniform snapshots (DM_NVN_UB_SNAP) ----------
@@ -5106,7 +5108,7 @@ static void gw_put_pages(gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uin
             if (free_i < 0 && s->fence[w] <= done) free_i = w;
         }
         if (hit) continue;
-        if (free_i >= 0) { s->page[free_i] = pg; s->fence[free_i] = fence; }
+        if (free_i >= 0) { gw_note_evict(s->fence[free_i]); s->page[free_i] = pg; s->fence[free_i] = fence; }
         else if (fence > s->over_fence) s->over_fence = fence;
     }
 }
@@ -5180,7 +5182,7 @@ static void um_put(uint64_t lo, uint64_t hi, const uint8_t *src, uint64_t fence,
     if (!g_um) { gw_put_in(g_gwx, GW_BITS, lo, hi, fence, done); return; }
     for (uint64_t at = lo, end; at < hi; at = end) { uint64_t pg = at >> 12; end = MIN((pg + 1) << 12, hi); um_ent *m = &g_um[um_slot(pg)];
         if (m->page != pg && m->fence > done) { gw_put_in(g_gwx, GW_BITS, at, end, fence, done); continue; }
-        if (m->page != pg || fence > m->fence) m->fence = fence;   // a page taken over: all its bytes' fences have finished
+        if (m->page != pg) { gw_note_evict(m->fence); m->fence = fence; } else if (fence > m->fence) m->fence = fence;   // a page taken over: all its bytes' fences have finished
         m->page = pg;
         unsigned o = (unsigned)(at & 4095), n = (unsigned)(end - at);
         memcpy(&m->val[o], src + (at - lo), n); for (unsigned i = 0; i < n; i++) m->f[o + i] = fence; }
@@ -5204,8 +5206,44 @@ static void gw_commit(uint64_t fence) {
     int ring = g_nhw_sub <= HW_N && (!g_nhw_sub || g_hwr[(g_nhwr + (uint64_t)g_nhw_sub - 1) % HW_N].fence <= done);   // the slots they take have finished (the farthest is the newest of them)
     if (!ring) g_hw_overflow_fence = fence;
     for (int i = 0; i < g_nhw_sub; i++) { uint64_t a = g_hw_sub[i];
-        if (ring) { unsigned q = (unsigned)(g_nhwr++ % HW_N); g_hwr[q].lo = a; g_hwr[q].fence = fence; gw_put_in(g_gwr, GWR_BITS, a, a + 16, fence, done); }
+        if (ring) { unsigned q = (unsigned)(g_nhwr++ % HW_N); gw_note_evict(g_hwr[q].fence); g_hwr[q].lo = a; g_hwr[q].fence = fence; gw_put_in(g_gwr, GWR_BITS, a, a + 16, fence, done); }
         else gw_put(a, a + 16, fence, done); }
+}
+static uint64_t gw_set_fence(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uint64_t since) {
+    uint64_t f = 0;
+    if (hi <= lo) return 0;
+    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+        const gw_set *s = &t[gw_slot_b(pg, bits)];
+        if (s->over_fence > since && s->over_fence > f) f = s->over_fence;
+        for (int w = 0; w < GW_WAYS; w++)
+            if (s->page[w] == pg && s->fence[w] > since && s->fence[w] > f) f = s->fence[w];
+    }
+    return f;
+}
+static uint64_t gw_fence_since(uint64_t lo, uint64_t hi, uint64_t since) {
+    if (hi <= lo || atomic_load_explicit(&g_fence, memory_order_relaxed) <= since) return 0;
+    uint64_t f = 0;
+    if (g_gw_evict_fence > since) f = g_gw_evict_fence;
+    if (g_gw_all > since && g_gw_all > f) f = g_gw_all;
+    for (int i = 0; i < GWW_N; i++)
+        if (g_gww[i].fence > since && g_gww[i].fence > f && lo < g_gww[i].hi && g_gww[i].lo < hi) f = g_gww[i].fence;
+    uint64_t sf = gw_set_fence(g_gwx, GW_BITS, lo, hi, since);
+    if (sf > f) f = sf;
+    if (g_um) {
+        for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+            const um_ent *m = &g_um[um_slot(pg)];
+            if (m->page == pg && m->fence > since && m->fence > f) f = m->fence;
+        }
+    }
+    if (g_nhwr && g_hwr[(g_nhwr - 1) % HW_N].fence > since && gw_set_fence(g_gwr, GWR_BITS, lo, hi, since) > since) {
+        uint64_t n0 = g_nhwr > HW_N ? g_nhwr - HW_N : 0;
+        for (uint64_t j = g_nhwr; j-- > n0;) {
+            unsigned q = (unsigned)(j % HW_N);
+            if (g_hwr[q].fence <= since) break;
+            if (lo < g_hwr[q].lo + 16 && g_hwr[q].lo < hi && g_hwr[q].fence > f) { f = g_hwr[q].fence; break; }
+        }
+    }
+    return f;
 }
 // Whether um_overlay lays a remembered byte over [lo, hi) at completion fence `done`: ubp_get then copies that shadow here, since the overlay writes over it synchronously
 static int um_hits(uint64_t lo, uint64_t hi, uint64_t done) {
@@ -5923,6 +5961,30 @@ uint64_t mtl_sub_commit(void) {
 static void sub_commit_wait(uint64_t fence) { if (fence && rec_on()) rec_note_wait(&g_sub_cmt, fence); }
 uint64_t mtl_completed_fence(void) { return atomic_load_explicit(&g_done,memory_order_acquire); }
 uint64_t mtl_last_fence(void) { return g_fence; }
+uint64_t mtl_active_fence(void) {
+    uint64_t f = atomic_load_explicit(&g_fence, memory_order_acquire);
+    uint64_t o = atomic_load_explicit(&g_sub_open, memory_order_acquire);
+    return o > f ? o : f;
+}
+static int cb_write_pending(uint64_t lo, uint64_t len) {
+    if (!g_cb || !len) return 0;
+    if (g_b2b_pending_gen == g_cbgen && g_b2b_pending_hi && b2b_range_dep(lo, len)) return 1;
+    if (drw_valid()) return drw_hits(lo, len);
+    uint64_t hi = len > UINT64_MAX - lo ? UINT64_MAX : lo + len;
+    return pend_hits(lo, len) || g_sbw_over || sbw_hits(lo, hi);
+}
+uint64_t mtl_gpu_write_fence_since(uint64_t lo, uint64_t len, uint64_t since) {
+    if (!len) return 0;
+    if (cb_write_pending(lo, len)) return UINT64_MAX;
+    uint64_t hi = len > UINT64_MAX - lo ? UINT64_MAX : lo + len;
+    return gw_fence_since(lo, hi, since);
+}
+int mtl_gpu_write_pending_range(uint64_t lo, uint64_t len) {
+    if (!len) return 0;
+    if (!atomic_load(&g_sub_thread_set) || !on_sub_thread())
+        return mtl_completed_fence() < mtl_active_fence();
+    return mtl_gpu_write_fence_since(lo, len, atomic_load_explicit(&g_done, memory_order_acquire)) != 0;
+}
 int mtl_last_commit_error(void) { return atomic_load(&g_last_commit_error); }
 
 static int fast_wake(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_FAST_WAKE"); v = !(e && !strcmp(e, "0")); MLOG("game SyncWaits wake on the GPU's signal of the fence%s (DM_NVN_FAST_WAKE)", v ? "" : ": off, on the feedback handler"); } return v; }
@@ -6002,6 +6064,42 @@ static int gpu_read_wait(int site) {
     if (ok) drw_drained();
     g_cb = rec_cb_new(); [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];
     return ok;
+}
+void mtl_gpu_write_wait_fence(uint64_t fence) {
+    if (!fence) return;
+    if (fence == UINT64_MAX) {
+        if (g_cb && !gpu_read_wait(WS_UPALLOC)) MDIE("GPU write wait: the GPU did not finish its storage writes within 10 s");
+        return;
+    }
+    if (!mtl_wait_at(fence, UINT64_MAX, WS_UPALLOC)) MDIE("GPU write wait: the GPU did not finish fence %llu", (unsigned long long)fence);
+}
+static int gpu_write_range_cb_live(uint64_t lo, uint64_t n) { return cb_write_pending(lo, n); }
+static int gpu_write_range_gw_live(uint64_t lo, uint64_t n) {
+    if (!n) return 0;
+    uint64_t hi = n > UINT64_MAX - lo ? UINT64_MAX : lo + n;
+    return gw_live(lo, hi);
+}
+static uint64_t tex_gpu_write_fence(const tex_t *t) {
+    if (!t || !t->mem || !t->L.size) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)t->mem;
+    if (t->pool && nvn_sparse_pool(t->pool)) {
+        if (nvn_sparse_backing_hits(t->pool, lo, t->L.size, gpu_write_range_cb_live)) return UINT64_MAX;
+        if (nvn_sparse_backing_hits(t->pool, lo, t->L.size, gpu_write_range_gw_live)) return atomic_load_explicit(&g_fence, memory_order_relaxed);
+        return 0;
+    }
+    return mtl_gpu_write_fence_since(lo, t->L.size, atomic_load_explicit(&g_done, memory_order_acquire));
+}
+void mtl_gpu_write_wait_tex(const tex_t *t) {
+    if (!t || !t->mem || !t->L.size) return;
+    if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) {
+        if (mtl_completed_fence() < mtl_active_fence()) mtl_finish_gpu_at(WS_UPALLOC);
+        return;
+    }
+    for (int tries = 0; tries < 2; tries++) {
+        uint64_t f = tex_gpu_write_fence(t);
+        if (!f) break;
+        mtl_gpu_write_wait_fence(f);
+    }
 }
 void mtl_present_flush(void);
 // nvnQueueFinish waits for the GPU work submitted so far, not for queued presents to reach the screen: with a window, the display link takes one present per tick, so waiting for them
@@ -8648,7 +8746,7 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
     if (no_cpu && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return 0;
     if (!no_cpu && !uncached && !nvn_flushed(t->mem, t->L.size)) return 0;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return 0;   // the upload batch belongs to the submit thread
-    if (b2b_texture_dep(t) && !gpu_read_wait(WS_UPALLOC)) MDIE("initial texture content: the GPU did not finish its storage copy within 10 s");
+    mtl_gpu_write_wait_tex(t);
     uint8_t *mapped = NULL;
     if (sparse) {
         mapped = malloc(t->L.size);
@@ -9101,7 +9199,9 @@ static int tex_cpu_content(const tex_t *t) {
     const pool_t *pool = t->pool;
     if (!pool || !tex_storage_ok(t, unc)) return 0;
     // not over storage the GPU writes (gws_owned: it takes a lock)
-    if ((unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) || !mem_any(t->mem, t->L.size)) return 0;
+    if (unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) return 0;
+    mtl_gpu_write_wait_tex(t);
+    if (!mem_any(t->mem, t->L.size)) return 0;
     if (unc) {
         cpu_unc_take(t);
     }
@@ -9118,11 +9218,12 @@ static int tex_cpu_content(const tex_t *t) {
 // whatever the GPU wrote: it cannot be rendered into, and GPU copies into it while registered are written into its storage too (tex_storage_dst), as are a compressed-alias pair's
 // copies of what its alias was written with (bcp_after_to, an image store's too), so a GPU-written span over it does not make its storage stale (Tears of the Kingdom's BC4 atlas and
 // ASTC arrays). Any other texture keeps the usage test (MTL_REWRITE_GPU: left to the GPU for good), as before
-static int tex_cpu_rewrite_or_flush(const tex_t *t) {
+static int tex_cpu_rewrite_or_flush(const tex_t *t, int check_gpu) {
     int unc = tex_unc(t);
     if (tex_storage_ok(t, unc)) {
         if (unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) return MTL_REWRITE_GPU_NOW;
-        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
+        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size))
+            return (check_gpu && mtl_gpu_write_pending_range((uint64_t)(uintptr_t)t->mem, t->L.size)) ? MTL_REWRITE_PENDING : MTL_REWRITE_ZERO;
         mtl_tex_cpu_written(t);
         if (unc) {
             cpu_unc_take(t);
@@ -9134,7 +9235,8 @@ static int tex_cpu_rewrite_or_flush(const tex_t *t) {
     int gpu_owned = mtl_tex_gpu_owned(t->serial);
     if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
         return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
-    if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
+    if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size))
+        return (check_gpu && mtl_gpu_write_pending_range((uint64_t)(uintptr_t)t->mem, t->L.size)) ? MTL_REWRITE_PENDING : MTL_REWRITE_ZERO;
     mtl_tex_cpu_written(t);
     // IMAGE says only that shaders may store into the texture: Tears of the Kingdom fills its rain streak texture (32x64 R8, IMAGE) from the CPU and only samples it. Any
     // uncompressed texture taken here (including 3D IMAGE and COMPRESSIBLE) becomes a GPU texture again at the GPU's next write there (cpu_unc_drop); one that already has a
@@ -9142,8 +9244,8 @@ static int tex_cpu_rewrite_or_flush(const tex_t *t) {
     if (!fmt_compressed(t->d.format)) cpu_unc_take(t);
     return MTL_REWRITE_UPLOADED;
 }
-int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
-int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
+int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 1); }
+int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 0); }
 // WriteTexels wrote a linear texture's storage (hle_nvn.c write_texels). One a view on its pool's buffer can take (linear_fit) is that view, which reads the storage itself: made
 // CPU-written, it would become an upload of the whole texture at each write. Any other is taken from its storage, as tex_mtl_ takes one at its first use (linear_storage_ok), and one the
 // GPU may render or store into becomes a GPU texture again at the GPU's next write there (cpu_unc_drop)
@@ -23853,7 +23955,7 @@ static int alias_overlaps_tex(const tex_t *t) {
     return own_alias_overlaps(&ak);
 }
 static int tex_already_made(const tex_t *t) { return own_peek_ref(t->serial) != NULL || pkg_shared(t) != nil || alias_shared(t); }
-static int pool_unwritten_target(const tex_t *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->serial && !tex_already_made(t); }
+static int pool_unwritten_target(const tex_t *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->serial && !tex_already_made(t) && !tex_from_storage(t); }
 static int pool_budget_full(void) { return g_dev.currentAllocatedSize >= pool_budget(); }
 static uint64_t pool_room(void) {   // what this frame may still make: its share of POOL_FRAME_BYTES, within the budget
     uint64_t f = atomic_load(&g_cur_frame); if (f != g_walk_frame) { g_walk_frame = f; g_walk_spent = 0; g_walk_req = 0; }
@@ -24200,7 +24302,7 @@ static void pool_seen_scan(void) {
                     int b = __builtin_ctz(bits), id_ = (int)i * 32 + b;
                     if (id_ < 0 || id_ >= g_ntreg || !g_treg[id_].ok || g_treg[id_].gone || (!g_treg[id_].view && !tex_storage_live(&g_treg[id_].t))) { g_seen_todo[i] &= ~(1u << b); continue; } // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
                     int made = g_treg[id_].view != NULL || tex_already_made(&g_treg[id_].t);
-                    if (!made && (g_treg[id_].t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && g_treg[id_].t.serial) { g_seen_todo[i] &= ~(1u << b); continue; }
+                    if (!made && (g_treg[id_].t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && g_treg[id_].t.serial && !tex_from_storage(&g_treg[id_].t)) { g_seen_todo[i] &= ~(1u << b); continue; }
                     if (!made) { if (word_fresh) pool_mark_warm(1); if (g_walk_req >= POOL_REQ_BYTES) { budget_hit = 1; break; } g_walk_req += pool_tex_size(&g_treg[id_].t); }
                     g_seen_todo[i] &= ~(1u << b);
                     void *tv = NULL; uint64_t tr = tex_fast_rid(id_, &tv); if (!tv || !tr) continue;
@@ -24429,7 +24531,7 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, 
         const int sparse = r->t.pool && nvn_sparse_pool(r->t.pool);
         int shared = -1;
         #define PE_SHARED() (shared >= 0 ? shared : (shared = ((!sparse && pkg_shared(&r->t) != nil) || alias_shared(&r->t))))
-        if ((r->t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && r->t.serial && !own_peek_ref(r->t.serial) && !PE_SHARED()) return 0;   // dummy until a pass writes it (its new texture is noted: own_note)
+        if ((r->t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && r->t.serial && !own_peek_ref(r->t.serial) && !PE_SHARED() && !tex_from_storage(&r->t)) return 0;   // dummy until a pass writes it (its new texture is noted: own_note)
         if (r->retired && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER && !tex_from_storage(&r->t) && !fmt_compressed(r->t.d.format) && !own_peek_ref(r->t.serial) && !PE_SHARED() && alias_overlaps_tex(&r->t)) {
             tex_t pair;
             if (!bcp_find(&r->t, &pair)) return 0;   // retired descriptor over storage taken by another description: dummy, without spending walk budget

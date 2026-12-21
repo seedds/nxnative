@@ -400,9 +400,10 @@ void mtl_tex_movie_drop(const tex_t *t);   // guest WriteTexels took over storag
 void mtl_tex_gpu_written(const tex_t *t);   // a GPU write into the texture's storage is recorded: uncompressed textures over it are no longer taken from storage (tex_cpu_content)
 void mtl_tex_storage_cpu_written(const tex_t *t);   // an explicit CPU write into the texture's storage (WriteTexels / packaged data): clears GPU-written ownership over its range
 int mtl_tex_gpu_owned(uint64_t serial);                                  // its host texture is a render target or shader-writable: GPU content, never re-uploaded from guest memory
-enum { MTL_REWRITE_UPLOADED, MTL_REWRITE_GPU, MTL_REWRITE_GPU_NOW, MTL_REWRITE_ZERO };     // mtl_tex_cpu_rewritten/flushed: uploaded / left to GPU for good / GPU owns storage now / unresolved storage is all zeros
+enum { MTL_REWRITE_UPLOADED, MTL_REWRITE_GPU, MTL_REWRITE_GPU_NOW, MTL_REWRITE_ZERO, MTL_REWRITE_PENDING };     // mtl_tex_cpu_rewritten/flushed: uploaded / left to GPU for good / GPU owns storage now / unresolved storage is all zeros / overlapping GPU write still queued or in flight
 int mtl_tex_cpu_rewritten(const tex_t *t);                               // nvn_ft_poll: the CPU wrote a registered texture's pages after its first use (MTL_REWRITE_*)
 int mtl_tex_cpu_flushed(const tex_t *t);                                 // ft_flush: the CPU flushed a registered texture's range (MTL_REWRITE_*)
+void mtl_gpu_write_wait_tex(const tex_t *t);                             // Wait for queued or in-flight GPU writes overlapping t's storage before CPU reads
 // hle_nvn.c: a texture registered for flush/dirty upload and not resolved yet; what the GPU writes into it is stored into its storage as well (nvn_mtl.m gsb_store)
 int nvn_ft_tracked(uint64_t serial);
 int nvn_ft_written(const tex_t *t);

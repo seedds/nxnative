@@ -1098,6 +1098,109 @@ static void flush_upload_checks(void) {
     h_nvnTextureFinalize(&t_live); h_nvnTextureFinalize(&t_gpu); h_nvnTextureFinalize(&t_comp); h_nvnTextureFinalize(&t_bc);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
 }
+// Cross-submission in-flight GPU CopyBufferToBuffer into texture storage:
+// - nvn_ft_poll / ft_written must not swallow edge-only or zero-storage registered textures while the GPU copy is still in flight;
+// - once the copy finishes, g_ft_pend re-checks and promotes them even though dlog_cur already moved past;
+// - on-demand first use (nvn_ft_written / tex_cpu_content / tex_init_fill) waits for the overlapping in-flight copy before reading mem_any.
+static void inflight_b2b_texture_coherence(void) {
+    const size_t pool_len = 256u << 10, big_len = 16u << 20;
+    uint8_t *dst_cpu = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *dst_nocpu = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *src_mem = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *dummy_src = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *dummy_dst = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (dst_cpu == MAP_FAILED || dst_nocpu == MAP_FAILED || src_mem == MAP_FAILED || dummy_src == MAP_FAILED || dummy_dst == MAP_FAILED) abort();
+    memset(dst_cpu, 0, pool_len);
+    memset(dst_nocpu, 0, pool_len);
+    memset(src_mem, 0x7E, pool_len);
+    memset(dummy_src, 0x33, big_len);
+    memset(dummy_dst, 0, big_len);
+    pool_t p_cpu = {0}, p_nocpu = {0}, p_src = {0}, p_dsrc = {0}, p_ddst = {0};
+    pool_builder_t b_cpu = {.mem = dst_cpu, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    pool_builder_t b_nocpu = {.mem = dst_nocpu, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    pool_builder_t b_src = {.mem = src_mem, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    pool_builder_t b_dsrc = {.mem = dummy_src, .size = big_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    pool_builder_t b_ddst = {.mem = dummy_dst, .size = big_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_cpu, (const NVNmemoryPoolBuilder *)&b_cpu), "inflight b2b: CPU pool initialized");
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_nocpu, (const NVNmemoryPoolBuilder *)&b_nocpu), "inflight b2b: CPU_NO_ACCESS pool initialized");
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_src, (const NVNmemoryPoolBuilder *)&b_src), "inflight b2b: src pool initialized");
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_dsrc, (const NVNmemoryPoolBuilder *)&b_dsrc), "inflight b2b: dummy src pool initialized");
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_ddst, (const NVNmemoryPoolBuilder *)&b_ddst), "inflight b2b: dummy dst pool initialized");
+
+    // t_edge: 4x4 RGBA8 (64 bytes, 100% edge slice, no interior pages); t_demand: 4x4 RGBA8 resolved on-demand; t_nocpu: 16x16 RGBA8 in CPU_NO_ACCESS (tex_init_fill)
+    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetSize2D(&tb, 4, 4);
+    NVNtexture t_edge = {0}, t_demand = {0}, t_nocpu = {0};
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_cpu, 0x10000);
+    CHECK(h_nvnTextureInitialize(&t_edge, &tb), "inflight b2b: edge-only texture initialized");
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_cpu, 0x20000);
+    CHECK(h_nvnTextureInitialize(&t_demand, &tb), "inflight b2b: on-demand edge-only texture initialized");
+    h_nvnTextureBuilderSetSize2D(&tb, 16, 16);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_nocpu, 0x10000);
+    CHECK(h_nvnTextureInitialize(&t_nocpu, &tb), "inflight b2b: CPU_NO_ACCESS texture initialized");
+    const tex_t *te = (const tex_t *)&t_edge, *td = (const tex_t *)&t_demand, *tn = (const tex_t *)&t_nocpu;
+
+    // Build Sub 1: several 16 MB dummy copies so Sub 1 stays in flight on GPU, followed by OP_COPY_B2B into t_edge, t_demand, t_nocpu.
+    enum { N_DUMMY = 6 };
+    uint8_t cmd[(N_DUMMY + 3) * 32 + 8];
+    size_t pos = 0;
+    op_hdr hc = {.op = OP_COPY_B2B, .size = 32}, he = {.op = OP_END, .size = 8};
+    for (int i = 0; i < N_DUMMY; i++) {
+        uint64_t s = (uint64_t)(uintptr_t)dummy_src, d = (uint64_t)(uintptr_t)dummy_dst, n = big_len;
+        memcpy(cmd + pos, &hc, 8); memcpy(cmd + pos + 8, &s, 8); memcpy(cmd + pos + 16, &d, 8); memcpy(cmd + pos + 24, &n, 8); pos += 32;
+    }
+    struct { uint64_t s, d, n; } copies[3] = {
+        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)te->mem, te->L.size},
+        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)td->mem, td->L.size},
+        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)tn->mem, tn->L.size},
+    };
+    for (int i = 0; i < 3; i++) {
+        memcpy(cmd + pos, &hc, 8); memcpy(cmd + pos + 8, &copies[i].s, 8); memcpy(cmd + pos + 16, &copies[i].d, 8); memcpy(cmd + pos + 24, &copies[i].n, 8); pos += 32;
+    }
+    memcpy(cmd + pos, &he, 8);
+
+    // Sub 1: commit WITHOUT waiting so the copies are in flight on Metal.
+    mtl_sub_begin();
+    mtl_exec(cmd);
+    uint64_t f1 = mtl_sub_commit();
+
+    // Sub 2 immediately after Sub 1: poll registered textures while Sub 1 is in flight, then resolve t_demand and t_nocpu on-demand.
+    mtl_sub_begin();
+    nvn_ft_poll();
+    id<MTLTexture> mt_demand = tex_mtl(td);
+    id<MTLTexture> mt_nocpu = tex_mtl(tn);
+    CHECK(mt_demand != nil && tex_cpu_written(td), "inflight b2b: on-demand nvn_ft_written waits and promotes texture");
+    CHECK(mt_nocpu != nil, "inflight b2b: CPU_NO_ACCESS texture resolved");
+    // Read back t_nocpu and t_demand into src_mem+0x20000/0x30000 via GPU CopyTextureToBuffer to verify non-zero texels arrived.
+    NVNcommandBuffer cb; CHECK(h_nvnCommandBufferInitialize(&cb, NULL), "inflight b2b: readback cmdbuf initialized");
+    h_nvnCommandBufferAddCommandMemory(&cb, (const NVNmemoryPool *)&p_src, 0x30000, 0x10000);
+    h_nvnCommandBufferBeginRecording(&cb);
+    NVNcopyRegion r4 = {0, 0, 0, 4, 4, 1}, r16 = {0, 0, 0, 16, 16, 1};
+    h_nvnCommandBufferCopyTextureToBuffer(&cb, &t_demand, NULL, &r4, (uint64_t)(uintptr_t)(src_mem + 0x20000), 0);
+    h_nvnCommandBufferCopyTextureToBuffer(&cb, &t_nocpu, NULL, &r16, (uint64_t)(uintptr_t)(src_mem + 0x24000), 0);
+    NVNcommandHandle ch = h_nvnCommandBufferEndRecording(&cb);
+    memset(src_mem + 0x20000, 0, 0x8000);
+    mtl_exec(nvn_rec_linear(ch, NULL));
+    uint64_t f2 = mtl_sub_commit();
+    CHECK(mtl_wait(f1, 5000000000ull) && mtl_wait(f2, 5000000000ull), "inflight b2b: Sub 1 and Sub 2 completed");
+    CHECK(src_mem[0x20000] == 0x7E && src_mem[0x20000 + 63] == 0x7E, "inflight b2b: on-demand texture uploaded non-zero GPU-copied pixels");
+    CHECK(src_mem[0x24000] == 0x7E && src_mem[0x24000 + 16 * 16 * 4 - 1] == 0x7E, "inflight b2b: tex_init_fill waited for cross-submission GPU copy");
+
+    // Sub 3 after Sub 1 completed: nvn_ft_poll drains g_ft_pend and promotes t_edge even though dlog_cur already moved past in Sub 2.
+    mtl_sub_begin();
+    nvn_ft_poll();
+    CHECK(tex_cpu_written(te) && !nvn_ft_tracked(te->serial), "inflight b2b: deferred edge-only texture promoted after GPU copy landed");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "inflight b2b: Sub 3 completed");
+
+    h_nvnCommandBufferFinalize(&cb);
+    h_nvnTextureFinalize(&t_edge); h_nvnTextureFinalize(&t_demand); h_nvnTextureFinalize(&t_nocpu);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_cpu); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_nocpu);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_src); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_dsrc); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_ddst);
+    mtl_drain();
+    munmap(dst_cpu, pool_len); munmap(dst_nocpu, pool_len); munmap(src_mem, pool_len); munmap(dummy_src, big_len); munmap(dummy_dst, big_len);
+}
 int main(int argc, const char **argv) { @autoreleasepool {
     enum { N = 6442, BASE = 1000 };
     static tex_t t[N];
@@ -1140,7 +1243,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);
         queued_movie_snapshot(0); queued_movie_snapshot(1); movie_alias_and_lifecycle();
         upload_tear_stress(stress_n, 0); upload_tear_stress(stress_n, 1);
-        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks();
+        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks(); inflight_b2b_texture_coherence();
     }
     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

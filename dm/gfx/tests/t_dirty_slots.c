@@ -523,5 +523,46 @@ int main(void) {
     test_adjacent_multi_range_span();
     test_overlapping_and_shared_page_protect();
     test_watch_shadow_and_dlog();
+
+    // nvn_dirty_gpu_written() must keep WATCH_SPARSE / WATCH_SHADOW armed while the page stays PG_PROT,
+    // and must also stamp PG_NONE pages. nvn_dirty_close() must similarly keep watch bits armed on PG_PROT.
+    {
+        uint8_t *gp = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (gp == MAP_FAILED) { perror("mmap"); exit(2); }
+        nvn_dirty_add_range(gp, 2 * pg);
+        nvn_dirty_protect_sparse(gp, pg);
+        nvn_dirty_protect_shadow(gp, pg);
+        uint64_t sp0 = nvn_dirty_sparse_writes(), spp0 = nvn_dirty_sparse_phys_writes(), sh0 = nvn_dirty_shadow_writes();
+        nvn_dirty_gpu_written((uintptr_t)gp, 64);
+        EXPECT("first gpu_written bumps sparse/phys/shadow watch counters", 1,
+               nvn_dirty_sparse_writes() == sp0 + 1 && nvn_dirty_sparse_phys_writes() == spp0 + 1 && nvn_dirty_shadow_writes() == sh0 + 1);
+        // Second GPU write on the same PG_PROT host page without re-protecting must still fire all watch counters.
+        nvn_dirty_gpu_written((uintptr_t)gp + 4096, 64);
+        EXPECT("second gpu_written on same PG_PROT page still bumps watch counters", 1,
+               nvn_dirty_sparse_writes() == sp0 + 2 && nvn_dirty_sparse_phys_writes() == spp0 + 2 && nvn_dirty_shadow_writes() == sh0 + 2);
+        // Subsequent CPU fault on the same page must also observe the preserved watch bits.
+        gp[128] = 0x5A;
+        EXPECT("CPU fault after gpu_written still observes preserved watch bits", 1,
+               nvn_dirty_sparse_writes() == sp0 + 3 && nvn_dirty_sparse_phys_writes() == spp0 + 3 && nvn_dirty_shadow_writes() == sh0 + 3);
+        // Now page 0 is PG_NONE (writable): gpu_written must still advance its generation past a stamp taken while PG_NONE.
+        uint64_t st_none = nvn_dirty_now();
+        EXPECT("PG_NONE page starts clean relative to stamp taken after fault", 0, nvn_dirty_since(gp, pg, st_none));
+        nvn_dirty_gpu_written((uintptr_t)gp, 64);
+        EXPECT("gpu_written stamps PG_NONE page", 1, nvn_dirty_since(gp, pg, st_none));
+        // nvn_dirty_open -> modify -> nvn_dirty_close re-protects the page and must keep watch bits armed for a later fault.
+        nvn_dirty_protect_sparse(gp + pg, pg);
+        nvn_dirty_protect_shadow(gp + pg, pg);
+        sp0 = nvn_dirty_sparse_writes(); sh0 = nvn_dirty_shadow_writes();
+        nvn_dirty_open(gp + pg, pg);
+        gp[pg + 16] = 0x3C;
+        nvn_dirty_close();
+        EXPECT("dirty_close on changed page bumps watch counters", 1,
+               nvn_dirty_sparse_writes() == sp0 + 1 && nvn_dirty_shadow_writes() == sh0 + 1);
+        gp[pg + 32] = 0x4D;
+        EXPECT("CPU fault after dirty_close still observes preserved watch bits", 1,
+               nvn_dirty_sparse_writes() == sp0 + 2 && nvn_dirty_shadow_writes() == sh0 + 2);
+        nvn_dirty_remove_range(gp);
+        munmap(gp, 2 * pg);
+    }
     return g_fail != 0;
 }

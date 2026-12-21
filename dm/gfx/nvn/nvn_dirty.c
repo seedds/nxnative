@@ -287,10 +287,11 @@ static void own_note(void) { pthread_t o = atomic_load_explicit(&g_own, memory_o
 void nvn_dirty_own_thread(void) { atomic_store(&g_own, pthread_self()); }
 uint64_t nvn_dirty_own_writes(void) { return atomic_load(&g_own_writes); }
 static _Atomic uint64_t g_sparse_writes, g_sparse_phys_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
-static void watch_note(range_t *r, uintptr_t p) {
+static void watch_signal(range_t *r, uintptr_t p, int clear) {
     _Atomic uint8_t *w = atomic_load_explicit(&r->watch, memory_order_acquire);
     if (!w) return;
-    uint8_t prev = atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel);
+    uint8_t prev = clear ? atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel)
+                         : atomic_load_explicit(&w[p], memory_order_acquire);
     if (prev & WATCH_SPARSE) {
         sp_dlog_record(rb(r) + (p << g_shift));
         atomic_fetch_add(&g_sparse_writes, 1);
@@ -298,6 +299,7 @@ static void watch_note(range_t *r, uintptr_t p) {
     }
     if (prev & WATCH_SHADOW) atomic_fetch_add(&g_shadow_writes, 1);
 }
+static void watch_note(range_t *r, uintptr_t p) { watch_signal(r, p, 1); }
 static void unprotect_page(range_t *r, uintptr_t p) {   // The caller has already changed the state from PROT to BUSY
     mp(rb(r) + (p << g_shift), g_pg, PROT_READ | PROT_WRITE);
     stamp_page(r, p); watch_note(r, p); own_note();
@@ -547,7 +549,7 @@ void nvn_dirty_close(void) {
         mp(rb(r) + (g_open[s].p << g_shift), (j - s) << g_shift, PROT_READ);   // protected again first: a write from here on faults as usual, and the bytes stay as hashed below
         for (size_t k = s; k < j; k++) atomic_store(&r->state[g_open[k].p], PG_PROT);
         for (size_t k = s; k < j; k++)
-            if (page_hash((const void *)(rb(r) + (g_open[k].p << g_shift))) != g_open[k].h) { stamp_page(r, g_open[k].p); watch_note(r, g_open[k].p); changed++; }
+            if (page_hash((const void *)(rb(r) + (g_open[k].p << g_shift))) != g_open[k].h) { stamp_page(r, g_open[k].p); watch_signal(r, g_open[k].p, 0); changed++; }
     }
     if (g_nopen) atomic_fetch_add(&g_prot_done, 1);
     atomic_fetch_add(&g_open_changed, changed);
@@ -754,24 +756,36 @@ void nvn_dirty_protect_shadow(const void *addr, size_t len) { protect_span(addr,
 uint64_t nvn_dirty_shadow_writes(void) { return atomic_load(&g_shadow_writes); }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 uint64_t nvn_dirty_span_gen(const void *span) { return span ? atomic_load(&((const range_t *)span)->rgen) + atomic_load(&g_touches) : 0; }
-// A GPU blit does not fault on CPU page protection. Keep the protection in place for the next CPU write.
+// A GPU blit does not fault on CPU page protection. Keep the protection and watch bits in place for later writes.
 void nvn_dirty_gpu_written(uintptr_t addr, size_t len) {
     if (!len) return;
+    uintptr_t end_a = len > UINTPTR_MAX - addr ? UINTPTR_MAX : addr + len;
     pthread_mutex_lock(&g_slot_mu);
     for (int i = 0, n = atomic_load(&g_nr); i < n; i++) {
         range_t *r = rg(i);
         if (!live_at(i)) continue;
         uintptr_t base = rb(r), end = re(r);
-        uintptr_t lo = addr > base ? addr : base, hi = addr + len < end ? addr + len : end;
+        uintptr_t lo = addr > base ? addr : base, hi = end_a < end ? end_a : end;
         if (hi <= lo) continue;
         for (uintptr_t p = (lo - base) >> g_shift; p <= (hi - 1 - base) >> g_shift; p++) {
-            // A writable page has no clean reader. A CPU writer that has taken a protected page
-            // already publishes its stamp. Serialize with it so the generation cannot move back.
-            uint8_t state = PG_PROT;
-            if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
+            // Serialize with any in-flight unprotect (PG_BUSY) so the generation cannot move back.
+            // Keep PG_PROT and its WATCH_SPARSE / WATCH_SHADOW bits intact for later CPU or GPU writes
+            // on the same host page, and also stamp PG_NONE pages so readers stamped while writable see it.
+            for (;;) {
+                uint8_t state = PG_PROT;
+                if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
+                    stamp_page(r, p);
+                    watch_signal(r, p, 0);
+                    atomic_store(&r->state[p], PG_PROT);
+                    break;
+                }
+                if (state == PG_BUSY) {
+                    if (busy_wait(r, p)) continue;
+                    break;
+                }
                 stamp_page(r, p);
-                watch_note(r, p);
-                atomic_store(&r->state[p], PG_PROT);
+                watch_signal(r, p, 0);
+                break;
             }
         }
     }

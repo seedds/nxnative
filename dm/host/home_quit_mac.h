@@ -68,6 +68,7 @@ static NSView *hq_action(NSString *symbol, NSString *fallback, NSString *label, 
 - (void)mouseUp:(NSEvent *)e { (void)e; }
 - (void)rightMouseDown:(NSEvent *)e { (void)e; }
 - (void)otherMouseDown:(NSEvent *)e { (void)e; }
+- (void)magnifyWithEvent:(NSEvent *)e { (void)e; }
 @end
 
 // The prompt over the whole view: a dim scrim, and in its middle the card with the title, the note and the two actions (A quits, B cancels).

@@ -10,7 +10,7 @@ Switch update 1.1 (`v65536`), Unity 2017.2.1p3 IL2CPP with FMOD, Nintendo SDK 4.
 
 ## Found on this game
 
-- [Pinching with the Mac mouse](../../../docs/reference/services.md#pinching-with-the-mac-mouse).
+- [Pinching with the Mac mouse](../../../docs/reference/services.md#pinching-with-the-mac-mouse), and with a two-finger trackpad pinch: on a MacBook trackpad the right-drag could not be done.
 
 ## Mac testing
 
@@ -18,10 +18,12 @@ On Apple M6, macOS 27.3 (26C62), Xcode 27.3 (27C47), the development host starte
 
 The test opened the round box, collected and wore the eyepiece, and read the riddle. At **PINCH to Zoom Out**, right-drag from the edge toward the centre. Synthetic AppKit events exercised the game view's left and right mouse handlers. The pinch returned to the safe and advanced the tutorial.
 
+On an Apple M1 Pro MacBook, macOS 27.2 (26B123), Xcode 27.2 (27B52), a Mac app built with the trackpad pinch (the PR author's run): at **PINCH to Zoom Out**, a two-finger trackpad pinch zoomed out and play went on past the step. The right-drag could not be done on that trackpad. Frame times and later puzzles were not recorded.
+
 The host averaged **59.5 fps** over tutorial frames 2,401–10,400 with the Metal HUD and screenshots enabled. Median frame time was 16.67 ms and p95 was 17.00 ms. The longest frame (114 ms) coincided with a screenshot and a slow display-link callback. Resident memory stayed between 1,304 and 1,317 MB in the tutorial samples. The run had no red diagnostics or missing shaders.
 
 The first launch captured non-silent stereo audio. The first 2,000 device callbacks included 2.82 seconds of zero padding. Later intervals were clean, including all 36,000 reported callbacks on the tutorial repeat without PCM capture. The initial underrun's cause is unknown.
 
 ## Open
 
-Later puzzles, save reload, physical mouse and Joy-Con input, and iOS remain untested. No standalone Mac app or IPA was built.
+Later puzzles, save reload, physical mouse and Joy-Con input, and iOS remain untested. A pinch outward (zoom in) on the trackpad and a Magic Trackpad were not tried. No IPA was built.

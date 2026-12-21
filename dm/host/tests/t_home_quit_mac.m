@@ -34,6 +34,7 @@ static NSImageView *first_image(NSView *v) {
 - (void)mouseDown:(NSEvent *)e { (void)e; clicks++; }
 - (void)mouseDragged:(NSEvent *)e { (void)e; clicks++; }
 - (void)mouseUp:(NSEvent *)e { (void)e; clicks++; }
+- (void)magnifyWithEvent:(NSEvent *)e { (void)e; clicks++; }
 @end
 
 static void capture(NSView *overlay, NSSize size, const char *dir, const char *name) {
@@ -99,8 +100,9 @@ int main(void) {
             NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(10, 10) modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:1];
             CHECK(e != nil, "a mouse event is made"); if (!e) break;
             [hit mouseDown:e]; [hit mouseDragged:e]; [hit mouseUp:e];
+            [hit magnifyWithEvent:e];
         }
-        CHECK(game->clicks == 0, "a click on the prompt does not reach the game's view");
+        CHECK(game->clicks == 0, "a click or pinch on the prompt does not reach the game's view");
 
         CAShapeLayer *ring = nil;
         NSView *h = hq_hold_view(small, @"Keep holding to quit", &ring);

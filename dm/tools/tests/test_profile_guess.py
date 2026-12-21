@@ -714,6 +714,7 @@ class DecoderSources(unittest.TestCase):
         ue3 = Ue3OodlePackages.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=False)
         dcx_krak = b'DCX\0' + bytes(0x24) + b'KRAK' + bytes(0x20)
         dcx_dflt = b'DCX\0' + bytes(0x24) + b'DFLT' + bytes(0x20)
+        oodle_zip = struct.pack('<4sHHHHHIIIHH', b'PK\x03\x04', 10, 0, 15, 0, 0, 0, 4, 8, 5, 0) + b'a.ext' + b'\x8c\x0a\x00\x00'
         cases = (
             ('trinity', {'arc/data.trpfs': b'ONEPACK\0' + bytes(16)}, 'oodle_packs', 'Trinity pack'),
             ('pkz-oodle', {'data/a.pkz': self._pkz(b'OodleKraken\0')}, 'oodle_packs', 'PlatinumGames PKZ'),
@@ -722,6 +723,7 @@ class DecoderSources(unittest.TestCase):
             ('frostbite', {'Data/layout.toc': bytes.fromhex('00d1ce01') + bytes(16)}, 'oodle_packs', 'Frostbite'),
             ('drp-oodle', {'data/a.drp': b'YS\x0e\x7f' + bytes(16)}, 'oodle_packs', 'Bandai Namco DRP'),
             ('dcx-oodle', {'shader/allshader.shaderbdlebnd.dcx': dcx_krak}, 'oodle_packs', 'FromSoftware DCX'),
+            ('oodle-zip', {'engine/shaders.pak': oodle_zip}, 'oodle_packs', 'Oodle-compressed ZIP'),
             ('ue-v4-legacy', {'Paks/game.pak': self._ue_v4_pak()}, 'ue_legacy', 'Unreal pak'),
         )
         for label, files, key, snippet in cases:

@@ -111,6 +111,53 @@ class BackslashZip(unittest.TestCase):
         d[30:37] = b'a\\c.txt'
         with zipfile.ZipFile(io.BytesIO(bytes(d))) as z, self.assertRaises(SystemExit): ss.zip_member(z, 'a/b.txt', False)
 
+    def test_case_insensitive_local_header_name(self):
+        d = bytearray(backslash_zip([('Objects/a/b.cgf', b'hello')], zipfile.ZIP_STORED))
+        d[30:45] = b'objects\\a\\b.cgf'
+        with zipfile.ZipFile(io.BytesIO(bytes(d))) as z:
+            self.assertEqual(ss.zip_member(z, 'Objects/a/b.cgf', False), b'hello')
+
+    def test_oodle_zip_version_64_method_15_and_empty_placeholder(self):
+        # Build a standard stored zip, then rewrite entry 0 to extract_version 64 + method 15 (Oodle) and entry 1 to an empty method-15 placeholder.
+        payload = b'CryEngine shader metadata payload'
+        fake_oodle = b'\x8c\x0aFAKEOODLE'
+        d = bytearray(backslash_zip([('Shaders/a.ext', fake_oodle), ('empty.txt', b''), ('plain.dat', b'raw')], zipfile.ZIP_STORED))
+        with zipfile.ZipFile(io.BytesIO(bytes(d))) as z:
+            infos = z.infolist()
+            cd = z.start_dir
+        # Patch local headers: entry 0 method=15, entry 1 method=15
+        struct.pack_into('<H', d, infos[0].header_offset + 8, 15)
+        struct.pack_into('<I', d, infos[0].header_offset + 14, zlib.crc32(payload) & 0xffffffff)
+        struct.pack_into('<I', d, infos[0].header_offset + 22, len(payload))
+        struct.pack_into('<H', d, infos[1].header_offset + 8, 15)
+        # Patch central directory entries: walk 3 entries from cd
+        off = cd
+        for idx, (vext, method, crc, usz) in enumerate([
+            (64, 15, zlib.crc32(payload) & 0xffffffff, len(payload)),
+            (64, 15, 0, 0),
+            (10, 0, zlib.crc32(b'raw') & 0xffffffff, 3),
+        ]):
+            assert d[off:off + 4] == b'PK\x01\x02'
+            struct.pack_into('<H', d, off + 6, vext)
+            struct.pack_into('<H', d, off + 10, method)
+            struct.pack_into('<I', d, off + 16, crc)
+            struct.pack_into('<I', d, off + 24, usz)
+            nlen, xlen, clen = struct.unpack_from('<HHH', d, off + 28)
+            off += 46 + nlen + xlen + clen
+        raw = bytes(d)
+        with self.assertRaises(NotImplementedError):
+            zipfile.ZipFile(io.BytesIO(raw))
+        with ss.open_zip(io.BytesIO(raw)) as z, patch.object(ss, 'oodle', return_value=payload) as mock_oodle:
+            self.assertEqual(ss.zip_member(z, 'Shaders/a.ext', False), payload)
+            mock_oodle.assert_called_once_with(fake_oodle, len(payload))
+            self.assertEqual(ss.zip_member(z, 'empty.txt', False), b'')
+            self.assertEqual(ss.zip_member(z, 'plain.dat', False), b'raw')
+        # Version 6.5 remains rejected.
+        d65 = bytearray(raw)
+        struct.pack_into('<H', d65, cd + 6, 65)
+        with self.assertRaises(NotImplementedError):
+            ss.open_zip(io.BytesIO(bytes(d65)))
+
     def test_oversized_deflate_for_zero_byte_entry_is_red(self):
         # Claiming file_size=0 in the central directory while the deflate stream expands to more bytes must fail bounded, not decompress unbounded.
         d = bytearray(backslash_zip([('a/b.txt', b'ABCDEFGH' * 4)], zipfile.ZIP_DEFLATED))

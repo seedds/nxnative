@@ -2388,9 +2388,10 @@ def viper_zip_member(z, info):
     return bytes(out)
 
 def local_zip_member(z, info):
-    """A member whose local header spells its name with backslashes where the central directory has slashes (CryEngine's .pak files in Crysis 2 and 3 Remastered:
-    'config\\CVarGroups\\sys_spec_Full.cfg' against 'config/CVarGroups/sys_spec_Full.cfg'), which zipfile refuses as a name mismatch: read from the local header
-    with the same checks zipfile makes otherwise (the names equal once the separators are, stored or Deflate, the size and the CRC)"""
+    """A member whose local header spells its name with backslashes or different case where the central directory has slashes (CryEngine's .pak files in Crysis 2 and 3 Remastered:
+    'config\\CVarGroups\\sys_spec_Full.cfg' against 'config/CVarGroups/sys_spec_Full.cfg'), which zipfile refuses as a name mismatch, or an Oodle-compressed member
+    (method 15, Kingdom Come: Deliverance): read from the local header with the same checks zipfile makes otherwise (the names equal once separators and case are normalized,
+    stored, Deflate or Oodle, the size and the CRC)"""
     if info.flag_bits & 1: red(f'{info.filename}: encrypted member')
     z.fp.seek(info.header_offset); h = z.fp.read(30)
     if len(h) < 30 or h[:4] != ZIP: red(f'{z.filename or "zip"}/{info.filename}: no local header at {info.header_offset:#x}')
@@ -2401,26 +2402,102 @@ def local_zip_member(z, info):
     if len(local) != nlen: red(f'{info.filename}: truncated local header name')
     try: local_name = local.decode('utf-8' if flags & 0x800 else (getattr(z, 'metadata_encoding', None) or 'cp437'))
     except UnicodeDecodeError: red(f'{info.filename}: undecodable local header name {local!r}')
-    if local_name.replace('\\', '/') != info.orig_filename.replace('\\', '/'):
+    if local_name.replace('\\', '/').lower() != info.orig_filename.replace('\\', '/').lower():
         red(f'{info.filename}: the local header names {local!r}')
     z.fp.seek(info.header_offset + 30 + nlen + xlen); d = z.fp.read(info.compress_size)
-    # CryEngine also marks empty placeholders as Deflate without storing a stream.
-    if info.compress_type == 8 and info.compress_size == info.file_size == 0: out = b''
+    # CryEngine also marks empty placeholders as Deflate or Oodle without storing a stream.
+    if info.compress_type in (8, 15) and info.compress_size == info.file_size == 0: out = b''
     elif info.compress_type == 0: out = d[:info.file_size]
     elif info.compress_type == 8:
         dec = zlib.decompressobj(-15)
         try: out = dec.decompress(d, info.file_size + 1)
         except zlib.error as e: red(f'{info.filename}: invalid Deflate stream ({e})')
         if not dec.eof: red(f'{info.filename}: incomplete or oversized Deflate stream')
-    else: red(f'{info.filename}: compression method {info.compress_type}, not stored or Deflate')
+    elif info.compress_type == 15:
+        out = oodle(d, info.file_size)
+    else: red(f'{info.filename}: compression method {info.compress_type}, not stored, Deflate or Oodle')
     if len(out) != info.file_size or zlib.crc32(out) & 0xFFFFFFFF != info.CRC: red(f'{info.filename}: {len(out)} of {info.file_size} bytes, or a CRC mismatch, from the local header')
     return out
 
+class _OodleZip:
+    """Minimal central-directory reader for ZIP archives that Python's zipfile rejects for extract_version 6.4 (Saber's Oodle-compressed CryEngine .pak files, method 15)."""
+    def __init__(self, fp, infos):
+        self.fp = fp
+        self.filename = getattr(fp, 'name', None)
+        self.metadata_encoding = None
+        self._infos = infos
+        self._by_name = {i.filename: i for i in infos}
+    def infolist(self): return self._infos
+    def getinfo(self, name): return self._by_name[name]
+    def read(self, name): return local_zip_member(self, self.getinfo(name) if isinstance(name, str) else name)
+    def open(self, name):
+        import io
+        return io.BytesIO(self.read(name))
+    def __enter__(self): return self
+    def __exit__(self, *_): pass
+
+def _parse_oodle_zip(source):
+    import zipfile
+    source.seek(0, 2); sz = source.tell()
+    tail_sz = min(sz, 65557)
+    source.seek(sz - tail_sz); tail = source.read(tail_sz)
+    eocd = tail.rfind(b'PK\x05\x06')
+    if eocd < 0 or eocd + 22 > len(tail): raise zipfile.BadZipFile('missing ZIP end-of-central-directory')
+    _, _, _, n_tot, cd_sz, cd_off = struct.unpack_from('<HHHHII', tail, eocd + 4)
+    if n_tot == 0xffff or cd_sz == 0xffffffff or cd_off == 0xffffffff:
+        loc = eocd - 20
+        if loc < 0 or tail[loc:loc + 4] != b'PK\x06\x07': raise zipfile.BadZipFile('missing ZIP64 locator')
+        z64_off, = struct.unpack_from('<Q', tail, loc + 8)
+        source.seek(z64_off); z64 = source.read(56)
+        if len(z64) < 56 or z64[:4] != b'PK\x06\x06': raise zipfile.BadZipFile('missing ZIP64 end-of-central-directory')
+        _, _, _, n_tot, cd_sz, cd_off = struct.unpack_from('<QQQQQQ', z64, 16)
+    if cd_off + cd_sz > sz: raise zipfile.BadZipFile('central directory runs past end of file')
+    source.seek(cd_off); cd = source.read(cd_sz)
+    infos, off = [], 0
+    for _ in range(n_tot):
+        if off + 46 > len(cd) or cd[off:off + 4] != b'PK\x01\x02': raise zipfile.BadZipFile('truncated central directory entry')
+        _, vext, flags, method, _, _, crc, csz, usz, nlen, xlen, clen, _, _, _, lhoff = struct.unpack_from('<HHHHHHIIIHHHHHII', cd, off + 4)
+        if vext > 64: raise NotImplementedError(f'zip file version {vext / 10:.1f}')
+        if off + 46 + nlen + xlen + clen > len(cd): raise zipfile.BadZipFile('truncated central directory entry')
+        raw_name = cd[off + 46:off + 46 + nlen]
+        extra = cd[off + 46 + nlen:off + 46 + nlen + xlen]
+        off += 46 + nlen + xlen + clen
+        if 0xffffffff in (csz, usz, lhoff):
+            eo = 0
+            while eo + 4 <= len(extra):
+                eid, esz = struct.unpack_from('<HH', extra, eo); eo += 4
+                if eid == 0x0001:
+                    vals = extra[eo:eo + esz]; vo = 0
+                    if usz == 0xffffffff and vo + 8 <= len(vals): usz, = struct.unpack_from('<Q', vals, vo); vo += 8
+                    if csz == 0xffffffff and vo + 8 <= len(vals): csz, = struct.unpack_from('<Q', vals, vo); vo += 8
+                    if lhoff == 0xffffffff and vo + 8 <= len(vals): lhoff, = struct.unpack_from('<Q', vals, vo); vo += 8
+                    break
+                eo += esz
+        name = raw_name.decode('utf-8' if flags & 0x800 else 'cp437')
+        info = zipfile.ZipInfo(name)
+        info.orig_filename = name
+        info.flag_bits = flags
+        info.compress_type = method
+        info.CRC = crc
+        info.compress_size = csz
+        info.file_size = usz
+        info.header_offset = lhoff
+        infos.append(info)
+    return _OodleZip(source, infos)
+
+def open_zip(source):
+    import zipfile
+    try: return zipfile.ZipFile(source)
+    except NotImplementedError as e:
+        if 'zip file version 6.4' not in str(e): raise
+        return _parse_oodle_zip(source)
+
 def zip_member(z, name, viper):
-    """Standard ZIP reads use the member's original size and verify its CRC, including Saber's stored members with alignment padding."""
+    """Standard ZIP reads use the member's original size and verify its CRC, including Saber's stored members with alignment padding and Oodle method-15 members."""
     import zipfile
     info = z.getinfo(name)
     if viper and info.compress_type == 0 and info.compress_size != info.file_size: return viper_zip_member(z, info)
+    if isinstance(z, _OodleZip) or info.compress_type == 15: return local_zip_member(z, info)
     try: return z.read(info)
     except zipfile.BadZipFile as e:
         if 'File name in directory' not in str(e): raise
@@ -2576,7 +2653,7 @@ def zip_jobs(files, parts=64):
         with open(p, 'rb') as f: h = f.read(4)
         if h not in (ZIP, VZIP, OCTANE_ZIP): continue   # VZIP: Star Fox's data.zip; OCTANE_ZIP: Avalanche Octane's indexed zips
         try:
-            with open(p, 'rb') as source, zipfile.ZipFile(source) as z:
+            with open(p, 'rb') as source, open_zip(source) as z:
                 infos = [i for i in z.infolist() if not i.is_dir()]
                 if h == OCTANE_ZIP:
                     claimed.add(p)
@@ -2604,8 +2681,7 @@ def zip_jobs(files, parts=64):
 def zip_shaders(path, rel, names, out):
     """A range of zip members (zip_jobs), each inflated and scanned like a loose file: scan_blob, then whole GLSLC outputs (Portal's .nvsb files: a 0x60-byte 'NVSB' header, then one
     GLSLC output of a vertex and a pixel shader)"""
-    import zipfile
-    with open(path, 'rb') as source, zipfile.ZipFile(source) as z:
+    with open(path, 'rb') as source, open_zip(source) as z:
         source.seek(0)
         viper = source.read(4) == VZIP
         for nm in names:

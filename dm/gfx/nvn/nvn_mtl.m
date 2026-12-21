@@ -1130,8 +1130,11 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
     // After the entry is in: a feedback handler stores g_done before it drains, so either its drain finds the entry or this load sees its fence
     if (fence <= atomic_load(&g_done)) defer_kick();
 }
-static void defer_obj_release(id obj) { defer_obj_at(obj, 0, g_fence + 1); }
-static void defer_obj_unref(id obj) { defer_obj_at(obj, 1, g_fence + 1); }
+static _Thread_local int t_defer_in;
+static _Thread_local uint64_t t_defer_fence;
+// Nested retirements from a deferred wrapper's -dealloc (e.g. NvPkg, NvSparseTbuf) inherit the wrapper's already-completed fence instead of re-deferring behind g_fence + 1.
+static void defer_obj_release(id obj) { defer_obj_at(obj, 0, t_defer_in ? t_defer_fence : g_fence + 1); }
+static void defer_obj_unref(id obj) { defer_obj_at(obj, 1, t_defer_in ? t_defer_fence : g_fence + 1); }
 // Its own autorelease pool: mtl_sub_begin drains before it pushes the submission's pool, on the guest submit thread, whose implicit pool is never drained. The weak-table lookups and the residency-set removal
 // autorelease the retired object, so whatever that thread drained (instead of the completion handler, which wins the race only when the CPU is idle) stayed alive for good: in Metroid Dread every
 // re-upload of its map mask kept the old texture and its 32 MB upload staging block, and GPU memory grew by several GB within minutes under CPU load.
@@ -1176,7 +1179,11 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
             pthread_mutex_unlock(&g_res_mu);
             if (registered) res_remove((id<MTLResource>)obj);
         }
+        int prev_in = t_defer_in; uint64_t prev_f = t_defer_fence;
+        t_defer_in = 1; t_defer_fence = d->fence;
         d->object = nil;
+        obj = nil;   // drop the strong local inside the scope so ARC runs -dealloc while t_defer_in is set
+        t_defer_in = prev_in; t_defer_fence = prev_f;
     }
 } if (draining) { pthread_mutex_lock(&g_deferred_mu); if (!--g_deferred_draining) pthread_cond_broadcast(&g_deferred_cv); pthread_mutex_unlock(&g_deferred_mu); } return back; }
 // Drain every entry ready up to g_done and wait for any concurrent defer_drain() (a feedback handler or defer_kick()) to finish releasing the entries it took. Caller holds no locks.
@@ -1225,7 +1232,11 @@ static void defer_drain_buffers(CFSetRef bufs) { @autoreleasepool {
     for (NvDeferredRelease *d in ready) {
         id obj = d->object;
         if (!d->keep_resident && [obj conformsToProtocol:@protocol(MTLResource)]) res_remove((id<MTLResource>)obj);
+        int prev_in = t_defer_in; uint64_t prev_f = t_defer_fence;
+        t_defer_in = 1; t_defer_fence = atomic_load(&g_done);
         d->object = nil;
+        obj = nil;
+        t_defer_in = prev_in; t_defer_fence = prev_f;
     }
 } }
 // A drain off the submit thread for entries whose fence had passed when they were queued. Between submissions no feedback handler comes: Ocarina of Time out of focus waits in
@@ -6102,8 +6113,9 @@ static void ua_drop_pool(const void *pool);
 static void ua_upgrade(id<MTLTexture> old_base, id<MTLTexture> new_base);
 static void ua_note_write(const tex_t *t, id<MTLTexture> mt, int is_clear, int zero_clear);
 static void ua_note_cpu_write(const tex_t *t, id<MTLTexture> mt);
+static void pkg_mark_retired_locked(id o);
 // The serial tables, the sharing table, the change generation and retirement's eligibility are nvn_owner.m's (nvn_owner.h). What it asks of the replay layer:
-void own_hook_drop(id o, int keep_resident) { if (keep_resident) defer_obj_unref(o); else defer_obj_release(o); }   // released once the submission in flight completes
+void own_hook_drop(id o, int keep_resident) { if (!keep_resident) pkg_mark_retired_locked(o); if (keep_resident) defer_obj_unref(o); else defer_obj_release(o); }   // released once the submission in flight completes
 uint64_t own_hook_submission(void) { return g_fence + 1; }
 uint64_t own_hook_frame(void) { return atomic_load(&g_cur_frame); }
 void mtl_tex_init(const tex_t *t) {
@@ -6151,7 +6163,7 @@ int mtl_tex_init_gl(tex_t *t, uint32_t name) {
 typedef struct vc_set vc_set;
 static void vc_set_free(void *p);
 @class NvWtAlias;
-@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t sp_untracked; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
+@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t sp_untracked, retired; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
 // sparse: in a sparse virtual pool, read through its page table (hle_nvn.c nvn_sparse_*), vgen the page table's generation at the upload and vseen at the last look; view: what it is bound as (sparse_view)
 // ps: its placement sparse texture (NvSparse, sparse_make), which tex is: mapped and uploaded tile by tile (sparse_sync)
 // edge: the uploaded bytes of the storage's first and last host pages where other data shares them (pkg_edges_take); in eb from the first GPU store into its storage on (pkg_edges_gpu),
@@ -6175,6 +6187,9 @@ static void pkg_edge_heap_sub(size_t n) {
 @implementation NvPkg
 - (void)dealloc { vc_set_free(tex_views); vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); free(edge[i]); } } free(ph); free(wt_t); }
 @end
+static void pkg_mark_retired_locked(id o) {
+    if ([o isKindOfClass:[NvPkg class]] && !own_holds_locked((__bridge const void *)o)) ((NvPkg *)o)->retired = 1;
+}
 // Uploaded backing changes on the replay thread. Drop the old views before publishing a replacement.
 static void pkg_replace_texture(NvPkg *pk, id<MTLTexture> texture) {
     if (pk->tex == texture) return;
@@ -6306,7 +6321,7 @@ static NvPkg *pkg_shared(const tex_t *t) {
     if (pm) {
         alias_key k = tex_alias_key(t);
         NvPkgRef *r = hm_get_id(pm, &k);
-        if (r) { pk = r->pkg; if (!pk) hm_del_id(pm, &k); }   // a dead entry reads as a missing one
+        if (r) { pk = r->pkg; if (!pk || pk->retired) { pk = nil; hm_del_id(pm, &k); } }   // a dead or retired entry reads as a missing one
     }
     pthread_mutex_unlock(&g_smu);
     return pk;

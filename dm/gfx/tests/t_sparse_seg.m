@@ -356,7 +356,7 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); finish();
         CHECK("idle sparse NvPkgs (full and sparse_view) are evicted on trim",
               g_evict_n == ev0 + 2 && tex_get(txf->serial) == nil && tex_get(txv->serial) == nil && g_treg[510].evicted && g_treg[511].evicted);
-        mtl_sub_begin(); finish(); mtl_drain();
+        mtl_drain(); defer_drain_wait(); res_commit();
         @autoreleasepool {
             id<MTLTexture> cf = texf_w, cv = texv_w;
             pthread_mutex_lock(&g_res_mu);
@@ -416,7 +416,7 @@ int main(void) { @autoreleasepool {
         m0 = m1 = mo = nil;
         // Unmap seg0: rt0 (finalized) and rt1 (live) must leave g_alias and residency, gws cleared, rt_other untouched
         CHECK("unmap seg0", map_req1(&virt, NULL, 0, 0, SEG));
-        mtl_sub_begin(); finish(); mtl_drain();
+        mtl_sub_begin(); finish(); mtl_drain(); defer_drain_wait(); res_commit();
         CHECK("unmapping seg0 evicts finalized rt0 and live rt1 from g_alias and clears gws",
               own_alias_peek(&(alias_key){.pool = (uint64_t)(uintptr_t)&virt, .off = 0, .d = t0->d}) == nil &&
               own_alias_peek(&(alias_key){.pool = (uint64_t)(uintptr_t)&virt, .off = 2 * MB, .d = t1->d}) == nil &&

@@ -1614,8 +1614,9 @@ void dm_camera_touch_clear(void) {
 }
 static void ds2_camera_touch_observe(uint64_t *regs, int param) {
     (void)param;
-    void *state = (void *)(uintptr_t)regs[20];
-    if (!state || !atomic_load_explicit(&g_ds2_camera_pending, memory_order_acquire)) return;
+    uintptr_t state = (uintptr_t)regs[20];
+    if (!state || !dm_guest_as_contains(state + 0xA0) || !dm_guest_as_contains(state + 0xA7) ||
+        !atomic_load_explicit(&g_ds2_camera_pending, memory_order_acquire)) return;
     float dx, dy;
     pthread_mutex_lock(&g_ds2_camera_mu);
     dx = g_ds2_camera_dx; dy = g_ds2_camera_dy;
@@ -1623,8 +1624,9 @@ static void ds2_camera_touch_observe(uint64_t *regs, int param) {
     atomic_store_explicit(&g_ds2_camera_pending, false, memory_order_release);
     pthread_mutex_unlock(&g_ds2_camera_mu);
     if (dx == 0.0f && dy == 0.0f) return;
-    float *angles = (float *)((char *)state + 0xA0);
+    float *angles = (float *)(state + 0xA0);
     if (!isfinite(angles[0]) || !isfinite(angles[1])) return;
+    dm_guest_write_prepare(angles, 2 * sizeof *angles);
     angles[0] += dx * 2.6f;
     angles[1] -= dy * 2.6f;
 }

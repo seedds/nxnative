@@ -76,7 +76,7 @@ def parse_fixup_headers(contents: str) -> dict[str, int]:
     return {
         key: int(value, 16)
         for key, value in re.findall(
-            r"^# ([A-Z_]+)\s+(-?0x[0-9a-fA-F]+)\s*$", contents, re.M
+            r"^# ([A-Z0-9_]+)\s+(-?0x[0-9a-fA-F]+)\s*$", contents, re.M
         )
     }
 
@@ -236,4 +236,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         print(f"extract_ipa_modules: {error}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from error

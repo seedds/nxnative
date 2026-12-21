@@ -286,12 +286,12 @@ static inline int nvn_gmem_v2_compute_heap_span(const nvn_gmem_v2_range_t *range
     return 1;
 }
 
-// Overlay a host-wrapped single-buffer g_heap Mode 1 span onto an existing plan.
-// Fails closed if sparse pools or pools outside the wrap exist.
-static inline int nvn_gmem_v2_apply_m1_wrap(nvn_gmem_v2_plan_t *p, int has_sparse, int outside,
+// Overlay a host-wrapped single-buffer g_heap Mode 1 span onto an existing plan (explicit opt-in DM_NVN_GMEM_V2=2|ab1).
+// Fails closed if sparse pools exist or the span is invalid; non-heap pools (outside > 0) are allowed to match prod-phase2-v2.
+static inline int nvn_gmem_v2_apply_m1_wrap(nvn_gmem_v2_plan_t *p, int has_sparse,
                                             uint64_t wrap_lo, uint64_t wrap_hi,
                                             uint64_t wrap_delta, uint32_t m1_map_idx) {
-    if (!p || has_sparse || outside != 0 || wrap_hi <= wrap_lo || wrap_hi > NVN_GMEM_V2_MAX_VA) return 0;
+    if (!p || has_sparse || wrap_hi <= wrap_lo || wrap_hi > NVN_GMEM_V2_MAX_VA) return 0;
     p->m1_valid = 1;
     p->m1_delta = wrap_delta;
     p->m1_lo = wrap_lo;

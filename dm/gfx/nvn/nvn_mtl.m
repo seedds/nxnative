@@ -26536,11 +26536,6 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
         return 0;
     }
     if (out_span) *out_span = span;
-    if (span.outside > 0) {
-        snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "outside_%d_pools", span.outside);
-        if (!g_gmem_heap_buf && dm_guest_heap_uma_release) dm_guest_heap_uma_release();
-        return 0;
-    }
     if (g_gmem_heap_buf && span.wrap_lo == g_gmem_heap_base && span.wrap_hi == g_gmem_heap_end) {
         return 1;
     }
@@ -26731,7 +26726,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     if (!v2_plan.m1_valid && !has_sparse && !over && v2_nr > 0 && gmem_v2_wants_m1_cfg()) {
         nvn_gmem_v2_heap_span_t hspan;
         if (gmem_v2_heap_wrap(v2_rng, v2_nr, &hspan)) {
-            m1_is_heap = nvn_gmem_v2_apply_m1_wrap(&v2_plan, has_sparse, hspan.outside,
+            m1_is_heap = nvn_gmem_v2_apply_m1_wrap(&v2_plan, has_sparse,
                                                    g_gmem_heap_base, g_gmem_heap_end, g_gmem_heap_delta, 0u);
         }
     }

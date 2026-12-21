@@ -251,10 +251,74 @@ static void test_mode1_m1_hook_gating(void) {
     free(buf);
 }
 
+static void test_m1_heap_wrap_and_clamp(void) {
+    const uint64_t ZB = 0x6600000000000000ull;
+    const uint64_t HEAP_BASE = 0x100000000ull;
+    const uint64_t HEAP_SIZE = 0x40000000ull; // 1 GiB
+    const uint64_t PAGE = 16384ull;
+    const uint64_t MAX_BUF = 0x20000000ull; // 512 MiB
+
+    // Multi-pool ranges inside g_heap with gaps and distinct deltas -> default plan fails Mode 1,
+    // then bounded g_heap wrap enables Mode 1 with single wrap_delta and m1_map_idx == 0.
+    nvn_gmem_v2_range_t multi[] = {
+        { HEAP_BASE + 0x00100000ull, HEAP_BASE + 0x00200000ull, 0x0000001000000000ull, 1 },
+        { HEAP_BASE + 0x01000000ull, HEAP_BASE + 0x01200000ull, 0x0000002000000000ull, 2 },
+    };
+    nvn_gmem_v2_heap_span_t span;
+    assert(nvn_gmem_v2_compute_heap_span(multi, 2, HEAP_BASE, HEAP_SIZE, 0, 0, PAGE, MAX_BUF, &span) == 1);
+    assert(span.covered == 2 && span.outside == 0);
+    assert(span.wrap_lo == HEAP_BASE + 0x00100000ull);
+    assert(span.wrap_hi == HEAP_BASE + 0x01200000ull);
+    assert(span.wrap_size == 0x01100000ull);
+
+    // Monotonic expansion when a later pool appears below prev_lo or above prev_hi
+    nvn_gmem_v2_range_t later[] = {
+        { HEAP_BASE + 0x02000000ull, HEAP_BASE + 0x02100000ull, 0x0000003000000000ull, 3 },
+    };
+    nvn_gmem_v2_heap_span_t span2;
+    assert(nvn_gmem_v2_compute_heap_span(later, 1, HEAP_BASE, HEAP_SIZE, span.wrap_lo, span.wrap_hi, PAGE, MAX_BUF, &span2) == 1);
+    assert(span2.wrap_lo == span.wrap_lo && span2.wrap_hi == HEAP_BASE + 0x02100000ull);
+
+    // Exceeds max_buf_len -> fails cleanly
+    nvn_gmem_v2_heap_span_t span_big;
+    assert(nvn_gmem_v2_compute_heap_span(multi, 2, HEAP_BASE, HEAP_SIZE, 0, 0, PAGE, 0x00800000ull, &span_big) == 0);
+
+    // Overlay wrap onto plan and verify FC=2 lookup works across the wrapped span
+    uint32_t rad_end = DMSH_UMA_HDR_WORD + DMSH_UMA_HDR_WORDS + 512u;
+    nvn_gmem_v2_plan_t plan;
+    nvn_gmem_v2_plan(multi, 2, 0, 0, rad_end, &plan);
+    assert(plan.m1_valid == 0);
+    // Sparse or outside > 0 MUST refuse wrap
+    assert(nvn_gmem_v2_apply_m1_wrap(&plan, 1, 0, span.wrap_lo, span.wrap_hi, 0x0000005000000000ull, 0u) == 0);
+    assert(nvn_gmem_v2_apply_m1_wrap(&plan, 0, 1, span.wrap_lo, span.wrap_hi, 0x0000005000000000ull, 0u) == 0);
+    assert(plan.m1_valid == 0);
+    // Clean wrap succeeds
+    uint64_t wrap_delta = 0x0000005000000000ull;
+    assert(nvn_gmem_v2_apply_m1_wrap(&plan, 0, 0, span.wrap_lo, span.wrap_hi, wrap_delta, 0u) == 1);
+    assert(plan.m1_valid == 1 && (plan.active_flags & NVN_GMEM_V2_FLAG_M1));
+    uint32_t *buf = calloc((size_t)rad_end + plan.total_words, sizeof(uint32_t));
+    assert(buf != NULL);
+    nvn_gmem_v2_fill(&plan, multi, 2, ZB, buf + DMSH_UMA_HDR_WORD, buf + rad_end);
+    lookup_res_t r = sim_fc2_lookup(buf, HEAP_BASE + 0x01000000ull, 16);
+    assert(r.ok && r.host == HEAP_BASE + 0x01000000ull + wrap_delta && r.map_idx == 0u);
+    assert(!sim_fc2_lookup(buf, span.wrap_lo - 4ull, 4).ok);
+    assert(!sim_fc2_lookup(buf, span.wrap_hi, 4).ok);
+    free(buf);
+
+    // Fail-closed FC clamp invariants
+    assert(nvn_gmem_v2_clamp_fc(0, 0, 0, 0) == 0);
+    assert(nvn_gmem_v2_clamp_fc(1, 0, 0, 0) == 1);
+    assert(nvn_gmem_v2_clamp_fc(2, 0, 0, 0) == 1); // m1_valid==0 -> MUST clamp FC=2 to FC=1!
+    assert(nvn_gmem_v2_clamp_fc(2, 1, 0, 1) == 2); // single-pool m1 -> gmem_log stays exact at FC=2
+    assert(nvn_gmem_v2_clamp_fc(2, 1, 1, 0) == 2); // g_heap m1, read-only -> FC=2
+    assert(nvn_gmem_v2_clamp_fc(2, 1, 1, 1) == 1); // g_heap m1 + gmem_log -> MUST clamp to FC=1!
+}
+
 int main(void) {
     test_l1l2_boundaries_and_coalesce();
     test_unmapped_start_lcd_straddle_and_raw_base();
     test_mode1_m1_hook_gating();
+    test_m1_heap_wrap_and_clamp();
     printf("t_gmem_v2: all passed\n");
     return 0;
 }

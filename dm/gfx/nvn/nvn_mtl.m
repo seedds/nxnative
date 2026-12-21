@@ -13161,17 +13161,18 @@ static id<MTLFunction> mtk_nop_fragment(void);
 // dm_bz_fc / dm_rop_fc stay dynamic (DMSH_BLEND_FC_DYNAMIC, reading DMSH_BLEND_BUFFER at run time, matching the offline pair archive).
 enum {
     FN_OFF_BORDER = 1, FN_OFF_BIAS_Z0 = 2, FN_OFF_POOL_MARK = 4, FN_OFF_SPARSE = 8, FN_OFF_SB = 16,
-    FN_OFF_MASK = FN_OFF_BORDER | FN_OFF_BIAS_Z0 | FN_OFF_POOL_MARK | FN_OFF_SPARSE | FN_OFF_SB,
+    FN_OFF_BITS = FN_OFF_BORDER | FN_OFF_BIAS_Z0 | FN_OFF_POOL_MARK | FN_OFF_SPARSE | FN_OFF_SB,
     FN_SPEC_BZ = 32, FN_SPEC_ROP = 64,
     FN_GMEM_V2_SHIFT = 48, FN_GMEM_V2_MASK = 3,   // bits 48..49: DMSH_GMEM_V2_FC (0=radix, 1=unified L1/L2, 2=mode1 m1_hook)
 };
+#define FN_OFF_MASK ((uint64_t)FN_OFF_BITS | ((uint64_t)FN_GMEM_V2_MASK << FN_GMEM_V2_SHIFT))
 static inline uint32_t fn_off_gmem_v2(uint64_t off) { return (uint32_t)((off >> FN_GMEM_V2_SHIFT) & FN_GMEM_V2_MASK); }
 static inline uint64_t fn_off_with_gmem(uint64_t off, uint32_t v2) { return (off & ~((uint64_t)FN_GMEM_V2_MASK << FN_GMEM_V2_SHIFT)) | (((uint64_t)(v2 & FN_GMEM_V2_MASK)) << FN_GMEM_V2_SHIFT); }
-static inline uint64_t fn_off_blend(uint32_t mask, uint32_t bz, uint32_t rop) {
-    return ((uint64_t)mask & FN_OFF_MASK) | FN_SPEC_BZ | FN_SPEC_ROP | ((uint64_t)(bz & 0xffffu) << 8) | ((uint64_t)(rop & 0xffffffu) << 24);
+static inline uint64_t fn_off_blend(uint64_t mask, uint32_t bz, uint32_t rop) {
+    return (mask & FN_OFF_MASK) | FN_SPEC_BZ | FN_SPEC_ROP | ((uint64_t)(bz & 0xffffu) << 8) | ((uint64_t)(rop & 0xffffffu) << 24);
 }
 static inline uint64_t fn_off_canon(uint64_t off) {
-    uint64_t m = (off & FN_OFF_MASK) | (off & ((uint64_t)FN_GMEM_V2_MASK << FN_GMEM_V2_SHIFT));
+    uint64_t m = off & FN_OFF_MASK;
     if (off & FN_SPEC_BZ) m |= FN_SPEC_BZ | (off & (0xffffull << 8));
     if (off & FN_SPEC_ROP) m |= FN_SPEC_ROP | (off & (0xffffffull << 24));
     return m;
@@ -13180,6 +13181,8 @@ static inline uint64_t fn_off_canon(uint64_t off) {
 // Pure atomic config read (never locks or calls gmem_map during draw encoding / pso_key_fill).
 // Encoded config: 0=FC0, 1=FC1, 2=FC2, >=3: sw_mode() encoding with bit 30 indicating target=2 (ab1) vs target=1 (ab).
 static _Atomic int g_gmem_v2_cfg = -1;
+static _Atomic int g_gmem_m1_valid;
+static _Atomic int g_gmem_m1_is_heap;
 static int gmem_v2_cfg_init(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -13201,23 +13204,41 @@ static int gmem_v2_cfg_init(void) {
     });
     return atomic_load_explicit(&g_gmem_v2_cfg, memory_order_acquire);
 }
+static inline int gmem_v2_wants_m1_cfg(void) {
+    int cfg = atomic_load_explicit(&g_gmem_v2_cfg, memory_order_acquire);
+    if (__builtin_expect(cfg < 0, 0)) cfg = gmem_v2_cfg_init();
+    return cfg == 2 || (cfg >= 3 && (cfg & (1 << 30)));
+}
 static inline int gmem_v2_want(void) {
     int cfg = atomic_load_explicit(&g_gmem_v2_cfg, memory_order_acquire);
     if (__builtin_expect(cfg < 0, 0)) cfg = gmem_v2_cfg_init();
-    if (cfg <= 2) return cfg;
-    int tgt = (cfg & (1 << 30)) ? 2 : 1;
-    int sm = cfg & ~(1 << 30);
-    return sw_on(sm) ? tgt : 0;
+    int req = 0;
+    if (cfg <= 2) {
+        req = cfg;
+    } else {
+        int tgt = (cfg & (1 << 30)) ? 2 : 1;
+        int sm = cfg & ~(1 << 30);
+        req = sw_on(sm) ? tgt : 0;
+    }
+    return nvn_gmem_v2_clamp_fc(req, atomic_load_explicit(&g_gmem_m1_valid, memory_order_acquire), 0, 0);
 }
 static inline int gmem_v2_has_raw(NvShader *sh) {
     if (!sh) return 0;
     for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_GMEM) return 1;
     return 0;
 }
+static inline int gmem_v2_has_log(NvShader *sh) {
+    if (!sh) return 0;
+    for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_GMEML) return 1;
+    return 0;
+}
 static inline int gmem_v2_want3(NvShader *a, NvShader *b, NvShader *c) {
     int v = gmem_v2_want();
     if (!v) return 0;
-    return (gmem_v2_has_raw(a) || gmem_v2_has_raw(b) || gmem_v2_has_raw(c)) ? v : 0;
+    if (!gmem_v2_has_raw(a) && !gmem_v2_has_raw(b) && !gmem_v2_has_raw(c)) return 0;
+    int has_log = gmem_v2_has_log(a) || gmem_v2_has_log(b) || gmem_v2_has_log(c);
+    return nvn_gmem_v2_clamp_fc(v, atomic_load_explicit(&g_gmem_m1_valid, memory_order_acquire),
+                                atomic_load_explicit(&g_gmem_m1_is_heap, memory_order_acquire), has_log);
 }
 static inline uint32_t fn_off_bz(uint64_t off) { return (off & FN_SPEC_BZ) ? (uint32_t)((off >> 8) & 0xffffu) : DMSH_BLEND_FC_DYNAMIC; }
 static inline uint32_t fn_off_rop(uint64_t off) { return (off & FN_SPEC_ROP) ? (uint32_t)((off >> 24) & 0xffffffu) : DMSH_BLEND_FC_DYNAMIC; }
@@ -13670,7 +13691,7 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
     if (!set) { set = [FnOffSet new]; objc_setAssociatedObject(fd, &g_fn_off_tag, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     FnOff *o = nil;
     if (!(off & (FN_SPEC_BZ | FN_SPEC_ROP)) && !fn_off_gmem_v2(off)) {
-        o = set->m[off & FN_OFF_MASK]; if (!o) o = set->m[off & FN_OFF_MASK] = [FnOff new];
+        o = set->m[off & FN_OFF_BITS]; if (!o) o = set->m[off & FN_OFF_BITS] = [FnOff new];
     } else {
         if (!set->blend) set->blend = [NSMutableDictionary dictionary];
         NSNumber *kn = @(off);
@@ -26438,6 +26459,146 @@ static uint64_t support_gpu(void) { static uint64_t gpu; if (!gpu) gpu = support
 // pool wraps the guest's own pages, so any pool holding an address gives its GPU address), unused entries starting at ~0. Rebuilt when the pools change; the replaced table goes through
 // deferred release, so submissions encoded with it keep it. Only pools something gave an address in are listed (mtl_pool_addressed), each made resident, as the shader may reach any of them
 static id<MTLBuffer> g_gmem_buf, g_gmem_zero_buf; static uint64_t g_gmem_gen;
+static id<MTLBuffer> g_gmem_heap_buf;
+static uint64_t g_gmem_heap_base, g_gmem_heap_end, g_gmem_heap_delta;
+static uint32_t g_gmem_heap_expansions;
+static int g_gmem_heap_tried;   // 0 untried, 1 wrapped, -1 refused
+static char g_gmem_heap_fail[96];
+extern int dm_guest_heap_uma_claim(uint64_t *base, size_t *size) __attribute__((weak_import));
+extern void dm_guest_heap_uma_release(void) __attribute__((weak_import));
+// Strictly opt-in bounded g_heap Mode 1 wrap (only called when DM_NVN_GMEM_V2=2 or ab1 with >1 pool and !has_sparse).
+// Wraps only the tight page-aligned GPU-mapped span [wrap_lo, wrap_hi) inside g_heap and expands dynamically
+// if later pools appear outside the current wrap, safely retiring the old MTLBuffer via defer_obj_release.
+static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges, nvn_gmem_v2_heap_span_t *out_span) {
+    if (out_span) memset(out_span, 0, sizeof *out_span);
+    if (g_gmem_heap_tried < 0) return 0;
+    if (!g_gmem_heap_buf) {
+        if (!g_dev || !g_dev.hasUnifiedMemory) {
+            g_gmem_heap_tried = -1;
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "no_unified_memory");
+            return 0;
+        }
+        uint64_t memsize = 0; size_t msz = sizeof memsize;
+        if (sysctlbyname("hw.memsize", &memsize, &msz, NULL, 0) || memsize < (16ull << 30)) {
+            g_gmem_heap_tried = -1;
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "ram_%lluMiB_lt_16GiB", (unsigned long long)(memsize >> 20));
+            return 0;
+        }
+        if (!dm_guest_heap_uma_claim) {
+            g_gmem_heap_tried = -1;
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "no_heap_provider");
+            return 0;
+        }
+    }
+    uint64_t heap_base = 0; size_t heap_size = 0;
+    if (!dm_guest_heap_uma_claim(&heap_base, &heap_size) || !heap_base || !heap_size) {
+        if (g_gmem_heap_buf) {
+            defer_obj_release(g_gmem_heap_buf);
+            g_gmem_heap_buf = nil;
+            g_gmem_heap_base = g_gmem_heap_end = g_gmem_heap_delta = 0;
+            g_gmem_heap_tried = -1;
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "heap_lost");
+            MLOG("raw global memory: [gmem_v2] m1=0 expand failed (%s), clamping to FC=1", g_gmem_heap_fail);
+        } else {
+            g_gmem_heap_tried = 0;
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "heap_not_open");
+        }
+        return 0;
+    }
+    uint64_t align = (uint64_t)getpagesize();
+    if (align < NVN_GMEM_V2_L2_BYTES) align = NVN_GMEM_V2_L2_BYTES;
+    nvn_gmem_v2_heap_span_t span;
+    if (!nvn_gmem_v2_compute_heap_span(ranges, n_ranges, heap_base, (uint64_t)heap_size,
+                                       g_gmem_heap_buf ? g_gmem_heap_base : 0,
+                                       g_gmem_heap_buf ? g_gmem_heap_end : 0,
+                                       align, g_dev.maxBufferLength, &span)) {
+        if (!g_gmem_heap_buf && span.fail_reason && !strcmp(span.fail_reason, "no_heap_pools")) {
+            if (dm_guest_heap_uma_release) dm_guest_heap_uma_release();
+            g_gmem_heap_tried = 0;
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "no_heap_pools");
+            return 0;
+        }
+        if (span.fail_reason && !strcmp(span.fail_reason, "exceeds_max_buf")) {
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "wrap_%lluMiB_gt_max_%lluMiB",
+                     (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(g_dev.maxBufferLength >> 20));
+        } else {
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "%s", span.fail_reason ? span.fail_reason : "span_err");
+        }
+        if (g_gmem_heap_buf) {
+            defer_obj_release(g_gmem_heap_buf);
+            g_gmem_heap_buf = nil;
+            g_gmem_heap_base = g_gmem_heap_end = g_gmem_heap_delta = 0;
+            MLOG("raw global memory: [gmem_v2] m1=0 expand failed (%s), clamping to FC=1", g_gmem_heap_fail);
+        } else {
+            if (dm_guest_heap_uma_release) dm_guest_heap_uma_release();
+        }
+        g_gmem_heap_tried = -1;
+        return 0;
+    }
+    if (out_span) *out_span = span;
+    if (span.outside > 0) {
+        snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "outside_%d_pools", span.outside);
+        if (!g_gmem_heap_buf && dm_guest_heap_uma_release) dm_guest_heap_uma_release();
+        return 0;
+    }
+    if (g_gmem_heap_buf && span.wrap_lo == g_gmem_heap_base && span.wrap_hi == g_gmem_heap_end) {
+        return 1;
+    }
+    nvn_dirty_open((void *)(uintptr_t)span.wrap_lo, (size_t)span.wrap_size);
+    int rw_ok = 1;
+    for (vm_address_t r = (vm_address_t)span.wrap_lo; r < (vm_address_t)span.wrap_hi; ) {
+        vm_address_t start = r; vm_size_t len = 0;
+        vm_region_basic_info_data_64_t vi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &start, &len, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&vi, &cnt, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || start > r || len <= r - start ||
+            (vi.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) {
+            rw_ok = 0;
+            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "non_rw_0x%llx_prot=%#x", (unsigned long long)r, (unsigned)vi.protection);
+            break;
+        }
+        r = start + len;
+    }
+    id<MTLBuffer> hb = rw_ok ? [g_dev newBufferWithBytesNoCopy:(void *)(uintptr_t)span.wrap_lo
+                                                        length:(NSUInteger)span.wrap_size
+                                                       options:MTLResourceStorageModeShared
+                                                   deallocator:nil] : nil;
+    nvn_dirty_close();
+    if (!rw_ok || !hb || hb.length != span.wrap_size || (uintptr_t)hb.contents != span.wrap_lo || !hb.gpuAddress) {
+        if (rw_ok) snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "nocopy_rejected_wrap_%lluMiB", (unsigned long long)(span.wrap_size >> 20));
+        if (g_gmem_heap_buf) {
+            defer_obj_release(g_gmem_heap_buf);
+            g_gmem_heap_buf = nil;
+            g_gmem_heap_base = g_gmem_heap_end = g_gmem_heap_delta = 0;
+            MLOG("raw global memory: [gmem_v2] m1=0 expand failed (%s), clamping to FC=1", g_gmem_heap_fail);
+        } else {
+            if (dm_guest_heap_uma_release) dm_guest_heap_uma_release();
+        }
+        g_gmem_heap_tried = -1;
+        return 0;
+    }
+    int expanded = (g_gmem_heap_buf != nil);
+    res_add(hb);
+    if (g_gmem_heap_buf) defer_obj_release(g_gmem_heap_buf);
+    g_gmem_heap_buf = hb;
+    g_gmem_heap_base = span.wrap_lo;
+    g_gmem_heap_end = span.wrap_hi;
+    g_gmem_heap_delta = hb.gpuAddress - span.wrap_lo;
+    g_gmem_heap_tried = 1;
+    if (expanded) {
+        g_gmem_heap_expansions++;
+        MLOG("raw global memory: [gmem_v2] m1=1 expand#%u wrap_mb=%llu (g_heap_mb=%llu) lo=0x%llx hi=0x%llx pools=%d outside=%d",
+             g_gmem_heap_expansions, (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(heap_size >> 20),
+             (unsigned long long)span.wrap_lo, (unsigned long long)span.wrap_hi, span.covered, span.outside);
+    } else {
+        MLOG("raw global memory: [gmem_v2] m1=1 wrap_mb=%llu (g_heap_mb=%llu) lo=0x%llx hi=0x%llx pools=%d outside=%d",
+             (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(heap_size >> 20),
+             (unsigned long long)span.wrap_lo, (unsigned long long)span.wrap_hi, span.covered, span.outside);
+    }
+    return 1;
+}
 static uint32_t gmem_radix_alloc(uint32_t **rad, size_t *len, size_t *cap) {
     if (*len + 512 > *cap) {
         *cap = *cap ? *cap * 2 : 4096;
@@ -26566,6 +26727,14 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     size_t v2_nr = (n > 1) ? nvn_gmem_v2_coalesce(v2_raw, (size_t)(n - 1), v2_rng) : 0;
     nvn_gmem_v2_plan_t v2_plan;
     nvn_gmem_v2_plan(v2_rng, v2_nr, has_sparse, over, (uint32_t)(DMSH_GMEM_RADIX_WORD + rlen), &v2_plan);
+    int m1_is_heap = 0;
+    if (!v2_plan.m1_valid && !has_sparse && !over && v2_nr > 0 && gmem_v2_wants_m1_cfg()) {
+        nvn_gmem_v2_heap_span_t hspan;
+        if (gmem_v2_heap_wrap(v2_rng, v2_nr, &hspan)) {
+            m1_is_heap = nvn_gmem_v2_apply_m1_wrap(&v2_plan, has_sparse, hspan.outside,
+                                                   g_gmem_heap_base, g_gmem_heap_end, g_gmem_heap_delta, 0u);
+        }
+    }
     size_t v2_tail_bytes = v2_plan.total_words * sizeof(uint32_t);
     id<MTLBuffer> b = [g_dev newBufferWithLength:ent_bytes + rlen * sizeof(uint32_t) + v2_tail_bytes options:MTLResourceStorageModeShared];
     memcpy(b.contents, t, ent_bytes);
@@ -26578,7 +26747,9 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     if (commit_res) res_commit();
     if (g_gmem_buf) defer_obj_release(g_gmem_buf);
     g_gmem_buf = b; g_gmem_gen = gen;
-    { static int said; if (!said++) MLOG("raw global memory: pool table of %d ranges (%zu KB radix, %zu KB unified L1/L2, m1=%d, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (rlen * sizeof(uint32_t)) >> 10, v2_tail_bytes >> 10, v2_plan.m1_valid, (unsigned long long)gen); }
+    atomic_store_explicit(&g_gmem_m1_is_heap, m1_is_heap, memory_order_release);
+    atomic_store_explicit(&g_gmem_m1_valid, v2_plan.m1_valid, memory_order_release);
+    { static int said, prev_m1 = -1; if (!said++ || v2_plan.m1_valid != prev_m1) { prev_m1 = v2_plan.m1_valid; MLOG("raw global memory: pool table of %d ranges (%zu KB radix, %zu KB unified L1/L2, m1=%d%s, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (rlen * sizeof(uint32_t)) >> 10, v2_tail_bytes >> 10, v2_plan.m1_valid, m1_is_heap ? " g_heap" : (!v2_plan.m1_valid && gmem_v2_wants_m1_cfg() && g_gmem_heap_fail[0] ? g_gmem_heap_fail : ""), (unsigned long long)gen); } }
     return b;
 }
 // Argument encoding reuses the current table when one exists; gmem_slot_note records the slot (and write log) and gmem_commit_patch rebuilds once at cb_seal before commit.

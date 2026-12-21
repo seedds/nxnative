@@ -3371,6 +3371,11 @@ static void treg_sampled_pkg_notes(int force_full);
 static void pass_split_try(void);
 static uint64_t g_setrt_n;   // render target changes so far (pass_split_try: splits per NVN pass)
 static int g_split_resume;   // the pass was split at this draw: it opens again where the dispatch scan already looked (cs_hoist_try)
+// DM_NVN_RP_HOIST (T-294): 0 off, 1 defer-merge (default), 2 count-only, ab toggles 0/1 with DM_AB
+enum { RD_NONE, RD_PROVED, RD_BINDLESS, RD_UNLISTED, RD_UPDATE_UB, RD_QUERY, RD_WORK, RD_S_READS_M, RD_WAR, RD_P_READS_M, RD_CLEAR_M, RD_LIMITS, RD_OTHER, RD_N };
+static int g_rph_cfg = -1, g_rph_sw, g_rph_replaying;
+static void rph_flush(void);
+static void draw_body(const p_draw *dw, const p_draw_idx *di);
 static void mem_trim(void);
 static void pso_cache_tick(void);
 static uint32_t pso_cache_pressure_trim(int critical);
@@ -32441,6 +32446,524 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
     memcpy(&S, &Ssave, sizeof S); R = Rsave; g_pso_dirty = pso_dirty || moved; g_dss_dirty = dss_dirty || moved; state_restore_caches(); prog_resolve();
     { static int once; if (moved && !once++) MLOG("compute dispatches moved ahead of the render pass they would split (DM_NVN_CS_HOIST): first case pass %llu, %d dispatches", g_stat_pass + 1, moved); }
 }
+// DM_NVN_RP_HOIST (T-294): Dependency-Safe Render-Pass Hoisting & Coalescing.
+// Prover ported from t294/rundefer (00ea91888): proves P_0 S_1 P_1 ... S_k P_k (k >= 1, rt_same(M),
+// S disjoint from M by storage, no S reads M, no S_m writes what P_{<m} reads [WAR], no P reads M,
+// csh_draw_reads listable / no bindless/GS/tess/MDI/TF/image-writes, no UPDATE_UB/copy/dispatch/
+// query/event/fence/clear-M after P_0).
+// Modes: 0 off (default), 1 defer-merge (defers P_0..P_{k-1} draws until P_k, executes S_1..S_k
+// eagerly, opens M once at P_k), 2 count-only, ab toggles 0/1 on DM_AB frame boundary.
+enum { RPH_MAXD = 64, RPH_MAXS = 8, RPH_MAXP = 64, RPH_OPS = 16384, RPH_NT = 256, RPH_NPEND = 128 };
+typedef struct { const uint8_t *op; uint64_t frame; int8_t ltag, stag; } rph_pend;
+typedef struct {
+    const prog_t *prog;
+    p_prim_restart restart;
+    const prog_t *bst[5];
+    blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
+    va_st attr[32]; int nattr; vs_st stream[16]; int nstream;
+    NVNbufferRange vbuf[16];
+    p_bind_buf ubo[2][16], ssbo[2][16]; uint16_t ubo_set[2];
+    uint64_t tex[2][NTEX], samp[2][128], img[2][32];
+    uint32_t st_vmask[2], st_wmask[2], st_ref[2];
+    p_poly_offset po; float vp[16][4]; float dr[2]; uint8_t vp_origin[16]; int has_vp; int depth_clamp; int patch_size; float line_width; uint8_t vp_sw[16][4];
+    float blend_color[4], alpha_ref;
+    p_depth_bounds dbnd;
+    uint8_t push[DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE];
+    int tex_base, samp_base;
+} rph_gfx_state;
+static void rph_gfx_save(rph_gfx_state *g) {
+    g->prog = S.prog; g->restart = S.restart;
+    memcpy(g->bst, S.bst, sizeof g->bst);
+    memcpy(g->blend, S.blend, sizeof g->blend);
+    g->color = S.color; g->chmask = S.chmask; g->ms = S.ms; g->poly = S.poly; g->ds = S.ds;
+    memcpy(g->attr, S.attr, sizeof g->attr); g->nattr = S.nattr;
+    memcpy(g->stream, S.stream, sizeof g->stream); g->nstream = S.nstream;
+    memcpy(g->vbuf, S.vbuf, sizeof g->vbuf);
+    memcpy(g->ubo, S.ubo, sizeof g->ubo);
+    memcpy(g->ssbo, S.ssbo, sizeof g->ssbo);
+    memcpy(g->ubo_set, S.ubo_set, sizeof g->ubo_set);
+    memcpy(g->tex, S.tex, sizeof g->tex);
+    memcpy(g->samp, S.samp, sizeof g->samp);
+    memcpy(g->img, S.img, sizeof g->img);
+    memcpy(g->st_vmask, S.st_vmask, sizeof g->st_vmask);
+    memcpy(g->st_wmask, S.st_wmask, sizeof g->st_wmask);
+    memcpy(g->st_ref, S.st_ref, sizeof g->st_ref);
+    g->po = S.po;
+    memcpy(g->vp, S.vp, sizeof g->vp);
+    memcpy(g->dr, S.dr, sizeof g->dr);
+    memcpy(g->vp_origin, S.vp_origin, sizeof g->vp_origin);
+    g->has_vp = S.has_vp; g->depth_clamp = S.depth_clamp; g->patch_size = S.patch_size; g->line_width = S.line_width;
+    memcpy(g->vp_sw, S.vp_sw, sizeof g->vp_sw);
+    memcpy(g->blend_color, S.blend_color, sizeof g->blend_color);
+    g->alpha_ref = S.alpha_ref; g->dbnd = S.dbnd;
+    memcpy(g->push, S.push[0], sizeof g->push);
+    g->tex_base = S.tex_base; g->samp_base = S.samp_base;
+}
+static void rph_gfx_restore(const rph_gfx_state *g) {
+    S.prog = g->prog; S.restart = g->restart;
+    memcpy(S.bst, g->bst, sizeof g->bst);
+    memcpy(S.blend, g->blend, sizeof g->blend);
+    S.color = g->color; S.chmask = g->chmask; S.ms = g->ms; S.poly = g->poly; S.ds = g->ds;
+    memcpy(S.attr, g->attr, sizeof g->attr); S.nattr = g->nattr;
+    memcpy(S.stream, g->stream, sizeof g->stream); S.nstream = g->nstream;
+    memcpy(S.vbuf, g->vbuf, sizeof g->vbuf);
+    memcpy(S.ubo, g->ubo, sizeof g->ubo);
+    memcpy(S.ssbo, g->ssbo, sizeof g->ssbo);
+    memcpy(S.ubo_set, g->ubo_set, sizeof g->ubo_set);
+    memcpy(S.tex, g->tex, sizeof g->tex);
+    memcpy(S.samp, g->samp, sizeof g->samp);
+    memcpy(S.img, g->img, sizeof g->img);
+    memcpy(S.st_vmask, g->st_vmask, sizeof g->st_vmask);
+    memcpy(S.st_wmask, g->st_wmask, sizeof g->st_wmask);
+    memcpy(S.st_ref, g->st_ref, sizeof g->st_ref);
+    S.po = g->po;
+    memcpy(S.vp, g->vp, sizeof g->vp);
+    memcpy(S.dr, g->dr, sizeof g->dr);
+    memcpy(S.vp_origin, g->vp_origin, sizeof g->vp_origin);
+    S.has_vp = g->has_vp; S.depth_clamp = g->depth_clamp; S.patch_size = g->patch_size; S.line_width = g->line_width;
+    memcpy(S.vp_sw, g->vp_sw, sizeof g->vp_sw);
+    memcpy(S.blend_color, g->blend_color, sizeof g->blend_color);
+    S.alpha_ref = g->alpha_ref; S.dbnd = g->dbnd;
+    memcpy(S.push[0], g->push, sizeof g->push);
+    S.tex_base = g->tex_base; S.samp_base = g->samp_base;
+}
+typedef struct {
+    p_draw dw; p_draw_idx di;
+    int has_dw, has_di;
+    p_scissor sc; int has_sc;
+    rph_gfx_state *S_copy;
+    int pso_dirty, dss_dirty;
+} rph_snap;
+static rph_gfx_state *g_rph_spool[RPH_MAXD];
+static rph_gfx_state g_rph_Spk;
+static struct {
+    int active;
+    p_set_rt M;
+    tex_t ctex[8], dtex;
+    int has_init_clear;
+    uint8_t clear_c[8]; MTLClearColor cc[8]; uint64_t clear_c_bar[8];
+    uint8_t clear_d, clear_s; double cd; uint32_t cs;
+    uint8_t dup_prefer;
+    const uint8_t *end_op;
+    uint64_t frame;
+    int nsnap;
+    int merges_k;
+    uint64_t att_bytes;
+    rph_snap snap[RPH_MAXD];
+} g_rph;
+static rph_pend g_rph_pend[RPH_NPEND]; static int g_rph_np;
+static uint64_t g_rph_runs, g_rph_merges, g_rph_draws_def, g_rph_bytes_saved;
+static uint64_t g_rph_found, g_rph_proved, g_rph_scans, g_rph_slimit, g_rph_bnd[RD_N], g_rph_ins[RD_N];
+static uint64_t g_rph_f0 = UINT64_MAX;
+
+static void rph_cfg_init(void) {
+    if (g_rph_cfg >= 0) return;
+    const char *e = getenv("DM_NVN_RP_HOIST");
+    if (e && !strcmp(e, "0")) { g_rph_cfg = 0; return; }
+    if (!e) {
+        g_rph_cfg = 1;
+        return;
+    }
+    if (!strcmp(e, "2")) {
+        g_rph_cfg = 2;
+        MLOG("DM_NVN_RP_HOIST=2: count-only render-pass hoisting prover active");
+        return;
+    }
+    if (!strncmp(e, "ab", 2)) {
+        g_rph_sw = sw_mode("DM_NVN_RP_HOIST", 0);
+        g_rph_cfg = g_rph_sw >= 2 ? 3 : 0;
+        if (g_rph_cfg == 3) MLOG("DM_NVN_RP_HOIST=%s: alternating defer-merge 0/1 with DM_AB", e);
+        return;
+    }
+    if (!strcmp(e, "1") || atoi(e)) {
+        g_rph_cfg = 1;
+        MLOG("DM_NVN_RP_HOIST=1: dependency-safe render-pass hoisting & coalescing active");
+        return;
+    }
+    g_rph_cfg = 0;
+}
+static inline int rph_mode(void) {
+    if (__builtin_expect(g_rph_cfg < 0, 0)) rph_cfg_init();
+    if (g_rph_cfg == 3) return sw_on(g_rph_sw) ? 1 : 0;
+    return g_rph_cfg;
+}
+static int rund_rt_empty(const p_set_rt *r) {
+    if (r->depth) return 0;
+    for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) return 0;
+    return 1;
+}
+static int rund_rt_overlap(const p_set_rt *a, const p_set_rt *b) {
+    for (int i = 0; i < 9; i++) {
+        const tex_t *x = i == 8 ? a->depth : i < a->n ? a->color[i] : NULL;
+        if (!x) continue;
+        for (int j = 0; j < 9; j++) {
+            const tex_t *y = j == 8 ? b->depth : j < b->n ? b->color[j] : NULL;
+            if (y && tex_storage_overlap(x, y)) return 1;
+        }
+    }
+    return 0;
+}
+static uint64_t rph_rt_bytes(const p_set_rt *r) {
+    uint64_t total = 0;
+    for (int i = 0; i < r->n && i < 8; i++) if (r->color[i]) total += r->color[i]->L.size;
+    if (r->depth) total += r->depth->L.size;
+    return total;
+}
+static int rund_reads_hit(const p_set_rt *T, const csh_rng *r, int nr, const tex_t *tx, int ntx) {
+    for (int i = 0; i < 9; i++) {
+        const tex_t *t = i == 8 ? T->depth : i < T->n ? T->color[i] : NULL;
+        if (!t) continue;
+        for (int k = 0; k < ntx; k++) if (tex_storage_overlap(&tx[k], t)) return 1;
+        if (t->mem) {
+            csh_rng s[1]; int ns = 0;
+            if (!csh_add(s, &ns, (uint64_t)t->mem, t->L.size) || csh_hit(r, nr, s, ns)) return 1;
+        }
+    }
+    return 0;
+}
+static int rund_draw(NvProg *pr, const p_draw *d, const p_draw_idx *x, csh_rng *r, int *n, tex_t *tx, int *ntx) {
+    if (!pr) return RD_UNLISTED;
+    if (pr->sh[2] || pr->sh[3] || pr->sh[4]) return RD_UNLISTED;
+    for (int st = 0; st < 2; st++) if (pr->sh[st] && (pr->sh[st]->rf.bindless || pr->sh[st]->rf.dyn)) return RD_BINDLESS;
+    if (S.tf_on || S.rast_discard || !csh_draw_reads(pr, d, x, r, n)) return RD_UNLISTED;
+    for (int st = 0; st < 2; st++) {
+        __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
+        for (int i = 0; i < sh->rf.nb; i++) {
+            const nvn_rbind *b = &sh->rf.b[i]; if (b->kind != NVN_RB_TEX) continue;
+            int tid = bound_tex_id(bound_tex(st, b->reg)); if (tid < 0) continue;
+            os_unfair_lock_lock(&g_rmu);
+            tex_t t = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0};
+            os_unfair_lock_unlock(&g_rmu);
+            if (!t.serial) return RD_UNLISTED;
+            if (*ntx >= 64) return RD_LIMITS;
+            tx[(*ntx)++] = t;
+        }
+    }
+    return 0;
+}
+static int rund_prescan(const p_set_rt *M) {
+    op_cursor cur = {.p = g_exec_next, .pass_multi = 1};
+    for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
+    int inS = 0, nS = 0; const char *diff = g_rt_diff;
+    for (int guard = 0; guard < RPH_OPS; guard++) {
+        const uint8_t *q; op_hdr h; const void *a;
+        if (!op_next(&cur, &q, &h, &a)) break;
+        int op = (int)h.op;
+        if (op == OP_SET_RT) {
+            const p_set_rt *r = a; if (rund_rt_empty(r)) continue;
+            if (rt_same(M, r)) { if (inS) { g_rt_diff = diff; return 1; } continue; }
+            if (rund_rt_overlap(M, r)) break;
+            inS = 1; if (++nS > RPH_MAXS) { g_rph_slimit++; break; }
+            continue;
+        }
+        // Fail fast on ops that always end a hoistable run so failed candidates never enter rund_scan
+        if (op == OP_UPDATE_UB || op == OP_SIGNAL_EVENT || op == OP_REPORT_COUNTER ||
+            op == OP_RESET_COUNTER || op == OP_FENCE_SYNC || op == OP_RENDER_COND ||
+            op == OP_WAIT_EVENT || op == OP_WAIT_SYNC || op == OP_COPY_B2B ||
+            op == OP_COPY_B2T || op == OP_COPY_T2B || op == OP_COPY_T2T ||
+            op == OP_CLEAR_TEX || op == OP_CLEAR_BUF || op == OP_DRAW_TEX ||
+            op == OP_DLSS || op == OP_AS_BUILD || op == OP_AS_COPY ||
+            op == OP_RT_DISPATCH || op == OP_TF_STATE)
+            break;
+        if (op == OP_DISPATCH) {
+            int moved = 0;
+            for (int i = 0; i < g_csh_n && !moved; i++) moved = g_csh_op[i] == q;
+            if (!moved) break;
+        }
+        if ((op == OP_CLEAR_COLOR || op == OP_CLEAR_DS) && !inS) break;
+    }
+    g_rt_diff = diff; return 0;
+}
+static void rph_add_pend(const uint8_t *op, int ltag, int stag) {
+    if (g_rph_np >= RPH_NPEND) return;
+    g_rph_pend[g_rph_np++] = (rph_pend){op, atomic_load(&g_cur_frame), (int8_t)ltag, (int8_t)stag};
+}
+static void rph_free_snaps(void) {
+    // Keep g_rph_spool[i] buffers allocated for reuse across frames (zero malloc/free per frame)
+    for (int i = 0; i < g_rph.nsnap; i++) g_rph.snap[i].S_copy = NULL;
+    g_rph.nsnap = 0;
+}
+static void rph_save_M(const p_set_rt *src) {
+    g_rph.M = *src;
+    for (int i = 0; i < src->n && i < 8; i++) {
+        if (src->color[i]) { g_rph.ctex[i] = *src->color[i]; g_rph.M.color[i] = &g_rph.ctex[i]; }
+        else g_rph.M.color[i] = NULL;
+    }
+    if (src->depth) { g_rph.dtex = *src->depth; g_rph.M.depth = &g_rph.dtex; }
+    else g_rph.M.depth = NULL;
+}
+static int rph_capture_draw(const p_draw *dw, const p_draw_idx *di) {
+    int idx = g_rph.nsnap;
+    if (idx >= RPH_MAXD) return 0;
+    if (!g_rph_spool[idx]) {
+        g_rph_spool[idx] = malloc(sizeof(rph_gfx_state));
+        if (!g_rph_spool[idx]) return 0;
+    }
+    rph_snap *sn = &g_rph.snap[idx];
+    memset(sn, 0, sizeof *sn);
+    if (dw) { sn->dw = *dw; sn->has_dw = 1; }
+    if (di) { sn->di = *di; sn->has_di = 1; }
+    sn->sc = R.sc; sn->has_sc = R.has_sc;
+    sn->S_copy = g_rph_spool[idx];
+    rph_gfx_save(sn->S_copy);
+    sn->pso_dirty = g_pso_dirty; sn->dss_dirty = g_dss_dirty;
+    g_rph.nsnap++;
+    return 1;
+}
+static void rph_replay_internal(int have_pk, const p_draw *pk_dw, const p_draw_idx *pk_di) {
+    if (!g_rph.active) return;
+    int nsnap = g_rph.nsnap;
+    int k_merges = g_rph.merges_k;
+    uint64_t bytes_saved = (uint64_t)k_merges * 2u * g_rph.att_bytes;
+    p_set_rt M_save = g_rph.M;
+    p_set_rt R_rt_save = R.rt;
+    int R_has_rt_save = R.has_rt;
+    p_scissor R_sc_save = R.sc;
+    int R_has_sc_save = R.has_sc;
+    uint8_t R_dup_save = R.dup_prefer;
+    if (have_pk) rph_gfx_save(&g_rph_Spk);
+    int pso_pk = g_pso_dirty, dss_pk = g_dss_dirty;
+
+    // Disarm active state before replaying draws
+    g_rph.active = 0;
+    g_rph.end_op = NULL;
+    g_rph_replaying = 1;
+
+    // Restore M targets and P_0's initial clear state before opening the single merged pass
+    R.rt = M_save; R.has_rt = 1; R.dup_prefer = g_rph.dup_prefer;
+    if (g_rph.has_init_clear) {
+        memcpy(R.clear_c, g_rph.clear_c, sizeof R.clear_c);
+        memcpy(R.cc, g_rph.cc, sizeof R.cc);
+        memcpy(R.clear_c_bar, g_rph.clear_c_bar, sizeof R.clear_c_bar);
+        R.clear_d = g_rph.clear_d; R.clear_s = g_rph.clear_s; R.cd = g_rph.cd; R.cs = g_rph.cs;
+        g_rph.has_init_clear = 0;
+    }
+
+    for (int i = 0; i < nsnap; i++) {
+        rph_snap *sn = &g_rph.snap[i];
+        rph_gfx_restore(sn->S_copy);
+        R.sc = sn->sc; R.has_sc = sn->has_sc;
+        g_pso_dirty = 1; g_dss_dirty = 1;
+        state_restore_caches();
+        prog_resolve();
+        draw_body(sn->has_dw ? &sn->dw : NULL, sn->has_di ? &sn->di : NULL);
+    }
+    rph_free_snaps();
+
+    if (have_pk) {
+        rph_gfx_restore(&g_rph_Spk);
+        R.rt = R_rt_save; R.has_rt = R_has_rt_save;
+        R.sc = R_sc_save; R.has_sc = R_has_sc_save;
+        R.dup_prefer = R_dup_save;
+        g_pso_dirty = 1; g_dss_dirty = 1;
+        state_restore_caches();
+        prog_resolve();
+        draw_body(pk_dw, pk_di);
+        (void)pso_pk; (void)dss_pk;
+    } else {
+        g_pso_dirty = 1; g_dss_dirty = 1;
+        state_restore_caches();
+        prog_resolve();
+    }
+
+    g_rph_replaying = 0;
+    if (have_pk && k_merges >= 1) {
+        g_rph_runs++;
+        g_rph_merges += (uint64_t)k_merges;
+        g_rph_draws_def += (uint64_t)nsnap;
+        g_rph_bytes_saved += bytes_saved;
+    }
+}
+static void rph_flush(void) {
+    if (!g_rph.active) return;
+    static int once;
+    if (!once++) MLOG("[rp-hoist] defensive flush before end_op (nsnap=%d)", g_rph.nsnap);
+    rph_replay_internal(0, NULL, NULL);
+}
+static int rund_scan(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0, int ltag, int mode) {
+    p_set_rt M = R.rt; const char *diff = g_rt_diff;
+    static csh_rng prd[CSH_RN], drd[CSH_RN]; static tex_t ptx[RPH_NT], dtx[64];
+    int nprd = 0, nptx = 0, ndrd = 0, ndtx = 0;
+    const uint8_t *ptr[RPH_MAXP + 2] = {g_exec_cur};
+    int j = 0, inS = 0, nS = 0, pdraws = 0, pdrawn = 1, fail = 0, proved = 0, fail_inS = 0;
+    char fail_key[24] = "";
+    op_cursor cur = {.p = g_exec_next, .pass_multi = 1};
+    for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
+    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S);
+    typeof(R) Rsave = R;
+    int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty;
+#define RUND_FAIL(why, inS_, back) do { fail = (why); fail_inS = (inS_); proved = j - (back); (void)hq; } while (0)
+    {
+        op_hdr hq = {OP_DRAW, 0};
+        int why = rund_draw(pr0, dw0, di0, drd, &ndrd, dtx, &ndtx);
+        if (!why && rund_reads_hit(&M, drd, ndrd, dtx, ndtx)) why = RD_P_READS_M;
+        if (why) { RUND_FAIL(why, 0, 0); if (pr0 && pr0->sh[1]) memcpy(fail_key, pr0->sh[1]->key, sizeof fail_key); }
+        else { memcpy(prd, drd, sizeof *drd * (size_t)ndrd); nprd = ndrd; memcpy(ptx, dtx, sizeof *dtx * (size_t)ndtx); nptx = ndtx; pdraws = 1; }
+    }
+    int guard = 0;
+    for (; guard < RPH_OPS; guard++) {
+        const uint8_t *q; op_hdr hq; const void *aq;
+        if (!op_next(&cur, &q, &hq, &aq)) break;
+        int op = (int)hq.op;
+        if (op == OP_SET_RT) {
+            const p_set_rt *r = aq; if (rund_rt_empty(r)) continue;
+            if (rt_same(&M, r)) {
+                if (inS) {
+                    if (++j > RPH_MAXP) { if (!fail) { j--; RUND_FAIL(RD_LIMITS, 1, 0); } break; }
+                    inS = 0; pdrawn = 0; ptr[j] = NULL;
+                }
+                continue;
+            }
+            if (rund_rt_overlap(&M, r)) break;
+            if (!inS) { nS = 0; if (!fail && pdraws > RPH_MAXD) RUND_FAIL(RD_LIMITS, 0, 0); }
+            inS = 1; if (++nS > RPH_MAXS) { g_rph_slimit++; break; }
+            if (!fail && rund_reads_hit(r, prd, nprd, ptx, nptx)) RUND_FAIL(RD_WAR, 1, 0);
+            continue;
+        }
+        if (op == OP_DRAW || op == OP_DRAW_IDX || op == OP_MULTI_DRAW) {
+            if (!inS && !pdrawn) { pdrawn = 1; ptr[j] = q; if (fail && j == proved + 1) break; }
+            if (fail) continue;
+            p_draw tdw; p_draw_idx tdi;
+            const p_draw *d = op == OP_DRAW ? draw_rec(aq, hq.size, &tdw) : NULL;
+            const p_draw_idx *x = op == OP_DRAW_IDX ? draw_idx_rec(aq, hq.size, &tdi) : NULL;
+            prog_resolve(); __unsafe_unretained NvProg *pr = S.prog ? prog_get(S.prog) : nil;
+            ndrd = ndtx = 0;
+            int why = op == OP_MULTI_DRAW ? RD_UNLISTED : rund_draw(pr, d, x, drd, &ndrd, dtx, &ndtx);
+            if (!why && rund_reads_hit(&M, drd, ndrd, dtx, ndtx)) why = inS ? RD_S_READS_M : RD_P_READS_M;
+            if (why) { RUND_FAIL(why, inS, 0); if (pr && pr->sh[1]) memcpy(fail_key, pr->sh[1]->key, sizeof fail_key); continue; }
+            if (inS) continue;
+            if (nprd + ndrd > CSH_RN) { RUND_FAIL(RD_LIMITS, 0, 0); continue; }
+            memcpy(prd + nprd, drd, sizeof *drd * (size_t)ndrd); nprd += ndrd;
+            for (int k = 0; k < ndtx; k++) {
+                int seen = 0;
+                for (int i = 0; i < nptx && !seen; i++) seen = ptx[i].serial == dtx[k].serial && ptx[i].mem == dtx[k].mem;
+                if (seen) continue;
+                if (nptx >= RPH_NT) { RUND_FAIL(RD_LIMITS, 0, 0); break; }
+                ptx[nptx++] = dtx[k];
+            }
+            pdraws++; continue;
+        }
+        if (fail) continue;
+        if (op == OP_BARRIER) continue;
+        if (op == OP_CLEAR_COLOR || op == OP_CLEAR_DS) {
+            if (!inS) RUND_FAIL(RD_CLEAR_M, 0, !pdrawn && j > 0);
+            continue;
+        }
+        int why = 0;
+        switch (op) {
+            case OP_UPDATE_UB: why = RD_UPDATE_UB; break;
+            case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_FENCE_SYNC: case OP_RENDER_COND: case OP_WAIT_EVENT: case OP_WAIT_SYNC: why = RD_QUERY; break;
+            case OP_DISPATCH: { int moved = 0; for (int i = 0; i < g_csh_n && !moved; i++) moved = g_csh_op[i] == q; if (moved) continue; why = RD_WORK; break; }
+            case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX: case OP_CLEAR_BUF: case OP_DRAW_TEX: case OP_DLSS:
+            case OP_AS_BUILD: case OP_AS_COPY: case OP_RT_DISPATCH: why = RD_WORK; break;
+            case OP_TF_STATE: why = RD_OTHER; break;
+            default: if (state_op(hq.op, aq)) continue; why = RD_OTHER; break;
+        }
+        RUND_FAIL(why, inS, 0);
+    }
+#undef RUND_FAIL
+    memcpy(&S, &Ssave, sizeof S); R = Rsave;
+    g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty;
+    state_restore_caches(); prog_resolve(); g_rt_diff = diff;
+
+    int k = fail ? proved : j; if (k < 0) k = 0;
+    if (!fail && guard >= RPH_OPS) g_rph_slimit++;
+    int blocked = fail && k + 1 <= j && ptr[k + 1];
+    g_rph_scans++; if (ltag <= RD_PROVED) g_rph_found++;
+    if (k >= 1) { g_rph_proved++; g_rph_bnd[RD_PROVED] += (uint64_t)k; }
+    if (blocked) { g_rph_bnd[fail]++; g_rph_ins[fail] += fail_inS; }
+
+    if (mode == 2) {
+        for (int i = 1; i <= k; i++) if (ptr[i]) rph_add_pend(ptr[i], RD_PROVED, i < k ? RD_PROVED : blocked ? fail : 0);
+        if (blocked) rph_add_pend(ptr[k + 1], fail, -1);
+        if (k >= 1) {
+            g_rph_runs++;
+            g_rph_merges += (uint64_t)k;
+            g_rph_bytes_saved += (uint64_t)k * 2u * rph_rt_bytes(&M);
+        }
+        return 0;
+    }
+
+    // mode == 1: engage defer-merge if k >= 1 and ptr[k] is a valid P_k first draw
+    if (k >= 1 && ptr[k]) {
+        memset(&g_rph, 0, sizeof g_rph);
+        g_rph.active = 1;
+        rph_save_M(&M);
+        g_rph.end_op = ptr[k];
+        g_rph.frame = atomic_load(&g_cur_frame);
+        g_rph.merges_k = k;
+        g_rph.att_bytes = rph_rt_bytes(&M);
+        g_rph.dup_prefer = R.dup_prefer;
+        int has_cl = R.clear_d || R.clear_s;
+        for (int i = 0; i < 8; i++) has_cl |= R.clear_c[i];
+        if (has_cl) {
+            g_rph.has_init_clear = 1;
+            memcpy(g_rph.clear_c, R.clear_c, sizeof R.clear_c);
+            memcpy(g_rph.cc, R.cc, sizeof R.cc);
+            memcpy(g_rph.clear_c_bar, R.clear_c_bar, sizeof R.clear_c_bar);
+            g_rph.clear_d = R.clear_d; g_rph.clear_s = R.clear_s; g_rph.cd = R.cd; g_rph.cs = R.cs;
+            memset(R.clear_c, 0, sizeof R.clear_c);
+            memset(R.clear_c_bar, 0, sizeof R.clear_c_bar);
+            R.clear_d = R.clear_s = 0;
+        }
+        if (rph_capture_draw(dw0, di0)) return 1;
+        // Allocation failure: disarm and restore clears so P_0 runs normally
+        if (g_rph.has_init_clear) {
+            memcpy(R.clear_c, g_rph.clear_c, sizeof R.clear_c);
+            memcpy(R.cc, g_rph.cc, sizeof R.cc);
+            memcpy(R.clear_c_bar, g_rph.clear_c_bar, sizeof R.clear_c_bar);
+            R.clear_d = g_rph.clear_d; R.clear_s = g_rph.clear_s; R.cd = g_rph.cd; R.cs = g_rph.cs;
+        }
+        g_rph.active = 0;
+    }
+    return 0;
+}
+static void rph_report(void) {
+    uint64_t f = atomic_load(&g_cur_frame);
+    if (g_rph_f0 == UINT64_MAX) { g_rph_f0 = f; return; }
+    if (f < g_rph_f0 + 300) return;
+    double nf = (double)(f - g_rph_f0), mb = 1e6;
+    MLOG("[rp-hoist] (%llu f): runs=%.2f/f merges=%.2f/f draws_deferred=%.2f/f mb_saved=%.1f MB/f (found=%.2f proved=%.2f scans=%.1f slimit=%.2f)",
+         (unsigned long long)(f - g_rph_f0),
+         g_rph_runs / nf, g_rph_merges / nf, g_rph_draws_def / nf,
+         g_rph_bytes_saved / mb / nf,
+         g_rph_found / nf, g_rph_proved / nf, g_rph_scans / nf, g_rph_slimit / nf);
+    g_rph_f0 = f;
+    g_rph_runs = g_rph_merges = g_rph_draws_def = g_rph_bytes_saved = 0;
+    g_rph_found = g_rph_proved = g_rph_scans = g_rph_slimit = 0;
+    memset(g_rph_bnd, 0, sizeof g_rph_bnd); memset(g_rph_ins, 0, sizeof g_rph_ins);
+}
+// Returns: 0 = execute draw normally, 1 = captured (skip opening M), 2 = replayed (already drawn)
+static int rph_entry(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+    if (g_rph_replaying) return 0;
+    rph_report();
+    if (g_rph.active) {
+        if (g_exec_cur && g_exec_cur == g_rph.end_op) {
+            rph_replay_internal(1, dw, di);
+            return 2;
+        }
+        if (R.has_rt && rt_same(&g_rph.M, &R.rt)) {
+            if (rph_capture_draw(dw, di)) return 1;
+            rph_replay_internal(1, dw, di);
+            return 2;
+        }
+        return 0;   // S_1..S_k draw: execute eagerly in stream order
+    }
+    int mode = rph_mode();
+    if (!mode) return 0;
+    if (mode == 2) {
+        uint64_t f = atomic_load(&g_cur_frame); int ltag = 0, i = 0;
+        for (; i < g_rph_np; i++) if (g_rph_pend[i].op == g_exec_cur && g_rph_pend[i].frame == f) break;
+        if (i < g_rph_np) {
+            rph_pend e = g_rph_pend[i]; g_rph_pend[i] = g_rph_pend[--g_rph_np]; ltag = e.ltag;
+            if (e.stag >= 0) return 0;
+        } else if (g_rph_np && g_rph_pend[0].frame != f) g_rph_np = 0;
+        if (!g_exec_next || !g_exec_cur || g_ret_n > 8 || !R.has_rt || rund_rt_empty(&R.rt) || !rund_prescan(&R.rt)) return 0;
+        return rund_scan(pr, dw, di, ltag, 2);
+    }
+    if (!g_exec_next || !g_exec_cur || g_ret_n > 8 || !R.has_rt || rund_rt_empty(&R.rt) || !rund_prescan(&R.rt)) return 0;
+    return rund_scan(pr, dw, di, 0, 1);
+}
 void mtl_geomesh_stats(uint64_t *n, uint64_t *wait, uint64_t *run_draws, uint64_t *runs, uint64_t ends[5]) { *n = g_geo_mesh_n; *wait = g_geo_mesh_wait; *run_draws = g_mrun_draws; *runs = g_mrun_runs; memcpy(ends, g_mrun_ends, sizeof g_mrun_ends); }
 // Geometry draws the compute path drew since the last call, by reason, and the three pairs that drew most of them: "<n> draws; <reason> <n>, ...; most: <vertex>+<geometry> (<reason>) <n>, ..."
 // → the draws (0: none, nothing written)
@@ -33113,7 +33636,11 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         for (int i = 1; i < R.rt.n && i < 8; i++) pend_hi |= R.clear_c[i];
         if (pend_hi) { rp_begin_ex(1); rp_end(); }
     }
-    if (!g_enc && !g_geo_program && cshoist_on() && !g_split_resume) cs_hoist_try(pr, dw, di);   // see DM_NVN_CS_HOIST
+    if (__builtin_expect((g_rph_cfg != 0 || g_rph.active) && !g_rph_replaying && !g_enc && !g_split_resume && !g_geo_program, 0)) {
+        int rph_r = rph_entry(pr, dw, di);
+        if (rph_r) return;
+    }
+    if (!g_enc && !g_geo_program && cshoist_on() && !g_split_resume && !g_rph_replaying) cs_hoist_try(pr, dw, di);   // see DM_NVN_CS_HOIST
     g_split_resume = 0;
     g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out;
     if (g_enc && g_pass.layered != g_rp_layered) rp_end();   // a layered pass only for layer-writing vertex shaders (see rp_begin_ex)
@@ -36985,6 +37512,7 @@ void mtl_exec(const uint8_t *p) {
         }
         switch (h.op) {
             case OP_END: g_exec_cur = NULL;
+                if (!g_ret_n && g_rph.active) rph_flush();
                 return;   // An end-of-pass triggered outside a list (present / CPU readback etc.) must not scan expired command memory: a null start point means store everything
             case OP_BEGIN: break;
             case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }

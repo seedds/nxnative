@@ -937,6 +937,9 @@ check_t_clear_ds: RUN_ENV = MTL_DEBUG_LAYER=1
 t_lazy_clear_order: $(OBJ_DIR)/t/t_lazy_clear_order.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_lazy_clear_order: RUN_ENV = MTL_DEBUG_LAYER=1
+t_rp_hoist: $(OBJ_DIR)/t/t_rp_hoist.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_rp_hoist: RUN_ENV = MTL_DEBUG_LAYER=1
 t_zero_depth: $(OBJ_DIR)/t/t_zero_depth.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_zero_depth: RUN_ENV = MTL_DEBUG_LAYER=1

@@ -4417,6 +4417,9 @@ static void vpool_note_backing(uint64_t lo, uint64_t hi) {   // caller holds g_v
 // Every mapping request's host range [lo, hi), by its generation: the replay turns the requests since its last look into notes for the textures they overlap (nvn_sparse_notes)
 enum { VNOTE_N = 8192 };
 static struct { uint64_t gen, lo, hi; } g_vnote[VNOTE_N];   // under g_vp_mu
+// Shadowed sparse copy writes' host virtual ranges [lo, hi) (vshadow_written -> nvn_sparse_shadow_notes)
+static _Atomic uint64_t g_vsh_gen;
+static struct { uint64_t gen, lo, hi; } g_vsh_note[VNOTE_N];   // under g_vp_mu
 static struct vpool *vpool_of(const pool_t *o) { return o->vp; }
 // An address in the pool's own range has left the host before its first mapping: an object keeps it (a texture's or event's storage, command memory) or the game was given it (a buffer
 // or texture address, a map). The range then stays, so the first mapping makes the pool sparse rather than giving the range back for an alias (MapVirtual)
@@ -4551,7 +4554,14 @@ static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l = 
 static const uint8_t *vpte_mem(const struct vpool *v, const vpte *e, uint64_t o) { return !e || !e->phys ? NULL : e->shadow ? v->base + (o & ~0xFFFull) : e->phys; }
 static void vshadow_written(struct vpool *v, uint64_t lo, uint64_t hi) {   // the shadow copy changed over [lo, hi): textures over it upload again (nvn_sparse_since)
     nvn_dirty_touch(); nvn_dirty_note_sparse_write(); uint64_t st = nvn_dirty_now();
-    for (uint64_t o = lo & ~0xFFFull; o < hi && o < v->size; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, o); if (e && e->shadow) e->wst = st; }
+    uint64_t vlo = lo & ~0xFFFull, vhi = hi < v->size ? hi : v->size;
+    if (vhi > vlo) {
+        uint64_t gen = atomic_fetch_add(&g_vsh_gen, 1) + 1;
+        g_vsh_note[gen % VNOTE_N].gen = gen;
+        g_vsh_note[gen % VNOTE_N].lo = (uint64_t)(uintptr_t)v->base + vlo;
+        g_vsh_note[gen % VNOTE_N].hi = (uint64_t)(uintptr_t)v->base + vhi;
+    }
+    for (uint64_t o = vlo; o < vhi; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, o); if (e && e->shadow) e->wst = st; }
 }
 // For the address notes (nvn_mtl.m dm_gfx_addr_note, DM_CTL "addr", the crash dump): the sparse pool an address is in, whether its page is mapped, and the mapped run holding it.
 // Takes g_vp_mu only if it is free (the crash dump may run with it held)
@@ -5789,6 +5799,36 @@ int nvn_sparse_notes(uint64_t *seen, uint64_t (*out)[2], int max) {
         out[n][0] = g_vnote[g % VNOTE_N].lo; out[n][1] = g_vnote[g % VNOTE_N].hi; n++;
     }
     *seen = now; pthread_mutex_unlock(&g_vp_mu); return n;
+}
+uint64_t nvn_sparse_shadow_gen(void) { return atomic_load(&g_vsh_gen); }
+int nvn_sparse_shadow_notes(uint64_t *seen, uint64_t (*out)[2], int max) {
+    pthread_mutex_lock(&g_vp_mu);
+    uint64_t now = atomic_load(&g_vsh_gen); int n = 0;
+    if (now - *seen > (uint64_t)max || now - *seen > VNOTE_N) n = -1;
+    else for (uint64_t g = *seen + 1; g <= now; g++) {
+        if (g_vsh_note[g % VNOTE_N].gen != g) { n = -1; break; }
+        out[n][0] = g_vsh_note[g % VNOTE_N].lo; out[n][1] = g_vsh_note[g % VNOTE_N].hi; n++;
+    }
+    *seen = now; pthread_mutex_unlock(&g_vp_mu); return n;
+}
+int nvn_sparse_shadow_since(const void *pool, uint64_t a, uint64_t n, uint64_t stamp) {
+    if (!n) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    struct vpool *v = vpool_at(pool, a);
+    int hit = 0;
+    if (v && v->nsh) {
+        uint64_t lo = a - (uint64_t)(uintptr_t)v->base, hi = n < v->size - lo ? lo + n : v->size;
+        for (size_t k = vshadow_first(v, lo); k < v->nsh && v->sh[k].voff < hi && !hit; k++) {
+            uint64_t s0 = (lo > v->sh[k].voff ? lo : v->sh[k].voff) & ~0xFFFull;
+            uint64_t s1 = hi < v->sh[k].voff + v->sh[k].size ? hi : v->sh[k].voff + v->sh[k].size;
+            for (uint64_t o = s0; o < s1; o += 0x1000) {
+                const vpte *e = vpt_get(v, o);
+                if (e && e->shadow && e->wst > stamp) { hit = 1; break; }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return hit;
 }
 uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); uint64_t miss = 0;

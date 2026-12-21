@@ -275,12 +275,15 @@ static _Atomic(pthread_t) g_own; static _Atomic uint64_t g_own_writes;
 static void own_note(void) { pthread_t o = atomic_load_explicit(&g_own, memory_order_relaxed); if (o && pthread_equal(o, pthread_self())) atomic_fetch_add(&g_own_writes, 1); }
 void nvn_dirty_own_thread(void) { atomic_store(&g_own, pthread_self()); }
 uint64_t nvn_dirty_own_writes(void) { return atomic_load(&g_own_writes); }
-static _Atomic uint64_t g_sparse_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
+static _Atomic uint64_t g_sparse_writes, g_sparse_phys_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
 static void watch_note(range_t *r, uintptr_t p) {
     _Atomic uint8_t *w = atomic_load_explicit(&r->watch, memory_order_acquire);
     if (!w) return;
     uint8_t prev = atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel);
-    if (prev & WATCH_SPARSE) atomic_fetch_add(&g_sparse_writes, 1);
+    if (prev & WATCH_SPARSE) {
+        atomic_fetch_add(&g_sparse_writes, 1);
+        atomic_fetch_add(&g_sparse_phys_writes, 1);
+    }
     if (prev & WATCH_SHADOW) atomic_fetch_add(&g_shadow_writes, 1);
 }
 static void unprotect_page(range_t *r, uintptr_t p) {   // The caller has already changed the state from PROT to BUSY
@@ -732,6 +735,7 @@ void nvn_dirty_protect(const void *addr, size_t len) { protect_span(addr, len, 0
 // until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
 void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_span(addr, len, WATCH_SPARSE); }
 uint64_t nvn_dirty_sparse_writes(void) { return atomic_load(&g_sparse_writes); }
+uint64_t nvn_dirty_sparse_phys_writes(void) { return atomic_load(&g_sparse_phys_writes); }
 void nvn_dirty_note_sparse_write(void) { atomic_fetch_add(&g_sparse_writes, 1); }
 // As nvn_dirty_protect_sparse, for physical pages behind a misaligned sparse shadow copy (hle_nvn.c nvn_shadow_sync): unrelated buffer copies or texture faults do not move nvn_dirty_shadow_writes
 void nvn_dirty_protect_shadow(const void *addr, size_t len) { protect_span(addr, len, WATCH_SHADOW); }

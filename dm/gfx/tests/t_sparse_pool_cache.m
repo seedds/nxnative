@@ -433,6 +433,139 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&btx);
     }
 
+    // Bindless pool_gpu coherence for sparse-pool writes without MapVirtual:
+    // 1) In-place CPU write to an already-mapped aligned physical page
+    // 2) CPU write synced through nvn_shadow_sync() on a misaligned sparse shadow mapping (and no spurious note on unrelated shadow write)
+    // 3) Intra-submission OP_COPY_B2B into both aligned and shadowed sparse textures
+    // 4) Placement-sparse (pk->ps) bindless rewrites on consecutive frames (< 60 frames apart)
+    {
+        const uint32_t H = 0xff224488, S1 = 0xff119933, S2 = 0xff8833aa, K1 = 0xffccaa11, K2 = 0xff33ddff, P1 = 0xff102030, P2 = 0xff405060, P3 = 0xff708090;
+        // 1) Aligned physical CPU write -> pool_gpu (no tex_fast, no MapVirtual)
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        uint64_t b0 = g_stat_pool_builds;
+        dm_guest_write_prepare(mem + 0x10000, 0x1000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + 0x10000))[i] = H;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(g_stat_pool_builds == b0, "aligned sparse CPU write patches pool table without full rebuild");
+        CHECK(gpu_read(table, 1) == H, "bindless pool_gpu reads in-place CPU write to aligned sparse page");
+
+        // 2) Misaligned sparse shadow copy: nvn_shadow_sync() -> treg_sparse_notes() on the same submission
+        const uint64_t sv = 0x400000, sv_other = 0x500000;
+        const uint64_t sp_off = 0x91000, sp_other = 0x99000;   // 16 KB spans at 4 KB misaligned physical offsets (disjoint host pages) -> per-run shadow copies
+        dm_guest_write_prepare(mem + sp_off, 0x4000);
+        dm_guest_write_prepare(mem + sp_other, 0x4000);
+        for (unsigned i = 0; i < 0x4000 / 4; i++) {
+            ((uint32_t *)(mem + sp_off))[i] = S1;
+            ((uint32_t *)(mem + sp_other))[i] = 0xdeadbeef;
+        }
+        CHECK(map(&virt, &phys, sv, sp_off, 0x4000), "misaligned shadow texture mapping");
+        CHECK(map(&virt, &phys, sv_other, sp_other, 0x4000), "unrelated misaligned shadow mapping");
+        CHECK(virt.vp && virt.vp->nsh >= 2, "misaligned 16 KB mappings created per-run shadow copies");
+        NVNtexture stx;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, sv);
+        CHECK(h_nvnTextureInitialize(&stx, &tb), "shadow-backed sparse texture initialized");
+        mtl_reg_tex(9, (const tex_t *)&stx, NULL);
+        g_seen_done[0] |= 1u << 9; g_seen_typed[0][0] |= 1u << 9;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 9) == S1, "bindless pool_gpu reads initial shadowed sparse texture");
+        // Unrelated shadow write must NOT spuriously note ID 9
+        uint64_t sg_sh0 = atomic_load(&g_ser_gen);
+        dm_guest_write_prepare(mem + sp_other, 0x4000);
+        ((uint32_t *)(mem + sp_other))[0] = 0x12345678;
+        next_sub();
+        CHECK(atomic_load(&g_ser_gen) == sg_sh0, "unrelated shadow copy CPU write notes no sparse texture");
+        // Now write ID 9's physical backing page (no MapVirtual): next submission must sync shadow AND note ID 9
+        dm_guest_write_prepare(mem + sp_off, 0x4000);
+        for (unsigned i = 0; i < 0x4000 / 4; i++) ((uint32_t *)(mem + sp_off))[i] = S2;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 9) == S2, "bindless pool_gpu reads nvn_shadow_sync CPU write on first submission");
+
+        // 3) Intra-submission OP_COPY_B2B into aligned (16 KB vm_remapped, ID 11) and shadowed (ID 9) sparse textures
+        const uint64_t av = 0x600000, ap = 0xb0000;   // 16 KB aligned physical mapping -> true vm_remap alias
+        const uint64_t src_k1 = 0xa0000, src_k2 = 0xa4000;
+        dm_guest_write_prepare(mem + ap, 0x4000);
+        dm_guest_write_prepare(mem + src_k1, 0x4000);
+        dm_guest_write_prepare(mem + src_k2, 0x4000);
+        for (unsigned i = 0; i < 0x4000 / 4; i++) ((uint32_t *)(mem + ap))[i] = H;
+        for (unsigned i = 0; i < 0x1000 / 4; i++) {
+            ((uint32_t *)(mem + src_k1))[i] = K1;
+            ((uint32_t *)(mem + src_k2))[i] = K2;
+        }
+        CHECK(map(&virt, &phys, av, ap, 0x4000), "aligned 16 KB sparse texture mapping");
+        NVNtexture atx;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, av);
+        CHECK(h_nvnTextureInitialize(&atx, &tb), "aligned sparse texture initialized");
+        mtl_reg_tex(11, (const tex_t *)&atx, NULL);
+        g_seen_done[0] |= 1u << 11; g_seen_typed[0][0] |= 1u << 11;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 11) == H, "bindless pool_gpu reads initial aligned 16 KB sparse texture");
+        uint8_t cmd[72];
+        op_hdr hc = {.op = OP_COPY_B2B, .size = 32}, he = {.op = OP_END, .size = 8};
+        uint64_t s_a = (uint64_t)(uintptr_t)(mem + src_k1), d_a = virtual_base + av, len_a = 0x1000;
+        uint64_t s_s = (uint64_t)(uintptr_t)(mem + src_k2), d_s = virtual_base + sv, len_s = 0x1000;
+        memcpy(cmd, &hc, 8); memcpy(cmd + 8, &s_a, 8); memcpy(cmd + 16, &d_a, 8); memcpy(cmd + 24, &len_a, 8);
+        memcpy(cmd + 32, &hc, 8); memcpy(cmd + 40, &s_s, 8); memcpy(cmd + 48, &d_s, 8); memcpy(cmd + 56, &len_s, 8);
+        memcpy(cmd + 64, &he, 8);
+        mtl_exec(cmd);
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 11) == K1, "intra-submission OP_COPY_B2B updates aligned bindless sparse texture");
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 9) == K2, "intra-submission OP_COPY_B2B updates shadowed bindless sparse texture");
+        mtl_reg_tex(11, NULL, NULL);
+        h_nvnTextureFinalize(&atx);
+
+        // 4) Placement-sparse (pk->ps) bindless rewrites on consecutive frames (< 60 frames apart)
+        const uint64_t pv = 0x1000000;   // 16 MB offset; 4096x4096 RGBA8 = 64 MB >= SP_MIN -> placement sparse
+        const uint64_t pp = 0xc0000;     // 64 KB aligned physical tile inside 1 MB mem
+        dm_guest_write_prepare(mem + pp, 0x10000);
+        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P1;
+        CHECK(map(&virt, &phys, pv, pp, 0x10000), "placement-sparse tile 0 mapped");
+        NVNtexture ptx;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 4096); h_nvnTextureBuilderSetHeight(&tb, 4096);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, pv);
+        CHECK(h_nvnTextureInitialize(&ptx, &tb), "placement-sparse 4096x4096 texture initialized");
+        mtl_reg_tex(10, (const tex_t *)&ptx, NULL);
+        g_seen_done[0] |= 1u << 10; g_seen_typed[0][0] |= 1u << 10;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        id p_obj = tex_get(((const tex_t *)&ptx)->serial);
+        CHECK([p_obj isKindOfClass:[NvPkg class]] && ((NvPkg *)p_obj)->ps != nil, "4096x4096 sparse texture uses placement sparse (pk->ps)");
+        CHECK(gpu_read(table, 10) == P1, "bindless placement-sparse texture reads initial tile P1");
+        atomic_fetch_add(&g_cur_frame, 1);
+        dm_guest_write_prepare(mem + pp, 0x10000);
+        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P2;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 10) == P2, "bindless placement-sparse texture reads rewrite P2 on next frame");
+        atomic_fetch_add(&g_cur_frame, 1);
+        dm_guest_write_prepare(mem + pp, 0x10000);
+        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P3;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 10) == P3, "bindless placement-sparse texture reads second consecutive rewrite P3 (< 60 frames)");
+
+        mtl_reg_tex(9, NULL, NULL); mtl_reg_tex(10, NULL, NULL);
+        h_nvnTextureFinalize(&stx); h_nvnTextureFinalize(&ptx);
+    }
+
     h_nvnTextureFinalize(&tx);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     mtl_sub_commit(); mtl_drain(); free(mem);

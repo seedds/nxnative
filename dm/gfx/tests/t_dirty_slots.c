@@ -304,22 +304,29 @@ static void test_watch_shadow_and_dlog(void) {
     nvn_dirty_protect_sparse(p1 + pg, pg);
     nvn_dirty_protect_shadow(p2, pg);
     uint64_t stamp = nvn_dirty_now();
-    uint64_t sp0 = nvn_dirty_sparse_writes(), sh0 = nvn_dirty_shadow_writes();
+    uint64_t sp0 = nvn_dirty_sparse_writes(), spp0 = nvn_dirty_sparse_phys_writes(), sh0 = nvn_dirty_shadow_writes();
     uint64_t cur = nvn_dirty_log_now();
 
     p1[0] = 1;
     EXPECT("plain protected write leaves shadow_writes unchanged", 0, (long long)(nvn_dirty_shadow_writes() - sh0));
     EXPECT("plain protected write leaves sparse_writes unchanged", 0, (long long)(nvn_dirty_sparse_writes() - sp0));
+    EXPECT("plain protected write leaves sparse_phys_writes unchanged", 0, (long long)(nvn_dirty_sparse_phys_writes() - spp0));
     EXPECT("max_gen fast-skip keeps untouched pool p2 clean", 0, nvn_dirty_since_span(s2, p2, 4 * pg, stamp));
 
     p1[pg] = 2;
     EXPECT("sparse-protected write bumps sparse_writes only", 1, (long long)(nvn_dirty_sparse_writes() - sp0));
+    EXPECT("sparse-protected write bumps sparse_phys_writes", 1, (long long)(nvn_dirty_sparse_phys_writes() - spp0));
     EXPECT("sparse-protected write leaves shadow_writes unchanged", 0, (long long)(nvn_dirty_shadow_writes() - sh0));
 
     p2[0] = 3;
     EXPECT("shadow-protected write bumps shadow_writes", 1, (long long)(nvn_dirty_shadow_writes() - sh0));
     EXPECT("shadow-protected write leaves sparse_writes unchanged", 1, (long long)(nvn_dirty_sparse_writes() - sp0));
+    EXPECT("shadow-protected write leaves sparse_phys_writes unchanged", 1, (long long)(nvn_dirty_sparse_phys_writes() - spp0));
     EXPECT("shadow-protected write marks p2 dirty via span", 1, nvn_dirty_since_span(s2, p2, 4 * pg, stamp));
+
+    nvn_dirty_note_sparse_write();
+    EXPECT("nvn_dirty_note_sparse_write bumps sparse_writes without bumping sparse_phys_writes", 1,
+           nvn_dirty_sparse_writes() - sp0 == 2 && nvn_dirty_sparse_phys_writes() - spp0 == 1);
 
     uintptr_t pgs[16];
     int n = nvn_dirty_log_take(&cur, pgs, 16);

@@ -457,6 +457,39 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&npool);
         munmap(nm, LEN);
 
+        // Intra-submission OP_COPY_B2B into a bindless sampled packaged texture must notify pool_gpu before later draws in the same submission
+        {
+            uint8_t *src_mem = pages();
+            memset(src_mem, 0x66, LEN);
+            pool_t spool = {0};
+            pool_builder_t spb = {.mem = src_mem, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+            CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&spool, (const NVNmemoryPoolBuilder *)&spb), "b2b source pool initialized");
+            mtl_sub_begin();
+            id<MTLBuffer> before_b2b = table_current();
+            uint64_t e1_before = entry(before_b2b, 1);
+            uint64_t reups_before = g_pkg_reuploads;
+            uint64_t cuts_before = g_b2b_cuts;
+            uint8_t cmd[40];
+            op_hdr h0 = {.op = OP_COPY_B2B, .size = 32}, h1 = {.op = OP_END, .size = 8};
+            uint64_t copy_src = (uint64_t)(uintptr_t)src_mem, copy_dst = (uint64_t)(uintptr_t)pm, copy_len = 4096;
+            memcpy(cmd, &h0, 8);
+            memcpy(cmd + 8, &copy_src, 8);
+            memcpy(cmd + 16, &copy_dst, 8);
+            memcpy(cmd + 24, &copy_len, 8);
+            memcpy(cmd + 32, &h1, 8);
+            mtl_exec(cmd);
+            id<MTLBuffer> after_b2b = table_current();
+            CHECK(after_b2b != before_b2b && entry(after_b2b, 1) != e1_before,
+                  "intra-submission OP_COPY_B2B updates bindless pool table in the same submission");
+            CHECK(entry(after_b2b, 2) == entry(before_b2b, 2),
+                  "intra-submission OP_COPY_B2B leaves untouched bindless texture IDs unchanged");
+            CHECK(g_pkg_reuploads == reups_before + 1 && g_b2b_cuts > cuts_before,
+                  "intra-submission OP_COPY_B2B triggers dependent upload prefix cut and re-upload");
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "b2b submission completed");
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&spool);
+            munmap(src_mem, LEN);
+        }
+
         // Unregistering cleans up cell and large-list tracking completely
         mtl_reg_tex(1, NULL, NULL); mtl_reg_tex(2, NULL, NULL); mtl_reg_tex(3, NULL, NULL);
         CHECK(g_sampled_pkg_n == 0 && g_sampled_pkg_large_n == 0 && g_sampled_pkg_cells.n == 0,

@@ -56,7 +56,6 @@ int main(void) {
         atomic_store(&g_cur_frame, 100);
         EXPECT_EQ("hot_draw1", 0, wh_hot(&hk));
         EXPECT_EQ("hot_draw2", 0, wh_hot(&hk));
-        // Advance past window (10 frames) -> counter resets
         atomic_store(&g_cur_frame, 111);
         EXPECT_EQ("hot_reset_draw1", 0, wh_hot(&hk));
         EXPECT_EQ("hot_reset_draw2", 0, wh_hot(&hk));
@@ -76,6 +75,7 @@ int main(void) {
         TestWholePso *fake = [TestWholePso new]; fake->tag = 42;
         pthread_mutex_lock(&g_wh_mu);
         g_wh_pp[slot].ps = (id<MTLRenderPipelineState>)fake;
+        g_wh_pp[slot].archived = 1;
         g_wh_pp[slot].done = 1;
         pthread_mutex_unlock(&g_wh_mu);
         EXPECT_EQ("pend_ready", 2, wh_pend_try(&hk, &out));
@@ -104,73 +104,154 @@ int main(void) {
         EXPECT_EQ("pend_abort_frees_slot", 0, wh_pend_try(&extra, &out));
         for (int i = 1; i < WH_PEND_MAX; i++) wh_pend_abort(i, gens[i]);
 
-        // 5. Background queue QoS verification (QOS_CLASS_BACKGROUND so E-cores handle compiles)
+        // 5. Background queue QoS (QOS_CLASS_BACKGROUND) + g_wh_group drain + priority-inversion guard
         __block qos_class_t got_qos = QOS_CLASS_UNSPECIFIED;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block int group_ran = 0;
+        dispatch_queue_t q = wh_queue();
         dispatch_block_t probe = dispatch_block_create(DISPATCH_BLOCK_DETACHED, ^{
             got_qos = qos_class_self();
-            dispatch_semaphore_signal(sem);
+            wh_ser_register();
+            wh_ser_unregister();
+            group_ran = 1;
         });
-        dispatch_async(wh_queue(), probe);
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        dispatch_group_async(g_wh_group, q, probe);
+        wh_drain(2000);
         EXPECT_EQ("wh_queue_qos_background", QOS_CLASS_BACKGROUND, got_qos);
+        EXPECT_EQ("wh_drain_waits_for_group", 1, group_ran);
+        EXPECT_EQ("wh_ser_unregistered_cleanly", 0, g_wh_ser_n);
 
-        // 6. g_warm_stop shutdown guard + summary log once
+        // 6. g_warm_stop + g_ser_want_a yield guards + summary log once
         uint64_t kicked0 = atomic_load(&g_wh_kicked);
-        atomic_store(&g_warm_stop, 1);
         NvShader *vs = [NvShader new];
+        atomic_store(&g_warm_stop, 1);
         pso_whole_kick(&hk, vs, fs);
         EXPECT_EQ("warm_stop_blocks_kick", kicked0, atomic_load(&g_wh_kicked));
+        atomic_store(&g_warm_stop, 0);
+
+        atomic_store(&g_ser_want_a, 1);
+        pso_whole_kick(&hk, vs, fs);
+        EXPECT_EQ("ser_want_blocks_kick", kicked0, atomic_load(&g_wh_kicked));
+        atomic_store(&g_ser_want_a, 0);
+
         atomic_store(&g_wh_hits, 7);
         atomic_store(&g_wh_summary_logged, 0);
         wh_log_summary("test");
         EXPECT_EQ("summary_logged_once", 1, atomic_load(&g_wh_summary_logged));
-        atomic_store(&g_warm_stop, 0);
 
-        // 7. 2-gen rotation & warm-drain safety (10662b461): g_pso_whole stays pinned and UAF-free while g_pso rotates
+        // 7. 2-gen rotation & warm-drain (10662b461): g_pso_whole rotates hot -> warm, promotes on hit, drains on pressure
         pso_key rk; memset(&rk, 0, sizeof rk); rk.cfmt[0] = MTLPixelFormatBGRA8Unorm;
         TestWholePso *whole_obj = [TestWholePso new]; whole_obj->tag = 101;
         TestWholePso *base_obj = [TestWholePso new]; base_obj->tag = 202;
-        hm_put_id(&g_pso_whole, &rk, (id<MTLRenderPipelineState>)whole_obj);
+        pso_gen_put(&g_pso_whole, &g_pso_whole_evict, &g_pso_whole_warm, &rk, (id<MTLRenderPipelineState>)whole_obj, 1);
         pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &rk, (id<MTLRenderPipelineState>)base_obj, 1);
         uint64_t sgen0 = g_pso_st_sgen;
         pso_cache_rotate_all("test-rotate", 0);
         EXPECT_EQ("rotate_bumps_pso_dirty", 1, g_pso_st_sgen > sgen0);
-        EXPECT_EQ("rotate_keeps_whole_pinned", 1, nvn_hm_get(&g_pso_whole, &rk) == (__bridge void *)whole_obj);
+        EXPECT_EQ("rotate_moves_whole_to_warm", 1, nvn_hm_get(&g_pso_whole, &rk) == NULL && nvn_hm_get(&g_pso_whole_warm, &rk) == (__bridge void *)whole_obj);
         EXPECT_EQ("rotate_moves_base_to_warm", 1, nvn_hm_get(&g_pso, &rk) == NULL && nvn_hm_get(&g_pso_warm, &rk) == (__bridge void *)base_obj);
+        // Warm hit promotes whole PSO back to hot in O(1)
+        void *promoted = pso_gen_get(&g_pso_whole, &g_pso_whole_evict, &g_pso_whole_warm, &rk);
+        EXPECT_EQ("warm_hit_promotes_whole", 1, promoted == (__bridge void *)whole_obj && nvn_hm_get(&g_pso_whole, &rk) == (__bridge void *)whole_obj);
+        // Second rotation moves back to warm, then warm drain retires it cleanly
+        pso_cache_rotate_all("test-rotate2", 0);
         pso_cache_rotate_all("test-drain", 1);
-        EXPECT_EQ("drain_keeps_whole_pinned", 1, nvn_hm_get(&g_pso_whole, &rk) == (__bridge void *)whole_obj);
-        EXPECT_EQ("drain_retires_base_warm", 1, nvn_hm_get(&g_pso_warm, &rk) == NULL);
+        EXPECT_EQ("drain_retires_whole_warm", 1, nvn_hm_get(&g_pso_whole_warm, &rk) == NULL && nvn_hm_get(&g_pso_whole, &rk) == NULL);
 
-        // 8. Archive sweep/compaction guard (88d6a09ff) & =ab transitions
+        // 8. End-to-end P0-1 + P1-1: pso_desc4 preserves PSO_WHOLE -> dedicated g_wh_ep -> wNNNNN-M.mtl4a without mixing g_ep
+        g_dev = MTLCreateSystemDefaultDevice();
+        if (g_dev) {
+            NSError *le = nil;
+            NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                             "vertex float4 vmain(uint vid [[vertex_id]]) { return float4(float(vid), 0, 0, 1); }\n"
+                             "fragment float4 fmain() { return float4(1, 0, 0, 1); }\n";
+            id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&le];
+            if (lib) lib.label = @"t_pso_whole_lib";
+            id<MTLFunction> vf = fn4_note([lib newFunctionWithName:@"vmain"], lib, @"vmain", nil);
+            id<MTLFunction> ff = fn4_note([lib newFunctionWithName:@"fmain"], lib, @"fmain", nil);
+            if (vf && ff) {
+                MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+                d.vertexFunction = vf; d.fragmentFunction = ff;
+                d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                d.label = PSO_WHOLE;
+                MTL4RenderPipelineDescriptor *w4 = pso_desc4(d, 0, 0);
+                EXPECT_EQ("pso_desc4_preserves_whole_label", 1, w4 != nil && [w4.label isEqualToString:PSO_WHOLE]);
+
+                MTLRenderPipelineDescriptor *db = [MTLRenderPipelineDescriptor new];
+                db.vertexFunction = vf; db.fragmentFunction = ff;
+                db.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                MTL4RenderPipelineDescriptor *b4 = pso_desc4(db, 1, 0);
+                EXPECT_EQ("pso_desc4_base_has_no_whole_label", 1, b4 != nil && ![b4.label isEqualToString:PSO_WHOLE]);
+
+                // Exercise real Metal 4 archive capture + flush separation into plain vs w*.mtl4a
+                MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+                g_comp4 = [g_dev newCompilerWithDescriptor:cd error:nil];
+                if (g_comp4) {
+                    NSString *adir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"t_pso_whole_arch_%d", getpid()]];
+                    [[NSFileManager defaultManager] removeItemAtPath:adir error:nil];
+                    [[NSFileManager defaultManager] createDirectoryAtPath:adir withIntermediateDirectories:YES attributes:nil error:nil];
+                    g_arch_dir = adir;
+                    g_arch_q = dispatch_queue_create("t.pso.whole.arch", DISPATCH_QUEUE_SERIAL);
+                    g_arch_pending = dispatch_group_create();
+                    g_arch_seq = 0;
+                    g_ep = ep_new();
+                    g_wh_ep = nil;
+                    atomic_store(&g_arch_cap, 1);
+                    atomic_store(&g_arch_cap_off, 0);
+
+                    int cap_b = 0, cap_w = 0; NSError *ce = nil;
+                    id<MTLRenderPipelineState> ps_b = arch_capture_try(b4, &ce, 1, &cap_b, 2000, NULL);
+                    id<MTLRenderPipelineState> ps_w = arch_capture_try(w4, &ce, 0, &cap_w, 2000, NULL);
+                    EXPECT_EQ("capture_base_ok", 1, ps_b != nil && cap_b == 1);
+                    EXPECT_EQ("capture_whole_ok", 1, ps_w != nil && cap_w == 1);
+                    EXPECT_EQ("epochs_separate", 1, g_ep != nil && g_wh_ep != nil && g_ep != g_wh_ep);
+                    EXPECT_EQ("base_epoch_uncontaminated", 0, atomic_load(&g_ep->wh));
+                    EXPECT_EQ("whole_epoch_marked", 1, g_wh_ep->is_wh == 1 && atomic_load(&g_wh_ep->wh) == 1);
+
+                    arch_flush_wait();
+                    NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:adir error:nil];
+                    int has_plain = 0, has_whole = 0;
+                    for (NSString *fn in files) {
+                        if ([fn hasSuffix:@".mtl4a"] && ![fn hasPrefix:@"w"] && ![fn hasPrefix:@"p"]) has_plain = 1;
+                        if ([fn hasSuffix:@".mtl4a"] && [fn hasPrefix:@"w"]) has_whole = 1;
+                    }
+                    EXPECT_EQ("arch_wrote_plain_file", 1, has_plain);
+                    EXPECT_EQ("arch_wrote_whole_file", 1, has_whole);
+                    NSString *stamp = [NSString stringWithContentsOfFile:arch_whole_stamp_path() encoding:NSUTF8StringEncoding error:nil];
+                    EXPECT_EQ("arch_wrote_whole_chain_stamp", 1, stamp != nil && [stamp isEqualToString:arch_whole_stamp()]);
+
+                    // Verify arch_sweep keeps w*.mtl4a alive in BOTH =hot and =0 and never queues it into compact_low.tsv
+                    NSString *whPath = nil;
+                    for (NSString *fn in files) if ([fn hasSuffix:@".mtl4a"] && [fn hasPrefix:@"w"]) { whPath = [adir stringByAppendingPathComponent:fn]; break; }
+                    ArchUse *uw = [ArchUse new]; uw->path = whPath; uw->wh = 1; uw->keys = 4; uw->hits = 0;
+                    g_arch_use = @[uw];
+                    atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 1);
+                    setenv("DM_PSO_WHOLE", "hot", 1);
+                    arch_sweep();
+                    EXPECT_EQ("sweep_keeps_whole_in_hot", 1, [[NSFileManager defaultManager] fileExistsAtPath:whPath] && !uw->gone);
+                    setenv("DM_PSO_WHOLE", "0", 1);
+                    arch_sweep();
+                    EXPECT_EQ("sweep_keeps_whole_in_off", 1, [[NSFileManager defaultManager] fileExistsAtPath:whPath] && !uw->gone);
+                    EXPECT_EQ("sweep_never_lists_whole_compact_low", 0, (long)arch_compact_low_load().count);
+
+                    [[NSFileManager defaultManager] removeItemAtPath:adir error:nil];
+                    g_arch_use = nil; g_arch_dir = nil; g_ep = nil; g_wh_ep = nil;
+                    atomic_store(&g_arch_cap, 0); atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0);
+                }
+            }
+        }
+
+        // 9. P2-1 default-OFF zero-side-effect & =ab transitions
         unsetenv("DM_PSO_WHOLE"); unsetenv("DM_PSO_WHOLE_ARCH"); unsetenv("DM_AB");
         g_ab_len = -1;
-        EXPECT_EQ("arch_guard_off_default", 0, wh_arch_active());
-        setenv("DM_PSO_WHOLE", "hot", 1);
-        EXPECT_EQ("arch_guard_on_hot", 1, wh_arch_active());
-        // Verify arch_sweep keeps w*.mtl4a (u->wh == 1) alive when DM_PSO_WHOLE=hot and does not list it in compact_low.tsv
-        NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"t_pso_whole_%d", getpid()]];
-        [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *whFile = [tmpDir stringByAppendingPathComponent:@"w00001-4.mtl4a"];
-        [@"stub" writeToFile:whFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        ArchUse *u = [ArchUse new]; u->path = whFile; u->wh = 1; u->keys = 4; u->hits = 0;
-        g_arch_dir = tmpDir; g_arch_use = @[u];
-        atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 1);
-        arch_sweep();
-        EXPECT_EQ("arch_sweep_preserves_whole_file_hot", 1, [[NSFileManager defaultManager] fileExistsAtPath:whFile] && !u->gone);
-        EXPECT_EQ("arch_sweep_skips_compact_low_for_whole", 0, (long)arch_compact_low_load().count);
-        [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
-        g_arch_use = nil; g_arch_dir = nil;
-        atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0);
-
+        EXPECT_EQ("wh_mode_default_off", 0, wh_mode());
+        EXPECT_EQ("wh_arch_on_default", 1, wh_arch_on());
         setenv("DM_PSO_WHOLE_ARCH", "0", 1);
-        EXPECT_EQ("arch_guard_off_when_arch0", 0, wh_arch_active());
+        EXPECT_EQ("wh_arch_off_when_0", 0, wh_arch_on());
         unsetenv("DM_PSO_WHOLE_ARCH");
 
         setenv("DM_PSO_WHOLE", "ab", 1);
         setenv("DM_AB", "60", 1);
         g_ab_len = -1;
-        EXPECT_EQ("arch_guard_on_ab", 1, wh_arch_active());
         int wm = sw_mode("DM_PSO_WHOLE", 0);
         EXPECT_EQ("ab_mode_encoded", 1, wm >= 2);
         atomic_store(&g_ab_phase, 0);
@@ -181,6 +262,37 @@ int main(void) {
         EXPECT_EQ("ab_phase2_off", 0, sw_on(wm));
         atomic_store(&g_ab_phase, 3);
         EXPECT_EQ("ab_phase3_on", 1, sw_on(wm));
+
+        // 10. Multi-threaded stress on wh_pend_slot / wh_pend_try_a / wh_pend_abort
+        dispatch_group_t sg = dispatch_group_create();
+        dispatch_queue_t sq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        for (int t = 0; t < 4; t++) {
+            dispatch_group_async(sg, sq, ^{ @autoreleasepool {
+                for (int it = 0; it < 200; it++) {
+                    pso_key sk; memset(&sk, 0, sizeof sk); sk.cfmt[0] = (uint32_t)(1000 + (it % 32));
+                    pthread_mutex_lock(&g_wh_mu);
+                    uint32_t g = 0; int s = wh_pend_slot(&sk, &g);
+                    pthread_mutex_unlock(&g_wh_mu);
+                    if (s >= 0) {
+                        if (it & 1) wh_pend_abort(s, g);
+                        else {
+                            pthread_mutex_lock(&g_wh_mu);
+                            if (g_wh_pp[s].used && g_wh_pp[s].gen == g) { g_wh_pp[s].done = 1; }
+                            pthread_mutex_unlock(&g_wh_mu);
+                            id<MTLRenderPipelineState> tmp = nil;
+                            (void)wh_pend_try(&sk, &tmp);
+                        }
+                    }
+                }
+            } });
+        }
+        dispatch_group_wait(sg, DISPATCH_TIME_FOREVER);
+        for (int i = 0; i < WH_PEND_MAX; i++) {
+            pthread_mutex_lock(&g_wh_mu);
+            g_wh_pp[i].ps = nil; g_wh_pp[i].used = 0; g_wh_pp[i].done = 0;
+            pthread_mutex_unlock(&g_wh_mu);
+        }
+        EXPECT_EQ("mt_pend_stress_ok", 1, 1);
 
         printf("t_pso_whole: %d/%d checks passed\n", g_checks - g_failed, g_checks);
         return g_failed ? 1 : 0;

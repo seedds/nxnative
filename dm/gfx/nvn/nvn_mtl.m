@@ -18197,7 +18197,7 @@ static NSMutableDictionary<NSNumber *, ArchPkgItem *> *g_pkg_items;
 static _Atomic int g_pkg_unkeyed_lost;
 static int g_arch_pkg_max_retries = ARCH_PKG_MAX_RETRIES;
 static int g_pkg_last_requested, g_pkg_last_published, g_pkg_last_recovered, g_pkg_last_missing_lost, g_pkg_last_missing_died, g_pkg_last_rejected, g_pkg_last_rounds;
-@interface ArchEpoch : NSObject { @public id<MTL4Compiler> comp; id<MTL4PipelineDataSetSerializer> ser; dispatch_group_t busy; _Atomic int active, n, vd, cs, ms, wh, failed, crashed; int compacting; uint64_t deaths;
+@interface ArchEpoch : NSObject { @public id<MTL4Compiler> comp; id<MTL4PipelineDataSetSerializer> ser; dispatch_group_t busy; _Atomic int active, n, vd, cs, ms, wh, failed, crashed; int compacting, is_wh; uint64_t deaths;
     NSMutableData *keys; os_unfair_lock klock; _Atomic int unkeyed; } @end
 // n: pipelines captured; vd, cs, ms: those of them that are bases with a vertex layout, compute pipelines, native mesh pipelines; failed: a capture in it failed (arch_cap_failed); crashed: the compiler service died
 // while it was current or under one of its captures (arch_died, arch_capture_try, arch_capture_cs); deaths: service deaths when created (arch_write_file rejects older periods); compacting: it may hold
@@ -18748,7 +18748,7 @@ static id arch_lookup_sparse_ex(MTL4PipelineDescriptor *d, int plain, int *from_
     if (ps && fb_used) *fb_used = fb;
     return ps;
 }
-static ArchEpoch *g_ep; static os_unfair_lock g_ep_lock = OS_UNFAIR_LOCK_INIT;   // the current period
+static ArchEpoch *g_ep, *g_wh_ep; static os_unfair_lock g_ep_lock = OS_UNFAIR_LOCK_INIT;   // current base/compute period and dedicated whole-PSO period
 static _Atomic uint64_t g_ep_t0;   // when the current period began (bp_now): a prewarm's timer flush hands it over once it is old enough (arch_warm_flush_due)
 static _Atomic int g_arch_cap;   // Published once the archive is ready for saves from another thread
 static dispatch_group_t g_arch_pending;   // periods handed over and not written yet
@@ -19205,6 +19205,20 @@ static ArchEpoch *ep_enter(void) {   // the current period, joined: a flush hand
     os_unfair_lock_unlock(&g_ep_lock);
     return ep;
 }
+static ArchEpoch *ep_enter_wh(void) {   // dedicated whole-PSO period (created lazily so DM_PSO_WHOLE=0 allocates nothing and bases never mix into w*.mtl4a)
+    os_unfair_lock_lock(&g_ep_lock);
+    if (!g_wh_ep) {
+        os_unfair_lock_unlock(&g_ep_lock);
+        ArchEpoch *ne = ep_new();
+        if (!ne) return nil;
+        ne->is_wh = 1;
+        os_unfair_lock_lock(&g_ep_lock);
+        if (!g_wh_ep) g_wh_ep = ne;
+    }
+    ArchEpoch *ep = g_wh_ep; atomic_fetch_add(&ep->active, 1); dispatch_group_enter(ep->busy);
+    os_unfair_lock_unlock(&g_ep_lock);
+    return ep;
+}
 static void ep_leave(ArchEpoch *ep) { atomic_fetch_sub(&ep->active, 1); dispatch_group_leave(ep->busy); }
 extern _Atomic uint64_t dm_present_ns;   // hle_thread.c, updated by present_enqueue
 enum { ARCH_FLUSH_INTERVAL_S = 10 };
@@ -19220,6 +19234,35 @@ static int arch_recent_present(void) {
 static pthread_mutex_t g_ser_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ser_cv = PTHREAD_COND_INITIALIZER;
 static int g_ser_compiles, g_ser_plain, g_ser_want;   // compiles under way, those without a capture period, serializations waiting or under way
+static _Atomic int g_ser_want_a;   // lock-free mirror of g_ser_want so background whole-PSO workers yield before entering a compile
+enum { WH_SER_MAX = 16 };
+static pthread_t g_wh_ser_th[WH_SER_MAX];
+static int g_wh_ser_n;
+static void wh_ser_register(void) {
+    pthread_t self = pthread_self();
+    pthread_mutex_lock(&g_ser_mu);
+    if (g_wh_ser_n < WH_SER_MAX) g_wh_ser_th[g_wh_ser_n++] = self;
+    pthread_mutex_unlock(&g_ser_mu);
+}
+static void wh_ser_unregister(void) {
+    pthread_t self = pthread_self();
+    pthread_mutex_lock(&g_ser_mu);
+    for (int i = 0; i < g_wh_ser_n; i++) {
+        if (pthread_equal(g_wh_ser_th[i], self)) { g_wh_ser_th[i] = g_wh_ser_th[--g_wh_ser_n]; break; }
+    }
+    pthread_mutex_unlock(&g_ser_mu);
+}
+static int wh_ser_boost_locked(pthread_override_t *ov, int max) {   // called with g_ser_mu held: prevents E-core priority inversion while ser_begin / wh_drain waits
+    int n = 0;
+    for (int i = 0; i < g_wh_ser_n && n < max; i++) {
+        pthread_override_t o = pthread_override_qos_class_start_np(g_wh_ser_th[i], QOS_CLASS_USER_INITIATED, 0);
+        if (o) ov[n++] = o;
+    }
+    return n;
+}
+static void wh_ser_boost_end(pthread_override_t *ov, int n) {
+    for (int i = 0; i < n; i++) pthread_override_qos_class_end_np(ov[i]);
+}
 static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
 static void ser_compile_enter(int plain) {
     pthread_mutex_lock(&g_ser_mu);
@@ -19242,12 +19285,14 @@ static void plain_compile_end(void) { ser_compile_leave(1); }
 enum { SER_WAIT_MS = 2000, SER_TOOL_WAIT_MS = 120000 };
 static int g_ser_wait_ms = SER_WAIT_MS, g_ser_tool_wait_ms = SER_TOOL_WAIT_MS;
 static int ser_begin(void) {
-    pthread_mutex_lock(&g_ser_mu); g_ser_want++;
+    pthread_mutex_lock(&g_ser_mu); g_ser_want++; atomic_store_explicit(&g_ser_want_a, g_ser_want, memory_order_relaxed);
+    pthread_override_t ov[WH_SER_MAX]; int nov = wh_ser_boost_locked(ov, WH_SER_MAX);
     const int wait_ms = g_pre_tool ? g_ser_tool_wait_ms : g_ser_wait_ms;
     struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += wait_ms / 1000; until.tv_nsec += (long)(wait_ms % 1000) * 1000000;
     if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
     while (g_ser_compiles && pthread_cond_timedwait(&g_ser_cv, &g_ser_mu, &until) != ETIMEDOUT) {}
     int left = g_ser_compiles, plain = g_ser_plain; pthread_mutex_unlock(&g_ser_mu);
+    wh_ser_boost_end(ov, nov);
     static _Atomic int told; if (left && !atomic_exchange(&told, 1)) MLOG("pipeline archive: %d compiles still under way after %d ms (%d plain): %s", left, wait_ms, plain,
         plain ? "the period is not written before those compiles report their errors" : "the write goes ahead beside captures of other periods (Metal may crash on that, see ser_begin)");
     return plain;
@@ -19256,11 +19301,11 @@ static int ser_begin(void) {
 static int ser_try_begin(void) {
     pthread_mutex_lock(&g_ser_mu);
     int ready = !g_ser_compiles && !g_ser_want && !arch_recent_present();
-    if (ready) g_ser_want++;
+    if (ready) { g_ser_want++; atomic_store_explicit(&g_ser_want_a, g_ser_want, memory_order_relaxed); }
     pthread_mutex_unlock(&g_ser_mu);
     return ready;
 }
-static void ser_end(void) { pthread_mutex_lock(&g_ser_mu); g_ser_want--; pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu); }
+static void ser_end(void) { pthread_mutex_lock(&g_ser_mu); g_ser_want--; atomic_store_explicit(&g_ser_want_a, g_ser_want, memory_order_relaxed); pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu); }
 // A flush period's size. Metal keeps each serializer's state in an LMDB environment of fixed map size (10 MB, in its own com.apple.gpuarchiver/gpuarchiver-* folder under the
 // user cache folder, PersistentState), and once that is full every compile through the period's compiler fails ("cannot commit transaction …: MDB_MAP_FULL", "cannot write
 // 'UNITSMAPPINGS' database"), not only its capture. Periods of 3,508 bases were written whole; Ocarina of Time's compacting prewarm of a 40,000-row list, whose flushes waited
@@ -19318,7 +19363,8 @@ static void arch_compact_low_drop(NSSet<NSString *> *drop) {
     [keep sortUsingSelector:@selector(compare:)];
     arch_compact_low_save(keep);
 }
-static int wh_arch_active(void);
+static NSString *arch_whole_stamp_path(void) { return g_arch_dir ? [g_arch_dir stringByAppendingPathComponent:@"whole_chain.tsv"] : nil; }
+static NSString *arch_whole_stamp(void) { return [NSString stringWithFormat:@"chain\t%s\n%@", DMSH_CHAIN, arch_os_build()]; }
 static void arch_compact_pick(NSArray<NSString *> *paths) {   // at the open: the files of the highest tier with more than PSO_ARCH_COMPACT (and every smaller one), plus low-use run files arch_sweep listed (#4216)
     int per[9] = {0}, top = -1;
     for (NSString *p in paths) per[arch_tier(p)]++;
@@ -19350,11 +19396,11 @@ static os_unfair_lock g_arch_sweep_lock = OS_UNFAIR_LOCK_INIT;
 static void arch_sweep(void) {
     int pairs = atomic_load(&g_sweep_pairs);
     if (!g_arch_use.count || g_pre_out || !atomic_load(&g_sweep_warm) || !pairs || atomic_load(&g_warm_stop)) return;
-    int skip_pf = pairs == 2, skip_wh = wh_arch_active();
+    int skip_pf = pairs == 2;
     int n = 0, np = 0; unsigned long long bytes = 0;
     os_unfair_lock_lock(&g_arch_sweep_lock);
     for (ArchUse *u in g_arch_use) {
-        if (u->gone || (skip_pf && u->pf) || (skip_wh && u->wh) || __atomic_load_n(&u->hits, __ATOMIC_RELAXED)) continue;
+        if (u->gone || (skip_pf && u->pf) || u->wh || __atomic_load_n(&u->hits, __ATOMIC_RELAXED)) continue;
         id<MTL4Archive> a = u->a;
         unsigned long long size = [[NSFileManager.defaultManager attributesOfItemAtPath:u->path error:nil] fileSize];
         arch_path_gone(a);   // the index still names it: a later draw may want a pipeline in it
@@ -19392,7 +19438,10 @@ static _Atomic int g_arch_cap_off;   // capturing failed in a period that held n
 static int arch_capturing(void) { return g_arch_cap && !atomic_load_explicit(&g_arch_cap_off, memory_order_relaxed); }
 static void arch_flush_from(ArchEpoch *only);
 static void arch_flush_full(ArchEpoch *only);
+static void arch_flush_wh_from(ArchEpoch *only);
+static void arch_flush_wh_full(ArchEpoch *only);
 static void arch_at_exit(void);
+static void wh_drain(int wait_ms);
 // The capture refused a pipeline the plain compiler built. The archive is a cache and never a condition of drawing: the pipeline is used all the same. A period that has captured
 // pipelines is taken as full and handed over, so the next captures go into a fresh environment (once per period: compiles under way in it fail too); a failure in a period that
 // has captured nothing is not the store's size, and the run captures no more
@@ -19413,7 +19462,7 @@ static void arch_cap_failed(ArchEpoch *ep, NSError *ce, const char *what) {
     if (!n) { if (!atomic_exchange(&g_arch_cap_off, 1)) MLOG("[RED] pipeline archive: capturing a %s pipeline failed in a new flush period (%s): no more captures this run, pipelines are built without the archive", what, why); return; }
     if (atomic_exchange(&ep->failed, 1)) return;
     MLOG("[RED] pipeline archive: capturing a %s pipeline failed after %d in its flush period (%s): built without the archive, the captures go on in a new period", what, n, why);
-    arch_flush_from(ep);
+    if (ep->is_wh) arch_flush_wh_from(ep); else arch_flush_from(ep);
 }
 // Any other compile that failed because the compiler service died (a plain or MTLDevice pipeline, a function specialization): the service took every compile it held down,
 // the captures of the current period among them, whether or not one of them reported it (Ocarina of Time: a second crash met only plain compute compiles, and the period then
@@ -19421,10 +19470,15 @@ static void arch_cap_failed(ArchEpoch *ep, NSError *ce, const char *what) {
 static void arch_died(NSError *e) {
     if (!e || !g_arch_cap || !err_compiler_died(e)) return;
     atomic_fetch_add(&g_arch_deaths, 1);
-    os_unfair_lock_lock(&g_ep_lock); ArchEpoch *ep = g_ep; os_unfair_lock_unlock(&g_ep_lock);
-    if (!ep) return;
-    if (!atomic_exchange(&ep->crashed, 1)) MLOG("[RED] pipeline archive: the compiler service died under a compile (%d captured in the flush period so far): the period is not written, the captures go on in a new one", atomic_load(&ep->n));
-    arch_flush_from(ep);
+    os_unfair_lock_lock(&g_ep_lock); ArchEpoch *ep = g_ep, *wep = g_wh_ep; os_unfair_lock_unlock(&g_ep_lock);
+    if (ep) {
+        if (!atomic_exchange(&ep->crashed, 1)) MLOG("[RED] pipeline archive: the compiler service died under a compile (%d captured in the flush period so far): the period is not written, the captures go on in a new one", atomic_load(&ep->n));
+        arch_flush_from(ep);
+    }
+    if (wep) {
+        atomic_store(&wep->crashed, 1);
+        arch_flush_wh_from(wep);
+    }
 }
 static id<MTLRenderPipelineState> plain_rps(MTL4PipelineDescriptor *d, NSError **out) {
     plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; return compile_done(ps, e, out);
@@ -19574,7 +19628,15 @@ static id<MTLRenderPipelineState> arch_capture_try(MTL4PipelineDescriptor *d, NS
         if (arch_pkg_on()) arch_pkg_note_fallback(d, vd, 0, ps != nil, nil, pe);
         return ps;
     }
-    ser_compile_begin(); ArchEpoch *ep = ep_enter(); NSError *ce = nil;
+    int is_wh = [d.label isEqualToString:PSO_WHOLE];
+    ser_compile_begin(); ArchEpoch *ep = is_wh ? ep_enter_wh() : ep_enter();
+    if (!ep) {
+        fn_release(fk, fn); ser_compile_end();
+        NSError *pe = nil; id<MTLRenderPipelineState> ps = plain_rps(d, &pe);
+        if (e && pe) *e = pe;
+        return ps;
+    }
+    NSError *ce = nil;
     id<MTLRenderPipelineState> ps = [ep->comp newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
     // The period may already belong to its writer. Mark it while still joined, before any fallback, even if the fallback also fails or its caller ignores the error.
     if (!ps && err_compiler_died(ce)) { atomic_store(&ep->crashed, 1); arch_died(ce); }
@@ -19583,10 +19645,10 @@ static id<MTLRenderPipelineState> arch_capture_try(MTL4PipelineDescriptor *d, NS
     if (ps) { ep_key(ep, d); if (arch_pkg_on()) arch_pkg_note_entered(d, vd, 0);
               atomic_fetch_add(&g_arch_new, 1); if (vd) { atomic_fetch_add(&ep->vd, 1); atomic_fetch_add(&g_arch_new_vd, 1); }
               if ([d isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) atomic_fetch_add(&ep->ms, 1);
-              if ([d.label isEqualToString:PSO_WHOLE]) atomic_fetch_add(&ep->wh, 1);
+              if (is_wh) atomic_fetch_add(&ep->wh, 1);
               full = atomic_fetch_add(&ep->n, 1) + 1 == g_arch_period_max; }
     ep_leave(ep); ser_compile_end();
-    if (ps) { if (captured) *captured = 1; if (full) arch_flush_full(ep); return ps; }
+    if (ps) { if (captured) *captured = 1; if (full) { if (is_wh) arch_flush_wh_full(ep); else arch_flush_full(ep); } return ps; }
     NSError *pe = nil; ps = plain_rps(d, &pe);
     if (e && pe) *e = pe;
     if (ps && !atomic_load(&ep->crashed)) arch_cap_failed(ep, ce, "render"); else if (!ps && e && !*e) *e = ce;
@@ -19893,13 +19955,19 @@ static void pso4_init_once(void) {
             // A file indexed by library file names (arch_keys_old): its index promises it complete, so only a key it names leads to it, and none does now. Kept, it would be opened at
             // every start and never asked; read as unindexed instead, every lookup that misses would ask it. So it goes, and its bases are built again once, into indexed files; a
             // prebuild file going takes the prebuild's stamp (prebuilt.tsv) with it, so the prebuild runs again instead of leaving its bases to the draws
-            NSMutableArray<NSString *> *keep = [NSMutableArray array]; int nold = 0, pold = 0;
+            NSMutableArray<NSString *> *keep = [NSMutableArray array]; int nold = 0, pold = 0, wold = 0;
+            NSString *wsp = arch_whole_stamp_path();
+            NSString *ws = wsp ? [NSString stringWithContentsOfFile:wsp encoding:NSUTF8StringEncoding error:nil] : nil;
+            int wh_stale = !ws || ![ws isEqualToString:arch_whole_stamp()];
             for (NSString *n in names) {
                 NSString *p = [g_arch_dir stringByAppendingPathComponent:n];
+                if ([n hasPrefix:@"w"] && wh_stale) { arch_retire(p); wold++; continue; }
                 if (!arch_keys_old(arch_keys_path(p))) { [keep addObject:n]; continue; }
                 arch_retire(p); nold++; pold += [n hasPrefix:@"p"];
             }
             if (pold) unlink([g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"].fileSystemRepresentation);
+            if (wold && wsp) unlink(wsp.fileSystemRepresentation);
+            if (wold) MLOG("pipeline archive: %d whole-pipeline files from another shader chain or OS build retired", wold);
             if (nold) MLOG("pipeline archive: %d files indexed by library file names moved out (%d of them the prebuild's): their bases are built again once", nold, pold);
             names = keep;
             // each file with its index, in parallel: opening one takes about 15 ms (Breath of the Wild: 52 files in 715 ms, 78 in 1.2 s, one at a time)
@@ -20136,7 +20204,7 @@ static void arch_write_batch(int gate_held) {
     for (NSUInteger i = 0; i < nw; i++) {
         ArchEpoch *ep = work[i];
         int n = atomic_load(&ep->n), vd = atomic_load(&ep->vd), cs = atomic_load(&ep->cs), wh = atomic_load(&ep->wh);
-        NSString *path = [g_arch_dir stringByAppendingPathComponent:wh ? [NSString stringWithFormat:@"w%05d-%d.mtl4a", g_arch_seq++, n] : vd || cs ? [NSString stringWithFormat:@"%05d-%d.mtl4a", g_arch_seq++, n] : [NSString stringWithFormat:@"p%05d.mtl4a", g_arch_seq++]];
+        NSString *path = [g_arch_dir stringByAppendingPathComponent:(ep->is_wh || wh) ? [NSString stringWithFormat:@"w%05d-%d.mtl4a", g_arch_seq++, n] : vd || cs ? [NSString stringWithFormat:@"%05d-%d.mtl4a", g_arch_seq++, n] : [NSString stringWithFormat:@"p%05d.mtl4a", g_arch_seq++]];
         [paths addObject:path]; [tmps addObject:[path stringByAppendingString:@".tmp"]];
         if (ep->compacting) any_compact = 1;
     }
@@ -20161,7 +20229,7 @@ static void arch_write_batch(int gate_held) {
     if (any_compact) arch_mark(0);
     ser_end();
     uint64_t ser_ns = bp_now() - t0;
-    unsigned long long wave_bytes = 0; int wave_ok = 0, wave_n = 0;
+    unsigned long long wave_bytes = 0; int wave_ok = 0, wave_n = 0, wave_wh_ok = 0;
     for (NSUInteger i = 0; i < nw; i++) {
         ArchEpoch *ep = work[i];
         int n = atomic_load(&ep->n), vd = atomic_load(&ep->vd), cs = atomic_load(&ep->cs), ms = atomic_load(&ep->ms);
@@ -20179,6 +20247,7 @@ static void arch_write_batch(int gate_held) {
         else {
             unsigned long long fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize];
             if (keyed) arch_compat_note(path.lastPathComponent, fsz);
+            if (ep->is_wh || atomic_load(&ep->wh) > 0) wave_wh_ok = 1;
             wave_bytes += fsz; wave_ok++; wave_n += n;
             MLOG("pipeline archive: %d new pipeline bases%s%s written to %s (%.1f MB, %.0f ms; compiles held back by the writes so far: %llu, %.0f ms in all)", n - cs - ms,
                  cs ? [NSString stringWithFormat:@" and %d compute pipelines", cs].UTF8String : "", ms ? [NSString stringWithFormat:@" and %d task / mesh pipelines", ms].UTF8String : "",
@@ -20186,6 +20255,7 @@ static void arch_write_batch(int gate_held) {
                  (unsigned long long)atomic_load(&g_ser_holds), atomic_load(&g_ser_held_ns) / 1e6);
         }
     }
+    if (wave_wh_ok) { NSString *wsp = arch_whole_stamp_path(); if (wsp) [arch_whole_stamp() writeToFile:wsp atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
     if (wave_ok) arch_compat_save();
     for (NSUInteger i = 0; i < nw; i++) arch_finish_epoch(work[i]);
     free(oks); free(durs); free(errs);
@@ -20286,9 +20356,49 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
     }
     return 0;
 }
+static int arch_hand_over_wh(ArchEpoch *only, enum ArchFlush mode) {
+    if (!g_arch_cap) return 0;
+    if (mode == ARCH_FLUSH_TIMER && (g_pre_tool || atomic_load(&g_arch_batching) > 0)) return 0;
+    int windowed_timer = mode == ARCH_FLUSH_TIMER && mtl_has_window();
+    if (windowed_timer && arch_recent_present()) return 1;
+    os_unfair_lock_lock(&g_ep_lock);
+    ArchEpoch *old = g_wh_ep;
+    int active = old ? atomic_load(&old->active) : 0;
+    int stale = old && (atomic_load(&old->crashed) || old->deaths != atomic_load(&g_arch_deaths));
+    int any = old && (!only || old == only) && (atomic_load(&old->n) || active || stale);
+    if (!any || (windowed_timer && active)) { os_unfair_lock_unlock(&g_ep_lock); return windowed_timer && active; }
+    os_unfair_lock_unlock(&g_ep_lock);
+    if (windowed_timer && !ser_try_begin()) return 1;
+    uint64_t handover_gen = 0;
+    os_unfair_lock_lock(&g_ep_lock);
+    old = g_wh_ep;
+    any = old && (!only || old == only) && (atomic_load(&old->n) || atomic_load(&old->active) || atomic_load(&old->crashed) || old->deaths != atomic_load(&g_arch_deaths));
+    if (any) {
+        g_wh_ep = nil;   // lazy realloc on next whole capture (never creates a dead serializer on quit)
+        handover_gen = atomic_load(&g_arch_flush_gen);
+        dispatch_group_enter(g_arch_pending);
+    }
+    os_unfair_lock_unlock(&g_ep_lock);
+    if (!any) { if (windowed_timer) ser_end(); return 0; }
+    if (mode != ARCH_FLUSH_FULL && !windowed_timer) atomic_fetch_add(&g_arch_flush_gen, 1);
+    if (windowed_timer) {
+        @autoreleasepool {
+            old->comp = nil;
+            if (!g_arch_batch) g_arch_batch = [NSMutableArray array];
+            [g_arch_batch addObject:old];
+            arch_write_batch(1);
+        }
+    } else {
+        dispatch_group_notify(old->busy, g_arch_q, ^{ @autoreleasepool { arch_enqueue_epoch(old, 0, handover_gen); } });
+        if (mode == ARCH_FLUSH_NOW) arch_batch_drain();
+    }
+    return 0;
+}
 static void arch_flush_from(ArchEpoch *only) { arch_hand_over(only, ARCH_FLUSH_NORMAL); }
 static void arch_flush_full(ArchEpoch *only) { arch_hand_over(only, ARCH_FLUSH_FULL); }
-static void arch_flush(void) { arch_flush_from(nil); }
+static void arch_flush_wh_from(ArchEpoch *only) { arch_hand_over_wh(only, ARCH_FLUSH_NORMAL); }
+static void arch_flush_wh_full(ArchEpoch *only) { arch_hand_over_wh(only, ARCH_FLUSH_FULL); }
+static void arch_flush(void) { arch_flush_from(nil); arch_flush_wh_from(nil); }
 // What the archive has captured and not written, written now, prewarm or not: a quit during a cold start's prewarm otherwise lost the period under way, up to ARCH_PERIOD_MAX
 // bases (Ocarina of Time on an M4: about 2,000 bases, minutes of compiling), built again at the next start. Going to the background (dm_gfx_suspend): wait_ms 0, the write goes
 // on behind (a file is written as .tmp and renamed, so a process killed meanwhile leaves none half-written). Quitting (atexit for ⌘Q, closing the window and exit(); dm_gfx_quit
@@ -20299,9 +20409,11 @@ void mtl_arch_save(int wait_ms, int ending) {
     arch_compat_save();
     if (!g_arch_cap) return;
     uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
+    if (ending && wait_ms > 0) wh_drain(wait_ms < 500 ? wait_ms : 500);
     long late = wait_ms > 0 && arch_harvest_wait(until);
     int n = atomic_load(&g_arch_new);
     arch_hand_over(nil, ARCH_FLUSH_NOW);
+    arch_hand_over_wh(nil, ARCH_FLUSH_NOW);
     if (!wait_ms && !ending) return;
     if (n && wait_ms > 0) MLOG("pipeline archive at exit: writing %d pipelines (up to %d ms)", n, wait_ms);
     late = (wait_ms > 0 && dispatch_group_wait(g_arch_pending, until)) || late;
@@ -20382,7 +20494,7 @@ static void arch_note_new(void) {   // a base was compiled: try a flush after on
     // during a prewarm the game plays through, the flush waits for the period's age (arch_warm_flush_due): look again 10 s later while captures wait, new ones or not
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARCH_FLUSH_INTERVAL_S * (int64_t)NSEC_PER_SEC), g_arch_q, ^{
         atomic_store(&g_arch_sched, 0);
-        int deferred = arch_hand_over(nil, ARCH_FLUSH_TIMER);
+        int deferred = arch_hand_over(nil, ARCH_FLUSH_TIMER) | arch_hand_over_wh(nil, ARCH_FLUSH_TIMER);
         if ((deferred || (atomic_load(&g_warm_running) && atomic_load(&g_warm_bg))) && atomic_load(&g_arch_new) > 0) arch_note_new();
     });
 }
@@ -20441,6 +20553,7 @@ static MTL4RenderPipelineDescriptor *pso_desc4(MTLRenderPipelineDescriptor *d, i
     MTL4FunctionDescriptor *vf = fn4_of_b(d.vertexFunction, off & FN_OFF_MASK), *ff = d.fragmentFunction ? fn4_of_b(d.fragmentFunction, off) : nil;
     if (!vf || (d.fragmentFunction && !ff)) return nil;
     MTL4RenderPipelineDescriptor *m = [MTL4RenderPipelineDescriptor new];
+    m.label = d.label;
     m.vertexFunctionDescriptor = vf; m.fragmentFunctionDescriptor = ff; m.vertexDescriptor = d.vertexDescriptor;
     pso_fixed4(m, d);
     for (int i = 0; i < 8; i++) {
@@ -20932,24 +21045,17 @@ static int pso_pend_try_a(const pso_key *k, id<MTLRenderPipelineState> *out, int
 static int pso_pend_try(const pso_key *k, id<MTLRenderPipelineState> *out) { return pso_pend_try_a(k, out, NULL); }
 // T-224: whole-pipeline promotion (DM_PSO_WHOLE=hot|all|1|ab|0).
 // Hot rasterizing keys are built whole in the background on serial background queues (QOS_CLASS_BACKGROUND, matching
-// dm.nvn.arch-warm-bg so compiles stay on E-cores and never stall gameplay/RT threads), looked up in / captured to the
-// Metal 4 pipeline archive, and stored pinned in g_pso_whole so pso_key stays untouched (keeping DM_AB arm separation,
-// prewarm keys, and two-generation pso_gen_rotate eviction UAF-free). Keys with dual-source blending + MRT
-// (pso_key_keeps_src1_mrt) stay on specialized base pipelines (#4148).
+// dm.nvn.arch-warm-bg so compiles stay on E-cores and never stall gameplay/RT threads), looked up in / captured to a
+// dedicated whole-PSO Metal 4 archive period (wNNNNN-M.mtl4a, stamped by whole_chain.tsv), and cached in g_pso_whole
+// with two-generation rotation and mem_trim support so pso_key stays untouched and GPU slabs stay bounded. Keys with
+// dual-source blending + MRT (pso_key_keeps_src1_mrt) stay on specialized base pipelines (#4148).
 static int wh_all(void) { const char *e = getenv("DM_PSO_WHOLE"); return e && !strcmp(e, "all"); }
-static int wh_env_on(void) {
-    const char *e = getenv("DM_PSO_WHOLE");
-    if (!e || !*e) return 0;
-    if (!strcmp(e, "hot") || !strcmp(e, "all")) return 1;
-    if (!strncmp(e, "ab", 2)) return ab_len() != 0;
-    return atoi(e) != 0;
-}
 static int wh_arch_on(void) { const char *e = getenv("DM_PSO_WHOLE_ARCH"); return !(e && !strcmp(e, "0")); }
-static int wh_arch_active(void) { return wh_env_on() && wh_arch_on(); }
 static int wh_mode(void) {
-    pso4_init();
     const char *e = getenv("DM_PSO_WHOLE");
-    if (e && (!strcmp(e, "hot") || !strcmp(e, "all"))) {
+    if (!e || !*e || !strcmp(e, "0")) return 0;
+    pso4_init();
+    if (!strcmp(e, "hot") || !strcmp(e, "all")) {
         MLOG("DM_PSO_WHOLE=%s: whole pipelines for %s", e, wh_all() ? "every key" : "hot keys");
         return 1;
     }
@@ -20962,6 +21068,7 @@ static inline int wh_eligible(const pso_key *k, NvShader *fs, int merged) {
     return fs && !merged && !fs->rf.reads_prim_id && !pso_key_keeps_src1_mrt(k, fs);
 }
 static nvn_hmap g_pso_whole = {.klen = sizeof(pso_key)};
+static nvn_hmap g_pso_whole_evict = {.klen = sizeof(pso_key)}, g_pso_whole_warm = {.klen = sizeof(pso_key)};
 static nvn_hmap g_wh_bad = {.klen = sizeof(pso_key)};
 typedef struct { uint32_t n; uint64_t f0; } wh_count;
 static nvn_hmap g_wh_hot = {.klen = sizeof(pso_key)};
@@ -20969,6 +21076,18 @@ static _Atomic uint64_t g_wh_hits, g_wh_cold_draws;
 static _Atomic uint64_t g_wh_kicked, g_wh_built, g_wh_ns, g_wh_max_ns, g_wh_fail, g_wh_base_draws, g_wh_taken;
 static _Atomic uint64_t g_wh_arch_hit, g_wh_arch_cap;
 static _Atomic int g_wh_run, g_wh_run_max, g_wh_summary_logged;
+static dispatch_group_t g_wh_group;
+static void wh_drain(int wait_ms) {
+    if (!g_wh_group) return;
+    pthread_override_t ov[WH_SER_MAX]; int nov = 0;
+    if (wait_ms > 0) {
+        pthread_mutex_lock(&g_ser_mu);
+        nov = wh_ser_boost_locked(ov, WH_SER_MAX);
+        pthread_mutex_unlock(&g_ser_mu);
+    }
+    dispatch_group_wait(g_wh_group, wait_ms > 0 ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC) : DISPATCH_TIME_NOW);
+    wh_ser_boost_end(ov, nov);
+}
 static void wh_log_summary(const char *why) {
     uint64_t hits = atomic_load_explicit(&g_wh_hits, memory_order_relaxed);
     uint64_t taken = atomic_load_explicit(&g_wh_taken, memory_order_relaxed);
@@ -20986,7 +21105,7 @@ static void wh_log_summary(const char *why) {
          (unsigned long long)atomic_load_explicit(&g_wh_fail, memory_order_relaxed),
          (unsigned long long)base, (unsigned long long)atomic_load_explicit(&g_wh_cold_draws, memory_order_relaxed));
 }
-static void wh_at_exit(void) { wh_log_summary("atexit"); }
+static void wh_at_exit(void) { atomic_store(&g_warm_stop, 1); wh_drain(500); wh_log_summary("atexit"); }
 static int wh_hot(const pso_key *k) {
     if (!wh_hot_n()) return 1;
     wh_count *c = nvn_hm_get(&g_wh_hot, k); uint64_t f = atomic_load(&g_cur_frame);
@@ -20997,7 +21116,7 @@ static int wh_hot(const pso_key *k) {
     atomic_fetch_add_explicit(&g_wh_cold_draws, 1, memory_order_relaxed); return 0;
 }
 enum { WH_PEND_MAX = 128 };
-typedef struct { pso_key k; __strong id<MTLRenderPipelineState> ps; uint64_t order; uint32_t gen; int used, done; } WhPend;
+typedef struct { pso_key k; __strong id<MTLRenderPipelineState> ps; uint64_t order; uint32_t gen; int used, done, archived; } WhPend;
 static WhPend g_wh_pp[WH_PEND_MAX];
 static pthread_mutex_t g_wh_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_wh_order;
@@ -21009,7 +21128,7 @@ static int wh_pend_try(const pso_key *k, id<MTLRenderPipelineState> *out) {
     pthread_mutex_lock(&g_wh_mu);
     int at = wh_pend_find(k), st = at < 0 ? 0 : g_wh_pp[at].done ? 2 : 1;
     *out = nil;
-    if (st == 2) { *out = g_wh_pp[at].ps; g_wh_pp[at].ps = nil; g_wh_pp[at].used = 0; }
+    if (st == 2) { *out = g_wh_pp[at].ps; g_wh_pp[at].ps = nil; g_wh_pp[at].used = g_wh_pp[at].archived = 0; }
     pthread_mutex_unlock(&g_wh_mu);
     return st;
 }
@@ -21022,14 +21141,14 @@ static int wh_pend_slot(const pso_key *k, uint32_t *gen) {
     }
     if (slot < 0) slot = reclaim;
     if (slot < 0) return -1;
-    g_wh_pp[slot].k = *k; g_wh_pp[slot].ps = nil; g_wh_pp[slot].done = 0; g_wh_pp[slot].used = 1;
+    g_wh_pp[slot].k = *k; g_wh_pp[slot].ps = nil; g_wh_pp[slot].done = 0; g_wh_pp[slot].archived = 0; g_wh_pp[slot].used = 1;
     g_wh_pp[slot].order = ++g_wh_order; *gen = ++g_wh_pp[slot].gen;
     return slot;
 }
 static void wh_pend_abort(int slot, uint32_t gen) {
     pthread_mutex_lock(&g_wh_mu);
     if (slot >= 0 && slot < WH_PEND_MAX && g_wh_pp[slot].used && g_wh_pp[slot].gen == gen) {
-        g_wh_pp[slot].ps = nil; g_wh_pp[slot].used = 0; g_wh_pp[slot].done = 0;
+        g_wh_pp[slot].ps = nil; g_wh_pp[slot].used = 0; g_wh_pp[slot].done = 0; g_wh_pp[slot].archived = 0;
     }
     pthread_mutex_unlock(&g_wh_mu);
 }
@@ -21037,6 +21156,7 @@ static dispatch_queue_t wh_queue(void) {
     static dispatch_queue_t q[8]; static int n; static _Atomic unsigned rr; static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *e = getenv("DM_PSO_WHOLE_Q"); n = e ? atoi(e) : 2; if (n < 1) n = 1; if (n > 8) n = 8;
+        g_wh_group = dispatch_group_create();
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
         for (int i = 0; i < n; i++) q[i] = dispatch_queue_create("dm.nvn.pso-whole", attr);
         atexit(wh_at_exit);
@@ -21046,7 +21166,7 @@ static dispatch_queue_t wh_queue(void) {
     return q[atomic_fetch_add(&rr, 1) % (unsigned)n];
 }
 static void pso_whole_kick(const pso_key *k, NvShader *vs, NvShader *fs) {
-    if (atomic_load(&g_warm_stop)) return;
+    if (atomic_load(&g_warm_stop) || atomic_load_explicit(&g_ser_want_a, memory_order_relaxed)) return;
     MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0);
     if (!d || !pso_desc_formats_valid(d, NULL, NULL)) return;
     d.label = PSO_WHOLE;
@@ -21054,28 +21174,38 @@ static void pso_whole_kick(const pso_key *k, NvShader *vs, NvShader *fs) {
     pthread_mutex_lock(&g_wh_mu); uint32_t gen = 0; int slot = wh_pend_slot(k, &gen); pthread_mutex_unlock(&g_wh_mu);
     if (slot < 0) return;
     g_wh_kicked++;
+    dispatch_queue_t q = wh_queue();
     dispatch_block_t work = dispatch_block_create(DISPATCH_BLOCK_DETACHED, ^{ @autoreleasepool {
-        if (atomic_load(&g_warm_stop)) { wh_pend_abort(slot, gen); return; }
+        if (atomic_load(&g_warm_stop) || atomic_load_explicit(&g_ser_want_a, memory_order_relaxed)) { wh_pend_abort(slot, gen); return; }
+        MTL4RenderPipelineDescriptor *w = g_comp4 ? pso_desc4(d, 0, off) : nil;
+        if (!w) { wh_pend_abort(slot, gen); return; }
         int r = ++g_wh_run; int m = g_wh_run_max; while (r > m && !atomic_compare_exchange_weak(&g_wh_run_max, &m, r)) {}
-        uint64_t t0 = bp_now(); NSError *e = nil; id<MTLRenderPipelineState> ps = nil;
-        if (wh_arch_on() && g_comp4) {
-            MTL4RenderPipelineDescriptor *w = pso_desc4(d, 0, off);
-            if (w) {
-                int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = d.vertexDescriptor.attributes[i].format != MTLVertexFormatInvalid;
-                ps = arch_lookup_sparse_ex(w, vd, NULL, NULL, NULL);
-                if (ps) g_wh_arch_hit++;
-                else if (atomic_load(&g_warm_stop)) { g_wh_run--; wh_pend_abort(slot, gen); return; }
-                else if (arch_capturing()) { int cap = 0; ps = arch_capture_sparse(w, &e, vd, &cap); if (cap) { g_wh_arch_cap++; arch_note_new(); } }
+        uint64_t t0 = bp_now(); NSError *e = nil; id<MTLRenderPipelineState> ps = nil; int archived = 0;
+        if (wh_arch_on()) {
+            int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = d.vertexDescriptor.attributes[i].format != MTLVertexFormatInvalid;
+            ps = arch_lookup_sparse_ex(w, vd, NULL, NULL, NULL);
+            if (ps) { g_wh_arch_hit++; archived = 1; }
+            else if (atomic_load(&g_warm_stop) || atomic_load_explicit(&g_ser_want_a, memory_order_relaxed)) { g_wh_run--; wh_pend_abort(slot, gen); return; }
+            else if (arch_capturing()) {
+                int cap = 0;
+                wh_ser_register();
+                ps = arch_capture_sparse(w, &e, vd, &cap);
+                wh_ser_unregister();
+                if (cap) { g_wh_arch_cap++; archived = 1; arch_note_new(); }
             }
         }
-        if (!ps && atomic_load(&g_warm_stop)) { g_wh_run--; wh_pend_abort(slot, gen); return; }
-        if (!ps) ps = pso_build(d, off, &e);
+        if (!ps) {
+            if (atomic_load(&g_warm_stop) || atomic_load_explicit(&g_ser_want_a, memory_order_relaxed)) { g_wh_run--; wh_pend_abort(slot, gen); return; }
+            wh_ser_register();
+            ps = plain_rps(w, &e);
+            wh_ser_unregister();
+        }
         uint64_t dt = bp_now() - t0; g_wh_run--;
         if (ps) { g_wh_built++; g_wh_ns += dt; uint64_t mx = g_wh_max_ns; while (dt > mx && !atomic_compare_exchange_weak(&g_wh_max_ns, &mx, dt)) {} }
         else { g_wh_fail++; RED_ONCE(193, "DM_PSO_WHOLE: a whole pipeline failed to build (%s); its draws keep the base pipeline", e.localizedDescription.UTF8String); }
-        pthread_mutex_lock(&g_wh_mu); if (g_wh_pp[slot].used && g_wh_pp[slot].gen == gen) { g_wh_pp[slot].ps = ps; g_wh_pp[slot].done = 1; } pthread_mutex_unlock(&g_wh_mu);
+        pthread_mutex_lock(&g_wh_mu); if (g_wh_pp[slot].used && g_wh_pp[slot].gen == gen) { g_wh_pp[slot].ps = ps; g_wh_pp[slot].archived = archived; g_wh_pp[slot].done = 1; } pthread_mutex_unlock(&g_wh_mu);
     } });
-    dispatch_async(wh_queue(), work);
+    dispatch_group_async(g_wh_group, q, work);
 }
 // ---- Hybrid pipelines: a draw never waits for the Metal compiler ----
 // On a pipeline miss the draw first takes its pipeline without compiling (the base made already, or in the pipeline archive: pso_build_ex(..., 0)). Failing that it draws with the
@@ -21638,11 +21768,11 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
       } }
     { static int wm = -1; if (wm < 0) wm = wh_mode();
       if (wm && sw_on(wm) && g_comp4 && wh_eligible(&k, fs, g_pso_lmap != NULL)) {
-          void *wc = nvn_hm_get(&g_pso_whole, &k);
+          void *wc = pso_gen_get(&g_pso_whole, &g_pso_whole_evict, &g_pso_whole_warm, &k);
           if (wc) { atomic_fetch_add_explicit(&g_wh_hits, 1, memory_order_relaxed); return wc; }
           id<MTLRenderPipelineState> wp = nil;
           int st = nvn_hm_get(&g_wh_bad, &k) ? 3 : !wh_hot(&k) ? 4 : wh_pend_try(&k, &wp);
-          if (st == 2 && wp) { g_wh_taken++; hm_put_id(&g_pso_whole, &k, wp); return (__bridge void *)wp; }
+          if (st == 2 && wp) { g_wh_taken++; pso_gen_put(&g_pso_whole, &g_pso_whole_evict, &g_pso_whole_warm, &k, wp, 1); return (__bridge void *)wp; }
           if (st == 2) hm_put_id(&g_wh_bad, &k, NSNull.null);
           else if (st == 0) pso_whole_kick(&k, vs, fs);
           g_wh_base_draws++;
@@ -22719,6 +22849,7 @@ void mtl_warm_stop(void) {
     if (atomic_exchange(&g_warm_stop, 1)) return;
     if (atomic_load(&g_warm_running)) MLOG("pipeline prewarm stopped: the process is ending (%llu lines done)", (unsigned long long)g_warm_done);
     if (atomic_load(&g_pre_running)) MLOG("pipeline prebuild stopped: the process is ending (%d pairs handed out)", (int)atomic_load(&g_pre_next));
+    wh_drain(500);
     wh_log_summary("quit");
 }
 // Wait for the background warm-up to finish (at most timeout_ms): returns how many milliseconds were actually waited, 0 if it is not running. On first install the system shader cache is fully cold; if warm-up is slower than the player entering a run,
@@ -33457,12 +33588,13 @@ static uint32_t pso_cache_cap(void) {
     return pso_cache_cap_for(g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0, getenv("DM_PSO_CACHE_CAP"));
 }
 static uint32_t pso_cache_rotate_all(const char *why, int drain_warm_only) {
-    uint32_t rp = 0, hy = 0, mtk = 0, cp = 0, pb = 0;
+    uint32_t rp = 0, hy = 0, mtk = 0, cp = 0, pb = 0, wh = 0;
     uint32_t warm_left = 0, pinned_left = 0;
     @autoreleasepool {
         NSMutableArray *pb_drop = [NSMutableArray array];
         if (drain_warm_only) {
             rp = pso_gen_drain_warm(&g_pso_warm, NULL, pso_retire_obj, nil);
+            wh = pso_gen_drain_warm(&g_pso_whole_warm, NULL, pso_retire_obj, nil);
             hy = pso_gen_drain_warm(&g_pso_hy_warm, NULL, pso_retire_obj, nil);
             mtk = pso_gen_drain_warm(&g_pso_mtk_warm, NULL, pso_retire_obj, nil);
             cp = pso_gen_drain_warm(&g_cps_warm, NULL, pso_retire_obj, nil);
@@ -33471,6 +33603,7 @@ static uint32_t pso_cache_rotate_all(const char *why, int drain_warm_only) {
             os_unfair_lock_unlock(&g_pbase_lock);
         } else {
             rp = pso_gen_rotate(&g_pso, &g_pso_evict, &g_pso_warm, NULL, pso_retire_obj, nil);
+            wh = pso_gen_rotate(&g_pso_whole, &g_pso_whole_evict, &g_pso_whole_warm, NULL, pso_retire_obj, nil);
             hy = pso_gen_rotate(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, NULL, pso_retire_obj, nil);
             mtk = pso_gen_rotate(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, NULL, pso_retire_obj, nil);
             cp = pso_gen_rotate(&g_cps, &g_cps_evict, &g_cps_warm, NULL, pso_retire_obj, nil);
@@ -33482,15 +33615,15 @@ static uint32_t pso_cache_rotate_all(const char *why, int drain_warm_only) {
         }
         for (id o in pb_drop) pso_retire_obj(o);
         [pb_drop removeAllObjects];
-        warm_left = g_pso_warm.n + g_pso_hy_warm.n + g_pso_mtk_warm.n + g_cps_warm.n;
-        pinned_left = g_pso.n + g_pso_hy.n + g_pso_mtk.n + g_cps.n;
+        warm_left = g_pso_warm.n + g_pso_whole_warm.n + g_pso_hy_warm.n + g_pso_mtk_warm.n + g_cps_warm.n;
+        pinned_left = g_pso.n + g_pso_whole.n + g_pso_hy.n + g_pso_mtk.n + g_cps.n;
     }
-    uint32_t retired = rp + hy + mtk + cp + pb;
+    uint32_t retired = rp + wh + hy + mtk + cp + pb;
     if (!drain_warm_only) g_pso_rot_count++;
     g_pso_rot_retired += retired;
     if (!drain_warm_only || retired) {
-        MLOG("pipeline cache %s (%s): retired %u (render %u, hybrid %u, mesh %u, compute %u, bases %u); warm %u, pinned/hot %u",
-             drain_warm_only ? "warm drain" : "rotation", why, retired, rp, hy, mtk, cp, pb, warm_left, pinned_left);
+        MLOG("pipeline cache %s (%s): retired %u (render %u, whole %u, hybrid %u, mesh %u, compute %u, bases %u); warm %u, pinned/hot %u",
+             drain_warm_only ? "warm drain" : "rotation", why, retired, rp, wh, hy, mtk, cp, pb, warm_left, pinned_left);
     }
     return retired;
 }
@@ -33498,13 +33631,13 @@ static uint32_t pso_cache_pressure_trim(int critical) {
     if (!critical || !g_comp4) return 0;
     uint32_t cap = pso_cache_cap();
     if (!cap) return 0;
-    uint32_t warm_n = g_pso_warm.n + g_pso_hy_warm.n + g_pso_mtk_warm.n + g_cps_warm.n;
+    uint32_t warm_n = g_pso_warm.n + g_pso_whole_warm.n + g_pso_hy_warm.n + g_pso_mtk_warm.n + g_cps_warm.n;
     os_unfair_lock_lock(&g_pbase_lock);
     warm_n += g_pbase_warm.n;
     os_unfair_lock_unlock(&g_pbase_lock);
     if (warm_n) return pso_cache_rotate_all("memory pressure critical", 1);
-    uint32_t gpu_hot = atomic_load_explicit(&g_pbase_arch_n, memory_order_relaxed) + g_pso_mtk_evict.n + g_cps_evict.n;
-    uint32_t tot_hot = g_pso_evict.n + g_pso_hy_evict.n + g_pso_mtk_evict.n + g_cps_evict.n;
+    uint32_t gpu_hot = atomic_load_explicit(&g_pbase_arch_n, memory_order_relaxed) + g_pso_whole_evict.n + g_pso_mtk_evict.n + g_cps_evict.n;
+    uint32_t tot_hot = g_pso_evict.n + g_pso_whole_evict.n + g_pso_hy_evict.n + g_pso_mtk_evict.n + g_cps_evict.n;
     uint32_t half = cap > 1 ? cap / 2 : 1;
     if (gpu_hot >= half || tot_hot >= cap) {
         g_pso_rot_last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -33516,8 +33649,8 @@ static void pso_cache_tick(void) {
     if (!g_comp4) return;
     uint32_t cap = pso_cache_cap();
     if (!cap) return;
-    uint64_t gpu_hot = (uint64_t)atomic_load_explicit(&g_pbase_arch_n, memory_order_relaxed) + g_pso_mtk_evict.n + g_cps_evict.n;
-    uint64_t tot_hot = (uint64_t)g_pso_evict.n + g_pso_hy_evict.n + g_pso_mtk_evict.n + g_cps_evict.n;
+    uint64_t gpu_hot = (uint64_t)atomic_load_explicit(&g_pbase_arch_n, memory_order_relaxed) + g_pso_whole_evict.n + g_pso_mtk_evict.n + g_cps_evict.n;
+    uint64_t tot_hot = (uint64_t)g_pso_evict.n + g_pso_whole_evict.n + g_pso_hy_evict.n + g_pso_mtk_evict.n + g_cps_evict.n;
     uint64_t cap64 = cap;
     if (gpu_hot < cap64 && tot_hot < cap64 * 2) return;
     int hard = (gpu_hot >= cap64 * 2) || (tot_hot >= cap64 * 4);

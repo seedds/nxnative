@@ -222,11 +222,11 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
         for (int i = 0; i < cnt; i++) { if (fbs[(NSUInteger)i] == NSNull.null) continue; DmPartFB *part = [DmPartFB new]; part->t0 = t[i]; part->t1 = t[i + 1]; part->err = f.error;
             for (void (^b)(id<MTL4CommitFeedback>) in ((DmCommitFB *)fbs[(NSUInteger)i])->blocks) b((id<MTL4CommitFeedback>)part); }
     }];
-    pthread_mutex_lock(&g_res_commit_mu);
+    os_unfair_lock_lock(&g_res_commit_mu);
     uint64_t at = commit_now(); for (id fb in fbs) if (fb != NSNull.null) gpu_tag_commit(fb, at);
     uint64_t elapsed = q4_commit_elapsed(buffers, (NSUInteger)nb, o);
     rx_mark_locked();
-    pthread_mutex_unlock(&g_res_commit_mu);
+    os_unfair_lock_unlock(&g_res_commit_mu);
     atomic_fetch_sub_explicit(&g_rx_queued, (uint64_t)nb, memory_order_release);   // after rx_mark_locked() so rx_work_pending() sees no 0 gap between queued and in-flight
     if (cur) g_rx_cb = nil;
     g_rx_cbs++; g_rx_merged += (uint64_t)n; g_rx_last_nb = nb;
@@ -261,9 +261,9 @@ static void rec_exec(const rec_t *r) {
     case RO_COMMIT_REAL: {   // a whole command buffer, after everything recorded before it; a[2] is the commit site
         rx_flush();
         id<MTL4CommandBuffer> buffers[] = {rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
-        pthread_mutex_lock(&g_res_commit_mu);   // apart from the residency set's commit, as the present snapshot's queue commit (nvn_mtl.m res_commit)
+        os_unfair_lock_lock(&g_res_commit_mu);   // apart from the residency set's commit, as the present snapshot's queue commit (nvn_mtl.m res_commit)
         uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
-        rx_mark_locked(); pthread_mutex_unlock(&g_res_commit_mu);
+        rx_mark_locked(); os_unfair_lock_unlock(&g_res_commit_mu);
         q4_commit_slow(elapsed, (const char *)(uintptr_t)a[2]);
         break; }
     case RO_SIGNAL:
@@ -561,11 +561,11 @@ static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW /
     ubc_wait(ubc_head());
     id<MTL4CommandBuffer> buffers[] = {cb}; MTL4CommitOptions *o = commit_opts(fb);
     // Under g_res_commit_mu as the encode thread's commits: nothing lands between a present's copy and its signal (nvn_mtl.m present_copy), which the present would wait for too
-    pthread_mutex_lock(&g_res_commit_mu);
+    os_unfair_lock_lock(&g_res_commit_mu);
     gpu_tag_commit(fb, commit_now());
     uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
     rx_mark_locked();
-    pthread_mutex_unlock(&g_res_commit_mu);
+    os_unfair_lock_unlock(&g_res_commit_mu);
     q4_commit_slow(elapsed, "rec_commit (main command buffer)");
 }
 // An upload batch: its place in the queue is after what is recorded so far (it reads no uniform shadow)
@@ -576,10 +576,10 @@ static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
         return;
     }
     id<MTL4CommandBuffer> buffers[] = {cb};
-    pthread_mutex_lock(&g_res_commit_mu);   // as rec_commit's
+    os_unfair_lock_lock(&g_res_commit_mu);   // as rec_commit's
     uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
     rx_mark_locked();
-    pthread_mutex_unlock(&g_res_commit_mu);
+    os_unfair_lock_unlock(&g_res_commit_mu);
     q4_commit_slow(elapsed, "rec_commit_upload (upload batch)");
 }
 // A queue operation (a sparse texture's mapping update, nvn_mtl.m sparse_*): on the encoding thread in its place among the recorded commits, so it reaches the queue before the upload batch

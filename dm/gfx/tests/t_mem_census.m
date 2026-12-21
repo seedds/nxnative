@@ -273,20 +273,20 @@ int main(void) { @autoreleasepool {
     mtl_pool_add_flags(p_gm, 12 << 20, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
     mtl_pool_add_flags(p_nr, 4 << 20, NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
     {
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int idir = pool_held_base((uint64_t)(uintptr_t)p_dir, 1), igm = pool_held_base((uint64_t)(uintptr_t)p_gm, 1), inr = pool_held_base((uint64_t)(uintptr_t)p_nr, 1);
         int all_lazy = idir >= 0 && !g_pools[idir].buf && igm >= 0 && !g_pools[igm].buf && inr >= 0 && !g_pools[inr].buf;
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         CHECK(all_lazy, "ordinary pools defer zero-copy MTLBuffer allocation until first residency");
     }
     CHECK(mtl_addr((uint64_t)(uintptr_t)p_dir, 4096, &mb, &mo), "direct pool wires on mtl_addr");
     mtl_pool_addressed(p_gm, 12 << 20);
     CHECK(gmem_map() != nil, "gmem_map wires addressed pool without direct lookup");
     {
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int inr = pool_held_base((uint64_t)(uintptr_t)p_nr, 1);
         int nr_lazy = inr >= 0 && !g_pools[inr].buf && !g_pools[inr].res;
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         CHECK(nr_lazy, "non-resident ordinary pool stays unmaterialized after gmem_map");
     }
 

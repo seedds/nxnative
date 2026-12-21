@@ -194,16 +194,21 @@ enum { DLOG_N = 4096, DLOG_MASK = DLOG_N - 1 };
 typedef struct { _Atomic uint64_t seq; _Atomic uintptr_t page; } dlog_ent;
 static dlog_ent g_dlog[DLOG_N];
 static _Atomic uint64_t g_dlog_head;
-static void dlog_record(uintptr_t page) {
+static dlog_ent g_sp_dlog[DLOG_N];
+static _Atomic uint64_t g_sp_dlog_head;
+static void dlog_record_into(dlog_ent *ring, _Atomic uint64_t *head, uintptr_t page) {
     // Release-fetch_add publishes prior r->gen[p] and r->max_gen stores before a reader can observe this ticket in head.
-    uint64_t s = atomic_fetch_add_explicit(&g_dlog_head, 1, memory_order_release);
-    dlog_ent *e = &g_dlog[s & DLOG_MASK];
+    uint64_t s = atomic_fetch_add_explicit(head, 1, memory_order_release);
+    dlog_ent *e = &ring[s & DLOG_MASK];
     atomic_store_explicit(&e->seq, 0, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&e->page, page, memory_order_relaxed);
     atomic_store_explicit(&e->seq, s + 1, memory_order_release);
 }
+static void dlog_record(uintptr_t page) { dlog_record_into(g_dlog, &g_dlog_head, page); }
+static void sp_dlog_record(uintptr_t page) { dlog_record_into(g_sp_dlog, &g_sp_dlog_head, page); }
 uint64_t nvn_dirty_log_now(void) { return atomic_load_explicit(&g_dlog_head, memory_order_acquire); }
+uint64_t nvn_dirty_sparse_log_now(void) { return atomic_load_explicit(&g_sp_dlog_head, memory_order_acquire); }
 uint64_t nvn_dirty_adds(void) { return atomic_load_explicit(&g_adds_total, memory_order_acquire); }
 enum { ADDLOG_N = 64, ADDLOG_MASK = ADDLOG_N - 1 };
 static uintptr_t g_add_log[ADDLOG_N][2];   // under g_slot_mu: [base, end) of each nvn_dirty_add_range
@@ -230,9 +235,9 @@ int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_rang
     pthread_mutex_unlock(&g_slot_mu);
     return (int)n;
 }
-int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
+static int dlog_take_from(const dlog_ent *ring, _Atomic uint64_t *head_p, uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
     uint64_t cur = *cursor;
-    uint64_t head = atomic_load_explicit(&g_dlog_head, memory_order_acquire);
+    uint64_t head = atomic_load_explicit(head_p, memory_order_acquire);
     if (head == cur) return 0;
     if (head - cur > DLOG_N || head - cur > max_pages) {
         *cursor = head;
@@ -240,23 +245,29 @@ int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
     }
     size_t n = 0;
     for (uint64_t s = cur; s < head; s++) {
-        const dlog_ent *e = &g_dlog[s & DLOG_MASK];
+        const dlog_ent *e = &ring[s & DLOG_MASK];
         uint64_t g1 = atomic_load_explicit(&e->seq, memory_order_acquire);
         if (g1 != s + 1) {
-            *cursor = g1 > s + 1 ? atomic_load_explicit(&g_dlog_head, memory_order_acquire) : s;
+            *cursor = g1 > s + 1 ? atomic_load_explicit(head_p, memory_order_acquire) : s;
             return -1;
         }
         uintptr_t pg = atomic_load_explicit(&e->page, memory_order_relaxed);
         atomic_thread_fence(memory_order_acquire);
         uint64_t g2 = atomic_load_explicit(&e->seq, memory_order_relaxed);
         if (g2 != s + 1) {
-            *cursor = g2 > s + 1 ? atomic_load_explicit(&g_dlog_head, memory_order_acquire) : s;
+            *cursor = g2 > s + 1 ? atomic_load_explicit(head_p, memory_order_acquire) : s;
             return -1;
         }
         pages[n++] = pg;
     }
     *cursor = head;
     return (int)n;
+}
+int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
+    return dlog_take_from(g_dlog, &g_dlog_head, cursor, pages, max_pages);
+}
+int nvn_dirty_sparse_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
+    return dlog_take_from(g_sp_dlog, &g_sp_dlog_head, cursor, pages, max_pages);
 }
 static void stamp_page(range_t *r, uintptr_t p) {
     uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
@@ -281,6 +292,7 @@ static void watch_note(range_t *r, uintptr_t p) {
     if (!w) return;
     uint8_t prev = atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel);
     if (prev & WATCH_SPARSE) {
+        sp_dlog_record(rb(r) + (p << g_shift));
         atomic_fetch_add(&g_sparse_writes, 1);
         atomic_fetch_add(&g_sparse_phys_writes, 1);
     }

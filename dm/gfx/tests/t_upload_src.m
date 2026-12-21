@@ -157,10 +157,10 @@ int main(void) { @autoreleasepool {
         upl u0[2];
         for (int i = 0; i < 2; i++) make(&u0[i], m0, &p0, (size_t)i << 20, 256, 128, 600 + i);
         upload_all(u0, 2, &made, &batches);
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i0 = pool_held((uintptr_t)m0, SMALL_POOL);
         int r0 = i0 >= 0 ? g_pools[i0].res : -1;
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         CHECK("addressed <BIG_MIN pool without gmem_map uses temporary upload sources", made == 2);
         CHECK("addressed <BIG_MIN pool without gmem_map stays non-resident after texture upload", r0 == 0);
 
@@ -170,10 +170,10 @@ int main(void) { @autoreleasepool {
         upl u1;
         make(&u1, m1, &p1, 0, 256, 128, 610);
         upload_all(&u1, 1, &made, &batches);
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i1 = pool_held((uintptr_t)m1, SMALL_POOL);
         int r1 = i1 >= 0 ? g_pools[i1].res : -1;
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         CHECK("addressed <BIG_MIN pool with active gmem_map skips temporary upload source", made == 0);
         CHECK("addressed <BIG_MIN pool with active gmem_map wires the pool", r1 == 1);
 
@@ -184,11 +184,11 @@ int main(void) { @autoreleasepool {
         upl u2;
         make(&u2, m2, &p2, 0, 256, 128, 620);
         upload_all(&u2, 1, &made, &batches);
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i2 = pool_held((uintptr_t)m2, SMALL_POOL);
         int r2 = i2 >= 0 ? g_pools[i2].res : -1;
         int s2 = i2 >= 0 ? g_pools[i2].gmem_skip : -1;
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         CHECK("gmem_skip segment uses temporary upload source even with active gmem_map", made == 1);
         CHECK("gmem_skip segment stays non-resident after texture upload", r2 == 0 && s2 == 1);
 

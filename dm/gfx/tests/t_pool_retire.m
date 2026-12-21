@@ -17,7 +17,7 @@ static uint8_t *pages(void) { uint8_t *m = mmap(NULL, LEN, PROT_READ | PROT_WRIT
 static __weak id<MTLBuffer> g_w;
 static void hold(const void *mem) { @autoreleasepool {   // the pool's buffer, weakly
     g_w = nil;
-    pthread_mutex_lock(&g_mu); for (int i = 0; i < g_npool; i++) if (g_pools[i].key == mem) g_w = g_pools[i].buf; pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_lock(&g_mu); for (int i = 0; i < g_npool; i++) if (g_pools[i].key == mem) g_w = g_pools[i].buf; os_unfair_lock_unlock(&g_mu);
 } }
 static int alive(void) { @autoreleasepool { return g_w != nil; } }
 static int gone_within(uint64_t ms) { for (uint64_t t = 0; t < ms; t++) { if (!alive()) return 1; usleep(1000); } return !alive(); }

@@ -41,7 +41,7 @@ static int census_run(const char *why, unsigned long long *named, unsigned long 
     return n;
 }
 static int is_ghost(uint64_t k) { __block int r = 0; os_unfair_lock_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); os_unfair_lock_unlock(&g_smu); return r; }
-static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
+static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
 static unsigned waiting(void) { os_unfair_lock_lock(&g_rh_lk); unsigned n = g_rh_n; os_unfair_lock_unlock(&g_rh_lk); return n; }
 static void settle(void) {   // the released textures' fences pass and the deferred releases run (as in t_image_alias)
     mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); mtl_sub_commit(); mtl_drain();

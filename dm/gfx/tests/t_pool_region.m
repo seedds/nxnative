@@ -12,7 +12,7 @@ void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
-static uint64_t slow_lookups(uint64_t a) { pthread_mutex_lock(&g_mu); int i = pool_find(a, 1); uint64_t n = i >= 0 ? g_pools[i].n_other : 0; pthread_mutex_unlock(&g_mu); return n; }   // lookups of a's pool that took g_mu (mtl_gpu_addr)
+static uint64_t slow_lookups(uint64_t a) { os_unfair_lock_lock(&g_mu); int i = pool_find(a, 1); uint64_t n = i >= 0 ? g_pools[i].n_other : 0; os_unfair_lock_unlock(&g_mu); return n; }   // lookups of a's pool that took g_mu (mtl_gpu_addr)
 static int in_table(const pc_ent *c, const pc_ent *t) { return c >= t && c < t + (1u << PC_BITS); }
 int main(void) { @autoreleasepool {
     mtl_init();

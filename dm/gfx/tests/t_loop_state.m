@@ -44,9 +44,9 @@ static void test_loop_state_fast_wake(void) {
     // Force immediate reuse of the just-completed arena block and clobber its bytes with non-UINT32_MAX data.
     mtl_sub_begin();
     NvArena *recycled = nil;
-    pthread_mutex_lock(&g_mu);
+    os_unfair_lock_lock(&g_mu);
     recycled = arena_new(4096);
-    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_unlock(&g_mu);
     memset(recycled->cpu, 0x01, 4096);
     [g_sub_arenas addObject:recycled];
     uint64_t f1b = mtl_sub_commit();

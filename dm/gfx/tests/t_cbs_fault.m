@@ -110,7 +110,7 @@ int main(void) { @autoreleasepool {
     id<MTLBuffer> early = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared], fine = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared]; res_add(early); res_add(fine);
     res_check(fine, "fine_b", 0); defer_obj_release(fine); fine = nil;   // bound, then retired behind the same submission
     defer_obj_release(early); g_fence++; res_check(early, "late_b", 0); early = nil;   // retired, then bound by the next submission
-    pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu);
     defer_drain();
     CHECK(g_res_late == 1, "the object bound after its fence is reported, the other not");
     printf("failed command buffers' shaders: %d checks, %d failed\n", checks, failed); return failed != 0;

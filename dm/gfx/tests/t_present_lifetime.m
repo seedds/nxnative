@@ -95,7 +95,7 @@ static void submit_and_drain(void) {
     clear_texture(&g_scratch_tex, 0.0f, 0.0f, 0.0f);
     queue_encoded();
     wait_done_fence(mtl_last_fence());
-    defer_drain();
+    defer_drain_wait();
     res_commit();
 }
 static int owner_clean(const char *where) {
@@ -108,9 +108,9 @@ static int owner_clean(const char *where) {
 }
 static int is_resident(id<MTLTexture> t) {
     if (!t) return 0;
-    pthread_mutex_lock(&g_res_mu);
+    os_unfair_lock_lock(&g_res_mu);
     int in = [g_res_objects containsObject:t];
-    pthread_mutex_unlock(&g_res_mu);
+    os_unfair_lock_unlock(&g_res_mu);
     return in;
 }
 static int is_pinned(id<MTLTexture> t) {

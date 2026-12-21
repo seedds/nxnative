@@ -25,7 +25,7 @@ static NvShader *upscaler(const char *key) {
     s->rf.b[1] = (nvn_rbind){.kind = NVN_RB_IMG, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 1, .rw = 1};
     return s;
 }
-static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = o && [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
+static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = o && [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
 int main(void) { @autoreleasepool {
     if (!DM_GAME_UPSCALER_N) { printf("t_mfx_evict: this profile has no upscaler shaders, nothing to check\n"); return 0; }
     setenv("DM_UPSCALER", "metalfx", 1);

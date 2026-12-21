@@ -382,7 +382,7 @@ static void cap_head(void) {
 // CAP_PADD instead of falling into kind-1 outside-pool regions. Regions larger than CAP_SPAN_MAX are written sparsely (header-only CAP_REGN + bounded CAP_RSPA chunks).
 static void cap_pools(uint32_t submit) {   // regions for pools not covered yet (all of them at submit 1), and the replay layer's pool list
     typedef struct { uint64_t lo, hi; } pool_rng;
-    pthread_mutex_lock(&g_mu);
+    os_unfair_lock_lock(&g_mu);
     int n0 = g_npool, nb = g_nbig; pool_rng *ps = malloc((size_t)MAX(n0 + nb, 1) * sizeof *ps); int n = 0;
     for (int i = 0; i < n0; i++) {
         if (g_pools[i].hi <= g_pools[i].lo) continue;
@@ -391,7 +391,7 @@ static void cap_pools(uint32_t submit) {   // regions for pools not covered yet 
         if (!in_big) ps[n++] = (pool_rng){g_pools[i].lo, g_pools[i].hi};
     }
     for (int k = 0; k < nb; k++) if (g_big[k].hi > g_big[k].lo) ps[n++] = (pool_rng){g_big[k].lo, g_big[k].hi};
-    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_unlock(&g_mu);
     qsort_b(ps, (size_t)n, sizeof *ps, ^int(const void *a, const void *b) { uint64_t x = ((const pool_rng *)a)->lo, y = ((const pool_rng *)b)->lo; return x < y ? -1 : x > y; });
     for (int i = 0; i < n;) {   // overlapping pools make one region
         uint64_t lo = ps[i].lo, hi = ps[i].hi; int j = i + 1;

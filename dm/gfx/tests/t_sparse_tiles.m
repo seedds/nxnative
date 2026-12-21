@@ -245,6 +245,84 @@ static void test_sparse_3d(uint8_t *phys) {
     }
     (void)T3;
 }
+// Verify per-NvSparse physical-block index and WATCH_SPARSE dirty-page ring:
+// unrelated sparse writes skip full scans, targeted rewrites hit only their tile (both shared contiguous and mip-tail/unshared),
+// remapping removes old blocks and indexes new ones, and ring overflow falls back cleanly to a full scan.
+static void test_sparse_dirty_index(uint8_t *phys) {
+    const uint64_t TILE = 0x10000;
+    const uint64_t voA = 7ull << 30, voB = (7ull << 30) + (256ull << 20);
+    const uint64_t po0 = 46 * TILE, po1 = 47 * TILE, po2 = 48 * TILE, po3 = 49 * TILE, po_ovf = 50 * TILE;
+    NVNtextureBuilder tb; NVNtexture txA, txB;
+    h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+    h_nvnTextureBuilderSetWidth(&tb, 4096); h_nvnTextureBuilderSetHeight(&tb, 4096);
+    h_nvnTextureBuilderSetLevels(&tb, 13);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+    h_nvnTextureBuilderSetStorage(&tb, (const NVNmemoryPool *)&g_sparse, voA);
+    CHECK("dirty-index texture A", h_nvnTextureInitialize(&txA, &tb));
+    h_nvnTextureBuilderSetLevels(&tb, 1);
+    h_nvnTextureBuilderSetStorage(&tb, (const NVNmemoryPool *)&g_sparse, voB);
+    CHECK("dirty-index texture B", h_nvnTextureInitialize(&txB, &tb));
+
+    const tex_t *TA = (const tex_t *)&txA;
+    uint64_t tail = nvn_tex_level_offset(&TA->d, 6), tail_n = TA->L.layer_size - tail;
+    uint32_t *c1 = malloc(TILE), *c2 = malloc(TILE), *c3 = malloc(TILE), *c4 = malloc(TILE);
+    for (unsigned i = 0; i < TILE / 4; i++) { c1[i] = 0xff112233u; c2[i] = 0xff445566u; c3[i] = 0xff778899u; c4[i] = 0xffaabbccu; }
+
+    dm_guest_write_prepare(phys + po0, 4 * TILE);
+    memcpy(phys + po0, c1, TILE); memcpy(phys + po1, c1, TILE); memcpy(phys + po2, c1, TILE); memcpy(phys + po3, c1, TILE);
+    map_at(voA, TILE, po0, 1);
+    map_at(voA + tail, tail_n, po1, 1);
+    map_at(voB, TILE, po2, 1);
+    id<MTLTexture> mA = resolve(&txA), mB = resolve(&txB);
+    CHECK("dirty-index A/B are placement sparse", mA.isSparse && mB.isSparse);
+    NvPkg *pkA = tex_get(TA->serial), *pkB = tex_get(((const tex_t *)&txB)->serial);
+    NvSparse *psA = pkA->ps, *psB = pkB->ps;
+    CHECK("dirty-index tracks mapped tiles", psA->pnode_n >= 2 && psB->pnode_n >= 1);
+
+    // 1. Unrelated WATCH_SPARSE write (txB) must not trigger a full scan or upload on txA
+    uint64_t cur0 = nvn_dirty_sparse_log_now(), stampA0 = psA->stamp, up0 = g_bp_up_bytes;
+    dm_guest_write_prepare(phys + po2, TILE); memcpy(phys + po2, c2, TILE);
+    CHECK("sparse dirty log advances on WATCH_SPARSE write", nvn_dirty_sparse_log_now() != cur0);
+    uint64_t blkB = (uint64_t)(uintptr_t)(phys + po2) >> 16;
+    CHECK("unrelated block absent from A's index and present in B's", !sp_pidx_has_any(psA, &blkB, 1) && sp_pidx_has_any(psB, &blkB, 1));
+    (void)resolve(&txA);
+    CHECK("unrelated write skips full scan and upload on A", psA->stamp == stampA0 && g_bp_up_bytes == up0 && psA->sp_dlog_cur == nvn_dirty_sparse_log_now());
+    (void)resolve(&txB);
+    CHECK("targeted write updates B", same_tile(mB, 0, 0, 128, 128, c2));
+
+    // 2. Targeted rewrite of A's shared contiguous tile and mip tail (neither triggers a full scan)
+    dm_guest_write_prepare(phys + po0, TILE); memcpy(phys + po0, c2, TILE);
+    (void)resolve(&txA);
+    CHECK("shared tile rewrite uses targeted sync", psA->stamp == stampA0 && same_tile(mA, 0, 0, 128, 128, c2));
+    dm_guest_write_prepare(phys + po1, TILE); memcpy(phys + po1, c3, TILE);
+    (void)resolve(&txA);
+    CHECK("tail tile rewrite uses targeted sync", psA->stamp == stampA0 && same(mA, 6, 0, 0, 64, 64, c3, 64));
+
+    // 3. Remapping tile 0 from po0 to po3 updates the physical-block index
+    map_at(voA, TILE, po3, 1);
+    (void)resolve(&txA);
+    uint64_t blk0 = (uint64_t)(uintptr_t)(phys + po0) >> 16, blk3 = (uint64_t)(uintptr_t)(phys + po3) >> 16;
+    CHECK("remap removes old block and indexes new block", !sp_pidx_has_any(psA, &blk0, 1) && sp_pidx_has_any(psA, &blk3, 1));
+    dm_guest_write_prepare(phys + po3, TILE); memcpy(phys + po3, c3, TILE);
+    (void)resolve(&txA);
+    CHECK("write to remapped physical block updates tile", psA->stamp == stampA0 && same_tile(mA, 0, 0, 128, 128, c3));
+
+    // 4. Ring overflow (> 512 WATCH_SPARSE page writes) falls back cleanly to full scan and still catches po3's write
+    dm_guest_write_prepare(phys + po3, TILE); memcpy(phys + po3, c4, TILE);
+    for (int i = 0; i < 600; i++) {
+        nvn_dirty_protect_sparse(phys + po_ovf, 0x4000);
+        dm_guest_write_prepare(phys + po_ovf, 0x4000);
+        phys[po_ovf] = (uint8_t)i;
+    }
+    (void)resolve(&txA);
+    CHECK("ring overflow falls back to full scan and updates tile", psA->stamp != stampA0 && psA->sp_dlog_cur == nvn_dirty_sparse_log_now() && same_tile(mA, 0, 0, 128, 128, c4));
+
+    h_nvnTextureFinalize(&txA); h_nvnTextureFinalize(&txB);
+    map_at(voA, TILE, 0, 0); map_at(voA + tail, tail_n, 0, 0); map_at(voB, TILE, 0, 0);
+    free(c1); free(c2); free(c3); free(c4);
+}
 int main(void) { @autoreleasepool {
     mtl_init();
     enum { W = 4096, LEVELS = 13, TILE = 0x10000, TW = 128 };
@@ -257,6 +335,7 @@ int main(void) { @autoreleasepool {
     buffer_upload(phys);
     test_column_fence();
     test_sparse_3d(phys);
+    test_sparse_dirty_index(phys);
     NVNtextureBuilder tb; NVNtexture tx; h_nvnTextureBuilderSetDefaults(&tb); h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D); h_nvnTextureBuilderSetWidth(&tb, W); h_nvnTextureBuilderSetHeight(&tb, W);
     h_nvnTextureBuilderSetLevels(&tb, LEVELS); h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE); h_nvnTextureBuilderSetStorage(&tb, (const NVNmemoryPool *)&g_sparse, 0);
     CHECK("sparse texture", h_nvnTextureInitialize(&tx, &tb));

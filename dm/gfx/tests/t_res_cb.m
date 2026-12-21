@@ -30,7 +30,7 @@ static const char *const g_t_qname[3] = {"g_q", "g_q4", "g_pq4"};
 static id g_t_layer_set;
 static void t_committed(int q4, void *cb) {
     int unlocked = 0;
-    if (q4 && pthread_mutex_trylock(&g_res_commit_mu) == 0) { pthread_mutex_unlock(&g_res_commit_mu); unlocked = 1; }
+    if (q4 && os_unfair_lock_trylock(&g_res_commit_mu)) { os_unfair_lock_unlock(&g_res_commit_mu); unlocked = 1; }
     pthread_mutex_lock(&g_t_mu); g_t_commits[q4]++; if (!CFSetContainsValue(g_t_named, cb) || !CFSetContainsValue(g_t_named_snap, cb)) g_t_unnamed[q4]++;
     if (unlocked) g_t_unlocked[q4]++;
     CFSetRemoveValue(g_t_named, cb); CFSetRemoveValue(g_t_named_snap, cb); pthread_mutex_unlock(&g_t_mu);

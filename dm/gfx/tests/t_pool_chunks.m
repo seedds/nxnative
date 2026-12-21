@@ -40,11 +40,11 @@ int main(void) { @autoreleasepool {
     mtl_pool_add(mem, GB);
     CHECK("no buffer until a lookup", g_npool == pools0 && g_nbig == 1);
     CHECK("overlapping buffers: barriers carry alias visibility", resource_vis() & MTL4VisibilityOptionResourceAlias);
-    pthread_mutex_lock(&g_mu); int peeked = pool_peek(base + 100), peek_chunks = g_npool; pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_lock(&g_mu); int peeked = pool_peek(base + 100), peek_chunks = g_npool; os_unfair_lock_unlock(&g_mu);
     CHECK("asking where an address is (the pool walk's statistics) makes no chunk", peeked == -1 && peek_chunks == pools0);
     id<MTLBuffer> a = look(base + 100, 4096);
     CHECK("one chunk", g_npool == pools0 + 1);
-    pthread_mutex_lock(&g_mu); int in_stride = pool_peek(base + 9 * MB), other = pool_peek(base + 300 * MB), n_after = g_npool; pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_lock(&g_mu); int in_stride = pool_peek(base + 9 * MB), other = pool_peek(base + 300 * MB), n_after = g_npool; os_unfair_lock_unlock(&g_mu);
     CHECK("peek finds the chunk of a stride that has one", in_stride >= 0 && g_pools[in_stride].buf == a);
     CHECK("peek of a stride with none: -1, and still no new chunk", other == -1 && n_after == pools0 + 1);
     CHECK("a chunk is far smaller than the pool", a.length <= 3 * BIG_S);
@@ -123,13 +123,13 @@ int main(void) { @autoreleasepool {
         uint64_t s_lo = 0x3fffff0000ull, s_hi = 0x4000010000ull;   // 64 KiB below 4 GiB + 64 KiB above 4 GiB
         mtl_pool_addressed((void *)(uintptr_t)s_lo, s_hi - s_lo);
         int s_idx = -1;
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "test"); }
         int li = pool_peek((uint64_t)(uintptr_t)lone);
         pool_materialize(&g_pools[li]);
         g_pools[g_npool] = g_pools[li]; g_pools[g_npool].lo = (uintptr_t)s_lo; g_pools[g_npool].hi = (uintptr_t)s_hi; g_pools[g_npool].base = (uintptr_t)s_lo; g_pools[g_npool].key = (void *)(uintptr_t)s_lo;
         s_idx = g_npool++; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         mtl_sub_begin();
         const uint8_t *map = (const uint8_t *)gmem_map().contents;
         const uint32_t *w = (const uint32_t *)map;
@@ -167,7 +167,7 @@ int main(void) { @autoreleasepool {
         CHECK("4 GiB-straddling pool splits into two non-zero-span entries reachable via radix",
               split_lo_ok && split_hi_ok && e_slo && e_shi && e_slo != e_shi);
         finish();
-        pthread_mutex_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); os_unfair_lock_unlock(&g_mu);
         mtl_pool_del(lone); mtl_pool_del(sh0); mtl_pool_del(sh1); mtl_drain();
         munmap(reg, 3 * chunk); (void)pg;
     }
@@ -338,11 +338,11 @@ int main(void) { @autoreleasepool {
         // Promotion must drain prior GPU work, drop the buffer-backed texture, retire and release all old chunks before allocating the whole-pool buffer, and let the texture rebuild onto it.
         int base_pools = g_npool;
         {
-            pthread_mutex_lock(&g_mu);
+            os_unfair_lock_lock(&g_mu);
             int cur_chunks = 0;
             for (int i = 0; i < g_npool; i++) if (g_pools[i].key == um) cur_chunks++;
             base_pools = g_npool - cur_chunks;
-            pthread_mutex_unlock(&g_mu);
+            os_unfair_lock_unlock(&g_mu);
         }
         pool_t upool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = um, .size = GB, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
         tex_t bt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99750, .pool = &upool, .mem = um + 100 * MB, .off = 100 * MB};

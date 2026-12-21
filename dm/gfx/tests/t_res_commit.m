@@ -26,7 +26,7 @@ static int wait_signal(dispatch_semaphore_t s) { return dispatch_semaphore_wait(
 static dispatch_semaphore_t hold_lock(dispatch_semaphore_t release) {
     dispatch_semaphore_t held = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        pthread_mutex_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); pthread_mutex_unlock(&g_res_commit_mu); dispatch_semaphore_signal(done); });
+        os_unfair_lock_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); os_unfair_lock_unlock(&g_res_commit_mu); dispatch_semaphore_signal(done); });
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     return done;
 }
@@ -72,7 +72,7 @@ int main(void) { @autoreleasepool {
     NSMutableArray *small = [NSMutableArray array];
     dispatch_semaphore_t held = dispatch_semaphore_create(0), released = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        pthread_mutex_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); usleep(100000); pthread_mutex_unlock(&g_res_commit_mu); dispatch_semaphore_signal(released);
+        os_unfair_lock_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); usleep(100000); os_unfair_lock_unlock(&g_res_commit_mu); dispatch_semaphore_signal(released);
     });
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     uint64_t worst = 0, t_all = bp_now();

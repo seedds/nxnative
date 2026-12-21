@@ -37,9 +37,9 @@ static int in_table(uint64_t addr) {
 }
 static int count_span_entries(void) {
     int c = 0;
-    pthread_mutex_lock(&g_mu);
+    os_unfair_lock_lock(&g_mu);
     for (int i = 0; i < g_npool; i++) if (g_pools[i].reach == REACH_SPAN) c++;
-    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_unlock(&g_mu);
     return c;
 }
 static int gpu_fill_ok(uint64_t addr, uint64_t len, uint8_t val) {
@@ -66,10 +66,10 @@ int main(void) { @autoreleasepool {
     {
         uint8_t *m = pages(SEG);
         pool_t phys; pool_init_sz(&phys, m, SEG, PHYS);
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i = pool_peek((uint64_t)(uintptr_t)m);
         CHECK("physical pool starts with no eager MTLBuffer", i >= 0 && g_pools[i].buf == nil && !g_pools[i].res);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         void *mb = NULL; uint64_t mo = 0;
         CHECK("direct lookup materializes physical pool on demand", mtl_addr((uint64_t)(uintptr_t)m + 4096, 4096, &mb, &mo) && mb && mo == 4096);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
@@ -149,17 +149,17 @@ int main(void) { @autoreleasepool {
             if (r[0] < r[1] && r[0] >= va && r[1] <= va + 3 * SEG) n_entries++;
         }
         CHECK("gmem_map covers 3 segments using resident REACH_SPAN", n_entries == 3 && in_table(va + SEG + 4096));
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i1_mid = pool_peek(va + SEG);
         CHECK("interior seg1 strictly inside REACH_SPAN stays unmaterialized and non-resident", i1_mid >= 0 && !g_pools[i1_mid].buf && !g_pools[i1_mid].res);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         // Direct lookup inside unmaterialized seg1 reuses the resident REACH_SPAN instead of wiring seg1
         void *mid_b = NULL; uint64_t mid_o = 0;
         CHECK("direct lookup inside seg1 reuses resident REACH_SPAN", mtl_addr(va + SEG + 0x1000, 0x1000, &mid_b, &mid_o) && mid_b == span_b);
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         i1_mid = pool_peek(va + SEG);
         CHECK("seg1 remains unmaterialized after interior direct lookup", i1_mid >= 0 && !g_pools[i1_mid].buf && !g_pools[i1_mid].res);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         const uint32_t *gmw = (const uint32_t *)gmt;
         uint32_t v0 = gmw[DMSH_GMEM_RADIX_WORD + ((va >> 39) & 511u)];
         v0 = v0 ? gmw[v0 + ((va >> 30) & 511u)] : 0;
@@ -210,20 +210,20 @@ int main(void) { @autoreleasepool {
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 0);
         CHECK("init block-linear tex in seg0", h_nvnTextureInitialize(&t0, &tb));
         CHECK("seg0 excluded from gmem_map while empty seg1 is admitted", !in_table(va + 4096) && in_table(va + SEG + 4096));
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i0 = pool_peek(va), i1 = pool_peek(va + SEG);
         CHECK("seg0 never materialized or made resident", i0 >= 0 && !g_pools[i0].buf && !g_pools[i0].res && g_pools[i0].gmem_skip);
         CHECK("empty seg1 was wired by gmem_map", i1 >= 0 && g_pools[i1].buf && g_pools[i1].res);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
 
         // Late texture init on already-wired seg1 reclaims its gmem_map-only buffer
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, SEG);
         CHECK("init block-linear tex in already-wired seg1", h_nvnTextureInitialize(&t1, &tb));
         CHECK("seg1 removed from gmem_map on late texture init", !in_table(va + SEG + 4096));
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         i1 = pool_peek(va + SEG);
         CHECK("seg1 buffer defer-reclaimed", i1 >= 0 && !g_pools[i1].buf && !g_pools[i1].res && g_pools[i1].gmem_skip);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
 
         // Adding an NVNbuffer in seg0 immediately re-admits seg0 to gmem_map
         NVNbuffer b0; buf_builder_t bb = {.pool = &virt, .off = 2 * MB, .size = 64 * 1024};
@@ -242,9 +242,9 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&t1);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
         // Verify mtl_pool_unaddress cleaned g_addr
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         CHECK("virtual pool finalize cleans g_addr", !addr_meets(va, va + 64 * MB));
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
@@ -359,9 +359,9 @@ int main(void) { @autoreleasepool {
         mtl_drain(); defer_drain_wait(); res_commit();
         @autoreleasepool {
             id<MTLTexture> cf = texf_w, cv = texv_w;
-            pthread_mutex_lock(&g_res_mu);
+            os_unfair_lock_lock(&g_res_mu);
             int rf = cf && [g_res_objects containsObject:cf], rv = cv && [g_res_objects containsObject:cv];
-            pthread_mutex_unlock(&g_res_mu);
+            os_unfair_lock_unlock(&g_res_mu);
             CHECK("evicted sparse NvPkg Metal textures left residency set", !rf && !rv);
         }
         // Shader read reloads both cleanly
@@ -424,9 +424,9 @@ int main(void) { @autoreleasepool {
         CHECK("rt_other in untouched seg1 stays in g_alias", own_alias_peek(&(alias_key){.pool = (uint64_t)(uintptr_t)&virt, .off = SEG, .d = to->d}) != nil);
         @autoreleasepool {
             id<MTLTexture> c0 = w0, c1 = w1, co = wo;
-            pthread_mutex_lock(&g_res_mu);
+            os_unfair_lock_lock(&g_res_mu);
             int r0 = c0 && [g_res_objects containsObject:c0], r1 = c1 && [g_res_objects containsObject:c1], ro = co && [g_res_objects containsObject:co];
-            pthread_mutex_unlock(&g_res_mu);
+            os_unfair_lock_unlock(&g_res_mu);
             CHECK("unmapped seg0 textures left residency set while seg1 texture stayed resident", !r0 && !r1 && ro);
         }
         // Overwriting seg1 with a different physical pool (p0 over p1) also evicts rt_other from g_alias
@@ -440,18 +440,18 @@ int main(void) { @autoreleasepool {
         // Late REACH_SPAN reclaim: wire seg1 via gmem_map first, then create a REACH_SPAN covering seg0..seg2 and verify interior seg1 is reclaimed
         CHECK("remap seg0 and seg2 for late REACH_SPAN reclaim", map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, 2 * SEG, 0, SEG));
         CHECK("gmem_map wires seg1 first", in_table(va + SEG + 4096));
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i1_pre = pool_peek(va + SEG);
         CHECK("seg1 is wired gmem_map-only before REACH_SPAN", i1_pre >= 0 && g_pools[i1_pre].res && !g_pools[i1_pre].n_other);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         NVNbuffer span_buf; buf_builder_t sbb = {.pool = &virt, .off = 2 * MB, .size = 8 * MB};
         CHECK("init 8 MiB buffer spanning seg0..seg2", h_nvnBufferInitialize(&span_buf, (const NVNbufferBuilder *)&sbb));
         void *sb_ptr = NULL; uint64_t sb_off = 0, sb_gpu = 0, sb_len = 0;
         CHECK("lookup creates REACH_SPAN over seg0..seg2", mtl_gpu_addr_len_why(va + 2 * MB, MTL_LEN_UNKNOWN, &sb_ptr, &sb_off, &sb_gpu, &sb_len, "late-reclaim") && sb_len == 8 * MB);
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i1_post = pool_peek(va + SEG);
         CHECK("newly resident REACH_SPAN reclaims covered gmem_map-only seg1", i1_post >= 0 && !g_pools[i1_post].buf && !g_pools[i1_post].res);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         CHECK("gmem_map still covers seg1 through REACH_SPAN", in_table(va + SEG + 4096));
         os_unfair_lock_lock(&g_smu); char why[256] = ""; int inv_ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
         CHECK("resource owner invariants hold after sparse eviction and virtual unmaps", inv_ok);
@@ -519,10 +519,10 @@ int main(void) { @autoreleasepool {
         uint64_t pgen_tex = atomic_load(&g_pool_gen);
         id<MTLBuffer> gm_tex = gmem_map();
         h_nvnTextureFinalize(&tx0);
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int i2 = pool_peek(va + 2 * SEG);
         CHECK("finalizing non-last texture keeps seg2 gmem_skip and g_pool_gen unchanged", i2 >= 0 && g_pools[i2].gmem_skip && atomic_load(&g_pool_gen) == pgen_tex && gmem_map() == gm_tex);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         h_nvnTextureFinalize(&tx1);
         CHECK("finalizing last texture clears seg2 gmem_skip and bumps g_pool_gen", atomic_load(&g_pool_gen) != pgen_tex && in_table(va + 2 * SEG + 4096));
 
@@ -638,21 +638,21 @@ int main(void) { @autoreleasepool {
 
         CHECK("fully-covered ordinary pool excluded from gmem_map; partial & empty pools admitted",
               !in_table(va_full + 4096) && in_table(va_part + 4096) && in_table(va_late + 4096));
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int ifull = pool_peek(va_full), ipart = pool_peek(va_part), ilate = pool_peek(va_late);
         CHECK("fully-covered ordinary pool not resident and marked gmem_skip", ifull >= 0 && !g_pools[ifull].res && g_pools[ifull].gmem_skip);
         CHECK("partially-covered ordinary pool stays resident in gmem_map", ipart >= 0 && g_pools[ipart].res && !g_pools[ipart].gmem_skip);
         CHECK("empty ordinary pool wired before late texture init", ilate >= 0 && g_pools[ilate].res && !g_pools[ilate].gmem_skip);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
 
         // Late full-coverage texture init on already-wired ordinary pool reclaims its gmem_map-only buffer
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_late, 0);
         CHECK("init full-coverage tex in already-wired ordinary pool", h_nvnTextureInitialize(&t_late, &tb));
         CHECK("late full-coverage ordinary pool removed from gmem_map and reclaimed", !in_table(va_late + 4096));
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         ilate = pool_peek(va_late);
         CHECK("late ordinary pool buffer defer-reclaimed", ilate >= 0 && !g_pools[ilate].buf && !g_pools[ilate].res && g_pools[ilate].gmem_skip);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
 
         // Finalizing the texture in p_full immediately re-admits p_full
         h_nvnTextureFinalize(&t_full);

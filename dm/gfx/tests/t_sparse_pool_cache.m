@@ -88,10 +88,10 @@ int main(void) { @autoreleasepool {
     CHECK(nvn_sparse_pool(&virt), "the pool reads through its page table");
     const uint64_t virtual_base = (uint64_t)(uintptr_t)virt.vp->base;
     CHECK(mtl_addr_known(virtual_base, 0x4000), "the new sparse run is immediately visible to a range lookup");
-    pthread_mutex_lock(&g_mu);
+    os_unfair_lock_lock(&g_mu);
     int run_index = pool_peek(virtual_base);
     CHECK(run_index >= 0 && !g_pools[run_index].buf, "mapping and probing the sparse run leave its Metal buffer deferred");
-    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_unlock(&g_mu);
     void *run_buffer = NULL;
     uint64_t run_offset = UINT64_MAX, run_gpu = 0;
     CHECK(mtl_gpu_addr(virtual_base, 0x4000, &run_buffer, &run_offset, &run_gpu) &&
@@ -345,22 +345,22 @@ int main(void) { @autoreleasepool {
         id<MTLTexture> lt_old = tex_get(lt->serial);
         id<MTLBuffer> b_old = lt_old ? lt_old.buffer : nil;
         CHECK(lt_old && b_old, "sparse linear texture is backed directly by the run buffer");
-        pthread_mutex_lock(&g_res_mu); int old_res = b_old && [g_res_objects containsObject:b_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int old_res = b_old && [g_res_objects containsObject:b_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(old_res, "old run buffer is resident");
         // Verify DM_RES_CHECK=1 visits bindless registered views and their backing buffers.
         g_res_check_on = 1;
         treg_res_check();
-        pthread_mutex_lock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu);
         NSArray *u_tex = g_res_last_use ? [g_res_last_use objectForKey:lt_old] : nil;
         NSArray *u_buf = g_res_last_use ? [g_res_last_use objectForKey:b_old] : nil;
-        pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_unlock(&g_res_mu);
         g_res_check_on = 0;
         CHECK(u_tex && u_buf && [u_buf[0] unsignedLongLongValue] == g_fence + 1, "DM_RES_CHECK tracks bindless linear texture and its backing run buffer");
         uint64_t reup_before = g_pkg_reuploads;
         // Map the adjacent 64 KB run: vrun_set merges [lv, lv+0x10000) and [lv+0x10000, lv+0x20000) into a new Metal buffer.
         CHECK(map(&virt, &phys, lv + 0x10000, 0x70000, 0x10000), "adjacent range mapped to trigger run merge");
         mtl_sub_commit(); mtl_drain();
-        pthread_mutex_lock(&g_res_mu); int kept_res = [g_res_objects containsObject:b_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int kept_res = [g_res_objects containsObject:b_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(kept_res, "replaced run buffer stays resident while the linear texture still references it");
         mtl_sub_begin();   // treg_sparse_notes notes the linear texture's serial, not the block-linear one
         os_unfair_lock_lock(&g_rmu);
@@ -376,7 +376,7 @@ int main(void) { @autoreleasepool {
         id<MTLBuffer> b_new = lt_new ? lt_new.buffer : nil;
         CHECK(lt_new && b_new && b_new != b_old, "linear texture switched to the merged run's new Metal buffer");
         next_sub();   // drain retire_resume(b_old)
-        pthread_mutex_lock(&g_res_mu); int old_gone = ![g_res_objects containsObject:b_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int old_gone = ![g_res_objects containsObject:b_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(old_gone, "old run buffer leaves residency once the linear texture switches to the new buffer");
         // Unmapping the linear texture's range drops the texture and releases the run buffer.
         CHECK(map(&virt, NULL, lv, 0, 0x10000), "linear texture's range unmapped");
@@ -384,7 +384,7 @@ int main(void) { @autoreleasepool {
         pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
         CHECK(tex_get(lt->serial) == nil, "unmapping drops the sparse linear texture");
         next_sub();
-        pthread_mutex_lock(&g_res_mu); int new_gone = ![g_res_objects containsObject:b_new]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int new_gone = ![g_res_objects containsObject:b_new]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(new_gone, "unmapped run buffer leaves residency instead of staying pinned");
         mtl_reg_tex(6, NULL, NULL); mtl_reg_tex(7, NULL, NULL);
         h_nvnTextureFinalize(&ltx); h_nvnTextureFinalize(&bltx);
@@ -408,7 +408,7 @@ int main(void) { @autoreleasepool {
         CHECK(bt_old && tb_old, "clipped buffer texture resolves onto the first run buffer");
         CHECK(map(&virt, &phys, bv + 0x10000, 0x70000, 0x10000), "adjacent range mapped to merge buffer texture's run");
         mtl_sub_commit(); mtl_drain();
-        pthread_mutex_lock(&g_res_mu); int tb_kept = [g_res_objects containsObject:tb_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int tb_kept = [g_res_objects containsObject:tb_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(tb_kept, "replaced run buffer stays resident while buffer texture still references it");
         mtl_sub_begin();
         os_unfair_lock_lock(&g_rmu);
@@ -420,14 +420,14 @@ int main(void) { @autoreleasepool {
         id<MTLBuffer> tb_new = bt_new ? bt_new.buffer : nil;
         CHECK(tb_invalid && bt_new && tb_new && tb_new != tb_old, "buffer texture invalidates on run merge and switches to the merged run buffer");
         next_sub();
-        pthread_mutex_lock(&g_res_mu); int tb_old_gone = ![g_res_objects containsObject:tb_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int tb_old_gone = ![g_res_objects containsObject:tb_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(tb_old_gone, "buffer texture's old run buffer leaves residency after switch");
         CHECK(map(&virt, NULL, bv, 0, 0x20000), "buffer texture's range unmapped");
         next_sub();
         os_unfair_lock_lock(&g_rmu); void *bv_none = tex_fast(8); os_unfair_lock_unlock(&g_rmu);
         CHECK(bv_none == NULL && tex_get(bt->serial) == nil, "unmapping drops the sparse buffer texture");
         next_sub();
-        pthread_mutex_lock(&g_res_mu); int tb_new_gone = ![g_res_objects containsObject:tb_new]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int tb_new_gone = ![g_res_objects containsObject:tb_new]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(tb_new_gone, "unmapped buffer texture's run buffer leaves residency");
         mtl_reg_tex(8, NULL, NULL);
         h_nvnTextureFinalize(&btx);

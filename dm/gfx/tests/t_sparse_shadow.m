@@ -141,7 +141,7 @@ int main(void) {
     dispatch_semaphore_t started = dispatch_semaphore_create(0), finished = dispatch_semaphore_create(0);
     __block post_rec completion = {.n = 1, .ops = malloc(sizeof(post_op))};
     *completion.ops = (post_op){.kind = POST_SHADOW_WB, .addr = sh_va + waited_offset, .copy_end = sh_va + waited_offset + 1};
-    pthread_mutex_lock(&g_vp_mu);
+    os_unfair_lock_lock(&g_vp_mu);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         pthread_mutex_lock(&g_post_mu);
         dispatch_semaphore_signal(started);
@@ -151,7 +151,7 @@ int main(void) {
     dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
     long waiting = dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC));
     CHECK("completion waits for the sparse mutex", waiting != 0 && !atomic_load(&completion.claimed));
-    pthread_mutex_unlock(&g_vp_mu);
+    os_unfair_lock_unlock(&g_vp_mu);
     if (waiting) dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
     CHECK("completion publishes the GPU write without another submit", atomic_load(&completion.claimed) && p1_mem[waited_offset] == 0xC5);
 

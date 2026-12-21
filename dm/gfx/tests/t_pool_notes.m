@@ -241,7 +241,7 @@ int main(void) { @autoreleasepool {
     same_as_whole(b16, "the patched table holds what a table built whole does (a texture over a live twin's base)");
     atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);
     defer_drain();
-    pthread_mutex_lock(&g_res_mu); int base_res = [g_res_objects containsObject:base8]; pthread_mutex_unlock(&g_res_mu);
+    os_unfair_lock_lock(&g_res_mu); int base_res = [g_res_objects containsObject:base8]; os_unfair_lock_unlock(&g_res_mu);
     id<MTLBuffer> b17 = table();
     CHECK(!base8.heap && base_res && entry(b17, 8) == entry(b15, 8), "submissions later the table still names the view, and its parent, an allocation of its own, is resident");
     // The twin finalized and unregistered: nothing holds the base, and the next texture of another description over the storage takes it

@@ -381,14 +381,14 @@ static NvAccel *as_new(uint64_t address,uint64_t metal_size,uint64_t guest_size)
     // The owner lookup, allocation and registry reservation form one transaction
     // with pool_take_out. There is no later republish that can resurrect a pool
     // finalized (or replaced at the same address) while this build is encoded.
-    pthread_mutex_lock(&g_mu);int i=pool_find(address,guest_size);
+    os_unfair_lock_lock(&g_mu);int i=pool_find(address,guest_size);
     if(i<0)MDIE("[RED] acceleration-structure storage was retired before allocation");
     a.pool=g_pools[i].key;a.guestSize=guest_size;a.object=[g_dev newAccelerationStructureWithSize:metal_size];
     if(!a.object)MDIE("[RED] Metal AS allocation of %llu bytes failed",(unsigned long long)metal_size);
     res_add(a.object);
     pthread_mutex_lock(&g_as_mu);if(!g_as)g_as=[NSMutableDictionary dictionary];
     as_evict_locked(address, guest_size, nil, gone);
-    g_as[@(address)]=a;pthread_mutex_unlock(&g_as_mu);pthread_mutex_unlock(&g_mu);return a;
+    g_as[@(address)]=a;pthread_mutex_unlock(&g_as_mu);os_unfair_lock_unlock(&g_mu);return a;
 }
 static void as_compact_buf(NvAccel *a, int force) {
     if(!force && !(a.flags&NVN_AS_ALLOW_COMPACTION))return;
@@ -441,9 +441,9 @@ static void as_mtl3_exec(void (^encode)(id<MTLAccelerationStructureCommandEncode
             }];
         }];
         [cb commit];
-        pthread_mutex_lock(&g_res_commit_mu);
+        os_unfair_lock_lock(&g_res_commit_mu);
         [g_q4 waitForEvent:event value:done];
-        pthread_mutex_unlock(&g_res_commit_mu);
+        os_unfair_lock_unlock(&g_res_commit_mu);
     });
     rec_publish();
     g_last_end_relaxed=0;

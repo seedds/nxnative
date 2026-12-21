@@ -29,9 +29,9 @@ static pool_snap *snap2d(void) {
     return NULL;
 }
 static int in_res_objects(id o) {
-    pthread_mutex_lock(&g_res_mu);
+    os_unfair_lock_lock(&g_res_mu);
     int ok = [g_res_objects containsObject:o];
-    pthread_mutex_unlock(&g_res_mu);
+    os_unfair_lock_unlock(&g_res_mu);
     return ok;
 }
 static void read_mark(int i) {
@@ -159,7 +159,7 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin();
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "drain submission completed");
     for (int i = 0; i < 1000 && atomic_load(&g_seg_inflight); i++) usleep(1000);
-    defer_drain(); res_commit();
+    defer_drain_wait(); res_commit();
     CHECK(!weak_rt20 || !in_res_objects(weak_rt20), "retired placed texture t20 has left residency");
     (void)rt20_heap;
 

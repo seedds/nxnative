@@ -12,7 +12,7 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } else printf("PASS: %s\n", label); } while (0)
 enum { MB = 1 << 20, HELD = 24, BIG = 3 * MB, SMALL_N = 32, SMALL = 64 << 10, EDGE = 256, OUT = (HELD + 1 + SMALL_N) * 2 * EDGE };
-static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
+static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
 static unsigned long queued(void) { pthread_mutex_lock(&g_deferred_mu); unsigned long n = g_deferred.count; pthread_mutex_unlock(&g_deferred_mu); return n; }
 static void settle(void) { for (int i = 0; i < 400 && queued(); i++) { @autoreleasepool { defer_drain(); res_commit(); } usleep(5000); } @autoreleasepool { res_commit(); } }
 static uint32_t word(unsigned tag, size_t i) { return (uint32_t)(tag * 2654435761u + (uint32_t)i * 40503u + 1); }

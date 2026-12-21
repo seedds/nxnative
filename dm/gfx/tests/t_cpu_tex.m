@@ -450,8 +450,8 @@ static void excluded_and_large_dlog(void) {
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
     defer_drain(); munmap(mem, len);
 }
-static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
-static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu); defer_drain(); } }   // the GPU passed every fence
+static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
+static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain(); } }   // the GPU passed every fence
 // The GPU's first write over a texture taken from its storage (cpu_unc_drop): every serial that held the package now holds its texture, the package goes, and the serials go one by
 // one, the last through the ghost table. The texture stays resident while any serial entry, live or finalized, holds it, and leaves the residency set with the last. Ocarina of Time's
 // 260x260 terrain tiles handed over this way left the set with the package, or with the first holder a ghost eviction dropped, while still drawn: GPU address faults (#1326)
@@ -497,7 +497,7 @@ static void handover_holders(void) {
 // own_retire_locked). An object an entry holds waits in the owner; its last count going hands it back behind the submission then in flight, so the entry's last encodings complete
 // before it leaves the residency set. The entry here holds a view of the texture (an sRGB / linear twin's): the entry's own drop retires the view, and only the owner's hand-back
 // retires the texture. One step of the GPU: fence() passes one fence
-static void fence(void) { g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu); defer_drain(); }
+static void fence(void) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain(); }
 static void retire_after_completion(void) {
     id<MTLTexture> x = [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]];
     res_add(x); res_commit();
@@ -569,7 +569,7 @@ static void defer_drain_wait_inflight(void) {
         p->entered = entered; p->gate = gate; p->done = &done;
         defer_obj_at(p, 1, g_fence + 1);
     }
-    g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu);
+    g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu);
     pthread_t drainer, releaser;
     pthread_create(&drainer, NULL, defer_drain_worker, NULL);
     dispatch_semaphore_wait(entered, DISPATCH_TIME_FOREVER);   // drainer has popped p from g_deferred and is mid-dealloc
@@ -579,7 +579,7 @@ static void defer_drain_wait_inflight(void) {
     defer_drain_wait();
     CHECK(done == 1, "defer_drain_wait blocks until an in-flight defer_drain finishes dealloc");
     pthread_join(releaser, NULL); pthread_join(drainer, NULL);
-    g_fence = f0; pthread_mutex_lock(&g_mu); g_done = d0; pthread_mutex_unlock(&g_mu);
+    g_fence = f0; pthread_mutex_lock(&g_done_mu); g_done = d0; pthread_mutex_unlock(&g_done_mu);
 }
 // A CPU write published through a buffer must be visible to a texture sharing its
 // storage. Compare no flush, a direct pool flush, and a buffer-relative flush.

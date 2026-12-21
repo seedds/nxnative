@@ -373,9 +373,9 @@ int main(void) { @autoreleasepool {
         }
         CHECK(init_ok, "16 small virtual pools initialize");
         int sorted_ok = 1, found_ok = 1;
-        pthread_mutex_lock(&g_vp_mu);
+        os_unfair_lock_lock(&g_vp_mu);
         for (int i = 1; i < g_nvp; i++) if (g_vp[i - 1]->base + g_vp[i - 1]->len > g_vp[i]->base) sorted_ok = 0;
-        pthread_mutex_unlock(&g_vp_mu);
+        os_unfair_lock_unlock(&g_vp_mu);
         for (int i = 0; i < NVP; i++) {
             if (!nvn_sparse_alias(vaddrs[i], vaddrs[i] + 64) || nvn_host_readable(vaddrs[i], 64)) found_ok = 0;
         }
@@ -384,9 +384,9 @@ int main(void) { @autoreleasepool {
         // Finalize odd-indexed pools (front/middle/back in address order) and verify remaining entries stay sorted and accurate.
         for (int i = 1; i < NVP; i += 2) h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vps[i]);
         sorted_ok = 1; found_ok = 1;
-        pthread_mutex_lock(&g_vp_mu);
+        os_unfair_lock_lock(&g_vp_mu);
         for (int i = 1; i < g_nvp; i++) if (g_vp[i - 1]->base + g_vp[i - 1]->len > g_vp[i]->base) sorted_ok = 0;
-        pthread_mutex_unlock(&g_vp_mu);
+        os_unfair_lock_unlock(&g_vp_mu);
         for (int i = 0; i < NVP; i += 2) {
             if (!nvn_sparse_alias(vaddrs[i], vaddrs[i] + 64) || nvn_host_readable(vaddrs[i], 64)) found_ok = 0;
         }

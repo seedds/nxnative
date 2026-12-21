@@ -30,7 +30,7 @@ static int all_resident(const void *p, size_t n) {
     for (size_t i = 0; ok && i < np; i++) ok = (v[i] & MINCORE_INCORE) != 0;
     free(v); return ok;
 }
-static int in_set(id<MTLAllocation> b) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:b]; pthread_mutex_unlock(&g_res_mu); return r; }
+static int in_set(id<MTLAllocation> b) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:b]; os_unfair_lock_unlock(&g_res_mu); return r; }
 static void *race_add(void *arg) { res_add((__bridge id<MTLAllocation>)arg); return NULL; }
 int main(void) { @autoreleasepool {
     mtl_init();

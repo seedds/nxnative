@@ -38,7 +38,7 @@
 #import "DmGameMenu.h"
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
-enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
+enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME, C_CAMERA, C_CAMERA_IGNORE };   // touch ownership; C_CAMERA adjusts Darksiders II's camera directly
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_touch_btn, g_shake_btn, g_kbd_btn;
@@ -250,6 +250,8 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     NSMapTable<UITouch *, NSNumber *> *_owner;     // touch → control (with the key for C_BTN or the stick for C_STICK, << 8)
     UITouch *_stick[2]; CGPoint _stickNow[2];      // the touch holding each stick and where it is now (0 left, 1 right)
     CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past K_RSTICK_R
+    CGPoint _cameraTouchLast;
+    BOOL _cameraTouchActive;
     uint64_t _faceBits, _dpadBits, _btnBits;
     NSMapTable<UITouch *, NSNumber *> *_faceOf;    // which keys each touch on the diamond currently holds
     CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one layer per key
@@ -781,10 +783,31 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     for (int i = 0; i < 16; i++) if (!_game[i]) { _game[i] = t; [_owner setObject:@(C_GAME | (uint64_t)i << 8) forKey:t]; return YES; }
     return NO;
 }
+- (BOOL)usesNativeCameraTouch {
+    const char *enabled = getenv("DM_DS2_CAMERA_TOUCH");
+    return enabled && enabled[0] == '1';
+}
+- (BOOL)inCameraTouchArea:(CGPoint)p {
+    CGRect b = _layout.game;
+    return !_tap && !CGRectIsEmpty(b) && CGRectContainsPoint(b, p) && p.x >= CGRectGetMidX(b);
+}
+- (void)cameraTouchBeginAt:(CGPoint)p {
+    _cameraTouchLast = dm_game_touch_point(_layout.game, p);
+    _cameraTouchActive = YES;
+}
+- (void)cameraTouchMoveTo:(CGPoint)p {
+    if (!_cameraTouchActive) return;
+    CGPoint q = dm_game_touch_point(_layout.game, p);
+    dm_camera_touch_push((float)(q.x - _cameraTouchLast.x), (float)(q.y - _cameraTouchLast.y));
+    _cameraTouchLast = q;
+}
+- (void)cameraTouchEnd { _cameraTouchActive = NO; }
+
 // While an offline HTML page is shown over the picture (web_apple.m front_web_touch), a touch no control would take goes to the page instead of the game's touch screen:
 // the gamepad lets it through. The same tests as touchesBegan
 int front_web_touch(void);
 - (BOOL)controlAt:(CGPoint)p {
+    if ([self inCameraTouchArea:p] && [self usesNativeCameraTouch]) return YES;
     if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;
     if (_tap) return NO;
     if ([self btnAt:p] >= 0) return YES;
@@ -818,22 +841,32 @@ static BOOL isDirectScreenTouch(UITouch *t) {
         }
     }
     for (UITouch *t in ts) {
-        if (_padOff) { game |= [self gameBegin:t]; continue; }
         CGPoint p = [t locationInView:self];
-        if (_layout.separated && !CGRectContainsPoint(_layout.controls, p)) { game |= [self gameBegin:t]; continue; }
+        BOOL cameraArea = [self usesNativeCameraTouch] && [self inCameraTouchArea:p];
+        if (_padOff) {
+            if (cameraArea) {
+                if (_cameraTouchActive) [_owner setObject:@(C_CAMERA_IGNORE) forKey:t];
+                else { [_owner setObject:@(C_CAMERA) forKey:t]; [self cameraTouchBeginAt:p]; }
+            } else game |= [self gameBegin:t];
+            continue;
+        }
+        if (_layout.separated && !CGRectContainsPoint(_layout.controls, p) && !cameraArea) { game |= [self gameBegin:t]; continue; }
         int hit = _tap ? -1 : [self btnAt:p];   // the menu button took its own touches (menuTakes)
         if (hit >= 0) { [_owner setObject:@(C_BTN | (uint64_t)hit << 8) forKey:t]; continue; }
         if (_tap) { game |= [self gameBegin:t]; continue; }
-        // diamond, D-pad, left stick: take the one with the smallest distance / grab radius, if it is <= 1
+        // Physical touch controls win over camera drags; an unclaimed right-half picture touch belongs to the native camera.
         CGFloat best = 1; int kind = C_NONE, idx = 0;
         CGFloat f = dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)); if (f <= best) { best = f; kind = C_FACE; }
         if (self.dpadOn) { CGFloat d = dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0); if (d < best) { best = d; kind = C_DPAD; } }
-        if (self.leftStickOn && !_stick[0]) { CGFloat s = dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (s < best) { best = s; kind = C_STICK; } }
-        if (kind == C_NONE && self.rightStickOn && !_stick[1] && [self inRightArea:p]) { kind = C_STICK; idx = 1; _rCentre = p; }   // the right stick: centred where the touch lands
+        if (self.leftStickOn && !_stick[0]) { CGFloat v = dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (v < best) { best = v; kind = C_STICK; } }
+        if (kind == C_NONE && !cameraArea && self.rightStickOn && !_stick[1] && [self inRightArea:p]) { kind = C_STICK; idx = 1; _rCentre = p; }
         if (kind == C_FACE) { [_owner setObject:@(C_FACE) forKey:t]; [_faceOf setObject:@([self faceAt:p]) forKey:t]; }
         else if (kind == C_DPAD) [_owner setObject:@(C_DPAD) forKey:t];
         else if (kind == C_STICK) { [_owner setObject:@(C_STICK | (uint64_t)idx << 8) forKey:t]; _stick[idx] = t; _stickNow[idx] = p; }
-        else game |= [self gameBegin:t];
+        else if (cameraArea) {
+            if (_cameraTouchActive) [_owner setObject:@(C_CAMERA_IGNORE) forKey:t];
+            else { [_owner setObject:@(C_CAMERA) forKey:t]; [self cameraTouchBeginAt:p]; }
+        } else game |= [self gameBegin:t];
     }
     if (game) [self pushGame];
     [self recompute];
@@ -846,6 +879,12 @@ static BOOL isDirectScreenTouch(UITouch *t) {
         else if (c == C_STICK) { _stickNow[v >> 8] = p;
             if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
                 if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
+        else if (c == C_CAMERA) {
+            NSArray<UITouch *> *samples = [e coalescedTouchesForTouch:t];
+            if (samples.count) {
+                for (UITouch *sample in samples) [self cameraTouchMoveTo:[sample locationInView:self]];
+            } else [self cameraTouchMoveTo:p];
+        }
         else if (c == C_GAME) game = YES;
     }
     if (game) [self pushGame];
@@ -855,6 +894,11 @@ static BOOL isDirectScreenTouch(UITouch *t) {
     BOOL game = NO;
     for (UITouch *t in ts) {
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue;
+        if ((v & 0xff) == C_CAMERA) {
+            if (ended) [self cameraTouchMoveTo:[t locationInView:self]];
+            else dm_camera_touch_clear();
+            [self cameraTouchEnd];
+        }
         if ((v & 0xff) == C_GAME && (v >> 8) < 16) { _game[v >> 8] = nil; game = YES; }
         [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t]; for (int i = 0; i < 2; i++) if (t == _stick[i]) _stick[i] = nil;
     }
@@ -863,7 +907,7 @@ static BOOL isDirectScreenTouch(UITouch *t) {
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:YES]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:NO]; }
-- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
+- (void)reset { dm_camera_touch_clear(); _cameraTouchActive = NO; [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
 
 // ---- Shapes ----
 static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }

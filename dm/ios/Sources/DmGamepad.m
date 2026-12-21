@@ -399,6 +399,8 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     return self;
 }
 - (void)dealloc {
+    dm_camera_touch_clear();
+    _cameraTouchActive = NO;
     if (g_kbd_owner == self) {
         _keyboard.keyboardInput.keyChangedHandler = nil;
         g_kbd_owner = nil;
@@ -551,7 +553,12 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
     [super willMoveToSuperview:newSuperview];
-    if (!newSuperview) [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeMenu) object:nil];
+    if (!newSuperview) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeMenu) object:nil];
+        // The view may be detached while a finger is down or after its last sample was queued.
+        dm_camera_touch_clear();
+        _cameraTouchActive = NO;
+    }
 }
 - (void)showMenu {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeMenu) object:nil];
@@ -1091,7 +1098,13 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 }
 - (void)windowResignedKey:(NSNotification *)note {
     if (g_view != self) return;
-    if (!note.object || note.object == self.window) kbd_reset();
+    if (!note.object || note.object == self.window) {
+        kbd_reset();
+        // UIKit normally cancels active touches on focus loss; clear explicitly as well so
+        // a queued native camera delta can never be applied after returning to the game.
+        dm_camera_touch_clear();
+        _cameraTouchActive = NO;
+    }
 }
 
 // ---- Physical controllers ----

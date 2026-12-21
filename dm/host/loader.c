@@ -601,6 +601,8 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
         else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
+        else if (!strcmp(key, "CRY_MAXFPS")) m->cry_maxfps = v;
+        else if (!strcmp(key, "CRY_RENDER_PERIOD")) m->cry_render_period = v;
         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
             char ob[40], nb[40]; size_t n;

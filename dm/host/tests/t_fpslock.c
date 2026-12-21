@@ -159,6 +159,39 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 91) {
+        // 91..95: CryEngine sys_MaxFPS (int32) + Saber render-thread minimum period (float s, CAP_SECS_F32):
+        // 91 = 60 fps (30 -> 60, 0.022 -> 16.167 ms; re-applies if cutscene resets sys_MaxFPS to 30);
+        // 92 = 30 fps (30 stays 30, 0.022 <= 33.333 ms untouched; 60 -> 30);
+        // 93 = 0 (leaves both untouched); 94 = pre-init (-1 / 0.0) untouched until initialized;
+        // 95 = out-of-range offsets ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].cry_maxfps = which == 95 ? len : 0x6100;
+        g_mod[0].cry_render_period = which == 95 ? len + 4 : 0x6200;
+        int32_t *mx = (int32_t *)(base + 0x6100);
+        float *per = (float *)(base + 0x6200);
+        *mx = which == 94 ? -1 : which == 92 ? 60 : 30;
+        *per = which == 94 ? 0.0f : 0.022f;
+        if (which == 92) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 93) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 95));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 91) {
+            assert(*mx == 60 && fabsf(*per - ms_want(60) * 1e-3f) < 1e-6f && writes == 2);
+            *mx = 30; dm_fps_lock_tick();
+            assert(*mx == 60 && writes == 3);
+        } else if (which == 92) {
+            assert(*mx == 30 && fabsf(*per - 0.022f) < 1e-6f && writes == 1);
+        } else if (which == 93 || which == 95) {
+            assert(*mx == 30 && fabsf(*per - 0.022f) < 1e-6f && writes == 0);
+        } else {
+            assert(*mx == -1 && *per == 0.0f && writes == 0);
+            *mx = 30; *per = 0.022f; dm_fps_lock_tick();
+            assert(*mx == 60 && fabsf(*per - ms_want(60) * 1e-3f) < 1e-6f && writes == 2);
+        }
+        munmap(base, len); return;
+    }
     if (which >= 85) {
         // 85..90: Katana MaxFPSType uint8 enum (0=30, 1=60, 2=120 fps):
         // 85 = 60 fps (0 -> 1, re-applied if game resets to 0); 86 = 30 fps (1 -> 0);
@@ -582,7 +615,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 91; i++) {
+    for (int i = 0; i < 96; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

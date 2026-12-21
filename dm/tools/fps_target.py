@@ -1369,6 +1369,242 @@ def find_katana_fps_mode(img, text_end, ro_off, data_off, data_end=None):
     return addr, f'Katana MaxFPSType enum at main+{addr:#x} (setter {setter_pc:#x})'
 
 
+def find_cryengine_fps(img, text_end, ro_off, data_off, data_end=None):
+    """Locate CryEngine's sys_MaxFPS CVar int32 and Saber's render-thread minimum period float.
+
+    sys_MaxFPS is anchored on IConsole::Register("sys_MaxFPS", &var, default, ...) in main.
+    The render-thread period is anchored on the nn::os::SleepThread wait that sleeps
+    (int64)((period - elapsed) * 1e6f) * 1000 ns when period > elapsed.
+    """
+    end_limit = len(img) if data_end is None else data_end
+    if b'sys_MaxFPS\0' not in img[ro_off:data_off]:
+        return None, ''
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+
+    def resolve_adrp_add(lo, k, reg, extra=0, allow_bl=False):
+        off = extra
+        r = reg
+        for j in range(k - 4, lo - 4, -4):
+            u = word(j)
+            if u in (0xd65f03c0, 0xd65f0fff) or (u & 0xfffffc1f) == 0xd61f0000:
+                return None
+            if not allow_bl and ((u >> 26) == 0x25 or (u & 0xfffffc1f) == 0xd63f0000):
+                return None
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + off
+            if (u & 0xff800000) == 0x91000000 and (u & 31) == r and off == extra:
+                off += ((u >> 10) & 0xfff) << (12 * ((u >> 22) & 1))
+                r = (u >> 5) & 31
+                continue
+            if writes(u) == r:
+                return None
+        return None
+
+    # Step 1: IConsole::Register("sys_MaxFPS", &g_sys_MaxFPS, default_imm, ...)
+    str_vas = []
+    pos = ro_off
+    while True:
+        idx = img.find(b'sys_MaxFPS\0', pos, data_off)
+        if idx < 0:
+            break
+        if idx == ro_off or img[idx - 1] == 0:
+            str_vas.append(idx)
+        pos = idx + 1
+
+    maxfps_cands = {}
+    for str_va in str_vas:
+        tlo = str_va & 0xfff
+        for rn in range(31):
+            pat = struct.pack('<I', 0x91000001 | (tlo << 10) | (rn << 5))
+            for pc in _sites(img, pat, text_end):
+                page_va = resolve_adrp_add(max(0, pc - 32), pc, rn, tlo)
+                if page_va != str_va:
+                    continue
+                # Find the virtual call blr xV after loading the name into x1.
+                blr_pc = None
+                blr_reg = None
+                for k in range(pc + 4, min(text_end, pc + 64), 4):
+                    u = word(k)
+                    if (u & 0xfffffc1f) == 0xd63f0000:
+                        blr_pc = k
+                        blr_reg = (u >> 5) & 31
+                        break
+                    if u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or (u & 0xfffffc1f) == 0xd61f0000:
+                        break
+                if blr_pc is None or blr_reg is None:
+                    continue
+                # Walk back to the start of this call setup block.
+                blk_lo = max(0, pc - 40)
+                for k in range(pc - 4, blk_lo - 4, -4):
+                    u = word(k)
+                    if (u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or
+                            (u & 0xfffffc1f) in (0xd61f0000, 0xd63f0000) or
+                            (u & 0x7e000000) == 0x34000000 or (u & 0x7e000000) == 0x36000000 or
+                            (u & 0xff000010) == 0x54000000):
+                        blk_lo = k + 4
+                        break
+                # Verify vtable dispatch through [x0], w3 immediate default, and x2 static global.
+                vt_base = None
+                has_vtable = False
+                has_w3_imm = False
+                x2_va = None
+                for k in range(blr_pc - 4, blk_lo - 4, -4):
+                    u = word(k)
+                    if vt_base is None and (u & 0xffc0001f) == (0xf9400000 | blr_reg):
+                        vt_base = (u >> 5) & 31
+                    elif vt_base is not None and not has_vtable and u == (0xf9400000 | vt_base):
+                        has_vtable = True
+                    if not has_w3_imm:
+                        if u == 0x2a1f03e3 or (u & 0xff80001f) in (0x52800003, 0x12800003):
+                            has_w3_imm = True
+                    if x2_va is None and (u & 0xff80001f) == 0x91000002:
+                        lo = ((u >> 10) & 0xfff) << (12 * ((u >> 22) & 1))
+                        va = resolve_adrp_add(blk_lo, k, (u >> 5) & 31, lo)
+                        if va is not None and data_off <= va <= end_limit - 4 and (va & 3) == 0:
+                            x2_va = va
+                if has_vtable and has_w3_imm and x2_va is not None:
+                    maxfps_cands[x2_va] = pc
+
+    if len(maxfps_cands) > 1:
+        return None, '[RED] multiple CryEngine sys_MaxFPS globals qualify'
+    if not maxfps_cands:
+        return None, ''
+    maxfps_va, maxfps_site = next(iter(maxfps_cands.items()))
+
+    # Step 2: Saber CryEngine render-thread minimum frame period float (seconds)
+    # anchored on nn::os::SleepThread((int64)((period - elapsed) * 1e6f) * 1000).
+    period_cands = {}
+    if b'_ZN2nn2os11SleepThreadENS_8TimeSpanE\0' in img:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import nso_match
+        try:
+            module = nso_match.Image(img, text_end)
+        except nso_match.MatchError:
+            module = None
+        if module is not None:
+            pos = 0
+            while True:
+                idx = img.find(b'\x38\x9e', pos, text_end)
+                if idx < 0:
+                    break
+                pos = idx + 2
+                if (idx & 3) != 2:
+                    continue
+                pc = idx - 2
+                w = word(pc)
+                if (w & 0xfffffc00) != 0x9e380000:  # fcvtzs xD, sN
+                    continue
+                xd, sn = w & 31, (w >> 5) & 31
+                # Require mul x0, xD, xM (with xM = 1000) and bl SleepThread shortly after.
+                sleep_pc = None
+                mul_reg = None
+                for k in range(pc + 4, min(text_end, pc + 24), 4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == 0x9b007c00:  # mul x0, xA, xB
+                        ra, rb = (u >> 5) & 31, (u >> 16) & 31
+                        if ra == xd:
+                            mul_reg = rb
+                        elif rb == xd:
+                            mul_reg = ra
+                    elif (u >> 26) == 0x25:
+                        imm = (u & 0x3ffffff) - ((u & 0x2000000) << 1)
+                        if module._plt_import(k + imm * 4) == '_ZN2nn2os11SleepThreadENS_8TimeSpanE':
+                            sleep_pc = k
+                        break
+                    elif u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or (u & 0xfffffc1f) == 0xd61f0000:
+                        break
+                if sleep_pc is None or mul_reg is None:
+                    continue
+                has_1000 = any(
+                    (word(k) & 0xffe0001f) == (0x52800000 | mul_reg) and ((word(k) >> 5) & 0xffff) == 1000
+                    for k in range(max(0, pc - 24), sleep_pc, 4)
+                )
+                if not has_1000:
+                    continue
+                # Walk back to verify fmul 1e6f, fsub sPer - sElap, b.le over sleep, fcmp sPer, sElap, ldr sPer, [xB, #imm].
+                win_lo = max(0, pc - 64)
+                fmul_pc = s_diff = s_scale = None
+                for k in range(pc - 4, win_lo - 4, -4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == (0x1e200800 | sn):  # fmul sN, sA, sB
+                        fmul_pc = k
+                        sa, sb = (u >> 5) & 31, (u >> 16) & 31
+                        # Check which operand is 1e6f (0x49742400).
+                        for cand_scale, cand_diff in ((sb, sa), (sa, sb)):
+                            for m in range(k - 4, max(0, k - 36) - 4, -4):
+                                um = word(m)
+                                if (um & 0xfffffc1f) == (0x1e270000 | cand_scale):  # fmov sScale, wT
+                                    wt = (um >> 5) & 31
+                                    lo16 = hi16 = None
+                                    for c in range(m - 4, max(0, m - 24) - 4, -4):
+                                        uc = word(c)
+                                        if (uc & 0xffe0001f) == (0x72a00000 | wt):
+                                            hi16 = (uc >> 5) & 0xffff
+                                        elif (uc & 0xffe0001f) == (0x52800000 | wt):
+                                            lo16 = (uc >> 5) & 0xffff
+                                    if hi16 == 0x4974 and lo16 == 0x2400:
+                                        s_scale, s_diff = cand_scale, cand_diff
+                                    break
+                                if (um & 0xffc0001f) == (0xbd400000 | cand_scale):  # ldr sScale, [xR, #imm]
+                                    imm_f = ((um >> 10) & 0xfff) * 4
+                                    va = resolve_adrp_add(max(0, m - 24), m, (um >> 5) & 31, imm_f)
+                                    if va is not None and ro_off <= va <= data_off - 4 and word(va) == 0x49742400:
+                                        s_scale, s_diff = cand_scale, cand_diff
+                                    break
+                            if s_scale is not None:
+                                break
+                        break
+                if fmul_pc is None or s_diff is None:
+                    continue
+                fsub_pc = s_per = s_elap = None
+                for k in range(fmul_pc - 4, max(0, fmul_pc - 24) - 4, -4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == (0x1e203800 | s_diff):  # fsub sDiff, sPer, sElap
+                        fsub_pc = k
+                        s_per, s_elap = (u >> 5) & 31, (u >> 16) & 31
+                        break
+                if fsub_pc is None or s_per is None or s_elap is None:
+                    continue
+                ble_pc = None
+                for k in range(fsub_pc - 4, max(0, fsub_pc - 24) - 4, -4):
+                    u = word(k)
+                    if (u & 0xff00001f) == 0x5400000d:  # b.le
+                        imm19 = (u >> 5) & 0x7ffff
+                        if imm19 & 0x40000:
+                            imm19 -= 0x80000
+                        tgt = k + imm19 * 4
+                        if sleep_pc + 4 <= tgt <= sleep_pc + 16:
+                            ble_pc = k
+                        break
+                if ble_pc is None:
+                    continue
+                fcmp_pc = None
+                for k in range(ble_pc - 4, max(0, ble_pc - 16) - 4, -4):
+                    u = word(k)
+                    if u == (0x1e202000 | (s_elap << 16) | (s_per << 5)):  # fcmp sPer, sElap
+                        fcmp_pc = k
+                        break
+                if fcmp_pc is None:
+                    continue
+                for k in range(fcmp_pc - 4, max(0, fcmp_pc - 20) - 4, -4):
+                    u = word(k)
+                    if (u & 0xffc0001f) == (0xbd400000 | s_per):  # ldr sPer, [xB, #imm]
+                        xb = (u >> 5) & 31
+                        imm_f = ((u >> 10) & 0xfff) * 4
+                        va = resolve_adrp_add(max(0, k - 96), k, xb, imm_f, allow_bl=(xb >= 19))
+                        if va is not None and data_off <= va <= end_limit - 4 and (va & 3) == 0:
+                            period_cands[va] = k
+                        break
+
+    if len(period_cands) > 1:
+        return None, '[RED] multiple CryEngine render-period globals qualify'
+    period_va, period_site = next(iter(period_cands.items())) if period_cands else (None, None)
+    desc = f'CryEngine sys_MaxFPS at main+{maxfps_va:#x} (reg {maxfps_site:#x})'
+    if period_va is not None:
+        desc += f', render period at main+{period_va:#x} (sleep {period_site:#x})'
+    return (maxfps_va, period_va), desc
+
+
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import nso
@@ -1385,9 +1621,12 @@ if __name__ == '__main__':
                 km, km_why = find_katana_fps_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
                 if km_why: why = km_why
                 else:
-                    t, t_why = find_nlg_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0])
-                    if t_why: why = t_why
+                    cr, cr_why = find_cryengine_fps(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                    if cr_why: why = cr_why
                     else:
-                        c, c_why = find_criterion_timing(img, m.text_end, m.segments[2][0], len(img) + m.bss)
-                        if c_why: why = c_why
+                        t, t_why = find_nlg_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0])
+                        if t_why: why = t_why
+                        else:
+                            c, c_why = find_criterion_timing(img, m.text_end, m.segments[2][0], len(img) + m.bss)
+                            if c_why: why = c_why
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

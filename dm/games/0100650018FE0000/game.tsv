@@ -31,5 +31,6 @@ sys_resource	0xa00000
 
 # ---- Graphics ----
 depth_mode	zero
+fps_target	60
 shader_groups	/data/=data /localization/=localization /engine/=engine
 shader_note	Kingdom Come: Deliverance - Royal Edition shaders

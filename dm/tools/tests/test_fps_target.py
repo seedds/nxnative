@@ -725,5 +725,107 @@ class KatanaFpsModeTest(unittest.TestCase):
         self.assertTrue(why.startswith('[RED] '), why)
 
 
+class CryEngineFpsTest(unittest.TestCase):
+    SLEEP = 0x7000
+    UNLOCK = 0x7040
+
+    def make_image(self, *, maxfps_va=0xa200, period_va=0xa408, with_string=True,
+                   with_period=True, rodata_scale=False, dup_maxfps=False, dup_period=False):
+        img = bytearray(END)
+        str_va = RO + 0x100
+        scale_va = RO + 0x140
+        if with_string:
+            img[str_va:str_va + 11] = b'sys_MaxFPS\0'
+        struct.pack_into('<I', img, scale_va, 0x49742400)  # 1e6f
+        img[RO + 0x200:RO + 0x226] = b'_ZN2nn2os11SleepThreadENS_8TimeSpanE\0'
+
+        def emit_reg(at, var_va, name_reg=1):
+            words = [
+                0xf9400008,                                                        # ldr x8, [x0]
+                ADRP(name_reg, at + 4, str_va),
+                0x91000001 | ((str_va & 0xfff) << 10) | (name_reg << 5),          # add x1, xR, #lo
+                ADRP(2, at + 12, var_va),
+                0x91000002 | ((var_va & 0xfff) << 10) | (2 << 5),                 # add x2, x2, #lo
+                0xf9402108,                                                        # ldr x8, [x8, #0x40]
+                0x12800003,                                                        # mov w3, #-1
+                0xd63f0100,                                                        # blr x8
+                RET,
+            ]
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        def emit_sleep(at, per_va, use_rodata=False):
+            words = [
+                ADRP(20, at, per_va),
+                0x91000014 | ((per_va & 0xfff) << 10) | (20 << 5),                # add x20, x20, #lo
+                BL(at + 8, self.UNLOCK),
+                0xbd400280,                                                        # ldr s0, [x20]
+                0x1e282000,                                                        # fcmp s0, s8
+            ]
+            # b.le jumps past bl SleepThread
+            body_len = 8 if use_rodata else 9
+            words.append(0x5400000d | (((body_len + 1) & 0x7ffff) << 5))          # b.le after_sleep
+            if use_rodata:
+                p_adrp = at + len(words) * 4
+                words.extend([
+                    ADRP(8, p_adrp, scale_va),
+                    0xbd400101 | (((scale_va & 0xfff) // 4) << 10),               # ldr s1, [x8, #lo]
+                    0x1e283800,                                                    # fsub s0, s0, s8
+                ])
+            else:
+                words.extend([
+                    0x52848008,                                                    # movz w8, #0x2400
+                    0x72a92e88,                                                    # movk w8, #0x4974, lsl #16
+                    0x1e283800,                                                    # fsub s0, s0, s8
+                    0x1e270101,                                                    # fmov s1, w8
+                ])
+            p_bl = at + (len(words) + 4) * 4
+            words.extend([
+                0x1e210800,                                                        # fmul s0, s0, s1
+                0x52807d09,                                                        # movz w9, #0x3e8
+                0x9e380008,                                                        # fcvtzs x8, s0
+                0x9b097d00,                                                        # mul x0, x8, x9
+                BL(p_bl, self.SLEEP),
+                RET,
+            ])
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        emit_reg(0x1000, maxfps_va)
+        if dup_maxfps:
+            emit_reg(0x1100, maxfps_va + 4, name_reg=9)
+        if with_period:
+            emit_sleep(0x2000, period_va, use_rodata=rodata_scale)
+        if dup_period:
+            emit_sleep(0x2200, period_va + 4, use_rodata=False)
+        return bytes(img)
+
+    def _run(self, img):
+        with patch('nso_match.Image') as MockImg:
+            MockImg.return_value._plt_import.side_effect = (
+                lambda t: '_ZN2nn2os11SleepThreadENS_8TimeSpanE' if t == self.SLEEP else None
+            )
+            return fps_target.find_cryengine_fps(img, TEXT, RO, DATA, END)
+
+    def test_finds_maxfps_and_render_period(self):
+        got, why = self._run(self.make_image())
+        self.assertEqual(got, (0xa200, 0xa408), why)
+        got2, why2 = self._run(self.make_image(rodata_scale=True))
+        self.assertEqual(got2, (0xa200, 0xa408), why2)
+
+    def test_finds_maxfps_without_render_period(self):
+        got, why = self._run(self.make_image(with_period=False))
+        self.assertEqual(got, (0xa200, None), why)
+
+    def test_missing_string_returns_none(self):
+        self.assertEqual(self._run(self.make_image(with_string=False)), (None, ''))
+
+    def test_multiple_candidates_fail_closed(self):
+        got, why = self._run(self.make_image(dup_maxfps=True))
+        self.assertIsNone(got)
+        self.assertTrue(why.startswith('[RED] '), why)
+        got2, why2 = self._run(self.make_image(dup_period=True))
+        self.assertIsNone(got2)
+        self.assertTrue(why2.startswith('[RED] '), why2)
+
+
 if __name__ == '__main__':
     unittest.main()

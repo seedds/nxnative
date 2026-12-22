@@ -658,9 +658,9 @@ int dm_guest_heap_uma_claim(uint64_t *base, size_t *size) {
         pthread_mutex_unlock(&g_map_lock);
         return 0;
     }
-    g_heap_uma_min = g_heap_cur;
+    if (g_heap_cur > g_heap_uma_min) g_heap_uma_min = g_heap_cur;
     if (base) *base = (uint64_t)(uintptr_t)g_heap;
-    if (size) *size = g_heap_cur;
+    if (size) *size = g_heap_uma_min;
     pthread_mutex_unlock(&g_map_lock);
     return 1;
 }

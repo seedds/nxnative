@@ -726,9 +726,8 @@ $(B)/t_stick_deadzone: t_stick_deadzone.c ../stick_deadzone.h ../pad_hid.h ../pa
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_stick_deadzone.c
 $(B)/t_switch2: t_switch2.c ../switch2_proto.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_switch2.c
-run: $(B)/t_gmem_v2
 $(B)/t_gmem_v2: t_gmem_v2.c ../../gfx/nvn/nvn_gmem_v2.h ../../gfx/nvn/dmsh_abi.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I../../gfx/nvn -o $@ t_gmem_v2.c
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I../../gfx/nvn -o $@ t_gmem_v2.c
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.

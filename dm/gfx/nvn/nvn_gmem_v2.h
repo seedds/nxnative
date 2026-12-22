@@ -87,14 +87,34 @@ static inline void nvn_gmem_v2_plan(
         if (span > 0 && span <= NVN_GMEM_V2_MAX_SPAN) {
             uint32_t ncells = (uint32_t)(span >> NVN_GMEM_V2_L1_SHIFT);
             uint32_t blocks = 0;
-            uint64_t last_cell = UINT64_MAX;
+            uint64_t last_partial_cell = UINT64_MAX;
             for (size_t i = 0; i < nr; i++) {
-                uint64_t c0 = (ranges[i].lo - l1_base) >> NVN_GMEM_V2_L1_SHIFT;
-                uint64_t c1 = ((ranges[i].hi - 1ull) - l1_base) >> NVN_GMEM_V2_L1_SHIFT;
-                if (last_cell != UINT64_MAX && c0 <= last_cell) c0 = last_cell + 1ull;
-                if (c0 <= c1) {
-                    blocks += (uint32_t)(c1 - c0 + 1ull);
-                    last_cell = c1;
+                uint64_t lo = ranges[i].lo;
+                uint64_t hi = ranges[i].hi > NVN_GMEM_V2_MAX_VA ? NVN_GMEM_V2_MAX_VA : ranges[i].hi;
+                if (hi <= lo) continue;
+                uint64_t c0 = (lo - l1_base) >> NVN_GMEM_V2_L1_SHIFT;
+                uint64_t c1 = ((hi - 1ull) - l1_base) >> NVN_GMEM_V2_L1_SHIFT;
+                uint64_t first_full = (lo + (NVN_GMEM_V2_L1_BYTES - 1ull)) & ~(NVN_GMEM_V2_L1_BYTES - 1ull);
+                uint64_t last_full_end = hi & ~(NVN_GMEM_V2_L1_BYTES - 1ull);
+                if (first_full < last_full_end) {
+                    uint64_t full_c0 = (first_full - l1_base) >> NVN_GMEM_V2_L1_SHIFT;
+                    uint64_t full_c1 = ((last_full_end - 1ull) - l1_base) >> NVN_GMEM_V2_L1_SHIFT;
+                    if (c0 < full_c0 && c0 != last_partial_cell) {
+                        blocks++;
+                        last_partial_cell = c0;
+                    }
+                    blocks++; // 1 shared L2 block for all full interior 1 MiB cells [full_c0..full_c1]
+                    if (c1 > full_c1 && c1 != last_partial_cell) {
+                        blocks++;
+                        last_partial_cell = c1;
+                    }
+                } else {
+                    for (uint64_t c = c0; c <= c1; c++) {
+                        if (c != last_partial_cell) {
+                            blocks++;
+                            last_partial_cell = c;
+                        }
+                    }
                 }
             }
             p->l1_base = l1_base;
@@ -189,21 +209,64 @@ static inline void nvn_gmem_v2_fill(
         uint32_t h_lo = (uint32_t)hi;
         uint32_t h_hi_k = (uint32_t)((hi >> 32) & 0xFFFFu) | ((map_idx & 0x3FFFu) << 16);
 
-        uint64_t p0 = lo >> NVN_GMEM_V2_L2_SHIFT;
-        uint64_t p1 = (hi - 1ull) >> NVN_GMEM_V2_L2_SHIFT;
-        for (uint64_t pg = p0; pg <= p1; pg++) {
-            uint32_t c = (uint32_t)(((pg << NVN_GMEM_V2_L2_SHIFT) - p->l1_base) >> NVN_GMEM_V2_L1_SHIFT);
-            uint32_t blk = l1[c];
-            if (!blk) {
-                blk = ++next_blk;
-                l1[c] = blk;
+        uint64_t first_full = (lo + (NVN_GMEM_V2_L1_BYTES - 1ull)) & ~(NVN_GMEM_V2_L1_BYTES - 1ull);
+        uint64_t last_full_end = hi & ~(NVN_GMEM_V2_L1_BYTES - 1ull);
+        if (first_full < last_full_end) {
+            // Leading partial 1 MiB cell
+            if (lo < first_full) {
+                uint32_t c0 = (uint32_t)((lo - p->l1_base) >> NVN_GMEM_V2_L1_SHIFT);
+                uint32_t blk = l1[c0];
+                if (!blk) { blk = ++next_blk; l1[c0] = blk; }
+                uint64_t p0 = lo >> NVN_GMEM_V2_L2_SHIFT;
+                uint64_t p1 = (first_full - 1ull) >> NVN_GMEM_V2_L2_SHIFT;
+                for (uint64_t pg = p0; pg <= p1; pg++) {
+                    uint32_t idx = (uint32_t)(pg & (NVN_GMEM_V2_L2_PER_BLK - 1u));
+                    uint32_t *leaf = l2 + ((size_t)blk * NVN_GMEM_V2_L2_PER_BLK + idx) * NVN_GMEM_V2_LEAF_WORDS;
+                    leaf[0] = d_lo; leaf[1] = d_hi; leaf[2] = h_lo; leaf[3] = h_hi_k;
+                }
             }
-            uint32_t idx = (uint32_t)(pg & (NVN_GMEM_V2_L2_PER_BLK - 1u));
-            uint32_t *leaf = l2 + ((size_t)blk * NVN_GMEM_V2_L2_PER_BLK + idx) * NVN_GMEM_V2_LEAF_WORDS;
-            leaf[0] = d_lo;
-            leaf[1] = d_hi;
-            leaf[2] = h_lo;
-            leaf[3] = h_hi_k;
+            // All full interior 1 MiB cells share 1 byte-identical 4 KiB L2 block
+            uint32_t shared_blk = ++next_blk;
+            uint32_t *base_leaf = l2 + ((size_t)shared_blk * NVN_GMEM_V2_L2_PER_BLK) * NVN_GMEM_V2_LEAF_WORDS;
+            for (uint32_t idx = 0; idx < NVN_GMEM_V2_L2_PER_BLK; idx++) {
+                uint32_t *leaf = base_leaf + (size_t)idx * NVN_GMEM_V2_LEAF_WORDS;
+                leaf[0] = d_lo; leaf[1] = d_hi; leaf[2] = h_lo; leaf[3] = h_hi_k;
+            }
+            uint64_t full_c0 = (first_full - p->l1_base) >> NVN_GMEM_V2_L1_SHIFT;
+            uint64_t full_c1 = ((last_full_end - 1ull) - p->l1_base) >> NVN_GMEM_V2_L1_SHIFT;
+            for (uint64_t c = full_c0; c <= full_c1; c++) {
+                l1[c] = shared_blk;
+            }
+            // Trailing partial 1 MiB cell
+            if (last_full_end < hi) {
+                uint32_t c1 = (uint32_t)(((hi - 1ull) - p->l1_base) >> NVN_GMEM_V2_L1_SHIFT);
+                uint32_t blk = l1[c1];
+                if (!blk) { blk = ++next_blk; l1[c1] = blk; }
+                uint64_t p0 = last_full_end >> NVN_GMEM_V2_L2_SHIFT;
+                uint64_t p1 = (hi - 1ull) >> NVN_GMEM_V2_L2_SHIFT;
+                for (uint64_t pg = p0; pg <= p1; pg++) {
+                    uint32_t idx = (uint32_t)(pg & (NVN_GMEM_V2_L2_PER_BLK - 1u));
+                    uint32_t *leaf = l2 + ((size_t)blk * NVN_GMEM_V2_L2_PER_BLK + idx) * NVN_GMEM_V2_LEAF_WORDS;
+                    leaf[0] = d_lo; leaf[1] = d_hi; leaf[2] = h_lo; leaf[3] = h_hi_k;
+                }
+            }
+        } else {
+            uint64_t p0 = lo >> NVN_GMEM_V2_L2_SHIFT;
+            uint64_t p1 = (hi - 1ull) >> NVN_GMEM_V2_L2_SHIFT;
+            for (uint64_t pg = p0; pg <= p1; pg++) {
+                uint32_t c = (uint32_t)(((pg << NVN_GMEM_V2_L2_SHIFT) - p->l1_base) >> NVN_GMEM_V2_L1_SHIFT);
+                uint32_t blk = l1[c];
+                if (!blk) {
+                    blk = ++next_blk;
+                    l1[c] = blk;
+                }
+                uint32_t idx = (uint32_t)(pg & (NVN_GMEM_V2_L2_PER_BLK - 1u));
+                uint32_t *leaf = l2 + ((size_t)blk * NVN_GMEM_V2_L2_PER_BLK + idx) * NVN_GMEM_V2_LEAF_WORDS;
+                leaf[0] = d_lo;
+                leaf[1] = d_hi;
+                leaf[2] = h_lo;
+                leaf[3] = h_hi_k;
+            }
         }
     }
 }

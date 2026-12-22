@@ -382,12 +382,74 @@ static void test_m1_runtime_budget_gate(void) {
     assert(nvn_gmem_v2_clamp_fc(2, plan_grown.m1_valid, 0, 0) == 1);
 }
 
+static void test_interior_l2_block_dedup(void) {
+    const uint64_t ZB = 0x7700000000000000ull;
+    const uint64_t MiB = 1ull << 20;
+    const uint64_t KiB = 1ull << 10;
+    uint32_t rad_end = DMSH_UMA_HDR_WORD + DMSH_UMA_HDR_WORDS + 512u;
+
+    // 1. 64 MiB aligned range -> exactly 1 shared interior L2 block!
+    nvn_gmem_v2_range_t r_aligned[] = {
+        { 0x100000000ull, 0x100000000ull + 64ull * MiB, 0x0000005000000000ull, 7 },
+    };
+    nvn_gmem_v2_plan_t p1;
+    nvn_gmem_v2_plan(r_aligned, 1, 0, 0, rad_end, &p1);
+    assert(p1.l1_ncells == 64u);
+    assert(p1.l2_blocks == 1u);
+    uint32_t *buf1 = calloc((size_t)rad_end + p1.total_words, sizeof(uint32_t));
+    assert(buf1 != NULL);
+    nvn_gmem_v2_fill(&p1, r_aligned, 1, ZB, (uint64_t)(uintptr_t)(buf1 + p1.l2_word_off), buf1 + DMSH_UMA_HDR_WORD, buf1 + rad_end);
+    // All 64 L1 entries point to block 1
+    for (uint32_t c = 0; c < 64u; c++) assert(buf1[p1.l1_word_off + c] == 1u);
+    lookup_res_t a0 = sim_fc1_lookup(buf1, 0x100000000ull, 16);
+    lookup_res_t a1 = sim_fc1_lookup(buf1, 0x100000000ull + 33ull * MiB + 1234ull, 16);
+    lookup_res_t a2 = sim_fc1_lookup(buf1, 0x100000000ull + 64ull * MiB - 16ull, 16);
+    assert(a0.ok && a0.host == 0x100000000ull + 0x0000005000000000ull && a0.map_idx == 7u);
+    assert(a1.ok && a1.host == 0x100000000ull + 33ull * MiB + 1234ull + 0x0000005000000000ull && a1.map_idx == 7u);
+    assert(a2.ok && a2.host == 0x100000000ull + 64ull * MiB - 16ull + 0x0000005000000000ull && a2.map_idx == 7u);
+    assert(!sim_fc1_lookup(buf1, 0x100000000ull + 64ull * MiB - 8ull, 16).ok);
+    assert(!sim_fc1_lookup(buf1, 0x100000000ull + 64ull * MiB, 4).ok);
+    free(buf1);
+
+    // 2. Unaligned 64 MiB range (leading partial + 63 full interior + trailing partial) + adjacent range sharing the trailing partial cell:
+    //    blocks = 1 (leading partial) + 1 (shared interior for 63 MiB) + 1 (shared trailing/leading partial cell) + 1 (shared interior for 4 MiB) = 4!
+    nvn_gmem_v2_range_t r_unaligned[] = {
+        { 0x200000000ull + 8ull * KiB, 0x200000000ull + 64ull * MiB + 16ull * KiB, 0x0000006000000000ull, 11 },
+        { 0x200000000ull + 64ull * MiB + 32ull * KiB, 0x200000000ull + 69ull * MiB, 0x0000007000000000ull, 12 },
+    };
+    nvn_gmem_v2_plan_t p2;
+    nvn_gmem_v2_plan(r_unaligned, 2, 0, 0, rad_end, &p2);
+    assert(p2.l2_blocks == 4u);
+    uint32_t *buf2 = calloc((size_t)rad_end + p2.total_words, sizeof(uint32_t));
+    assert(buf2 != NULL);
+    nvn_gmem_v2_fill(&p2, r_unaligned, 2, ZB, (uint64_t)(uintptr_t)(buf2 + p2.l2_word_off), buf2 + DMSH_UMA_HDR_WORD, buf2 + rad_end);
+    // Leading partial cell
+    assert(!sim_fc1_lookup(buf2, 0x200000000ull + 4ull * KiB, 4).ok);
+    lookup_res_t b0 = sim_fc1_lookup(buf2, 0x200000000ull + 8ull * KiB, 4);
+    assert(b0.ok && b0.host == 0x200000000ull + 8ull * KiB + 0x0000006000000000ull && b0.map_idx == 11u);
+    // Interior of range 0
+    lookup_res_t b1 = sim_fc1_lookup(buf2, 0x200000000ull + 30ull * MiB, 16);
+    assert(b1.ok && b1.host == 0x200000000ull + 30ull * MiB + 0x0000006000000000ull && b1.map_idx == 11u);
+    // Shared boundary cell: range 0 end, unmapped 16 KiB hole, range 1 start
+    lookup_res_t b2 = sim_fc1_lookup(buf2, 0x200000000ull + 64ull * MiB + 12ull * KiB, 4);
+    assert(b2.ok && b2.map_idx == 11u);
+    assert(!sim_fc1_lookup(buf2, 0x200000000ull + 64ull * MiB + 20ull * KiB, 4).ok);
+    lookup_res_t b3 = sim_fc1_lookup(buf2, 0x200000000ull + 64ull * MiB + 32ull * KiB, 4);
+    assert(b3.ok && b3.host == 0x200000000ull + 64ull * MiB + 32ull * KiB + 0x0000007000000000ull && b3.map_idx == 12u);
+    // Interior of range 1
+    lookup_res_t b4 = sim_fc1_lookup(buf2, 0x200000000ull + 67ull * MiB, 16);
+    assert(b4.ok && b4.host == 0x200000000ull + 67ull * MiB + 0x0000007000000000ull && b4.map_idx == 12u);
+    assert(!sim_fc1_lookup(buf2, 0x200000000ull + 69ull * MiB, 4).ok);
+    free(buf2);
+}
+
 int main(void) {
     test_l1l2_boundaries_and_coalesce();
     test_unmapped_start_lcd_straddle_and_raw_base();
     test_mode1_m1_hook_gating();
     test_m1_heap_wrap_and_clamp();
     test_m1_runtime_budget_gate();
+    test_interior_l2_block_dedup();
     printf("t_gmem_v2: all passed\n");
     return 0;
 }

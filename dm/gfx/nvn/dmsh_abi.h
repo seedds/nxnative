@@ -172,7 +172,7 @@
 #define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then reserved word and byte span if the range fits in one 4 GiB window (0 otherwise)
 #define DMSH_GMEM_RADIX_WORD 131072      // word offset (entries * 8) of the 4-level 512-way radix directory (L0: 512 GiB, L1: 1 GiB, L2: 2 MiB, L3: 4 KiB; covers 0..256 TiB): 0 = unmapped, bit 31 set = leaf entry index, else child table word offset
 // Unified 2-level 1 MiB / 4 KiB raw global memory header embedded in g_gmem_buf right after the 512-word L0 radix root (nvn_gmem_v2.h, nvn_mtl.m gmem_map_ex):
-// 16 uint32 words (64 B): [0..1]=zero_bank GPU addr, [2..3]=l1_base (1 MiB-aligned), [4..5]=l1_span (l1_ncells << 20), [6]=l1_word_off, [7]=l2_word_off (16 B-aligned), [8..13]={m1_delta, m1_lo, m1_hi}, [14]=active_flags|(m1_map_idx<<16), [15]=pad
+// 16 uint32 words (64 B): [0..1]=zero_bank GPU addr, [2..3]=l1_base (1 MiB-aligned), [4..5]=l1_span (l1_ncells << 20), [6]=l1_word_off, [7]=l2_gpu_addr_lo, [8..13]={m1_delta, m1_lo, m1_hi}, [14]=active_flags|(m1_map_idx<<16), [15]=l2_gpu_addr_hi
 #define DMSH_UMA_HDR_WORD 131584
 #define DMSH_UMA_HDR_WORDS 16
 // Temporary A/B measurement function constant (uint, shaders with gmem_map): 0 = 4-level radix (origin/main), 1 = Unified 2-level L1/L2 in g_gmem_buf, 2 = Mode 1 m1_hook single-base

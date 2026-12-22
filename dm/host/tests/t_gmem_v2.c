@@ -21,7 +21,7 @@ static lookup_res_t sim_fc1_lookup(const uint32_t *buf, uint64_t addr, uint32_t 
     uint64_t l1_base = (uint64_t)hdr[2] | ((uint64_t)hdr[3] << 32);
     uint64_t l1_span = (uint64_t)hdr[4] | ((uint64_t)hdr[5] << 32);
     uint32_t l1_off = hdr[6];
-    uint32_t l2_off = hdr[7];
+    uint64_t l2_gpu = (uint64_t)hdr[7] | ((uint64_t)hdr[15] << 32);
 
     uint64_t rel = addr - l1_base;
     int in_span = (rel < l1_span);
@@ -30,10 +30,11 @@ static lookup_res_t sim_fc1_lookup(const uint32_t *buf, uint64_t addr, uint32_t 
     uint32_t l2_blk = in_span ? buf[l1_off + safe_l1] : 0u;
 
     uint32_t l2_idx = (uint32_t)((addr >> 12) & 255u);
-    uint32_t leaf_base = l2_off + (((l2_blk << 8) | l2_idx) << 2);
-    uint64_t delta = (uint64_t)buf[leaf_base + 0] | ((uint64_t)buf[leaf_base + 1] << 32);
-    uint32_t hi_lo = buf[leaf_base + 2];
-    uint32_t hi_hi_k = buf[leaf_base + 3];
+    uint32_t leaf_idx = (l2_blk << 8) | l2_idx;
+    const uint32_t *leaf = (const uint32_t *)(uintptr_t)(l2_gpu + ((uint64_t)leaf_idx << 4));
+    uint64_t delta = (uint64_t)leaf[0] | ((uint64_t)leaf[1] << 32);
+    uint32_t hi_lo = leaf[2];
+    uint32_t hi_hi_k = leaf[3];
     uint64_t hi = (uint64_t)hi_lo | ((uint64_t)(hi_hi_k & 0xFFFFu) << 32);
     uint32_t map_idx = hi_hi_k >> 16;
 
@@ -93,7 +94,7 @@ static uint32_t *build_buf(const nvn_gmem_v2_range_t *raw, size_t n, int has_spa
     assert((out_plan->l2_word_off & 3u) == 0u); // 16-byte aligned
     uint32_t *buf = calloc((size_t)rad_end + out_plan->total_words, sizeof(uint32_t));
     assert(buf != NULL);
-    nvn_gmem_v2_fill(out_plan, coalesced, nc, zb_gpu, buf + DMSH_UMA_HDR_WORD, buf + rad_end);
+    nvn_gmem_v2_fill(out_plan, coalesced, nc, zb_gpu, (uint64_t)(uintptr_t)(buf + out_plan->l2_word_off), buf + DMSH_UMA_HDR_WORD, buf + rad_end);
     free(coalesced);
     return buf;
 }
@@ -298,7 +299,7 @@ static void test_m1_heap_wrap_and_clamp(void) {
     assert(plan.m1_valid == 1 && (plan.active_flags & NVN_GMEM_V2_FLAG_M1));
     uint32_t *buf = calloc((size_t)rad_end + plan.total_words, sizeof(uint32_t));
     assert(buf != NULL);
-    nvn_gmem_v2_fill(&plan, multi, 3, ZB, buf + DMSH_UMA_HDR_WORD, buf + rad_end);
+    nvn_gmem_v2_fill(&plan, multi, 3, ZB, (uint64_t)(uintptr_t)(buf + plan.l2_word_off), buf + DMSH_UMA_HDR_WORD, buf + rad_end);
     lookup_res_t r = sim_fc2_lookup(buf, HEAP_BASE + 0x01000000ull, 16);
     assert(r.ok && r.host == HEAP_BASE + 0x01000000ull + wrap_delta && r.map_idx == 0u);
     assert(!sim_fc2_lookup(buf, span.wrap_lo - 4ull, 4).ok);
@@ -315,11 +316,78 @@ static void test_m1_heap_wrap_and_clamp(void) {
     assert(nvn_gmem_v2_clamp_fc(2, 1, 1, 1) == 1); // g_heap m1 + gmem_log -> MUST clamp to FC=1!
 }
 
+static void test_m1_runtime_budget_gate(void) {
+    const uint64_t GiB = 1ull << 30;
+    const uint64_t MiB = 1ull << 20;
+    const uint64_t HEAP_BASE = 0x100000000ull;
+    const uint64_t HEAP_SIZE = 8ull * GiB;
+    const uint64_t PAGE = 16384ull;
+    const uint64_t MAX_BUF = 8ull * GiB;
+
+    // macOS budget: min(ws * 65%, ws - 3 GiB), clamped to 0 when ws <= 3 GiB
+    assert(nvn_gmem_v2_m1_budget_bytes(0, 0, -1) == 0);
+    assert(nvn_gmem_v2_m1_budget_bytes(3ull * GiB, 0, -1) == 0);
+    // 10 GiB working set: 65% = 6.5 GiB < 7 GiB -> 6.5 GiB
+    uint64_t b10 = nvn_gmem_v2_m1_budget_bytes(10ull * GiB, 0, -1);
+    assert(b10 == (10ull * GiB / 100ull) * 65ull);
+    // 5 GiB working set: 65% = 3.25 GiB > 5 - 3 = 2 GiB -> 2 GiB
+    uint64_t b5 = nvn_gmem_v2_m1_budget_bytes(5ull * GiB, 0, -1);
+    assert(b5 == 2ull * GiB);
+    // iOS budget: 50% of available
+    uint64_t bios = nvn_gmem_v2_m1_budget_bytes(4ull * GiB, 1, -1);
+    assert(bios == (4ull * GiB / 100ull) * 50ull);
+    // Explicit env override (DM_NVN_GMEM_M1_BUDGET_MB)
+    assert(nvn_gmem_v2_m1_budget_bytes(10ull * GiB, 0, 0) == 0);
+    assert(nvn_gmem_v2_m1_budget_bytes(10ull * GiB, 0, 512) == 512ull * MiB);
+
+    // 1. Budget pass (m1=1): 256 MiB wrap <= 512 MiB budget
+    uint64_t budget = nvn_gmem_v2_m1_budget_bytes(10ull * GiB, 0, 512);
+    nvn_gmem_v2_range_t init_rng[] = {
+        { HEAP_BASE + 0x00000000ull, HEAP_BASE + 0x08000000ull, 0x0000001000000000ull, 1 },
+        { HEAP_BASE + 0x08000000ull, HEAP_BASE + 0x10000000ull, 0x0000002000000000ull, 2 },
+    };
+    nvn_gmem_v2_heap_span_t sp1;
+    assert(nvn_gmem_v2_compute_heap_span(init_rng, 2, HEAP_BASE, HEAP_SIZE, 0, 0, PAGE, MAX_BUF, &sp1) == 1);
+    assert(sp1.wrap_size == 256ull * MiB);
+    assert(nvn_gmem_v2_m1_within_budget(sp1.wrap_size, budget) == 1);
+    uint32_t rad_end = DMSH_UMA_HDR_WORD + DMSH_UMA_HDR_WORDS + 512u;
+    nvn_gmem_v2_plan_t plan;
+    nvn_gmem_v2_plan(init_rng, 2, 0, 0, rad_end, &plan);
+    assert(nvn_gmem_v2_apply_m1_wrap(&plan, 0, sp1.wrap_lo, sp1.wrap_hi, 0x0000005000000000ull, 0u) == 1);
+    assert(plan.m1_valid == 1);
+    assert(nvn_gmem_v2_clamp_fc(2, plan.m1_valid, 1, 0) == 2);
+
+    // 2. Budget exceed (m1=0 fail-closed): 256 MiB wrap > 128 MiB budget -> FC=2 clamps to FC=1
+    uint64_t tight_budget = nvn_gmem_v2_m1_budget_bytes(10ull * GiB, 0, 128);
+    assert(nvn_gmem_v2_m1_within_budget(sp1.wrap_size, tight_budget) == 0);
+    nvn_gmem_v2_plan_t plan_refused;
+    nvn_gmem_v2_plan(init_rng, 2, 0, 0, rad_end, &plan_refused);
+    assert(plan_refused.m1_valid == 0);
+    assert(nvn_gmem_v2_clamp_fc(2, plan_refused.m1_valid, 0, 0) == 1);
+
+    // 3. Dynamic heap growth crossing budget (m1: 1 -> 0 atomic fallback):
+    //    prior wrap [0, 256 MiB) was within 512 MiB budget; new pool at [640 MiB, 704 MiB) expands span to 704 MiB > 512 MiB -> m1_valid=0 -> FC=1!
+    nvn_gmem_v2_range_t grown_rng[] = {
+        { HEAP_BASE + 0x00000000ull, HEAP_BASE + 0x08000000ull, 0x0000001000000000ull, 1 },
+        { HEAP_BASE + 0x08000000ull, HEAP_BASE + 0x10000000ull, 0x0000002000000000ull, 2 },
+        { HEAP_BASE + 0x28000000ull, HEAP_BASE + 0x2C000000ull, 0x0000003000000000ull, 3 },
+    };
+    nvn_gmem_v2_heap_span_t sp2;
+    assert(nvn_gmem_v2_compute_heap_span(grown_rng, 3, HEAP_BASE, HEAP_SIZE, sp1.wrap_lo, sp1.wrap_hi, PAGE, MAX_BUF, &sp2) == 1);
+    assert(sp2.wrap_size == 704ull * MiB);
+    assert(nvn_gmem_v2_m1_within_budget(sp2.wrap_size, budget) == 0);
+    nvn_gmem_v2_plan_t plan_grown;
+    nvn_gmem_v2_plan(grown_rng, 3, 0, 0, rad_end, &plan_grown);
+    assert(plan_grown.m1_valid == 0);
+    assert(nvn_gmem_v2_clamp_fc(2, plan_grown.m1_valid, 0, 0) == 1);
+}
+
 int main(void) {
     test_l1l2_boundaries_and_coalesce();
     test_unmapped_start_lcd_straddle_and_raw_base();
     test_mode1_m1_hook_gating();
     test_m1_heap_wrap_and_clamp();
+    test_m1_runtime_budget_gate();
     printf("t_gmem_v2: all passed\n");
     return 0;
 }

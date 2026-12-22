@@ -138,11 +138,14 @@ static inline void nvn_gmem_v2_plan(
 
 // Fill the 16-word Unified Header (at DMSH_UMA_HDR_WORD) and the L1/L2 tail (at p->l1_word_off).
 // hdr16 must point to 16 uint32_t words; tail must point to p->total_words zeroed (or uninitialized) uint32_t words.
+// l2_gpu_addr is the 16-byte-aligned GPU address of the L2 table (g_gmem_buf.gpuAddress + p->l2_word_off * 4),
+// stored across hdr16[7] (lo) and hdr16[15] (hi) for single 128-bit vector leaf loads.
 static inline void nvn_gmem_v2_fill(
     const nvn_gmem_v2_plan_t *p,
     const nvn_gmem_v2_range_t *ranges,
     size_t nr,
     uint64_t zero_bank_gpu,
+    uint64_t l2_gpu_addr,
     uint32_t hdr16[DMSH_UMA_HDR_WORDS],
     uint32_t *tail)
 {
@@ -156,7 +159,7 @@ static inline void nvn_gmem_v2_fill(
     hdr16[4] = (uint32_t)p->l1_span;
     hdr16[5] = (uint32_t)(p->l1_span >> 32);
     hdr16[6] = p->l1_word_off;
-    hdr16[7] = p->l2_word_off;
+    hdr16[7] = (uint32_t)l2_gpu_addr;
     if (p->m1_valid) {
         hdr16[8]  = (uint32_t)p->m1_delta;
         hdr16[9]  = (uint32_t)(p->m1_delta >> 32);
@@ -166,7 +169,7 @@ static inline void nvn_gmem_v2_fill(
         hdr16[13] = (uint32_t)(p->m1_hi >> 32);
     }
     hdr16[14] = (p->active_flags & 0xFFFFu) | ((p->m1_map_idx & 0x3FFFu) << 16);
-    hdr16[15] = 0;
+    hdr16[15] = (uint32_t)(l2_gpu_addr >> 32);
 
     if (!p->l1l2_valid || nr == 0) return;
 
@@ -299,6 +302,30 @@ static inline int nvn_gmem_v2_apply_m1_wrap(nvn_gmem_v2_plan_t *p, int has_spars
     p->m1_map_idx = m1_map_idx;
     p->active_flags |= NVN_GMEM_V2_FLAG_M1;
     return 1;
+}
+
+// Compute the dynamic runtime Mode 1 g_heap wrap budget in bytes from the platform working set.
+// macOS: min(working_set * 65 / 100, working_set - 3 GiB), clamped to 0 if under 3 GiB headroom.
+// iOS/iPadOS: working_set * 50 / 100 (where caller passes min(os_proc_available_memory, recommendedMaxWorkingSetSize)).
+// override_mb >= 0 overrides the computed budget (DM_NVN_GMEM_M1_BUDGET_MB; 0 disables Mode 1 wrap).
+static inline uint64_t nvn_gmem_v2_m1_budget_bytes(uint64_t working_set_bytes, int is_ios, int64_t override_mb) {
+    if (override_mb >= 0) {
+        uint64_t mb = (uint64_t)override_mb;
+        return (mb > (UINT64_MAX >> 20)) ? UINT64_MAX : (mb << 20);
+    }
+    if (working_set_bytes == 0) return 0;
+    if (is_ios) {
+        return (working_set_bytes / 100ull) * 50ull;
+    }
+    const uint64_t headroom = 3ull << 30;
+    if (working_set_bytes <= headroom) return 0;
+    uint64_t by_pct = (working_set_bytes / 100ull) * 65ull;
+    uint64_t by_headroom = working_set_bytes - headroom;
+    return by_pct < by_headroom ? by_pct : by_headroom;
+}
+
+static inline int nvn_gmem_v2_m1_within_budget(uint64_t wrap_bytes, uint64_t budget_bytes) {
+    return wrap_bytes > 0 && wrap_bytes <= budget_bytes;
 }
 
 // Fail-closed FC clamp: never dispatch FC=2 (Mode 1) when m1_valid==0 (would read all-0s from zeroed m1_hi),

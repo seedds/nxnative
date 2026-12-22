@@ -13177,9 +13177,10 @@ static inline uint64_t fn_off_canon(uint64_t off) {
     if (off & FN_SPEC_ROP) m |= FN_SPEC_ROP | (off & (0xffffffull << 24));
     return m;
 }
-// Temporary A/B measurement switch for DMSH_GMEM_V2_FC (236): DM_NVN_GMEM_V2=0|1|2|ab|ab1 (default 0).
+// Temporary A/B measurement switch for DMSH_GMEM_V2_FC (236): DM_NVN_GMEM_V2=0|1|auto|2|ab|ab1 (default 0).
 // Pure atomic config read (never locks or calls gmem_map during draw encoding / pso_key_fill).
-// Encoded config: 0=FC0, 1=FC1, 2=FC2, >=3: sw_mode() encoding with bit 30 indicating target=2 (ab1) vs target=1 (ab).
+// Encoded config: 0=FC0, 1=FC1, 2=FC2 (tries Mode 1 with budget gate, atomically clamps to FC=1 if m1_valid==0),
+// >=3: sw_mode() encoding with bit 30 indicating target=2 (ab1) vs target=1 (ab).
 static _Atomic int g_gmem_v2_cfg = -1;
 static _Atomic int g_gmem_m1_valid;
 static _Atomic int g_gmem_m1_is_heap;
@@ -13189,8 +13190,7 @@ static int gmem_v2_cfg_init(void) {
         const char *e = getenv("DM_NVN_GMEM_V2");
         int cfg = 0;
         if (e && *e) {
-            if (!strcmp(e, "1")) cfg = 1;
-            else if (!strcmp(e, "2")) cfg = 2;
+            if (!strcmp(e, "1") || !strcmp(e, "auto") || !strcmp(e, "2")) cfg = 2;
             else if (!strcmp(e, "ab1")) {
                 int sm = sw_mode("DM_NVN_GMEM_V2", 0);
                 cfg = (sm >= 2) ? (sm | (1 << 30)) : (sm ? 2 : 0);
@@ -13200,7 +13200,7 @@ static int gmem_v2_cfg_init(void) {
             }
         }
         atomic_store_explicit(&g_gmem_v2_cfg, cfg, memory_order_release);
-        if (cfg) MLOG("DM_NVN_GMEM_V2=%s: raw global memory FC=%s", e, cfg == 1 ? "1 (unified L1/L2)" : cfg == 2 ? "2 (mode1 m1_hook)" : (cfg & (1 << 30)) ? "ab1 (0/2)" : "ab (0/1)");
+        if (cfg) MLOG("DM_NVN_GMEM_V2=%s: raw global memory FC=%s", e, cfg == 1 ? "1 (unified L1/L2)" : cfg == 2 ? "2 (mode1 m1_hook w/ FC=1 fallback)" : (cfg & (1 << 30)) ? "ab1 (0/2)" : "ab (0/1)");
     });
     return atomic_load_explicit(&g_gmem_v2_cfg, memory_order_acquire);
 }
@@ -26466,9 +26466,34 @@ static int g_gmem_heap_tried;   // 0 untried, 1 wrapped, -1 refused
 static char g_gmem_heap_fail[96];
 extern int dm_guest_heap_uma_claim(uint64_t *base, size_t *size) __attribute__((weak_import));
 extern void dm_guest_heap_uma_release(void) __attribute__((weak_import));
-// Strictly opt-in bounded g_heap Mode 1 wrap (only called when DM_NVN_GMEM_V2=2 or ab1 with >1 pool and !has_sparse).
+static int64_t gmem_v2_m1_budget_override_mb(void) {
+    static int64_t val = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("DM_NVN_GMEM_M1_BUDGET_MB");
+        if (e && *e) {
+            char *end = NULL;
+            long long v = strtoll(e, &end, 10);
+            if (end != e && *end == '\0' && v >= 0) val = (int64_t)v;
+        }
+    });
+    return val;
+}
+static uint64_t gmem_v2_platform_working_set(void) {
+#if TARGET_OS_IPHONE
+    uint64_t avail = (uint64_t)os_proc_available_memory();
+    uint64_t rec = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+    if (rec > 0 && (avail == 0 || rec < avail)) return rec;
+    return avail;
+#else
+    return g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+#endif
+}
+// Bounded g_heap Mode 1 wrap (called when DM_NVN_GMEM_V2=1|auto|2|ab1 with >1 pool and !has_sparse),
+// gated dynamically by the platform working-set budget (or DM_NVN_GMEM_M1_BUDGET_MB).
 // Wraps only the tight page-aligned GPU-mapped span [wrap_lo, wrap_hi) inside g_heap and expands dynamically
-// if later pools appear outside the current wrap, safely retiring the old MTLBuffer via defer_obj_release.
+// if later pools appear outside the current wrap, safely retiring the old MTLBuffer via defer_obj_release and
+// atomically falling back to FC=1 if expansion crosses budget or newBufferWithBytesNoCopy: returns nil.
 static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges, nvn_gmem_v2_heap_span_t *out_span) {
     if (out_span) memset(out_span, 0, sizeof *out_span);
     if (g_gmem_heap_tried < 0) return 0;
@@ -26476,12 +26501,6 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
         if (!g_dev || !g_dev.hasUnifiedMemory) {
             g_gmem_heap_tried = -1;
             snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "no_unified_memory");
-            return 0;
-        }
-        uint64_t memsize = 0; size_t msz = sizeof memsize;
-        if (sysctlbyname("hw.memsize", &memsize, &msz, NULL, 0) || memsize < (16ull << 30)) {
-            g_gmem_heap_tried = -1;
-            snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "ram_%lluMiB_lt_16GiB", (unsigned long long)(memsize >> 20));
             return 0;
         }
         if (!dm_guest_heap_uma_claim) {
@@ -26539,6 +26558,29 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
     if (g_gmem_heap_buf && span.wrap_lo == g_gmem_heap_base && span.wrap_hi == g_gmem_heap_end) {
         return 1;
     }
+    uint64_t ws_bytes = gmem_v2_platform_working_set();
+    int64_t ov_mb = gmem_v2_m1_budget_override_mb();
+    uint64_t budget_bytes = nvn_gmem_v2_m1_budget_bytes(ws_bytes, TARGET_OS_IPHONE ? 1 : 0, ov_mb);
+    if (!nvn_gmem_v2_m1_within_budget(span.wrap_size, budget_bytes)) {
+        snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "wrap_%lluMiB_gt_budget_%lluMiB_ws_%lluMiB",
+                 (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(budget_bytes >> 20),
+                 (unsigned long long)(ws_bytes >> 20));
+        if (g_gmem_heap_buf) {
+            defer_obj_release(g_gmem_heap_buf);
+            g_gmem_heap_buf = nil;
+            g_gmem_heap_base = g_gmem_heap_end = g_gmem_heap_delta = 0;
+            MLOG("raw global memory: [gmem_v2] m1=0 expand exceeded budget (wrap_mb=%llu budget_mb=%llu working_set_mb=%llu), clamping to FC=1",
+                 (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(budget_bytes >> 20),
+                 (unsigned long long)(ws_bytes >> 20));
+        } else {
+            if (dm_guest_heap_uma_release) dm_guest_heap_uma_release();
+            MLOG("raw global memory: [gmem_v2] m1=0 budget refused (wrap_mb=%llu budget_mb=%llu working_set_mb=%llu), clamping to FC=1",
+                 (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(budget_bytes >> 20),
+                 (unsigned long long)(ws_bytes >> 20));
+        }
+        g_gmem_heap_tried = -1;
+        return 0;
+    }
     nvn_dirty_open((void *)(uintptr_t)span.wrap_lo, (size_t)span.wrap_size);
     int rw_ok = 1;
     for (vm_address_t r = (vm_address_t)span.wrap_lo; r < (vm_address_t)span.wrap_hi; ) {
@@ -26584,12 +26626,14 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
     g_gmem_heap_tried = 1;
     if (expanded) {
         g_gmem_heap_expansions++;
-        MLOG("raw global memory: [gmem_v2] m1=1 expand#%u wrap_mb=%llu (g_heap_mb=%llu) lo=0x%llx hi=0x%llx pools=%d outside=%d",
-             g_gmem_heap_expansions, (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(heap_size >> 20),
+        MLOG("raw global memory: [gmem_v2] m1=1 expand#%u wrap_mb=%llu budget_mb=%llu working_set_mb=%llu (g_heap_mb=%llu) lo=0x%llx hi=0x%llx pools=%d outside=%d",
+             g_gmem_heap_expansions, (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(budget_bytes >> 20),
+             (unsigned long long)(ws_bytes >> 20), (unsigned long long)(heap_size >> 20),
              (unsigned long long)span.wrap_lo, (unsigned long long)span.wrap_hi, span.covered, span.outside);
     } else {
-        MLOG("raw global memory: [gmem_v2] m1=1 wrap_mb=%llu (g_heap_mb=%llu) lo=0x%llx hi=0x%llx pools=%d outside=%d",
-             (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(heap_size >> 20),
+        MLOG("raw global memory: [gmem_v2] m1=1 wrap_mb=%llu budget_mb=%llu working_set_mb=%llu (g_heap_mb=%llu) lo=0x%llx hi=0x%llx pools=%d outside=%d",
+             (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(budget_bytes >> 20),
+             (unsigned long long)(ws_bytes >> 20), (unsigned long long)(heap_size >> 20),
              (unsigned long long)span.wrap_lo, (unsigned long long)span.wrap_hi, span.covered, span.outside);
     }
     return 1;
@@ -26735,7 +26779,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     memcpy(b.contents, t, ent_bytes);
     uint32_t *b_rad = (uint32_t *)((uint8_t *)b.contents + ent_bytes);
     memcpy(b_rad, rad, rlen * sizeof(uint32_t));
-    nvn_gmem_v2_fill(&v2_plan, v2_rng, v2_nr, g_gmem_zero_buf.gpuAddress, b_rad + 512, b_rad + rlen);
+    nvn_gmem_v2_fill(&v2_plan, v2_rng, v2_nr, g_gmem_zero_buf.gpuAddress, b.gpuAddress + (uint64_t)v2_plan.l2_word_off * sizeof(uint32_t), b_rad + 512, b_rad + rlen);
     free(v2_raw); free(v2_rng); free(t); free(rad);
     if (over) RED_ONCE(140, "raw global memory: %d more memory pools than the %d entries of the pool table; addresses in them are not reached", over, DMSH_GMEM_MAP_ENTRIES - 1);
     res_add(b);

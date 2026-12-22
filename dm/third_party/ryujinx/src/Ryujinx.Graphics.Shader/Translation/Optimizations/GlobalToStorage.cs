@@ -92,6 +92,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             // nxnative: enable 2-entry private register cache when the shader has >= 2 distinct raw global lookup sites
             public bool TwoEntryRawCache;
 
+            // nxnative: entry block of the current function and hoisted zero_bank (zbLo, zbHi) for unguarded LoadRawOff sites
+            public BasicBlock EntryBlock;
+            public Operand HoistedZbLo;
+            public Operand HoistedZbHi;
+
             public GtsContext(HelperFunctionManager hfm, bool ampere, bool rawOnly, bool hasGlobalWrite, bool hasEmbeddedConstants)
             {
                 _entries = [];
@@ -336,7 +341,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             bool ampere,
             bool hasGlobalWrite)
         {
-            GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryRawGlobalMemory(), hasGlobalWrite, gpuAccessor.QueryConstantBuffer1Size() != 0);
+            GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryRawGlobalMemory(), hasGlobalWrite, gpuAccessor.QueryConstantBuffer1Size() != 0)
+            {
+                EntryBlock = blocks.Length > 0 ? blocks[0] : null,
+            };
 
             // Pre-collect SharedMemory/LocalMemory base-address stores so FindUniqueBaseAddressCb has complete visibility during raw coalescing discovery.
             foreach (BasicBlock block in blocks)
@@ -1120,40 +1128,69 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), wordIndex);
         }
 
+        private readonly struct UnifiedHdr
+        {
+            public readonly Operand ZbLo, ZbHi, L1BaseLo, L1BaseHi, L1SpanLo, L1SpanHi, L1Off, L2GpuLo, L2GpuHi;
+
+            public UnifiedHdr(
+                Operand zbLo, Operand zbHi,
+                Operand l1BaseLo, Operand l1BaseHi,
+                Operand l1SpanLo, Operand l1SpanHi,
+                Operand l1Off, Operand l2GpuLo, Operand l2GpuHi)
+            {
+                ZbLo = zbLo;
+                ZbHi = zbHi;
+                L1BaseLo = l1BaseLo;
+                L1BaseHi = l1BaseHi;
+                L1SpanLo = l1SpanLo;
+                L1SpanHi = l1SpanHi;
+                L1Off = l1Off;
+                L2GpuLo = l2GpuLo;
+                L2GpuHi = l2GpuHi;
+            }
+        }
+
+        private static UnifiedHdr LoadUnifiedHdr(EmitterContext context, int mapBinding)
+        {
+            return new UnifiedHdr(
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0)),
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 1)),
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 2)),
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 3)),
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 4)),
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 5)),
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 6)),
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 7)),
+                LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 15)));
+        }
+
         // nxnative: branchless Unified 2-level (1 MiB L1 / 4 KiB L2) lookup in g_gmem_buf (FC=1).
+        // Loads the 16-byte L2 leaf via a single 128-bit vector load (GlobalMemoryVector v4) from the 16-byte-aligned L2 GPU base.
         // Returns (ok, hostLo, hostHi, mapIdx, zbLo, zbHi, hiLo, hiHi) with zero CFG branches.
         private static (Operand Ok, Operand HostLo, Operand HostHi, Operand MapIdx, Operand ZbLo, Operand ZbHi, Operand HiLo, Operand HiHi)
-            EmitUnifiedLookup(EmitterContext context, int mapBinding, Operand addrLo, Operand addrHi, int accessBytes)
+            EmitUnifiedLookup(EmitterContext context, ResourceManager resourceManager, int mapBinding, UnifiedHdr hdr, Operand addrLo, Operand addrHi, int accessBytes)
         {
-            Operand zbLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0));
-            Operand zbHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 1));
-            Operand l1BaseLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 2));
-            Operand l1BaseHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 3));
-            Operand l1SpanLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 4));
-            Operand l1SpanHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 5));
-            Operand l1Off = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 6));
-            Operand l2Off = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 7));
-
-            Operand relLo = context.ISubtract(addrLo, l1BaseLo);
-            Operand relBorrow = context.ConditionalSelect(context.ICompareLessUnsigned(addrLo, l1BaseLo), Const(1), Const(0));
-            Operand relHi = context.ISubtract(context.ISubtract(addrHi, l1BaseHi), relBorrow);
+            Operand relLo = context.ISubtract(addrLo, hdr.L1BaseLo);
+            Operand relBorrow = context.ConditionalSelect(context.ICompareLessUnsigned(addrLo, hdr.L1BaseLo), Const(1), Const(0));
+            Operand relHi = context.ISubtract(context.ISubtract(addrHi, hdr.L1BaseHi), relBorrow);
 
             Operand inSpan = context.BitwiseOr(
-                context.ICompareLessUnsigned(relHi, l1SpanHi),
-                context.BitwiseAnd(context.ICompareEqual(relHi, l1SpanHi), context.ICompareLessUnsigned(relLo, l1SpanLo)));
+                context.ICompareLessUnsigned(relHi, hdr.L1SpanHi),
+                context.BitwiseAnd(context.ICompareEqual(relHi, hdr.L1SpanHi), context.ICompareLessUnsigned(relLo, hdr.L1SpanLo)));
 
             Operand l1Idx = context.BitwiseOr(context.ShiftLeft(relHi, Const(12)), context.ShiftRightU32(relLo, Const(20)));
             Operand safeL1Idx = context.ConditionalSelect(inSpan, l1Idx, Const(0));
-            Operand l2Blk = context.ConditionalSelect(inSpan, LoadMapWord(context, mapBinding, context.IAdd(l1Off, safeL1Idx)), Const(0));
+            Operand l2Blk = context.ConditionalSelect(inSpan, LoadMapWord(context, mapBinding, context.IAdd(hdr.L1Off, safeL1Idx)), Const(0));
 
             Operand l2Idx = context.BitwiseAnd(context.ShiftRightU32(addrLo, Const(12)), Const(255));
             Operand leafIdx = context.BitwiseOr(context.ShiftLeft(l2Blk, Const(8)), l2Idx);
-            Operand leafBase = context.IAdd(l2Off, context.ShiftLeft(leafIdx, Const(2)));
+            Operand leafByteOff = context.ShiftLeft(leafIdx, Const(4));
 
-            Operand deltaLo = LoadMapWord(context, mapBinding, leafBase);
-            Operand deltaHi = LoadMapWord(context, mapBinding, context.IAdd(leafBase, Const(1)));
-            Operand hiLo = LoadMapWord(context, mapBinding, context.IAdd(leafBase, Const(2)));
-            Operand hiHiK = LoadMapWord(context, mapBinding, context.IAdd(leafBase, Const(3)));
+            int vecMem = resourceManager.GetRawVectorMemory();
+            Operand deltaLo = context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), hdr.L2GpuLo, hdr.L2GpuHi, Const(4), Const(vecMem), leafByteOff);
+            Operand deltaHi = context.Load(StorageKind.LocalMemory, vecMem, Const(0));
+            Operand hiLo = context.Load(StorageKind.LocalMemory, vecMem, Const(1));
+            Operand hiHiK = context.Load(StorageKind.LocalMemory, vecMem, Const(2));
 
             Operand hiHi = context.BitwiseAnd(hiHiK, Const(0xffff));
             Operand mapIdx = context.ShiftRightU32(hiHiK, Const(16));
@@ -1182,12 +1219,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand hostCarry = context.ConditionalSelect(context.ICompareLessUnsigned(hostLo, addrLo), Const(1), Const(0));
             Operand hostHi = context.IAdd(context.IAdd(addrHi, deltaHi), hostCarry);
 
-            return (ok, hostLo, hostHi, mapIdx, zbLo, zbHi, hiLo, hiHi);
+            return (ok, hostLo, hostHi, mapIdx, hdr.ZbLo, hdr.ZbHi, hiLo, hiHi);
         }
 
         // nxnative: branchless Mode 1 single-base lookup via m1_hook in g_gmem_buf (FC=2).
         // Fails closed (ok=false) when m1_hi == 0 (sparse or multi-delta pools).
-        private static (Operand Ok, Operand HostLo, Operand HostHi, Operand MapIdx, Operand ZbLo, Operand ZbHi, Operand HiLo, Operand HiHi)
+        private static (Operand Ok, Operand HostLo, Operand HostHi, Operand MapIdx, Operand ZbLo, Operand ZbHi, Operand LoLo, Operand LoHi, Operand HiLo, Operand HiHi)
             EmitMode1Lookup(EmitterContext context, int mapBinding, Operand addrLo, Operand addrHi, int accessBytes)
         {
             Operand zbLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0));
@@ -1224,7 +1261,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand hostCarry = context.ConditionalSelect(context.ICompareLessUnsigned(hostLo, addrLo), Const(1), Const(0));
             Operand hostHi = context.IAdd(context.IAdd(addrHi, deltaHi), hostCarry);
 
-            return (ok, hostLo, hostHi, mapIdx, zbLo, zbHi, hiLo, hiHi);
+            return (ok, hostLo, hostHi, mapIdx, zbLo, zbHi, loLo, loHi, hiLo, hiHi);
         }
 
         // nxnative: the write log (dmsh_abi.h DMSH_GMEM_LOG_*), reserved under the same sentinel slot at offset 1: a bitmap of the table entries the stores and atomics wrote through. The host
@@ -1309,7 +1346,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // FC=1: Unified 2-level 1 MiB / 4 KiB gmem_map in g_gmem_buf (0 CFG branches on reads, direct leaf.y>>48 gmem_log on writes)
             {
-                var r1 = EmitUnifiedLookup(context, mapBinding, wordLow, addrHigh, accessBytes);
+                UnifiedHdr hdr = LoadUnifiedHdr(context, mapBinding);
+                var r1 = EmitUnifiedLookup(context, resourceManager, mapBinding, hdr, wordLow, addrHigh, accessBytes);
                 if (writes)
                 {
                     context.BranchIfFalse(lblSkip, r1.Ok);
@@ -2653,7 +2691,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // FC=1: 5-reg zero_bank page-split dmsh_raw_base (base0Lo, base0Hi, base1Lo, base1Hi, cut)
             {
-                var r0 = EmitUnifiedLookup(context, mapBinding, startLo, startHi, 1);
+                UnifiedHdr hdr = LoadUnifiedHdr(context, mapBinding);
+                var r0 = EmitUnifiedLookup(context, resourceManager, mapBinding, hdr, startLo, startHi, 1);
                 Operand hasNeed = context.ICompareNotEqual(maxNeed, Const(0));
                 Operand ok0 = context.BitwiseAnd(r0.Ok, hasNeed);
                 Operand b0Lo = context.ConditionalSelect(ok0, r0.HostLo, r0.ZbLo);
@@ -2683,7 +2722,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 Operand p1LoV1 = context.IAdd(startLo, spV1);
                 Operand p1CarryV1 = context.ConditionalSelect(context.ICompareLessUnsigned(p1LoV1, startLo), Const(1), Const(0));
                 Operand p1HiV1 = context.IAdd(startHi, p1CarryV1);
-                var r1 = EmitUnifiedLookup(context, mapBinding, p1LoV1, p1HiV1, 1);
+                var r1 = EmitUnifiedLookup(context, resourceManager, mapBinding, hdr, p1LoV1, p1HiV1, 1);
                 // r1.Host = p1 + delta1 = start + spV1 + delta1 -> base1 = r1.Host - spV1 = start + delta1
                 Operand h1LoV1 = context.ISubtract(r1.HostLo, spV1);
                 Operand h1BorrowV1 = context.ConditionalSelect(context.ICompareLessUnsigned(r1.HostLo, spV1), Const(1), Const(0));
@@ -2704,8 +2743,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             context.MarkLabel(lblV2);
             {
                 var r2 = EmitMode1Lookup(context, mapBinding, startLo, startHi, 1);
-                Operand m1LoLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 10));
-                Operand m1LoHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 11));
+                Operand m1LoLo = r2.LoLo;
+                Operand m1LoHi = r2.LoHi;
                 Operand hasNeed = context.ICompareNotEqual(maxNeed, Const(0));
                 Operand ok2 = context.BitwiseAnd(r2.Ok, hasNeed);
 
@@ -2851,11 +2890,53 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             };
         }
 
+        private static void EnsureHoistedZb(GtsContext gtsContext, int mapBinding, LinkedListNode<INode> fallbackNode)
+        {
+            if (gtsContext.HoistedZbLo != null)
+            {
+                return;
+            }
+
+            Operand zbLo = Local();
+            Operand zbHi = Local();
+            Operation loadLo = new(Instruction.Load, StorageKind.StorageBuffer, zbLo, Const(mapBinding), Const(0), Const(GmemUmaHdrWord + 0));
+            Operation loadHi = new(Instruction.Load, StorageKind.StorageBuffer, zbHi, Const(mapBinding), Const(0), Const(GmemUmaHdrWord + 1));
+
+            BasicBlock entry = gtsContext.EntryBlock;
+            if (entry != null)
+            {
+                LinkedListNode<INode> insertPos = entry.Operations.First;
+                while (insertPos != null && insertPos.Value is PhiNode)
+                {
+                    insertPos = insertPos.Next;
+                }
+                if (insertPos != null)
+                {
+                    entry.Operations.AddBefore(insertPos, loadLo);
+                    entry.Operations.AddBefore(insertPos, loadHi);
+                }
+                else
+                {
+                    entry.Append(loadLo);
+                    entry.Append(loadHi);
+                }
+            }
+            else
+            {
+                fallbackNode.List.AddBefore(fallbackNode, loadLo);
+                fallbackNode.List.AddBefore(fallbackNode, loadHi);
+            }
+
+            gtsContext.HoistedZbLo = zbLo;
+            gtsContext.HoistedZbHi = zbHi;
+        }
+
         // Zero-call inline load helper for coalesced raw loads: checks entry 0 (fast path), else entry 1 (4 KiB boundary straddle), else 0.
         // Takes no gmem_map binding and makes no noinline calls, so Metal/LLVM keeps all struct loads straight-line with zero register clobbers.
+        // For unguarded accessBytes > 1, zbLo/zbHi are hoisted once into the function entry block and passed as args 8..9 (dead in FC=0).
         // For giant groups (>64 members, e.g. PRAGMATA 171-184 back-to-back LoadRawOff), guarded=true emits a 1-branch BB barrier in FC=1/FC=2
         // so LLVM's pre-RA superblock scheduler does not hoist 171+ 64-bit pointers simultaneously (+1.5 KB spill).
-        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, int mapBinding, StorageKind kind, int vectorCount, bool guarded)
+        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, StorageKind kind, int vectorCount, bool guarded)
         {
             var key = (kind, vectorCount, guarded);
             if (gtsContext.RawOffFunctions.TryGetValue(key, out int id))
@@ -2865,6 +2946,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             bool isSmall = IsSmallInt(kind);
             int accessBytes = RawAccessBytes(kind, vectorCount);
+            bool takesZb = !guarded && accessBytes > 1;
             EmitterContext context = new();
 
             Operand h0Lo = Argument(0);
@@ -2875,6 +2957,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand split = Argument(5);
             Operand r1 = Argument(6);
             Operand delta = Argument(7);
+            Operand zbLoArg = takesZb ? Argument(8) : null;
+            Operand zbHiArg = takesZb ? Argument(9) : null;
 
             Operand EmitLoadAt(Operand ptrLo, Operand ptrHi)
             {
@@ -2929,10 +3013,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     Operand badStraddle = context.BitwiseAnd(
                         context.BitwiseAnd(in0, context.ICompareGreaterUnsigned(need, split)),
                         diffBase);
-                    Operand zbLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0));
-                    Operand zbHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 1));
-                    useLo = context.ConditionalSelect(badStraddle, zbLo, useLo);
-                    useHi = context.ConditionalSelect(badStraddle, zbHi, useHi);
+                    useLo = context.ConditionalSelect(badStraddle, zbLoArg, useLo);
+                    useHi = context.ConditionalSelect(badStraddle, zbHiArg, useHi);
                 }
                 context.Return(EmitLoadAt(useLo, useHi));
             }
@@ -2970,10 +3052,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     Operand badStraddle = context.BitwiseAnd(
                         context.BitwiseAnd(in0, context.ICompareGreaterUnsigned(need, split)),
                         diffBase);
-                    Operand zbLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0));
-                    Operand zbHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 1));
-                    useLo = context.ConditionalSelect(badStraddle, zbLo, useLo);
-                    useHi = context.ConditionalSelect(badStraddle, zbHi, useHi);
+                    useLo = context.ConditionalSelect(badStraddle, zbLoArg, useLo);
+                    useHi = context.ConditionalSelect(badStraddle, zbHiArg, useHi);
                 }
                 context.Return(EmitLoadAt(useLo, useHi));
             }
@@ -3001,7 +3081,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             context.Return(Const(0));
 
             string name = "LoadRawOff" + RawKindSuffix(kind, vectorCount) + (guarded ? "_g" : string.Empty);
-            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, name, true, 8, 0);
+            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, name, true, takesZb ? 10 : 8, 0);
             id = gtsContext.AddRawHelperFunction(function);
             gtsContext.RawOffFunctions[key] = id;
             return id;
@@ -3166,10 +3246,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             int vectorCount = (operation.StorageKind == StorageKind.GlobalMemory && operation.GlobalVectorCount > 1 && operation.GlobalVectorWord == 0)
                 ? operation.GlobalVectorCount
                 : 1;
-            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, mapBinding, operation.StorageKind, vectorCount, g.MemberCount > 64);
+            bool guarded = g.MemberCount > 64;
+            bool takesZb = !guarded && RawAccessBytes(operation.StorageKind, vectorCount) > 1;
+            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, operation.StorageKind, vectorCount, guarded);
 
             Operand ret = Local();
-            Operation callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.R0, g.H1Lo, g.H1Hi, g.Split, g.R1, Const(member.Delta));
+            Operation callOp;
+            if (takesZb)
+            {
+                EnsureHoistedZb(gtsContext, mapBinding, node);
+                callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.R0, g.H1Lo, g.H1Hi, g.Split, g.R1, Const(member.Delta), gtsContext.HoistedZbLo, gtsContext.HoistedZbHi);
+            }
+            else
+            {
+                callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.R0, g.H1Lo, g.H1Hi, g.Split, g.R1, Const(member.Delta));
+            }
 
             node.List.AddBefore(node, callOp);
             operation.TurnIntoCopy(ret);

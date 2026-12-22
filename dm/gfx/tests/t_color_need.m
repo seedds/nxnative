@@ -1,9 +1,11 @@
 // Verify unwritten color RT elision (DM_NVN_COLOR_NEED) and draw_color_writes && semantics:
-// 1. wm==0 color RT with depth attached is omitted from the render pass (no load/store, pixel preserved).
+// 1. Default-on (unset): wm==0 color RT with depth attached is omitted from the render pass (no load/store, pixel preserved).
 // 2. Fragment shader with color_mask==0 (no color output) omits the bound color RT.
 // 3. Pending OP_CLEAR_COLOR on a color RT is NEVER omitted even when draws have wm==0 (pixel cleared).
 // 4. Mid-pass chmask enable (wm==0 on draw 1, wm==0xf on draw 2) keeps the color RT attached and writes it.
 // 5. Partial MRT: slot 0 written, slot 1 unwritten -> omits slot 1 only, preserves slot 1 and writes slot 0.
+// 6. Explicit DM_NVN_COLOR_NEED=0 disables elision (keeps color0 attached).
+// 7. Explicit DM_NVN_COLOR_NEED=1 enables elision (omits color0).
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -51,7 +53,7 @@ static int px_eq(const uint8_t a[4], uint8_t r, uint8_t g, uint8_t b, uint8_t al
 }
 
 int main(void) { @autoreleasepool {
-    setenv("DM_NVN_COLOR_NEED", "1", 1);
+    unsetenv("DM_NVN_COLOR_NEED");
     mtl_init();
     color0.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=8, .height=8, .depth=1, .levels=1, .samples=1};
     color1.d = color0.d;
@@ -195,6 +197,48 @@ int main(void) { @autoreleasepool {
         readback_rgba(&color1, px1);
         CHECK(px_eq(px0, 255, 0, 0, 255), "case5: color0 written red");
         CHECK(px_eq(px1, 191, 64, 128, 255), "case5: color1 preserved");
+    }
+
+    // Case 6: Explicit DM_NVN_COLOR_NEED=0 keeps unwritten color0 attached
+    {
+        setenv("DM_NVN_COLOR_NEED", "0", 1); g_cn_mode = -1;
+        mtl_set_frame(frame++); state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed_targets();
+        S.ds = (ds_st){.dt=1, .dw=1, .df=NVN_DEPTH_FUNC_LESS};
+        S.chmask.mask = 0;
+        struct { op_hdr rth; p_set_rt rt; op_hdr prh; p_bind_program pr; op_hdr dh; p_draw d; op_hdr end; } c = {0};
+        c.rth = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+        c.rt = (p_set_rt){.n=1, .depth=&depth}; c.rt.color[0] = &color0;
+        c.prh = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+        c.pr = (p_bind_program){&prog_c0, 3};
+        c.dh = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+        c.d = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3};
+        c.end = (op_hdr){OP_END, sizeof(op_hdr)};
+        mtl_exec((const uint8_t *)&c);
+        CHECK(g_pass.color_omit == 0 && g_pass.cfmt[0] != 0, "case6: DM_NVN_COLOR_NEED=0 keeps color0");
+        rp_end();
+        readback_rgba(&color0, px);
+        CHECK(px_eq(px, 64, 128, 191, 255), "case6: color0 pixel preserved");
+    }
+
+    // Case 7: Explicit DM_NVN_COLOR_NEED=1 omits unwritten color0
+    {
+        setenv("DM_NVN_COLOR_NEED", "1", 1); g_cn_mode = -1;
+        mtl_set_frame(frame++); state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed_targets();
+        S.ds = (ds_st){.dt=1, .dw=1, .df=NVN_DEPTH_FUNC_LESS};
+        S.chmask.mask = 0;
+        struct { op_hdr rth; p_set_rt rt; op_hdr prh; p_bind_program pr; op_hdr dh; p_draw d; op_hdr end; } c = {0};
+        c.rth = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+        c.rt = (p_set_rt){.n=1, .depth=&depth}; c.rt.color[0] = &color0;
+        c.prh = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+        c.pr = (p_bind_program){&prog_c0, 3};
+        c.dh = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+        c.d = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3};
+        c.end = (op_hdr){OP_END, sizeof(op_hdr)};
+        mtl_exec((const uint8_t *)&c);
+        CHECK(g_pass.color_omit == 1 && g_pass.cfmt[0] == 0, "case7: DM_NVN_COLOR_NEED=1 omits color0");
+        rp_end();
+        readback_rgba(&color0, px);
+        CHECK(px_eq(px, 64, 128, 191, 255), "case7: color0 pixel preserved");
     }
 
     printf("t_color_need: %d/%d checks passed\n", checks - failed, checks);

@@ -11467,8 +11467,8 @@ static int g_cn_mode = -1;
 static uint64_t g_cn_passes, g_cn_slots;
 static int color_need_on(void) {
     if (g_cn_mode < 0) {
-        g_cn_mode = sw_mode("DM_NVN_COLOR_NEED", 0);
-        if (g_cn_mode) MLOG("DM_NVN_COLOR_NEED=%s: unwritten colour attachments omitted before pass begin", getenv("DM_NVN_COLOR_NEED"));
+        g_cn_mode = sw_mode("DM_NVN_COLOR_NEED", 1);
+        if (g_cn_mode != 1) MLOG("DM_NVN_COLOR_NEED=%s: unwritten colour attachment elision %s", getenv("DM_NVN_COLOR_NEED") ?: "0", g_cn_mode ? "alternates with the DM_AB phases" : "off");
     }
     return sw_on(g_cn_mode);
 }

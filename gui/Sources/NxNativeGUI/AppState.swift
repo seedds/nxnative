@@ -651,29 +651,39 @@ public final class AppState {
         buildExitStatus = nil
 
         let jobID = job.id
+        // BuildRunner delivers callbacks serially; DispatchQueue.main.async preserves strict FIFO ordering onto @MainActor
+        // so final events and logs are always applied before handleBuildCompletion clears currentBuild.
         let callbacks = BuildRunner.Callbacks(
             onEvent: { [weak self] event in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.handleBuildEvent(event)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.handleBuildEvent(event)
+                    }
                 }
             },
             onStderrLine: { [weak self] line in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
+                    }
                 }
             },
             onRawStdoutLine: { [weak self] line in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
+                    }
                 }
             },
             onComplete: { [weak self] status in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.handleBuildCompletion(status)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.handleBuildCompletion(status)
+                    }
                 }
             }
         )

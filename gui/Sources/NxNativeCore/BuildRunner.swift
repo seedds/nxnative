@@ -97,86 +97,101 @@ public final class BuildRunner: @unchecked Sendable {
             self.lastRedError = nil
         }
 
+        let deliveryQueue = DispatchQueue(label: "org.nxnative.BuildRunner.delivery")
+        let streamsDone = DispatchGroup()
         let stdoutReader = LineAccumulator()
         let stderrReader = LineAccumulator()
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                let tail = stdoutReader.flush()
-                if !tail.isEmpty {
-                    self?.dispatchStdoutLine(tail, callbacks: callbacks)
+        // Enter before proc.run() so terminationHandler cannot fire onComplete before both readers finish EOF drain.
+        streamsDone.enter()
+        streamsDone.enter()
+
+        proc.terminationHandler = { finished in
+            let code = finished.terminationStatus
+            streamsDone.notify(queue: deliveryQueue) {
+                let (wasCancelled, redError): (Bool, String?) = self.lock.withLock {
+                    self.process = nil
+                    return (self.cancelledByUser, self.lastRedError)
                 }
-                handle.readabilityHandler = nil
-                return
-            }
-            for line in stdoutReader.append(data) {
-                self?.dispatchStdoutLine(line, callbacks: callbacks)
+
+                let status: BuildExitStatus
+                if code == 0 {
+                    status = .succeeded
+                } else if wasCancelled || code == 143 || code == 130 || code == 129 {
+                    status = .cancelled(code: code)
+                } else if code == 2 {
+                    status = .invalidArguments(code: code)
+                } else {
+                    status = .failed(code: code, lastError: redError)
+                }
+                callbacks.onComplete(status)
             }
         }
 
-        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                let tail = stderrReader.flush()
-                if !tail.isEmpty {
+        do {
+            try proc.run()
+        } catch {
+            lock.withLock {
+                self.process = nil
+            }
+            streamsDone.leave()
+            streamsDone.leave()
+            throw error
+        }
+
+        // Close parent write ends so readers observe EOF as soon as the child exits.
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                try? stdoutPipe.fileHandleForReading.close()
+                streamsDone.leave()
+            }
+            while true {
+                let data = stdoutPipe.fileHandleForReading.availableData
+                if data.isEmpty { break }
+                let lines = stdoutReader.append(data)
+                if !lines.isEmpty {
+                    deliveryQueue.sync {
+                        for line in lines {
+                            self.dispatchStdoutLine(line, callbacks: callbacks)
+                        }
+                    }
+                }
+            }
+            let tail = stdoutReader.flush()
+            if !tail.isEmpty {
+                deliveryQueue.sync {
+                    self.dispatchStdoutLine(tail, callbacks: callbacks)
+                }
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                try? stderrPipe.fileHandleForReading.close()
+                streamsDone.leave()
+            }
+            while true {
+                let data = stderrPipe.fileHandleForReading.availableData
+                if data.isEmpty { break }
+                let lines = stderrReader.append(data)
+                if !lines.isEmpty {
+                    deliveryQueue.sync {
+                        for line in lines {
+                            callbacks.onStderrLine(line)
+                        }
+                    }
+                }
+            }
+            let tail = stderrReader.flush()
+            if !tail.isEmpty {
+                deliveryQueue.sync {
                     callbacks.onStderrLine(tail)
                 }
-                handle.readabilityHandler = nil
-                return
-            }
-            for line in stderrReader.append(data) {
-                callbacks.onStderrLine(line)
             }
         }
-
-        proc.terminationHandler = { [weak self] finished in
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-
-            // Drain any remaining buffered bytes synchronously after termination.
-            let remainingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            if !remainingOut.isEmpty {
-                for line in stdoutReader.append(remainingOut) {
-                    self?.dispatchStdoutLine(line, callbacks: callbacks)
-                }
-            }
-            let tailOut = stdoutReader.flush()
-            if !tailOut.isEmpty {
-                self?.dispatchStdoutLine(tailOut, callbacks: callbacks)
-            }
-
-            let remainingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            if !remainingErr.isEmpty {
-                for line in stderrReader.append(remainingErr) {
-                    callbacks.onStderrLine(line)
-                }
-            }
-            let tailErr = stderrReader.flush()
-            if !tailErr.isEmpty {
-                callbacks.onStderrLine(tailErr)
-            }
-
-            let (wasCancelled, redError): (Bool, String?) = self?.lock.withLock {
-                self?.process = nil
-                return (self?.cancelledByUser ?? false, self?.lastRedError)
-            } ?? (false, nil)
-
-            let code = finished.terminationStatus
-            let status: BuildExitStatus
-            if code == 0 {
-                status = .succeeded
-            } else if wasCancelled || code == 143 || code == 130 || code == 129 {
-                status = .cancelled(code: code)
-            } else if code == 2 {
-                status = .invalidArguments(code: code)
-            } else {
-                status = .failed(code: code, lastError: redError)
-            }
-            callbacks.onComplete(status)
-        }
-
-        try proc.run()
     }
 
     /// Sends SIGTERM to the build script. Per `docs/frontends.md`, the script forwards SIGTERM

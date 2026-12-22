@@ -682,6 +682,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](040012F028BC2000/README.md) | `040012F028BC2000` | 5.01 (Mac) | 22.2.0 | CD PROJEKT RED's REDengine 3, Wwise | NVN2 | — |
 | [The Wolf Among Us Remastered](0100E000276F6000/README.md) | `0100E000276F6000` | 1.0.1 (Mac opening verified) | 22.2.5 | Telltale Tool, FMOD | NVN | — |
 | [The World Ends with You -Final Remix-](0100C1500B82E000/README.md) | `0100C1500B82E000` | 1.0.0 (provisional Mac profile) | 4.4.1 | Unity 2017.2.1p3 IL2CPP | NVN | — |
+| [THEATRHYTHM FINAL BAR LINE](010081B01777C000/README.md) | `010081B01777C000` | 1.0.5 (Mac opening verified) | 13.3.5 | Unity 2021.2.19f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Thronebreaker: The Witcher Tales](0100E910103B4000/README.md) | `0100E910103B4000` | 1.0.2 (provisional Mac profile) | 8.2.1 | Unity 2018.4.2f1 IL2CPP, Wwise | NVN | [60 fps target](0100E910103B4000/README.md#frame-rate) |
 | [Ticket to Ride](010081D01E246000/README.md) | `010081D01E246000` | 1.10.0 (Mac tested) | 20.5.19 | Unity 6000.0.60f1 IL2CPP, FMOD | NVN | — |
 | [Timespinner](0100DD300CF3A000/README.md) | `0100DD300CF3A000` | 1.0.2 (Mac opening verified) | 19.3.3 | FNA / .NET NativeAOT, SDL GPU | Vulkan | — |

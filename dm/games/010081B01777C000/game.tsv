@@ -1,0 +1,40 @@
+# THEATRHYTHM FINAL BAR LINE 1.0.5 (Switch, update v327680), Unity 2021.2.19f1 IL2CPP, FMOD, SDK 13.3.5, NVN 55.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010081B01777C000
+program_id	010081B01777C000
+
+# ---- App ----
+name	THEATRHYTHM FINAL BAR LINE
+ipa	TheatrhythmFinalBarLine.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.0.5	main=5cc7a76ed820cf4c45aa7b935c79307f	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie, imported by main.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Movie/Ending/EndingMovie.mp4
+zip_store	.dat:.json:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory). Unity reserves its own address regions beside StandardAllocator.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Cap StandardAllocator's virtual address reservation so Unity's pools fit in unentitled iOS's 4.375 GiB alias limit (without it alias reach climbs to +5.01 GiB; Mac uses 64 GiB and entitled iOS expands to 16 GiB).
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# The game sets NVN depth mode near = 0 (confirmed in the heap check and runtime log); offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	THEATRHYTHM FINAL BAR LINE shaders

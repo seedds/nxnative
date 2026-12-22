@@ -11629,9 +11629,11 @@ static int g_rp_whole;   // the pass about to open must cover the whole target (
 static int g_rt_merged;         // The current pass has already been continued (at least one same-target SetRenderTargets was merged in)
 static int g_rt_sub;            // the game's targets are a leading part of the open pass's (g_rt_super): the pass goes on with the others attached and unwritten (rt_prefix)
 static int g_rt_sub_ever;       // the open pass entered a leading-target subset at least once
+static p_set_rt g_rt_super;     // the open pass's targets while g_rt_sub
 static uint64_t g_fb_bar;       // game barriers so far (OP_BARRIER with bits)
 static uint64_t g_pass_fb_bar;  // g_fb_bar when the current render pass opened
-static uint64_t g_rt_sub_n;
+static uint64_t g_rt_sub_n, g_rt_sub_depth_n;
+static int rt_depth_preattach_try(p_set_rt *out_super);
 static uint64_t g_rt_merge_n;   // Cumulative continuation count
 // DM_NVN_ENC_LABEL=1: label every render encoder with 'p<index of the render pass within the frame> <width>x<height> <first 8 digits of the first draw's fragment key> d<draw count>'; in Instruments (xctrace Game Performance / Metal System Trace)
 // the encoder track and the GPU interval table carry this name directly, and shader_map.tsv maps it back to the shader; off by default (one string allocation per pass)
@@ -12275,6 +12277,14 @@ static void *rp_begin_ex_(int clear_only) {
     else if (g_dual_c0) dup_prefer = 1;
     uint8_t dup_omit = rt_dup_omit(&R.rt, dup_prefer);
     rt_dup_clear_transfer(dup_omit);
+    int pre_depth = 0; p_set_rt orig_rt = R.rt, pre_super = {0};
+    if (!clear_only && !g_geo_omit_colors && !g_dual_c0 && !g_sm_plan.on && !g_fsp_plan.on && !g_rp_layered && !dup_omit && !R.rt.depth && R.rt.n > 0) {
+        if (rt_depth_preattach_try(&pre_super)) {
+            pre_depth = 1;
+            R.rt.depth = pre_super.depth; R.rt.has_dview = pre_super.has_dview; R.rt.dview = pre_super.dview;
+            R.clear_d = 0; R.clear_s = 0;
+        }
+    }
     if (__builtin_expect(g_nrtmd != 0, 0)) {
         int alias = g_fsm_drain || (R.rt.depth && rtmd_overlaps_alias(R.rt.depth));
         for (int i = 0; i < R.rt.n && i < 8 && !alias; i++) if (R.rt.color[i] && rtmd_overlaps_alias(R.rt.color[i])) alias = 1;
@@ -12408,6 +12418,7 @@ static void *rp_begin_ex_(int clear_only) {
         any = 1;
     }
     if (!any) {
+        if (pre_depth) R.rt = orig_rt;
         g_nua_pend = 0;
         RED_ONCE(4, "no render target could get an MTLTexture");
         if (passdump()) {   // PASSDUMP: when a whole pass is skipped, list its targets (serial, format, compressed or not)
@@ -12475,6 +12486,7 @@ static void *rp_begin_ex_(int clear_only) {
         for (int i = 0; i < R.rt.n && i < 8 && !left; i++)
             left = pd.colorAttachments[i].texture && pd.colorAttachments[i].loadAction == MTLLoadActionClear;
         if (!left) {
+            if (pre_depth) R.rt = orig_rt;
             memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
             if (g_nbcrt) bcrt_flush();
             if (g_nbcp) { bcp_flush(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } }
@@ -12588,6 +12600,14 @@ static void *rp_begin_ex_(int clear_only) {
     if (g_enc && ds_clear) fb_ds_note_write(ds_clear);
     args_dirty_all();
     if (enc_label_on()) { id<MTLTexture> lt = pd.colorAttachments[0].texture ?: pd.depthAttachment.texture ?: pd.stencilAttachment.texture; g_el_w = (int)lt.width; g_el_h = (int)lt.height; g_el_draws = 0; g_el_key[0] = 0; }
+    if (pre_depth) {
+        R.rt = orig_rt;
+        if (g_enc && (g_pass.hd || g_pass.hs)) {
+            g_rt_super = pre_super; g_rt_sub = 1; g_rt_sub_ever = 1; g_dss_dirty = 1; g_rt_sub_depth_n++;
+            if (g_rt_sub_depth_n == 1) MLOG("depth-preattach continuation: pre-attached depth ser=%llu onto colour-only pass %llu (DM_NVN_RT_SUB_DEPTH)", (unsigned long long)pre_super.depth->serial, g_stat_pass);
+            PD("M %llu depth-preattach: pre-attached depth ser=%llu", g_stat_pass, (unsigned long long)pre_super.depth->serial);
+        }
+    }
     return (__bridge void *)g_enc;
 }
 // Empty-scissor precheck before opening a pass: the size of the selected level of the first valid target is an upper bound on the minimum bounds of the actual pass.
@@ -16724,10 +16744,12 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
                 RED_ONCE(79, "color slot %d holds the same texture as an earlier slot (ser=%llu) and this draw writes it (mask %#x): these writes are lost", i, (unsigned long long)R.rt.color[i]->serial, (S.chmask.mask >> (4 * i)) & 0xf);
     }
     {
-        uint32_t want = (raster_mask & 0xffu) | (image_write ? (1u << 10) : 0u) | (S.ds.dw ? (1u << 8) : 0u) | (S.ds.st ? (1u << 9) : 0u);
+        int has_d = R.rt.depth != NULL;
+        uint32_t want = (raster_mask & 0xffu) | (image_write ? (1u << 10) : 0u) | (has_d && S.ds.dw ? (1u << 8) : 0u) | (has_d && S.ds.st ? (1u << 9) : 0u);
         if (!(want & g_sd_pend)) return;
     }
     uint32_t pend = 0;
+    int has_d = R.rt.depth != NULL;
     for (int i = 0; i < g_nsd; i++) {
         sd_att *t = &g_sd[i];
         // The draw already accounted for the pipeline's channel masks and physical output mapping.
@@ -16736,8 +16758,8 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
         if (color_write) t->rast = 1;
         if (image_write) { t->wrote = 1; t->wwhy = 1; }
         else if (color_write) { t->wrote = 1; t->wwhy = 2; }
-        else if (t->depth == 1 && S.ds.dw) { t->wrote = 1; t->wwhy = 4; }
-        else if (t->depth == 2 && S.ds.st && (S.st_wmask[0] || S.st_wmask[1])
+        else if (t->depth == 1 && has_d && S.ds.dw) { t->wrote = 1; t->wwhy = 4; }
+        else if (t->depth == 2 && has_d && S.ds.st && (S.st_wmask[0] || S.st_wmask[1])
                 && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP
                     || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) { t->wrote = 1; t->wwhy = 5; }
         if (t->depth == 0 && t->idx >= 0 && (!t->wrote || !t->rast)) pend |= 1u << t->idx;
@@ -16749,7 +16771,8 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
 }
 static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretained NvProg *pr, uint32_t raster_mask) {
     if (__builtin_expect(!g_sd_dup_mask && pr && pr->c_iw == 1, 1)) {
-        uint32_t want = (raster_mask & 0xffu) | (S.ds.dw ? (1u << 8) : 0u) | (S.ds.st ? (1u << 9) : 0u);
+        int has_d = R.rt.depth != NULL;
+        uint32_t want = (raster_mask & 0xffu) | (has_d && S.ds.dw ? (1u << 8) : 0u) | (has_d && S.ds.st ? (1u << 9) : 0u);
         if (__builtin_expect(!(want & g_sd_pend), 1)) return;
     }
     udc_note_draw_slow(pr, raster_mask);
@@ -20872,7 +20895,7 @@ static inline int cps_off(NvShader *cs, int border, int pmark, int sparse) {
 // Early tests can count a discarded fragment or update its attachments before the discard.
 // With only a read-only depth comparison and no observed query, its rejection is invisible to the game.
 static inline int pso_early_read_only(NvShader *fs) {
-    return fs && fs->early_read_only && S.ds.dt && !S.ds.dw && S.ds.df != NVN_DEPTH_FUNC_ALWAYS &&
+    return fs && fs->early_read_only && R.rt.depth && S.ds.dt && !S.ds.dw && S.ds.df != NVN_DEPTH_FUNC_ALWAYS &&
         !S.ds.st && !(g_vis_counting && g_vis_need);
 }
 // Pipeline key: current state S + pass formats (normal pass; a merged pass additionally carries lmap / specialized function, filled in by pso_get)
@@ -28580,16 +28603,21 @@ static int view_same(const view_t *x, const view_t *y) {
     return 1;
 }
 static const char *g_rt_diff;   // why the last rt_same said no (the pass dump's M line)
-static p_set_rt g_rt_super;     // the open pass's targets while g_rt_sub
 static int rt_same(const p_set_rt *a, const p_set_rt *b);
 static int rt_ncolor(const p_set_rt *a) { int n = a->n; while (n > 0 && !a->color[n - 1]) n--; return n; }
 // b is a leading part of a: b's colour slots are a's first ones (texture and view), the rest of a's are not in b, the depth / stencil target is the same,
 // and the extra trailing targets did not shrink the open pass's bounds or alter its sample count.
 // Xenoblade Chronicles: Definitive Edition binds its 8-target G-buffer for each character's skinning draw, then the first 5 of them with the same depth for the character's draws
+static int rtsub_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_SUBSET", 1); if (!m) MLOG("DM_NVN_RT_SUBSET=0: a leading part of the open pass's targets begins a pass of its own"); } return sw_on(m); }
+static int rt_sub_depth_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_SUB_DEPTH", 1); if (!m) MLOG("DM_NVN_RT_SUB_DEPTH=0: depth-drop and depth-preattach pass continuations are off"); } return sw_on(m); }
 static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
     int na = rt_ncolor(a), nb = rt_ncolor(b);
-    if (nb < 1 || nb >= na) return 0;
+    int depth_drop = rt_sub_depth_on() && a->depth != NULL && b->depth == NULL;
+    if (nb < 1 || nb > na) return 0;
+    if (nb < na && !rtsub_on()) return 0;
+    if (nb == na && !depth_drop) return 0;
     p_set_rt x = *a; x.n = nb; for (int k = nb; k < 8; k++) { x.color[k] = NULL; x.has_cview[k] = 0; }
+    if (depth_drop) { x.depth = NULL; x.has_dview = 0; }
     if (!rt_same(&x, b)) return 0;
     NSUInteger bw = 0, bh = 0; uint32_t bsamp = 0;
     for (int k = 0; k < nb; k++) {
@@ -28603,7 +28631,6 @@ static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
     }
     return bw && g_pass.tw == bw && g_pass.th == bh && g_pass.samples == bsamp;
 }
-static int rtsub_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_SUBSET", 1); if (!m) MLOG("DM_NVN_RT_SUBSET=0: a leading part of the open pass's targets begins a pass of its own"); } return sw_on(m); }
 static int rt_same(const p_set_rt *a, const p_set_rt *b) {   // Same set of targets: compare by texture serial and view (not by object pointer: the game may copy texture objects by value)
     int na = a->n, nb = b->n;   // trailing empty colour slots do not change the set
     while (na > 0 && !a->color[na - 1]) na--;
@@ -28955,7 +28982,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
     // no in-pass shader writes, and no pending pass-end mirror/alias flush is a state-only no-op in NVN:
     // unknown bindless texture/buffer pools cannot legally observe earlier writes of this pass without a
     // barrier, while direct/uniform handles (and fb_prepare / fb_pool_depth) remain checked as usual.
-    int same_nobar = g_samples_fb_left && g_enc && !g_rt_sub_ever && g_fb_bar == g_pass_fb_bar
+    int same_nobar = g_samples_fb_left == 1 && g_enc && !g_rt_sub_ever && g_fb_bar == g_pass_fb_bar
         && !g_pass_swrite && !g_nrtm && !g_nbcrt && !g_nbcp;
     for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
         int handles = st <= 1 && g_samples_fb_left && fb_mode();   // Resolve vertex and fragment uniform handles; slice merging keeps its conservative guard.
@@ -28979,7 +29006,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
                 // Ordinary fragment slots' colour feedback uses fb_prepare. A uniform handle naming colour stays conservative.
                 int colour_slot = 0;
                 for (int j = 0; j < rt_n; j++) if (R.rt.color[j]) {
-                    if (g_samples_fb_left && st == 1 && b->kind == NVN_RB_TEX && R.rt.color[j]->serial == t.serial) colour_slot = 1;
+                    if (g_samples_fb_left == 1 && st == 1 && b->kind == NVN_RB_TEX && R.rt.color[j]->serial == t.serial) colour_slot = 1;
                     else {
                         if (tex_storage_overlap_direct(&t, R.rt.color[j])) DSR("color-alias");
                         if (t.mem && R.rt.color[j]->mem) {
@@ -28989,7 +29016,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
                     }
                 }
                 if (colour_slot) continue;
-                if (st == 1 && R.rt.depth && R.rt.depth->serial == t.serial && handles && fb_depth_on() && (texu || b->kind == NVN_RB_TEX)) continue;   // fb_depth_rule orders only fragment reads
+                if (g_samples_fb_left == 1 && st == 1 && R.rt.depth && R.rt.depth->serial == t.serial && handles && fb_depth_on() && (texu || b->kind == NVN_RB_TEX)) continue;   // fb_depth_rule orders only fragment reads
                 if (R.rt.depth) {
                     if (tex_storage_overlap_direct(&t, R.rt.depth)) DSR("depth-alias");
                     if (t.mem && R.rt.depth->mem) {
@@ -29764,7 +29791,7 @@ static void fbd_add(long x0, long y0, long x1, long y1) {
     }
 }
 static void fbd_draw_note(NvProg *pr, MTLPrimitiveType mp, MTLScissorRect sc, int unbounded) {
-    if (!g_fbd_any || !g_pass.dsrc || S.rast_discard) return;
+    if (!g_fbd_any || !g_pass.dsrc || S.rast_discard || !R.rt.depth) return;
     int dw = g_pass.hd && S.ds.dt && S.ds.dw;
     int sw = g_pass.hs && S.ds.st && (S.st_wmask[0] || S.st_wmask[1]);
     if (!dw && !sw) return;
@@ -31777,17 +31804,19 @@ static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKI
 static void rt_sub_check(NvProg *pr) {
     if (!g_rt_sub || !g_enc) return;
     int n = rt_ncolor(&R.rt);
+    int has_extra_color = rt_ncolor(&g_rt_super) > n;
+    int has_extra_depth = !R.rt.depth && g_rt_super.depth != NULL;
     NvShader *fs = pr && !S.rast_discard ? pr->sh[1] : nil;
     const char *why = NULL;
-    if (fs && (!fs->rf.color_known || fs->rf.color_mask >> n)) why = "writes past the game's targets";
-    else if (fs && lop_on()) why = "uses a logic operation";
-    else {
+    if (has_extra_color && fs && (!fs->rf.color_known || fs->rf.color_mask >> n)) why = "writes past the game's targets";
+    else if (has_extra_color && fs && lop_on()) why = "uses a logic operation";
+    else if (has_extra_color || has_extra_depth) {
         p_set_rt keep = R.rt, x = g_rt_super;
         for (int k = 0; k < n; k++) x.color[k] = NULL;
-        x.depth = NULL; x.has_dview = 0;
-        R.rt = x;
+        if (!has_extra_depth) { x.depth = NULL; x.has_dview = 0; }
+        R.rt = x; g_samples_fb_left = 2;
         if (draw_samples_rt(pr)) why = "reads one of the pass's other targets";
-        R.rt = keep;
+        g_samples_fb_left = 0; R.rt = keep;
     }
     if (why) { PD("M %llu leading-target continuation ends: the draw %s (%s)", g_stat_pass, why, g_dsr_why ?: "-"); rp_end(); }
 }
@@ -32560,7 +32589,7 @@ static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained
     return 0;
 }
 static int rt_has_depth(void) {
-    if (g_enc) return g_pass.hd;
+    if (g_enc) return g_pass.hd && R.rt.depth != NULL;
     if (!R.has_rt || !R.rt.depth) return 0;
     uint32_t nf = R.rt.has_dview && R.rt.dview.set_format ? R.rt.dview.format : R.rt.depth->d.format, pf = 0;
     return nvn_fmt_to_mtl((int)nf, &pf, NULL) && (pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth32Float_Stencil8);
@@ -32932,7 +32961,7 @@ static int pm_split_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_N
 // Covers both depth-writing draws and read-only depth-testing draws whose selected entry lacks [[early_fragment_tests]].
 static int pm_depth_late(NvProg *pr, int early_read_only) {
     __unsafe_unretained NvShader *fs = pr->sh[1];
-    if (!fs || !fs->rf.tex_pool || fs->rf.writes_depth || !g_pass.hd || !S.ds.dt) return 0;
+    if (!fs || !fs->rf.tex_pool || fs->rf.writes_depth || !g_pass.hd || !R.rt.depth || !S.ds.dt) return 0;
     if (!S.ds.dw && S.ds.df == NVN_DEPTH_FUNC_ALWAYS) return 0;
     if (fs->rf.early_z) return 0;
     if (fs->early_fn && (!fs->early_read_only || early_read_only) && !S.ms.a2c &&
@@ -33197,9 +33226,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     static char dko[8][24]; static int ndko = -1;
     if (ndko < 0) { ndko = 0; const char *e = getenv("DM_NVN_DEPTHOVR");
         for (const char *q = e; q && *q && ndko < 8; q = strchr(q, ',') ? strchr(q, ',') + 1 : q + strlen(q)) { size_t n = strcspn(q, ","); if (n > 23) n = 23; memcpy(dko[ndko], q, n); dko[ndko++][n] = 0; } }
+    int eff_hd = R.rt.depth ? g_pass.hd : 0, eff_hs = R.rt.depth ? g_pass.hs : 0;
     if (ndko) { int ovr = 0; for (int i = 0; i < ndko && pr->sh[1]; i++) ovr |= !strncmp(pr->sh[1]->key, dko[i], strlen(dko[i]));
-        unsigned df0 = (unsigned)S.ds.df; if (ovr) S.ds.df = 8; cur_ds = dss_get(g_pass.hd, g_pass.hs); S.ds.df = df0; cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
-    else if (g_dss_dirty || cur_ds_pass != g_pass.serial) { cur_ds = dss_get(g_pass.hd, g_pass.hs); cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
+        unsigned df0 = (unsigned)S.ds.df; if (ovr) S.ds.df = 8; cur_ds = dss_get(eff_hd, eff_hs); S.ds.df = df0; cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
+    else if (g_dss_dirty || cur_ds_pass != g_pass.serial) { cur_ds = dss_get(eff_hd, eff_hs); cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
     if (cur_ds != g_enc_dss) { enc_r_dss(en, cur_ds); g_enc_dss = cur_ds; }
     NSUInteger tw = g_pass.tw, th = g_pass.th;
     {
@@ -33244,7 +33274,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             // and Metal refuses them: skip the draw on a GPU with the test. A GPU without it draws as if the test were off, those draws too
             if (ed_need & ED_DBND) {
                 int dbk = DBND_OFF; float dbb[2] = {0, 1};
-                if (__builtin_expect(S.dbnd.on, 0) && g_pass.hd && dbnd_on()) dbk = dbnd_resolve(1, S.dbnd.lo, S.dbnd.hi, dbb);
+                if (__builtin_expect(S.dbnd.on, 0) && g_pass.hd && R.rt.depth && dbnd_on()) dbk = dbnd_resolve(1, S.dbnd.lo, S.dbnd.hi, dbb);
                 if (dbk == DBND_EMPTY && !S.rast_discard && dbnd_hw()) {
                     g_dbnd_empty++; static int once; if (!once++) MLOG("depth bounds %g..%g: no stored depth passes, so draws with such bounds are skipped", S.dbnd.lo, S.dbnd.hi);
                     PD("Z %llu draw skipped: depth bounds %g..%g pass nothing", g_stat_pass, S.dbnd.lo, S.dbnd.hi); return;
@@ -36536,7 +36566,7 @@ static int pass_split_enough_left(int min_draws) {
                 int empty = !r->depth; for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
                 if (empty) break;
                 const p_set_rt *cur_rt = g_rt_sub ? &g_rt_super : &R.rt;
-                if (!rt_same(cur_rt, r) && !(rtsub_on() && rt_prefix(cur_rt, r))) return 0;
+                if (!rt_same(cur_rt, r) && !((rtsub_on() || rt_sub_depth_on()) && rt_prefix(cur_rt, r))) return 0;
                 break;
             }
             case OP_DISPATCH: case OP_COPY_T2T: case OP_COPY_B2T: case OP_COPY_T2B:
@@ -36889,7 +36919,7 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
     memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
     p_scissor sc = R.sc;
     int unb = 0, had_ub = 0;
-    int can_cont = rtc_on(), can_unb = can_cont && unb_on(), can_sub = can_cont && rtsub_on() && !g_sm_pass && !g_fsp_pass && !g_nbcrt, can_ubd = ubd_on();
+    int can_cont = rtc_on(), can_unb = can_cont && unb_on(), can_sub = can_cont && (rtsub_on() || rt_sub_depth_on()) && !g_sm_pass && !g_fsp_pass && !g_nbcrt, can_ubd = ubd_on();
     const char *saved_diff = g_rt_diff;
     op_hdr hq; const void *aq;
     for (int guard = 0; guard < 32768; guard++) {
@@ -36915,7 +36945,8 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
                 for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
                 if (empty) { if (!can_unb) goto done; unb = 1; break; }
                 unb = 0;
-                if (can_cont && (rt_same(&R.rt, r) || (can_sub && rt_prefix(&R.rt, r)))) break;
+                const p_set_rt *cur_rt = g_rt_sub ? &g_rt_super : &R.rt;
+                if (can_cont && (rt_same(cur_rt, r) || (can_sub && rt_prefix(cur_rt, r)))) break;
                 int sl;
                 if (g_sm_pass && sm_rt_slice(&R.rt, r, &sl) && sl >= g_sm_lo && sl <= g_sm_hi) break;
                 goto done;
@@ -36941,6 +36972,121 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
 done:
     g_rt_diff = saved_diff;
     *pw = w; *ph = h; return 1;
+}
+// Bounded, zero-malloc lookahead when opening a color-only pass ([C]): if an upcoming OP_SET_RT binds
+// the same color targets (or a leading prefix of them) plus a compatible depth target D (without clearing D
+// first, and without the current draw sampling D), pre-attach D onto the new pass (MTLLoadActionLoad) so
+// [C] and [C, D] stay in one render pass (DM_NVN_RT_SUB_DEPTH).
+static int rt_depth_preattach_try(p_set_rt *out_super) {
+    if (!rt_sub_depth_on() || !rtc_on() || !g_exec_next || g_ret_n > 8 || g_rt_sub) return 0;
+    const p_set_rt *cur = &R.rt;
+    int nc = rt_ncolor(cur);
+    if (nc < 1 || cur->depth) return 0;
+    NSUInteger cw = 0, ch = 0; uint32_t csamp = 0;
+    for (int k = 0; k < nc; k++) {
+        const tex_t *t = cur->color[k];
+        if (!t || rt_dup_slot(cur, k) || nvn_fmt_bc(t->d.format)) return 0;
+        uint32_t lv = cur->has_cview[k] && cur->cview[k].set_levels ? cur->cview[k].base_level : 0, w = 0, h = 0;
+        tex_lsize(t, lv, &w, &h, NULL);
+        cw = cw ? MIN(cw, w) : w; ch = ch ? MIN(ch, h) : h;
+        csamp = t->d.samples > 1 ? (uint32_t)t->d.samples : 1;
+    }
+    if (!cw || !ch) return 0;
+    op_cursor op = {.p = g_exec_next, .ret_n = g_ret_n, .pass_multi = 1};
+    memcpy(op.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    int draws = 0, unb = 0;
+    int can_unb = unb_on(), can_ubd = ubd_on(), can_sub = rtsub_on();
+    const char *saved_diff = g_rt_diff;
+    op_hdr hq; const void *aq;
+    const p_set_rt *found = NULL;
+    for (int guard = 0; guard < 512; guard++) {
+        int prev_rest = op.rest_i;
+        if (!op_next(&op, NULL, &hq, &aq)) break;
+        if (unb && (op.rest_i != prev_rest || !unb_keeps(hq.op))) break;
+        switch (hq.op) {
+            case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW:
+                if (++draws > 32) goto bail;
+                break;
+            case OP_SET_RT: {
+                const p_set_rt *r = aq;
+                int empty = !r->depth;
+                for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                if (empty) { if (!can_unb) goto bail; unb = 1; break; }
+                unb = 0;
+                if (rt_same(cur, r)) break;
+                if (!r->depth) goto bail;
+                int nr = rt_ncolor(r);
+                if (nr < 1 || nr > nc || (nr < nc && !can_sub)) goto bail;
+                p_set_rt cx = *cur, rx = *r;
+                cx.n = nr; for (int k = nr; k < 8; k++) { cx.color[k] = NULL; cx.has_cview[k] = 0; }
+                rx.depth = NULL; rx.has_dview = 0;
+                if (!rt_same(&cx, &rx)) goto bail;
+                found = r;
+                goto matched;
+            }
+            case OP_UPDATE_UB:
+                if (!can_ubd) goto bail;
+                break;
+            case OP_COPY_B2B: {
+                uint64_t cn = 0;
+                if (hq.size >= 32) memcpy(&cn, (const uint8_t *)aq + 16, 8);
+                if (!can_ubd || !cn || cn > UBQ_MAX) goto bail;
+                break;
+            }
+            case OP_BARRIER:
+            case OP_SCISSOR: case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_RESET_COUNTER:
+            case OP_SIGNAL_EVENT: case OP_FENCE_SYNC: case OP_RENDER_COND:
+            case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_COPY_STRIDE:
+            case OP_TF_BIND: case OP_BIND_AS: case OP_BEGIN: break;
+            default:
+                if (!draw_binding_op(hq.op)) goto bail;
+                break;
+        }
+    }
+bail:
+    g_rt_diff = saved_diff;
+    return 0;
+matched:
+    g_rt_diff = saved_diff;
+    const tex_t *d = found->depth;
+    if (!d || d->magic != MAGIC('T','E','X',0) || !d->serial || nvn_fmt_bc(d->d.format) || d->d.target == NVN_TEXTURE_TARGET_3D) return 0;
+    if (found->has_dview && found->dview.set_layers && found->dview.nlayers > 1) return 0;
+    uint32_t nf = found->has_dview && found->dview.set_format ? found->dview.format : d->d.format, pf = 0;
+    if (!nvn_fmt_to_mtl((int)nf, &pf, NULL)) return 0;
+    if (pf != MTLPixelFormatDepth16Unorm && pf != MTLPixelFormatDepth32Float &&
+        pf != MTLPixelFormatDepth32Float_Stencil8 && pf != MTLPixelFormatStencil8 &&
+        pf != MTLPixelFormatX32_Stencil8) return 0;
+    uint32_t dlv = found->has_dview && found->dview.set_levels ? found->dview.base_level : 0, dw = 0, dh = 0;
+    tex_lsize(d, dlv, &dw, &dh, NULL);
+    uint32_t dsamp = d->d.samples > 1 ? (uint32_t)d->d.samples : 1;
+    if (dw != cw || dh != ch || dsamp != csamp) return 0;
+    for (int k = 0; k < nc; k++) if (cur->color[k] && tex_storage_overlap(d, cur->color[k])) return 0;
+    if (g_nlc && lc_overlaps_tex(d)) return 0;
+    // Confirm the [C, D] segment actually draws before clearing or switching targets.
+    int saw_draw = 0;
+    for (int guard = 0; guard < 128; guard++) {
+        if (!op_next(&op, NULL, &hq, &aq)) break;
+        if (hq.op == OP_DRAW || hq.op == OP_DRAW_IDX || hq.op == OP_MULTI_DRAW) { saw_draw = 1; break; }
+        if (hq.op == OP_UPDATE_UB) { if (!can_ubd) break; continue; }
+        if (hq.op == OP_BARRIER || hq.op == OP_SCISSOR || hq.op == OP_REPORT_COUNTER || hq.op == OP_REPORT_VALUE ||
+            hq.op == OP_RESET_COUNTER || hq.op == OP_SIGNAL_EVENT || hq.op == OP_FENCE_SYNC || hq.op == OP_RENDER_COND ||
+            hq.op == OP_SET_TEX_POOL || hq.op == OP_SET_SAMP_POOL || hq.op == OP_COPY_STRIDE ||
+            hq.op == OP_TF_BIND || hq.op == OP_BIND_AS || hq.op == OP_BEGIN || draw_binding_op(hq.op)) continue;
+        break;
+    }
+    if (!saw_draw) return 0;
+    // Refuse if the current draw (about to open this pass) samples or aliases D.
+    NvProg *cur_pr = g_geo_program ? g_geo_program : S.prog ? prog_get(S.prog) : nil;
+    if (!cur_pr) return 0;
+    p_set_rt keep = R.rt, x = {0};
+    x.depth = d; x.has_dview = found->has_dview; x.dview = found->dview;
+    R.rt = x; g_samples_fb_left = 2;
+    int sampled = draw_samples_rt(cur_pr);
+    g_samples_fb_left = 0; R.rt = keep;
+    if (sampled) return 0;
+    *out_super = *cur;
+    out_super->depth = d; out_super->has_dview = found->has_dview; out_super->dview = found->dview;
+    return 1;
 }
 #include "nvn_accel.inc"
 #include "nvn_raytrace_dispatch.inc"
@@ -37043,13 +37189,18 @@ void mtl_exec(const uint8_t *p) {
                     const p_set_rt *cur_rt = g_rt_sub ? &g_rt_super : &R.rt;
                     int same = rt_same(cur_rt, r), can_continue = g_enc_mode != 1 && !g_enc_dual_c0 && !pend && rtc_on();
                     if (same && can_continue) {
-                        if (g_rt_sub) { g_rt_sub = 0; PD("M %llu the pass's own targets again", g_stat_pass); }
+                        int depth_changed = !R.rt.depth != !r->depth;
+                        if (g_rt_sub) { g_rt_sub = 0; g_rt_merged = 1; PD("M %llu the pass's own targets again", g_stat_pass); }
                         else { g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("same-target continuation: first case pass %llu", g_stat_pass); PD("M %llu same-target continuation pass", g_stat_pass); }
-                        R.rt = *r; break;
+                        R.rt = *r;
+                        if (depth_changed) g_dss_dirty = 1;
+                        break;
                     }
-                    if (!same && can_continue && rtsub_on() && !g_sm_pass && !g_fsp_pass && !g_nbcrt && !g_pass.dup_omit && rt_prefix(cur_rt, r)) {
+                    if (!same && can_continue && (rtsub_on() || rt_sub_depth_on()) && !g_sm_pass && !g_fsp_pass && !g_nbcrt && !g_pass.dup_omit && rt_prefix(cur_rt, r)) {
+                        int depth_changed = !R.rt.depth != !r->depth;
                         if (!g_rt_sub) g_rt_super = R.rt;
                         g_rt_sub = 1; g_rt_sub_ever = 1; g_rt_merged = 1; R.rt = *r; g_rt_sub_n++;
+                        if (depth_changed) g_dss_dirty = 1;
                         if (g_rt_sub_n == 1) MLOG("leading-target continuation: the game's targets are the first %d of the open pass's; it goes on (first case pass %llu)", rt_ncolor(r), g_stat_pass);
                         PD("M %llu leading-target continuation: the first %d targets of the pass", g_stat_pass, rt_ncolor(r)); break;
                     }

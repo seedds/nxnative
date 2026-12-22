@@ -29067,13 +29067,129 @@ static int tex_storage_overlap(const tex_t *a, const tex_t *b) {
 }
 static int g_samples_fb_left;   // draw_samples_rt: a fragment texture that is a colour attachment does not count: fb_prepare answers for it, as for any draw of a pass
 static const char *g_dsr_why;   // what draw_samples_rt found (the pass dump's split line)
+static int rt_texu_mode(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_TEXU", 1); if (!m) MLOG("DM_NVN_RT_TEXU=0: continued passes keep legacy bindless-buffer and TEXA/IMGU/TBUFU splits"); } return m; }
+static inline int rt_texu_on(void) { return sw_on(rt_texu_mode()); }
+static int dsr_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {
+    static uint64_t sp_lo[4], sp_hi[4], sp_pgen;
+    static unsigned sp_n, sp_next;
+    uint64_t pgen = pool_gen_cur();
+    if (pgen != sp_pgen) { sp_n = 0; sp_pgen = pgen; }
+    for (unsigned k = 0; k < sp_n; k++) {
+        if (addr >= sp_lo[k] && addr < sp_hi[k]) { *lo = sp_lo[k]; *hi = sp_hi[k]; return 1; }
+    }
+    if (!mtl_pool_span(addr, lo, hi) || *hi <= *lo) return 0;
+    unsigned slot = sp_n < 4 ? sp_n++ : (sp_next++ & 3u);
+    sp_lo[slot] = *lo; sp_hi[slot] = *hi;
+    return 1;
+}
+static int dsr_range_hits_rt(uint64_t lo, uint64_t hi, int rt_n, const uint64_t *rt_lo, const uint64_t *rt_hi,
+                             uint64_t min_lo, uint64_t max_hi, int has_mem, int any_bad, uint16_t rt_sa, uint16_t rt_sra) {
+    if (!lo || hi <= lo) return 1;
+    if (!any_bad && !rt_sa && !rt_sra && (!has_mem || hi <= min_lo || lo >= max_hi)) return 0;
+    for (int j = 0; j < rt_n; j++) if (rt_hi[j] && lo < rt_hi[j] && rt_lo[j] < hi) return 1;
+    if (rt_hi[8] && lo < rt_hi[8] && rt_lo[8] < hi) return 1;
+    if (rt_sra && nvn_sparse_alias(lo, hi)) return 1;
+    if (rt_sa && nvn_sparse_read_alias(lo, hi)) return 1;
+    return 0;
+}
+static int dsr_sbuf_hits_rt(int st, const nvn_rbind *b, int rt_n, const uint64_t *rt_lo, const uint64_t *rt_hi,
+                            uint64_t min_lo, uint64_t max_hi, int has_mem, int any_bad, uint16_t rt_sa, uint16_t rt_sra) {
+    uint64_t lo = 0, hi = 0;
+    if (b->kind == NVN_RB_SBUFP) {
+        if (b->reg >= 16) return 1;
+        const p_bind_buf *u = &S.ssbo[st][b->reg];
+        if (!u->addr) return 1;
+        if (u->size) {
+            if (u->size > UINT64_MAX - u->addr) return 1;
+            lo = u->addr; hi = u->addr + u->size;
+        } else {
+            if (!any_bad && !rt_sa && !rt_sra && (!has_mem || u->addr >= max_hi)) return 0;
+            uint64_t plo = 0, phi = 0;
+            if (!dsr_pool_span(u->addr, &plo, &phi) || phi <= u->addr) return 1;
+            lo = u->addr; hi = phi;
+        }
+    } else if (b->kind == NVN_RB_SBUFU) {
+        if (b->n || b->reg >= 16) return 1;
+        uint64_t addr = 0;
+        if (!ubo_read(st, b->reg, b->off, 8, &addr)) return 1;
+        addr = ucb_handle_addr(addr);
+        if (!addr) return 1;
+        if (!any_bad && !rt_sa && !rt_sra && (!has_mem || addr >= max_hi)) return 0;
+        uint64_t plo = 0, phi = 0;
+        if (!dsr_pool_span(addr, &plo, &phi) || phi <= addr) return 1;
+        lo = addr; hi = phi;
+    } else if (b->kind == NVN_RB_SBUFQ) {
+        uint64_t addr = 0;
+        if (b->off + 8u > sizeof S.push[0]) return 1;
+        memcpy(&addr, S.push[st == 5 ? 1 : 0] + b->off, 8);
+        addr = ucb_handle_addr(addr);
+        if (!addr) return 1;
+        if (!any_bad && !rt_sa && !rt_sra && (!has_mem || addr >= max_hi)) return 0;
+        uint64_t plo = 0, phi = 0;
+        if (!dsr_pool_span(addr, &plo, &phi) || phi <= addr) return 1;
+        lo = addr; hi = phi;
+    } else {
+        return 1;
+    }
+    return dsr_range_hits_rt(lo, hi, rt_n, rt_lo, rt_hi, min_lo, max_hi, has_mem, any_bad, rt_sa, rt_sra);
+}
+typedef struct { int tid; uint8_t fb_col; uint8_t fb_dep; } dsr_tid_ent;
+static const char *dsr_check_tids(const dsr_tid_ent *ents, int n, int rt_n, const uint64_t *c_ser,
+                                  const uint64_t *c_lo, const uint64_t *c_hi, uint64_t c_min_lo, uint64_t c_max_hi,
+                                  int c_has_mem, int fast_disjoint, uint16_t rt_sa, uint16_t rt_sra) {
+    uint64_t t_ser[64], t_mem[64], t_sz[64];
+    os_unfair_lock_lock(&g_rmu);
+    for (int i = 0; i < n; i++) {
+        int tid = ents[i].tid;
+        if (tid < g_ntreg && g_treg[tid].ok) {
+            const tex_t *tp = &g_treg[tid].t;
+            t_ser[i] = tp->serial; t_mem[i] = (uint64_t)tp->mem; t_sz[i] = tp->L.size;
+        } else {
+            t_ser[i] = 0; t_mem[i] = 0; t_sz[i] = 0;
+        }
+    }
+    os_unfair_lock_unlock(&g_rmu);
+    for (int i = 0; i < n; i++) {
+        uint64_t ser = t_ser[i], mem = t_mem[i], sz = t_sz[i];
+        if (!ser) return "unreg";
+        int t_bad = mem && (!sz || sz > UINT64_MAX - mem);
+        uint64_t t_hi = mem && !t_bad ? mem + sz : 0;
+        int skip_mem = !mem || (!t_bad && fast_disjoint && (!c_has_mem || t_hi <= c_min_lo || mem >= c_max_hi));
+        int t_sa = -1, t_sra = -1;
+        int colour_slot = 0;
+        for (int j = 0; j < rt_n; j++) if (c_ser[j] || c_hi[j]) {
+            if (c_ser[j] == ser) {
+                if (ents[i].fb_col) colour_slot = 1;
+                else return "color-alias";
+            } else if (!skip_mem && c_hi[j]) {
+                if (t_bad || (mem < c_hi[j] && c_lo[j] < t_hi)) return "color-alias";
+                if ((rt_sra >> j) & 1) { if (t_sa < 0) t_sa = nvn_sparse_alias(mem, t_hi); if (t_sa) return "color-alias"; }
+                if ((rt_sa >> j) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias(mem, t_hi); if (t_sra) return "color-alias"; }
+            }
+        }
+        if (colour_slot) continue;
+        if (c_ser[8] || c_hi[8]) {
+            if (c_ser[8] == ser) {
+                if (ents[i].fb_dep) continue;   // fb_depth_rule orders only fragment reads
+                return "depth-alias";
+            }
+            if (!skip_mem && c_hi[8]) {
+                if (t_bad || (mem < c_hi[8] && c_lo[8] < t_hi)) return "depth-alias";
+                if ((rt_sra >> 8) & 1) { if (t_sa < 0) t_sa = nvn_sparse_alias(mem, t_hi); if (t_sa) return "depth-alias"; }
+                if ((rt_sa >> 8) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias(mem, t_hi); if (t_sra) return "depth-alias"; }
+            }
+        }
+    }
+    return NULL;
+}
 #define DSR(w) do { g_dsr_why = (w); return 1; } while (0)
 static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for resolved handles as well as ordinary slots
     g_dsr_why = NULL;
     if (!pr) DSR("noprog");
-    // Cache sparse/backing-alias bits for the current render targets across draws in the same pass:
-    // ordinary physical render targets never overlap or back virtual pools, so each bound texture needs only direct range compares.
-    static uint64_t c_sgen = UINT64_MAX, c_ser[9], c_mem[9], c_sz[9]; static int c_n = -1; static uint16_t c_sa, c_sra;
+    // Cache sparse/backing-alias bits and attachment VA bounds for the current render targets across draws in the same pass:
+    // ordinary physical render targets never overlap or back virtual pools, so disjoint ranges reject in 2 compares.
+    static uint64_t c_sgen = UINT64_MAX, c_ser[9], c_mem[9], c_sz[9], c_lo[9], c_hi[9], c_min_lo, c_max_hi;
+    static int c_n = -1, c_has_mem, c_any_bad; static uint16_t c_sa, c_sra;
     uint64_t sgen = nvn_sparse_gen();
     int rt_n = R.rt.n < 0 ? 0 : R.rt.n < 8 ? R.rt.n : 8;
     const tex_t *dt = R.rt.depth;
@@ -29083,21 +29199,39 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
         if ((rt ? rt->serial : 0) != c_ser[j] || (uint64_t)(rt ? rt->mem : NULL) != c_mem[j] || (rt ? rt->L.size : 0) != c_sz[j]) hit = 0;
     }
     if (!hit) {
-        c_sgen = sgen; c_n = rt_n; c_sa = c_sra = 0;
+        c_sgen = sgen; c_n = rt_n; c_sa = c_sra = 0; c_has_mem = 0; c_any_bad = 0; c_min_lo = UINT64_MAX; c_max_hi = 0;
         for (int j = 0; j < rt_n; j++) {
             const tex_t *rt = R.rt.color[j];
             c_ser[j] = rt ? rt->serial : 0; c_mem[j] = (uint64_t)(rt ? rt->mem : NULL); c_sz[j] = rt ? rt->L.size : 0;
-            if (rt && rt->mem && rt->L.size && rt->L.size <= UINT64_MAX - (uint64_t)rt->mem) {
-                uint64_t y = (uint64_t)rt->mem, y1 = y + rt->L.size;
-                if (nvn_sparse_alias(y, y1)) c_sa |= (uint16_t)(1u << j);
-                if (nvn_sparse_read_alias(y, y1)) c_sra |= (uint16_t)(1u << j);
+            c_lo[j] = 0; c_hi[j] = 0;
+            if (rt && rt->mem) {
+                uint64_t y = (uint64_t)rt->mem;
+                if (rt->L.size && rt->L.size <= UINT64_MAX - y) {
+                    uint64_t y1 = y + rt->L.size;
+                    c_lo[j] = y; c_hi[j] = y1; c_has_mem = 1;
+                    if (y < c_min_lo) c_min_lo = y;
+                    if (y1 > c_max_hi) c_max_hi = y1;
+                    if (nvn_sparse_alias(y, y1)) c_sa |= (uint16_t)(1u << j);
+                    if (nvn_sparse_read_alias(y, y1)) c_sra |= (uint16_t)(1u << j);
+                } else {
+                    c_any_bad = 1; c_hi[j] = UINT64_MAX;
+                }
             }
         }
         c_ser[8] = dt ? dt->serial : 0; c_mem[8] = (uint64_t)(dt ? dt->mem : NULL); c_sz[8] = dt ? dt->L.size : 0;
-        if (dt && dt->mem && dt->L.size && dt->L.size <= UINT64_MAX - (uint64_t)dt->mem) {
-            uint64_t y = (uint64_t)dt->mem, y1 = y + dt->L.size;
-            if (nvn_sparse_alias(y, y1)) c_sa |= (uint16_t)(1u << 8);
-            if (nvn_sparse_read_alias(y, y1)) c_sra |= (uint16_t)(1u << 8);
+        c_lo[8] = 0; c_hi[8] = 0;
+        if (dt && dt->mem) {
+            uint64_t y = (uint64_t)dt->mem;
+            if (dt->L.size && dt->L.size <= UINT64_MAX - y) {
+                uint64_t y1 = y + dt->L.size;
+                c_lo[8] = y; c_hi[8] = y1; c_has_mem = 1;
+                if (y < c_min_lo) c_min_lo = y;
+                if (y1 > c_max_hi) c_max_hi = y1;
+                if (nvn_sparse_alias(y, y1)) c_sa |= (uint16_t)(1u << 8);
+                if (nvn_sparse_read_alias(y, y1)) c_sra |= (uint16_t)(1u << 8);
+            } else {
+                c_any_bad = 1; c_hi[8] = UINT64_MAX;
+            }
         }
     }
     uint16_t rt_sa = c_sa, rt_sra = c_sra;
@@ -29107,48 +29241,88 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
     // barrier, while direct/uniform handles (and fb_prepare / fb_pool_depth) remain checked as usual.
     int same_nobar = g_samples_fb_left && g_enc && !g_rt_sub_ever && g_fb_bar == g_pass_fb_bar
         && !g_pass_swrite && !g_nrtm && !g_nbcrt && !g_nbcp;
+    int narrow = rt_texu_on();
+    static __unsafe_unretained NvProg *c_ok_pr;
+    static uint64_t c_ok_pass = UINT64_MAX, c_ok_rg, c_ok_sg, c_ok_psg, c_ok_pgen, c_ok_rcg, c_ok_ubdv, c_ok_ag[5], c_ok_ug[5];
+    static int c_ok_fb, c_ok_sn, c_ok_nr, c_ok_tb, c_ok_np, c_ok_nu;
+    uint64_t cur_rg = 0, cur_sg = 0, cur_psg = 0, cur_pgen = 0, cur_rcg = 0, cur_ubdv = 0;
+    int cur_np = 0, cur_nu = 0;
+    int can_memo = g_enc && g_pass.serial && !g_pend_over && !g_sbw_over;
+    if (can_memo) {
+        cur_rg = atomic_load_explicit(&g_reg_gen, memory_order_acquire);
+        cur_sg = atomic_load_explicit(&g_ser_gen, memory_order_acquire);
+        cur_psg = atomic_load_explicit(&g_prog_ser_gen, memory_order_acquire);
+        cur_pgen = pool_gen_cur();
+        cur_rcg = g_ubo_rc_gen; cur_ubdv = g_ubd_ver; cur_np = g_npend; cur_nu = g_nubd;
+        if (hit && pr == c_ok_pr && c_ok_pass == g_pass.serial && c_ok_fb == g_samples_fb_left && c_ok_sn == same_nobar
+            && c_ok_nr == narrow && c_ok_tb == S.tex_base && c_ok_np == cur_np && c_ok_nu == cur_nu
+            && c_ok_rcg == cur_rcg && c_ok_ubdv == cur_ubdv
+            && c_ok_rg == cur_rg && c_ok_sg == cur_sg && c_ok_psg == cur_psg && c_ok_pgen == cur_pgen) {
+            int same_args = 1;
+            for (int st = 0; st < 5; st++) if (pr->sh[st] && (g_args_gen[st] != c_ok_ag[st] || g_args_ugen[st] != c_ok_ug[st])) { same_args = 0; break; }
+            if (same_args) return 0;
+        }
+    }
+    int fast_disjoint = !c_any_bad && !rt_sa && !rt_sra;
+    dsr_tid_ent tids[64]; int ntids = 0;
     for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
         int handles = st <= 1 && g_samples_fb_left && fb_mode();   // Resolve vertex and fragment uniform handles; slice merging keeps its conservative guard.
         if (!same_nobar && (sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !handles))) DSR("unknown-handles");
         for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
-            // A raw/storage buffer can read an attachment's pool bytes, including a mirror written only at pass end. Preserve the old bindless fallback without a disjoint-range proof.
-            if (!same_nobar && sh->rf.bindless && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) DSR("bindless-buffer");
-            // Tables, pool reads and uniform image/buffer handles have no complete attachment proof here. Keep the original split; image pools/handles stay conservative even without a barrier.
-            if (!same_nobar && (b->kind == NVN_RB_TEXD || b->kind == NVN_RB_TEXA || b->kind == NVN_RB_TEXH || b->kind == NVN_RB_TEXP || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP || b->kind == NVN_RB_TBUFU)) DSR("unknown-binding");
-            if (same_nobar && (b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP)) DSR("unknown-binding");
+            // A raw/storage buffer can read an attachment's pool bytes, including a mirror written only at pass end.
+            // Without pool/dyn reflection the shader cannot index texture pools, so a disjoint [lo, hi) range proves no attachment alias.
+            if (!same_nobar && sh->rf.bindless && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) {
+                if (!narrow || b->kind == NVN_RB_GMEM
+                    || dsr_sbuf_hits_rt(st, b, rt_n, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, c_any_bad, rt_sa, rt_sra)) DSR("bindless-buffer");
+                continue;
+            }
+            // Tables, pool reads and dynamic/push image handles have no complete attachment proof here; TEXA/IMGU/TBUFU resolve when narrow is on.
+            int res_u = narrow && handles && (b->kind == NVN_RB_IMGU || b->kind == NVN_RB_TBUFU);
+            int res_a = narrow && handles && b->kind == NVN_RB_TEXA;
+            if (!same_nobar && (b->kind == NVN_RB_TEXD || b->kind == NVN_RB_TEXH || b->kind == NVN_RB_TEXP || b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP
+                || (!res_a && b->kind == NVN_RB_TEXA) || (!res_u && (b->kind == NVN_RB_IMGU || b->kind == NVN_RB_TBUFU)))) DSR("unknown-binding");
+            if (same_nobar && (b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP || (!res_u && b->kind == NVN_RB_IMGU))) DSR("unknown-binding");
             int texu = b->kind == NVN_RB_TEXU;
             if (texu && !handles) DSR("texu");
-            if (!texu && b->kind != NVN_RB_IMG && b->kind != NVN_RB_TEX && b->kind != NVN_RB_TBUF) continue;
-            for (int k = 0, n = texu && b->n ? b->n : 1; k < n; k++) {
-                uint64_t h = texu ? 0 : b->kind == NVN_RB_IMG ? (b->reg < 32 && sh->stage < 6 ? bound_img(sh->stage, b->reg) : 0) : (sh->stage < 6 ? bound_tex(sh->stage, b->reg) : 0);
-                int tid = texu ? ubo_tex_id(b->n ? ubo_handle(st, b->reg, b->off + 8 * k) : ubo_bind_handle(st, b)) : bound_tex_id(h);
-                if (tid < 0) continue;   // an unbound handle reads the dummy, as in encode_args
-                os_unfair_lock_lock(&g_rmu); tex_t t = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0}; os_unfair_lock_unlock(&g_rmu);
-                if (!t.serial) DSR("unreg");
-                int t_sa = -1, t_sra = -1;
-                // Ordinary fragment slots' colour feedback uses fb_prepare. A uniform handle naming colour stays conservative.
-                int colour_slot = 0;
-                for (int j = 0; j < rt_n; j++) if (R.rt.color[j]) {
-                    if (g_samples_fb_left && st == 1 && b->kind == NVN_RB_TEX && R.rt.color[j]->serial == t.serial) colour_slot = 1;
-                    else {
-                        if (tex_storage_overlap_direct(&t, R.rt.color[j])) DSR("color-alias");
-                        if (t.mem && R.rt.color[j]->mem) {
-                            if ((rt_sra >> j) & 1) { if (t_sa < 0) t_sa = nvn_sparse_alias((uint64_t)t.mem, (uint64_t)t.mem + t.L.size); if (t_sa) DSR("color-alias"); }
-                            if ((rt_sa >> j) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias((uint64_t)t.mem, (uint64_t)t.mem + t.L.size); if (t_sra) DSR("color-alias"); }
-                        }
-                    }
+            if (!texu && !res_u && !res_a && b->kind != NVN_RB_IMG && b->kind != NVN_RB_TEX && b->kind != NVN_RB_TBUF) continue;
+            if ((texu || res_u) && b->n > 512) DSR("unknown-binding");
+            if (res_a && (!b->n || b->n > 512)) DSR("unknown-binding");
+            uint8_t fb_col = (uint8_t)(g_samples_fb_left && st == 1 && b->kind == NVN_RB_TEX);
+            uint8_t fb_dep = (uint8_t)(st == 1 && handles && fb_depth_on() && (texu || b->kind == NVN_RB_TEX));
+            for (int k = 0, n = (texu || res_u || res_a) && b->n ? b->n : 1; k < n; k++) {
+                int tid;
+                if (texu) {
+                    tid = ubo_tex_id(b->n ? ubo_handle(st, b->reg, b->off + 8 * k) : ubo_bind_handle(st, b));
+                } else if (res_u) {
+                    tid = ubo_tex_id(b->kind == NVN_RB_TBUFU ? (b->n ? ubo_handle(st, b->reg, b->off + 8 * k) : ubo_bind_handle(st, b))
+                                                             : ubo_handle(st, b->reg, b->off + (b->n ? 8 * k : 0)));
+                } else if (res_a) {
+                    tid = bound_tex_id(c2_handle(st, b->off + 8u * (unsigned)k));
+                } else {
+                    uint64_t h = b->kind == NVN_RB_IMG ? (b->reg < 32 && sh->stage < 6 ? bound_img(sh->stage, b->reg) : 0) : (sh->stage < 6 ? bound_tex(sh->stage, b->reg) : 0);
+                    tid = bound_tex_id(h);
                 }
-                if (colour_slot) continue;
-                if (st == 1 && R.rt.depth && R.rt.depth->serial == t.serial && handles && fb_depth_on() && (texu || b->kind == NVN_RB_TEX)) continue;   // fb_depth_rule orders only fragment reads
-                if (R.rt.depth) {
-                    if (tex_storage_overlap_direct(&t, R.rt.depth)) DSR("depth-alias");
-                    if (t.mem && R.rt.depth->mem) {
-                        if ((rt_sra >> 8) & 1) { if (t_sa < 0) t_sa = nvn_sparse_alias((uint64_t)t.mem, (uint64_t)t.mem + t.L.size); if (t_sa) DSR("depth-alias"); }
-                        if ((rt_sa >> 8) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias((uint64_t)t.mem, (uint64_t)t.mem + t.L.size); if (t_sra) DSR("depth-alias"); }
-                    }
+                if (tid < 0) continue;   // an unbound handle reads the dummy, as in encode_args
+                if (ntids && tids[ntids - 1].tid == tid && tids[ntids - 1].fb_col == fb_col && tids[ntids - 1].fb_dep == fb_dep) continue;
+                tids[ntids++] = (dsr_tid_ent){tid, fb_col, fb_dep};
+                if (ntids == 64) {
+                    const char *why = dsr_check_tids(tids, ntids, rt_n, c_ser, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
+                    if (why) DSR(why);
+                    ntids = 0;
                 }
             }
         }
+    }
+    if (ntids) {
+        const char *why = dsr_check_tids(tids, ntids, rt_n, c_ser, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
+        if (why) DSR(why);
+    }
+    if (can_memo && !g_pend_over && !g_sbw_over) {
+        c_ok_pr = pr; c_ok_pass = g_pass.serial; c_ok_fb = g_samples_fb_left; c_ok_sn = same_nobar;
+        c_ok_nr = narrow; c_ok_tb = S.tex_base; c_ok_np = cur_np; c_ok_nu = cur_nu;
+        c_ok_rcg = cur_rcg; c_ok_ubdv = cur_ubdv;
+        c_ok_rg = cur_rg; c_ok_sg = cur_sg; c_ok_psg = cur_psg; c_ok_pgen = cur_pgen;
+        for (int st = 0; st < 5; st++) if (pr->sh[st]) { c_ok_ag[st] = g_args_gen[st]; c_ok_ug[st] = g_args_ugen[st]; }
     }
     return 0;
 }

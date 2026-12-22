@@ -355,6 +355,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Options.TargetLanguage,
                         Definitions.Stage,
                         Options.Flags.HasFlag(TranslationFlags.Ampere),
+                        Options.Flags,
                         ref usedFeatures);
 
                     Optimizer.RunPass(context, hasGlobalWrite);
@@ -440,7 +441,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 GpuAccessor.QueryHostSupportsShaderNonUniformIndexing(),
                 GpuAccessor.QueryHostSupportsTextureShadowLod(),
                 GpuAccessor.QueryHostSupportsViewportMask(),
-                Options.Flags.HasFlag(TranslationFlags.MetalImageAtomics));
+                Options.Flags.HasFlag(TranslationFlags.MetalImageAtomics),
+                Options.Flags.HasFlag(TranslationFlags.FmnmxFtz));
 
             CodeGenParameters parameters = new CodeGenParameters(attributeUsage, definitions, resourceManager.Properties, hostCapabilities, GpuAccessor, Options.TargetApi);
 

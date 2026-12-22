@@ -352,6 +352,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         private static OperationResult GenerateClamp(CodeGenContext context, AstOperation operation)
         {
+            if (context.HostCapabilities.FmnmxFtz &&
+                !operation.ForcePrecise &&
+                operation.Inst == (Instruction.FP32 | Instruction.Clamp) &&
+                operation.GetSource(1) is AstOperand lo && lo.Type == OperandType.Constant && lo.Value == 0 &&
+                operation.GetSource(2) is AstOperand hi && hi.Type == OperandType.Constant && hi.Value == 0x3f800000)
+            {
+                SpvInstruction result = context.GlslNClamp(context.TypeFP32(), context.GetFP32(operation.GetSource(0)), context.GetFP32(lo), context.GetFP32(hi));
+                return new OperationResult(AggregateType.FP32, result);
+            }
+
             return GenerateTernary(context, operation, context.Delegates.GlslFClamp, context.Delegates.GlslSClamp);
         }
 

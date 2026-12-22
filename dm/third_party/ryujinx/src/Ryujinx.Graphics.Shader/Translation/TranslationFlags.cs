@@ -30,5 +30,8 @@ namespace Ryujinx.Graphics.Shader.Translation
         // Offline Metal: hoist constant storage-buffer stores made only by a compute dispatch's first invocation out of the shader IR so the host writes them
         // before the dispatch (Apple GPUs start workgroups in arbitrary order). Runs on StructuredIr before SPIR-V emission and storage-bounds lowering
         MetalFirstStore = 1 << 8,
+        // Offline Metal: fold FMNMX signed-zero tie-breaks (under reduced precision), provably-redundant FTZ guards against normal non-zero constants,
+        // and clean FP32 Clamp(x, 0, 1) without NoContraction (DMSH_FMNMX_FTZ=0 kill switch)
+        FmnmxFtz = 1 << 9,
     }
 }

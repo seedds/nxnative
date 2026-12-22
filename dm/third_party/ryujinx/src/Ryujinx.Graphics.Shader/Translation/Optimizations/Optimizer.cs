@@ -18,12 +18,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 XmadOptimizer.RunPass(context.Blocks[blkIndex]);
             }
 
-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            bool fmnmxFtz = context.Flags.HasFlag(TranslationFlags.FmnmxFtz);
+            bool foldFmnmx = fmnmxFtz && context.GpuAccessor.QueryHostReducedPrecision();
+
+            RunOptimizationPasses(context.Blocks, context.ResourceManager, fmnmxFtz, foldFmnmx);
 
             if (context.UsedFeatures.HasFlag(FeatureFlags.SampleMask))
             {
                 SampleMask.RunPass(context.Blocks, context.GpuAccessor);
-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                RunOptimizationPasses(context.Blocks, context.ResourceManager, fmnmxFtz, foldFmnmx);
             }
 
             // nxnative: a hull shader's stores into the stage's circular buffer become its outputs, once the header words are constants and the addresses are folded
@@ -31,11 +34,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 if (DirectCbeWrites.AnswerHeader(context.Blocks, context.Definitions))
                 {
-                    RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                    RunOptimizationPasses(context.Blocks, context.ResourceManager, fmnmxFtz, foldFmnmx);
                 }
 
                 DirectCbeWrites.RunPass(context.Blocks, context.Definitions, context.GpuAccessor);
-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                RunOptimizationPasses(context.Blocks, context.ResourceManager, fmnmxFtz, foldFmnmx);
             }
 
             // TODO: Some of those are not optimizations and shouldn't be here.
@@ -83,10 +86,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             // Run optimizations one last time to remove any code that is now optimizable after above passes.
-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            RunOptimizationPasses(context.Blocks, context.ResourceManager, fmnmxFtz, foldFmnmx);
         }
 
-        private static void RunOptimizationPasses(BasicBlock[] blocks, ResourceManager resourceManager)
+        private static void RunOptimizationPasses(BasicBlock[] blocks, ResourceManager resourceManager, bool fmnmxFtz, bool foldFmnmx)
         {
             bool modified;
 
@@ -126,7 +129,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         }
 
                         ConstantFolding.RunPass(resourceManager, operation);
-                        if (Simplification.RunPass(block, node, operation))
+                        if (Simplification.RunPass(block, node, operation, fmnmxFtz, foldFmnmx))
                         {
                             modified = true;
                         }

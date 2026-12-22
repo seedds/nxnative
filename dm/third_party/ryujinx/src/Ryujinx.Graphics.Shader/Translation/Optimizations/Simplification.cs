@@ -1,5 +1,6 @@
 using Ryujinx.Graphics.Shader.Instructions;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+using System;
 using System.Collections.Generic;
 
 using static Ryujinx.Graphics.Shader.Instructions.InstEmitAluHelper;
@@ -11,7 +12,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         private const int AllOnes = ~0;
 
-        public static bool RunPass(BasicBlock block, LinkedListNode<INode> node, Operation operation)
+        public static bool RunPass(BasicBlock block, LinkedListNode<INode> node, Operation operation, bool fmnmxFtz = false, bool foldFmnmx = false)
         {
             switch (operation.Inst)
             {
@@ -49,6 +50,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 case Instruction.FP32 | Instruction.CompareNotEqual:
                 case Instruction.FP32 | Instruction.CompareLess:
                 case Instruction.FP32 | Instruction.CompareGreater:
+                    bool strippedFtz = fmnmxFtz && TryStripRedundantFtzCompare(operation);
+                    return TrySimplifySelfFloatCompare(block, node, operation) || strippedFtz;
+
                 case Instruction.FP64 | Instruction.CompareEqual:
                 case Instruction.FP64 | Instruction.CompareLessOrEqual:
                 case Instruction.FP64 | Instruction.CompareGreaterOrEqual:
@@ -58,8 +62,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return TrySimplifySelfFloatCompare(block, node, operation);
 
                 case Instruction.ConditionalSelect:
-                    TryEliminateConditionalSelect(operation);
-                    break;
+                    return TryEliminateConditionalSelect(operation, foldFmnmx);
 
                 case Instruction.Divide:
                     TryEliminateBinaryOpY(operation, 1);
@@ -228,22 +231,100 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             operation.TurnIntoCopy(lhs);
         }
 
-        private static void TryEliminateConditionalSelect(Operation operation)
+        private static bool TryStripRedundantFtzCompare(Operation operation)
+        {
+            // Bit-exact for all 2^32 IEEE-754 FP32 bit patterns: every subnormal compares identically to 0.0f
+            // against any normal non-zero constant or ±Inf (|c| >= FLT_MIN). Never strips against 0.0f or subnormals.
+            Operand lhs = operation.GetSource(0);
+            Operand rhs = operation.GetSource(1);
+            bool changed = false;
+
+            if (rhs.Type == OperandType.Constant && MathF.Abs(rhs.AsFloat()) >= 1.17549435e-38f &&
+                TryUnwrapFlushDenormal(lhs, out Operand innerLhs))
+            {
+                operation.SetSource(0, innerLhs);
+                changed = true;
+            }
+
+            if (lhs.Type == OperandType.Constant && MathF.Abs(lhs.AsFloat()) >= 1.17549435e-38f &&
+                TryUnwrapFlushDenormal(rhs, out Operand innerRhs))
+            {
+                operation.SetSource(1, innerRhs);
+                changed = true;
+            }
+
+            return changed;
+        }
+
+        private static bool TryEliminateConditionalSelect(Operation operation, bool foldFmnmx)
         {
             Operand cond = operation.GetSource(0);
 
-            if (cond.Type != OperandType.Constant)
+            if (cond.Type == OperandType.Constant)
             {
-                return;
+                int srcIndex = cond.Value != 0 ? 1 : 2;
+                operation.TurnIntoCopy(operation.GetSource(srcIndex));
+                return true;
             }
 
-            // The condition is constant, we can turn it into a copy, and select
-            // the source based on the condition value.
-            int srcIndex = cond.Value != 0 ? 1 : 2;
+            if (!foldFmnmx || operation.ForcePrecise || cond.AsgOp is not Operation cmpOp)
+            {
+                return false;
+            }
 
-            Operand source = operation.GetSource(srcIndex);
+            bool isEq = cmpOp.Inst == Instruction.CompareEqual;
+            if (!isEq && cmpOp.Inst != Instruction.CompareNotEqual)
+            {
+                return false;
+            }
 
-            operation.TurnIntoCopy(source);
+            Operand shSrc = IsConstEqual(cmpOp.GetSource(1), 0) ? cmpOp.GetSource(0)
+                : IsConstEqual(cmpOp.GetSource(0), 0) ? cmpOp.GetSource(1) : null;
+            if (shSrc?.AsgOp is not Operation shOp || shOp.Inst != Instruction.ShiftLeft || !IsConstEqual(shOp.GetSource(1), 1))
+            {
+                return false;
+            }
+
+            Operand zeroArm = operation.GetSource(isEq ? 1 : 2);
+            Operand mmArm = operation.GetSource(isEq ? 2 : 1);
+            if (mmArm.AsgOp is not Operation mmOp || mmOp.ForcePrecise ||
+                (mmOp.Inst != (Instruction.FP32 | Instruction.Minimum) && mmOp.Inst != (Instruction.FP32 | Instruction.Maximum)))
+            {
+                return false;
+            }
+
+            Operand a = mmOp.GetSource(0), b = mmOp.GetSource(1), baseOp = shOp.GetSource(0);
+            bool isMin = mmOp.Inst == (Instruction.FP32 | Instruction.Minimum);
+            bool match = IsBitwisePair(baseOp, Instruction.BitwiseOr, a, b) &&
+                IsBitwisePair(zeroArm, isMin ? Instruction.BitwiseOr : Instruction.BitwiseAnd, a, b);
+
+            if (!match && (IsConstEqual(a, 0) || IsConstEqual(b, 0)))
+            {
+                Operand x = IsConstEqual(a, 0) ? b : a;
+                match = baseOp == x && (isMin
+                    ? zeroArm == x || IsBitwisePair(zeroArm, Instruction.BitwiseOr, x, Const(unchecked((int)0x80000000)))
+                    : IsConstEqual(zeroArm, 0) || IsBitwisePair(zeroArm, Instruction.BitwiseAnd, x, Const(unchecked((int)0x80000000))));
+            }
+
+            if (!match)
+            {
+                return false;
+            }
+
+            operation.TurnIntoCopy(mmArm);
+            return true;
+        }
+
+        private static bool IsBitwisePair(Operand op, Instruction inst, Operand a, Operand b)
+        {
+            if (op.AsgOp is not Operation bin || bin.Inst != inst)
+            {
+                return false;
+            }
+
+            Operand x = bin.GetSource(0), y = bin.GetSource(1);
+            return (Utils.IsSameOperand(x, a) && Utils.IsSameOperand(y, b)) ||
+                   (Utils.IsSameOperand(x, b) && Utils.IsSameOperand(y, a));
         }
 
         private static void TryEliminateDoubleBitwiseNot(Operation operation)

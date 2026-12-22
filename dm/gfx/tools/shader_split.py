@@ -299,12 +299,11 @@ def nxsh_shader(d, base, label, strict=True):
     if why: return fail(why)
     return (f'{label}#NXSH@{base:#x}', st, ctl, code)
 
-def nxsh_embedded(d, label):
+def nxsh_embedded(d, label, offsets=None):
     """Embedded Media.Vision NXVS / NXFS / NXCS shader containers (Digimon Story Time Stranger's main holds its post-processing, present and compute shaders in this form)."""
-    if CTL_MAGIC not in d: return []
+    if offsets is None and CTL_MAGIC not in d: return []
     out, end = [], 0
-    for m in NXSH_RE.finditer(d):
-        at = m.start()
+    for at in ((m.start() for m in NXSH_RE.finditer(d)) if offsets is None else offsets):
         if at < end: continue
         hit = nxsh_shader(d, at, label, strict=False)
         if hit is not None:
@@ -1284,7 +1283,7 @@ def snowdrop_shaders(d, label, wrapped=True):
 
 NEEDLE = b'HNSHV002'
 NEEDLE_RECORD = {False: (0x90, 0x760, 0x20), True: (0x98, NVN2_KEY_CTL, 0x30)}   # by nvn2_ctl: the descriptor's length (its control offset), the least control length, where the control holds its own
-def needle_shaders(d, label):
+def needle_shaders(d, label, offsets=None):
     """Needle shader containers, embedded in main and in GFD's GSC files inside CRI CPKs (Persona 5 Royal). HNSHV002 +8 is the container's whole length, big-endian. Variant and reflection
     metadata varies; each NVN payload has a 0x90-byte little-endian section descriptor immediately before its control section: +0x30 control offset (0x90), +0x34 code offset, +0x38 code
     length, +0x3c stored control span. Both regions must fit this container, not merely the enclosing file. NVN1's control header gives its own length: SONIC FORCES has a record with
@@ -1292,8 +1291,7 @@ def needle_shaders(d, label):
     An NVN2 payload (Switch 2: Sonic Frontiers Definitive Edition's main and raw/NeedleShader.pac) has the same descriptor fields, but the descriptor is 0x98 bytes (its control offset)
     and the control section 0xd8, its own length at its +0x30 (nvn2_ctl), with the code right after it; the payload's kind follows from its control section (NEEDLE_RECORD)."""
     out = []
-    for m in re.finditer(NEEDLE, d):
-        h = m.start()
+    for h in ((m.start() for m in re.finditer(NEEDLE, d)) if offsets is None else offsets):
         if h + 12 > len(d): continue
         size = struct.unpack_from('>I', d, h + 8)[0]
         if size < min(a + b for a, b, _ in NEEDLE_RECORD.values()) or size > len(d) - h: continue   # a literal magic string in executable code is not a container
@@ -1601,7 +1599,7 @@ def rgxd_shaders(d, label):
     record {u32 length, u32 0x19866891 (GLSLC's magic), u32 code length, u32 control length}, then the code area, then the control section. The records are packed (not 4-aligned).
     919 of the 3,413 control sections are 12·n bytes longer than their own length (control +0x20, n = 1…11); the extra bytes stay with the section (ctl_len keys on its own length).
     The first word is not the record's own length (0x2df8 for a 0x500 + 0x880 shader); it is not needed to find the shaders"""
-    out, n = [], d.count(CTL_MAGIC)
+    out, n = [], sum(1 for _ in re.finditer(re.escape(CTL_MAGIC), d))
     for m in re.finditer(b'\x91\x68\x86\x19', d):
         h = m.start() - 4
         if h < 0 or h + 16 > len(d): continue
@@ -4087,9 +4085,9 @@ def _xnb_has_effect_reader(d):
         pos += ln + 4
     return False
 
-def mgfx_shaders(d, label):
+def mgfx_shaders(d, label, offsets=None):
     out = []
-    for m in re.finditer(MGFX, d): out += mgfx_effect(d, m.start(), label) or []
+    for at in ((m.start() for m in re.finditer(MGFX, d)) if offsets is None else offsets): out += mgfx_effect(d, at, label) or []
     if label.lower().endswith(('.xnb', '.zxnb')) and (_xnb_has_effect_reader(d) or b'.EffectReader' in d[:0x200]) and not out:
         red(f'{label}: an XNB effect without an MGFX version 5, 8 or 10 effect of NVN shaders')
     return out
@@ -4231,12 +4229,12 @@ def sumo_program(d, base, size, co, ko, cn, kn, label, stage=None):
     if why: red(f'{label}: {why}')
     return label, st, ctl, code
 
-def sumo_shaders(d, label):
+def sumo_shaders(d, label, sumo_offsets=None, nvnsh_offsets=None):
     """Sumo's Ninty_NX descriptors use container-relative ranges and their own relative offset; NVNsh v1 stores one stage per record. As with Needle's, a magic whose container
     does not fit the data is a literal in executable code, not a container (the split reads main whole, where a stop would end it); a container that fits must be valid."""
     out = []
-    for m in re.finditer(re.escape(SUMO_NX), d):
-        r = m.start() - 0x30
+    for at in ((m.start() for m in re.finditer(re.escape(SUMO_NX), d)) if sumo_offsets is None else sumo_offsets):
+        r = at - 0x30
         if r < 0: continue
         base = r - struct.unpack_from('<Q', d, r + 0x28)[0]
         if base < 0 or r < base + 0x38: continue
@@ -4245,8 +4243,7 @@ def sumo_shaders(d, label):
         if struct.unpack_from('<I', d, base + 4)[0] != 1: red(f'{label}: unsupported Ninty_NX container version')
         co, ko, cn, kn = struct.unpack_from('<QQII', d, r)
         out.append(sumo_program(d, base, size, co, ko, cn, kn, f'{label}#SUMO@{r:#x}'))
-    for m in re.finditer(re.escape(NVNSH), d):
-        h = m.start()
+    for h in ((m.start() for m in re.finditer(re.escape(NVNSH), d)) if nvnsh_offsets is None else nvnsh_offsets):
         if h + 0x34 > len(d) or not 0x34 <= struct.unpack_from('<I', d, h + 8)[0] <= len(d) - h: continue
         if struct.unpack_from('<H', d, h + 6)[0] != 1: red(f'{label}: unsupported NVNsh version')
         size, stage = struct.unpack_from('<I', d, h + 8)[0], struct.unpack_from('<I', d, h + 28)[0]
@@ -6092,15 +6089,17 @@ NEST = 16   # archives in archives scan_blob opens (SARC, PlatinumGames' DAT): r
 NSGZ = b'NSGZ    '
 NSGZ_MAX = 16 << 20   # top-level expansion floor (matches fuzzlib.allowed); sparse BNSH controls compress 30x+, past NEST * len(d)
 
-def nsgz_shaders(d, label, budget=None):
+def nsgz_shaders(d, label, budget=None, offsets=None):
     """Fenrir's HSPK packages and main embed NSGZ records: eight magic bytes, a u64 compressed length, then one gzip stream holding a BNSH.
     Inside an HSPK container every magic is a record and malformed headers fail loudly; in other blobs (such as main) a magic whose length does not fit or whose payload does
     not open with a gzip header is a literal string and is skipped, while matching gzip records are validated strictly. When nested inside an archive, budget is scan_blob's
     shared expansion budget left[1]; at top level, allow up to max(NSGZ_MAX, 256 * len(d)) decoded bytes."""
     strict = d[:4] == b'HSPK'
-    out, pos = [], 0
+    out, pos, skip = [], 0, 0
     limit = max(NSGZ_MAX, 256 * len(d)) if budget is None else budget[0]
-    while (pos := d.find(NSGZ, pos)) >= 0:
+    it = iter(offsets) if offsets is not None else None
+    while (pos := next(it, -1) if it is not None else d.find(NSGZ, pos)) >= 0:
+        if pos < skip: continue
         where = f'{label}#NSGZ@{pos:#x}'
         if pos + 16 > len(d):
             if strict: field(d, '<Q', pos + 8, where)
@@ -6122,7 +6121,7 @@ def nsgz_shaders(d, label, budget=None):
         if member[:8] != b'BNSH\0\0\0\0': red(f'{where}: decoded record is not BNSH')
         if field(member, '<I', 0x1c, where)[0] != len(member): red(f'{where}: BNSH length does not match the decoded record')
         out.extend(bnsh_shaders(member, 0, where))
-        pos = end
+        skip = pos = end
     return out
 
 VFS2 = b'VFS2'
@@ -6353,7 +6352,7 @@ def pak2_shaders(d, label):
         found.extend(glslc_shaders(body, where, offsets=(0,)))
     return found
 
-def scan_blob(d, label, out, depth=0, left=None):
+def scan_blob(d, label, out, depth=0, left=None, hits=None):
     if depth > NEST: red(f'{label}: archives nested more than {NEST} deep')
     if d[:4] == HBH1: out.append(hbh1_shader(d, label)); return
     if d[:8] == NNDXDHSC: out.append(nndxdhsc_shader(d, label)); return
@@ -6379,7 +6378,7 @@ def scan_blob(d, label, out, depth=0, left=None):
         if left is None: n = NEST * max(len(d), sum(len(p) for _, p in parts)); left = ([n], [n])
         for nm, p in parts: scan_blob(p, f'{label}/{nm}', out, depth + 1, left)
         return
-    for m in re.finditer(b'SLCT\x03\x10\0\0', d): out.extend(slct_shaders(d, m.start(), label))
+    for at in ((m.start() for m in re.finditer(SLCT_MAGIC, d)) if hits is None else hits.offsets[SLCT_MAGIC]): out.extend(slct_shaders(d, at, label))
     stored = len(d)   # what the member takes up in its archive
     compressed = d[:4] in (b'Yaz0', ZSTD_MAGIC, EMZ)
     if d[:4] == b'Yaz0':
@@ -6442,15 +6441,25 @@ def scan_blob(d, label, out, depth=0, left=None):
         for m in re.finditer(b'NDSR', d):
             if m.start() + 0x20 <= len(d) and d[m.start() + 4:m.start() + 6] == b'\x00\x01': out.extend(ndsr_shaders(d[m.start():], f'{label}#NDSR@{m.start():#x}'))
         return
-    if NSGZ in d: out.extend(nsgz_shaders(d, label, left[1] if depth else None))
-    for m in re.finditer(b'BNSH\0\0\0\0', d):
-        if m.start() + 0x20 > len(d): continue   # too near the end for a BNSH header
-        size = struct.unpack_from('<I', d, m.start() + 0x1c)[0]
-        if m.start() + size <= len(d) and d[m.start() + 0x60:m.start() + 0x64] == b'grsc': out.extend(bnsh_shaders(d, m.start(), label))
-    if MGFX in d: out.extend(mgfx_shaders(d, label))
-    if NEEDLE in d: out.extend(needle_shaders(d, label))
-    if SUMO_NX in d or NVNSH in d: out.extend(sumo_shaders(d, label))
-    if CTL_MAGIC in d and NXSH_RE.search(d): out.extend(nxsh_embedded(d, label))
+    if hits is None:
+        if NSGZ in d: out.extend(nsgz_shaders(d, label, left[1] if depth else None))
+    elif hits.offsets[NSGZ]:
+        out.extend(nsgz_shaders(d, label, left[1] if depth else None, offsets=hits.offsets[NSGZ]))
+    for at in ((m.start() for m in re.finditer(b'BNSH\0\0\0\0', d)) if hits is None else hits.offsets[b'BNSH\0\0\0\0']):
+        if at + 0x20 > len(d): continue   # too near the end for a BNSH header
+        size = struct.unpack_from('<I', d, at + 0x1c)[0]
+        if at + size <= len(d) and d[at + 0x60:at + 0x64] == b'grsc': out.extend(bnsh_shaders(d, at, label))
+    if hits is None:
+        if MGFX in d: out.extend(mgfx_shaders(d, label))
+        if NEEDLE in d: out.extend(needle_shaders(d, label))
+        if SUMO_NX in d or NVNSH in d: out.extend(sumo_shaders(d, label))
+        if CTL_MAGIC in d and NXSH_RE.search(d): out.extend(nxsh_embedded(d, label))
+    else:
+        if hits.offsets[MGFX] or (hits.has_mgfx and label.lower().endswith(('.xnb', '.zxnb'))):
+            out.extend(mgfx_shaders(d, label, offsets=hits.offsets[MGFX]))
+        if hits.offsets[NEEDLE]: out.extend(needle_shaders(d, label, offsets=hits.offsets[NEEDLE]))
+        if hits.offsets[SUMO_NX] or hits.offsets[NVNSH]: out.extend(sumo_shaders(d, label, sumo_offsets=hits.offsets[SUMO_NX], nvnsh_offsets=hits.offsets[NVNSH]))
+        if hits.has_ctl and hits.nxsh: out.extend(nxsh_embedded(d, label, offsets=hits.nxsh))
 
 def merge_keys(results, registered: dict[tuple[str, str], str] | None = None):
     """Merge checked copies, keeping a verified registered source when available.
@@ -7495,6 +7504,57 @@ def ktgl_databin_shaders(path, label):
     return found
 
 
+SLCT_MAGIC = b'SLCT\x03\x10\0\0'
+GENERIC_READ_MAX = 16 << 20   # scan_file_in's generic path maps a larger raw file and scans its embedded signatures in one chunked pass
+SCAN_CHUNK = 16 << 20
+GENERIC_NEEDLES = (b'BNSH\0\0\0\0', b'BAHS', GLSLC_MAGIC, MGFX, NEEDLE, SUMO_NX, NVNSH, NSGZ)   # the signatures scan_file_in looks for anywhere in a file
+GENERIC_EMBEDDED = (SLCT_MAGIC, NSGZ, b'BNSH\0\0\0\0', NEEDLE, SUMO_NX, NVNSH, GLSLC_MAGIC)
+
+
+class GenericHits:
+    __slots__ = ('offsets', 'nxsh', 'has_ctl', 'has_mgfx')
+    def __init__(self, offsets: dict[bytes, list[int]], nxsh: list[int], has_ctl: bool, has_mgfx: bool):
+        self.offsets, self.nxsh, self.has_ctl, self.has_mgfx = offsets, nxsh, has_ctl, has_mgfx
+
+
+def whole(d):
+    """A file's bytes, read whole from its mapping (scan_file_in's generic path): for a reader that takes the file by its header"""
+    return d if isinstance(d, bytes) else d[:]
+
+
+def scan_generic_hits(f) -> GenericHits | None:
+    """One streaming pass over a large raw file for every embedded signature scan_file_in and scan_blob look for.
+    Returns None when none of GENERIC_NEEDLES occurs, else the candidate offsets (and bools for CTL_MAGIC / any MGFX)."""
+    overlap = max(*map(len, GENERIC_EMBEDDED), len(MGFX) + 1, 4) - 1
+    offsets: dict[bytes, list[int]] = {m: [] for m in GENERIC_EMBEDDED}
+    offsets[MGFX] = []
+    nxsh: list[int] = []
+    has_needle = has_mgfx = has_ctl = False
+    tail, at = b'', 0
+    while block := f.read(SCAN_CHUNK):
+        chunk = tail + block; base = at - len(tail); cut = len(tail); ln = len(chunk)
+        for m in GENERIC_EMBEDDED:
+            out = offsets[m]; mlen = len(m); pos = chunk.find(m)
+            while pos >= 0:
+                if pos + mlen > cut: out.append(base + pos)
+                pos = chunk.find(m, pos + mlen)
+        pos = chunk.find(MGFX)
+        if pos >= 0:
+            has_needle = has_mgfx = True
+            while pos >= 0:
+                if pos + 5 <= ln and pos + 5 > cut and chunk[pos + 4] in (5, 8, 10): offsets[MGFX].append(base + pos)
+                pos = chunk.find(MGFX, pos + 4)
+        if not has_needle and b'BAHS' in chunk: has_needle = True
+        if not has_ctl and CTL_MAGIC in chunk: has_ctl = True
+        for m in NXSH_RE.finditer(chunk):
+            if m.end() > cut: nxsh.append(base + m.start())
+        tail = chunk[-overlap:] if overlap else b''
+        at += len(block)
+    if not has_needle and not any(offsets[m] for m in (b'BNSH\0\0\0\0', GLSLC_MAGIC, NEEDLE, SUMO_NX, NVNSH, NSGZ)):
+        return None
+    return GenericHits(offsets, nxsh, has_ctl, has_mgfx)
+
+
 def scan_file_in(args):
     import idcl, idtech_res, iga, kpka
     path, rel = args[:2]
@@ -7861,11 +7921,6 @@ def scan_file_in(args):
         if tail[-8:-4] == RDHS and (head[8:9] == b'\x01' or os.path.basename(rel) == 'shadernx.cache'):
             found += rdhs_shaders(path, '/' + rel)
             return rel, uniq_keys(found), var_pairs(found), trees
-    # Remedy's RMDP is the data half of a .bin/.rmdp pair. The first bytes belong to its first member.
-    if (ext == '.rmdp' and os.path.isfile(stem + '.bin') or
-            head[:4] == b'NXCX' and head[12:16] == bytes(4) and head[8:12] != GFX_MAGIC and head[4:8] not in (ZSTD_MAGIC, LZ4_FRAME_MAGIC)):
-        with open(path, 'rb') as f: archive = scan_stored_archive(f, '/' + rel)
-        if archive is not None: return rel, uniq_keys(archive), var_pairs(archive), trees
     if head[:4] == FALCOM_PKA:
         falcom_pka_shaders(path, rel, falcom_pka_index(path, '/' + rel), found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -7887,73 +7942,71 @@ def scan_file_in(args):
                     if entries is not None:
                         falcom_pkg_shaders(d, entries, '/' + rel, found)
                         return rel, uniq_keys(found), var_pairs(found), trees
-    if head[:4] == ZSTD_MAGIC: d = unzs(path)   # by the magic: Paper Mario: The Thousand-Year Door names its zstd files .zst (8,726, its shaders among them)
-    else:
-        with open(path, 'rb') as f: d = f.read()
-    if d[:4] in (b'KPKl', b'bKPK'):   # Kaiko / Keen PakFileDevice archive (aPLib-compressed blocks holding BNSH shaders)
-        found = keen_pak_shaders(d, '/' + rel)
-        if found: return rel, uniq_keys(found), var_pairs(found), trees
-    if d[:4] in (b'SHN!', EMZ, HBH1, CPCK) or d[:8] in (CIVBSF, NNDXDHSC) or (d[:4] == ANVIL_SBIN and d[4:8] == b'\x71\0\0\0'):
-        scan_blob(d, '/' + rel, found)
-        return rel, uniq_keys(found), var_pairs(found), trees
-    if d[:3] == b'\x1f\x8b\x08':   # standard gzip: Skyward Sword HD's Shaders.arc.gz wraps paired GLSLC outputs
-        d = ungzip(d, '/' + rel); head = d[:16]   # later format probes inspect decoded bytes, not the gzip timestamp
-    if head[4:5] == b'\x78' and path.endswith('.gz') and (z := gust_gz(d)) is not None: d = z; head = d[:16]   # Gust's chunked zlib (gust_gz)
-    if head[8:9] == b'\x78' and path.upper().endswith('.ZL_') and (z := ktgl_zl(d)) is not None: d = z; head = d[:16]   # Team Ninja's sized chunked zlib (ktgl_zl)
-    if is_shadercache_nx(d):   # BioShock Remastered / BioShock 2 Remastered RomFS shader cache: zlib blocks joined, then NVN records (shadercache_nx)
-        found = shadercache_nx(d, '/' + rel, need=False)
-        if found: return rel, uniq_keys(found), var_pairs(found), trees
-    # Containers the generic prefilter below would drop, read whole by scan_blob: Monolith's, which it also ships loose, without an ARH/ARD archive (Xenoblade DE;
-    # DRSM model streams contain several embedded XBC1 resources; DMPA and DMXM model packages (.wimdo) keep plain HCPS programs beside the model: 18 DMPA files hold the only copy
-    # of 14 shaders its Switch 2 Edition's prologue draws with, and DMXM monolib/shader/mirror_ball.wimdo holds 6 shaders at +0xd000), and Phyre's effects and FFX/X-2's loose programs, their two lengths before the code, as Thumper's shader cache has (length_prefixed_code, phyre_shaders)
-    if d[:4] in (b'HCPS', b'xbc1', b'DRSM', b'DMPA', b'DMXM', b'RYHP') or d[:8] in (b'cmp\0zlib', DBX) + ADJACENT_NVN_HEADERS or d[8:12] == GFX_MAGIC or length_prefixed_code(d):
-        scan_blob(d, '/' + rel, found)
-        return rel, uniq_keys(found), var_pairs(found), trees
-    if head[:4] != ZSTD_MAGIC and head[4:8] in (ZSTD_MAGIC, LZ4_FRAME_MAGIC): d = unsized(d, '/' + rel)   # HAL's .cmp containers (Kirby and the Forgotten Land: 7,201 of them, 5,121 zstd frames with 19,364 BNSH inside and 2,080 LZ4 frames). Read raw, the split found 121 shaders and the game asked for 900 it did not have ("[RED] shader ... is not in the shader map")
-    if d[:4] == b'Yaz0': d = yaz0(d, '/' + rel)
-    if d[:3] == b'XNB' and d[4] == 5 and d[5] & 0xC0 and len(d) > 14:   # a compressed XNB (Stardew Valley: 3,535 LZ4 files, 8 LZX): only effects (EffectReader) carry MGFX shaders, and for LZX the reader names sit in the first block, so it decides whether the rest is worth decoding
-        if d[5] & 0x80:
-            head_d = xnb_decompress(d, first_block=True)
-            if b'.EffectReader' not in head_d: return rel, {}, set(), {}
-            d = head_d if len(head_d) >= struct.unpack_from('<I', d, 10)[0] else xnb_decompress(d)
+    with ExitStack() as stack:
+        f = None
+        if head[:4] == ZSTD_MAGIC: d = unzs(path)   # by the magic: Paper Mario: The Thousand-Year Door names its zstd files .zst (8,726, its shaders among them)
         else:
-            d = xnb_decompress(d)
-    if shaders := sead_prim_nvn1(d, '/' + rel):
-        return rel, uniq_keys(shaders), var_pairs(shaders), trees
-    if (asset := unity_asset(d)) is not None:
-        import unityfs
-        try: pairs = unity_shaders(asset, '/' + rel, found, trees if not TREES else dict(TREES))
-        except unityfs.NoTree: return rel, {}, set(), DeferredUnity(args, trees)
-        return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'cover') for a, b in pairs}, trees
-    elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and not (d[:4] == b'NARC' and b'\xfe\xff'.startswith(d[4:6])) and d[:4] != b'NDVE' and d[:4] != b'ROUL' and not roulibr_table(d) and not nvn_loose_spans(d) and not (d[:4] == b'SARC' and (b'Yaz0' in d or ZSTD_MAGIC in d or CTL_MAGIC in d)) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and bytes(d[:8]) not in PACX4_ROOTS and d[:8] != PACX402 and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d and d[:12] != ANVIL_CODE and NSGZ not in d: return rel, {}, set(), {}   # a SARC may hold Yaz0 or zstd members, or control sections in members no test above names (Tears of the Kingdom Switch 2 Edition's Rouleau archive: an NDSR pack and a bare roulibr network file, the movie's 13 shaders); a NARC packed ones (cra.undo)
-    else:
-        scan_blob(d, '/' + rel, found)
+            # A large file that no reader takes (e.g., 15.6 GiB NXCX, 8.9 GB RMDP, 11 GB ROM2: GitHub issue #3838) is only searched, so it is mapped and its embedded signatures
+            # are scanned in one streaming pass (scan_generic_hits): read whole, it took its size in memory in a worker (OOM on a 16 GB Mac), and multi-pass mmap searches re-read
+            # >RAM files from disk for every signature. The header tests below see the same bytes either way, and a file one of them takes by its header is read whole there (whole).
+            from romfs import mmap
+            f = stack.enter_context(open(path, 'rb'))
+            big = f.seek(0, 2) > GENERIC_READ_MAX; f.seek(0)
+            if big: d = stack.enter_context(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
+            else: d = f.read(); stack.close(); f = None
+        if d[:4] in (b'KPKl', b'bKPK'):   # Kaiko / Keen PakFileDevice archive (aPLib-compressed blocks holding BNSH shaders)
+            d = whole(d); found = keen_pak_shaders(d, '/' + rel)
+            if found: return rel, uniq_keys(found), var_pairs(found), trees
+        if d[:4] in (b'SHN!', EMZ, HBH1, CPCK) or d[:8] in (CIVBSF, NNDXDHSC) or (d[:4] == ANVIL_SBIN and d[4:8] == b'\x71\0\0\0'):
+            scan_blob(whole(d), '/' + rel, found)
+            return rel, uniq_keys(found), var_pairs(found), trees
+        if d[:3] == b'\x1f\x8b\x08':   # standard gzip: Skyward Sword HD's Shaders.arc.gz wraps paired GLSLC outputs
+            d = ungzip(whole(d), '/' + rel); head = d[:16]   # later format probes inspect decoded bytes, not the gzip timestamp
+        if head[4:5] == b'\x78' and path.endswith('.gz') and (z := gust_gz(whole(d))) is not None: d = z; head = d[:16]   # Gust's chunked zlib (gust_gz)
+        if head[8:9] == b'\x78' and path.upper().endswith('.ZL_') and (z := ktgl_zl(whole(d))) is not None: d = z; head = d[:16]   # Team Ninja's sized chunked zlib (ktgl_zl)
+        if is_shadercache_nx(d):   # BioShock Remastered / BioShock 2 Remastered RomFS shader cache: zlib blocks joined, then NVN records (shadercache_nx)
+            d = whole(d); found = shadercache_nx(d, '/' + rel, need=False)
+            if found: return rel, uniq_keys(found), var_pairs(found), trees
+        # Containers the generic prefilter below would drop, read whole by scan_blob: Monolith's, which it also ships loose, without an ARH/ARD archive (Xenoblade DE;
+        # DRSM model streams contain several embedded XBC1 resources; DMPA and DMXM model packages (.wimdo) keep plain HCPS programs beside the model: 18 DMPA files hold the only copy
+        # of 14 shaders its Switch 2 Edition's prologue draws with, and DMXM monolib/shader/mirror_ball.wimdo holds 6 shaders at +0xd000), and Phyre's effects and FFX/X-2's loose programs, their two lengths before the code, as Thumper's shader cache has (length_prefixed_code, phyre_shaders)
+        if d[:4] in (b'HCPS', b'xbc1', b'DRSM', b'DMPA', b'DMXM', b'RYHP') or d[:8] in (b'cmp\0zlib', DBX) + ADJACENT_NVN_HEADERS or d[8:12] == GFX_MAGIC or length_prefixed_code(d):
+            scan_blob(whole(d), '/' + rel, found)
+            return rel, uniq_keys(found), var_pairs(found), trees
+        if head[:4] != ZSTD_MAGIC and head[4:8] in (ZSTD_MAGIC, LZ4_FRAME_MAGIC): d = unsized(whole(d), '/' + rel)   # HAL's .cmp containers (Kirby and the Forgotten Land: 7,201 of them, 5,121 zstd frames with 19,364 BNSH inside and 2,080 LZ4 frames). Read raw, the split found 121 shaders and the game asked for 900 it did not have ("[RED] shader ... is not in the shader map")
+        if d[:4] == b'Yaz0': d = yaz0(whole(d), '/' + rel)
+        if d[:3] == b'XNB' and d[4] == 5 and d[5] & 0xC0 and len(d) > 14:   # a compressed XNB (Stardew Valley: 3,535 LZ4 files, 8 LZX): only effects (EffectReader) carry MGFX shaders, and for LZX the reader names sit in the first block, so it decides whether the rest is worth decoding
+            d = whole(d)
+            if d[5] & 0x80:
+                head_d = xnb_decompress(d, first_block=True)
+                if b'.EffectReader' not in head_d: return rel, {}, set(), {}
+                d = head_d if len(head_d) >= struct.unpack_from('<I', d, 10)[0] else xnb_decompress(d)
+            else:
+                d = xnb_decompress(d)
+        if shaders := sead_prim_nvn1(d, '/' + rel):
+            return rel, uniq_keys(shaders), var_pairs(shaders), trees
+        if (asset := unity_asset(d)) is not None:
+            import unityfs
+            try: pairs = unity_shaders(whole(asset), '/' + rel, found, trees if not TREES else dict(TREES))
+            except unityfs.NoTree: return rel, {}, set(), DeferredUnity(args, trees)
+            return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'cover') for a, b in pairs}, trees
+        # a SARC may hold Yaz0 or zstd members, or control sections in members no test above names (Tears of the Kingdom Switch 2 Edition's Rouleau archive: an NDSR pack and a bare roulibr network file, the movie's 13 shaders); a NARC packed ones (cra.undo)
+        container = (d[:4] in (b'MSHD', b'NDSR', b'NDVE', b'ROUL') or d[:4] == b'NARC' and b'\xfe\xff'.startswith(d[4:6]) or roulibr_table(d) or nvn_loose_spans(d)
+                     or d[:4] == b'SARC' and (b'Yaz0' in d or ZSTD_MAGIC in d or CTL_MAGIC in d) or bytes(d[:8]) in PACX4_ROOTS or d[:8] in (PACX402, SUMO_MUX) or d[:12] == ANVIL_CODE)
+        hits = None
+        if container: d = whole(d)
+        elif not isinstance(d, bytes):
+            assert f is not None
+            hits = scan_generic_hits(f)
+            if hits is None: return rel, {}, set(), {}
+        elif not any(n in d for n in GENERIC_NEEDLES): return rel, {}, set(), {}
+        if hits is None: scan_blob(d, '/' + rel, found)
+        else: scan_blob(d, '/' + rel, found, hits=hits)
         # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside
         # main's 49). Metroid Dread's MSHD files hold GLSLC outputs too, which mshd_shaders already reads; no other profile's loose files hold any
-        if not found and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: found += glslc_shaders(d, '/' + rel, need=False)
-    return rel, uniq_keys(found), var_pairs(found), trees
-
-def scan_stored_archive(f, label):
-    """Scan stored bytes in chunks (TSUKIHIME's NXCX textures, Alan Wake Remastered's RMDP data).
-    An internal BAHS magic only activated the loose-file scanner's search
-    for other embedded formats. If any of those formats may be present, use the normal scanner.
-    Seek to GLSLC candidates through a mapping so random magic in compressed textures needs no full-file copy.
-    """
-    from romfs import mmap
-    other = (b'BNSH\0\0\0\0', b'SLCT\x03\x10\0\0', MGFX + b'\x05', MGFX + b'\x08', MGFX + b'\x0a', NEEDLE, SUMO_NX, NVNSH, NSGZ)
-    overlap = max(map(len, other)) - 1
-    offsets, tail, at = [], b'', 0
-    loose = False
-    while block := f.read(16 << 20):
-        chunk = tail + block
-        if any(magic in chunk for magic in other): return None
-        loose = loose or b'BAHS' in chunk or MGFX in chunk
-        offsets.extend(at - len(tail) + m.start() for m in re.finditer(re.escape(GLSLC_MAGIC), chunk) if m.end() > len(tail))
-        tail = chunk[-overlap:]
-        at += len(block)
-    if not loose and not offsets: return []
-    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        return sead_prim_shaders(d, label) or glslc_shaders(d, label, need=False, offsets=offsets)
+        if not found and d[:4] != b'MSHD' and (GLSLC_MAGIC in d if hits is None else hits.offsets[GLSLC_MAGIC]):
+            found += glslc_shaders(d, '/' + rel, need=False) if hits is None else glslc_shaders(d, '/' + rel, need=False, offsets=hits.offsets[GLSLC_MAGIC])
+        return rel, uniq_keys(found), var_pairs(found), trees
 
 def read_registered_sources(path: str) -> dict[tuple[str, str], str]:
     if not path: return {}

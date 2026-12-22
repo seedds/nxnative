@@ -355,10 +355,16 @@ class _Map:
     def __exit__(self, *args): self.close()
 
 
+class _FileMap(_mmap.mmap):
+    """A plain file's mapping. mmap has no membership test of its own, so `magic in mapping` compared the magic with one byte at a time and was always false; _Map answers as bytes do.
+    From 0: mmap.find starts at the read position"""
+    def __contains__(self, value): return self.find(value, 0) >= 0
+
+
 class _Mmap:
     @staticmethod
     def mmap(fd, length, *args, **kwargs):
-        if fd not in _fd_ranges: return _mmap.mmap(fd, length, *args, **kwargs)
+        if fd not in _fd_ranges: return _FileMap(fd, length, *args, **kwargs)
         if sys.version_info < (3, 12): raise RuntimeError('RomFS image archive scans require Python 3.12 or newer')
         if args or kwargs.get('access', _mmap.ACCESS_READ) != _mmap.ACCESS_READ: raise ValueError('RomFS mappings are read-only')
         start, size = _fd_ranges[fd]; offset = kwargs.get('offset', 0)

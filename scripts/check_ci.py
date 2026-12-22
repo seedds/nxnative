@@ -181,7 +181,7 @@ def is_lint_c_path(path: str) -> bool:
     if path.startswith('dm/host/'):
         return True
     if path.startswith('dm/gfx/'):
-        if path.endswith(('.c', '.h', '.m', '.mm', '.cpp')):
+        if path.endswith(('.c', '.h', '.m', '.mm', '.cpp', '.inc')):
             return True
         if Path(path).name == 'Makefile':
             return True

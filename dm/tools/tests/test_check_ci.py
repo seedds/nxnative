@@ -122,6 +122,12 @@ class JobSelection(unittest.TestCase):
             check_ci.select_jobs(['dm/gfx/nvn/nvn_mtl.m']),
             ['tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build'],
         )
+        self.assertEqual(
+            check_ci.select_jobs(['dm/gfx/nvn/nvn_geometry.inc']),
+            ['tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build'],
+        )
+        lint_c_wf = (REPO / '.github/workflows/lint-c.yml').read_text()
+        self.assertEqual(lint_c_wf.count("'dm/gfx/**.inc'"), 2)
         nvn_plan = check_ci.select_tool_tests(['dm/gfx/nvn/nvn_mtl.m'])
         self.assertEqual(nvn_plan.mode, 'focused')
         self.assertIn('dm/tools/tests/test_residency_naming.py', nvn_plan.files)

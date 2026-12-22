@@ -2570,6 +2570,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** such copies (a format change, a scaled region or a mirrored one) are drawn (`copy_t2t_draw`, Depth16Unorm as well since Kirby Air Riders' far shadow mips), one render pass per layer; a destination made without render-target use is upgraded first ([Render-target use added on demand](#render-target-use-added-on-demand)); depth and stencil are written from a fragment shader, stencil through `[[stencil]]` export from an `X32_Stencil8` view of the source.
 - **Found on:** [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md): RG11B10F → RGBA16F every frame, half-size depth-stencil copies, and a scaled `MIRROR_Y` copy of the frame to 1280×720 RGBA8. [Super Mario 3D World + Bowser's Fury](../../dm/games/010028600EBDA000/README.md): one scaled copy when leaving the title (1920×1080 → 1280×720, RGB10A2, flags `ENGINE_2D`; probably the captured frame for the transition): 04 listed it as open (skipped with a red line); `copy_t2t_draw` now draws scaled copies too (its comment in `nvn_mtl.m` names this one), so it is no longer skipped.
 
+### A plain copy between a format and its sRGB twin keeps the bytes
+
+- **Symptom:** every face is pale and washed out, as if lit twice as hard, while the room around it looks right.
+- **Cause:** `copy_t2t_enc` sent every copy whose two Metal formats differ to `copy_t2t_draw` ([Copies a blit cannot do, drawn](#copies-a-blit-cannot-do-drawn)). For `RGBA8` → `RGBA8_SRGB` that is no format change: the draw samples the source as plain values and the sRGB attachment encodes them on the way out, so the stored bytes come out brighter (and the other way round, darker). The game composes each face into `RGBA8` targets, gamma-encodes the result in its own shader, and copies every level into the `RGBA8_SRGB` texture the face is drawn with (`nvnCommandBufferCopyTextureToTexture`, flags 0, equal sizes); the face texture measured exactly the composed target to the power 1/2.2.
+- **Fix:** every game. A copy with no flags and equal sizes between the two formats of an sRGB / linear pair (`g_pfv_srgb`) skips the draw and takes the raw view blit that equal-size copies between other same-size formats already use. Copies with `ENGINE_2D`, a filter, a mirror or a scale are drawn as before.
+- **Check:** `t_copy_srgb_twin` copies 4x4 `RGBA8` → `RGBA8_SRGB` and back and compares every byte; it fails on both without the change.
+- **Found on:** Fallout 4: Anniversary Edition (`0400B7A02454A000`, Switch 2, 1.0; no profile yet, [discussion #3920](https://github.com/seedds/nxnative/discussions/3920)): the character-creation mirror, and every face after it.
+
 ### `Downsample` of a single-sample texture
 
 - **Symptom:** `[RED] Downsample case not implemented: 320x176 1 samples format 70 → 80x48`; a missing bloom.

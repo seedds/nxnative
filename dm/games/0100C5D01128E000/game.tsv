@@ -1,0 +1,47 @@
+# Game profile of OlliOlli World (Switch, update 1.3.1b = v393216, with its four licence-only DLC). Plays on the Mac
+# Format: see dm/games/README.md
+# Unity 2020.3.22f1 (IL2CPP) with FMOD, SDK 13.3.0, NVN API 55.15; subsdk0 is NintendoSDK_movie.
+# The shaders are Unity shader objects in the player's serialized files and UnityFS bundles under Data/ plus 11 GLSLC outputs in main:
+# 5,827 of them (2,855 vertex, 2,859 pixel, 107 compute, 6 geometry).
+# The provisional profile worked as generated; no host change or game-specific patch was needed.
+
+# ---- Identity ----
+title_id	0100C5D01128E000
+program_id	0100C5D01128E000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	OlliOlli World
+ipa	OlliOlliWorld.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.3.1b	main=6cad6c984a6002c7160a1fc0221705cd	subsdk0=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets1.resource
+zip_store	.bundle:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource, so IsVirtualAddressMemoryEnabled is true: the game allocates through SDK address regions and sets no heap.
+# 5 GB iPhone layout with the Switch hardware pool and a 1 GB cap on StandardAllocator (from the heap check; without it StandardAllocator's region pushed
+# alias usage to +4.25 GB of 4.38 GB at boot). Under DM_ALIAS_SIZE=0x118000000 the boot-to-overworld run reached +3.75 GB of 4.38 GB (1.76 GB mapped).
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+stdalloc_cap	0x40000000
+
+# ---- Shader split (shader_split.py; Unity Shader objects) ----
+# everything is under Data/: the player's serialized files and its UnityFS bundles
+shader_groups	/Data/=data
+shader_note	OlliOlli World shaders
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0 (the NSP script's heap check boot): offline pipeline bases are made for that mode
+depth_mode	zero

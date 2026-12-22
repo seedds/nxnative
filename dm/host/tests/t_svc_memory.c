@@ -1361,6 +1361,27 @@ int main(int argc, char **argv) {
     uint64_t unknown_info[31] = {0, 0x55};
     svc_dispatch(0x29, unknown_info, 0);
     assert(unknown_info[0] == 0xf001 && unknown_info[1] == 0x55);
+    {
+        // Unimplemented SVCs log a single [RED] line and keep returning 0.
+        int pfd[2], saved_err = dup(STDERR_FILENO);
+        assert(saved_err >= 0 && !pipe(pfd));
+        fflush(stderr);
+        assert(dup2(pfd[1], STDERR_FILENO) >= 0);
+        close(pfd[1]);
+        uint64_t unimpl1[31] = {1, 2, 3}, unimpl2[31] = {4, 5, 6};
+        assert(svc_dispatch(0xfe, unimpl1, 0) == 0 && unimpl1[0] == 0);
+        assert(svc_dispatch(0xfe, unimpl2, 0) == 0 && unimpl2[0] == 0);
+        fflush(stderr);
+        assert(dup2(saved_err, STDERR_FILENO) >= 0);
+        close(saved_err);
+        char buf[512] = {0};
+        ssize_t n = read(pfd[0], buf, sizeof buf - 1);
+        close(pfd[0]);
+        assert(n > 0);
+        char *first = strstr(buf, "[RED] SVC 0xfe ");
+        assert(first && strstr(first, "(placeholder returns success)"));
+        assert(!strstr(first + 1, "[RED] SVC 0xfe "));
+    }
     // Offline NRO copies are not extra guest memory: the game allocates their buffers in its heap. Ordinary modules' large bss still counts.
     g_nmod = 2;
     g_mod[0] = (module_t){.size=0x10000000, .file_image_len=0x100000, .patch_off=-0x2000000};

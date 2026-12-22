@@ -223,14 +223,18 @@ static void test_mode1_m1_hook_gating(void) {
     assert(!sim_fc2_lookup(buf, 0x40001000ull, 4).ok);
     free(buf);
 
-    // Multi-pool contiguous same-delta but different map_idx -> Mode 1 MUST fail closed (exact gmem_log)!
+    // Contiguous same-delta split chunks (>2 GiB pool) with distinct map_idx -> Mode 1 enabled with m1_map_idx == 0
+    // so read-only shaders get FC=2 while gmem_log writers clamp to FC=1 (exact per-chunk gmem_log).
     nvn_gmem_v2_range_t same_delta_diff_idx[] = {
         { 0x40000000ull, 0x40100000ull, 0x0000001000000000ull, 1 },
         { 0x40100000ull, 0x40200000ull, 0x0000001000000000ull, 2 },
     };
     buf = build_buf(same_delta_diff_idx, 2, 0, 0, ZB, &plan);
-    assert(plan.m1_valid == 0);
-    assert(!sim_fc2_lookup(buf, 0x40001000ull, 4).ok);
+    assert(plan.m1_valid == 1 && plan.m1_map_idx == 0u);
+    assert(nvn_gmem_v2_clamp_fc(2, plan.m1_valid, plan.m1_map_idx == 0u, 0) == 2);
+    assert(nvn_gmem_v2_clamp_fc(2, plan.m1_valid, plan.m1_map_idx == 0u, 1) == 1);
+    r = sim_fc2_lookup(buf, 0x40101000ull, 16);
+    assert(r.ok && r.host == 0x1040101000ull && r.map_idx == 0u);
     free(buf);
 
     // 48-bit hi == (1ull << 48) MUST clamp to NVN_GMEM_V2_MAX_VA so (hi >> 32) & 0xFFFF never wraps to 0!

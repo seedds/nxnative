@@ -21497,7 +21497,7 @@ static int pre_json_has_gmem_log(NSDictionary *j) {
     }
     return 0;
 }
-static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name, int has_log) {   // the pair archive's specialization: unused border corrections off, dynamic blend/ROP words so one base serves every blend/ROP state, KK3 per runtime OS (pso_offline.py HOST_CONSTANTS, hybrid_get)
+static MTL4FunctionDescriptor *pre_fn_ex(id<MTLLibrary> lib, NSString *name, int has_log) {   // the pair archive's specialization: unused border corrections off, dynamic blend/ROP words so one base serves every blend/ROP state, KK3 per runtime OS (pso_offline.py HOST_CONSTANTS, hybrid_get)
     id<MTLFunction> f = [lib newFunctionWithName:name]; if (!f) return nil;
     MTL4LibraryFunctionDescriptor *ld = [MTL4LibraryFunctionDescriptor new]; ld.library = lib; ld.name = name;
     NSDictionary *fc = f.functionConstantsDictionary;
@@ -21519,6 +21519,7 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name, int ha
     fc_set_mwa(cv, fc);
     return fn4_spec_desc(ld, cv);
 }
+static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) { return pre_fn_ex(lib, name, 0); }
 static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", msl_dir_at(msl_lib_index(key)), key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
 // The base of one pair as the draws make it (pso_desc_pull / pso_desc), or nil when the pair is left to the draws. Call inside an autorelease pool
 static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) {
@@ -21538,7 +21539,7 @@ static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int ze
     if (!vl) return nil;
     id<MTLLibrary> fl = lib_from_file([NSString stringWithFormat:@"%@/%@_b.metallib", msl_dir_at(msl_lib_index(fk)), fk], &e);
     int has_log = pre_json_has_gmem_log(vj) || pre_json_has_gmem_log(fj);
-    MTL4FunctionDescriptor *vf = pre_fn(vl, ventry, has_log), *ff = fl ? pre_fn(fl, fentry, has_log) : nil;
+    MTL4FunctionDescriptor *vf = pre_fn_ex(vl, ventry, has_log), *ff = fl ? pre_fn_ex(fl, fentry, has_log) : nil;
     if (!vf || !ff) return nil;
     MTL4RenderPipelineDescriptor *m = [MTL4RenderPipelineDescriptor new];
     m.vertexFunctionDescriptor = vf; m.fragmentFunctionDescriptor = ff; m.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; m.rasterSampleCount = 1;
@@ -26493,7 +26494,6 @@ static id<MTLBuffer> g_gmem_heap_buf;
 static uint64_t g_gmem_heap_base, g_gmem_heap_end, g_gmem_heap_delta;
 static uint32_t g_gmem_heap_expansions;
 static int g_gmem_heap_tried;   // 0 untried, 1 wrapped, -1 refused
-static int g_gmem_nonheap_gptr; // safety fuse: 1 if gmem_discover ever resolved a raw gptr outside g_heap
 static char g_gmem_heap_fail[96];
 extern int dm_guest_heap_uma_claim(uint64_t *base, size_t *size) __attribute__((weak_import));
 extern void dm_guest_heap_uma_release(void) __attribute__((weak_import));
@@ -26805,7 +26805,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
         }
         size_t v2_nr = (n > 1) ? nvn_gmem_v2_coalesce(v2_raw, (size_t)(n - 1), v2_rng) : 0;
         nvn_gmem_v2_plan(v2_rng, v2_nr, has_sparse, over, (uint32_t)(DMSH_GMEM_RADIX_WORD + rlen), &v2_plan);
-        if (!has_sparse && !over && !g_gmem_nonheap_gptr && v2_nr > 0 && gmem_v2_wants_m1_cfg()) {
+        if (!has_sparse && !over && v2_nr > 0 && gmem_v2_wants_m1_cfg()) {
             nvn_gmem_v2_heap_span_t hspan;
             if (gmem_v2_heap_wrap(v2_rng, v2_nr, &hspan)) {
                 m1_is_heap = nvn_gmem_v2_apply_m1_wrap(&v2_plan, has_sparse,
@@ -26850,7 +26850,8 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     if (commit_res) res_commit();
     if (g_gmem_buf) defer_obj_release(g_gmem_buf);
     g_gmem_buf = b; g_gmem_gen = gen;
-    atomic_store_explicit(&g_gmem_m1_is_heap, m1_is_heap, memory_order_release);
+    int m1_no_log = m1_is_heap || (v2_plan.m1_valid && v2_plan.m1_map_idx == 0);
+    atomic_store_explicit(&g_gmem_m1_is_heap, m1_no_log, memory_order_release);
     atomic_store_explicit(&g_gmem_m1_valid, v2_plan.m1_valid, memory_order_release);
     { static int said, prev_m1 = -1; if (!said++ || v2_plan.m1_valid != prev_m1) { prev_m1 = v2_plan.m1_valid; MLOG("raw global memory: pool table of %d ranges (%zu KB radix, %zu KB unified L1/L2, m1=%d%s, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (rlen * sizeof(uint32_t)) >> 10, v2_tail_bytes >> 10, v2_plan.m1_valid, m1_is_heap ? " g_heap" : (!v2_plan.m1_valid && gmem_v2_wants_m1_cfg() && g_gmem_heap_fail[0] ? g_gmem_heap_fail : ""), (unsigned long long)gen); } }
     return b;
@@ -26894,15 +26895,6 @@ static void gmem_discover(NvShader *sh, int stage) {
         os_unfair_lock_unlock(&g_mu);
         if (fresh) { g_gptr_added++; g_gptr_bytes += hi - lo; }
         if (hi > lo) {
-            if (gmem_v2_wants_m1_cfg() && !g_gmem_nonheap_gptr && dm_guest_heap_uma_claim) {
-                uint64_t hb = 0; size_t hs = 0;
-                if (dm_guest_heap_uma_claim(&hb, &hs) && hb && hs && (lo < hb || hi > hb + hs)) {
-                    g_gmem_nonheap_gptr = 1;
-                    atomic_fetch_add_explicit(&g_pool_gen, 1, memory_order_release);
-                    MLOG("raw global memory: [gmem_v2] non-heap gptr [0x%llx, 0x%llx) outside g_heap [0x%llx, 0x%llx); disabling Mode 1 wrap -> FC=1",
-                         (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)hb, (unsigned long long)(hb + hs));
-                }
-            }
             mtl_vtouch_add((const void *)lo, hi - lo);
             mtl_pool_addressed((const void *)lo, hi - lo);
             uint64_t cur_gen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed);

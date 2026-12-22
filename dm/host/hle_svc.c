@@ -649,7 +649,7 @@ static int g_nmap;
 static hle_transfer_mapping *g_transfer_mappings;   // in-place service mappings, under g_map_lock
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
 // Opt-in UMA Mode 1 (DM_NVN_GMEM_V2=2/ab1): floor preventing SetHeapSize from releasing pages wrapped by Metal.
-static size_t g_heap_uma_min;
+static _Atomic size_t g_heap_uma_min;
 int dm_guest_heap_uma_claim(uint64_t *base, size_t *size) {
     pthread_mutex_lock(&g_map_lock);
     if (!g_heap || !g_heap_cur) {
@@ -658,15 +658,19 @@ int dm_guest_heap_uma_claim(uint64_t *base, size_t *size) {
         pthread_mutex_unlock(&g_map_lock);
         return 0;
     }
-    if (g_heap_cur > g_heap_uma_min) g_heap_uma_min = g_heap_cur;
+    size_t uma_min = atomic_load_explicit(&g_heap_uma_min, memory_order_acquire);
+    if (g_heap_cur > uma_min) {
+        uma_min = g_heap_cur;
+        atomic_store_explicit(&g_heap_uma_min, uma_min, memory_order_release);
+    }
     if (base) *base = (uint64_t)(uintptr_t)g_heap;
-    if (size) *size = g_heap_uma_min;
+    if (size) *size = uma_min;
     pthread_mutex_unlock(&g_map_lock);
     return 1;
 }
 void dm_guest_heap_uma_release(void) {
     pthread_mutex_lock(&g_map_lock);
-    g_heap_uma_min = 0;
+    atomic_store_explicit(&g_heap_uma_min, 0, memory_order_release);
     pthread_mutex_unlock(&g_map_lock);
 }
 // In-flight stack placements handed out by dm_stack_alloc before the caller's svcMapMemory adds them to g_map:
@@ -1510,14 +1514,15 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
         int rc = 0;
+        size_t uma_min = atomic_load_explicit(&g_heap_uma_min, memory_order_acquire);
         if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
         else if (size < g_heap_cur) {
-            size_t keep = g_heap_uma_min > size ? g_heap_uma_min : size;
+            size_t keep = uma_min > size ? uma_min : size;
             if (keep < g_heap_cur) (void)guest_release((uintptr_t)g_heap + keep, (uintptr_t)g_heap + g_heap_cur, 0);
         }
         if (rc) die("SetHeapSize mprotect failed: req=%#zx errno=%d", size, errno);
         // With the guest in files a heap given back kept its old bytes (guest_release): one that grows back over them reads 0 there, as the fresh mapping reads without the files
-        if (size > g_heap_cur && g_heap_seen > g_heap_cur && (g_gf_n || g_heap_cur < g_heap_uma_min)) guest_zero(g_heap + g_heap_cur, (size < g_heap_seen ? size : g_heap_seen) - g_heap_cur);
+        if (size > g_heap_cur && g_heap_seen > g_heap_cur && (g_gf_n || g_heap_cur < uma_min)) guest_zero(g_heap + g_heap_cur, (size < g_heap_seen ? size : g_heap_seen) - g_heap_cur);
         if (size > g_heap_seen) g_heap_seen = size;
         if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
         else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);

@@ -95,6 +95,7 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.HOST_CONSTANTS['dm_sparse_off'], (219, True))   # dmsh_abi.h DMSH_SPARSE_OFF_FC: true in the pair/compute archive to match the common non-sparse fast path (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_sb_fits'], (223, True))   # dmsh_abi.h DMSH_SB_FITS_FC: true in the pair/compute archive for eligible c[0] storage shaders (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
+            self.assertEqual(po.HOST_CONSTANTS['dm_gmem_v2_tmp'], (236, 0))   # dmsh_abi.h DMSH_GMEM_V2_FC: off by default (DM_NVN_GMEM_V2=0)
             self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('ios', '27.0')['dm_mwa3_fc'], (220, False))

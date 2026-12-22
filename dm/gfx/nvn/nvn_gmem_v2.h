@@ -125,24 +125,27 @@ static inline void nvn_gmem_v2_plan(
             p->active_flags |= NVN_GMEM_V2_FLAG_L1L2;
         }
 
-        // Mode 1 m1_hook: valid ONLY when no sparse pools, zero outside pools, and all ranges form
-        // one contiguous single-delta, single-map_idx span (zero unmapped holes and exact gmem_log). Fails closed otherwise.
+        // Mode 1 m1_hook: valid when no sparse pools, zero outside pools, and all ranges form
+        // one contiguous single-delta span (zero unmapped holes). When a >2 GiB pool is split into
+        // contiguous chunks with distinct map_idx, m1_map_idx stays 0 so gmem_log writers clamp to FC=1
+        // while read-only shaders still get Mode 1.
         if (!has_sparse && m1_outside == 0) {
-            int ok = 1;
+            int ok = 1, same_idx = 1;
             uint64_t d0 = ranges[0].delta;
             uint32_t k0 = ranges[0].map_idx;
             for (size_t i = 1; i < nr; i++) {
-                if (ranges[i].delta != d0 || ranges[i].lo != ranges[i - 1].hi || ranges[i].map_idx != k0) {
+                if (ranges[i].delta != d0 || ranges[i].lo != ranges[i - 1].hi) {
                     ok = 0;
                     break;
                 }
+                if (ranges[i].map_idx != k0) same_idx = 0;
             }
             if (ok) {
                 p->m1_valid = 1;
                 p->m1_delta = d0;
                 p->m1_lo = ranges[0].lo;
                 p->m1_hi = ranges[nr - 1].hi;
-                p->m1_map_idx = ranges[0].map_idx;
+                p->m1_map_idx = same_idx ? k0 : 0u;
                 p->active_flags |= NVN_GMEM_V2_FLAG_M1;
             }
         }

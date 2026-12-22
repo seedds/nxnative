@@ -556,6 +556,83 @@ int main(void) { @autoreleasepool {
         table();
         CHECK(g_pkg_uploads == ups0 + 1 && own_peek_ref(gsers[evicted_idle]) != NULL && !g_treg[eid].evicted,
               "a real shader read re-uploads the ghost-evicted retired texture once and clears evicted");
+
+        // Pipelined / shared-backing regression: a ghost-trimmed retired texture whose NvPkg is still alive in g_pkg_share
+        // (e.g. held in g_deferred while the previous submission is in flight, or shared with another view) or whose GPU texture
+        // lives in g_alias must NOT be resurrected back into g_ghost by subsequent pool_walks.
+        NVNtexture shared_live = {0};
+        h_nvnTextureBuilderSetStorage(&gtb, (NVNmemoryPool *)&gpool, (ptrdiff_t)evicted_idle * 4096);
+        CHECK(h_nvnTextureInitialize(&shared_live, &gtb), "live texture sharing retired slot storage initialized");
+        h_nvnTextureWriteTexels(&shared_live, NULL, &r4, px);
+        // Materialize shared_live so g_pkg_share holds its NvPkg alive across ghost eviction of eid
+        CHECK(tex_mtl_((const tex_t *)&shared_live, NULL) != nil, "shared live texture materialized into g_pkg_share");
+        os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+        // Touch all currently-present retired serials and re-materialize one previously-evicted sibling while all entries are fresh
+        // so g_ghost.n exceeds NGHOST before advancing the frame clock.
+        uint64_t *others = calloc(N, sizeof *others);
+        size_t nothers = 0;
+        for (int i = 0; i < N; i++) others[nothers++] = gsers[i];
+        own_ghost_touch_batch(others, nothers);
+        for (int i = 1; i < N; i++) {
+            if (i != evicted_idle && own_peek_ref(gsers[i]) == NULL) {
+                CHECK(tex_mtl_(&g_treg[ID_BASE + i].t, NULL) != nil, "re-materialized sibling to push g_ghost past NGHOST");
+                if (own_ghost_over_cap()) break;
+            }
+        }
+        CHECK(own_ghost_over_cap(), "g_ghost exceeds NGHOST before pipelined eviction check");
+        atomic_fetch_add(&g_cur_frame, GHOST_IDLE);
+        // Touch every retired serial except evicted_idle so gsers[evicted_idle] is the sole idle LRU entry when own_ghost_trim runs
+        nothers = 0;
+        for (int i = 0; i < N; i++) if (i != evicted_idle) others[nothers++] = gsers[i];
+        own_ghost_touch_batch(others, nothers);
+        free(others);
+        // Re-evict eid via own_ghost_trim while g_pkg_share still holds its NvPkg
+        mtl_sub_begin();
+        (void)table_current();
+        uint64_t f_ev = mtl_sub_commit();
+        CHECK(own_peek_ref(gsers[evicted_idle]) == NULL, "own_ghost_trim evicted the idle shared-backing retired serial");
+        // Do NOT wait for f_ev before the next submission's pool_walk (pipelined submissions)
+        uint64_t gputs_before = 0;
+        os_unfair_lock_lock(&g_smu); gputs_before = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
+        mtl_sub_begin();
+        (void)table_current();
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pipelined post-eviction submission completed");
+        CHECK(mtl_wait(f_ev, 5000000000ull), "prior eviction submission completed");
+        uint64_t gputs_after = 0;
+        os_unfair_lock_lock(&g_smu); gputs_after = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
+        CHECK(gputs_after == gputs_before && own_peek_ref(gsers[evicted_idle]) == NULL && g_treg[eid].evicted,
+              "pool_walk does not resurrect ghost-evicted retired texture even while g_pkg_share still holds its NvPkg");
+        // Same for a retired GPU texture backed by g_alias (non-packaged)
+        NVNtexture alias_ret = {0};
+        NVNtextureBuilder atb = {0}; h_nvnTextureBuilderSetDefaults(&atb);
+        h_nvnTextureBuilderSetFormat(&atb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&atb, 8); h_nvnTextureBuilderSetHeight(&atb, 8);
+        h_nvnTextureBuilderSetFlags(&atb, NVN_TEXTURE_FLAGS_IMAGE);
+        h_nvnTextureBuilderSetStorage(&atb, (NVNmemoryPool *)&gpool, 0);
+        CHECK(h_nvnTextureInitialize(&alias_ret, &atb), "alias-backed retired texture initialized");
+        uint64_t aser = ((const tex_t *)&alias_ret)->serial;
+        int aid = ID_BASE + N;
+        mtl_reg_tex(aid, (const tex_t *)&alias_ret, NULL);
+        CHECK(tex_mtl_((const tex_t *)&alias_ret, NULL) != nil, "alias-backed texture materialized in g_alias");
+        h_nvnTextureFinalize(&alias_ret);
+        os_unfair_lock_lock(&g_rmu);
+        g_treg[aid].evicted = 1;
+        treg_drop_views(&g_treg[aid]);
+        pool_seen_clear(aid);
+        os_unfair_lock_unlock(&g_rmu);
+        os_unfair_lock_lock(&g_smu); gputs_before = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
+        table();
+        nvn_rbind img_b = {.dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .rw = 1};
+        uint64_t irid = 0; int iflags = 0, idead = 0;
+        os_unfair_lock_lock(&g_rmu);
+        int igot = img_pool_elem(aid, &img_b, &irid, NULL, &iflags, &idead);
+        os_unfair_lock_unlock(&g_rmu);
+        os_unfair_lock_lock(&g_smu); gputs_after = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
+        CHECK(igot == 0 && gputs_after == gputs_before && own_peek_ref(aser) == NULL && g_treg[aid].evicted,
+              "pool_walk and img_pool_elem do not resurrect ghost-evicted retired g_alias texture");
+        mtl_reg_tex(aid, NULL, NULL);
+        h_nvnTextureFinalize(&shared_live);
+
         for (int i = 0; i < N; i++) mtl_reg_tex(ID_BASE + i, NULL, NULL);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&gpool);
         free(gts); free(gsers); munmap(gm, glen);

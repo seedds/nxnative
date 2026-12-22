@@ -38,7 +38,11 @@ static int run(const char *name, uint8_t *pool, prog_t *green, prog_t *red, int 
     h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
     h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
     h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
-    if (barrier) h_nvnCommandBufferBarrier(&cb, NVN_BARRIER_ORDER_INDIRECT_DATA_BIT);
+    if (barrier == 1) h_nvnCommandBufferBarrier(&cb, NVN_BARRIER_ORDER_INDIRECT_DATA_BIT);
+    else if (barrier == 2) {
+        h_nvnCommandBufferReportCounter(&cb, NVN_COUNTER_TYPE_TIMESTAMP, base + 512);
+        h_nvnCommandBufferReportValue(&cb, 42u, base + 528);
+    }
     h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
     h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 256, base, MAXD, STRIDE);
     uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
@@ -175,6 +179,7 @@ int main(void) {
         failures += !run("indirect barrier, no shader write: no split", pool, &pg[0], &pg[1], 1, 0, 1, 1, 0, 1);
         failures += !run("indirect barrier after a shader write: copy", pool, &pg[0], &pg[1], 1, 1, 1, 2, 0, 1);
         failures += !run("shader write, no barrier: no split", pool, &pg[0], &pg[1], 0, 1, 1, 1, 0, 1);
+        failures += !run("counter/value report between draws: no split", pool, &pg[0], &pg[1], 2, 0, 1, 1, 0, 1);
         failures += !run_fragment_writer("fragment count + indirect barrier", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_INDIRECT_DATA_BIT);
         failures += !run_fragment_writer("fragment count + primitive barrier", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT);
         failures += !run_fragment_writer("fragment count + game barrier 0x21", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);

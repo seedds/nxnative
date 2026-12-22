@@ -124,6 +124,43 @@ int main(void) { @autoreleasepool {
         pool[tex_off + tex_size - 16] ^= 0xAA;   // write inside edge1's own bytes
         EXPECT("happy: write inside edge1 is dirty", 0, pkg_edges_clean(pk, &t));
 
+        // 1b. Sub-page in-flight GPU writes (g_um and g_gwx/g_ubwp) on the same 4 KB page as a small packaged texture:
+        //     disjoint neighbor writes on the same 4 KB page must keep pkg_edges_clean() clean, while overlapping writes must bail out.
+        {
+            tex_t sm;
+            memset(&sm, 0, sizeof sm);
+            sm.serial = 1916924;
+            sm.mem = pool + 512;   // [512, 1024) inside page 0
+            sm.L.size = 512;
+            sm.d.width = 4; sm.d.height = 4; sm.d.depth = 1; sm.d.levels = 1; sm.d.format = 0x87;
+            NvPkg *spk = [NvPkg new];
+            spk->span = nvn_dirty_span(sm.mem, sm.L.size);
+            spk->stamp = nvn_dirty_now();
+            nvn_dirty_protect(sm.mem, sm.L.size);
+            pkg_edges_take(spk, &sm);
+            uint64_t base = (uint64_t)(uintptr_t)pool;
+            uint64_t live_fence = atomic_load(&g_done) + 5;
+            uint8_t dummy[256] = {0};
+            // In-flight g_um write at [0, 256) on the same 4 KB page (disjoint from [512, 1024))
+            um_put(base, base + 256, dummy, live_fence, atomic_load(&g_done));
+            pool[0] ^= 0x33;
+            EXPECT("sub-page g_um neighbor write keeps pkg_edges_clean clean", 1, pkg_edges_clean(spk, &sm));
+            // In-flight g_gwx + g_ubwp write at [2048, 2304) on the same 4 KB page (disjoint from [512, 1024))
+            gw_put(base + 2048, base + 2304, live_fence, atomic_load(&g_done));
+            pool[2048] ^= 0x33;
+            EXPECT("sub-page g_gwx neighbor write keeps pkg_edges_clean clean", 1, pkg_edges_clean(spk, &sm));
+            // In-flight g_um write overlapping [512, 576) inside the texture must bail out
+            um_put(base + 512, base + 576, dummy, live_fence, atomic_load(&g_done));
+            EXPECT("overlapping in-flight g_um write forces pkg_edges_clean bailout", 0, pkg_edges_clean(spk, &sm));
+            // Advance g_done past live_fence, then test overlapping g_gwx write
+            atomic_store(&g_done, live_fence);
+            uint64_t live_fence2 = live_fence + 5;
+            gw_put(base + 768, base + 832, live_fence2, live_fence);
+            EXPECT("overlapping in-flight g_gwx write forces pkg_edges_clean bailout", 0, pkg_edges_clean(spk, &sm));
+            atomic_store(&g_done, live_fence2);
+            spk = nil;
+        }
+
         // 2. Exact #3240 crash shape: edge0 succeeds, edge1 malloc returns NULL.
         pk->stamp = nvn_dirty_now();
         nvn_dirty_protect(t.mem, t.L.size);

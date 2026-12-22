@@ -361,6 +361,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [TSUKIHIME A piece of blue glass moon](../../dm/games/010057A01E4D4000/README.md) 1.0.2. The full split finished in 77–80 seconds on a 16 GB Apple M6 Mac mini with the files on S790. The original run was stopped after 19 minutes 55 seconds and its worker peaked at a 15.6 GiB physical footprint. The original reader, run against the large archive using a mapping for comparison, also found zero shaders there.
 - **Check:** `dm/tools/tests/test_split_nxcx.py` compares both paths for a valid GLSLC record whose magic crosses the chunk boundary, and checks that a BNSH signature takes the ordinary path.
 
+### A large file no reader takes is read whole in a split worker
+
+- **Symptom:** the shader split of a game with a multi-gigabyte archive in a format no reader knows (`ROM2`, 11 GB) takes the archive's size in memory in a worker. That can run a 16 GB Mac out of memory, and macOS then ends the worker (`BrokenProcessPool`).
+- **Cause:** `scan_file_in`'s generic path read every remaining file into a bytes object before its own tests decided whether anything wants it. For an unknown archive the answer is only a search for eight shader signatures.
+- **Fix:** general (`shader_split.py`). A raw file above `GENERIC_READ_MAX` (256 MiB) is mapped instead of read, and the same tests run on the mapping in the same order. A file that one of them takes by its header is read whole there, as before (`whole`). The rest is searched, and shaders found inside it are read, through the mapping, whose clean pages macOS can drop. Python's `mmap` has no membership test of its own: `magic in mapping` compares the magic with one byte at a time and is always false, so `romfs.mmap` now returns a mapping of a plain file that answers as bytes do, as it already did for a file in a RomFS image. Chain change: `shader_split.py` is one of `DMSH_CHAIN`'s files.
+- **Found on:** Umineko 1.0.3 (`01006A300BA2C000`, no profile yet), [issue #3838](https://github.com/seedds/nxnative/issues/3838). Not run on the game's archive: a made-up 1 GiB `ROM2` file of random bytes took 1,143 MB in a worker before and 69 MB with the change, in the same time (6.4 s of CPU). A file larger than the Mac's free memory is read from the disk again for each signature searched; its time was not measured.
+- **Check:** `dm/tools/tests/test_split_big_files.py` compares the mapped scan with the whole read, from a folder and from a RomFS image: an unknown container with and without chance signatures, shaders of seven kinds inside one, files read by their header, and one file for each test and signature of the generic path. `test_romfs_read.py` checks membership on both kinds of mapping.
+
 ### Next Level Games HSOG programs
 
 - **Symptom:** the shader split finds zero shaders despite the game submitting NVN programs at boot.

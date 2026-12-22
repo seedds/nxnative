@@ -10,7 +10,13 @@ Switch update 1.0.1 (`v65536`) over the base NSP. Ubisoft's Jade engine uses NVN
 
 On 2026-12-05, the development build reached the title menu, the opening cinematic and the first playable lighthouse fight on an Apple M6, macOS 27.2.1 and Xcode 27.2 (27B52). The title menu presented 30.0 FPS at 1920×1080. With Jade standing still during the fight at 1600×900, the host recorded 300 game presents in 10 seconds (30.0 FPS), with about 30 FPS on screen. The test logs recorded no missing shaders, crashes, audio underruns or `[RED]` lines.
 
-The base version, later gameplay and iOS remain unverified. Final Mac and iOS packages were skipped.
+Later gameplay remains unverified. Final Mac and iOS packages of 1.0.1 were skipped.
+
+## iPhone testing
+
+The base version 1.0.0 (`v0`) was played on an iPhone 17 Pro Max (A19 Pro, iOS 27.2.1) on 2026-11-28, with the profile and BPAK reader of [#3469](https://github.com/seedds/nxnative/pull/3469), before the native 60 FPS configuration below. The IPA was built with `--romfs separate` (178 MB). The main menu, **Load Game** on the lighthouse autosave and the first fight ran for about 4 minutes, driven through `DM_CTL`. Every 300-frame window had a median frame time of 33.33 to 33.35 ms (30 FPS). After loading, the host reported about 1.5 GB resident and 3.4 GB of Metal allocations. The build and the run logged no `[RED]` line.
+
+Base 1.0.0 on `main`'s derived profile, update 1.0.1 and the 60 FPS configuration were not tried on an iPhone, and no iPad was tried.
 
 ## Frame rate
 

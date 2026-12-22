@@ -54,38 +54,40 @@ typedef struct {
     uint8_t ptex;            // SAMP / SAMPU / SAMPI (including border twins): the TEX / TEXU / single-element TEXA binding it samples with (SPIRV-Cross names the pair <texture> and <texture>Smplr) + 1; 0 = not known. SAMPT takes the texture of its own slot
 } nvn_rbind;
 typedef struct {
+    // Hot per-draw metadata co-located in the first cache line of nvn_refl (accessed on every draw before touching b[]/v[]).
     int nb, abi, nv;         // Binding count, argument buffer slot, vertex input count
-    nvn_rbind b[NVN_REFL_MAXB];
-    struct { uint8_t loc, ct, nvn, sh[3]; } v[NVN_REFL_MAXV];   // loc: Metal vertex attribute slot (DXBC input register); nvn: NVN vertex attribute number (the n of HLSL semantic ATTRn);
-                                                                // sh[ct]: Metal attribute index of the input's shadow of that component type in the <key>_bv library (0xff = none; dmsh_vin.py)
-    uint8_t has_vin;         // has a shadow-input library <key>_bv (nvn_mtl.m vin_fn)
-    uint16_t tg[3];          // Compute thread group size (none = 0)
-    uint32_t tg_spill;       // Compute: threadgroup memory bytes per workgroup the shader takes from a device buffer at DMSH_TG_SLOT (dmsh_rewrite.py tg_spill; 0 = none)
-    uint32_t loop_sites;     // Compute: number of contained loop sites, including helpers (dmsh_rewrite.py compute_loops); 0: no containment state to bind
-    uint8_t mesh_spill;      // Mesh: the stage array is a device slice of a scratch buffer bound at DMSH_MESH_SCRATCH_SLOT (dmsh_meshstage.py to_stage; nvn_geometry.inc mesh_scratch)
-    struct { uint8_t reg; uint16_t word; uint32_t value; } first[4]; uint8_t nfirst;   // Stores to storage buffer words the host makes before each dispatch (dmsh_rewrite.py first_store)
-    uint8_t route_b, has_c1; // Route B; has a c1 constant segment
-    uint8_t bindless;        // Has TEXU / SAMPU bindings (which texture is read is known only at replay time)
-    uint8_t border;          // index in b of the BORDER binding + 1, 0 = none
-    uint8_t dyn;             // Has TEXD / SAMPD bindings: c2's texture and sampler tables hold slot indices for this shader
-    uint16_t tbias_n;        // The offset table's length in entries (its TBIAS binding; dmsh_abi.h DMSH_TBIAS_BANK), 0 = none
-    uint8_t sblen;           // Has the length table of its bounded storage buffers (an SBLEN binding; dmsh_abi.h DMSH_SBLEN_BANK)
-    uint8_t has_as;          // Has stage acceleration structure bindings (NVN_RB_AS; Ampere TTU inline RayQuery)
-    uint8_t sblen_fits;      // Shader has bounded storage bindings (sbx != 0) gated behind dm_sb_fits (DMSH_SB_FITS_FC); host verifies fit/ordinary whole pool at bind time
     uint8_t pool, tex_pool, img_pool_rw;  // Has TEXP / SAMPP / IMGP bindings (pool), a marked texture pool TEXP (tex_pool), or a marked writable non-buffer image pool IMGP (img_pool_rw; dm_pool_mark)
     uint8_t htab;            // Has TEXH / SAMPH bindings (tables of a uniform buffer's handles, nvn_mtl.m htab_gpu; it also sets bindless): likewise
     uint8_t drv_read[3];     // B: reads driver segments c0 / c2 at runtime (indices 0, 2; gathered statically from the MSL at packaging time, tools/dmsh_reflect.py drv_reads)
-    uint16_t c1_len;         // Length of the c1 constant segment (B; 0 / 256 / 512 / 768 across the whole library)
-    // For the fully-covering-first-draw proof (dmsh_reflect.py raster_facts; missing field = not provable): vertex - position xyz taken as-is from attribute pos_attr (-1 = no), w is the constant 1 (pos_w1) or taken from the same attribute's .w;
-    // fragment - may discard, writes sample_mask, bitmap of the color numbers written
-    int8_t pos_attr; uint8_t pos_w1, may_discard, writes_smask, color_mask, color_known;   // color_known: the color list was recorded at packaging (color_mask can be trusted)
+    uint8_t ngptr;           // gmem_map's fixed pointer sources count (gptr[] below)
+    uint8_t bindless;        // Has TEXU / SAMPU bindings (which texture is read is known only at replay time)
+    uint8_t dyn;             // Has TEXD / SAMPD bindings: c2's texture and sampler tables hold slot indices for this shader
+    uint8_t border;          // index in b of the BORDER binding + 1, 0 = none
+    uint8_t sblen;           // Has the length table of its bounded storage buffers (an SBLEN binding; dmsh_abi.h DMSH_SBLEN_BANK)
+    uint8_t sblen_fits;      // Shader has bounded storage bindings (sbx != 0) gated behind dm_sb_fits (DMSH_SB_FITS_FC); host verifies fit/ordinary whole pool at bind time
+    uint8_t has_as;          // Has stage acceleration structure bindings (NVN_RB_AS; Ampere TTU inline RayQuery)
+    uint8_t has_vin;         // has a shadow-input library <key>_bv (nvn_mtl.m vin_fn)
+    uint8_t route_b, has_c1; // Route B; has a c1 constant segment
+    uint8_t pos_far;         // vertex: gl_Position z = w (dmsh_reflect.py far_plane): drawn with a depth bias past the far value and depth clamping (nvn_mtl.m draw)
+    int8_t pos_attr; uint8_t pos_w1, may_discard, writes_smask, color_mask, color_known;   // For the fully-covering-first-draw proof (dmsh_reflect.py raster_facts; missing field = not provable); color_known: the color list was recorded at packaging (color_mask can be trusted)
     uint8_t fcols, ucols, scols, fcols_known;   // fragment: bitmaps of the colour outputs main0 declares float, unsigned and signed (dmsh_reflect.py raster_facts float_colors, uint_colors, sint_colors); a target of another class takes the typed-output entry point (nvn_mtl.m pso_cls)
     uint8_t reads_prim_id;   // fragment: reads the primitive ID, so its pipelines are built whole (nvn_mtl.m pso_build_ex)
     uint8_t early_z, writes_depth;   // fragment: main0 carries [[early_fragment_tests]] (early_z) or writes [[depth(...)]] (writes_depth) (dmsh_reflect.py raster_facts)
-    uint8_t pos_far;         // vertex: gl_Position z = w (dmsh_reflect.py far_plane): drawn with a depth bias past the far value and depth clamping (nvn_mtl.m draw)
-    // fragment: the SPH's output map (word 18, dmsh_build.py ps_omap): 4 bits per colour output, R G B A from the low bit; the GPU writes only these components of the target.
-    // omap_known: recorded at packaging (libraries of an older chain have none and get no component mask)
-    uint32_t omap; uint8_t omap_known;
+    uint8_t mesh_spill;      // Mesh: the stage array is a device slice of a scratch buffer bound at DMSH_MESH_SCRATCH_SLOT (dmsh_meshstage.py to_stage; nvn_geometry.inc mesh_scratch)
+    uint8_t omap_known;
+    uint16_t tbias_n;        // The offset table's length in entries (its TBIAS binding; dmsh_abi.h DMSH_TBIAS_BANK), 0 = none
+    uint16_t c1_len;         // Length of the c1 constant segment (B; 0 / 256 / 512 / 768 across the whole library)
+    uint16_t tg[3];          // Compute thread group size (none = 0)
+    uint32_t tg_spill;       // Compute: threadgroup memory bytes per workgroup the shader takes from a device buffer at DMSH_TG_SLOT (dmsh_rewrite.py tg_spill; 0 = none)
+    uint32_t loop_sites;     // Compute: number of contained loop sites, including helpers (dmsh_rewrite.py compute_loops); 0: no containment state to bind
+    uint32_t omap;           // fragment: the SPH's output map (word 18, dmsh_build.py ps_omap): 4 bits per colour output, R G B A from the low bit; the GPU writes only these components of the target.
+    uint32_t pv_mask, pvm_mask; uint8_t pv_lib, pvm_prims, pvm_pull;   // Ampere LDTRAM per-vertex attributes (dmsh_rewrite.py / dmsh_pvm.py)
+    uint8_t *c1;             // c1 constant segment as-is (B): c1_len bytes, malloc'd by nvn_refl_from_json (NULL without one). It was a 4 KB array; Hyrule Warriors: Age of Calamity has 6 KB segments (its soldiers' vertex shaders)
+    struct { uint8_t reg; uint16_t word; uint32_t value; } first[4]; uint8_t nfirst;   // Stores to storage buffer words the host makes before each dispatch (dmsh_rewrite.py first_store)
+    // Cold / larger tables below
+    struct { uint8_t loc, ct, nvn, sh[3]; } v[NVN_REFL_MAXV];   // loc: Metal vertex attribute slot (DXBC input register); nvn: NVN vertex attribute number (the n of HLSL semantic ATTRn);
+                                                                // sh[ct]: Metal attribute index of the input's shadow of that component type in the <key>_bv library (0xff = none; dmsh_vin.py)
+    nvn_rbind b[NVN_REFL_MAXB];
     // Merge B step 2 (readable-tile version <key>_bf, dmsh_fetch.py): fragment - nfc redirectable samples (the i-th: texture slot fc_reg, interpolated output fc_locn),
     // bitmap fc_mixed of texture slots with mixed use (these slots must not be redirected to read the tile), nfo outputs (each with color number fo_color); vertex - .xy of interpolated output locn is taken as-is from attribute uv_attr[locn] (-1 = no)
     uint8_t nfc, fc_reg[32], fc_locn[32], nfo, fo_color[8]; uint64_t fc_mixed[4]; int8_t uv_attr[32];   // fc_mixed: a bit per texture slot 0-255 (slots 128+ are separate texture binds, NVN_SEPTEX_SLOT0)
@@ -99,11 +101,7 @@ typedef struct {
     uint32_t fc_fpos; uint32_t fc_scale[32][2];
     uint32_t fc_tiled;   // calls read from the tile only after a barrier with ORDER_FRAGMENTS_TILED (dmsh_fetch.py 'tiled', nvn_mtl.m fb_tile_plan)
     // gmem_map's fixed pointer sources, read before argument-block reuse as well as a fresh encode (nvn_mtl.m gmem_discover).
-    uint8_t ngptr; struct { uint8_t reg; uint16_t off; } gptr[64];   // DMSH_GPTR_MAX, checked in nvn_refl.m
-    // Ampere LDTRAM per-vertex attributes (dmsh_rewrite.py / dmsh_pvm.py): fragment - bitmask of attribute locations L read per-vertex (pv_mask), and whether <key>_bpv exists (pv_lib);
-    // vertex - pre-Apple10 mesh wrapper <key>_bm covering pvm_mask locations, pvm_prims triangles per mesh threadgroup, pvm_pull (1 = reads vertex streams via dmsh_pull slot 16).
-    uint32_t pv_mask, pvm_mask; uint8_t pv_lib, pvm_prims, pvm_pull;
-    uint8_t *c1;             // c1 constant segment as-is (B): c1_len bytes, malloc'd by nvn_refl_from_json (NULL without one). It was a 4 KB array; Hyrule Warriors: Age of Calamity has 6 KB segments (its soldiers' vertex shaders)
+    struct { uint8_t reg; uint16_t off; } gptr[64];   // DMSH_GPTR_MAX, checked in nvn_refl.m
 } nvn_refl;
 
 #ifdef __OBJC__

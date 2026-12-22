@@ -1926,11 +1926,29 @@ static void cmd_emit_sync(cmd_t *o, uint32_t op, const NVNsync *s) {
 // memory may be given out again at once). It takes no command memory
 NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
     cmd_t *o = CB(c);
-    if (!o->recording) { LOG("[RED] CallCommands outside a recording"); return; }
+    if (__builtin_expect(!o->recording, 0)) { LOG("[RED] CallCommands outside a recording"); return; }
+    if (n <= 0) return;
+    ctl_chunk_close(o);
     for (int i = 0; i < n; i++) {
-        if (!ctl_handle_ok(h[i])) continue;
-        ctl_chunk_close(o);
-        ctl_iter it = { (const uint8_t *)(uintptr_t)h[i], 0 }; uint64_t v;
+        NVNcommandHandle hi = h[i];
+        if (__builtin_expect(!hi || (hi & 7) || (hi >> 47), 0)) { ctl_handle_ok(hi); continue; }
+        uint64_t v0; memcpy(&v0, (const uint8_t *)(uintptr_t)hi, 8);
+        if (__builtin_expect((v0 & CTL_LAST) && ctl_kind(v0) == CTL_CHUNK, 1)) {
+            uint64_t e = v0 & ~CTL_LAST;
+            if (ctl_len(e)) {
+                if (__builtin_expect(o->ctl_q[0] && !o->ctl_q[1] && o->ctl_mem && o->ctl_size - o->ctl_used >= 16, 1)) {
+                    uint8_t *dst = o->ctl_mem + o->ctl_used;
+                    memcpy(dst, &o->ctl_q[0], 8);
+                    o->ctl_used += 8;
+                    if (!o->ctl_list) o->ctl_list = dst;
+                    o->ctl_q[0] = e;
+                } else {
+                    ctl_push(o, e); ctl_flush(o);
+                }
+            }
+            continue;
+        }
+        ctl_iter it = { (const uint8_t *)(uintptr_t)hi, 0 }; uint64_t v;
         while (ctl_next(&it, &v)) if (ctl_kind(v) == CTL_SYNC || ctl_len(v)) { ctl_push(o, v); ctl_flush(o); }
     }
 }
@@ -4482,6 +4500,35 @@ static void vpool_taken(const pool_t *o) {
     if (!o || !o->vp || o->vmode != 0) return;
     os_unfair_lock_lock(&g_vp_mu); if (o->vp && o->vmode == 0) o->vp->taken = 1; os_unfair_lock_unlock(&g_vp_mu);
 }
+// Lock-free seqlock envelope of all active sparse virtual pool reservations [g_vp_env_lo, g_vp_env_hi).
+// Updated under g_vp_mu whenever g_vp changes; lets nvn_host_readable / nvn_sparse_alias / nvn_vpool_unmapped
+// reject ordinary pool addresses in ~4 instructions with zero lock acquisition.
+static _Atomic uint64_t g_vp_env_seq;
+static _Atomic uint64_t g_vp_env_lo = UINT64_MAX, g_vp_env_hi;
+static void vpool_env_publish_locked(void) {
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < g_nvp; i++) {
+        uint64_t b = (uint64_t)(uintptr_t)g_vp[i]->base;
+        uint64_t span = g_vp[i]->size > g_vp[i]->len ? g_vp[i]->size : g_vp[i]->len;
+        uint64_t e = span <= UINT64_MAX - b ? b + span : UINT64_MAX;
+        if (b < lo) lo = b;
+        if (e > hi) hi = e;
+    }
+    uint64_t s = atomic_load_explicit(&g_vp_env_seq, memory_order_relaxed);
+    atomic_store_explicit(&g_vp_env_seq, s + 1, memory_order_release);
+    atomic_store_explicit(&g_vp_env_lo, lo, memory_order_relaxed);
+    atomic_store_explicit(&g_vp_env_hi, hi, memory_order_relaxed);
+    atomic_store_explicit(&g_vp_env_seq, s + 2, memory_order_release);
+}
+static inline int vpool_outside_envelope(uint64_t lo, uint64_t hi) {
+    uint64_t s0 = atomic_load_explicit(&g_vp_env_seq, memory_order_acquire);
+    if (__builtin_expect(s0 & 1u, 0)) return 0;
+    uint64_t elo = atomic_load_explicit(&g_vp_env_lo, memory_order_relaxed);
+    uint64_t ehi = atomic_load_explicit(&g_vp_env_hi, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    if (__builtin_expect(atomic_load_explicit(&g_vp_env_seq, memory_order_relaxed) != s0, 0)) return 0;
+    return hi <= elo || lo >= ehi;
+}
 enum { VRUN_SEG_SHIFT = 22, VRUN_SEG = 1u << VRUN_SEG_SHIFT };   // 4 MiB (= 2 x 2 MiB DMSH_GMEM_HINT_SHIFT): bounds sparse run replacement, dead-predecessor retention, and residency-set churn
 static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     if (!(o->flags & 0x200)) return NULL;
@@ -4513,6 +4560,7 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     memmove(g_vp + ins + 1, g_vp + ins, (size_t)(g_nvp - ins) * sizeof *g_vp);
     g_vp[ins] = v; g_nvp++; o->vp = v;
     if (v->size > v->len) g_nvp_oversized++;
+    vpool_env_publish_locked();
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     os_unfair_lock_unlock(&g_vp_mu);
@@ -4541,6 +4589,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
         for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { memmove(g_vp + i, g_vp + i + 1, (size_t)(g_nvp - 1 - i) * sizeof *g_vp); g_nvp--; break; }
     }
     if (v->size > v->len && g_nvp_oversized > 0) g_nvp_oversized--;
+    vpool_env_publish_locked();
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     for (size_t k = 0; k < v->nsh; k++) { atomic_fetch_sub(&g_sh_bytes, v->sh[k].size); vshadow_free(&v->sh[k]); }
     if (v->nsh) atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
@@ -4635,6 +4684,7 @@ void nvn_vpool_note(uint64_t a, char *note, size_t n) {
 // An address in a sparse pool's reservation whose page nothing is mapped to: the GPU reads such a page as 0 and drops stores to it (a buffer bound there is the zero buffer, nvn_mtl.m)
 int nvn_vpool_unmapped(uint64_t a) {
     if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    if (a < UINT64_MAX && vpool_outside_envelope(a, a + 1)) return 0;
     int r = 0; os_unfair_lock_lock(&g_vp_mu);
     if (!g_nvp_oversized) {
         const struct vpool *v = vpool_find_locked(a);
@@ -5816,6 +5866,9 @@ NVN(nvnCommandBufferMultiDrawArraysIndirectCount, void, NVNcommandBuffer *c, NVN
 // Whether the host can read n bytes at a guest address: outside a sparse virtual pool always; inside one only where pages are mapped (nvn_mtl.m reads multi-draw counts there)
 int nvn_host_readable(uint64_t a, uint64_t n) {
     if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 1;
+    uint64_t hi = n <= UINT64_MAX - a ? a + n : UINT64_MAX;
+    if (n && vpool_outside_envelope(a, hi)) return 1;
+    if (!n && a < UINT64_MAX && vpool_outside_envelope(a, a + 1)) return 1;
     int ok = 1; os_unfair_lock_lock(&g_vp_mu);
     const struct vpool *v = vpool_find_locked(a);
     if (v) {
@@ -5839,6 +5892,7 @@ static int vpool_virtual_overlap(uint64_t lo, uint64_t hi) {   // caller holds g
 }
 int nvn_sparse_alias(uint64_t lo, uint64_t hi) {
     if (hi <= lo || !atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    if (vpool_outside_envelope(lo, hi)) return 0;
     os_unfair_lock_lock(&g_vp_mu);
     int r = vpool_virtual_overlap(lo, hi);
     os_unfair_lock_unlock(&g_vp_mu); return r;
@@ -5865,6 +5919,7 @@ int nvn_sparse_read_alias(uint64_t lo, uint64_t hi) {
 uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size) {
     if (!addr || !size || size > UINT64_MAX - addr) return 0;
     if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return addr;
+    if (vpool_outside_envelope(addr, addr + size)) return addr;
     uint64_t result = addr;
     os_unfair_lock_lock(&g_vp_mu);
     int i = vpool_first_ending_after(addr);
@@ -5897,7 +5952,8 @@ static struct vpool *vpool_at(const void *pool, uint64_t a) {   // caller holds 
     return v && a >= (uint64_t)(uintptr_t)v->base && a < (uint64_t)(uintptr_t)v->base + v->size ? v : NULL;
 }
 int nvn_sparse_pool(const void *pool) { return pool && ((const pool_t *)pool)->vp; }   // no lock: set at Initialize, cleared at the first mapping (an aliased pool) or Finalize; called per texture lookup
-uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
+uint64_t nvn_sparse_gen(void) { return atomic_load_explicit(&g_vp_gen, memory_order_acquire); }
+const _Atomic uint64_t *nvn_sparse_gen_ptr(void) { return &g_vp_gen; }
 // The host ranges of the mapping requests after generation *seen, up to the current one, which *seen moves on to: → their count, or -1 when there are more than max or the record
 // no longer holds them all (the caller then takes every sparse texture as changed). Under g_vp_mu, as a request's generation and range are written together
 int nvn_sparse_notes(uint64_t *seen, uint64_t (*out)[2], int max) {

@@ -142,11 +142,44 @@ static void test_fb_caches(void) {
     CHECK(g_args_gen[1] > agen_before, "pool_was_active bypasses inline fast path and dirties stage 1 args");
     CHECK(fs1->fb_c_pass == 0, "pool_was_active draw does not stamp fb_c_pass");
 
-    // 10. Shaders with rf.pool, rf.dyn, rf.bindless, or NVN_RB_TEXU never stamp incompatible caches.
+    // 10. Shaders with rf.pool stamp fb_c_pass guarded by g_pool_ds_gen while !pool_ds_read(depth),
+    // and invalidate immediately once pool_ds_note marks the depth attachment read from the pool.
     NvShader *fs_pool = [NvShader new]; fs_pool->stage = 1; fs_pool->rf.pool = 1;
     NvProg *pr_pool = [NvProg new]; pr_pool->sh[1] = fs_pool;
+    int ds_already = pool_ds_read(&dtex);
     fb_prepare(pr_pool);
-    CHECK(fs_pool->fb_c_pass == 0, "rf.pool shader never stamps fb_c_pass");
+    if (!ds_already) {
+        CHECK(fs_pool->fb_c_pass == g_pass.serial && fs_pool->fb_c_pdsgen == g_pool_ds_gen, "rf.pool shader caches fb_c_pass guarded by g_pool_ds_gen while depth unread");
+        uint64_t pds0 = g_pool_ds_gen;
+        pool_ds_note(tid_depth);
+        CHECK(g_pool_ds_gen > pds0 && pool_ds_read(&dtex), "pool_ds_note bumps g_pool_ds_gen and marks depth read");
+        fb_prepare(pr_pool);
+    }
+    CHECK(fs_pool->fb_c_pass == 0, "rf.pool shader clears fb_c_pass once depth is pool-read");
+    g_fb_dread = 0; g_fb_dread_pool = 0; g_fb_pool_seq = 0;
+
+    // 10b. Stage-1 non-RT OP_BIND_TEX1 keeps fb_prepare Bloom filter cached; RT bind invalidates immediately.
+    tex_t otex2; make_tex(&otex2, 92004, NVN_FORMAT_RGBA8);
+    const int tid_other2 = 703;
+    mtl_reg_tex(tid_other2, &otex2, NULL);
+    if (!g_enc) { R.clear_c[0] = 1; CHECK(rp_begin() != nil, "reopen pass for bloom test"); }
+    bind_tex_slot(1, 0, tid_other);
+    fb_prepare(pr1);
+    CHECK(g_fb_n == 0 && fs1->fb_c_pass == g_pass.serial, "bloom test populated fs1 cache");
+    uint64_t fbt0 = fb_tgen_load();
+    p_bind_tex1 bt_other2 = {.stage = 1, .slot = 0, .h = (uint32_t)tid_other2};
+    state_bind_tex1(&bt_other2);
+    CHECK(fb_tgen_load() == fbt0, "non-RT OP_BIND_TEX1 does not bump g_fb_tgen");
+    fb_prepare(pr1);
+    CHECK(g_fb_n == 0 && fs1->fb_c_pass == g_pass.serial, "non-RT OP_BIND_TEX1 preserves fs1 inline cache");
+    p_bind_tex1 bt_rt = {.stage = 1, .slot = 0, .h = (uint32_t)tid_color};
+    state_bind_tex1(&bt_rt);
+    CHECK(fb_tgen_load() != fbt0, "RT-matching OP_BIND_TEX1 bumps g_fb_tgen via Bloom filter");
+    fb_prepare(pr1);
+    CHECK(g_fb_n == 1 && fs1->fb_c_pass == 0, "RT-matching OP_BIND_TEX1 invalidates fs1 cache and detects feedback");
+    bind_tex_slot(1, 0, tid_other);
+    if (!g_enc) { R.clear_c[0] = 1; CHECK(rp_begin() != nil, "reopen pass after bloom test"); }
+    fb_prepare(pr1);
 
     NvShader *fs_bl = [NvShader new]; fs_bl->stage = 1; fs_bl->rf.bindless = 1; fs_bl->rf.nb = 1;
     fs_bl->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .off = 0, .dtt = MTLTextureType2D};

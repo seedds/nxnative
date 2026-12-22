@@ -2880,12 +2880,17 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g, dlc_roms
         rmtree(jd); rmtree(rd)
         for s in ('save', 'temp'): (rd / s).mkdir(parents=True)
         dec = None
-        if uepak.io_shader_tocs(str(src_romfs)):
+        io_tocs = bool(uepak.io_shader_tocs(str(src_romfs)))
+        try:
+            need_dec = io_tocs or uepak.pak_archives_need_decoder(str(src_romfs), [str(root_main)])
+        except ValueError as e:
+            raise BuildError(str(e)) from e
+        if need_dec:
             if not host:
                 PROG.set(step='building the Mac host')
                 host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
             dec = uepak.OodleHost(host, patched, env)
-        PROG.set(step=f'{label}: shader archives out of the paks' + (' and IoStore containers' if dec else ''))
+        PROG.set(step=f'{label}: shader archives out of the paks' + (' and IoStore containers' if io_tocs else ''))
         try: listing, n = uepak.job(str(src_romfs), str(root_main), str(jd), decode=dec)
         except ValueError as e: raise BuildError(str(e)) from e   # a damaged pak, archive or main (uepak's errors name it)
         finally:

@@ -1115,6 +1115,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (Unreal Engine 4.27): 62,901 unique shaders (10,114 vertex, 50,756 pixel, 1,968 compute, 63 geometry).
 - **Note:** its fragment shaders carry no output types either: one global shader writes integers bit-cast into a float output to an `R8Uint` target, listed in the profile's `shader_facts_manual.tsv` until 2026-11-16, when the [typed-output entry point](#typed-outputs-for-every-pixel-shader) took its place ([Integer fragment outputs declared by hand](#integer-fragment-outputs-declared-by-hand)).
 
+### Oodle-compressed shader archives inside Unreal paks
+
+- **Symptom:** `UE shader decode` stops with `[RED] <path>.ushaderbytecode is Oodle-compressed in the pak`.
+- **Cause:** Unreal paks can compress `.ushaderbytecode` entries themselves at the pak-block layer with Oodle (even when the shaders inside the archive are LZ4-compressed `LSLG` records). `uepak.Pak.read` already accepted a `decode` callback for non-built-in pak compression methods, but `uepak.job` called `p.read(path)` without passing `decode`, and `scripts/build_ipa_from_nsp.py` (`decode_ue_shaders`) only started `uepak.OodleHost` when IoStore shader containers (`io_shader_tocs`) were present.
+- **Fix:** `dm/gfx/tools/uepak.py` adds `pak_archives_need_decoder` (checking whether any non-deleted `.ushaderbytecode` pak entry uses a method outside `Pak.read`'s built-in Python decoders) and passes `decode=decode` to `p.read` in `job`. `scripts/build_ipa_from_nsp.py` (`decode_ue_shaders`) starts `uepak.OodleHost` whenever `io_shader_tocs` or `pak_archives_need_decoder` is true.
+- **Check:** `dm/tools/tests/test_uepak_v9.py` (`test_oodle_compressed_shader_archive_in_pak`) and `dm/tools/tests/test_nsp_incremental.py`. On Darksiders III, both Oodle-compressed pak archives (`ShaderArchive-Darksiders3-GLSL_SWITCH.ushaderbytecode` and `ShaderArchive-Global-GLSL_SWITCH.ushaderbytecode`) decode all 27,856 LZ4 shaders in 2 s.
+- **Found on:** [Darksiders III](../../dm/games/0100F8F014190000/README.md#found-on-this-game).
+
 ### LZ4-compressed Unreal shader archives with Switch 2 records
 
 - **Symptom:** The Unreal shader archive reader selects the Oodle decoder for LZ4-compressed `SF_GLSL_SAGE` archives.

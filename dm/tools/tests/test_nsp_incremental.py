@@ -1343,6 +1343,28 @@ class UeShaderDecodeStamp(Base):
             nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[])
         self.assertFalse((self.work / 'aoc_ue_shaders').exists())
 
+    def test_oodle_compressed_pak_shader_archive_starts_oodle_host(self):
+        import test_uepak_v9 as v9_fix
+        d = self.tmp / 'oodle_pak'; (d / 'ExeFS').mkdir(parents=True); (d / 'ExeFS/main').write_bytes(b'main-v1')
+        rdir = d / 'RomFS'; rdir.mkdir()
+        raw_arch = self.io_fix.IoStore.decoded_archive([(v9_fix.shader_record(), 3)])
+        encode = lambda b: b'\x8c\x0a' + bytes(x ^ 0x5a for x in b)
+        v9_fix.frozen_pak(rdir / 'Game.pak', [('Game/Content/ShaderArchive-Game-GLSL_SWITCH.ushaderbytecode', raw_arch, True)],
+                          method='Oodle', compress=encode)
+        opened = []
+        class FakeOodle:
+            def __init__(self, host, patched, env): opened.append((host, patched))
+            def __call__(self, data, size): return bytes(x ^ 0x5a for x in data[2:2 + size])
+            def close(self): pass
+        with mock.patch.object(nsp, 'build_mac_host', return_value=self.tmp / 'dmhost') as build_host, \
+             mock.patch.object(self.uepak, 'OodleHost', FakeOodle), \
+             mock.patch.object(self.uepak, 'nso_image', return_value=(b'', 0, 0)), \
+             mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g)
+        self.assertEqual(build_host.call_count, 1)
+        self.assertEqual(opened, [(self.tmp / 'dmhost', self.patched)])
+        self.assertEqual(self._outputs(d), {'ShaderArchive-Game-GLSL_SWITCH.ushaderbytecode': raw_arch})
+
 
 class RewriteWorkers(Base):
     def test_explicit_workers_override_the_automatic_module_budget(self):

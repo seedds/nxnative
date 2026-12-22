@@ -257,6 +257,18 @@ class GlslSources(unittest.TestCase):
             self.assertEqual(pg.gl_name_count(b'\0glShaderSource\0' + managed, {'eglCreateWindowSurface'}), 2)
             self.assertEqual(pg.gl_name_count(managed, set()), 0)
 
+    def test_survey_names_the_unity_version(self):   # a Unity 6 game's survey named none, though it says to check the version against those shader_split.py reads (GitHub issue #4181: a Unity game with no version line)
+        def versions(text):
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / 'main').write_bytes(b'NSO0'); (Path(d) / 'romfs_manifest.tsv').write_text('# Empty RomFS\n')
+                with mock.patch.object(pg, 'nso', return_value=(text, '', [0, 0, 0], 0)), mock.patch.object(pg.nso_syms, 'dynsyms', return_value=[]):
+                    return pg.facts_of(Path(d), Path(d) / 'romfs_manifest.tsv')['unity']
+        for v in ('5.5.0p1', '5.6.4p2', '2021.3.16f1', '6000.0.58f2', '6000.3.13f1', '2017.1.2p4', '2022.3.62f12', '6000.4.0b10'):
+            self.assertEqual(versions(b'\0Unity ' + v.encode() + b' (0123abcd)\0'), {v})
+        self.assertEqual(versions(b'\x002019.4.39f1\x006000.0.67f1\0'), {'2019.4.39f1', '6000.0.67f1'})
+        for near in ('16000.0.1f1', '1.6000.0.1f1', '15.5.0p1', '5.4.0f1', '6000.0', '6000.0.58', '2021.3.f1', '1.2.3f1', '3000.0.1f1', '6000.0.1f1.2', '6000.0.1f12.3'):
+            self.assertEqual(versions(b'\0' + near.encode() + b'\0'), set(), near)
+
     def test_language_preamble_is_not_a_shader(self):
         self.assertEqual(pg.glsl_sources(b'#version 450 core\n#define float4 vec4\n\0void main() {}\0'), 0)
 

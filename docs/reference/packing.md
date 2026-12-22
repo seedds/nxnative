@@ -187,6 +187,14 @@
 - **Fix:** the pattern takes the variant, and an `sdk` built for the Switch 2 (`spec: Ounce`, as `dm_sdk_ounce` reads it) gets the 9 GB pool every Switch 2 profile has. Open: only the pool changes; a game with system resource keeps the 5 GB block (Star Fox's profile has 21 GB with a 16 GB alias region), so a provisional profile may still not fit and needs the bring-up.
 - **Found on:** Star Fox and Kirby Air Riders (`040077201BE50000`; no profile), read from their NUP and extraction; first reported with [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md).
 
+### The survey of a Unity 6 game names no Unity version
+
+- **Symptom:** `survey.md` marks a game as Unity and says to check its version against the ones `shader_split.py` reads, but has no `Unity:` line.
+- **Cause:** the pattern that finds the version in `main` took only years 2010 to 2029 and `f` releases with one digit. It missed Unity 6 (`6000.0.58f2`), Unity 5.5/5.6 (`5.5.0p1`, `5.6.4p2`), and patch, alpha and beta releases (`2017.1.2p4`), and cut `2022.3.62f12` to `2022.3.62f1`.
+- **Fix:** `UNITY_VERSION` (`dm/games/profile_guess.py`) takes `5.5`/`5.6`, a year (`2010`–`2029`), or `6000`, any `a`, `b`, `f` or `p` release and all its digits, and neither starts inside nor ends inside a longer dotted number. Only the survey's text changes: no guess depends on it.
+- **Check:** `dm/tools/tests/test_profile_guess.py` (`test_survey_names_the_unity_version`): ten versions (covering Unity 5.5/5.6, 2017–2022, Unity 6, `p`/`b` releases and two-digit suffixes), and eleven near-miss strings that are not one.
+- **Found on:** the surveys of TOEM 2 ([issue #4181](https://github.com/seedds/nxnative/issues/4181), SDK 21.4.4) and Cast n Chill ([issue #4168](https://github.com/seedds/nxnative/issues/4168), SDK 20.5.17), Unity games with no version line (both likely Unity 6; neither was surveyed again), plus the supported Unity 5.5/5.6 titles (such as [Overcooked! Special Edition](../../dm/games/01009B900401E000/README.md), `5.5.0p1`).
+
 ### Extracted Control NCA metadata for dump folders
 
 - **Symptom:** a game built from a dump folder is labelled after the folder (such as `dump`), has display version `?`, no supported language list and no app icon, even when the dump holds an extracted Control NCA (`control/control.nacp`, `control/icon_<Language>.dat`), or an Ounce (`0400`) program picks the Switch 1 `control/` identity instead of its `control/Acd_1/` Switch 2 Edition identity.

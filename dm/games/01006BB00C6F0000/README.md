@@ -75,6 +75,7 @@ General host changes first needed here; each applies to every game:
 - **Rumble of an Amazon Luna controller on the Mac** (`erm_hid_route`, HID output report `0x03`, per-output off-queue writer): [Amazon Luna controller rumble through its output report](../../../docs/reference/services.md#amazon-luna-controller-rumble-through-its-output-report).
 - **Saves from before backslash paths** (it names its files `save:\savedata0.bin`): [Saves named before backslash paths](../../../docs/reference/services.md#saves-named-before-backslash-paths).
 - **2D-array views of depth feedback snapshots** (`fb_depth_snap`, `fb_depth_view`): [Depth sampled in the pass that writes it](../../../docs/reference/rendering.md#depth-sampled-in-the-pass-that-writes-it) (cut-grass particle shadow caster `c84eaa287598c61e_b` samples the 2048×2048 `Depth32Float_Stencil8` shadow map through `texture2d_array<float>` at `reg15`, GitHub issue #3755; Mac Mini M4 reporter retest pending).
+- **Compute dispatches moved ahead of their pass across shader-cache barriers** (`cs_hoist_try`, `CSH_BAR`) and **texture-sampled snapshots kept across them** (`g_fb_tex_bar`, `fb_live`): [Compute dispatches between the draws of a pass run ahead of it](../../../docs/reference/rendering.md#compute-dispatches-between-the-draws-of-a-pass-run-ahead-of-it) (each cut-grass emitter's dispatch `a26f4205773af312_b` comes between a `0x20` and a `0x1` barrier inside the shadow pass).
 
 ## Open
 

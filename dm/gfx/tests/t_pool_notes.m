@@ -138,7 +138,8 @@ int main(void) { @autoreleasepool {
           "retirement itself notifies later replays about the dropped view");
     id<MTLBuffer> b6 = table_current();
     CHECK(g_treg[3].retired && entry(b6, 3) != dummy_of(b6), "the finalized texture's ID still resolves in this submission");
-    CHECK(snap()->trans_gen == g_treg_trans_gen && lists(&snap()->trans, 3), "the table lists it as an owner-held retired view");
+    CHECK(snap()->trans_gen == g_treg_trans_gen && snap()->sub == 0 && snap()->trans.n == 0,
+          "owner-held retired view arms trans_gen without crowding p->trans");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the submission completed");
     CHECK(g_treg[3].view != NULL, "its view stays cached while the ghost table still holds the texture");
     builds = g_stat_pool_builds; uint64_t schg = g_stat_pool_schg;
@@ -159,7 +160,8 @@ int main(void) { @autoreleasepool {
     table(); h_nvnTextureFinalize(&t4);
     id<MTLBuffer> b9 = table();
     CHECK(g_treg[4].retired && entry(b9, 4) != dummy_of(b9), "the finalized texture's ID resolves to the shared texture");
-    CHECK(g_treg[4].view && lists(&snap()->trans, 4), "its view stays cached while no takeover happened, and the table lists it");
+    CHECK(g_treg[4].view && snap()->trans_gen == g_treg_trans_gen && snap()->trans.n == 0,
+          "its view stays cached while no takeover happened, guarded by trans_gen without crowding p->trans");
     builds = g_stat_pool_builds; schg = g_stat_pool_schg;
     id<MTLBuffer> b9b = table();
     CHECK(g_stat_pool_builds == builds && g_stat_pool_schg == schg && entry(b9b, 4) == entry(b9, 4), "another plain submission does not re-walk owner-held retired ID 4");
@@ -200,7 +202,8 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin(); os_unfair_lock_lock(&g_rmu); pool_seen_scan();
     pool_snap *s = snap(); id<MTLBuffer> b13 = s->buf;
     CHECK(b13 != b12b && entry(b12b, 6) == b12b_e6 && entry(b13, 6) != dummy_of(b13), "a read updates the table via copy-on-write past the budget without mutating the prior buffer");
-    CHECK(s->trans_gen == g_treg_trans_gen && lists(&s->trans, 6), "listed as a retired registration on the table");
+    CHECK(s->trans_gen == g_treg_trans_gen && s->sub == 0 && s->trans.n == 0,
+          "owner-held retired view from pool_seen_scan arms trans_gen without crowding p->trans");
     os_unfair_lock_unlock(&g_rmu); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the submission completed");
     CHECK(g_treg[6].view != NULL, "the owner-held retired view stays cached without a takeover");
     builds = g_stat_pool_builds;
@@ -676,8 +679,36 @@ int main(void) { @autoreleasepool {
         id<MTLBuffer> cb1 = table();
         CHECK(entry(cb1, 12) != dummy_of(cb1) && own_peek_ref(((const tex_t *)&tc_seen)->serial) != NULL,
               "pool_seen_scan resolves CPU-written COMPRESSIBLE texture instead of dropping it");
-        mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(12, NULL, NULL);
-        h_nvnTextureFinalize(&tc_rt); h_nvnTextureFinalize(&tc_cpu); h_nvnTextureFinalize(&tc_seen);
+        // Verify that a serial-epoch reset (treg_drop_transient_all(1) -> g_treg_trans_gen++) forces a rebuild
+        // of tables holding owner-held retired views even though p->trans is empty, and that p->dead stays
+        // untouched across !pools patches without reallocation.
+        h_nvnTextureFinalize(&tc_cpu);
+        id<MTLBuffer> cb_ret = table();
+        CHECK(g_treg[11].retired && entry(cb_ret, 11) != dummy_of(cb_ret) && snap()->trans.n == 0 && snap()->trans_gen == g_treg_trans_gen,
+              "retired CPU-written texture resolves with trans_gen armed and empty p->trans");
+        builds = g_stat_pool_builds;
+        os_unfair_lock_lock(&g_rmu);
+        treg_drop_transient_all(1);
+        os_unfair_lock_unlock(&g_rmu);
+        id<MTLBuffer> cb_reset = table();
+        CHECK(g_stat_pool_builds == builds + 1 && entry(cb_reset, 11) != dummy_of(cb_reset) && snap()->trans_gen == g_treg_trans_gen,
+              "treg_drop_transient_all(1) triggers a full rebuild via trans_gen even when p->trans is empty");
+        // Verify p->dead is kept in place (same pointer, no reallocation) across !pools patches with no new dead IDs
+        mtl_reg_tex(2, (const tex_t *)&t2, NULL);
+        pool_t p_dead_tmp = {.magic = 0, .mem = cm, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        tex_t t_dead_tmp = *(const tex_t *)&tc_rt;
+        t_dead_tmp.pool = &p_dead_tmp;
+        mtl_reg_tex(13, &t_dead_tmp, NULL);
+        table();
+        int *dead_ptr = snap()->dead.v;
+        CHECK(dead_ptr != NULL && lists(&snap()->dead, 13), "dead ID 13 recorded in p->dead");
+        mtl_reg_tex(10, NULL, NULL);
+        table();
+        CHECK(snap()->dead.v == dead_ptr && lists(&snap()->dead, 13), "!pools patch without new dead IDs keeps p->dead in place");
+        mtl_reg_tex(13, NULL, NULL); mtl_reg_tex(2, NULL, NULL);
+
+        mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(12, NULL, NULL);
+        h_nvnTextureFinalize(&tc_rt); h_nvnTextureFinalize(&tc_seen);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool);
         munmap(cm, LEN);
     }

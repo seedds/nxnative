@@ -51,6 +51,91 @@ _dm_gate_stubs:
     .globl _dm_gate
     .p2align 2
 _dm_gate:
+    // Fast path for cntpct_el0 / cntvct_el0 when dm_clock_slow == 0:
+    // Uses flag-free sub+cbnz so non-cntpct gates (SVCs) never touch nzcv or execute ldar.
+    stp x9, x10, [x30, #-16]
+    eor x9, x29, x29, lsr #10
+    ubfx x9, x9, #2, #10             // direct-mapped index 0..1023
+    adrp x10, _dm_cntpct_fast@PAGE
+    add x10, x10, _dm_cntpct_fast@PAGEOFF
+    add x10, x10, x9, lsl #4         // &dm_cntpct_fast[idx] ({uint64_t ret, uint64_t reg})
+    ldr x9, [x10]
+    sub x9, x9, x29                  // flag-free equality check (preserves nzcv!)
+    cbnz x9, .Lgate_slow
+    adrp x9, _dm_clock_slow@PAGE
+    add x9, x9, _dm_clock_slow@PAGEOFF
+    ldar w9, [x9]
+    cbnz w9, .Lgate_slow
+    // Fast hit! Restore x9/x10? No, copy saved x9/x10 into the 192-byte frame and keep x10=&entry.
+    ldr x9, [x10, #8]                // destination register (0..17 or 19..28)
+    sub x30, x30, #192
+    stp x0, x1, [x30, #0]
+    stp x2, x3, [x30, #16]
+    stp x4, x5, [x30, #32]
+    stp x6, x7, [x30, #48]
+    str x8, [x30, #64]
+    ldp x0, x1, [x30, #176]          // original x9, x10 from [old_x30 - 16]
+    str x0, [x30, #72]               // +72 = original x9
+    stp x1, x11, [x30, #80]          // +80 = original x10, +88 = x11
+    stp x12, x13, [x30, #96]
+    stp x14, x15, [x30, #112]
+    stp x16, x17, [x30, #128]
+    mov x0, sp
+    stp x0, x29, [x30, #144]         // +144 = guest sp, +152 = ret_addr
+    mrs x1, nzcv
+    stp x1, x9, [x30, #160]          // +160 = nzcv, +168 = dest reg
+    ldr x29, [x0]                    // guest x29 for unwind/backtrace
+    mov sp, x30
+    bl _dm_cntpct_fast_read          // integer-only: preserves q0..q31, fpcr, fpsr, x19..x28
+    ldr x9, [sp, #168]
+    cmp x9, #18
+    b.hs .Lfast_hi_reg
+    str x0, [sp, x9, lsl #3]         // write result into saved x0..x17 slot
+    b .Lfast_done
+.Lfast_hi_reg:
+    sub x9, x9, #19                  // 0..9 -> x19..x28
+    adr x10, .Lfast_hi_tbl
+    add x10, x10, x9, lsl #3
+    br x10
+.Lfast_hi_tbl:
+    mov x19, x0
+    b .Lfast_done
+    mov x20, x0
+    b .Lfast_done
+    mov x21, x0
+    b .Lfast_done
+    mov x22, x0
+    b .Lfast_done
+    mov x23, x0
+    b .Lfast_done
+    mov x24, x0
+    b .Lfast_done
+    mov x25, x0
+    b .Lfast_done
+    mov x26, x0
+    b .Lfast_done
+    mov x27, x0
+    b .Lfast_done
+    mov x28, x0
+    b .Lfast_done
+.Lfast_done:
+    ldr x9, [sp, #160]
+    msr nzcv, x9
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x29, x30, [sp, #144]         // x29 = guest sp, x30 = ret_addr
+    mov sp, x29
+    ret
+
+.Lgate_slow:
+    ldp x9, x10, [x30, #-16]
     // The register frame (800 bytes) goes at the top of the gate stack, not below the guest's sp: on Horizon an SVC leaves the thread's stack as it was, including the words below sp.
     // A collector that records a thread's sp before a blocking call and then scans from there finds pointers its callees left below their returned frames: Streets of Rage 4's BRUTE
     // garbage collector parks a thread in Thread.Sleep with the caller's x20 only in such a word (main+0x2ff4c80's frame), which the old frame here overwrote, so a live array was freed.
@@ -113,11 +198,18 @@ _dm_gate:
     ldr x0, [sp, #240]        // Return point = gate identifier
     mov x1, sp                // regs
     bl _gate_dispatch
+    // Avoid serializing msr fpcr/fpsr pipeline flushes when host code left FP control/status unchanged (the common case for SVCs).
     ldr x9, [sp, #784]
+    mrs x10, fpcr
+    cmp x9, x10
+    b.eq 2f
     msr fpcr, x9
-    ldr x9, [sp, #776]
+2:  ldr x9, [sp, #776]
+    mrs x10, fpsr
+    cmp x9, x10
+    b.eq 3f
     msr fpsr, x9
-    ldr x9, [sp, #768]
+3:  ldr x9, [sp, #768]
     msr nzcv, x9
     ldp q0, q1, [sp, #256]
     ldp q2, q3, [sp, #288]

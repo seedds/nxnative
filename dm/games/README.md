@@ -190,6 +190,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Darkest Dungeon II](0100E5E01C098000/README.md) | `0100E5E01C098000` | 1.1.0 (Mac opening tested) | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN | [60 fps target](0100E5E01C098000/README.md#frame-rate) |
 | [Darksiders II Deathinitive Edition](010071800BA98000/README.md) | `010071800BA98000` | 1.0.0 (base, Mac opening verified) | 8.2.0 | Vigil / Gunfire (`OblivionGame`), Havok, Wwise | NVN | [60 fps target](010071800BA98000/README.md#frame-rate) |
 | [Darksiders III](0100F8F014190000/README.md) | `0100F8F014190000` | 1.0.1 (Mac opening verified) | 11.4.0 | Unreal Engine 4, PhysX, Oodle | NVN | [60 fps target](0100F8F014190000/README.md#frame-rate) |
+| [Darksiders Warmastered Edition](0100E1400BA96000/README.md) | `0100E1400BA96000` | 1.0.0 (base, Mac opening verified) | 5.6.0 | Vigil / Kaiko (Keen, Havok, FMOD, Scaleform) | NVN | [60 fps target](0100E1400BA96000/README.md#frame-rate) |
 | [DAVE THE DIVER](010097F018538000/README.md) | `010097F018538000` | 1.0.6.1267 | 20.5.29 | Unity 6000.0.52f1 IL2CPP, FMOD | NVN | [60 fps target](010097F018538000/README.md#frame-rate) |
 | [Dead Cells](0100646009FBE000/README.md) | `0100646009FBE000` | 1.25.0 | 13.3.5 | Heaps / HashLink (HL/C) | NVN | — |
 | [DEAD OR ALIVE Xtreme 3 Scarlet](01009CC00C97C000/README.md) | `01009CC00C97C000` | 1.0.6 (Mac opening verified) | 6.4.2 | Team Ninja's KTGL, NintendoSDK_movie | NVN | — |

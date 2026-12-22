@@ -4,6 +4,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Kaiko / Keen PakFileDevice (`KPKl` / `bKPK`) archives
+
+- **Symptom:** The shader split finds shaders in `/darksiders.shadercache`, but the host reports `shader … is not in the shader map` and `program has no vertex shader` at boot for built-in UI, video and post-processing shaders.
+- **Cause:** Kaiko's Keen `PakFileDevice` embeds a compressed archive (`KPKl` little-endian or `bKPK` big-endian; `/linkedresourcespakfile` in `main`) holding 4 KiB blocks compressed with aPLib (`aP_depack`). The compression hides its 77 built-in `BNSH` shader entries (Scaleform, FXAA, bloom, video conversion, post-processing) from the raw `BNSH` scan.
+- **Fix:** `keen_pak_shaders` and `aplib_decompress` in `dm/gfx/tools/shader_split.py` validate `KPKl` / `bKPK` headers and directory tables (skipping plain string literals), decompress each entry's aPLib blocks with output-size bounds, and pass the decoded payloads to `scan_blob` so embedded `BNSH` / `BAHS` / GLSLC programs enter the normal pipeline. Both `main` and RomFS files with `KPKl` / `bKPK` headers are scanned.
+- **Check:** `test_split_keen_pak.py` exercises aPLib round-trips, truncation/overflow rejection, embedded `KPKl` with preceding false-positive string literals, and big-endian `bKPK` RomFS dispatch. On Darksiders Warmastered Edition 1.0.0, it recovers all 20 missing shaders seen at boot (64 unique keys from 77 `BNSH` entries) with 0 `[RED]` lines and empty `DM_NVN_SHDUMP`.
+- **Found on:** [Darksiders Warmastered Edition](../../dm/games/0100E1400BA96000/README.md) 1.0.0.
+
 ### Glacier material and embedded shaders
 
 - **Symptom:** The split misses the game's material programs even though it finds the loose NDSR pack.

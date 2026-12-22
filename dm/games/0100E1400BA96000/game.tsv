@@ -1,0 +1,50 @@
+# Game profile of Darksiders Warmastered Edition (Switch, base v0 = 1.0.0). Plays on the Mac
+# Format: see dm/games/README.md
+# Vigil Games / Kaiko's engine (Keen framework, Havok, FMOD, Scaleform) on NVN, SDK 5.6.0. Modules main + subsdk0 (NintendoSDK_movie) + sdk.
+# RomFS: 686 files, 13.12 GB: /darksiders.shadercache (13,196 BNSH shaders), media/*.oppc, media/streams.ospc (FMOD FSB4), media/scripts.obsp, videos/*.mp4.
+# main embeds 77 additional built-in engine BNSH shaders in /linkedresourcespakfile (KPKl aPLib archive).
+
+# ---- Identity ----
+title_id	0100E1400BA96000
+program_id	0100E1400BA96000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	Darksiders Warmastered Edition
+ipa	DarksidersWarmasteredEdition.ipa
+app_category	public.app-category.action-games
+# A 3D action-adventure game: left stick moves, right stick turns the camera
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.0	main=a4cc4c44c07aec14a9ea9d1a3e02aab7	subsdk0=2ab2a250f6cfa2dcba87502b81a2f743	sdk=d32250c35c0ed7a04f560320b32d9c41
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	media/streams.ospc
+zip_store	.mnfst:.mp4:.obsp:.oppc:.ospc:.shadercache:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (META +0x14 = 0): no virtual address memory; nninitStartup sets a heap of 3.14 GB in the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode(NVN_DEPTH_MODE_NEAR_IS_ZERO) at boot; offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Presentation ----
+# The game defaults to High Quality (1920x1080, present interval 2 = 30 fps) and also supports native 60 fps in High Performance mode;
+# the engine is delta-time driven, so display pacing runs High Quality cleanly at 60 fps at 1x speed.
+present_interval	display
+fps_target	60
+
+# ---- Shader split (shader_split.py; 13,196 BNSH in /darksiders.shadercache + 64 unique from 77 BNSH in main KPKl) ----
+shader_groups	/media/=media /videos/=videos
+shader_note	Darksiders Warmastered Edition shaders

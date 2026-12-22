@@ -42,6 +42,7 @@ jobs:
     outputs:
       run_c: ${{ steps.filter.outputs.run_c }}
       run_ios: ${{ steps.filter.outputs.run_ios }}
+      run_gui: ${{ steps.filter.outputs.run_gui }}
       run_tool_linux: ${{ steps.filter.outputs.run_tool_linux }}
       run_tool_mac: ${{ steps.filter.outputs.run_tool_mac }}
       run_coverage: ${{ steps.filter.outputs.run_coverage }}
@@ -71,7 +72,7 @@ jobs:
                       print(f'{k}={val}')
 
           all_on = {
-              'run_c': True, 'run_ios': True, 'run_tool_linux': True, 'run_tool_mac': True,
+              'run_c': True, 'run_ios': True, 'run_gui': True, 'run_tool_linux': True, 'run_tool_mac': True,
               'run_coverage': True, 'run_coverage_c': True, 'run_coverage_py': True,
           }
 
@@ -129,6 +130,7 @@ jobs:
 
           run_c = any(not is_non_c_file(p) for p in files)
           run_ios = run_c or any(p.startswith('dm/ios/') and not p.startswith('dm/ios/tests/') for p in files)
+          run_gui = any(is_gui_only_file(p) or p == 'dm/tools/tests/test_gui_app.py' for p in files)
           run_tool_linux = any(not is_gui_only_file(p) for p in files)
           run_tool_mac = any(not (is_gui_only_file(p) or is_pure_doc_file(p)) for p in files)
           run_cov_c = run_c
@@ -143,6 +145,7 @@ jobs:
           emit({
               'run_c': run_c,
               'run_ios': run_ios,
+              'run_gui': run_gui,
               'run_tool_linux': run_tool_linux,
               'run_tool_mac': run_tool_mac,
               'run_coverage': run_cov,
@@ -572,3 +575,23 @@ jobs:
           name: logs-ios-build
           path: logs
           retention-days: 7
+
+  # Runs on pull_request (and workflow_dispatch) when gui/ changes; pushes to main run the same checks inside gui-release.yml.
+  gui-tests:
+    name: macOS GUI unit tests and bundle build
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.run_gui == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run GUI unit tests
+        run: swift test --package-path gui
+      - name: Check GUI privacy strings and bundled repo
+        run: python3 -m unittest dm/tools/tests/test_gui_app.py
+      - name: Build NxNative.app bundle (no DMG)
+        env:
+          MAKE_DMG: "0"
+        run: /bin/bash ./gui/build_app.sh

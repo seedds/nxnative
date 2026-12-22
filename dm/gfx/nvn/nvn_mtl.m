@@ -14256,13 +14256,17 @@ static void treg_sampled_pkg_notes(int force_full) {
 // down the slow path and built every texture pool table whole, and a mapping change with no serial change in between was not seen at all (PR #1721, NicholasDominici)
 static int *g_treg_sp; static size_t g_ntreg_sp, g_treg_sp_cap;   // the IDs registered with a texture of a sparse pool (treg_t.sp; one that no longer holds one leaves at the next note), under g_rmu
 static uint64_t g_sp_noted, g_prun_noted, g_sp_sh_noted, g_sp_dlog_noted;   // the mapping, pool-run-replacement, shadow-write, and WATCH_SPARSE dirty-page ring cursors noted so far (the submit thread)
+static uint64_t g_sp_notes_sw, g_sp_notes_over;   // nvn_dirty_sparse_writes() covered by treg_sparse_notes, and overflow epoch bumped on any truncated/overflowed note log
+static uint64_t g_stat_ipool_spkg_sel_skip, g_stat_ipool_spkg_fallback, g_stat_sparse_clean_reuse;
 static void tb2_gone_drop_bufs(const void *const *bufs, int nb);
 static void treg_sparse_notes(void) {
+    uint64_t sw_snap = nvn_dirty_sparse_writes();   // snapshot before pulling notes so every watch_signal (sp_dlog before sw++) and vshadow_written (under g_vp_mu) included in sw_snap is covered
     uint64_t sg_now = nvn_sparse_gen();
     uint64_t pg_now = atomic_load_explicit(&g_prun_gen, memory_order_acquire);
     uint64_t sh_now = nvn_sparse_shadow_gen();
     uint64_t spd_now = nvn_dirty_sparse_log_now();
-    if (sg_now == g_sp_noted && pg_now == g_prun_noted && sh_now == g_sp_sh_noted && spd_now == g_sp_dlog_noted) return;
+    if (sg_now == g_sp_noted && pg_now == g_prun_noted && sh_now == g_sp_sh_noted &&
+        spd_now == g_sp_dlog_noted && sw_snap == g_sp_notes_sw) return;
     enum { NOTES = 4096, SP_DLOG_MAX = 512 }; static uint64_t (*r)[2], (*pr)[2], (*shr)[2], *ser; static const void *pbufs[PRUN_N]; static size_t ser_cap;
     if (!r) r = realloc_or_die(NULL, NOTES * sizeof *r, "the sparse mapping notes");
     if (!pr) pr = realloc_or_die(NULL, PRUN_N * sizeof *pr, "the sparse run notes");
@@ -14280,17 +14284,18 @@ static void treg_sparse_notes(void) {
         for (int k = 1; k < pn; k++) { if (pr[k][0] <= pr[pm][1]) { if (pr[k][1] > pr[pm][1]) pr[pm][1] = pr[k][1]; } else { pm++; pr[pm][0] = pr[k][0]; pr[pm][1] = pr[k][1]; } }
         pm++;
     }
-    int shn = sh_now != g_sp_sh_noted ? nvn_sparse_shadow_notes(&g_sp_sh_noted, shr, NOTES) : 0, shm = 0;
+    int shn = (sh_now != g_sp_sh_noted || sw_snap != g_sp_notes_sw) ? nvn_sparse_shadow_notes(&g_sp_sh_noted, shr, NOTES) : 0, shm = 0;
     if (shn > 0) {
         qsort(shr, (size_t)shn, sizeof shr[0], sp_cmp);
         for (int k = 1; k < shn; k++) { if (shr[k][0] <= shr[shm][1]) { if (shr[k][1] > shr[shm][1]) shr[shm][1] = shr[k][1]; } else { shm++; shr[shm][0] = shr[k][0]; shr[shm][1] = shr[k][1]; } }
         shm++;
     }
     uintptr_t sp_pgs[SP_DLOG_MAX]; uint64_t sp_blks[SP_DLOG_MAX];
-    int sp_npg = spd_now != g_sp_dlog_noted ? nvn_dirty_sparse_log_take(&g_sp_dlog_noted, sp_pgs, SP_DLOG_MAX) : 0;
+    int sp_npg = (spd_now != g_sp_dlog_noted || sw_snap != g_sp_notes_sw) ? nvn_dirty_sparse_log_take(&g_sp_dlog_noted, sp_pgs, SP_DLOG_MAX) : 0;
     int sp_nblks = sp_npg > 0 ? sp_dedup_blks(sp_pgs, sp_npg, sp_blks) : 0;
     int phys_chg = sp_npg != 0;
-    if (!n && !pn && !shn && !phys_chg) return;
+    if (n < 0 || pn < 0 || shn < 0 || sp_npg < 0) g_sp_notes_over++;
+    if (!n && !pn && !shn && !phys_chg) { g_sp_notes_sw = sw_snap; return; }
     size_t ns = 0, w = 0;
     os_unfair_lock_lock(&g_rmu);
     if (pn) tb2_gone_drop_bufs(pbufs, npb);
@@ -14328,7 +14333,19 @@ static void treg_sparse_notes(void) {
                                 else if (sp_nblks && sp_pidx_has_any(ps, sp_blks, sp_nblks)) write_hit = 1;
                             }
                         }
-                        else if (pk->sp_untracked || nvn_sparse_since(rp->t.pool, lo, rp->t.L.size, pk->vgen, pk->stamp)) write_hit = 1;
+                        else if (pk->sp_untracked) write_hit = 1;
+                        else {
+                            int exact_pk = pk->sparse && pk->pool == rp->t.pool && pk->mem == (uintptr_t)lo && pk->size == rp->t.L.size;
+                            uint64_t chk_sw = nvn_dirty_sparse_writes(), chk_vg = nvn_sparse_gen();
+                            if (nvn_sparse_since(rp->t.pool, lo, rp->t.L.size, pk->vgen, pk->stamp)) {
+                                pk->wseen = ~0ull;   // invalidate cached sw equality in case watch_signal published sp_dlog before incrementing g_sparse_writes
+                                write_hit = 1;
+                            } else if (exact_pk) {
+                                pk->vseen = chk_vg;
+                                pk->wseen = chk_sw;
+                                g_stat_sparse_clean_reuse++;
+                            }
+                        }
                     } else if (!h) {
                         write_hit = 1;
                     }
@@ -14345,6 +14362,7 @@ static void treg_sparse_notes(void) {
     os_unfair_lock_unlock(&g_rmu);
     if (ns > 1) qsort(ser, ns, sizeof *ser, sp_cmp);
     for (size_t i = 0; i < ns; i++) if (!i || ser[i] != ser[i - 1]) own_note(ser[i]);
+    g_sp_notes_sw = sw_snap;
 }
 static int *g_treg_transient; static size_t g_ntreg_transient, g_treg_transient_cap;
 static uint64_t g_treg_trans_gen = 1;
@@ -24024,9 +24042,15 @@ static void ids_push(pool_ids *l, int id_) {   // past POOL_IDS_MAX the list is 
     if (l->n == l->cap) { l->cap = l->cap ? l->cap * 2 : 16; l->v = realloc_or_die(l->v, (size_t)l->cap * sizeof *l->v, "the pool tables' ID lists"); }
     l->v[l->n++] = id_;
 }
-// A list being made: each ID once (a stamp per ID, one stamp table per kind of list: [0] dead, [1] trans, [2] pkg, [3] spkg)
-static struct { uint32_t *stamp; int cap; uint32_t cur; } g_pids[4];
+// A list being made: each ID once (a stamp per ID, one stamp table per kind of list: [0] dead, [1] trans, [2] pkg, [3] spkg, [4] spkg_fb)
+static struct { uint32_t *stamp; int cap; uint32_t cur; } g_pids[5];
 static void ids_begin(int k) { if (!++g_pids[k].cur) { if (g_pids[k].stamp) memset(g_pids[k].stamp, 0, (size_t)g_pids[k].cap * sizeof *g_pids[k].stamp); g_pids[k].cur = 1; } }
+static void ids_mark(int k, int id_) {
+    if (id_ < 0) return;
+    if (id_ >= g_pids[k].cap) { int c = id_ + 4096; g_pids[k].stamp = realloc_or_die(g_pids[k].stamp, (size_t)c * sizeof *g_pids[k].stamp, "the pool tables' ID lists");
+        memset(g_pids[k].stamp + g_pids[k].cap, 0, (size_t)(c - g_pids[k].cap) * sizeof *g_pids[k].stamp); g_pids[k].cap = c; }
+    g_pids[k].stamp[id_] = g_pids[k].cur;
+}
 static void ids_add(int k, pool_ids *l, int id_) {
     if (l->n < 0 || id_ < 0) return;
     if (id_ >= g_pids[k].cap) { int c = id_ + 4096; g_pids[k].stamp = realloc_or_die(g_pids[k].stamp, (size_t)c * sizeof *g_pids[k].stamp, "the pool tables' ID lists");
@@ -25315,12 +25339,19 @@ static id<MTLTexture> img_binding(int tid, const nvn_rbind *b, uint64_t *rid, in
 #define IMG_POOLS 16
 typedef struct {
     int dtt, dpf, rw, atom, base, capacity;
-    uint64_t rg, sg, sub, trans_gen, sync_sub, dirty, vgen, sw;
+    uint64_t rg, sg, sub, trans_gen, sync_sub, dirty, vgen, sw, sp_over;
     id<MTLBuffer> buf;
     uint64_t gpu;
-    pool_ids dead, trans, pkg, spkg;
+    pool_ids dead, trans, pkg, spkg, spkg_fb;
 } img_pool;
 static img_pool g_ipool[IMG_POOLS]; static int g_ipool_next;
+static inline int img_spkg_covered(const img_pool *table, uint64_t vg, uint64_t sw) {
+    return table && table->sp_over == g_sp_notes_over &&
+           vg == g_sp_noted && sw == g_sp_notes_sw &&
+           atomic_load_explicit(&g_prun_gen, memory_order_acquire) == g_prun_noted &&
+           nvn_sparse_shadow_gen() == g_sp_sh_noted &&
+           nvn_dirty_sparse_log_now() == g_sp_dlog_noted;
+}
 static size_t img_pool_table_bytes(void) {
     size_t used = 0;
     for (int k = 0; k < IMG_POOLS; k++) if (g_ipool[k].buf) used += g_ipool[k].buf.length;
@@ -25476,7 +25507,7 @@ static void img_pool_explicit_ids(void) {   // caller holds g_rmu; maintains com
 }
 // One element of an image pool table: a view matching the shader's declared Metal type and pixel class (and writable when b->rw), or 0 (write sink) without logging mismatches
 // or triggering format-view upgrades on unrelated textures. Uses vc_get/vc_put directly so simultaneous image pools of different types or classes do not clobber r->im. Caller holds g_rmu.
-enum { IMG_POOL_TRANSIENT = 1, IMG_POOL_PKG = 2, IMG_POOL_RETIRED = 4, IMG_POOL_SPARSE = 8 };
+enum { IMG_POOL_TRANSIENT = 1, IMG_POOL_PKG = 2, IMG_POOL_RETIRED = 4, IMG_POOL_SPARSE = 8, IMG_POOL_SPARSE_FB = 16 };
 static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *lead, int *flags, int *dead) {
     if (tid < 0 || tid >= g_ntreg) return 0;
     treg_t *r = &g_treg[tid];
@@ -25489,7 +25520,7 @@ static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *l
     void *tv = NULL; uint64_t tr = tex_fast_rid_meta(tid, &tv, &type, &format);
     id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
     if (!t || !tr) {
-        if (!r->view) *flags |= (r->t.pool && nvn_sparse_pool(r->t.pool)) ? IMG_POOL_SPARSE : IMG_POOL_PKG;
+        if (!r->view) *flags |= (r->t.pool && nvn_sparse_pool(r->t.pool)) ? IMG_POOL_SPARSE_FB : IMG_POOL_PKG;
         return 0;
     }
     if (!treg_fam_pool_ok(tid, t, r->t.serial)) return 0;
@@ -25543,7 +25574,13 @@ static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *l
     if (__builtin_expect(g_res_check_on, 0)) res_check(t, "img_pool_gpu", tid);
     if (r->view_pkg) {
         if (treg_sampled_pkg(r)) treg_sampled_pkg_add(tid);   // tracked per-page by treg_sampled_pkg_notes -> g_ser_gen, as in pool_entry
-        else if (r->t.pool && nvn_sparse_pool(r->t.pool)) *flags |= IMG_POOL_SPARSE;
+        else if (r->t.pool && nvn_sparse_pool(r->t.pool)) {
+            id h = r->t.serial ? (__bridge id)own_peek_ref(r->t.serial) : nil;
+            NvPkg *pk = [h isKindOfClass:[NvPkg class]] ? (NvPkg *)h : nil;
+            int sp_sel_ok = r->sp && r->view && r->t.serial && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER &&
+                            pk && (pk->ps || !pk->sp_untracked);
+            *flags |= sp_sel_ok ? IMG_POOL_SPARSE : IMG_POOL_SPARSE_FB;
+        }
         else *flags |= IMG_POOL_PKG;
     }
     if (r->retired && r->view) *flags |= r->transient_sub == g_sub_serial ? IMG_POOL_TRANSIENT : IMG_POOL_RETIRED;
@@ -25559,9 +25596,16 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         g_ipool[i].rw == b->rw && g_ipool[i].atom == b->atom && g_ipool[i].base == base) {
         table = &g_ipool[i];
         int pkg_chg = (table->pkg.n != 0) && (table->dirty != dg);
-        int spkg_chg = (table->spkg.n != 0) && (table->vgen != vg || table->sw != sw);
+        int spkg_raw = (table->vgen != vg || table->sw != sw);
+        int spkg_cov = spkg_raw && img_spkg_covered(table, vg, sw);
+        int spkg_chg = spkg_raw && (table->spkg.n < 0 || (table->spkg.n > 0 && !spkg_cov));
+        int spkg_fb_chg = spkg_raw && (table->spkg_fb.n != 0);
         int stale_ = (table->sub && table->sub != g_sub_serial) || (table->trans_gen && table->trans_gen != g_treg_trans_gen);
-        if (table->rg >= need_rg && table->sg == sg && !stale_ && !pkg_chg && !spkg_chg) {
+        if (table->rg >= need_rg && table->sg == sg && !stale_ && !pkg_chg && !spkg_chg && !spkg_fb_chg) {
+            if (spkg_raw && table->spkg.n > 0) {
+                g_stat_ipool_spkg_sel_skip++;
+                table->vgen = vg; table->sw = sw; table->sp_over = g_sp_notes_over;
+            }
             table->sync_sub = g_sub_serial;
             *out = table->buf;
             return table->gpu;
@@ -25576,7 +25620,10 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
     int trans_reset = table && table->trans_gen && table->trans_gen != g_treg_trans_gen;
     int stale = sub_stale || trans_reset;
     int pkg_chg = table && (table->pkg.n != 0) && (table->dirty != dg);
-    int spkg_chg = table && (table->spkg.n != 0) && (table->vgen != vg || table->sw != sw);
+    int spkg_raw = table && (table->vgen != vg || table->sw != sw);
+    int spkg_cov = spkg_raw && img_spkg_covered(table, vg, sw);
+    int spkg_chg = spkg_raw && (table->spkg.n < 0 || (table->spkg.n > 0 && !spkg_cov));
+    int spkg_fb_chg = spkg_raw && (table->spkg_fb.n != 0);
     // Incremental update: inspect only IDs touched by registrations, storage notes, memory pool changes (dead), submission retirement (trans),
     // or guest writes/sparse remaps (pkg / spkg), keeping the existing table buffer and g_psnap_gen when no entry changed (mirrors pool_walk).
     if (table && table->buf && !trans_reset && table->capacity == capacity && *(const uint32_t *)table->buf.contents == (uint32_t)n) do {
@@ -25611,6 +25658,10 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
             if (table->spkg.n < 0) break;
             for (int k = 0; k < table->spkg.n; k++) IPOOL_ID(table->spkg.v[k]);
         }
+        if (known && (spkg_fb_chg || pools)) {
+            if (table->spkg_fb.n < 0) break;
+            for (int k = 0; k < table->spkg_fb.n; k++) IPOOL_ID(table->spkg_fb.v[k]);
+        }
         #undef IPOOL_ID
         if (!known || nid >= POOL_IDS_MAX) break;
         const uint8_t *old_c = (const uint8_t *)table->buf.contents;
@@ -25620,7 +25671,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         int tk = POOL_SNAPS + (int)(table - g_ipool);
         uint64_t lpos = 0;
         id<MTLBuffer> buf = nil; uint64_t *be = NULL; uint32_t *bleads = NULL; int alloc_failed = 0;
-        pool_ids nd = {0}, nt = {0}, np = {0}, ns = {0}; ids_begin(2); ids_begin(3);
+        pool_ids nd = {0}, nt = {0}, np = {0}, ns = {0}, nsfb = {0}; ids_begin(2); ids_begin(3); ids_begin(4);
         int dead_kept = !pools, trans_kept = !sub_stale && table->trans.n == 0;
         if (!dead_kept) ids_begin(0);
         if (!trans_kept) {
@@ -25631,7 +25682,6 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
             }
         }
         if (!pkg_chg && !pools) ids_keep(2, &np, &table->pkg);
-        if (!spkg_chg && !pools) ids_keep(3, &ns, &table->spkg);
         int has_ret_trans = table->trans_gen != 0;
         g_pool_walk = 1; g_ipool_rw_walk = b->rw || b->atom;
         for (size_t k = 0; k < nid; k++) {
@@ -25650,6 +25700,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
             if (flags & (IMG_POOL_TRANSIENT | IMG_POOL_RETIRED)) has_ret_trans = 1;
             if (flags & IMG_POOL_PKG) ids_add(2, &np, id_);
             if (flags & IMG_POOL_SPARSE) ids_add(3, &ns, id_);
+            if (flags & IMG_POOL_SPARSE_FB) ids_add(4, &nsfb, id_);
             int chg = nv != (be ? be[i] : old_e[i]) || (metadata && nl != (bleads ? bleads[i] : old_leads[i]));
             // A retired transient view re-resolved for a new submission must not alias the previous submission's table buffer.
             if (!chg && !(sub_stale && (flags & IMG_POOL_TRANSIENT))) continue;
@@ -25666,22 +25717,30 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
             plog_add_lead_k(tk, (uint32_t)i, nv, nl);
         }
         g_pool_walk = 0; g_ipool_rw_walk = 0;
-        if (alloc_failed) { free(nd.v); free(nt.v); free(np.v); free(ns.v); break; }
+        if (alloc_failed) { free(nd.v); free(nt.v); free(np.v); free(ns.v); free(nsfb.v); break; }
+        for (size_t k = 0; k < nid; k++) { int id_ = ids[k], i = id_ - base; if (i >= 0 && i < n) { ids_mark(3, id_); ids_mark(4, id_); } }
+        if (!spkg_chg && !pools) ids_keep(3, &ns, &table->spkg);
+        if (!spkg_fb_chg && !pools) ids_keep(4, &nsfb, &table->spkg_fb);
+        if (spkg_raw && table->spkg.n > 0) {
+            if (!spkg_chg && !pools) g_stat_ipool_spkg_sel_skip++;
+            else if (spkg_chg) g_stat_ipool_spkg_fallback++;
+        }
         if (!dead_kept) { free(table->dead.v); table->dead = nd; }
         if (!trans_kept) { free(table->trans.v); table->trans = nt; }
-        free(table->pkg.v); free(table->spkg.v);
-        table->rg = rg; table->sg = sg; table->sub = table->trans.n ? g_sub_serial : 0; table->trans_gen = has_ret_trans ? g_treg_trans_gen : 0; table->sync_sub = g_sub_serial; table->dirty = dg; table->vgen = vg; table->sw = sw;
-        table->pkg = np; table->spkg = ns;
+        free(table->pkg.v); free(table->spkg.v); free(table->spkg_fb.v);
+        table->rg = rg; table->sg = sg; table->sub = table->trans.n ? g_sub_serial : 0; table->trans_gen = has_ret_trans ? g_treg_trans_gen : 0; table->sync_sub = g_sub_serial; table->dirty = dg; table->vgen = vg; table->sw = sw; table->sp_over = g_sp_notes_over;
+        table->pkg = np; table->spkg = ns; table->spkg_fb = nsfb;
         if (!buf) { g_stat_ipool_kept++; *out = table->buf; return table->gpu; }
         pool_table_give(table->buf, tk, lpos);
         table->buf = buf; table->gpu = buf.gpuAddress;
         g_psnap_gen++; g_stat_ipool_patched++;
         *out = buf; return table->gpu;
     } while (0);
+    if (spkg_chg) g_stat_ipool_spkg_fallback++;
     id<MTLBuffer> buf = pool_table_take(bytes);
     if (!buf) {
         RED_ONCE(187, "no memory for an image pool table of %d IDs at base %d: keeping a resident table or the write sink", n, base);
-        if (table && table->buf && !stale && (table->sync_sub == g_sub_serial || (table->rg == rg && table->sg == sg && !pkg_chg && !spkg_chg))) { *out = table->buf; return table->gpu; }
+        if (table && table->buf && !stale && (table->sync_sub == g_sub_serial || (table->rg == rg && table->sg == sg && !pkg_chg && !spkg_chg && !spkg_fb_chg))) { *out = table->buf; return table->gpu; }
         return pool_fallback_table(0, 1, b->dtt, b->dpf, b->atom, out);
     }
     uint8_t *c = buf.contents;
@@ -25696,7 +25755,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
     id<MTLTexture> sink = b->atom ? dummy_img_atomic(b->dtt, b->dpf, b->atom == 2) : dummy_img(b->dtt, b->dpf);
     uint64_t dummy = sink.gpuResourceID._impl;
     for (int i = 0; i <= n; i++) e[i] = dummy;
-    pool_ids nd = {0}, nt = {0}, np = {0}, ns = {0}; ids_begin(0); ids_begin(1); ids_begin(2); ids_begin(3);
+    pool_ids nd = {0}, nt = {0}, np = {0}, ns = {0}, nsfb = {0}; ids_begin(0); ids_begin(1); ids_begin(2); ids_begin(3); ids_begin(4);
     int real = 0, has_ret_trans = 0;
     g_pool_walk = 1; g_ipool_rw_walk = b->rw || b->atom;
     for (int k = 0; k < g_ipool_nids; k++) {
@@ -25711,15 +25770,16 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         if (flags & (IMG_POOL_TRANSIENT | IMG_POOL_RETIRED)) has_ret_trans = 1;
         if (flags & IMG_POOL_PKG) ids_add(2, &np, id_);
         if (flags & IMG_POOL_SPARSE) ids_add(3, &ns, id_);
+        if (flags & IMG_POOL_SPARSE_FB) ids_add(4, &nsfb, id_);
         real += found;
     }
     g_pool_walk = 0; g_ipool_rw_walk = 0;
     if (!table) table = &g_ipool[g_ipool_next++ % IMG_POOLS];
     pool_table_give(table->buf, -1, 0);
-    free(table->dead.v); free(table->trans.v); free(table->pkg.v); free(table->spkg.v);
+    free(table->dead.v); free(table->trans.v); free(table->pkg.v); free(table->spkg.v); free(table->spkg_fb.v);
     plog_build_k(POOL_SNAPS + (int)(table - g_ipool), n, metadata != 0);
     *table = (img_pool){.dtt=b->dtt, .dpf=b->dpf, .rw=b->rw, .atom=b->atom, .base=base, .capacity=capacity,
-        .rg=rg, .sg=sg, .sub=nt.n ? g_sub_serial : 0, .trans_gen=has_ret_trans ? g_treg_trans_gen : 0, .sync_sub=g_sub_serial, .dirty=dg, .vgen=vg, .sw=sw, .buf=buf, .gpu=buf.gpuAddress, .dead=nd, .trans=nt, .pkg=np, .spkg=ns};
+        .rg=rg, .sg=sg, .sub=nt.n ? g_sub_serial : 0, .trans_gen=has_ret_trans ? g_treg_trans_gen : 0, .sync_sub=g_sub_serial, .dirty=dg, .vgen=vg, .sw=sw, .sp_over=g_sp_notes_over, .buf=buf, .gpu=buf.gpuAddress, .dead=nd, .trans=nt, .pkg=np, .spkg=ns, .spkg_fb=nsfb};
     g_psnap_gen++; g_stat_ipool_builds++;
     static int logged; if (logged++ < 8) MLOG("image pool (Metal type %d, class %d, %s): %d IDs, %d candidates, %d viewed for the shader", b->dtt, b->dpf, b->atom ? "atomic" : b->rw ? "rw" : "ro", n, g_ipool_nids, real);
     *out = buf; return table->gpu;

@@ -566,6 +566,194 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&stx); h_nvnTextureFinalize(&ptx);
     }
 
+    // Selective sparse img_pool invalidation & clean nvn_sparse_since reuse (T-443):
+    // 1) Unrelated sparse map / physical write skips blanket table->spkg sweep and reuses clean nvn_sparse_since proof.
+    // 2) Overlapping sparse map / physical write invalidates via treg_sparse_notes -> own_note and updates GPU readback.
+    // 3) Mid-submission remap (post-treg_sparse_notes) and note overflow trigger the broad table->spkg fallback.
+    // 4) sp_untracked sparse package stays in table->spkg_fb and still takes the slow path.
+    {
+        const uint32_t C1 = 0xff123456, C2 = 0xff234567, C3 = 0xff345678, C4 = 0xff456789, C5 = 0xff56789a, C6 = 0xff6789ab, C7 = 0xff789abc, C8 = 0xff89abcd;
+        const uint64_t iv1 = 0x700000, iv2 = 0x720000, iv_other = 0x740000;
+        const uint64_t ip1 = 0xd0000, ip2 = 0xd4000, ip3 = 0xd8000, ip4 = 0xdc000, ip_other = 0xe0000;
+        dm_guest_write_prepare(mem + ip1, 0x10000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) {
+            ((uint32_t *)(mem + ip1))[i] = C1;
+            ((uint32_t *)(mem + ip2))[i] = C2;
+            ((uint32_t *)(mem + ip3))[i] = C4;
+            ((uint32_t *)(mem + ip4))[i] = C7;
+            ((uint32_t *)(mem + ip_other))[i] = C1;
+        }
+        CHECK(map(&virt, &phys, iv1, ip1, 0x4000), "img_pool sparse tex 1 mapped");
+        CHECK(map(&virt, &phys, iv2, ip2, 0x4000), "img_pool sparse tex 2 mapped");
+        NVNtexture itx1, itx2;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, iv1);
+        CHECK(h_nvnTextureInitialize(&itx1, &tb), "img_pool sparse tex 1 initialized");
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, iv2);
+        CHECK(h_nvnTextureInitialize(&itx2, &tb), "img_pool sparse tex 2 initialized");
+        mtl_tex_cpu_written((const tex_t *)&itx1);
+        mtl_tex_cpu_written((const tex_t *)&itx2);
+        mtl_reg_image(12, (const tex_t *)&itx1, NULL);
+        mtl_reg_image(13, (const tex_t *)&itx2, NULL);
+        next_sub();
+
+        nvn_rbind ib = {.kind = NVN_RB_IMGP, .rw = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+        __unsafe_unretained id<MTLBuffer> itab = nil;
+        os_unfair_lock_lock(&g_rmu);
+        uint64_t igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(igpu != 0 && itab != nil, "sparse img_pool table built");
+        CHECK(gpu_read_at(igpu, 12) == C1 && gpu_read_at(igpu, 13) == C2, "sparse img_pool reads initial textures");
+
+        // 1a) Unrelated sparse map: selective skip fires (no fallback), table buffer and pixels unchanged.
+        id<MTLBuffer> prev_buf = itab;
+        uint64_t skip0 = g_stat_ipool_spkg_sel_skip, fb0 = g_stat_ipool_spkg_fallback;
+        CHECK(map(&virt, &phys, iv_other, ip_other, 0x1000), "unrelated sparse map");
+        next_sub();
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0 && itab == prev_buf,
+              "unrelated sparse map skips blanket table->spkg sweep");
+        CHECK(gpu_read_at(igpu, 12) == C1, "live sparse image untouched after unrelated map");
+
+        // 1b) Unrelated physical write (to itx2, not itx1): treg_sparse_notes reuses clean nvn_sparse_since on itx1,
+        // updates itx1's vseen/wseen without advancing stamp, and patches only itx2 via own_note (no blanket spkg sweep).
+        id h1 = tex_get(((const tex_t *)&itx1)->serial);
+        NvPkg *pk1 = [h1 isKindOfClass:[NvPkg class]] ? (NvPkg *)h1 : nil;
+        CHECK(pk1 != nil && pk1->sparse && !pk1->sp_untracked, "itx1 backed by tracked ordinary sparse NvPkg");
+        uint64_t stamp0 = pk1 ? pk1->stamp : 0;
+        uint64_t reuse0 = g_stat_sparse_clean_reuse;
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        dm_guest_write_prepare(mem + ip2, 0x1000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + ip2))[i] = C3;
+        next_sub();
+        CHECK(g_stat_sparse_clean_reuse > reuse0, "treg_sparse_notes records clean nvn_sparse_since reuse");
+        CHECK(pk1 && pk1->stamp == stamp0 && pk1->vseen == nvn_sparse_gen() && pk1->wseen == nvn_dirty_sparse_writes(),
+              "clean reuse updates pk->vseen/wseen without advancing pk->stamp");
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0,
+              "unrelated sparse physical write avoids blanket table->spkg sweep");
+        CHECK(gpu_read_at(igpu, 12) == C1 && gpu_read_at(igpu, 13) == C3,
+              "selective patch keeps unaffected image C1 and updates written image to C3");
+
+        // 2a) Overlapping sparse map on live img_pool texture: invalidates via own_note and reads updated pixels.
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        CHECK(map(&virt, &phys, iv1, ip3, 0x1000), "overlapping remap on itx1");
+        next_sub();
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0,
+              "overlapping sparse map patches selectively via own_note");
+        CHECK(gpu_read_at(igpu, 12) == C4, "overlapping sparse map updates live img_pool pixel to C4");
+
+        // 2b) Overlapping physical write on live img_pool texture: invalidates via own_note and reads updated pixels.
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        dm_guest_write_prepare(mem + ip3, 0x1000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + ip3))[i] = C5;
+        next_sub();
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0,
+              "overlapping sparse write patches selectively via own_note");
+        CHECK(gpu_read_at(igpu, 12) == C5, "overlapping sparse physical write updates live img_pool pixel to C5");
+
+        // 3a) Mid-submission physical write (after treg_sparse_notes ran): triggers broad table->spkg fallback and updates pixels in-submission.
+        next_sub();   // fresh submission so pk1 is not already sparse_checked in this submission
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        dm_guest_write_prepare(mem + ip3, 0x1000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + ip3))[i] = C6;
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_fallback == fb0 + 1 && g_stat_ipool_spkg_sel_skip == skip0,
+              "mid-submission sparse write triggers broad table->spkg fallback");
+        CHECK(gpu_read_at(igpu, 12) == C6, "mid-submission write fallback renders updated pixel C6");
+
+        // 3b) Mid-submission remap (after treg_sparse_notes ran): triggers broad table->spkg fallback and renders updated pixel C7.
+        next_sub();
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        CHECK(map(&virt, &phys, iv1, ip4, 0x1000), "mid-submission remap after treg_sparse_notes");
+        nvn_dirty_touch();   // ensure treg_view_fresh enters tex_by_id -> tex_mtl_resolve during fallback walk
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_fallback == fb0 + 1 && g_stat_ipool_spkg_sel_skip == skip0,
+              "mid-submission remap triggers broad table->spkg fallback");
+        CHECK(gpu_read_at(igpu, 12) == C7, "mid-submission remap fallback renders updated pixel C7");
+
+        // 3c) P1 regression: physical dirty-page log entry drained while pk->wseen == chk_sw (simulating watch_signal
+        // publishing sp_dlog before incrementing g_sparse_writes) must still run nvn_sparse_since and emit own_note.
+        pk1 = (NvPkg *)tex_get(((const tex_t *)&itx1)->serial);
+        CHECK(pk1 != nil, "itx1 NvPkg live before P1 concurrent-write regression");
+        if (pk1) {
+            uint64_t sg_before = atomic_load(&g_ser_gen);
+            dm_guest_write_prepare(mem + ip4, 0x1000);
+            for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + ip4))[i] = C8;
+            pk1->wseen = nvn_dirty_sparse_writes();
+            pk1->vseen = nvn_sparse_gen();
+            next_sub();
+            CHECK(atomic_load(&g_ser_gen) > sg_before, "treg_sparse_notes still emits own_note when dirty log arrives with pk->wseen == chk_sw");
+            os_unfair_lock_lock(&g_rmu);
+            igpu = img_pool_gpu(&ib, 0, &itab);
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK(gpu_read_at(igpu, 12) == C8, "P1 concurrent-write regression renders updated pixel C8");
+        }
+
+        // 3d) Note overflow epoch bump triggers broad table->spkg fallback even when cursors match.
+        CHECK(map(&virt, &phys, iv_other, ip_other, 0x1000), "map before simulated note overflow");
+        next_sub();
+        g_sp_notes_over++;
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_fallback == fb0 + 1 && g_stat_ipool_spkg_sel_skip == skip0,
+              "sparse note overflow triggers broad table->spkg fallback");
+
+        // 4) sp_untracked sparse package moves cleanly from table->spkg to table->spkg_fb (no obsolete membership)
+        // and still takes the slow path while tracked itx2 stays skipped.
+        pk1 = (NvPkg *)tex_get(((const tex_t *)&itx1)->serial);
+        NvPkg *pk2 = (NvPkg *)tex_get(((const tex_t *)&itx2)->serial);
+        CHECK(pk1 != nil && pk2 != nil, "itx1 and itx2 NvPkg live before sp_untracked check");
+        if (pk1 && pk2) {
+            pk1->sp_untracked = 1;
+            own_note(((const tex_t *)&itx1)->serial);
+            os_unfair_lock_lock(&g_rmu);
+            igpu = img_pool_gpu(&ib, 0, &itab);
+            int in_spkg = 0, in_spkg_fb = 0;
+            for (int t = 0; t < IMG_POOLS; t++) if (g_ipool[t].buf == itab) {
+                for (int k = 0; k < g_ipool[t].spkg.n; k++) if (g_ipool[t].spkg.v[k] == 12) in_spkg = 1;
+                for (int k = 0; k < g_ipool[t].spkg_fb.n; k++) if (g_ipool[t].spkg_fb.v[k] == 12) in_spkg_fb = 1;
+            }
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK(!in_spkg && in_spkg_fb, "incremental reclassification removes ID 12 from table->spkg and moves it to table->spkg_fb");
+            next_sub();   // fresh submission so neither pk1 nor pk2 is sparse_checked yet
+            CHECK(pk1->sub != g_sub_serial && pk2->sub != g_sub_serial, "fresh submission before sp_untracked check");
+            CHECK(map(&virt, &phys, iv_other, ip_other, 0x1000), "unrelated map while sp_untracked is present");
+            nvn_dirty_touch();   // unrelated non-sparse write invalidates treg_view_fresh for sparse entries
+            next_sub();
+            skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+            os_unfair_lock_lock(&g_rmu);
+            igpu = img_pool_gpu(&ib, 0, &itab);
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK(pk1->sub == g_sub_serial, "sp_untracked sparse package still takes slow validation path via table->spkg_fb");
+            CHECK(pk2->sub != g_sub_serial && g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0,
+                  "tracked sparse sibling stays skipped even while sp_untracked entry uses table->spkg_fb");
+        }
+
+        mtl_reg_tex(12, NULL, NULL); mtl_reg_tex(13, NULL, NULL);
+        h_nvnTextureFinalize(&itx1); h_nvnTextureFinalize(&itx2);
+    }
+
     h_nvnTextureFinalize(&tx);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     mtl_sub_commit(); mtl_drain(); free(mem);

@@ -26543,6 +26543,7 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
     uint64_t heap_base = 0; size_t heap_size = 0;
     if (!dm_guest_heap_uma_claim(&heap_base, &heap_size) || !heap_base || !heap_size) {
         if (g_gmem_heap_buf) {
+            // Leave g_heap_uma_min pinned while in-flight CBs hold the deferred-released g_gmem_heap_buf.
             defer_obj_release(g_gmem_heap_buf);
             g_gmem_heap_buf = nil;
             g_gmem_heap_base = g_gmem_heap_end = g_gmem_heap_delta = 0;
@@ -26575,6 +26576,7 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
             snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "%s", span.fail_reason ? span.fail_reason : "span_err");
         }
         if (g_gmem_heap_buf) {
+            // Leave g_heap_uma_min pinned while in-flight CBs hold the deferred-released g_gmem_heap_buf.
             defer_obj_release(g_gmem_heap_buf);
             g_gmem_heap_buf = nil;
             g_gmem_heap_base = g_gmem_heap_end = g_gmem_heap_delta = 0;
@@ -26597,6 +26599,7 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
                  (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(budget_bytes >> 20),
                  (unsigned long long)(ws_bytes >> 20));
         if (g_gmem_heap_buf) {
+            // Leave g_heap_uma_min pinned while in-flight CBs hold the deferred-released g_gmem_heap_buf.
             defer_obj_release(g_gmem_heap_buf);
             g_gmem_heap_buf = nil;
             g_gmem_heap_base = g_gmem_heap_end = g_gmem_heap_delta = 0;
@@ -26637,6 +26640,7 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
     if (!rw_ok || !hb || hb.length != span.wrap_size || (uintptr_t)hb.contents != span.wrap_lo || !hb.gpuAddress) {
         if (rw_ok) snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "nocopy_rejected_wrap_%lluMiB", (unsigned long long)(span.wrap_size >> 20));
         if (g_gmem_heap_buf) {
+            // Leave g_heap_uma_min pinned while in-flight CBs hold the deferred-released g_gmem_heap_buf.
             defer_obj_release(g_gmem_heap_buf);
             g_gmem_heap_buf = nil;
             g_gmem_heap_base = g_gmem_heap_end = g_gmem_heap_delta = 0;
@@ -26853,7 +26857,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     int m1_no_log = m1_is_heap || (v2_plan.m1_valid && v2_plan.m1_map_idx == 0);
     atomic_store_explicit(&g_gmem_m1_is_heap, m1_no_log, memory_order_release);
     atomic_store_explicit(&g_gmem_m1_valid, v2_plan.m1_valid, memory_order_release);
-    { static int said, prev_m1 = -1; if (!said++ || v2_plan.m1_valid != prev_m1) { prev_m1 = v2_plan.m1_valid; MLOG("raw global memory: pool table of %d ranges (%zu KB radix, %zu KB unified L1/L2, m1=%d%s, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (rlen * sizeof(uint32_t)) >> 10, v2_tail_bytes >> 10, v2_plan.m1_valid, m1_is_heap ? " g_heap" : (!v2_plan.m1_valid && gmem_v2_wants_m1_cfg() && g_gmem_heap_fail[0] ? g_gmem_heap_fail : ""), (unsigned long long)gen); } }
+    { static int said, prev_m1 = -1; if (!said++ || v2_plan.m1_valid != prev_m1) { prev_m1 = v2_plan.m1_valid; const char *m1_note = m1_is_heap ? "g_heap" : (!v2_plan.m1_valid && gmem_v2_wants_m1_cfg() && g_gmem_heap_fail[0] ? g_gmem_heap_fail : ""); MLOG("raw global memory: pool table of %d ranges (%zu KB radix, %zu KB unified L1/L2, m1=%d%s%s, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (rlen * sizeof(uint32_t)) >> 10, v2_tail_bytes >> 10, v2_plan.m1_valid, m1_note[0] ? " " : "", m1_note, (unsigned long long)gen); } }
     return b;
 }
 // Argument encoding reuses the current table when one exists; gmem_slot_note records the slot (and write log) and gmem_commit_patch rebuilds once at cb_seal before commit.

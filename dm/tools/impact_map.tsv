@@ -118,9 +118,9 @@ dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:image_atomic*	surface instruc
 dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:texture_write	surface instructions: image loads, stores and atomics
 dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:binding:img	surface instructions: image loads, stores and atomics
 dm/third_party/ryujinx/*/BindlessElimination.cs	shader:note:texture handle*	bindless texture handles
-dm/third_party/ryujinx/*/GlobalToStorage.cs	shader:binding:sbuf*	global-memory to storage-buffer lowering
-dm/third_party/ryujinx/*/GlobalToStorage.cs	shader:binding:ubo_ptr	global-memory to storage-buffer lowering
-dm/third_party/ryujinx/*/GlobalToStorage.cs	shader:binding:gmem_map	raw global-memory fallback lowering
+dm/third_party/ryujinx/*/GlobalToStorage*.cs	shader:binding:sbuf*	global-memory to storage-buffer lowering
+dm/third_party/ryujinx/*/GlobalToStorage*.cs	shader:binding:ubo_ptr	global-memory to storage-buffer lowering
+dm/third_party/ryujinx/*/GlobalToStorage*.cs	shader:binding:gmem_map	raw global-memory fallback lowering
 dm/third_party/ryujinx/*/Utils.cs	shader:binding:sbuf*	shared SSA optimizer queries (GlobalToStorage, BindlessElimination, BindlessToArray)
 dm/third_party/ryujinx/*/Utils.cs	shader:binding:ubo_ptr	shared SSA optimizer queries (GlobalToStorage, BindlessElimination, BindlessToArray)
 dm/third_party/ryujinx/*/Utils.cs	shader:binding:gmem_map	shared SSA optimizer queries (GlobalToStorage, BindlessElimination, BindlessToArray)

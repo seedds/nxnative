@@ -119,6 +119,15 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 - **Check:** `t_pause` exit_and_close_during_pause: a pause waits on a thread in host code, its handle is closed and it exits. Before, ASan found the use-after-free; after, the pause returns and the object is freed.
 - **Found on:** a code audit, with host unit tests; no game failure is known.
 
+### A thread dump did not say which threads are paused
+
+- **Symptom:** a Unity / IL2CPP game hangs after its collector stopped the world. The state dump shows every guest thread waiting, and `SetThreadActivity` logs only its first four calls, so nothing tells whether a paused thread was never resumed.
+- **Cause:** `svc_thread_dump` printed what each thread waits on, but not its `SetThreadActivity` state. A thread paused inside a wait looks like one that only waits.
+- **Fix:** a diagnostic (`hle_thread.c`, `pause_state`). The dump's line of a thread that was ever paused says `PAUSED`, `PAUSE REQUESTED, not stopped yet`, `not paused` or `exited while paused`, with how often it was paused and resumed and the handle of the last thread to pause it. A line without this text is a thread that was never paused.
+- **Check:** `t_pause` (`dump_names_pause_state`) reads the dump before a pause, while a pause waits for a thread in host code, with the thread stopped, after the resume, after a resume that is refused, and after the thread exits during a pause.
+- **Found on:** [Langrisser I & II](../../dm/games/0100BAB00E8C0000/README.md#found-on-this-game) (`0100BAB00E8C0000`), [issue #3836](https://github.com/seedds/nxnative/issues/3836): 2 of about 9 boots hung with every thread in a wait. **Open:** the hang itself. Its stacks show no thread waiting for a resume, and reading the pause and wake code found no way to lose one, so the pauses may only be what ran last.
+- **Candidate, not checked on the game:** [Unity's stream buffer handshake](#unitys-stream-buffer-handshake-loses-a-wake-up-on-apple-cores) stops a boot in the same way, and this game is Unity 2018.1.3f1. That rule was checked on 2018.3 and 2018.4 only. The rewriter's log of `main` says whether it applies: `function patch 'Unity 2018 ThreadedStreamBuffer: …'`, then `matched at` or `skipped`. If it is skipped, this game's stream functions need reading.
+
 ### A pause before StartThread, a second pause and a resume without a pause succeeded
 
 - **Symptom:** none seen in a game. `SetThreadActivity` returned success where Horizon answers `InvalidState` (0xFA01), and a thread paused before `StartThread` ran once started while the requester believed it stopped (GitHub issue #1855).

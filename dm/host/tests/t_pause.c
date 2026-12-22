@@ -385,6 +385,53 @@ static int concurrent_activity_serialized(void) {
     return finish(&c);
 }
 
+// 8. The state dump names a paused thread, a pause that has not stopped its thread yet and a resumed one, with the counts and the requester; a thread never paused has no such text
+static void dump_has(cs_t *c, wk_t *w, const char *what, const char *want) {
+    char path[] = "/tmp/t_pause_dump.XXXXXX", name[32], *buf = calloc(1, 1 << 20); int fd = mkstemp(path), keep = dup(2);
+    if (!buf || fd < 0 || keep < 0) { perror("dump capture"); exit(2); }
+    unlink(path); fflush(stderr); dup2(fd, 2);
+    svc_thread_dump();
+    fflush(stderr); dup2(keep, 2); close(keep);
+    ssize_t n = pread(fd, buf, (1 << 20) - 1, 0); close(fd);
+    snprintf(name, sizeof name, "[dm] thread %#x ", w->t.handle);
+    char *line = n > 0 ? strstr(buf, name) : NULL, *end = line ? strchr(line, '\n') : NULL;
+    if (end) *end = 0;
+    if (!line) fail(c, "8: %s: no line of the thread in the dump", what);
+    else if (want ? !strstr(line, want) : strstr(line, "pause") || strstr(line, "PAUSE")) fail(c, "8: %s: want %s in: %s", what, want ? want : "no pause text", line);
+    free(buf);
+}
+static int dump_names_pause_state(void) {
+    cs_t c = {.name = "dump_names_pause_state"};
+    wk_t *w = worker_start(M_HOST_FIRST);
+    if (!advances(w, 2000)) fail(&c, "8: worker never ran");
+    dump_has(&c, w, "never paused", NULL);
+    req_t *q = pause_begin(w);
+    if (!WAIT_UNTIL(act_busy_of(w), 2000)) fail(&c, "8: pause never entered its wait");
+    dump_has(&c, w, "in host code", " PAUSE REQUESTED, not stopped yet (paused 1 times, resumed 0, last by 0");
+    atomic_store(&w->enter_go, 1);   // it enters an SVC and is stopped there
+    int64_t rc = -1;
+    if (!pause_end(q, 2000, &rc) || rc) fail(&c, "8: pause failed (%#llx)", (unsigned long long)rc);
+    dump_has(&c, w, "stopped", " PAUSED (paused 1 times, resumed 0, ");
+    if (activity(w, 0)) fail(&c, "8: resume failed");
+    dump_has(&c, w, "resumed", " not paused (paused 1 times, resumed 1, ");
+    if (activity(w, 0) != R_BAD_STATE) fail(&c, "8: a second resume did not fail");
+    dump_has(&c, w, "a refused resume", " not paused (paused 1 times, resumed 1, ");
+    atomic_store(&w->release, 1);
+    if (!WAIT_UNTIL(atomic_load(&w->in_spin), 2000) || !advances(w, 2000)) fail(&c, "8: worker did not run after the resume");
+    worker_end(w);
+    w = worker_start(M_HOST_EXIT);   // its handle stays open, so the dump keeps its line
+    if (!advances(w, 2000)) fail(&c, "8: exiting worker never ran");
+    q = pause_begin(w);
+    if (!WAIT_UNTIL(act_busy_of(w), 2000)) fail(&c, "8: pause of the exiting worker never entered its wait");
+    atomic_store(&w->release, 1);
+    if (!pause_end(q, 2000, &rc)) fail(&c, "8: pause did not return after its target exited");
+    dump_has(&c, w, "exited during a pause", " exited while paused (paused 1 times, resumed 0, ");
+    if (activity(w, 0) != R_BAD_STATE) fail(&c, "8: a resume of an exited thread did not fail");
+    dump_has(&c, w, "a refused resume of an exited thread", " exited while paused (paused 1 times, resumed 0, ");
+    worker_end(w);
+    return finish(&c);
+}
+
 int main(void) {
     alarm(120);   // a bug in the test must not hang the run
     setenv("DM_PREEMPT", "0", 1);
@@ -399,6 +446,7 @@ int main(void) {
     ok &= exit_and_close_during_pause();
     ok &= invalid_states();
     ok &= concurrent_activity_serialized();
+    ok &= dump_names_pause_state();
     printf("%s\n", ok ? "all pause tests passed" : "pause tests FAILED");
     return ok ? 0 : 1;
 }

@@ -96,6 +96,7 @@ typedef struct thr {
     // when stopped in guest code the signal handler saves it into ctx_*; pcv lets the requester wait for "stopped", the paused thread wait for "resume",
     // and concurrent activity/context callers wait out an in-flight pause
     _Atomic int pause_req; int paused, act_busy, act_waiters;
+    uint64_t npause, nresume; uint32_t pause_by;   // pauses requested of this thread, resumes, and the last requester's handle (for the state dump)
     uint64_t *_Atomic svc_regs; uint64_t svc_pc, svc_x18;   // svc_x18: the guest's x18 at SVC entry (its thread slot; the gate frame holds the Apple platform register)
     // SVC exit without G: bit 0 = inside an SVC, bit 1 = a pause was requested. The exit clears bit 0 with one compare-and-swap when bit 1 is clear, and takes G only otherwise;
     // the requester sets bit 1 and treats the thread as stopped only if bit 0 was set, so a thread it counts as stopped in an SVC cannot leave the SVC without G (svc_regs stays valid for GetThreadContext3)
@@ -902,6 +903,15 @@ static void thr_bt(thr_t *t) {
     }
     fprintf(stderr, "%s\n", line);
 }
+// A thread's SetThreadActivity state for the dump: "" when it was never paused. A collector that stops the world pauses most threads in turn, and only the first few calls are logged:
+// after a hang this tells a thread nobody resumed from one that waits for something else (issue #3836). A wait it is also in goes on while it is paused, and is on the same line.
+// A thread that exits while paused keeps its request, and no resume takes it back (InvalidState, as on Horizon): it is not one that was forgotten
+static const char *pause_state(const thr_t *t, char *b, size_t n) {
+    b[0] = 0;
+    if (t->npause) snprintf(b, n, " %s (paused %llu times, resumed %llu, last by %#x)", !atomic_load(&t->pause_req) ? "not paused" : t->exited ? "exited while paused" : t->paused ? "PAUSED" : "PAUSE REQUESTED, not stopped yet",
+                            (unsigned long long)t->npause, (unsigned long long)t->nresume, t->pause_by);
+    return b;
+}
 void svc_thread_dump(void) {
     static const char *kinds[] = {"running/not waiting", "mutex", "condvar", "address", "sync object"};
     int nh = 0; for (int i = 1; i < MAX_H; i++) nh += g_h[i].type != O_FREE;
@@ -925,8 +935,9 @@ void svc_thread_dump(void) {
         int have_raw = (t->wkind == 1 || t->wkind == 2 || t->wkind == 3) && t->waddr && !vm_read_overwrite(mach_task_self(), t->waddr & ~0xfull, 64, (vm_address_t)raw, &g3) && g3 == 64;
         char life[96]; uint64_t nowns = now_ns();
         if (t->exited) snprintf(life, sizeof life, " created at tick %u, exited at tick %u (%.1f s ago)", t->born_tick, t->exit_tick, (nowns - t->exit_ns) / 1e9); else if (!t->born_ns) snprintf(life, sizeof life, " present since process start"); else snprintf(life, sizeof life, " created at tick %u (%.1f s ago)", t->born_tick, (nowns - t->born_ns) / 1e9);
-        fprintf(stderr, "[dm] thread %#x '%s' priority %d core %d mask %#llx CPU %.2fs svc %llu %s%s%s waits:%s addr=%#llx%s last svc %#x lr=%s+%#llx\n", t->handle, nm, t->prio, t->core, (unsigned long long)t->mask,
-                cpu, t->nsvc, t->exited ? "exited" : "", t->started ? "" : "not started", life, kinds[t->wkind & 7], t->waddr, own, t->last_svc,
+        char act[128];
+        fprintf(stderr, "[dm] thread %#x '%s' priority %d core %d mask %#llx CPU %.2fs svc %llu %s%s%s waits:%s addr=%#llx%s%s last svc %#x lr=%s+%#llx\n", t->handle, nm, t->prio, t->core, (unsigned long long)t->mask,
+                cpu, t->nsvc, t->exited ? "exited" : "", t->started ? "" : "not started", life, kinds[t->wkind & 7], t->waddr, own, pause_state(t, act, sizeof act), t->last_svc,
                 m ? m->name : "?", m ? t->last_lr - (uint64_t)m->base : t->last_lr);
         if (have_raw) { char hx[200]; int q = 0; for (int i = 0; i < 64; i += 4) q += snprintf(hx + q, sizeof hx - q, "%08x ", *(uint32_t *)(raw + i));
                         fprintf(stderr, "[dm]   %#x waited-for object, 64 bytes from %#llx: %s\n", t->handle, t->waddr & ~0xfull, hx); }
@@ -1424,6 +1435,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
                 if (atomic_load(&t->pause_req)) r = R_BAD_STATE;
                 else {
                     atomic_store(&t->pause_req, 1); hand_signal(t);   // a paused thread holds no handoff
+                    t->npause++; t->pause_by = me->handle;
                     int st = atomic_fetch_or(&t->svc_state, 2);
                     if (st & 1) t->paused = 1;
                     t->act_busy = 1;
@@ -1439,7 +1451,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
                     if (t->act_waiters) pthread_cond_broadcast(&t->pcv);
                 }
             } else if (!atomic_load(&t->pause_req)) r = R_BAD_STATE;
-            else { atomic_store(&t->pause_req, 0); atomic_fetch_and(&t->svc_state, ~2); t->paused = 0; pthread_cond_broadcast(&t->pcv); }
+            else { atomic_store(&t->pause_req, 0); t->nresume++; atomic_fetch_and(&t->svc_state, ~2); t->paused = 0; pthread_cond_broadcast(&t->pcv); }
             thr_put(t);
         }
         g_unlock();

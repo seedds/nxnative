@@ -23,3 +23,4 @@ In Langrisser I, select **New Game** and advance through the introduction to rea
 ## Found on this game
 
 - [Unity ComputeShader objects](../../../docs/reference/shaders.md#unity-computeshader-objects) explains the missing layout. The Unity 2018.1 type tree reads all 13 stripped objects to their exact ends and recovers 38 Switch kernels, including GPU skinning in `unity default resources` and post-processing in `sharedassets0.assets`.
+- [A thread dump did not say which threads are paused](../../../docs/reference/threads.md#a-thread-dump-did-not-say-which-threads-are-paused): 2 of about 9 boots of a provisional build hung on an M2 Pro with every guest thread waiting ([issue #3836](https://github.com/seedds/nxnative/issues/3836)). Open; that entry names a candidate cause to check in this game's `main`.

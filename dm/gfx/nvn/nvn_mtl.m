@@ -30304,7 +30304,7 @@ static int cn_draw_need(const prog_t *fs_prog, uint8_t bound, uint32_t chmask, u
 // Returns bitmask of bound, non-duplicate, non-cleared colour slots that no op in this pass writes.
 static uint8_t pass_color_need_omit(uint8_t dup_omit) {
     if (!R.has_rt || R.rt.n <= 0 || !g_exec_next || g_ret_n > 8) return 0;
-    if (g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) return 0;
+    if (g_pso_lmap || g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) return 0;
     uint8_t bound = 0, need = 0;
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         if (!R.rt.color[i] || (dup_omit >> i & 1)) continue;

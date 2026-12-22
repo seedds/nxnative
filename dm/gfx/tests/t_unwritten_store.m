@@ -80,6 +80,7 @@ static result run(int mode) {
 }
 int main(int argc,char **argv) { @autoreleasepool {
     int bench=argc>1&&!strcmp(argv[1],"--bench"); if(bench) { width=1920; height=1080; repeats=32; }
+    setenv("DM_NVN_COLOR_NEED", "0", 1);   // isolate post-pass store elision on attached-but-unwritten color planes
     mtl_init();
     color.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGBA8,.width=width,.height=height,.depth=1,.levels=1,.samples=1};
     depth.d=color.d; depth.d.format=NVN_FORMAT_DEPTH32F_STENCIL8;

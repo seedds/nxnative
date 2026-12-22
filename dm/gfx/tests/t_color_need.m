@@ -6,6 +6,7 @@
 // 5. Partial MRT: slot 0 written, slot 1 unwritten -> omits slot 1 only, preserves slot 1 and writes slot 0.
 // 6. Explicit DM_NVN_COLOR_NEED=0 disables elision (keeps color0 attached).
 // 7. Explicit DM_NVN_COLOR_NEED=1 enables elision (omits color0).
+// 8. Remapped outputs (g_pso_lmap != NULL) bail out so physical slot 0 is kept and written.
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -239,6 +240,32 @@ int main(void) { @autoreleasepool {
         rp_end();
         readback_rgba(&color0, px);
         CHECK(px_eq(px, 64, 128, 191, 255), "case7: color0 pixel preserved");
+    }
+
+    // Case 8: Remapped outputs (g_pso_lmap != NULL) must NOT omit physical slot 0
+    {
+        static const uint8_t lmap[8] = {1, 255, 255, 255, 255, 255, 255, 255};
+        prog_t prog_remap = {.serial = 99606};
+        NvProg *pr = [NvProg new]; pr->sh[0] = p0->sh[0]; pr->sh[1] = [NvShader new];
+        pr->sh[1]->fn = p0->sh[1]->fn; pr->sh[1]->stage = 1; pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 2;
+        serial_put(prog_remap.serial, pr);
+        mtl_set_frame(frame++); state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed_targets();
+        S.ds = (ds_st){.dt=1, .dw=1, .df=NVN_DEPTH_FUNC_LESS};
+        S.chmask.mask &= ~0xfu;
+        g_pso_lmap = lmap; g_pso_fsfn = pr->sh[1]->fn;
+        struct { op_hdr rth; p_set_rt rt; op_hdr prh; p_bind_program pr; op_hdr dh; p_draw d; op_hdr end; } c = {0};
+        c.rth = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+        c.rt = (p_set_rt){.n=1, .depth=&depth}; c.rt.color[0] = &color0;
+        c.prh = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+        c.pr = (p_bind_program){&prog_remap, 3};
+        c.dh = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+        c.d = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3};
+        c.end = (op_hdr){OP_END, sizeof(op_hdr)};
+        mtl_exec((const uint8_t *)&c);
+        CHECK(g_pass.color_omit == 0 && g_pass.cfmt[0] != 0, "case8: g_pso_lmap keeps remapped color0");
+        rp_end();
+        readback_rgba(&color0, px);
+        CHECK(px_eq(px, 255, 0, 0, 255), "case8: remapped color0 written red");
     }
 
     printf("t_color_need: %d/%d checks passed\n", checks - failed, checks);

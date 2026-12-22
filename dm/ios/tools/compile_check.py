@@ -12,7 +12,7 @@ game = os.environ.get('GAME') or os.environ.get('DM_GAME')
 if not game: sys.exit('set GAME (or DM_GAME) to a base game title ID')
 env = dict(os.environ, GAME=game)
 subprocess.run(['make', '-s', '-C', host, 'host_headers', 'MSL_SDK=iphoneos'], check=True, env=env)
-cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos'], capture_output=True, text=True, check=True, env=env).stdout
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'CCACHE='], capture_output=True, text=True, check=True, env=env).stdout
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
 lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/', 'gen/opus/', 'gen/spirv_cross/')) for a in t))   # the host's own commands first, as gen_build.py does, so its header paths come before the libraries'
 srcs, incs, defs = [], [], []

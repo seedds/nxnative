@@ -54,7 +54,7 @@ def make_targets(d):
     return sorted({t for t in ts if not re.search(r'tsan|asan|sanitize', t)})
 
 def dry_run(d, targets, game):
-    r = subprocess.run(['make', '-n', '-B', '-k', '-w', f'GAME={game}', *targets], cwd=REPO / d, capture_output=True, text=True)
+    r = subprocess.run(['make', '-n', '-B', '-k', '-w', 'CCACHE=', f'GAME={game}', *targets], cwd=REPO / d, capture_output=True, text=True)
     dirs, out = [REPO / d], []   # make -w names the folder each recursive make enters and leaves
     for line in r.stdout.split('\n'):
         m = re.match(r"make(?:\[\d+\])?: (Entering|Leaving) directory [`']([^']+)'", line)

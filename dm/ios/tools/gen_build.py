@@ -10,7 +10,7 @@ host, gen = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 # Generate all host headers (game_profile.h, arm32_bridges_gen.h, and the host's shaders compiled for iOS under MSL_SDK=iphoneos) for real first (make -n below only prints;
 # GAME comes from the environment). The compile command is then the iOS one: its -I names the iOS shader header
 subprocess.run(['make', '-s', '-C', host, 'host_headers', 'MSL_SDK=iphoneos', f'PYTHON={sys.executable}'], stdout=sys.stderr, check=True)
-cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', f'PYTHON={sys.executable}'], capture_output=True, text=True, check=True).stdout
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'CCACHE=', f'PYTHON={sys.executable}'], capture_output=True, text=True, check=True).stdout
 # The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the libraries it depends on (libvpx, dav1d, opus, spirv-cross: their objects go to
 # gen/vpx, gen/dav1d, gen/opus and gen/spirv_cross): header paths keep this order, so the host's headers are found first
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]

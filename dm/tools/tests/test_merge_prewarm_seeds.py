@@ -729,3 +729,86 @@ class ImportSeeds(unittest.TestCase):
         self.assertIn(f'G\t{update_pair}\n', self.read_manifest())
         self.assertFalse(c_update.exists())
         self.assertFalse(c_base.exists())
+
+    def test_append_preserves_existing_gzip_prefix_and_falls_back_when_rewriting(self):
+        before = self.manifest.read_bytes()
+        c1 = self.upload(f'C\t{COMPUTE}')
+        self.run_import('--apply')
+        self.assertFalse(c1.exists())
+        after1 = self.manifest.read_bytes()
+        self.assertTrue(after1.startswith(before))
+        self.assertGreater(len(after1), len(before))
+        self.assertEqual(self.read_manifest(), self.original + f'# Inbox captures from 1.0.0.\nC\t{COMPUTE}\n')
+
+        c2 = self.upload(f'R\t{key(SECOND_VERTEX)}', version='1.0.2')
+        self.run_import('--apply')
+        self.assertFalse(c2.exists())
+        after2 = self.manifest.read_bytes()
+        self.assertTrue(after2.startswith(after1))
+        self.assertEqual(
+            self.read_manifest(),
+            self.original + f'# Inbox captures from 1.0.0.\nC\t{COMPUTE}\n'
+            + f'# Inbox captures from 1.0.2.\nR\t{key(SECOND_VERTEX)}\n',
+        )
+
+        # Missing trailing newline must rewrite so the new header starts on its own line.
+        no_nl = f'# Original header\nR\t{key(VERTEX)}'
+        no_nl_gz = gzip.compress(no_nl.encode('utf-8'), compresslevel=6, mtime=0)
+        self.manifest.write_bytes(no_nl_gz)
+        self.upload(f'C\t{COMPUTE}')
+        self.run_import('--apply')
+        self.assertFalse(self.manifest.read_bytes().startswith(no_nl_gz))
+        self.assertEqual(self.read_manifest(), no_nl + f'\n# Inbox captures from 1.0.0.\nC\t{COMPUTE}\n')
+
+        # Provisional placeholder line must still be stripped via rewrite.
+        provisional = f'# Provisional profile: empty until recorded on the Mac\nR\t{key(VERTEX)}\n'
+        prov_gz = gzip.compress(provisional.encode('utf-8'), compresslevel=6, mtime=0)
+        self.manifest.write_bytes(prov_gz)
+        self.upload(f'C\t{COMPUTE}')
+        self.run_import('--apply')
+        self.assertFalse(self.manifest.read_bytes().startswith(prov_gz))
+        self.assertEqual(self.read_manifest(), f'R\t{key(VERTEX)}\n# Inbox captures from 1.0.0.\nC\t{COMPUTE}\n')
+
+    def test_push_deltas_multiple_large_manifests_with_path_walk(self):
+        titles = [f'010000000000001{i}' for i in range(5)]
+        originals = {}
+        for idx, title in enumerate(titles):
+            profile = self.manifest.parent.with_name(title)
+            profile.mkdir()
+            (profile / 'game.tsv').write_text(f'title_id\t{title}\nname\tGame {idx}\nbuild\tv0\t1.0.0\npackage\tv0\n')
+            # High-entropy valid C rows (~100 KiB compressed per manifest -> ~500 KiB across 5 profiles).
+            rows = ['# Large seed\n']
+            for n in range(10_000):
+                h = hashlib.blake2b(f'{idx}:{n}'.encode(), digest_size=8).hexdigest()
+                rows.append(f'C\t{h}_b\n')
+            gz = gzip.compress(''.join(rows).encode('utf-8'), compresslevel=6, mtime=0)
+            (profile / 'pso_manifest.tsv.gz').write_bytes(gz)
+            originals[title] = gz
+        total_bytes = sum(len(gz) for gz in originals.values())
+        self.assertGreater(total_bytes, 300_000)
+
+        bare = self.init_origin()
+        self.git('repack', '-adb')
+        self.git('repack', '-adb', cwd=bare)
+
+        wire = self.root / 'push-wire.bin'
+        wrapper = self.root / 'receive-pack-wrap.sh'
+        wrapper.write_text(f'#!/bin/sh\ntee "{wire}" | exec git-receive-pack "$@"\n')
+        wrapper.chmod(0o755)
+        self.git('config', 'remote.origin.receivepack', str(wrapper))
+
+        captures = [self.upload(f'C\t{COMPUTE}', title=title) for title in titles]
+        self.run_import('--push')
+        for capture in captures:
+            self.assertFalse(capture.exists())
+        for title, old_gz in originals.items():
+            manifest = self.manifest.parent.with_name(title) / 'pso_manifest.tsv.gz'
+            new_gz = manifest.read_bytes()
+            self.assertTrue(new_gz.startswith(old_gz))
+            self.assertTrue(self.read_manifest(manifest).endswith(f'# Inbox captures from 1.0.0.\nC\t{COMPUTE}\n'))
+        self.assertEqual(self.git('rev-parse', 'refs/heads/main', cwd=bare), self.git('rev-parse', 'HEAD'))
+
+        help_out = subprocess.run(['git', 'pack-objects', '-h'], cwd=self.root, env=self.env,
+                                  text=True, capture_output=True).stderr
+        if '--path-walk' in help_out:
+            self.assertLess(wire.stat().st_size, total_bytes // 10)

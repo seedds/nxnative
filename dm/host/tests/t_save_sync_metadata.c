@@ -1312,7 +1312,98 @@ static void snapshot_failure_cases(const char *folder) {
           "cloud archive advances to v2 after recovery");
     rm_tree(root);
 }
+static void reset_scheduler_slots(void) {
+    for (int i = 0; i < SS_USERS; i++) {
+        atomic_store(&g_slots[i].on, 0);
+        atomic_store(&g_slots[i].offline, 0);
+        g_slots[i].want = g_slots[i].busy = g_slots[i].failed = 0;
+        g_slots[i].commits = g_slots[i].sent = g_slots[i].quiet_seen = 0;
+        g_slots[i].quiet_until = (struct timespec){0, 0};
+    }
+}
+
+static void fake_commit(int u, struct timespec at) {
+    g_slots[u].commits++;
+    g_slots[u].quiet_seen = g_slots[u].commits;
+    g_slots[u].quiet_until = ts_add_ms(at, QUIET_MS);
+}
+
+static void sender_scheduler_cases(void) {
+    const char *name = "sender scheduler";
+    struct timespec t0 = {1000, 0}, wait = {0, 0};
+    reset_scheduler_slots();
+    CHECK(sender_pick_locked(t0, 0, &wait) == -1, "scheduler: idle when no slot is active");
+
+    // 1. Single-user commit batching preserves QUIET_MS quiet period
+    atomic_store(&g_slots[0].on, 1);
+    fake_commit(0, t0);
+    CHECK(sender_pick_locked(t0, 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(t0, QUIET_MS)) == 0,
+          "scheduler: single commit waits QUIET_MS");
+    fake_commit(0, ts_add_ms(t0, 1500));
+    CHECK(sender_pick_locked(ts_add_ms(t0, 2900), 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(t0, 4500)) == 0,
+          "scheduler: second commit extends quiet window to batch");
+    CHECK(sender_pick_locked(ts_add_ms(t0, 4500), 0, &wait) == 0,
+          "scheduler: fires once QUIET_MS elapses after last commit");
+    g_slots[0].sent = g_slots[0].commits;
+    CHECK(sender_pick_locked(ts_add_ms(t0, 4500), 1, &wait) == -1,
+          "scheduler: returns idle after batched commits are sent");
+
+    // 2. Urgent request on slot 1 preempts busy slot 0 immediately even as slot 0 keeps committing
+    reset_scheduler_slots();
+    atomic_store(&g_slots[0].on, 1);
+    atomic_store(&g_slots[1].on, 1);
+    fake_commit(0, t0);
+    CHECK(sender_pick_locked(t0, 0, &wait) == -2, "scheduler: busy slot 0 enters quiet wait");
+    g_slots[1].want = 1;
+    for (int step = 1; step <= 4; step++) {
+        struct timespec now = ts_add_ms(t0, step * 500);
+        fake_commit(0, now);
+        CHECK(sender_pick_locked(now, 0, &wait) == 1,
+              "scheduler: urgent slot 1 preempts continuously committing slot 0");
+    }
+    g_slots[1].want = 0;
+
+    // 3. Idle debounced slot 1 is not starved by continuously committing slot 0
+    reset_scheduler_slots();
+    atomic_store(&g_slots[0].on, 1);
+    atomic_store(&g_slots[1].on, 1);
+    fake_commit(0, t0);
+    fake_commit(1, ts_add_ms(t0, 500));
+    fake_commit(0, ts_add_ms(t0, 1500));
+    CHECK(sender_pick_locked(ts_add_ms(t0, 1500), 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(t0, 3500)) == 0,
+          "scheduler: earliest quiet deadline tracks idle slot 1, not continually reset slot 0");
+    fake_commit(0, ts_add_ms(t0, 3400));
+    CHECK(sender_pick_locked(ts_add_ms(t0, 3500), 0, &wait) == 1,
+          "scheduler: idle slot 1 runs at its deadline while slot 0 is still active");
+    g_slots[1].sent = g_slots[1].commits;
+
+    // 4. Simultaneous urgent requests (or flush) alternate fairly via round-robin
+    reset_scheduler_slots();
+    atomic_store(&g_slots[0].on, 1);
+    atomic_store(&g_slots[1].on, 1);
+    atomic_store(&g_slots[2].on, 1);
+    g_slots[0].want = g_slots[1].want = g_slots[2].want = 1;
+    int u0 = sender_pick_locked(t0, 0, &wait);
+    int u1 = sender_pick_locked(t0, (u0 + 1) % SS_USERS, &wait);
+    int u2 = sender_pick_locked(t0, (u1 + 1) % SS_USERS, &wait);
+    CHECK(u0 == 0 && u1 == 1 && u2 == 2,
+          "scheduler: simultaneous urgent slots advance round-robin instead of starving higher slots");
+
+    // 5. Untimestamped direct commit initializes deadline cleanly, and backward clock jump clamps wait to QUIET_MS
+    reset_scheduler_slots();
+    atomic_store(&g_slots[0].on, 1);
+    g_slots[0].commits = 1;
+    CHECK(sender_pick_locked(t0, 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(t0, QUIET_MS)) == 0,
+          "scheduler: untimestamped dirty slot initializes QUIET_MS deadline");
+    struct timespec jumped_back = {100, 0};
+    CHECK(sender_pick_locked(jumped_back, 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(jumped_back, QUIET_MS)) == 0,
+          "scheduler: backward clock jump clamps quiet wait to QUIET_MS");
+
+    reset_scheduler_slots();
+}
+
 int main(void) {
+    sender_scheduler_cases();
     char folder[] = "/tmp/dm-save-sync-metadata-XXXXXX", save[PATH_MAX], path[PATH_MAX];
     if (!mkdtemp(folder)) return 1;
     snprintf(save, sizeof save, "%s/save", folder);

@@ -1548,6 +1548,46 @@ int main(int argc, char **argv) {
             snprintf(f1, sizeof f1, "%s/save/slot.txt", unpack);
             CHECK(same(f1, "user1-v1"), "per-user: user 1 save.dmsync untouched by user 2 post-exit upload");
         }
+
+        // Live sender preemption: user 1 commits repeatedly within QUIET_MS while user 2 mounts a newer local save (want=1);
+        // user 2's save_user2.dmsync must upload immediately without waiting for user 1's quiet window or a flush
+        {
+            char f2_live[1200];
+            snprintf(f2_live, sizeof f2_live, "%s_user2/slot.txt", devA);
+            fflush(stdout); fflush(stderr);
+            p = fork();
+            if (!p) {
+                setenv("DM_SAVE", devA, 1); unsetenv("DM_SAVE_SYNC"); setenv("DM_USER", "2", 1);
+                if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+                if (stage_ver("u2:/slot.txt", "user2-urgent") || h_fs_Commit("u2") != RES_OK) _exit(2);
+                _exit(0);
+            }
+            waitpid(p, &st, 0);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && same(f2_live, "user2-urgent"),
+                  "per-user: device A prepares newer offline user 2 save for urgent mount");
+            unlink(cf2);
+            fflush(stdout); fflush(stderr);
+            p = fork();
+            if (!p) {
+                t_game_imports = dual_save_imports;
+                setenv("DM_SAVE", devA, 1); setenv("DM_SAVE_SYNC", ucloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_USER");
+                if (h_fs_MountSave("u1", uid1) != RES_OK) _exit(1);
+                if (stage_ver("u1:/slot.txt", "user1-busy-0") || h_fs_Commit("u1") != RES_OK) _exit(2);
+                usleep(100000);   // let sender enter slot 0's QUIET_MS wait
+                if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(3);   // sets slot 1 want=1
+                int uploaded = 0;
+                for (int round = 0; round < 10; round++) {
+                    char v[32]; snprintf(v, sizeof v, "user1-busy-%d", round + 1);
+                    if (stage_ver("u1:/slot.txt", v) || h_fs_Commit("u1") != RES_OK) _exit(4);
+                    usleep(150000);   // keep slot 0 busy well inside QUIET_MS (3000 ms)
+                    if (!access(cf2, F_OK)) { uploaded = 1; break; }
+                }
+                _exit(uploaded ? 0 : 5);
+            }
+            waitpid(p, &st, 0);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                  "per-user: live sender preempts busy slot 0 quiet wait to upload urgent slot 1");
+        }
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE");
     }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);

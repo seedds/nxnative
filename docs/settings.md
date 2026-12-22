@@ -138,6 +138,7 @@ Shows the frames per second at the top left.
 
 If another nxnative player is missing, enter their local IPv4 address under **Players on this network** (under Advanced settings on Mac). Separate multiple addresses with commas. Players on the same Wi-Fi find each other without addresses: each game serves a small HTTP page that says which game and protocol it runs, advertises it as `_http._tcp`, and adds another player only after that page answers. Players of two different games find each other too when the games can play together over local wireless (their control data list the same local communication ID). Discovery uses Wi-Fi only. Each manual address must belong to a subnet directly connected to the device. Apple's local network privacy rules ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)) allow only Bonjour types listed in the host app's `NSBonjourServices`; nxnative's apps and stock LiveContainer both list `_http._tcp`.
 
+Every install gives **User 1** the same local account ID, so in games that tell LAN players apart by account ID (such as EA SPORTS FC 26), two devices on User 1 can end up controlling the same player. Add and choose a different [User](#user) on each device (for example, User 1 on one device and User 2 on the next, or `DM_USER=2` in `env.txt`).
 
 ### Touch feedback
 

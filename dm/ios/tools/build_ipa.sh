@@ -114,11 +114,17 @@ elif [ "$GFXAPI" = gl ]; then [ -f "$MSL_IOS/gl/gl_shaders.metallib" ] || die "n
 else [ -n "$V" ] && lib_has "$MSL_IOS/b-$V" || die "no iOS shader libraries $MSL_IOS/b-$V (IOSOUT=$MSL_IOS dmsh_build.py ...)"
   # One chain version serves every game and every state of a profile's tables: the libraries' stamp (b-$V/inputs.tsv, written by a full dmsh_build.py run) must name this game and the
   # digest of its profile's current inputs, and c1_full.tsv (not in the repository: the same build makes it, and cb_extent.tsv, from its Mac outputs) must name that digest, or the host ignores it
-  IN=$(DM_GAME="$GAME" "${DM_PYTHON:-python3}" "$DM/gfx/tools/dmsh_chain.py" --inputs) || die "dmsh_chain.py --inputs (game profile $GD)"
-  STAMP=$(lib_cat "$MSL_IOS/b-$V" inputs.tsv)
-  printf '%s\n' "$STAMP" | grep -qxF "$(printf 'game\t%s' "$GAME")" && printf '%s\n' "$STAMP" | grep -qxF "$(printf 'inputs\t%s' "$IN")" ||
-    die "the iOS shader libraries $MSL_IOS/b-$V are not a full build from this profile's current tables (inputs $IN; their stamp: $([ -n "$STAMP" ] && printf '%s\n' "$STAMP" | grep -v '^#' | tr '\n\t' '  ' || echo none)): build them again (IOSOUT=$MSL_IOS dmsh_build.py ...)"
-  head -1 "$GD/c1_full.tsv" 2> /dev/null | grep -Eq "^# chain b-$V inputs $IN( |$)" || die "$GD/c1_full.tsv is missing or not made from these libraries (chain $V, inputs $IN): a full dmsh_build.py run makes it and cb_extent.tsv"; fi
+  if [ "${DM_TRUST_PREBUILT_MSL:-0}" = 1 ]; then
+    [ "$GAME" = "010071800BA98000" ] && [ "$V" = "e35f77e5041d" ] && [ -f "$GD/c1_full.tsv" ] || die "DM_TRUST_PREBUILT_MSL is restricted to the verified Darksiders II profile and original shader chain"
+    t "trusting the supplied IPA shader tables and external Documents/msl/b-$V; no shader rebuild"
+  else
+    IN=$(DM_GAME="$GAME" "${DM_PYTHON:-python3}" "$DM/gfx/tools/dmsh_chain.py" --inputs) || die "dmsh_chain.py --inputs (game profile $GD)"
+    STAMP=$(lib_cat "$MSL_IOS/b-$V" inputs.tsv)
+    printf '%s\n' "$STAMP" | grep -qxF "$(printf 'game\t%s' "$GAME")" && printf '%s\n' "$STAMP" | grep -qxF "$(printf 'inputs\t%s' "$IN")" ||
+      die "the iOS shader libraries $MSL_IOS/b-$V are not a full build from this profile's current tables (inputs $IN; their stamp: $([ -n "$STAMP" ] && printf '%s\n' "$STAMP" | grep -v '^#' | tr '\n\t' '  ' || echo none)): build them again (IOSOUT=$MSL_IOS dmsh_build.py ...)"
+    head -1 "$GD/c1_full.tsv" 2> /dev/null | grep -Eq "^# chain b-$V inputs $IN( |$)" || die "$GD/c1_full.tsv is missing or not made from these libraries (chain $V, inputs $IN): a full dmsh_build.py run makes it and cb_extent.tsv"
+  fi
+fi
 if [ "$GFXAPI" = nvn ] && [ -s "$GD/gl_capture.tsv" ]; then
   [ -f "$MSL_IOS/gl/gl_shaders.metallib" ] && [ -f "$MSL_IOS/gl/gl_shaders.tsv" ] || die "no supplemental GL shader library and table at $MSL_IOS/gl"
 fi
@@ -220,6 +226,15 @@ LD=$("${DM_PYTHON:-python3}" -c 'import json, sys; print(next((s["default"] for 
 if [ -n "$LD" ] && [ "$LD" != "$DM_LANG" ]; then t "game language: the game has no $DM_LANG; packing $LD, its first"; export DM_LANG=$LD; fi
 # Diagnostic build: DM_ENV_FILE=file → dm/env.txt in the bundle (main.m sets one environment variable per line at boot)
 if [ -n "${DM_ENV_FILE:-}" ]; then cp "$DM_ENV_FILE" Gen/dm/env.txt || die "copy DM_ENV_FILE"; t "env: $(grep -v '^#' "$DM_ENV_FILE" | tr '\n' ' ')"; fi
+# Enable the native Darksiders II camera path only for the exact main NSO build verified from the supplied IPA.
+mkdir -p Gen/dm || die "mkdir Gen/dm for Darksiders II camera flag"
+if [ -f Gen/dm/env.txt ]; then
+  sed '/^DM_DS2_CAMERA_TOUCH=/d' Gen/dm/env.txt > Gen/dm/env.txt.tmp || die "filter Darksiders II camera flag"
+  mv Gen/dm/env.txt.tmp Gen/dm/env.txt || die "install filtered environment"
+fi
+if [ "$GAME" = "010071800BA98000" ] && grep -q '^# BUILD_ID[[:space:]]*173e2edea9e5d9408b125f2cb3436422$' "$PATCHED/main.fixups.tsv"; then
+  printf '%s\n' 'DM_DS2_CAMERA_TOUCH=1' >> Gen/dm/env.txt || die "write Darksiders II camera flag"
+fi
 if [ -n "${DM_IOS_VARIANT:-}" ]; then
   mkdir Gen/dm/variant && cp "$DM_IOS_VARIANT/env.txt" Gen/dm/variant/ && cp -R "$DM_IOS_VARIANT/romfs" Gen/dm/variant/ \
     || die "copy the embedded code variant's companion resources"

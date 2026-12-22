@@ -20,6 +20,9 @@ int dm_pad_scale(void);   // 80, 100 or 120 (percent)
 void dm_pad_scale_set(int pct);
 int dm_pad_opacity(void);   // 25, 50, 75 or 100 (percent)
 void dm_pad_opacity_set(int pct);
+int dm_pad_camera_sensitivity(void);   // tenths: 5..50; default 26 (2.6×)
+void dm_pad_camera_sensitivity_set(int tenths);
+bool dm_pad_camera_touch_offered(void);   // only for the verified Darksiders II build
 bool dm_pad_custom_changed(void);   // any touch customization differs from default
 void dm_pad_custom_reset(void);   // restores all touch customizations to defaults
 void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS

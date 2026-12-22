@@ -8,7 +8,7 @@ var gameMenuModel: LauncherModel?   // the settings screen's model (Launcher.swi
 
 // Front ends supply DM_GAME_MENU_TEXT in this order. Keep each position stable for older front ends.
 enum GameMenuText: Int, CaseIterable {
-    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls
+    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls, cameraSensitivity
 
     var english: String {
         switch self {
@@ -18,6 +18,7 @@ enum GameMenuText: Int, CaseIterable {
         case .fixedSetting: return "Set in env.txt"
         case .screenshot: return "Take Screenshot"
         case .touchControls: return "Touch controls"
+        case .cameraSensitivity: return "Camera sensitivity"
         }
     }
 
@@ -45,6 +46,7 @@ private func gameMenuItems() -> [UIMenuElement] {
         controls.append(UIAction(title: GameMenuText.tap.text, state: tapOn ? .on : .off) { _ in dm_pad_tap_set(!tapOn) })
     }
     if dm_pad_custom_offered() { controls.append(touchControlsMenu()) }
+    if dm_pad_camera_touch_offered() { controls.append(cameraSensitivityMenu()) }
     var items: [UIMenuElement] = []
     var placed = false
     if let m = gameMenuModel {
@@ -73,6 +75,19 @@ private func gameMenuItems() -> [UIMenuElement] {
     let shot = UIAction(title: GameMenuText.screenshot.text, image: UIImage(systemName: "camera")) { _ in front_screenshot_take() }
     items.insert(UIMenu(options: .displayInline, children: [shot]), at: 0)
     return items
+}
+
+private func cameraSensitivityMenu() -> UIMenu {
+    // Tenths preserve the existing 2.6× default while keeping a compact set of useful steps.
+    let values = [5, 10, 15, 20, 26, 30, 35, 40, 45, 50]
+    let current = dm_pad_camera_sensitivity()
+    let actions = values.map { value in
+        let label = value == 26 ? "2.6× (Default)" : String(format: "%.1f×", Double(value) / 10.0)
+        return UIAction(title: label, state: current == Int32(value) ? .on : .off) { _ in
+            dm_pad_camera_sensitivity_set(Int32(value))
+        }
+    }
+    return UIMenu(title: GameMenuText.cameraSensitivity.text, options: .singleSelection, children: actions)
 }
 
 private func touchControlsMenu() -> UIMenu {

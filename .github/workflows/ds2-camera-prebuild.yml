@@ -1,0 +1,86 @@
+name: Darksiders II camera IPA prebuild
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ds2-camera-prebuild
+  cancel-in-progress: false
+
+jobs:
+  extract-and-test:
+    name: Extract original modules and test native camera path
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      GAME: 010015100B514000
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: pr/ds2-native-camera-touch
+          persist-credentials: false
+
+      - name: Download original IPA
+        env:
+          DS2_IPA_URL: ${{ secrets.DS2_IPA_URL }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > "$RUNNER_TEMP/ds2-url"
+          import os, urllib.parse
+          u = os.environ.get("DS2_IPA_URL", "").strip()
+          if not u:
+              raise SystemExit("DS2_IPA_URL secret is missing")
+          p = urllib.parse.urlsplit(u)
+          if p.hostname not in ("www.dropbox.com", "dropbox.com"):
+              raise SystemExit("DS2_IPA_URL must be a Dropbox shared-file URL")
+          q = dict(urllib.parse.parse_qsl(p.query, keep_blank_values=True))
+          q["dl"] = "1"
+          print(urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, urllib.parse.urlencode(q), "")))
+          PY
+          curl --location --fail --retry 3 --retry-all-errors --connect-timeout 30 --max-time 900 \
+            "$(cat "$RUNNER_TEMP/ds2-url")" -o "$RUNNER_TEMP/Darksiders2-source.ipa"
+          file "$RUNNER_TEMP/Darksiders2-source.ipa"
+          unzip -tq "$RUNNER_TEMP/Darksiders2-source.ipa"
+
+      - name: Extract embedded game modules from the IPA
+        run: |
+          set -euo pipefail
+          python3 dm/ios/tools/extract_ipa_modules.py \
+            "$RUNNER_TEMP/Darksiders2-source.ipa" "$RUNNER_TEMP/ds2-extracted"
+          python3 - "$RUNNER_TEMP/ds2-extracted/extract-manifest.json" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          assert m["bundle_identifier"] == "org.nxnative.shell", m["bundle_identifier"]
+          mods = {x["module"]: x for x in m["modules"]}
+          assert "main" in mods, sorted(mods)
+          print("Extracted modules:", ", ".join(sorted(mods)))
+          print("Main image bytes:", mods["main"]["size"])
+          PY
+
+      - name: Verify exact camera patch target
+        run: |
+          set -euo pipefail
+          grep -q $'^# BUILD_ID\\t173e2edea9e5d9408b125f2cb3436422$' \
+            "$RUNNER_TEMP/ds2-extracted/patched/main.fixups.tsv"
+          grep -q 'Darksiders II native touch camera' dm/games/010071800BA98000/patches.py
+          echo "Exact Darksiders II build target confirmed."
+
+      - name: Run host HID and memory unit tests
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ds2-test-logs"
+          make -C dm/host/tests GAME="$GAME" -j3 run 2>&1 | tee "$RUNNER_TEMP/ds2-test-logs/host-tests.log"
+
+      - name: Upload prebuild diagnostics and extracted modules
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds2-camera-prebuild
+          path: |
+            ${{ runner.temp }}/ds2-extracted/
+            ${{ runner.temp }}/ds2-test-logs/
+          if-no-files-found: warn
+          compression-level: 1

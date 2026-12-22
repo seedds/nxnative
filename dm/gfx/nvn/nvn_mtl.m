@@ -32454,7 +32454,7 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
 // Modes: 0 off (default), 1 defer-merge (defers P_0..P_{k-1} draws until P_k, executes S_1..S_k
 // eagerly, opens M once at P_k), 2 count-only, ab toggles 0/1 on DM_AB frame boundary.
 enum { RPH_MAXD = 64, RPH_MAXS = 8, RPH_MAXP = 64, RPH_OPS = 16384, RPH_NT = 256, RPH_NPEND = 128 };
-typedef struct { const uint8_t *op; uint64_t frame; int8_t ltag, stag; } rph_pend;
+typedef struct { const uint8_t *op; uint64_t frame; int ltag, stag; } rph_pend;
 typedef struct {
     const prog_t *prog;
     p_prim_restart restart;
@@ -32676,7 +32676,7 @@ static int rund_prescan(const p_set_rt *M) {
 }
 static void rph_add_pend(const uint8_t *op, int ltag, int stag) {
     if (g_rph_np >= RPH_NPEND) return;
-    g_rph_pend[g_rph_np++] = (rph_pend){op, atomic_load(&g_cur_frame), (int8_t)ltag, (int8_t)stag};
+    g_rph_pend[g_rph_np++] = (rph_pend){op, atomic_load(&g_cur_frame), ltag, stag};
 }
 static void rph_free_snaps(void) {
     // Keep g_rph_spool[i] buffers allocated for reuse across frames (zero malloc/free per frame)

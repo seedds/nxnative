@@ -321,6 +321,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [JUMP FORCE Deluxe Edition](0100183010F12000/README.md) | `0100183010F12000` | 1.08 (Mac opening verified) | 9.3.1 | Unreal Engine 4.22.3, CRIWARE | NVN | [60 fps target](0100183010F12000/README.md#frame-rate) |
 | [Katana ZERO](010029600D56A000/README.md) | `010029600D56A000` | 1.0.5 (Mac opening verified) | 5.4.0 | GameMaker, NintendoSDK_movie | OpenGL ES | — |
 | [Ken Follett's The Pillars of the Earth](010000C013C42000/README.md) | `010000C013C42000` | 1.2.13170 (Mac tutorial opening verified) | 14.3.0 | Visionaire | NVN | — |
+| [Kentucky Route Zero: TV Edition](0100327005C94000/README.md) | `0100327005C94000` | 1.0.4 (Mac opening verified) | 16.2.0 | Unity 2021.3.24f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Killer Queen Black](0100F2900B3E2000/README.md) | `0100F2900B3E2000` | 1.67 (Mac tutorial verified) | 10.4.1 | Unity 2019.4.17f1 IL2CPP, FMOD | NVN | — |
 | [King of Tokyo](0100204021538000/README.md) | `0100204021538000` | 1.1.5 | 20.5.19 | Unity 6000.0.60f1 IL2CPP, FMOD | NVN | — |
 | [Kingdom Come: Deliverance - Royal Edition](0100650018FE0000/README.md) | `0100650018FE0000` | 1.9.6H (Mac opening verified) | 14.3.0 | CryEngine (Saber Switch port), FMOD, NintendoSDK_movie | NVN | [60 fps target](0100650018FE0000/README.md#frame-rate) |

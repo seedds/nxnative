@@ -631,6 +631,8 @@ What step 1 does not cover yet (GitHub issue #402): a replay that equals the liv
 
 ### A Mac app
 
+Set `DM_MFXSWITCH=1` at build time to load the system’s default standalone [MFXSwitch provider](https://github.com/mfxswitch/mfxswitch/blob/main/docs/MFXSWITCH_LAUNCHER.md) when NVN starts. Only enable this for trusted providers. If loading fails, the game keeps using system MetalFX.
+
 `--platform mac-app` (`PLATFORM = 'mac-app'` in Spyder) builds everything `--platform mac` builds, then packs a Mac app of the game with `dm/mac/pack_app.py`. The app is `<NSP folder>/<game name>.app` (a `:` or `/` in the name becomes ` - `); `-o` names another path ending in `.app`. Open it from Finder, from any folder: it does not need the build folder or the drive it is on. Like the Mac host, it needs a Mac with Apple silicon. Its name, version and bundle ID are the IPA's: the game name and display version from the control data, and `org.nxnative.<title ID>`. Its icon is the game's icon as `AppIcon.icns` (`sips`, `iconutil`).
 
 The bundle holds what the IPA holds, with the Mac's shader libraries:

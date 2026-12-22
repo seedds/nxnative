@@ -118,6 +118,18 @@ endif
 OBJ_DIR = gen/$(GAME)/obj
 HOST_OBJ = $(foreach s,$(HOST_SRC),$(if $(filter ../gfx/%,$(s)),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o,$(OBJ_DIR)/host/$(s).o))   # the line's order: the link lays code out in it
 HOST_BIN = gen/$(GAME)/dmhost
+# Only the NVN renderer needs recompiling when the build-time opt-in changes.
+MFX_ENABLED = 0
+ifeq ($(MSL_SDK):$(value DM_MFXSWITCH),macosx:1)
+MFX_ENABLED = 1
+HOST_SRC += mfxswitch_mac.c
+endif
+$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: HOST_CFLAGS += -DDM_MFXSWITCH=$(MFX_ENABLED)
+$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: $(OBJ_DIR)/mfxswitch.flag
+$(OBJ_DIR)/mfxswitch.flag: FORCE
+	@mkdir -p $(dir $@)
+	@echo $(MFX_ENABLED) > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
 $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(HOST_GEN_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@

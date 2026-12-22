@@ -41,6 +41,15 @@ def dry_run_generated_headers(target: str, *extra_args: str) -> set[str]:
 
 
 class HostHeaders(unittest.TestCase):
+    def test_mfxswitch_is_mac_only_and_opt_in(self):
+        for sdk, flag in [('macosx', '0'), ('macosx', '1'), ('iphoneos', '1')]:
+            enabled = sdk == 'macosx' and flag == '1'
+            cmd = ['make', '-s', '-n', '-B', '-C', str(REPO / 'dm/host'), f'GAME={GAME}',
+                   f'MSL_SDK={sdk}', f'DM_MFXSWITCH={flag}', 'dmhost']
+            lines = subprocess.check_output(cmd, text=True).splitlines()
+            self.assertEqual(any(' -c mfxswitch_mac.c ' in line for line in lines), enabled)
+            self.assertIn(f'-DDM_MFXSWITCH={int(enabled)}', next(line for line in lines if ' -c ../gfx/nvn/nvn_mtl.m ' in line))
+
     def test_host_headers_covers_every_generated_header_of_dmhost(self):
         for sdk in ('macosx', 'iphoneos'):
             with self.subTest(sdk=sdk):

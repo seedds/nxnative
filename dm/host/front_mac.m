@@ -16,7 +16,9 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/graphics/IOGraphicsTypes.h>
+#include <sys/sysctl.h>
 #import <GameController/GameController.h>
 #include "dm.h"
 #include "front_role.h"
@@ -2876,4 +2878,37 @@ void front_gpu_lost(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), tell);
         [win toggleFullScreen:nil];
     });
+}
+
+// Fanless Mac detection for hle_thread.c (DM_QOS_MAP default): checks IODeviceTree:/product "product-name" for "MacBook Air"
+// (covers M1 through future Apple Silicon Airs without a model-ID table), falling back to hw.model "MacBookAir" prefix.
+int dm_mac_is_fanless(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    int fanless = 0;
+    io_registry_entry_t entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product");
+    if (entry != IO_OBJECT_NULL) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(entry, CFSTR("product-name"), kCFAllocatorDefault, 0);
+        if (prop) {
+            char buf[128] = {0};
+            if (CFGetTypeID(prop) == CFDataGetTypeID()) {
+                CFIndex n = CFDataGetLength((CFDataRef)prop);
+                if (n > 0) {
+                    if ((size_t)n >= sizeof buf) n = (CFIndex)(sizeof buf - 1);
+                    CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, n), (UInt8 *)buf);
+                }
+            } else if (CFGetTypeID(prop) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)prop, buf, sizeof buf, kCFStringEncodingUTF8);
+            }
+            if (strstr(buf, "MacBook Air")) fanless = 1;
+            CFRelease(prop);
+        }
+        IOObjectRelease(entry);
+    }
+    if (!fanless) {
+        char model[64] = {0}; size_t len = sizeof model - 1;
+        if (!sysctlbyname("hw.model", model, &len, NULL, 0) && !strncmp(model, "MacBookAir", 10)) fanless = 1;
+    }
+    cached = fanless;
+    return fanless;
 }

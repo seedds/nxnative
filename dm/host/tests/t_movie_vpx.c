@@ -401,6 +401,98 @@ static void movie_buffer_exports(void) {
     }
     memset(&G, 0, sizeof G);
 }
+static _Atomic int vpx_alloc_seq, vpx_fail_at, vpx_live;
+void *vpx_memalign(size_t align, size_t size) {
+    int seq = atomic_fetch_add_explicit(&vpx_alloc_seq, 1, memory_order_relaxed) + 1;
+    int fa = atomic_load_explicit(&vpx_fail_at, memory_order_relaxed);
+    if (fa > 0 && seq == fa) return NULL;
+    size_t a = align < sizeof(void *) ? sizeof(void *) : align;
+    while (a & (a - 1)) a++;
+    void *p = NULL;
+    if (posix_memalign(&p, a, size ? size : 1) != 0) return NULL;
+    atomic_fetch_add_explicit(&vpx_live, 1, memory_order_relaxed);
+    return p;
+}
+void *vpx_malloc(size_t size) { return vpx_memalign(sizeof(void *), size); }
+void *vpx_calloc(size_t num, size_t size) {
+    if (num && size > SIZE_MAX / num) return NULL;
+    size_t n = num * size;
+    void *p = vpx_memalign(sizeof(void *), n);
+    if (p && n) memset(p, 0, n);
+    return p;
+}
+void vpx_free(void *memblk) {
+    if (!memblk) return;
+    atomic_fetch_sub_explicit(&vpx_live, 1, memory_order_relaxed);
+    free(memblk);
+}
+static void vp9_row_mt_oom_recovery(void) {
+    // Baseline: count vpx_* allocations during a first row-MT VP9 keyframe decode.
+    vpx_codec_ctx_t ctx;
+    assert(atomic_load(&vpx_live) == 0);
+    assert(md_vpx_open(&ctx, 1, 16, 16) == VPX_CODEC_OK);
+    atomic_store(&vpx_alloc_seq, 0);
+    assert(vpx_codec_decode(&ctx, vp9, sizeof vp9, NULL, 0) == VPX_CODEC_OK);
+    int total_allocs = atomic_load(&vpx_alloc_seq);
+    vpx_codec_destroy(&ctx);
+    assert(total_allocs > 10 && atomic_load(&vpx_live) == 0);
+
+    // Fail each single-threaded setup allocation through jobq_buf and tile_worker_data in turn
+    // (issue #4296: dqcoeff[1] OOM left num_sbs set with recon_map == NULL and leaked earlier planes).
+    // Both retrying a same-size keyframe and destroying right after OOM must succeed with zero leaks.
+    int saw_mutex = 0, saw_cond = 0, saw_dqcoeff = 0, saw_eob = 0;
+    int saw_part = 0, saw_recon = 0, saw_thread = 0, saw_jobq = 0, saw_twd = 0;
+    int row_mt_live_base = -1, tested = 0;
+    uint8_t nv12[16 * 16 * 3 / 2];
+    for (int fail = 1; fail <= total_allocs && !saw_twd; fail++) {
+        // 1. OOM on first packet, then retry the same-size keyframe cleanly.
+        assert(md_vpx_open(&ctx, 1, 16, 16) == VPX_CODEC_OK);
+        atomic_store(&vpx_alloc_seq, 0);
+        atomic_store(&vpx_fail_at, fail);
+        vpx_codec_err_t e = vpx_codec_decode(&ctx, vp9, sizeof vp9, NULL, 0);
+        atomic_store(&vpx_fail_at, 0);
+        assert(e == VPX_CODEC_MEM_ERROR);
+        const char *detail = vpx_codec_error_detail(&ctx);
+        int is_row_mt_member = 0;
+        if (detail && strstr(detail, "recon_sync_mutex")) { saw_mutex++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "recon_sync_cond")) { saw_cond++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "dqcoeff[plane]")) { saw_dqcoeff++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "eob[plane]")) { saw_eob++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "row_mt_worker_data->partition")) { saw_part++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "row_mt_worker_data->recon_map")) { saw_recon++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "row_mt_worker_data->thread_data")) { saw_thread++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "jobq_buf")) saw_jobq++;
+        if (detail && strstr(detail, "tile_worker_data")) saw_twd++;
+        if (is_row_mt_member) {
+            // Every partial allocation inside vp9_dec_alloc_row_mt_mem must roll back immediately.
+            int live = atomic_load(&vpx_live);
+            if (row_mt_live_base < 0) row_mt_live_base = live;
+            else assert(live == row_mt_live_base);
+        }
+        assert(vpx_codec_decode(&ctx, vp9, sizeof vp9, NULL, 0) == VPX_CODEC_OK);
+        vpx_codec_iter_t it = NULL;
+        vpx_image_t *im = vpx_codec_get_frame(&ctx, &it);
+        assert(im && im->fmt == VPX_IMG_FMT_I420 && im->d_w == 16 && im->d_h == 16);
+        md_nv12(im, nv12, 16, 16);
+        for (int i = 0; i < 256; i++) assert(abs(nv12[i] - 81) <= 3);
+        vpx_codec_destroy(&ctx);
+        assert(atomic_load(&vpx_live) == 0);
+
+        // 2. OOM on first packet, then destroy immediately (must not touch uninitialized jobq mutex or leak).
+        assert(md_vpx_open(&ctx, 1, 16, 16) == VPX_CODEC_OK);
+        atomic_store(&vpx_alloc_seq, 0);
+        atomic_store(&vpx_fail_at, fail);
+        e = vpx_codec_decode(&ctx, vp9, sizeof vp9, NULL, 0);
+        atomic_store(&vpx_fail_at, 0);
+        assert(e == VPX_CODEC_MEM_ERROR);
+        vpx_codec_destroy(&ctx);
+        assert(atomic_load(&vpx_live) == 0);
+        tested++;
+    }
+    assert(saw_mutex == 1 && saw_cond == 1 && saw_dqcoeff == 3 && saw_eob == 3 &&
+           saw_part == 1 && saw_recon == 1 && saw_thread == 1 && saw_jobq == 1 && saw_twd == 1);
+    printf("VP9 row-MT OOM recovery: %d setup allocation failure sites rolled back cleanly, retry + destroy leak-free\n", tested);
+}
 int main(void) {
     movie_buffer_exports();
     playing();
@@ -417,5 +509,6 @@ int main(void) {
         decode(3, format, vp9, sizeof vp9);
         decode(2, format, vp8, sizeof vp8);
     }
+    vp9_row_mt_oom_recovery();
     puts("VP8 and VP9 key frames: NV12 and RGBA pixels match");
 }

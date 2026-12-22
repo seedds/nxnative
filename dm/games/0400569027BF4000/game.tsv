@@ -38,3 +38,5 @@ shader_note	Resident Evil 4 shaders
 # ---- Graphics ----
 # the game calls nvnDeviceSetDepthMode with near = 0 (the host log: depth mode near=0)
 depth_mode	zero
+# The 1080p network uses the minimum input size to choose the render targets (see README.md).
+dlss_render_height	on

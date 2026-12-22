@@ -373,6 +373,255 @@ static void test_q1_state_and_sub_merge_and_wait_publish(void) {
     mtl_finish_gpu();
 }
 
+static void test_guard1a_up_flush_cpu_path(void) {
+    printf("=== test_guard1a_up_flush_cpu_path ===\n");
+    uint64_t real_f = atomic_load(&g_fence);
+    synth_reset(real_f, real_f, real_f, real_f);
+    if (g_evq[0]) g_evq[0].signaledValue = real_f;
+    if (g_evq[1]) g_evq[1].signaledValue = real_f;
+    g_q2_waited[0] = g_q2_waited[1] = 0;
+    mtl_finish_gpu();
+
+    // Synthesize an unfinished Q1 fence while g_up_gpu_read == 0 (CPU-path re-upload)
+    uint64_t f_q1 = atomic_load(&g_fence) + 1;
+    atomic_store_explicit(&g_fmq[f_q1 % POST_RING], 1, memory_order_release);
+    atomic_store(&g_fence, f_q1);
+    atomic_store_explicit(&g_q2_sig[1], f_q1, memory_order_release);
+
+    // 1. Fresh texture allocation (g_up_gpu_read == 0 && g_up_reuse == 0) must NOT stall Q0 on Q1
+    g_up_gpu_read = 0; g_up_reuse = 0;
+    uint64_t upw0 = atomic_load(&g_q2_stat[Q2S_UPWAIT]);
+    uint64_t q0w0 = atomic_load(&g_q2_stat[Q2S_WAIT_Q0]);
+    up_begin();
+    up_flush();
+    CHECK(atomic_load(&g_q2_stat[Q2S_UPWAIT]) == upw0 && atomic_load(&g_q2_stat[Q2S_WAIT_Q0]) == q0w0,
+          "Guard #1a: fresh upload (g_up_gpu_read==0 && g_up_reuse==0) does not stall Q0 on Q1");
+
+    // 2. CPU-path texture reuse (g_up_gpu_read == 0 && g_up_reuse == 1) MUST wait on Q1 and clear g_up_reuse
+    g_up_gpu_read = 0; g_up_reuse = 1;
+    up_begin();
+    up_flush();
+    CHECK(atomic_load(&g_q2_stat[Q2S_UPWAIT]) == upw0 + 1 && atomic_load(&g_q2_stat[Q2S_WAIT_Q0]) == q0w0 + 1 && g_up_reuse == 0,
+          "Guard #1a: reused upload (g_up_reuse==1) waits on Q1 even when g_up_gpu_read==0");
+
+    // Release synthetic Q1 fence so the flushed upload CB completes cleanly
+    q2_ev_raise(1, f_q1);
+    atomic_store_explicit(&g_fdone[f_q1 % POST_RING], f_q1, memory_order_release);
+    synth_reset(f_q1, f_q1, f_q1, f_q1);
+    g_q2_waited[0] = g_q2_waited[1] = 0;
+    g_q2_upl_dirty = 0;
+    mtl_finish_gpu();
+}
+
+static void test_guard1b_fast_freed_event_write(void) {
+    printf("=== test_guard1b_fast_freed_event_write ===\n");
+    g_q2_upl_dirty = 0;
+    mtl_finish_gpu();
+    uint64_t zero_need[2] = {0, 0};
+
+    // Run a real Q1 piece so g_q2_sig[1] holds a real completed Q1 fence
+    mtl_sub_begin();
+    mtl_sub_route(1, zero_need);
+    uint64_t f_q1 = mtl_sub_commit();
+    mtl_finish_gpu();
+    CHECK(f_q1 > 0 && mtl_sub_mq() == 1 && mtl_q2_last(1) >= f_q1, "Guard #1b setup: real Q1 piece committed");
+
+    // Simulate Q1 signaling an event and nvn_queue_gpu_progress() freeing nq_event_write before Q0 reaches NQ_EVENT
+    volatile uint32_t ev_word = 1;
+    uint64_t qf[2] = {0, f_q1};
+    pthread_mutex_lock(&nq_mu);
+    nq_event_issued(&ev_word, f_q1, qf, 0, 1);
+    pthread_mutex_unlock(&nq_mu);
+    nvn_queue_gpu_progress();
+    pthread_mutex_lock(&nq_mu);
+    int freed = (nq_event_write_of(&ev_word) == NULL);
+    pthread_mutex_unlock(&nq_mu);
+    CHECK(freed, "Guard #1b setup: nvn_queue_gpu_progress freed landed nq_event_write");
+
+    // Submit NQ_EVENT(ev_word==1) + NQ_COMMANDS(OP_END) on a queue whose prior Q0 CB ended relaxed (g_m0_rel==1)
+    queue_t q_pub = {.serial = 9012};
+    pthread_mutex_lock(&nq_mu);
+    nq_queue *q = nq_get(&q_pub);
+    q->q1_seen_q0 = 0;
+    q->q1_handoff = 0;
+    q->lmq = 0;
+    q->qf[0] = q->qf[1] = 0;
+    q->q2_need[0] = q->q2_need[1] = 0;
+    pthread_mutex_unlock(&nq_mu);
+    g_m0_serial = q_pub.serial;
+    g_m0_rel = 1;
+
+    uint8_t cmd[8];
+    op_hdr end = {OP_END, 8};
+    memcpy(cmd, &end, 8);
+    nq_job *j = calloc(1, sizeof *j);
+    j->receipt = nq_new();
+    nq_node *ne = nq_append(j, NQ_EVENT);
+    ne->event = &ev_word; ne->mode = 0; ne->value = 1;
+    nq_node *nc = nq_append(j, NQ_COMMANDS);
+    nq_bytes(nc, cmd, sizeof cmd);
+    nc->closed = 1;
+    pthread_once(&nq_once, nq_start);
+    pthread_mutex_lock(&nq_mu);
+    nq_publish_staged(j);
+    if (q->last) q->last->next = j; else q->first = j;
+    q->last = j;
+    if (q->tail) nq_put(q->tail);
+    q->tail = j->receipt; q->tail->refs++;
+    pthread_cond_broadcast(&nq_cv);
+    pthread_mutex_unlock(&nq_mu);
+
+    nvn_queue_finish(&q_pub);
+    pthread_mutex_lock(&nq_mu);
+    uint64_t seen_q0 = q->q1_seen_q0;
+    pthread_mutex_unlock(&nq_mu);
+    CHECK(g_m0_rel == 0 && seen_q0 >= f_q1,
+          "Guard #1b: fast-freed nq_event_write still forces full barrier (g_m0_rel==0) on Q0");
+    mtl_finish_gpu();
+}
+
+static void test_guard2_ub_snap_um_overlay(void) {
+    printf("=== test_guard2_ub_snap_um_overlay ===\n");
+    mtl_finish_gpu();
+
+    NVNdevice dev = {0}; NVNmemoryPool pool = {0};
+    NVNdeviceBuilder db = {0}; P(nvnDeviceBuilderSetDefaults)(&db);
+    P(nvnDeviceInitialize)(&dev, &db);
+    void *mem = NULL;
+    if (posix_memalign(&mem, 4096, 4096) != 0 || !mem) abort();
+    memset(mem, 0x11, 4096);
+    NVNmemoryPoolBuilder pb = {0};
+    P(nvnMemoryPoolBuilderSetDefaults)(&pb);
+    P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev);
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb, mem, 4096);
+    P(nvnMemoryPoolInitialize)(&pool, &pb);
+    uint64_t addr = (uint64_t)(uintptr_t)mem;
+    void *mb = NULL; uint64_t mo = 0, direct_gpu = 0;
+    CHECK(mtl_gpu_addr(addr, 64, &mb, &mo, &direct_gpu) != 0, "Guard #2 setup: pool buffer mapped");
+
+    mtl_sub_begin();
+    uint64_t saved_f = atomic_load(&g_fence);
+    uint64_t f_q0 = saved_f + 1;
+    synth_reset(f_q0, saved_f, saved_f, saved_f);
+    synth_set_mq(f_q0, 0);
+
+    uint8_t upd[16];
+    memset(upd, 0xAA, sizeof upd);
+    um_put(addr, addr + 16, upd, f_q0, saved_f);
+    CHECK(um_page_live(addr, addr + 64, saved_f) == 1 && gw_live_in(g_gwx, GW_BITS, addr, addr + 64) == 0,
+          "Guard #2 setup: page live only via g_um");
+
+    __unsafe_unretained id<MTLBuffer> use_buf = nil;
+    uint64_t snap_gpu = ub_snap(addr, 64, 64, direct_gpu, &use_buf);
+    int got_snap = (snap_gpu != direct_gpu && use_buf != nil);
+    int bytes_ok = 0;
+    if (got_snap) {
+        const uint8_t *p = (const uint8_t *)use_buf.contents + (snap_gpu - use_buf.gpuAddress);
+        uint8_t expect[64];
+        memset(expect, 0xAA, 16);
+        memset(expect + 16, 0x11, 48);
+        bytes_ok = (memcmp(p, expect, 64) == 0);
+        // Mutating guest memory must not alter the immutable arena snapshot
+        memset(mem, 0x55, 64);
+        bytes_ok &= (memcmp(p, expect, 64) == 0);
+    }
+    CHECK(got_snap && bytes_ok, "Guard #2: ub_snap returns immutable arena snapshot with g_um overlay instead of direct");
+
+    // OOO check: Q0 finishes f_q0 while g_done stays < f_q0 (lagging Q1); newer CPU write must NOT be overwritten by stale g_um
+    atomic_store_explicit(&g_qdone[0], f_q0, memory_order_release);
+    memset(mem, 0x77, 16);
+    g_ubs_gen++;
+    use_buf = nil;
+    uint64_t snap2_gpu = ub_snap(addr, 64, 64, direct_gpu, &use_buf);
+    int ooo_ok = 0;
+    if (snap2_gpu != direct_gpu && use_buf != nil) {
+        const uint8_t *p = (const uint8_t *)use_buf.contents + (snap2_gpu - use_buf.gpuAddress);
+        uint8_t expect2[64];
+        memset(expect2, 0x77, 16);
+        memset(expect2 + 16, 0x55, 48);
+        ooo_ok = (memcmp(p, expect2, 64) == 0);
+    }
+    CHECK(ooo_ok, "Guard #2: completed Q0 g_um entry does not overwrite newer CPU bytes while Q1 lags");
+
+    // Restore real fence state and clean up
+    synth_reset(saved_f, saved_f, saved_f, saved_f);
+    uint64_t zero_need[2] = {0, 0};
+    mtl_sub_route(0, zero_need);
+    mtl_sub_commit();
+    mtl_finish_gpu();
+    P(nvnMemoryPoolFinalize)(&pool);
+    P(nvnDeviceFinalize)(&dev);
+    free(mem);
+}
+
+static void test_guard3_per_texture_fences(void) {
+    printf("=== test_guard3_per_texture_fences ===\n");
+    mtl_finish_gpu();
+    memset(g_q2_tex, 0, sizeof g_q2_tex);
+    g_q2_tex_over_q0 = g_q2_tex_over_q1 = 0;
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> tex = [g_dev newTextureWithDescriptor:td];
+    id<MTLTexture> view = [tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+    CHECK(tex != nil && view != nil, "Guard #3 setup: created test texture and view");
+
+    uint64_t zero_need[2] = {0, 0};
+    // 1. Q0 writes tex -> stamps q0_write_fence = f0
+    mtl_sub_begin();
+    q2_tex_note_write(tex);
+    mtl_sub_route(0, zero_need);
+    uint64_t f0 = mtl_sub_commit();
+    CHECK(q2_tex_get_q0_write(q2_tex_root(tex)) == f0, "Guard #3: Q0 commit stamps q0_write_fence on written texture");
+
+    // 2. Hold fake_f0 = f_base + 1 unfinished synthetically; Q1 reads view (unwraps to tex) -> Q1 must wait on Q0
+    mtl_finish_gpu();
+    uint64_t f_base = atomic_load(&g_fence);
+    uint64_t fake_f0 = f_base + 1;
+    synth_reset(fake_f0, f_base, f_base, f_base);
+    synth_set_mq(fake_f0, 0);
+    q2_tex_stamp(q2_tex_root(tex), 0, fake_f0);
+    g_q2_waited[0] = g_q2_waited[1] = 0;
+
+    uint64_t q1w0 = atomic_load(&g_q2_stat[Q2S_WAIT_Q1]);
+    mtl_sub_begin();
+    q2_tex_note_read(view);
+    mtl_sub_route(1, zero_need);
+    uint64_t f1 = mtl_sub_commit();
+    CHECK(atomic_load(&g_q2_stat[Q2S_WAIT_Q1]) == q1w0 + 1 && q2_tex_get_q1_read(q2_tex_root(tex)) == f1,
+          "Guard #3: Q1 reading view of Q0-written texture waits on Q0 and stamps q1_read_fence");
+
+    // Release fake_f0 so Q1's CB executes and post_complete advances g_done through fake_f0 and f1
+    atomic_store_explicit(&g_fdone[fake_f0 % POST_RING], fake_f0, memory_order_release);
+    q2_ev_raise(0, fake_f0);
+    mtl_finish_gpu();
+
+    // 3. Hold fake_f1 = f_base2 + 1 unfinished synthetically; Q0 writes tex -> Q0 must wait on Q1 and raise g_q2_pre[1]
+    uint64_t f_base2 = atomic_load(&g_fence);
+    uint64_t fake_f1 = f_base2 + 1;
+    synth_reset(fake_f1, f_base2, f_base2, f_base2);
+    synth_set_mq(fake_f1, 1);
+    q2_tex_stamp(q2_tex_root(tex), 1, fake_f1);
+    g_q2_waited[0] = g_q2_waited[1] = 0;
+
+    uint64_t q0w0 = atomic_load(&g_q2_stat[Q2S_WAIT_Q0]);
+    mtl_sub_begin();
+    q2_tex_note_write(tex);
+    int pre_raised = (g_q2_pre[1] >= fake_f1);
+    mtl_sub_route(0, zero_need);
+    mtl_sub_commit();
+    CHECK(pre_raised && atomic_load(&g_q2_stat[Q2S_WAIT_Q0]) == q0w0 + 1,
+          "Guard #3: Q0 writing Q1-read texture raises g_q2_pre[1] and waits on Q1");
+
+    // Release fake_f1 cleanly
+    atomic_store_explicit(&g_fdone[fake_f1 % POST_RING], fake_f1, memory_order_release);
+    q2_ev_raise(1, fake_f1);
+    g_q2_waited[0] = g_q2_waited[1] = 0;
+    mtl_finish_gpu();
+}
+
 int main(void) {
     setenv("DM_NVN_MTLQ2", "1", 1);
     setenv("DM_NVN_ENC_THREAD", "1", 1);
@@ -387,6 +636,10 @@ int main(void) {
     test_rc_gpu_fence_ooo();
     test_compact_ops_and_chain();
     test_q1_state_and_sub_merge_and_wait_publish();
+    test_guard1a_up_flush_cpu_path();
+    test_guard1b_fast_freed_event_write();
+    test_guard2_ub_snap_um_overlay();
+    test_guard3_per_texture_fences();
     printf("t_mtlq2: %d/%d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;
 }

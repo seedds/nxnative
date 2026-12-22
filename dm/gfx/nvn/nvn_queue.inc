@@ -344,7 +344,11 @@ static void *nq_worker(void *unused) {
         }
         j->first=n->next; if(!j->first) j->last=NULL;
         if(n->kind==NQ_EVENT && n->rel_fence) nq_note_q1_handoff(q,n->rel_fence);
-        if(n->kind==NQ_EVENT || n->kind==NQ_SYNC) { int wa=mtl_q2_waitall(); for(int k=0;k<2;k++) if(wa>>k&1) nq_q2_need(q,mtl_q2_last(k)); }
+        if(n->kind==NQ_EVENT || n->kind==NQ_SYNC) {
+            uint64_t q1l = mtl_q2_last(1);
+            if (q1l > q->q1_seen_q0) { q->q1_handoff = 1; q->q1_seen_q0 = q1l; }
+            int wa=mtl_q2_waitall(); for(int k=0;k<2;k++) if(wa>>k&1) nq_q2_need(q,mtl_q2_last(k));
+        }
         // Round-robin ready queues: a continually fed independent producer cannot starve another queue.
         if(q->next) { nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next; *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next; tail->next=q; q->next=NULL; }
         uint64_t wait_phys=0, wait_copy=0;

@@ -2600,4 +2600,68 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqualObjects([defaults objectForKey:@"DmPadOpacity"], @50);
 }
 
+static void *duo_invoke_exit_done(void *arg) {
+    void (*cb)(void) = (void (*)(void))arg;
+    cb();
+    return NULL;
+}
+
+- (BOOL)waitUntil:(NSTimeInterval)timeout condition:(BOOL (^)(void))cond {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    while (!cond()) {
+        if ([limit timeIntervalSinceNow] <= 0) return NO;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    return YES;
+}
+
+- (void)testInGameQuitHonorsExitLockAndTimeout {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    [root.view layoutIfNeeded];
+    @try {
+        // 1. Unlocked game: front_ios_quit flushes cloud saves and shuts down at once; duplicate calls are ignored.
+        duo_harness_quit_reset(0);
+        front_ios_quit_reset_for_test(500ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        front_ios_quit();
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        XCTAssertEqual(duo_harness_exit_request_count(), 1);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+        XCTAssertEqualObjects(@(duo_harness_shutdown_reason()), @"in-game quit");
+
+        // 2. Locked game: shutdown waits until the guest's LeaveExitRequestHandlingSection callback runs,
+        // and the fallback timeout never triggers a second shutdown afterwards.
+        duo_harness_quit_reset(1);
+        front_ios_quit_reset_for_test(200ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        XCTAssertEqual(duo_harness_exit_request_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_count(), 0);
+        void (*done)(void) = duo_harness_exit_done_cb();
+        XCTAssertTrue(done != NULL);
+        pthread_t th;
+        XCTAssertEqual(pthread_create(&th, NULL, duo_invoke_exit_done, (void *)done), 0);
+        pthread_detach(th);
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+        XCTAssertEqual(duo_harness_shutdown_count(), 1);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+
+        // 3. Locked game that never unlocks: timeout forces flush + shutdown once.
+        duo_harness_quit_reset(1);
+        front_ios_quit_reset_for_test(120ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        XCTAssertEqual(duo_harness_shutdown_count(), 0);
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+        XCTAssertEqualObjects(@(duo_harness_shutdown_reason()), @"in-game quit");
+    } @finally {
+        front_ios_quit_reset_for_test(0);
+        duo_harness_quit_reset(0);
+    }
+}
+
 @end

@@ -12,6 +12,8 @@ The gear starts at the top centre and opens the in-game menu: **Tap** (in handhe
 
 At the top of the same menu, **Take Screenshot** saves the next presented frame at the game's cropped picture resolution — without the touch controls, menu or FPS counter, and correctly tone-mapped when HDR output is on — directly to your Photos library (first use asks for add-only permission). A connected controller's **Capture** (**Share** on an Xbox or PlayStation controller) button takes one too, including Switch 2 controllers over Bluetooth; a short flash and a "Screenshot saved to Photos" note confirm it. If Photos permission is denied or unavailable, the PNG is saved in `Documents/album/` in the Files app instead (overridable with `DM_ALBUM_DIR`).
 
+At the bottom of the same menu, **Quit Game** closes the game cleanly: if the game holds Horizon's exit lock to flush in-memory saves on close (such as *The Wolf Among Us Remastered* or *KINGDOM HEARTS II FINAL MIX*), the app sends Horizon's exit request and waits up to 15 seconds for the game to finish saving before flushing cloud saves and exiting. Swiping the app away in the iOS app switcher kills it immediately without delivering that exit request.
+
 The right stick (the camera in most games) is not drawn: swipe on the right third of the screen, starting anywhere off the buttons. In Super Mario Galaxy and Super Mario Galaxy 2, other touches outside the controls move the pointer; in Captain Toad: Treasure Tracker they touch the game's screen (touch blocks, stun enemies), and in Big Brain Academy: Brain vs. Brain too (its menus and activities).
 
 A connected game controller hides the touch controls. The gear follows the [Menu button](settings.md#menu-button) setting.

@@ -37,5 +37,13 @@ void dm_set_opmode(int mode);
 int dm_opmode(void);
 DuoHarnessState duo_harness_state(void);
 void duo_harness_clear(void);
+void duo_harness_quit_reset(int exit_locked);
+int duo_harness_exit_request_count(void);
+void (*duo_harness_exit_done_cb(void))(void);
+int duo_harness_save_sync_flush_count(void);
+int duo_harness_shutdown_count(void);
+int duo_harness_shutdown_after_flush(void);
+const char *duo_harness_shutdown_reason(void);
+void front_ios_quit_reset_for_test(uint64_t timeout_ns);
 
 FOUNDATION_EXPORT NSString * const DuoHarnessInputDidChangeNotification;

@@ -12,7 +12,11 @@ On an Apple M6 (`Mac18,5`), macOS 27.2.1 (`26B131`) and Xcode 27.2 (`27B52`), th
 
 The game uses its original pacing. It presented at 59.9 fps over 10 seconds on Chapter Select (599 frames) and 59.8 fps over five seconds in the opening taxi scene after loading (299 frames). Median on-screen interval was 16.67 ms in both samples. Including the taxi scene's first-use work, the nine-second window averaged 58.2 fps and included a 272 ms frame while the host built pipelines and uploaded textures. The Switch swap chain was 1280 × 720 and the Mac drawable was 2560 × 1440.
 
+## Found on this game
+
+- [Exit request handling section (`MSG_EXIT` / `LockExit`)](../../../docs/reference/services.md#exit-request-handling-section-msg_exit--lockexit): Episode 1 buffers autosaves and checkpoints in RAM (`SaveFileSystem`, 9 files) without writing to `save:` until `AppletMessage 4` (`ExitRequest`, `main+0x68f134`) arrives. On Mac, a clean quit flushed and committed all 9 files in 0.46 s and the next launch loaded all 9 files from `save:/`; on iOS, use **Quit Game** in the in-game gear menu rather than swiping the app away.
+
 ## Open
 
-- Later gameplay, save resumption, online features and the base release await validation.
+- Later gameplay, online features, the base release, and iPhone verification of the iOS **Quit Game** flush await validation.
 - Final Mac and iOS builds and iPhone testing were skipped.

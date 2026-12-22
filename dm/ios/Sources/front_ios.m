@@ -701,12 +701,12 @@ static void shot_flash(void) {
     [host addSubview:f];
     [UIView animateWithDuration:0.35 animations:^{ f.alpha = 0.0f; } completion:^(BOOL done) { (void)done; [f removeFromSuperview]; }];
 }
-static void shot_toast(NSString *text, int flash) {
+static void status_toast(NSString *text, NSString *symbol, int flash, int autohide) {
     UIView *host = g_root.view; if (!host) return;
     if (flash) shot_flash();
     [g_shot_toast removeFromSuperview];
     UILabel *label = [UILabel new]; label.text = text; label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; label.textColor = UIColor.whiteColor;
-    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"camera.fill"]]; icon.tintColor = UIColor.whiteColor;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:symbol]]; icon.tintColor = UIColor.whiteColor;
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[icon, label]]; row.spacing = 8; row.alignment = UIStackViewAlignmentCenter;
     row.translatesAutoresizingMaskIntoConstraints = NO;
     UIView *pill = [UIView new]; pill.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; pill.layer.cornerRadius = 20;
@@ -719,11 +719,13 @@ static void shot_toast(NSString *text, int flash) {
         [pill.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16], [pill.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16]]];
     g_shot_toast = pill; pill.alpha = 0.0f;
     [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1.0f; }];
+    if (!autohide) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (g_shot_toast != pill) return;
         [UIView animateWithDuration:0.3 animations:^{ pill.alpha = 0.0f; } completion:^(BOOL done) { (void)done; if (g_shot_toast == pill) { [pill removeFromSuperview]; g_shot_toast = nil; } }];
     });
 }
+static void shot_toast(NSString *text, int flash) { status_toast(text, @"camera.fill", flash, 1); }
 static void shot_toast_main(NSString *text, int flash) {
     if ([NSThread isMainThread]) { shot_toast(text, flash); return; }
     dispatch_async(dispatch_get_main_queue(), ^{ shot_toast(text, flash); });
@@ -824,6 +826,57 @@ void front_screenshot_take(void) {
     // Cancel only if no frame presents within 3 s; once grab_capture pops the callback, cancel is a no-op and never races with the Photos permission alert.
     if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         dm_gfx_capture_cancel(cap);
+    });
+}
+
+// Clean in-game quit (GameMenu.swift): when a game holds Horizon's exit lock (nn::oe::EnterExitRequestHandlingSection),
+// deliver AppletMessage 4 (ExitRequest) and wait up to Horizon's 15 s timeout for LeaveExitRequestHandlingSection so
+// buffered saves are written and committed (The Wolf Among Us Remastered, GitHub issue #4317; KINGDOM HEARTS II FINAL MIX, #4008).
+// Then flush any newly committed cloud saves and run dm_host_shutdown() for a clean pipeline archive, session event and exit.
+static _Atomic int g_quit_started;
+static _Atomic int g_quit_finishing;
+static _Atomic uint64_t g_quit_gen;
+static _Atomic uint64_t g_quit_timeout_ns = 15ull * NSEC_PER_SEC;
+static void ios_quit_finish(uint64_t gen) {
+    if (atomic_load(&g_quit_gen) != gen || atomic_exchange(&g_quit_finishing, 1)) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!save_sync_flush(5000))
+            LOG("front end: the save did not reach the cloud before quitting; it goes at the next start");
+        dm_host_shutdown("in-game quit");
+    });
+}
+// Called on the guest thread from LeaveExitRequestHandlingSection once depth returns to 0 after message 4.
+// Never returns to the guest: matches front_mac.m quit_after_unlock so the guest cannot start a second teardown
+// while the background queue flushes cloud saves and shuts the host down.
+static _Noreturn void ios_quit_after_unlock(void) {
+    ios_quit_finish(atomic_load(&g_quit_gen));
+    for (;;) pause();
+}
+void front_ios_quit_reset_for_test(uint64_t timeout_ns) {
+    atomic_fetch_add(&g_quit_gen, 1);
+    atomic_store(&g_quit_started, 0);
+    atomic_store(&g_quit_finishing, 0);
+    atomic_store(&g_quit_timeout_ns, timeout_ns ? timeout_ns : 15ull * NSEC_PER_SEC);
+}
+void front_ios_quit(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_ios_quit(); }); return; }
+    if (!g_layer) return;
+    if (atomic_exchange(&g_quit_started, 1)) return;
+    uint64_t gen = atomic_load(&g_quit_gen);
+    dm_gamepad_reset();
+    if (!dm_oe_request_exit(ios_quit_after_unlock)) {
+        status_toast(@"Quitting…", @"rectangle.portrait.and.arrow.right", 0, 0);
+        ios_quit_finish(gen);
+        return;
+    }
+    status_toast(@"Saving and quitting…", @"rectangle.portrait.and.arrow.right", 0, 0);
+    uint64_t wait_ns = atomic_load(&g_quit_timeout_ns);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ns),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (atomic_load(&g_quit_gen) != gen || atomic_load(&g_quit_finishing)) return;
+        LOG("[RED] oe: the game did not leave the exit request handling section within %.1f s of message 4: quitting anyway, as Horizon ends it",
+            wait_ns / 1e9);
+        ios_quit_finish(gen);
     });
 }
 

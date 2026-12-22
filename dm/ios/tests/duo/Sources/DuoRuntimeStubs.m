@@ -143,6 +143,64 @@ int dm_account_parse_user_env(const char *value) { (void)value; return -1; }
 void dm_lan_apply_saved_peers(void) {}
 void dm_lan_discovery_start(void) {}
 void dm_lan_discovery_stop(void) {}
-int save_sync_flush(int timeout_ms) { (void)timeout_ms; return 1; }
+static int g_exit_locked;
+static int g_exit_request_count;
+static void (*g_exit_done_cb)(void);
+static int g_save_sync_flush_count;
+static int g_shutdown_count;
+static int g_shutdown_after_flush;
+static char g_shutdown_reason[64];
+
+void duo_harness_quit_reset(int exit_locked) {
+    pthread_mutex_lock(&g_input_lock);
+    g_exit_locked = exit_locked;
+    g_exit_request_count = 0;
+    g_exit_done_cb = NULL;
+    g_save_sync_flush_count = 0;
+    g_shutdown_count = 0;
+    g_shutdown_after_flush = 0;
+    g_shutdown_reason[0] = 0;
+    pthread_mutex_unlock(&g_input_lock);
+}
+int duo_harness_exit_request_count(void) {
+    pthread_mutex_lock(&g_input_lock); int n = g_exit_request_count; pthread_mutex_unlock(&g_input_lock); return n;
+}
+void (*duo_harness_exit_done_cb(void))(void) {
+    pthread_mutex_lock(&g_input_lock); void (*cb)(void) = g_exit_done_cb; pthread_mutex_unlock(&g_input_lock); return cb;
+}
+int duo_harness_save_sync_flush_count(void) {
+    pthread_mutex_lock(&g_input_lock); int n = g_save_sync_flush_count; pthread_mutex_unlock(&g_input_lock); return n;
+}
+int duo_harness_shutdown_count(void) {
+    pthread_mutex_lock(&g_input_lock); int n = g_shutdown_count; pthread_mutex_unlock(&g_input_lock); return n;
+}
+int duo_harness_shutdown_after_flush(void) {
+    pthread_mutex_lock(&g_input_lock); int ok = g_shutdown_after_flush; pthread_mutex_unlock(&g_input_lock); return ok;
+}
+const char *duo_harness_shutdown_reason(void) {
+    pthread_mutex_lock(&g_input_lock); const char *r = g_shutdown_reason; pthread_mutex_unlock(&g_input_lock); return r;
+}
+int dm_oe_request_exit(void (*done)(void)) {
+    pthread_mutex_lock(&g_input_lock);
+    g_exit_request_count++;
+    int locked = g_exit_locked;
+    if (locked) g_exit_done_cb = done;
+    pthread_mutex_unlock(&g_input_lock);
+    return locked;
+}
+void dm_host_shutdown(const char *why) {
+    pthread_mutex_lock(&g_input_lock);
+    g_shutdown_count++;
+    if (g_save_sync_flush_count > 0) g_shutdown_after_flush = 1;
+    strlcpy(g_shutdown_reason, why ? why : "", sizeof g_shutdown_reason);
+    pthread_mutex_unlock(&g_input_lock);
+}
+int save_sync_flush(int timeout_ms) {
+    (void)timeout_ms;
+    pthread_mutex_lock(&g_input_lock);
+    g_save_sync_flush_count++;
+    pthread_mutex_unlock(&g_input_lock);
+    return 1;
+}
 int front_web_touch(void) { return 0; }
 void dm_session_events_end_boot_failed(void) {}

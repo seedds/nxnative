@@ -1011,6 +1011,8 @@ def finish(key, w, j, c1):
     src, cb_fixed = dmsh_rewrite.bounded_uniform_reads(src)   # statically-bounded computed uniform reads promoted into fixed (ub_padded covers short bindings)
     for b in res['cbufs']:
         if b['slot'] in cb_fixed: b['fixed'] = max(b['fixed'], cb_fixed[b['slot']])
+    try: src = dmsh_rewrite.cb_fits(src)   # remaining c25 uniform-buffer bounds tests behind dm_cb_fits (ub_padded covers short bindings)
+    except ValueError as e: return 'uniform bounds specialization failed', str(e)[:160], None
     # The MSL s<n> number indexes the buffers in binding order, as in dmsh_reflect.reflect. The raw pool table is host data.
     read_only = {i for i, b in enumerate(sorted(res['sbufs'], key=lambda b: b['binding']))
                  if not b['flags'] & 1 and b['cb_slot'] != abi.GMEM_MAP_CB_SLOT}   # BufferUsageFlags.Write (includes atomics)

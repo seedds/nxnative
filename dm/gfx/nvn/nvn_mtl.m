@@ -13054,11 +13054,13 @@ static id<MTLFunction> mtk_nop_fragment(void);
 // dm_bz_fc / dm_rop_fc stay dynamic (DMSH_BLEND_FC_DYNAMIC, reading DMSH_BLEND_BUFFER at run time, matching the offline pair archive).
 enum {
     FN_OFF_BORDER = 1, FN_OFF_BIAS_Z0 = 2, FN_OFF_POOL_MARK = 4, FN_OFF_SPARSE = 8, FN_OFF_SB = 16,
-    FN_OFF_MASK = FN_OFF_BORDER | FN_OFF_BIAS_Z0 | FN_OFF_POOL_MARK | FN_OFF_SPARSE | FN_OFF_SB,
+    FN_OFF_BITS = FN_OFF_BORDER | FN_OFF_BIAS_Z0 | FN_OFF_POOL_MARK | FN_OFF_SPARSE | FN_OFF_SB,
     FN_SPEC_BZ = 32, FN_SPEC_ROP = 64,
 };
-static inline uint64_t fn_off_blend(uint32_t mask, uint32_t bz, uint32_t rop) {
-    return ((uint64_t)mask & FN_OFF_MASK) | FN_SPEC_BZ | FN_SPEC_ROP | ((uint64_t)(bz & 0xffffu) << 8) | ((uint64_t)(rop & 0xffffffu) << 24);
+#define FN_OFF_CB (1ull << 51)
+#define FN_OFF_MASK ((uint64_t)FN_OFF_BITS | FN_OFF_CB)
+static inline uint64_t fn_off_blend(uint64_t mask, uint32_t bz, uint32_t rop) {
+    return (mask & FN_OFF_MASK) | FN_SPEC_BZ | FN_SPEC_ROP | ((uint64_t)(bz & 0xffffu) << 8) | ((uint64_t)(rop & 0xffffffu) << 24);
 }
 static inline uint64_t fn_off_canon(uint64_t off) {
     uint64_t m = off & FN_OFF_MASK;
@@ -13474,6 +13476,7 @@ static id<MTLFunction> fn_load(id<MTLLibrary> lib, NSString *name, NSError **e) 
     if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
     if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, NO);
     if (fc[@"dm_sb_fits"]) fc_set_bool(cv, DMSH_SB_FITS_FC, NO);
+    if (fc[@"dm_cb_fits"]) fc_set_bool(cv, DMSH_CB_FITS_FC, NO);
     fc_set_mwa(cv, fc);
     return fn_spec(lib, name, cv, e);
 }
@@ -13515,8 +13518,8 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
     FnOffSet *set = objc_getAssociatedObject(fd, &g_fn_off_tag);
     if (!set) { set = [FnOffSet new]; objc_setAssociatedObject(fd, &g_fn_off_tag, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     FnOff *o = nil;
-    if (!(off & (FN_SPEC_BZ | FN_SPEC_ROP))) {
-        o = set->m[off & FN_OFF_MASK]; if (!o) o = set->m[off & FN_OFF_MASK] = [FnOff new];
+    if (!(off & (FN_SPEC_BZ | FN_SPEC_ROP | FN_OFF_CB))) {
+        o = set->m[off & FN_OFF_BITS]; if (!o) o = set->m[off & FN_OFF_BITS] = [FnOff new];
     } else {
         if (!set->blend) set->blend = [NSMutableDictionary dictionary];
         NSNumber *kn = @(off);
@@ -13540,7 +13543,8 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
         NSDictionary *fc = ld ? [ld.library newFunctionWithName:ld.name].functionConstantsDictionary : nil;   // the entry's, not f's: a specialized f lists no constants
         int border = (off & FN_OFF_BORDER) && fc[@"dm_border_off"], bz0 = (off & FN_OFF_BIAS_Z0) && fc[@"dm_bc_z0"], pmark = (off & FN_OFF_POOL_MARK) && fc[@"dm_pool_mark_off"], sparse = (off & FN_OFF_SPARSE) && fc[@"dm_sparse_off"], sbf = (off & FN_OFF_SB) && fc[@"dm_sb_fits"];
         int bz_sp = (off & FN_SPEC_BZ) && fc[@"dm_bz_fc"], rop_sp = (off & FN_SPEC_ROP) && fc[@"dm_rop_fc"];
-        if (!border && !bz0 && !pmark && !sparse && !sbf && !bz_sp && !rop_sp) { o->none = 1; return nil; }
+        int cbf = (off & FN_OFF_CB) && fc[@"dm_cb_fits"];
+        if (!border && !bz0 && !pmark && !sparse && !sbf && !bz_sp && !rop_sp && !cbf) { o->none = 1; return nil; }
         if (!cv) { cv = [MTLFunctionConstantValues new]; fc_set_mwa(cv, fc); }
         if (border) fc_set_bool(cv, DMSH_BORDER_FC, YES);
         if (bz0) fc_set_bool(cv, DMSH_BIAS_Z0_FC, YES);
@@ -13549,6 +13553,7 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
         if (sbf) fc_set_bool(cv, DMSH_SB_FITS_FC, YES);
         if (bz_sp) fc_set_uint(cv, DMSH_BLEND_ZERO_FC, fn_off_bz(off));
         if (rop_sp) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, fn_off_rop(off));
+        if (cbf) fc_set_bool(cv, DMSH_CB_FITS_FC, YES);
         o->cv = cv; o->d4 = fn4_spec_desc(ld, cv);
         return o;
     }
@@ -20171,7 +20176,7 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
     // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): the descriptor's name is set when it is made (fn4_note refuses a nil name, pre_fn takes the name its function was made from) and never changed
     NSDictionary *fc = [l.library newFunctionWithName:l.name].functionConstantsDictionary;
     if (!fc.count) return 0;
-    for (NSString *k in fc) if (![k isEqualToString:@"dm_border_off"] && ![k isEqualToString:@"dm_bz_fc"] && ![k isEqualToString:@"dm_rop_fc"] && ![k isEqualToString:@"dm_pool_mark_off"] && ![k isEqualToString:@"dm_sparse_off"] && ![k isEqualToString:@"dm_sb_fits"] && ![k isEqualToString:@"dm_mwa3_fc"]) return 0;
+    for (NSString *k in fc) if (![k isEqualToString:@"dm_border_off"] && ![k isEqualToString:@"dm_bz_fc"] && ![k isEqualToString:@"dm_rop_fc"] && ![k isEqualToString:@"dm_pool_mark_off"] && ![k isEqualToString:@"dm_sparse_off"] && ![k isEqualToString:@"dm_sb_fits"] && ![k isEqualToString:@"dm_cb_fits"] && ![k isEqualToString:@"dm_mwa3_fc"]) return 0;
     return 1;
 }
 static id<MTLComputePipelineState> cps_new_b_a(id<MTLFunction> f, int off, NSError **e, int *archived_out) {   // off: without the border corrections (fn_off), the common dispatch's
@@ -20832,10 +20837,12 @@ static int sbuf_sparse_need_sh(NvShader *sh, int nvn_stage) {
 // predictions never read g_pass.cfmt), without pool read marks when steady-state pools need none, and without the sized sparse storage fallback when every bounded storage/uniform binding
 // fits in its direct Metal buffer
 static int pool_mark_off(void);
+static int cb_fits_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_CB_FITS", 1); return m; }
+static inline int cb_fits_on(void) { return sw_on(cb_fits_mode()); }
 static inline uint64_t pso_off(const pso_key *k, NvShader *fs, int merged) {
     __unsafe_unretained NvShader *vs = (__bridge NvShader *)k->vs;
-    uint32_t mask = (k->border ? 0u : FN_OFF_BORDER) | (k->bias_clamp && vs && vs->depth_zero ? FN_OFF_BIAS_Z0 : 0u) |
-                    (k->pool_mark_off ? FN_OFF_POOL_MARK : 0u) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_checked ? 0u : FN_OFF_SB);
+    uint64_t mask = (k->border ? 0ull : FN_OFF_BORDER) | (k->bias_clamp && vs && vs->depth_zero ? FN_OFF_BIAS_Z0 : 0ull) |
+                    (k->pool_mark_off ? FN_OFF_POOL_MARK : 0ull) | (k->sparse ? 0ull : FN_OFF_SPARSE) | (k->sb_checked ? 0ull : FN_OFF_SB) | (cb_fits_on() ? FN_OFF_CB : 0ull);
     if (!fs || k->bias_clamp || !fs->has_bz) return mask;
     const uint8_t *lm = merged ? k->lmap : NULL;
     uint32_t bz = bz_word_for(k->cfmt, lm, k->blend_en, k->blend);
@@ -20866,8 +20873,8 @@ static inline int sb_checked_need3(NvShader *a, NvShader *b, NvShader *c) {
 static inline int sb_checked_need(NvShader *vs, NvShader *fs) {
     return sb_checked_need3(NULL, vs, fs);
 }
-static inline int cps_off(NvShader *cs, int border, int pmark, int sparse) {
-    return (border ? 0 : FN_OFF_BORDER) | (pmark && cs->rf.tex_pool ? FN_OFF_POOL_MARK : 0) | (sparse ? 0 : FN_OFF_SPARSE) | (sb_checked_need(NULL, cs) ? 0 : FN_OFF_SB);
+static inline uint64_t cps_off(NvShader *cs, int border, int pmark, int sparse) {
+    return (border ? 0ull : FN_OFF_BORDER) | (pmark && cs->rf.tex_pool ? FN_OFF_POOL_MARK : 0ull) | (sparse ? 0ull : FN_OFF_SPARSE) | (sb_checked_need(NULL, cs) ? 0ull : FN_OFF_SB) | (cb_fits_on() ? FN_OFF_CB : 0ull);
 }
 // Early tests can count a discarded fragment or update its attachments before the discard.
 // With only a read-only depth comparison and no observed query, its rejection is invisible to the game.
@@ -21105,7 +21112,7 @@ static id<MTLRenderPipelineState> hybrid_get(const pso_key *k, NvShader *vs, NvS
     if (h) return h;
     MTLRenderPipelineDescriptor *d = vs->has_pull ? pso_desc_pull(k, vs, fs) : nil;
     if (!d) return nil;
-    NSError *e = nil; uint64_t off = (k->border ? 0u : FN_OFF_BORDER) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_checked ? 0u : FN_OFF_SB);   // pair archive specialization (pre_fn, pso_offline.py): dynamic dm_bz_fc/dm_rop_fc serves every blend/ROP state of the pair; dm_sparse_off and dm_sb_fits true for the common fast path
+    NSError *e = nil; uint64_t off = (k->border ? 0ull : FN_OFF_BORDER) | (k->sparse ? 0ull : FN_OFF_SPARSE) | (k->sb_checked ? 0ull : FN_OFF_SB) | (cb_fits_on() ? FN_OFF_CB : 0ull);   // pair archive specialization (pre_fn, pso_offline.py): dynamic dm_bz_fc/dm_rop_fc serves every blend/ROP state of the pair; dm_sparse_off, dm_sb_fits and dm_cb_fits true for the common fast path
     int arch = 0;
     id<MTLRenderPipelineState> ps = pso_build_ex_a(d, off, &e, 0, &arch);
     if (!ps) { hy_base_kick(d, off); g_hy_none++; return nil; }
@@ -21262,6 +21269,7 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
     if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
     if (fc[@"dm_sb_fits"]) fc_set_bool(cv, DMSH_SB_FITS_FC, sw_on(sb_fits_mode()) ? YES : NO);
+    if (fc[@"dm_cb_fits"]) fc_set_bool(cv, DMSH_CB_FITS_FC, cb_fits_on() ? YES : NO);
     fc_set_mwa(cv, fc);
     return fn4_spec_desc(ld, cv);
 }
@@ -27089,7 +27097,8 @@ static __attribute__((noinline)) uint64_t cbuf_slot_u_slow(__unsafe_unretained N
 }
 static inline __attribute__((always_inline)) uint64_t cbuf_slot_u(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, uint64_t pgen, __unsafe_unretained id<MTLBuffer> *use) {
     int reg = b->reg; const p_bind_buf *u = reg < 16 ? &S.ubo[nvn_stage][reg] : NULL; void *mb; uint64_t gpu;
-    if (u && u->addr && u->size && __builtin_expect(ub_bound(u->size) >= 4u * b->fixw, 1) && cb_gpu_addr(nvn_stage, reg, u->addr, u->size, pgen, &mb, &gpu)
+    uint32_t need = (sh->rf.cbsize && cb_fits_on()) ? 65536u : (4u * b->fixw);
+    if (u && u->addr && u->size && __builtin_expect(ub_bound(u->size) >= need, 1) && cb_gpu_addr(nvn_stage, reg, u->addr, u->size, pgen, &mb, &gpu)
         && (!g_nubd || !ubd_hits(u->addr, u->addr + cb_len(sh, reg, u->size)))) {
         *use = (__bridge id<MTLBuffer>)mb;
         return __builtin_expect(mtl_ub_snap_mode() != 0, 1) ? ub_snap(u->addr, cb_len(sh, reg, u->size), u->size, gpu, use) : gpu;
@@ -27100,10 +27109,11 @@ static uint64_t cbuf_slot(__unsafe_unretained NvShader *sh, int nvn_stage, const
     int reg = b->reg; const p_bind_buf *u = reg < 16 ? &S.ubo[nvn_stage][reg] : NULL;
     void *mb; uint64_t mo, gpu;
     uint64_t ul = u ? cb_len(sh, reg, u->size) : 0;
+    uint32_t need = (sh->rf.cbsize && cb_fits_on()) ? 65536u : (4u * b->fixw);
     // A bind can advertise a full constant bank over a smaller allocation. The proven
     // read extent must fit the pool before the shader can use that allocation directly.
     if (!u || !u->addr || !u->size || (!mtl_gpu_addr(u->addr, u->size, &mb, &mo, &gpu)
-        && !(ul < u->size && ul >= 4u * b->fixw && mtl_gpu_addr(u->addr, ul, &mb, &mo, &gpu)))) {
+        && !(ul < u->size && ul >= need && mtl_gpu_addr(u->addr, ul, &mb, &mo, &gpu)))) {
         // A slot the game bound empty itself (size 0): every read is past the binding's size, which reads 0 on Maxwell as for a short binding (ub_padded), so the zero bank
         // is what it reads. Resident Evil 4 binds compute slot 1 so before every dispatch of 4e06df4bbdf9b7c9, whose cb1 reads it does not use. Noted once; a slot never bound and
         // an address in no pool stay red
@@ -27114,9 +27124,9 @@ static uint64_t cbuf_slot(__unsafe_unretained NvShader *sh, int nvn_stage, const
             MLOG("[RED] stage %d cb%d has no uniform buffer bound: shader %s, address %#llx size %#llx (frame %llu)%s", nvn_stage, reg, sh->key, u ? (unsigned long long)u->addr : 0ull, u ? (unsigned long long)u->size : 0ull,
                  (unsigned long long)atomic_load(&g_cur_frame), note); }
         *use = zero_bank(); return zero_bank_gpu(); }
-    if (__builtin_expect(ub_bound(u->size) < 4u * b->fixw, 0)) {   // bound shorter than the shader reads it at fixed offsets: those reads give 0, as on Maxwell
+    if (__builtin_expect(ub_bound(u->size) < need, 0)) {   // bound shorter than the shader reads it at fixed offsets (or < 64 KiB under dm_cb_fits): those reads give 0, as on Maxwell
         void *rb; uint64_t ro, rg, live = u->size && mtl_gpu_addr(u->addr, ub_bound(u->size), &rb, &ro, &rg) && rb == mb ? ub_bound(u->size) : u->size;   // the pool may end before the rounded size
-        id<MTLBuffer> pb; uint64_t pg = ub_padded(sh, nvn_stage, reg, u, live, 4u * b->fixw, (const uint8_t *)[(__bridge id<MTLBuffer>)mb contents] + mo, &pb); *use = pb; return pg; }
+        id<MTLBuffer> pb; uint64_t pg = ub_padded(sh, nvn_stage, reg, u, live, need, (const uint8_t *)[(__bridge id<MTLBuffer>)mb contents] + mo, &pb); *use = pb; return pg; }
     *use = (__bridge id<MTLBuffer>)mb;
     if (g_nubd && ubd_hits(u->addr, u->addr + ul)) {   // inline updates deferred in this pass (see mtl_sub_update); ubd_conflict made sure they cover the binding or the rest can be read from memory
         uint64_t g; const uint8_t *c; if (ubd_covers(u->addr, u->addr + ul)) gpu = ubd_shadow(u->addr, u->addr + ul);
@@ -28548,7 +28558,7 @@ static void pso_predict_rest_(void) {
             if (hm_get_id(&g_pp_looked, &bk)) continue;   // its base is being looked up, or was: found it is made by now, missing its build was admitted or its draw waits
             hm_put_id(&g_pp_looked, &bk, NSNull.null);
             if (i >= na) qb_looked++;
-            pso_bg_look(qk, d, qv->has_pull ? pso_desc_pull(qk, qv, qf) : nil, pso_off(qk, qf, 0), (qk->border ? 0u : FN_OFF_BORDER) | (qk->sparse ? 0u : FN_OFF_SPARSE) | (qk->sb_checked ? 0u : FN_OFF_SB), i < na ? 2 : 1, budget);
+            pso_bg_look(qk, d, qv->has_pull ? pso_desc_pull(qk, qv, qf) : nil, pso_off(qk, qf, 0), (qk->border ? 0ull : FN_OFF_BORDER) | (qk->sparse ? 0ull : FN_OFF_SPARSE) | (qk->sb_checked ? 0ull : FN_OFF_SB) | (cb_fits_on() ? FN_OFF_CB : 0ull), i < na ? 2 : 1, budget);
             continue;
         }
         if (hy && hybrid_get(qk, qv, qf) != nil) continue;   // a whole pipeline (no base to look up): its stand-in, as before
@@ -33754,7 +33764,7 @@ static uint64_t loop_state(NvShader *cs) {
 }
 enum { CPS_DIED_RETRY_MAX = 3 };
 static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
-    int off = cps_off(cs, border_need(cs, 5), cs->rf.tex_pool && !cs->rf.img_pool_rw && pool_mark_off(), sbuf_sparse_need_sh(cs, 5));
+    uint64_t off = cps_off(cs, border_need(cs, 5), cs->rf.tex_pool && !cs->rf.img_pool_rw && pool_mark_off(), sbuf_sparse_need_sh(cs, 5));
     cps_key k = {(__bridge const void *)cs, (uintptr_t)off};
     id<MTLComputePipelineState> ps = (__bridge id<MTLComputePipelineState>)pso_gen_get(&g_cps, &g_cps_evict, &g_cps_warm, &k);
     if (!ps) {

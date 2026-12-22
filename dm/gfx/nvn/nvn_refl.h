@@ -70,6 +70,7 @@ typedef struct {
     uint8_t dyn;             // Has TEXD / SAMPD bindings: c2's texture and sampler tables hold slot indices for this shader
     uint16_t tbias_n;        // The offset table's length in entries (its TBIAS binding; dmsh_abi.h DMSH_TBIAS_BANK), 0 = none
     uint8_t sblen;           // Has the length table of its bounded storage buffers (an SBLEN binding; dmsh_abi.h DMSH_SBLEN_BANK)
+    uint8_t cbsize;          // Has the size table of its dynamically indexed uniform buffers (a CBSIZE binding; dmsh_abi.h DMSH_CBSIZE_BANK)
     uint8_t has_as;          // Has stage acceleration structure bindings (NVN_RB_AS; Ampere TTU inline RayQuery)
     uint8_t sblen_fits;      // Shader has bounded storage bindings (sbx != 0) gated behind dm_sb_fits (DMSH_SB_FITS_FC); host verifies fit/ordinary whole pool at bind time
     uint8_t pool, tex_pool, img_pool_rw;  // Has TEXP / SAMPP / IMGP bindings (pool), a marked texture pool TEXP (tex_pool), or a marked writable non-buffer image pool IMGP (img_pool_rw; dm_pool_mark)

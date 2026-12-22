@@ -384,20 +384,40 @@ def bounded_uniform_reads(msl):
     out = BIT0_BODY.sub(body, msl)
     return (out, extra) if out != msl else (msl, {})
 
+# Dynamic uniform-buffer size-table tests behind one function constant (abi.CB_FITS_FC). Remaining DMSH_CBSIZE_BANK comparisons after bounded_uniform_reads become
+# (dm_cb_fits_on || test); the host specializes dm_cb_fits = true (nvn_mtl.m FN_OFF_CB) when every CBUF slot is >= 64 KiB or zero-padded to 64 KiB via ub_padded.
+CB_FITS_FC = (f'constant bool dm_cb_fits [[function_constant({abi.CB_FITS_FC})]];\n'
+              'constant bool dm_cb_fits_on = is_function_constant_defined(dm_cb_fits) && dm_cb_fits;\n')
+_CSIZE_ANY = r'\((?:\(\*spvDescriptorSet0\.[a-z]+_c%d\)|\b[a-z]+_c%d)\._m0\[\d+\]\.[xyzw] >> (?:2|4)u\)' % (abi.CBSIZE_BANK, abi.CBSIZE_BANK)
+_CBTEST = re.compile(r'(?<= = )[^;\n]+ < %s(?=;)' % _CSIZE_ANY)
+
+def cb_fits(msl):
+    """Gate remaining DMSH_CBSIZE_BANK uniform-buffer bounds tests behind dm_cb_fits (see CB_FITS_FC); unchanged MSL for a shader without them."""
+    m_desc, m_ref = '_c%d)._m0[' % abi.CBSIZE_BANK, '_c%d._m0[' % abi.CBSIZE_BANK
+    if (m_desc not in msl and m_ref not in msl) or 'dm_cb_fits_on' in msl: return msl
+    tests = len(re.findall(r' < ' + _CSIZE_ANY, msl))
+    out, n = _CBTEST.subn(lambda m: '(dm_cb_fits_on || %s)' % m.group(0), msl)
+    if n != tests: raise ValueError(f'uniform bounds specialization: {tests - n} of {tests} size-table tests not in a recognized form')
+    if not n: return msl
+    head = re.search(r'^using namespace metal;\n', out, re.M)
+    if not head: raise ValueError('uniform bounds specialization: no "using namespace metal;" to put dm_cb_fits after')
+    return out[:head.end()] + CB_FITS_FC + out[head.end():]
+
 # Bounded c[0] storage-buffer length-table tests behind one function constant (abi.SB_FITS_FC). Each length-table comparison, (uint(i) + before) < total (from the translator
-# or dmsh_wide.wide_loads) or _word + before < total (from storage_subword_msl), becomes (dm_sb_fits_on || test). Emitted only for shaders whose bounded storage buffers are all
-# c[0] SBUFP / UBOP (dmsh_build.py finish): the host specializes dm_sb_fits = true (nvn_mtl.m sb_note, FN_OFF_SB) while every bounded binding has a known size fitting inside its
-# direct Metal buffer (sparse page-table lookup is guarded separately by DMSH_SPARSE_OFF_FC). Undefined or false, every access is tested as before (docs/reference/shaders.md,
-# Storage bounds in shaders whose bindings fit).
+# or dmsh_wide.wide_loads) or _word + before < total (from storage_subword_msl), becomes (dm_sb_fits_on || test), including helper-function ref parameters (e.g. fp_c27._m0[...]).
+# Emitted only for shaders whose bounded storage buffers are all c[0] SBUFP / UBOP (dmsh_build.py finish): the host specializes dm_sb_fits = true (nvn_mtl.m sb_note, FN_OFF_SB)
+# while every bounded binding has a known size fitting inside its direct Metal buffer (sparse page-table lookup is guarded separately by DMSH_SPARSE_OFF_FC). Undefined or false,
+# every access is tested as before (docs/reference/shaders.md, Storage bounds in shaders whose bindings fit).
 SB_FITS_FC = (f'constant bool dm_sb_fits [[function_constant({abi.SB_FITS_FC})]];\n'
               'constant bool dm_sb_fits_on = is_function_constant_defined(dm_sb_fits) && dm_sb_fits;\n')
-_SBTEST = re.compile(r'(?:\(uint\([^()\n]+\) \+ %s\)|_\d+ \+ %s) < %s' % (_STABLE, _STABLE, _STABLE))
+_STABLE_ANY = r'(?:\(\*spvDescriptorSet0\.[a-z]+_c%d\)|\b[a-z]+_c%d)\._m0\[\d+\]\.[xyzw]' % (abi.SBLEN_BANK, abi.SBLEN_BANK)
+_SBTEST = re.compile(r'(?:\(uint\([^()\n]+\) \+ %s\)|_\d+ \+ %s) < %s' % (_STABLE_ANY, _STABLE_ANY, _STABLE_ANY))
 
 def sb_fits(msl):
     """Gate DMSH_SBLEN_BANK length-table tests behind dm_sb_fits (see SB_FITS_FC); unchanged MSL for a shader without them."""
-    marker = '_c%d)._m0[' % abi.SBLEN_BANK
-    if marker not in msl or 'dm_sb_fits_on' in msl: return msl
-    tests = len(re.findall(r' < \(\*spvDescriptorSet0\.[a-z]+' + re.escape(marker), msl))
+    m_desc, m_ref = '_c%d)._m0[' % abi.SBLEN_BANK, '_c%d._m0[' % abi.SBLEN_BANK
+    if (m_desc not in msl and m_ref not in msl) or 'dm_sb_fits_on' in msl: return msl
+    tests = len(re.findall(r' < ' + _STABLE_ANY, msl))
     out, n = _SBTEST.subn(lambda m: '(dm_sb_fits_on || %s)' % m.group(0), msl)
     if n != tests: raise ValueError(f'storage bounds specialization: {tests - n} of {tests} length-table tests not in a recognized form')
     if not n: return msl

@@ -259,3 +259,7 @@
 #define DMSH_LOOP_SLOT 28
 #define DMSH_LOOP_BYTES 16
 #define DMSH_LOOP_HIT 8
+// Dynamic uniform-buffer size-table elision (bool, shaders with remaining DMSH_CBSIZE_BANK tests after bounded_uniform_reads, dmsh_rewrite.py cb_fits):
+// true compiles out c[25] bounds tests when the host guarantees every bound CBUF slot is >= 64 KiB or zero-padded to 64 KiB via ub_padded (nvn_mtl.m FN_OFF_CB).
+// Index 238 (224..231 are DMSH_SINT_FC). False or undefined keeps every c[25] test.
+#define DMSH_CB_FITS_FC 238

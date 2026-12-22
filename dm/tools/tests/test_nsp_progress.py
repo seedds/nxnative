@@ -75,6 +75,38 @@ class Json(unittest.TestCase):
         steps = [e['step'] for e in es if e['ev'] == 'step']
         self.assertEqual(steps, ['applegpu_g16g: compiling', 'applegpu_g16g: merging 3 batches (metal-pack)', 'prewarm: 2 R and M rows'])
 
+    def test_pipeline_eta_restarts_for_compute(self):
+        # Serial render batches, then the much smaller compute batches that run concurrently and finish out of order.
+        self.prog.stage('Pipeline archive')
+        lines = nsp.PsoLines()
+        with mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+            for seconds, line in [(0, 'render batch 1/35: 1000 bases, compiling or checking cache'),
+                                  (30, 'render batch 1/35: ready (compiled)'),
+                                  (1, 'compute batch 1/258: 16 compute pipelines, compiling or checking cache'),
+                                  (2, 'compute batch 2/258: ready (compiled)'),
+                                  (2, 'compute batch 1/258: ready (reused)'),
+                                  (2, 'compute batch 4/258: 16 compute pipelines, compiling or checking cache'),
+                                  (0, 'compute batch 3/258: ready (compiled)'),
+                                  (2, 'compute batch 4/258: ready (compiled)')]:
+                self.now += seconds
+                self.assertTrue(lines('pso_offline: applegpu_g17g: ' + line))
+        self.prog.end()
+        progress = [(e['step'], e['done'], e['total'], e['eta']) for e in self.events('progress') if e['done'] is not None]
+        self.assertEqual(progress[0], ('g17g: render', 0, 35, None))
+        self.assertEqual(progress[1], ('g17g: render', 1, 35, 34 * 30))
+        self.assertEqual(progress[2], ('g17g: compute', 0, 258, None))
+        self.assertEqual(progress[-1], ('g17g: compute', 4, 258, 254 * 2))
+
+    def test_pipeline_kinds_and_architectures(self):
+        self.prog.stage('app build')
+        lines = nsp.PsoLines()
+        for arch, kind, total in (('applegpu_g14s', 'render', 5), ('applegpu_g16g', 'compute', 2), ('g18p', 'render', 2)):
+            lines(f'pso_offline: {arch}: {kind} batch 1/{total}: 16 {"bases" if kind == "render" else "compute pipelines"}, compiling or checking cache')
+            self.now += 1
+            lines(f'pso_offline: {arch}: {kind} batch 1/{total}: ready (reused)')
+            e = self.events('progress')[-1]
+            self.assertEqual((e['step'], e['done'], e['total'], e['unit']), (f'{arch.removeprefix("applegpu_")}: {kind}', 1, total, 'batches'))
+
     def test_prewarm_batches_are_a_bar(self):
         self.prog.stage('Pipeline archive', step='applegpu_g16g (metal-tt)')
         lines = nsp.PsoLines()
@@ -94,16 +126,18 @@ class Json(unittest.TestCase):
             self.prog.stage('app build', step='starting')
             w = nsp.IpaWatch(Path(__file__).resolve().parents[3], t, t / 'G.ipa')
             for line in ('[12:00:00] pipeline archive for g18p (metal-tt; minutes when its inputs changed)',
-                         '[12:00:01] pso_offline: applegpu_g18p: batch 1/2: 1000 bases, compiling or checking cache',
-                         '[12:00:02] pso_offline: applegpu_g18p: batch 1/2: ready (compiled)',
-                         '[12:00:03] pso_offline: applegpu_g18p: merging 2 batches',
-                         '[12:00:04] pso_offline: prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'):
+                         '[12:00:01] pso_offline: applegpu_g18p: render batch 1/1: 42 bases, compiling or checking cache',
+                         '[12:00:02] pso_offline: applegpu_g18p: render batch 1/1: ready (compiled)',
+                         '[12:00:03] pso_offline: applegpu_g18p: compute batch 1/1: 16 compute pipelines, compiling or checking cache',
+                         '[12:00:04] pso_offline: applegpu_g18p: compute batch 1/1: ready (reused)',
+                         '[12:00:05] pso_offline: applegpu_g18p: merging 2 batches',
+                         '[12:00:06] pso_offline: prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'):
                 w.line(line); self.now += 1
         steps = [e['step'] for e in self.events('step')]
-        self.assertEqual(steps, ['pipeline archive (metal-tt)', 'applegpu_g18p: compiling', 'applegpu_g18p: merging 2 batches (metal-pack)',
-                                 'prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'])
-        counts = [(e['done'], e['total'], e['unit']) for e in self.events('progress') if e['step'] == 'applegpu_g18p: compiling']
-        self.assertEqual(counts, [(0, 2, 'batches'), (1, 2, 'batches')])
+        self.assertEqual(steps, ['pipeline archive (metal-tt)', 'g18p: render', 'g18p: compute',
+                                 'applegpu_g18p: merging 2 batches (metal-pack)', 'prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'])
+        counts = [(e['done'], e['total'], e['unit']) for e in self.events('progress') if e['step'] in ('g18p: render', 'g18p: compute')]
+        self.assertEqual(counts, [(0, 1, 'batches'), (1, 1, 'batches')] * 2)
 
     def test_build_shaders_tail_and_regression_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,6 +340,28 @@ class Cli(unittest.TestCase):
         self.assertIn('[RED] not a folder:', es[-1]['msg'])
 
 class HumanModes(unittest.TestCase):
+    def test_pipeline_bar_keeps_the_eta_in_view(self):
+        prog = nsp.Progress('bar')
+        with mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp.threading, 'Thread'), mock.patch.object(nsp.time, 'time', return_value=0) as clock:
+            prog.plan(6); prog.stage('Pipeline archive')
+            lines = nsp.PsoLines()
+            lines('pso_offline: applegpu_g17g: compute batch 1/258: 16 compute pipelines, compiling or checking cache')
+            clock.return_value = 30
+            lines('pso_offline: applegpu_g17g: compute batch 1/258: ready (compiled)')
+            line = prog._line(prog.cur, 80)
+            self.assertLess(len(line), 80)
+            self.assertIn('1/258', line)
+            self.assertIn('ETA 2:08:30', line)
+            # Narrow widths drop the unit before clipping the ETA (also covering prewarm).
+            clock.return_value = 600
+            prog.set(step='prewarm (applegpu_g17g)', done=0, total=3, unit='batches')
+            clock.return_value = 630
+            prog.set(done=1)
+            pw_line = prog._line(prog.cur, 80)
+            self.assertLess(len(pw_line), 80)
+            self.assertIn('1/3', pw_line)
+            self.assertIn('ETA 1:00', pw_line)
+
     def test_lines(self):
         for mode in ('bar', 'lines', 'off'):
             with self.subTest(mode=mode), contextlib.redirect_stdout(io.StringIO()) as out:

@@ -57,6 +57,15 @@ import romfs, shader_lib   # the libraries may be one file (shader_lib.py), read
 import dmsh_abi as abi, dmsh_side
 import vol_space   # the space metal-tt may write, with what APFS frees on demand
 
+_PRINT_LOCK = threading.Lock()
+
+
+def _say(msg):
+    """Write one newline-terminated line atomically so concurrent compute workers never interleave stdout."""
+    with _PRINT_LOCK:
+        sys.stdout.write(msg + '\n')
+        sys.stdout.flush()
+
 # The function constants the host sets on a base or compute pipeline (nvn_mtl.m pre_fn / fn_load), by name: (index, bool or uint value). dm_border_off, dm_sparse_off and dm_sb_fits are true (almost no
 # draw or dispatch binds a border twin, a sparse virtual-pool storage buffer, or a non-fitting c[0] storage buffer; shaders with SBUFU / SBUFQ do not declare dm_sb_fits); dm_bz_fc and dm_rop_fc are BLEND_FC_DYNAMIC (0x80000000) so one pulling base in the pair archive serves
 # every blend and ROP state as hybrid stand-ins (hybrid_get), while steady-state pipelines specialize exact per-pipeline words (compiling dm_blend0 away at 0/0 and constant-folding per output
@@ -727,7 +736,7 @@ def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, 
         if sparse_bad_fns is not None:
             ec = ever_clean if ever_clean is not None else set()
             sparse_bad_fns.update(fn for fn in _item_fns(item) if fn_has_sparse(*fn) and fn not in ec)
-        print(f'pso_offline: {arch}: compiled {item_desc(item)} with dm_sparse_off=false after compiler failure ({compiler_line(why)})', flush=True)
+        _say(f'pso_offline: {arch}: compiled {item_desc(item)} with dm_sparse_off=false after compiler failure ({compiler_line(why)})')
         return None
     def save_piece():
         iso_dir.mkdir(parents=True, exist_ok=True)
@@ -735,11 +744,11 @@ def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, 
         os.replace(part, dst)
         return dst
     def report_bad(item, why):
-        print(f'[RED] pso_offline: {arch}: metal-tt cannot compile {item_desc(item)} ({compiler_line(why)}): left out of the archive, the device builds it', flush=True)
+        _say(f'[RED] pso_offline: {arch}: metal-tt cannot compile {item_desc(item)} ({compiler_line(why)}): left out of the archive, the device builds it')
     try:
         bad = isolate(
             items, run,
-            on_start=lambda n: print(f'pso_offline: {arch}: metal-tt failed on {n} pipelines, isolating ...', flush=True),
+            on_start=lambda n: _say(f'pso_offline: {arch}: metal-tt failed on {n} pipelines, isolating ...'),
             on_bad=report_bad,
             recover=recover,
             save_piece=save_piece,
@@ -963,16 +972,16 @@ class Scratch:
                     return d
                 if not self._warned:
                     self._warned = True
-                    print(f'[RED] pso_offline: local scratch ({self._root}) has less than {need / 2**30:.1f} GB free: {name} runs on {self.fs} ({self.work}) and may hang on a network share', flush=True)
+                    _say(f'[RED] pso_offline: local scratch ({self._root}) has less than {need / 2**30:.1f} GB free: {name} runs on {self.fs} ({self.work}) and may hang on a network share')
                 return None
             base = local_scratch_root(need)
             if base is None:
                 if not self._warned:
                     self._warned = True
-                    print(f'[RED] pso_offline: {self.work} is on {self.fs} and neither WORK nor {tempfile.gettempdir()} has {need / 2**30:.1f} GB free for local scratch: metal-tt works on {self.fs} and may hang on a network share', flush=True)
+                    _say(f'[RED] pso_offline: {self.work} is on {self.fs} and neither WORK nor {tempfile.gettempdir()} has {need / 2**30:.1f} GB free for local scratch: metal-tt works on {self.fs} and may hang on a network share')
                 return None
             self._root = Path(tempfile.mkdtemp(prefix='pso_offline-', dir=base))
-            print(f'pso_offline: {self.work} is on {self.fs}: compiler scratch runs locally ({self._root})', flush=True)
+            _say(f'pso_offline: {self.work} is on {self.fs}: compiler scratch runs locally ({self._root})')
             d = self._root / name; d.mkdir(parents=True)
             return d
 
@@ -1159,12 +1168,12 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     sparse_fb_all, fb_lock = set(), threading.Lock()
     for old in [*(work / f'batches.{arch}').glob('[0-9]*'), *(work / f'batches.{arch}').glob('c[0-9]*')]:   # the groups of a longer list than this one
         if old.name not in names: shutil.rmtree(old)
-    def one(index, name, group, cgroup):
-        print(f'pso_offline: {arch}: batch {index}/{total}: {f"{len(group)} bases" if group else f"{len(cgroup)} compute pipelines"}, compiling or checking cache', flush=True)
+    def one(kind, index, kind_total, name, group, cgroup):
+        _say(f'pso_offline: {arch}: {kind} batch {index}/{kind_total}: {f"{len(group)} bases" if group else f"{len(cgroup)} compute pipelines"}, compiling or checking cache')
         kb, ec, sbf = (known_bad, ever_clean, sparse_bad_fns) if group else (None, None, None)
         bdir = work / f'batches.{arch}' / name
         piece, reused = compile_batch(lib_dir, group, bdir, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec, sparse_bad_fns=sbf)
-        print(f'pso_offline: {arch}: batch {index}/{total}: ready ({"reused" if reused else "compiled"})', flush=True)
+        _say(f'pso_offline: {arch}: {kind} batch {index}/{kind_total}: ready ({"reused" if reused else "compiled"})')
         fb, fc = read_failed(bdir, arch)
         sfb = read_sparse_fallback(bdir, arch)
         with fb_lock:
@@ -1181,19 +1190,19 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
                         except (OSError, ValueError): cs = ()
                         if 'dm_sparse_off' in cs: sparse_bad_fns.add((lib, entry))
         return piece
-    base_groups, compute_groups = [(i, g) for i, g in enumerate(groups, 1) if g[1]], [(i, g) for i, g in enumerate(groups, 1) if not g[1]]
-    pieces = [one(i, *g) for i, g in base_groups]
+    base_groups, compute_groups = [g for g in groups if g[1]], [g for g in groups if not g[1]]
+    pieces = [one('render', i, len(base_groups), *g) for i, g in enumerate(base_groups, 1)]
     with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as pool:   # a failed group stops the build once the others under way have finished (their pieces stay cached)
-        futures = [pool.submit(one, i, *g) for i, g in compute_groups]
+        futures = [pool.submit(one, 'compute', i, len(compute_groups), *g) for i, g in enumerate(compute_groups, 1)]
         pieces += [f.result() for f in futures]
     if sparse_fallbacks is not None: sparse_fallbacks.update(sparse_fb_all)
     all_groups = base_groups + compute_groups
-    chunks = parts_of(pieces, [len(g[1]) + len(g[2]) for _, g in all_groups], part_pipelines)
+    chunks = parts_of(pieces, [len(g[1]) + len(g[2]) for g in all_groups], part_pipelines)
     failed_b, failed_c = set(failed[0]), set(failed[1])
     chunk_items, pos = [], 0
     for chunk in chunks:
         c_bases, c_computes = [], []
-        for _, (_, gb, gc) in all_groups[pos:pos + len(chunk)]:
+        for _, gb, gc in all_groups[pos:pos + len(chunk)]:
             c_bases.extend(b for b in gb if b not in failed_b)
             c_computes.extend(c for c in gc if c not in failed_c)
         chunk_items.append((c_bases, c_computes)); pos += len(chunk)

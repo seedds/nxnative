@@ -275,6 +275,13 @@
 - **Fix:** `metallib()` runs from the files' common folder with relative paths and an absolute output path, so the command length no longer depends on the work folder's name.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md), with its dump in a folder named after both games of the cartridge. Applies to every Vulkan game's shader step.
 
+### Pipeline compilation estimates hours until the merge
+
+- **Symptom:** after 11 of 293 batches the build estimated 2 h 29 min until the merge. The remaining batches took 14 min 36 s, and concurrent compute workers occasionally glued two status lines together, dropping ready counts.
+- **Cause:** `pso_offline.py` numbered the 35 serial render batches (up to 1,000 bases each) and 258 parallel compute batches (up to 16 pipelines each) in one `1..293` sequence, so `Progress._eta` projected the slow render-batch rate across all compute batches; worker threads in `ThreadPoolExecutor` also called unsynchronized `print(..., flush=True)`, interleaving text before newlines.
+- **Fix:** `pso_offline.py` now writes concurrent worker lines atomically under a lock (`_say`) and reports `render batch` and `compute batch` counts separately. `PsoLines` maps them to `<arch>: render` and `<arch>: compute` steps (restarting the count and ETA for compute), and `Progress._line` drops `unit` on narrow terminals before clipping the ETA.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) v131072 on an M5 ([PR #4237](https://github.com/seedds/nxnative/pull/4237)). Checked in `dm/tools/tests/test_pso_offline.py` and `dm/tools/tests/test_nsp_progress.py`.
+
 ### The shader step stands at 99% after the last shader
 
 - **Symptom:** a shader build's progress line stops just short of its total (`42,811 of 42,848` for Ocarina of Time, every shader from the cache) and stays frozen through the late mesh, library-image and table steps before the stage ends, which looks like a hang.

@@ -69,23 +69,51 @@ def unpack(folder, say=print):
     return True
 
 
+def _publish_tar(part, tar, overwrite=True):
+    if overwrite:
+        os.replace(part, tar)
+        return True
+    try:
+        os.link(part, tar)
+    except FileExistsError:
+        return False
+    except OSError:   # filesystems without hard links (e.g. exFAT): re-check under the parent lock before replace
+        if tar.exists(): return False
+        os.replace(part, tar)
+        return True
+    part.unlink(missing_ok=True)
+    return True
+
+
+def _pack_locked(folder, say=print, xattrs=False, overwrite=True, verify=None):
+    folder = Path(folder); tar = tar_of(folder); part = Path(f'{tar}.part'); gone = Path(f'{folder}.gone')
+    if not folder.is_dir() or folder.is_symlink(): return False
+    if not overwrite and tar.exists(): return False
+    try:
+        subprocess.run(['tar', '--xattrs' if xattrs else '--no-xattrs', '--format=pax', '-cf', part, '-C', folder, '.'], check=True, capture_output=True, env=dict(os.environ, COPYFILE_DISABLE='1'))
+        if verify is not None and not verify():
+            part.unlink(missing_ok=True)
+            return False
+        if not _publish_tar(part, tar, overwrite=overwrite):
+            part.unlink(missing_ok=True)
+            return False
+        os.rename(folder, gone)
+        _remove(gone)
+        return True
+    except (OSError, subprocess.CalledProcessError) as e:
+        say(f'[RED] could not pack {folder}, it stays a folder: {getattr(e, "stderr", b"")[:300] if isinstance(e, subprocess.CalledProcessError) else e}')
+        try: part.unlink(missing_ok=True)
+        except OSError: pass
+        return False
+
+
 def pack(folder, say=print, xattrs=False):
     """Replace folder with its tar and release unpack's lock. A folder another build is using is left to that build, which packs it at its end.
     A pack that fails (a full drive) is one [RED] line, not an error: the build is done, and the folder stays for the next one.
     xattrs: keep extended attributes, which `tar --xattrs -xf` restores (a RomFS folder's case-collision names, hle_fs.c's guest_name; the two caches have none they need)"""
-    folder = Path(folder); tar = tar_of(folder); part = Path(f'{tar}.part'); gone = Path(f'{folder}.gone')
+    folder = Path(folder)
     if not _lock(folder): return
-    try:
-        if not folder.is_dir(): return
-        try:
-            subprocess.run(['tar', '--xattrs' if xattrs else '--no-xattrs', '--format=pax', '-cf', part, '-C', folder, '.'], check=True, capture_output=True, env=dict(os.environ, COPYFILE_DISABLE='1'))
-            os.replace(part, tar)
-            os.rename(folder, gone)
-            _remove(gone)
-        except (OSError, subprocess.CalledProcessError) as e:
-            say(f'[RED] could not pack {folder}, it stays a folder: {getattr(e, "stderr", b"")[:300] if isinstance(e, subprocess.CalledProcessError) else e}')
-            try: part.unlink(missing_ok=True)
-            except OSError: pass
+    try: _pack_locked(folder, say, xattrs=xattrs, overwrite=True)
     finally: _unlock(folder)
 
 
@@ -107,17 +135,35 @@ def pack_quiet(work, say=print, days: float = QUIET_DAYS, min_files=QUIET_MIN_FI
     environment (pyvenv.cfg) stays, however long it goes unchanged: its files are read and not written, and scripts run it by its path.
     An existing <name>.tar is never overwritten. The tar must fit on the drive beside the folder, with QUIET_FREE to spare. Returns the names packed"""
     done, since = [], time.time() - days * 86400
+    work_p = Path(work)
+    if not work_p.is_dir() or str(work_p) in _locks: return done
+    sentinel = work_p / '_'
+    if not _lock(sentinel): return done
     try:
-        with os.scandir(work) as it: entries = sorted((e for e in it if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
-    except OSError: return done
-    for e in entries:
-        if e.name == 'regress' or e.name.endswith(('.gone', '.unpack')) or tar_of(e.path).exists() or os.path.isfile(os.path.join(e.path, 'pyvenv.cfg')): continue
         try:
-            if os.stat(e.path).st_ctime >= since or not (size := _quiet_size(e.path, since)) or size[0] < min_files: continue
-            if vol_space.raw_free_bytes(work) < size[1] + QUIET_FREE:   # unallocated space only (not free_bytes): housekeeping nobody asked for makes macOS purge nothing
-                say(f'{e.path} stays a folder: no room for its {size[1] / 2**30:.1f} GB tar'); continue
-        except OSError: continue
-        say(f'packing {e.path}, untouched for {days} days: {size[0]:,} files into one file')
-        pack(e.path, say, xattrs=True)
-        if tar_of(e.path).is_file() and not os.path.isdir(e.path): done.append(e.name)
+            with os.scandir(work_p) as it: entries = sorted((e for e in it if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
+        except OSError: return done
+        for e in entries:
+            if e.name == 'regress' or e.name.endswith(('.gone', '.unpack')) or tar_of(e.path).exists() or os.path.isfile(os.path.join(e.path, 'pyvenv.cfg')): continue
+            try:
+                if os.stat(e.path, follow_symlinks=False).st_ctime >= since or not (size := _quiet_size(e.path, since)) or size[0] < min_files: continue
+                if vol_space.raw_free_bytes(work_p) < size[1] + QUIET_FREE:   # unallocated space only (not free_bytes): housekeeping nobody asked for makes macOS purge nothing
+                    say(f'{e.path} stays a folder: no room for its {size[1] / 2**30:.1f} GB tar'); continue
+            except OSError: continue
+            say(f'packing {e.path}, untouched for {days} days: {size[0]:,} files into one file')
+
+            def still_quiet(path=e.path):
+                try:
+                    return (
+                        not tar_of(path).exists()
+                        and not os.path.isfile(os.path.join(path, 'pyvenv.cfg'))
+                        and os.stat(path, follow_symlinks=False).st_ctime < since
+                        and _quiet_size(path, since) is not None
+                    )
+                except OSError:
+                    return False
+
+            if _pack_locked(e.path, say, xattrs=True, overwrite=False, verify=still_quiet):
+                done.append(e.name)
+    finally: _unlock(sentinel)
     return done

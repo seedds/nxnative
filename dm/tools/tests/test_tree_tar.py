@@ -141,5 +141,45 @@ class PackQuiet(unittest.TestCase):
     def test_no_work_folder(self):
         self.assertEqual(tree_tar.pack_quiet(self.w / 'absent', self.lines.append), [])
 
+    def test_skips_work_folder_locked_by_another_process(self):
+        self.folder('busy')
+        fd = os.open(self.w, os.O_RDONLY); self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertEqual(self.run_old(), [])
+        self.assertTrue((self.w / 'busy').is_dir())
+        self.assertFalse((self.w / 'busy.tar').exists())
+
+    def test_aborts_without_deleting_when_folder_changes_during_tar(self):
+        d = self.folder('active')
+        real_run = tree_tar.subprocess.run
+
+        def touch_during_tar(cmd, *args, **kwargs):
+            res = real_run(cmd, *args, **kwargs)
+            (d / 'sub/new.txt').write_text('fresh')
+            return res
+
+        with mock.patch.object(tree_tar.subprocess, 'run', side_effect=touch_during_tar):
+            self.assertEqual(self.run_old(), [])
+        self.assertTrue(d.is_dir())
+        self.assertEqual((d / 'sub/new.txt').read_text(), 'fresh')
+        self.assertFalse((self.w / 'active.tar').exists())
+        self.assertFalse((self.w / 'active.tar.part').exists())
+
+    def test_never_overwrites_tar_appearing_during_pack_quiet(self):
+        d = self.folder('race')
+        tar = self.w / 'race.tar'
+        real_run = tree_tar.subprocess.run
+
+        def plant_tar_during_tar(cmd, *args, **kwargs):
+            res = real_run(cmd, *args, **kwargs)
+            tar.write_bytes(b'existing-archive')
+            return res
+
+        with mock.patch.object(tree_tar.subprocess, 'run', side_effect=plant_tar_during_tar):
+            self.assertEqual(self.run_old(), [])
+        self.assertTrue(d.is_dir())
+        self.assertEqual(tar.read_bytes(), b'existing-archive')
+        self.assertFalse((self.w / 'race.tar.part').exists())
+
 
 if __name__ == '__main__': unittest.main()

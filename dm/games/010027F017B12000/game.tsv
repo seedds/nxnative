@@ -1,0 +1,53 @@
+# Game profile of Inscryption (Switch, update 1.34.0 = v65536). Plays on the Mac
+# Format: see dm/games/README.md
+# Unity 2019.4.39f1 (IL2CPP) with FMOD, SDK 14.3.0, NVN API 55.15; subsdk0 is NintendoSDK_movie.
+# The shaders are Unity shader objects in the player's serialized files and UnityFS bundles under Data/ plus 11 GLSLC outputs in main:
+# 74,397 of them (39,194 vertex, 35,121 pixel, 58 compute, 24 geometry).
+# Started from the NSP script's provisional profile; stdalloc_cap and fps_target added (README.md).
+
+# ---- Identity ----
+title_id	010027F017B12000
+program_id	010027F017B12000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	Inscryption
+ipa	Inscryption.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.34.0	main=25dde567a0816046a17fabb36818e8ad	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bundle:.dat:.json:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource, so the game takes its memory as address regions; it sets no heap.
+# nninitStartup gives StandardAllocator 3.14 GB at alias +0.06 GB (main+0x322320, 0.85 GB mapped at boot), and Unity's own regions come after it.
+# Under the compact 4.38 GB iPhone alias layout (DM_ALIAS_SIZE=0x118000000), entering Act 1's cabin pushed the alias high-water mark to +4.26 GB of 4.38 GB (2.01 GB mapped).
+# stdalloc_cap gives StandardAllocator 2 GB of address space instead, leaving >1 GB of alias headroom for later scenes while keeping the Switch hardware application pool.
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+stdalloc_cap	0x80000000
+
+# ---- Shader split (shader_split.py; Unity shader objects) ----
+# everything is under Data/: the player's serialized files and its UnityFS bundles
+shader_groups	/Data/=data
+shader_note	Inscryption shaders
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0 (the NSP script's heap check boot): offline pipeline bases are made for that mode
+depth_mode	zero
+
+# ---- Frame rate ----
+# The game runs at 30 fps on the Switch (Unity's QualitySettings.vSyncCount 2, present interval 2).
+# The host finds Unity's vSyncCount and targetFrameRate through the internal-call table (dm/tools/unity_fps.py) and raises it to 60 fps at the same real-time game speed.
+fps_target	60

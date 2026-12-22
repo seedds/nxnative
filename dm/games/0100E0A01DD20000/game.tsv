@@ -9,6 +9,8 @@ program_id	0100E0A01DD20000
 name	Beyond Good & Evil - 20th Anniversary Edition
 ipa	BeyondGoodEvil20thAnniversaryEdition.ipa
 app_category	public.app-category.games
+# A 3D game played with both sticks
+pad_layout	full
 
 # ---- Versions ----
 build	v65536	1.0.1	main=ac7fd7804398393da2d2d4b126fa3170	sdk=3053b22935e32ddf15ef81997603e5c2

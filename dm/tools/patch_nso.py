@@ -511,15 +511,43 @@ def sp_delta(ins):
     assert not re.match(r'(sp|wsp),', ins.op_str), f'writes sp: {ins.address:x} {ins.op_str}'
     return 0
 
+def x18_readonly(ins):
+    """True only when ins is architecturally guaranteed never to write x18/w18.
+    Avoids relying on Capstone's regs_access() (which can miss writes like adds w18)."""
+    m, op = ins.mnemonic, ins.op_str
+    if m in ('cmp', 'cmn', 'tst', 'ccmp', 'ccmn', 'prfm'):
+        return True
+    if ins.writeback or ']!' in op or '],' in op:
+        return False
+    if m in ('str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'stlr', 'stlrb', 'stlrh', 'stp', 'stnp'):
+        return True
+    if m in SELECT_WRITES:
+        w = struct.unpack('<I', ins.bytes)[0]
+        dst = op.partition(',')[0].strip()
+        return (w & 31) != 18 and num(dst) != 18
+    return False
+
+def x18_writeonly(ins):
+    """True only when ins overwrites all of x18/w18 without reading it (w18 writes zero-extend to x18)."""
+    m, op = ins.mnemonic, ins.op_str
+    if m not in SELECT_WRITES or ins.writeback or ']!' in op or '],' in op:
+        return False
+    dst, _, src = op.partition(',')
+    w = struct.unpack('<I', ins.bytes)[0]
+    return (w & 31) == 18 and num(dst.strip()) == 18 and re.search(r'\b[xw]18\b', src) is None
+
 def site_plain(ins):
     S, T = pick(regs_in(ins))
     dlt = sp_delta(ins)
     save = -16 if dlt == 0 else -112          # Instructions that modify sp write below sp, so the scratch save is placed deep in the reserved area
     assert dlt == 0 or dlt >= -96, f'sp delta {dlt} at {ins.address:x}'
+    ro = x18_readonly(ins)
+    wo = False if ro else x18_writeonly(ins)
     start = here()
-    emit(STP(S, T, 31, save)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
+    emit(STP(S, T, 31, save)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18')
+    if not wo: emit(LDRX(S, T))
     emit(subst(ins, S))
-    emit(STRX(S, T))                 # Always write back: capstone can miss reporting a write (the adds w18 instance)
+    if not ro: emit(STRX(S, T))      # Always write back unless architecturally proven read-only
     emit(LDP(S, T, 31, save - dlt)); emit(BX(here(), ins.address + 4))
     return start
 
@@ -685,15 +713,39 @@ def site_br(ins, base, count):
 
 def site_br_tab(ins, targets):
     """Offset-table br x18 (ldrsw x18,[xB,x18,lsl #2]; add x18,x18,xB): target = table base + signed entry; the table is constant, so all targets are read at rewrite time.
-    x16 = guest x18, compared with each target in turn (adrp + add put the target address in x17); on a match restore x16 / x17 and jump to the original target; no match → brk (the original bounds check already stops out-of-range indices)"""
+    x16 = guest x18, matched against the sorted unique targets (linear scan for <=8, binary search for >8); on a match restore x16 / x17 and jump to the original target; no match → brk"""
     start = here()
     emit(STUR(16, 31, -16)); emit(STUR(17, 31, -24))   # as in site_br: save x16 / x17 to the red zone before borrowing
     emit(MRS_TPIDRRO(16)); emit_slot_addr(16, 17, 'K18'); emit(LDRX(16, 16))
     uniq = sorted(set(targets))
-    pads = here() + 4 * (4 * len(uniq) + 1)
-    for k, t in enumerate(uniq):
-        emit(ADRP(17, here(), t)); emit(ADDI(17, 17, t & 0xFFF)); emit(CMPR(16, 17)); emit(BEQ(here(), pads + 12 * k))
-    emit(BRK(0x18))
+    if len(uniq) <= 8:
+        pads = here() + 4 * (4 * len(uniq) + 1)
+        for k, t in enumerate(uniq):
+            emit(ADRP(17, here(), t)); emit(ADDI(17, 17, t & 0xFFF)); emit(CMPR(16, 17)); emit(BEQ(here(), pads + 12 * k))
+        emit(BRK(0x18))
+    else:
+        eq_fix = []   # (patch_byte_off, pc, target_index)
+        def emit_bst(lo, hi):
+            if hi - lo <= 4:
+                for k in range(lo, hi):
+                    t = uniq[k]
+                    emit(ADRP(17, here(), t)); emit(ADDI(17, 17, t & 0xFFF)); emit(CMPR(16, 17))
+                    eq_fix.append((len(patch), here(), k)); emit(NOP)
+                emit(BRK(0x18))
+                return
+            mid = (lo + hi) // 2
+            t = uniq[mid]
+            emit(ADRP(17, here(), t)); emit(ADDI(17, 17, t & 0xFFF)); emit(CMPR(16, 17))
+            eq_fix.append((len(patch), here(), mid)); emit(NOP)
+            hi_off, hi_pc = len(patch), here(); emit(NOP)   # b.hi right subtree
+            emit_bst(lo, mid)
+            right_pc = here()
+            struct.pack_into('<I', patch, hi_off, BEQ(hi_pc, right_pc) | 8)   # cond 8 = HI (unsigned >)
+            emit_bst(mid + 1, hi)
+        emit_bst(0, len(uniq))
+        pads = here()
+        for off, pc, k in eq_fix:
+            struct.pack_into('<I', patch, off, BEQ(pc, pads + 12 * k))
     for t in uniq:
         emit(LDUR(16, 31, -16)); emit(LDUR(17, 31, -24)); emit(BX(here(), t))
     return start

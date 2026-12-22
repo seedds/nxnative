@@ -146,6 +146,63 @@ static void check_indices(unsigned isz, int restart, const uint32_t *input, uint
     CHECK(ix[n] == 0xcdcdcdcdu, "conversion leaves bytes after the compacted list untouched");
 }
 
+static void check_restart_parallel(unsigned isz) {
+    NSError *err = nil; id<MTLLibrary> lib = host_msl_lib(g_dev, nil, "vk_fan", &err);
+    id<MTLFunction> fn = [lib newFunctionWithName:@"vk_fan_restart"];
+    id<MTLComputePipelineState> ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+    if (!ps) { fprintf(stderr, "vk_fan_restart fixture: %s\n", err.localizedDescription.UTF8String); abort(); }
+    enum { N = 700 };
+    uint32_t stop = isz == 2 ? 0xffffu : 0xffffffffu;
+    uint32_t input[N], expected[N * 3];
+    // Deterministic pattern crossing 256-index chunk boundaries: runs of length 0, 1, 2, 3, 5, 160 (spanning 256), and trailing partials.
+    uint32_t pos = 0;
+    input[pos++] = stop;
+    input[pos++] = 1; input[pos++] = stop;                         // len 1
+    input[pos++] = 2; input[pos++] = 3; input[pos++] = stop;       // len 2
+    input[pos++] = 4; input[pos++] = 5; input[pos++] = 6; input[pos++] = stop; // len 3
+    input[pos++] = stop;                                           // consecutive restart
+    while (pos < 252) { input[pos] = 10 + pos; pos++; }            // long run ending before 256
+    input[pos++] = stop;                                           // 252
+    input[pos++] = 100; input[pos++] = 101;                        // 253, 254
+    input[pos++] = 102; input[pos++] = 103; input[pos++] = 104;    // 255, 256, 257 (crosses chunk 0->1)
+    input[pos++] = stop;                                           // 258
+    input[pos++] = 200;                                            // 259 (len 1)
+    input[pos++] = stop;                                           // 260
+    while (pos < 511) { input[pos] = 300 + (pos & 63); pos++; }    // run spanning 261..510
+    input[pos++] = stop;                                           // 511 (last slot of chunk 1)
+    input[pos++] = 400; input[pos++] = 401; input[pos++] = 402;    // 512..514 (starts right at chunk 2)
+    input[pos++] = 403; input[pos++] = stop;
+    while (pos < N) { input[pos] = 500 + (pos - 516); pos++; }     // trailing run without final stop
+    // CPU reference
+    uint32_t nexp = 0, run = 0, anchor = 0, prev = 0;
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t v = input[i];
+        if (v == stop) { run = 0; continue; }
+        if (run == 0) anchor = v;
+        else if (run >= 2) { expected[nexp++] = prev; expected[nexp++] = v; expected[nexp++] = anchor; }
+        prev = v; run++;
+    }
+    id<MTLBuffer> src = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [g_dev newBufferWithLength:32 + (N * 3 + 4) * 4 options:MTLResourceStorageModeShared];
+    memset(src.contents, 0, 4096); memset(out.contents, 0xcd, 32 + (N * 3 + 4) * 4);
+    for (uint32_t i = 0; i < N; i++) {
+        if (isz == 2) { uint16_t v = input[i]; memcpy((uint8_t *)src.contents + isz + 2 * i, &v, 2); }
+        else memcpy((uint8_t *)src.contents + isz + 4 * i, &input[i], 4);
+    }
+    struct { uint64_t offset; uint32_t count, isz, restart, inst; int32_t base; uint32_t first_inst; } p = {isz, N, isz, 1, 5, -11, 4};
+    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:ps]; [ce setBuffer:src offset:0 atIndex:0]; [ce setBuffer:out offset:32 atIndex:1]; [ce setBuffer:out offset:0 atIndex:2];
+    [ce setBytes:&p length:sizeof p atIndex:3];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "vk_fan_restart parallel conversion completed");
+    uint32_t args[] = {nexp, 5, 0, (uint32_t)-11, 4};
+    uint32_t *ix = (uint32_t *)((uint8_t *)out.contents + 32);
+    CHECK(!memcmp(out.contents, args, sizeof args), "vk_fan_restart indirect args match CPU reference");
+    CHECK(!memcmp(ix, expected, nexp * 4), "vk_fan_restart compacted indices match across 256-index chunks");
+    CHECK(ix[nexp] == 0xcdcdcdcdu, "vk_fan_restart leaves trailing bytes untouched");
+}
+
 int main(void) {
     @autoreleasepool {
         dev_init(); dev = &g_device;
@@ -228,6 +285,7 @@ int main(void) {
             check_indices(isz, 1, empty, 7, list, 0);
             uint32_t plain[] = {12,3,stop,29}, full[] = {3,stop,12, stop,29,12};
             check_indices(isz, 0, plain, 4, full, 6);
+            check_restart_parallel(isz);
         }
         // Several fans in one pass are converted together before it, and a copy inside the pass orders them: the first fan reads the indices before it, the second after it
         for (int mid_copy = 0; mid_copy < 2; mid_copy++) {

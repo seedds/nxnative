@@ -37,6 +37,14 @@ void arm32_runtime_init(void) {
 }
 
 void arm32_register_module(arm32_mod_desc_t *desc) {
+    if (!desc || !desc->text_size) return;
+    if (!desc->thumb_off && desc->thumb_count > 0 && desc->tr_off) {
+        uint32_t min_even = 0, span = 0;
+        if (arm32_thumb_table_plan(desc, &min_even, &span)) {
+            uint32_t *tab = (uint32_t *)malloc((size_t)span * sizeof(uint32_t));
+            if (tab) arm32_thumb_table_fill(desc, tab, min_even, span);
+        }
+    }
     uint32_t first = desc->guest_base >> 16;
     uint32_t last = (desc->guest_base + desc->text_size - 1u) >> 16;
     for (uint32_t p = first; p <= last; p++) g_arm32_mod_dir[p] = desc;
@@ -480,26 +488,25 @@ static void arm32_h64_free(uint32_t tok) {
     }
 }
 
-// AAPCS-VFP generic marshaller:
-// sig format: "<ret>:<args>"
-//   ret: v (void), i (u32), l (u64 -> r0:r1), f (float -> s0), d (double -> d0), S (const char* -> dup into aux32), P (host ptr -> g32)
+// AAPCS-VFP generic marshaller driven by a pre-compiled arm32_hle_desc_t (parsed once at registration):
+//   ret: v (void), i (u32), l (u64 -> r0:r1), R (sret u64 -> *r0), f (float -> s0), d (double -> d0), S (const char* -> dup into aux32), P (host ptr -> g32)
 //   arg: i (u32), s (i32 sign-ext), l (u64/i64 pair), f (float), d (double), P (guest32 ptr -> host void*),
 //        O (GL ptr-or-offset: < ARM32_MOD_START -> raw intptr, else arm32_ptr),
 //        Z (out size_t* : passes &uint64_t, writes back uint32_t to *g32),
 //        Q (out handle* : passes &uint64_t, interns 64-bit handle into 32-bit token and writes back to *g32),
 //        H (in opaque 64-bit handle from 32-bit token),
 //        X (in opaque 64-bit handle from 32-bit token, freed after call)
-static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
-    uint64_t ia[12] = {0}; int ni = 0;
-    double fa[8] = {0}; int nf = 0;
-    int float_mask = 0; // bit k = 1 if fa[k] is float (single), 0 if double
+static void arm32_marshal_compiled(arm32_ctx_t *ctx, void *fn, const arm32_hle_desc_t *d) {
+    uint64_t ia[12] = {0};
+    double fa[8] = {0};
+    int ni = 0, nf = 0;
 
     int gpr = 0;        // next ARM32 integer arg reg (0..3)
     int vfp_s = 0;      // next ARM32 single VFP reg (0..15)
     uint32_t sp = ctx->r[13];
     uint32_t stk_off = 0;
 
-    uint64_t out_buf[4] = {0}; uint32_t out_g32[4] = {0}; uint8_t out_is_h64[4] = {0}; int nout = 0;
+    uint64_t out_buf[4]; uint32_t out_g32[4]; uint8_t out_is_h64[4]; int nout = 0;
     uint32_t close_tok = 0;
 
     #define NEXT_U32() (gpr < 4 ? ctx->r[gpr++] : (*(const uint32_t *)(g_guest32_base + sp + (stk_off += 4) - 4)))
@@ -511,36 +518,37 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
                dst = ((uint64_t)hi << 32) | lo; } \
     } while (0)
 
-    char ret_t = sig[0];
+    uint8_t ret_t = d->ret_kind;
     uint32_t sret_g32 = 0;
     // AAPCS32: composite return types > 4 bytes (e.g. 8-byte LanguageCode, TimeSpan, PosixTime, CalendarTime)
     // are returned in memory through a hidden pointer passed in r0, shifting explicit parameters by one register.
-    if (ret_t == 'R') sret_g32 = NEXT_U32();
-    const char *p = sig + 2; // skip "R:"
-    for (; *p; p++) {
-        switch (*p) {
-        case 'i': ia[ni++] = NEXT_U32(); break;
-        case 's': ia[ni++] = (uint64_t)(int64_t)(int32_t)NEXT_U32(); break;
-        case 'l': { uint64_t v; NEXT_U64(v); ia[ni++] = v; break; }
-        case 'P': { uint32_t a = NEXT_U32(); ia[ni++] = (uint64_t)(uintptr_t)arm32_ptr(a); break; }
-        case 'O': { uint32_t a = NEXT_U32(); ia[ni++] = (a >= ARM32_MOD_START) ? (uint64_t)(uintptr_t)arm32_ptr(a) : (uint64_t)a; break; }
-        case 'H': { uint32_t tok = NEXT_U32(); ia[ni++] = arm32_h64_get(tok); break; }
-        case 'X': { uint32_t tok = NEXT_U32(); ia[ni++] = arm32_h64_get(tok); close_tok = tok; break; }
-        case 'Z': case 'Q': {
+    if (ret_t == ARM32_HLE_RET_R) sret_g32 = NEXT_U32();
+    uint32_t nargs = d->nargs;
+    for (uint32_t k = 0; k < nargs; k++) {
+        switch (d->args[k]) {
+        case ARM32_HLE_ARG_I: ia[ni++] = NEXT_U32(); break;
+        case ARM32_HLE_ARG_S: ia[ni++] = (uint64_t)(int64_t)(int32_t)NEXT_U32(); break;
+        case ARM32_HLE_ARG_L: { uint64_t v; NEXT_U64(v); ia[ni++] = v; break; }
+        case ARM32_HLE_ARG_P: { uint32_t a = NEXT_U32(); ia[ni++] = (uint64_t)(uintptr_t)arm32_ptr(a); break; }
+        case ARM32_HLE_ARG_O: { uint32_t a = NEXT_U32(); ia[ni++] = (a >= ARM32_MOD_START) ? (uint64_t)(uintptr_t)arm32_ptr(a) : (uint64_t)a; break; }
+        case ARM32_HLE_ARG_H: { uint32_t tok = NEXT_U32(); ia[ni++] = arm32_h64_get(tok); break; }
+        case ARM32_HLE_ARG_X: { uint32_t tok = NEXT_U32(); ia[ni++] = arm32_h64_get(tok); close_tok = tok; break; }
+        case ARM32_HLE_ARG_Z:
+        case ARM32_HLE_ARG_Q: {
             uint32_t a = NEXT_U32();
-            if (a) { out_buf[nout] = *(uint32_t *)arm32_ptr(a); out_g32[nout] = a; out_is_h64[nout] = (*p == 'Q'); ia[ni++] = (uint64_t)(uintptr_t)&out_buf[nout]; nout++; }
+            if (a) { out_buf[nout] = *(uint32_t *)arm32_ptr(a); out_g32[nout] = a; out_is_h64[nout] = (d->args[k] == ARM32_HLE_ARG_Q); ia[ni++] = (uint64_t)(uintptr_t)&out_buf[nout]; nout++; }
             else ia[ni++] = 0;
             break;
         }
-        case 'f': {
+        case ARM32_HLE_ARG_F: {
             float fv;
             if (vfp_s < 16) { memcpy(&fv, ctx->v + vfp_s * 4, 4); vfp_s++; }
             else { uint32_t raw = *(const uint32_t *)(g_guest32_base + sp + stk_off); stk_off += 4; memcpy(&fv, &raw, 4); }
-            float_mask |= (1 << nf);
+            fa[nf] = 0.0;
             memcpy(&fa[nf++], &fv, 4);
             break;
         }
-        case 'd': {
+        case ARM32_HLE_ARG_D: {
             double dv;
             if (vfp_s & 1) vfp_s++;
             if (vfp_s <= 14) { memcpy(&dv, ctx->v + vfp_s * 4, 8); vfp_s += 2; }
@@ -548,46 +556,83 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
             fa[nf++] = dv;
             break;
         }
-        default: die("arm32_marshal: bad sig '%s'", sig);
+        default: break;
         }
     }
     #undef NEXT_U32
     #undef NEXT_U64
 
-    // Invoke host AArch64 function cleanly by float/int signature shape
+    // Zero only unread integer slots up to the call width we use
     uint64_t r64 = 0;
-    if (nf == 0) {
-        typedef uint64_t (*fn12_t)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
-        r64 = ((fn12_t)fn)(ia[0],ia[1],ia[2],ia[3],ia[4],ia[5],ia[6],ia[7],ia[8],ia[9],ia[10],ia[11]);
-    } else if (float_mask == ((1 << nf) - 1)) { // all floats
+    float rf = 0.0f;
+    double rd = 0.0;
+    if (d->nf == 0) {
+        if (ni <= 4) {
+            for (int i = ni; i < 4; i++) ia[i] = 0;
+            if (ret_t == ARM32_HLE_RET_F) {
+                typedef float (*fn4f_t)(uint64_t,uint64_t,uint64_t,uint64_t);
+                rf = ((fn4f_t)fn)(ia[0],ia[1],ia[2],ia[3]);
+            } else if (ret_t == ARM32_HLE_RET_D) {
+                typedef double (*fn4d_t)(uint64_t,uint64_t,uint64_t,uint64_t);
+                rd = ((fn4d_t)fn)(ia[0],ia[1],ia[2],ia[3]);
+            } else {
+                typedef uint64_t (*fn4_t)(uint64_t,uint64_t,uint64_t,uint64_t);
+                r64 = ((fn4_t)fn)(ia[0],ia[1],ia[2],ia[3]);
+            }
+        } else if (ni <= 8) {
+            for (int i = ni; i < 8; i++) ia[i] = 0;
+            typedef uint64_t (*fn8_t)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+            r64 = ((fn8_t)fn)(ia[0],ia[1],ia[2],ia[3],ia[4],ia[5],ia[6],ia[7]);
+        } else {
+            for (int i = ni; i < 12; i++) ia[i] = 0;
+            typedef uint64_t (*fn12_t)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+            r64 = ((fn12_t)fn)(ia[0],ia[1],ia[2],ia[3],ia[4],ia[5],ia[6],ia[7],ia[8],ia[9],ia[10],ia[11]);
+        }
+    } else if (d->flags & ARM32_HLE_F_ALL_FLOAT) {
+        for (int i = ni; i < 4; i++) ia[i] = 0;
+        for (int i = nf; i < 4; i++) fa[i] = 0.0;
         float f0, f1, f2, f3;
         memcpy(&f0, &fa[0], 4); memcpy(&f1, &fa[1], 4); memcpy(&f2, &fa[2], 4); memcpy(&f3, &fa[3], 4);
-        if (ni == 0 && nf == 4) { typedef uint64_t (*ff4_t)(float,float,float,float); r64 = ((ff4_t)fn)(f0,f1,f2,f3); }
+        if (ret_t == ARM32_HLE_RET_F) {
+            typedef float (*fmixf_t)(uint64_t,uint64_t,uint64_t,uint64_t,float,float,float,float);
+            rf = ((fmixf_t)fn)(ia[0],ia[1],ia[2],ia[3],f0,f1,f2,f3);
+        } else if (ni == 0 && nf == 4) { typedef uint64_t (*ff4_t)(float,float,float,float); r64 = ((ff4_t)fn)(f0,f1,f2,f3); }
         else if (ni == 1 && nf == 1) { typedef uint64_t (*fif1_t)(uint64_t,float); r64 = ((fif1_t)fn)(ia[0],f0); }
         else if (ni == 1 && nf == 2) { typedef uint64_t (*fif2_t)(uint64_t,float,float); r64 = ((fif2_t)fn)(ia[0],f0,f1); }
         else if (ni == 1 && nf == 4) { typedef uint64_t (*fif4_t)(uint64_t,float,float,float,float); r64 = ((fif4_t)fn)(ia[0],f0,f1,f2,f3); }
         else { typedef uint64_t (*fmix_t)(uint64_t,uint64_t,uint64_t,uint64_t,float,float,float,float); r64 = ((fmix_t)fn)(ia[0],ia[1],ia[2],ia[3],f0,f1,f2,f3); }
     } else {
-        typedef uint64_t (*fdmix_t)(uint64_t,uint64_t,uint64_t,uint64_t,double,double,double,double);
-        r64 = ((fdmix_t)fn)(ia[0],ia[1],ia[2],ia[3],fa[0],fa[1],fa[2],fa[3]);
+        for (int i = ni; i < 4; i++) ia[i] = 0;
+        for (int i = nf; i < 4; i++) fa[i] = 0.0;
+        if (ret_t == ARM32_HLE_RET_D) {
+            typedef double (*fdmixd_t)(uint64_t,uint64_t,uint64_t,uint64_t,double,double,double,double);
+            rd = ((fdmixd_t)fn)(ia[0],ia[1],ia[2],ia[3],fa[0],fa[1],fa[2],fa[3]);
+        } else {
+            typedef uint64_t (*fdmix_t)(uint64_t,uint64_t,uint64_t,uint64_t,double,double,double,double);
+            r64 = ((fdmix_t)fn)(ia[0],ia[1],ia[2],ia[3],fa[0],fa[1],fa[2],fa[3]);
+        }
     }
 
-    if (close_tok) arm32_h64_free(close_tok);
-    for (int k = 0; k < nout; k++) {
-        uint32_t v32 = out_is_h64[k] ? arm32_h64_intern(out_buf[k]) : (uint32_t)out_buf[k];
-        *(uint32_t *)arm32_ptr(out_g32[k]) = v32;
+    if (d->flags & ARM32_HLE_F_HAS_CLOSE) { if (close_tok) arm32_h64_free(close_tok); }
+    if (d->flags & ARM32_HLE_F_HAS_OUT) {
+        for (int k = 0; k < nout; k++) {
+            uint32_t v32 = out_is_h64[k] ? arm32_h64_intern(out_buf[k]) : (uint32_t)out_buf[k];
+            *(uint32_t *)arm32_ptr(out_g32[k]) = v32;
+        }
     }
 
     switch (ret_t) {
-    case 'v': break;
-    case 'i': ctx->r[0] = (uint32_t)r64; break;
-    case 'l': ctx->r[0] = (uint32_t)r64; ctx->r[1] = (uint32_t)(r64 >> 32); break;
-    case 'R':
+    case ARM32_HLE_RET_V: break;
+    case ARM32_HLE_RET_I: ctx->r[0] = (uint32_t)r64; break;
+    case ARM32_HLE_RET_L: ctx->r[0] = (uint32_t)r64; ctx->r[1] = (uint32_t)(r64 >> 32); break;
+    case ARM32_HLE_RET_R:
         if (sret_g32) *(uint64_t *)arm32_ptr(sret_g32) = r64;
         ctx->r[0] = sret_g32;
         break;
-    case 'P': ctx->r[0] = host_to_g32(r64); break;
-    case 'S': ctx->r[0] = arm32_dup_str((const char *)(uintptr_t)r64); break;
+    case ARM32_HLE_RET_P: ctx->r[0] = host_to_g32(r64); break;
+    case ARM32_HLE_RET_S: ctx->r[0] = arm32_dup_str((const char *)(uintptr_t)r64); break;
+    case ARM32_HLE_RET_F: memcpy(ctx->v, &rf, 4); break;
+    case ARM32_HLE_RET_D: memcpy(ctx->v, &rd, 8); break;
     default: break;
     }
 }
@@ -1023,11 +1068,21 @@ int arm32_hle_implements(const char *name) {
     return find_host_fn(name, NULL) != NULL;
 }
 
-// Registered 32-bit HLE trampoline slots (slot k -> ARM32_HLE_BASE + k*4)
+// Registered 32-bit HLE trampoline slots (slot k -> ARM32_HLE_BASE + k*4).
+// Signatures are pre-compiled at registration time into a compact descriptor (fits in 1 cache line).
+enum {
+    HLE_SLOT_UNBRIDGED = 0,
+    HLE_SLOT_CUSTOM    = 1,
+    HLE_SLOT_FAST_INT  = 2,
+    HLE_SLOT_COMPILED  = 3,
+};
+
 typedef struct {
-    const char *name;
-    const arm32_bridge_ent *bridge;
     void *host_fn;
+    arm32_custom_fn custom;
+    const char *name;
+    arm32_hle_desc_t desc;
+    uint8_t kind;
     uint8_t seen;
 } arm32_hle_slot_t;
 
@@ -1044,7 +1099,7 @@ uint32_t arm32_hle_register(const char *name) {
         }
     }
     if (g_nslots >= ARM32_HLE_MAX_SLOTS) die("arm32: HLE slot overflow");
-    uint32_t id = g_nslots++;
+    uint32_t id = g_nslots;
     const arm32_bridge_ent *b = find_bridge(name);
     void *hfn = NULL;
     if (b) {
@@ -1053,17 +1108,39 @@ uint32_t arm32_hle_register(const char *name) {
     } else {
         hfn = find_host_fn(name, NULL);
     }
-    g_slots[id] = (arm32_hle_slot_t){ strdup(name), b, hfn, 0 };
+    arm32_hle_slot_t s = {0};
+    s.host_fn = hfn;
+    s.name = strdup(name);
+    if (b && b->custom) {
+        s.custom = b->custom;
+        s.kind = HLE_SLOT_CUSTOM;
+    } else if (b && hfn && b->sig) {
+        if (!arm32_hle_compile_sig(b->sig, &s.desc))
+            die("arm32_marshal: bad sig '%s' for %s", b->sig, name);
+        s.kind = (s.desc.flags & ARM32_HLE_F_FAST_INT) ? HLE_SLOT_FAST_INT : HLE_SLOT_COMPILED;
+    } else {
+        s.kind = HLE_SLOT_UNBRIDGED;
+    }
+    g_slots[id] = s;
+    g_nslots = id + 1;
     pthread_mutex_unlock(&g_slots_mu);
     return ARM32_HLE_BASE + id * 4;
 }
 
 void arm32_hle_dispatch(uint32_t slot, arm32_ctx_t *ctx) {
-    if (slot == 0 || slot >= g_nslots) die("arm32: bad HLE slot %u", slot);
+    if (__builtin_expect(slot == 0 || slot >= g_nslots, 0)) die("arm32: bad HLE slot %u", slot);
     arm32_hle_slot_t *s = &g_slots[slot];
-    if (s->bridge) {
-        if (s->bridge->custom) { s->bridge->custom(ctx, s->host_fn); return; }
-        if (s->host_fn && s->bridge->sig) { arm32_marshal_call(ctx, s->host_fn, s->bridge->sig); return; }
+    if (__builtin_expect(s->kind == HLE_SLOT_FAST_INT, 1)) {
+        arm32_hle_dispatch_fast_int(ctx, s->host_fn, &s->desc);
+        return;
+    }
+    if (s->kind == HLE_SLOT_COMPILED) {
+        arm32_marshal_compiled(ctx, s->host_fn, &s->desc);
+        return;
+    }
+    if (s->kind == HLE_SLOT_CUSTOM) {
+        s->custom(ctx, s->host_fn);
+        return;
     }
     if (!s->seen) {
         s->seen = 1;

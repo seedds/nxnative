@@ -384,7 +384,15 @@ t_vc_lifetime: $(OBJ_DIR)/t/t_vc_lifetime.m.o $(MTL_T_NOHLE_OBJ)
 check_t_vc_lifetime: RUN_ENV = MTL_DEBUG_LAYER=1
 t_read_owner: $(OBJ_DIR)/t/t_read_owner.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-check_t_read_owner: RUN_ENV = MTL_DEBUG_LAYER=1
+.PHONY: check_t_read_owner
+check_t_read_owner: t_read_owner
+	MTL_DEBUG_LAYER=1 DM_NVN_WAITS=1 ./t_read_owner
+t_tess_hoist: $(OBJ_DIR)/t/t_tess_hoist.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_tess_hoist
+check_t_tess_hoist: t_tess_hoist
+	MTL_DEBUG_LAYER=1 DM_NVN_TESS_HOIST=1 ./t_tess_hoist
+	MTL_DEBUG_LAYER=1 DM_NVN_TESS_HOIST=0 ./t_tess_hoist
 # DM_NVN_CAPTURE: the replayer (a tool, not a test: it needs a capture, docs/agents/05-debugging.md) and the CPU-only test of the capture format and record relocation
 nvn_replay: $(OBJ_DIR)/t/nvn_replay.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

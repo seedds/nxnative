@@ -18079,8 +18079,9 @@ static void bc_bind(id<MTLCommandEncoder> en) {
     }
     enc_r_args((id<MTL4RenderCommandEncoder>)en, MTLRenderStageFragment, gpu, DMSH_BIAS_BUFFER);
 }
-#define PSO_WHOLE @"built whole"   // pso_desc's label for pso_build_ex: no base, see there
+#define PSO_WHOLE @"built whole"   // pso_desc's label for pso_build_ex: must be built whole ([[primitive_id]], no unspecialized base fallback)
 #define PSO_FACE @"built whole, colour map inherited"   // a face-split draw's pipeline (FSP_MARK): see pso_build_ex
+#define PSO_PULL @"pulling base"   // pso_desc_pull's label: stays on unspecialized base + specialization so p*.mtl4a / <gpu>.mtl4a cover every colour state
 static int pso4_on(void);
 static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvShader *fs_, id<MTLFunction> fsfn_, int merged) {
     NvShader *fs = k->bias_clamp ? nil : fs_;
@@ -18924,7 +18925,8 @@ static dispatch_group_t g_arch_pending;   // periods handed over and not written
 static _Atomic uint64_t g_pb_built, g_pb_archived, g_pb_reused, g_pb_spec, g_pb_legacy, g_pb_base_ns;
 // Time by kind, all threads (the 'pipelines up to frame' line): archive lookups that found the base / found none, specializations, base compiles; predictions (submit thread)
 static _Atomic uint64_t g_pt_hit_n, g_pt_hit_ns, g_pt_miss_n, g_pt_miss_ns, g_pt_spec_ns, g_pt_comp_ns, g_pt_pred_n, g_pt_pred_ns, g_pp_done_n;   // bases compiled / taken from the archive / reused, specializations, MTLDevice builds
-typedef struct { const void *vf, *ff; uint64_t off; uint32_t samples, a2c, rast, topo, amp, pad; uint32_t va[31][3], vl[31][3]; } pbase_key;   // off: host function-constant specialization (fn_off); pad keeps zero trailing padding; what a base depends on: pso_desc's descriptor less the colour attachments
+typedef struct { uint32_t pf; uint8_t wm, blend, srgb, drgb, sa, da, orgb, oa; } pbase_col;
+typedef struct { const void *vf, *ff; uint64_t off; uint32_t samples, a2c, rast, topo, amp, whole; pbase_col col[8]; uint32_t va[31][3], vl[31][3]; } pbase_key;   // off: host function-constant specialization (fn_off); whole: 1 for direct-whole render pipelines (col[] populated), 0 for unspecialized bases (col[] zeroed)
 static nvn_hmap g_pbase = {.klen = sizeof(pbase_key)};
 static nvn_hmap g_pbase_arch = {.klen = sizeof(pbase_key)};      // archive-backed bases currently in g_pbase (evictable on rotation or startup trim)
 static nvn_hmap g_pbase_warm = {.klen = sizeof(pbase_key)};      // previous generation's archive-backed bases (promoted on hit, retired on next rotation)
@@ -20619,10 +20621,44 @@ static MTL4RenderPipelineDescriptor *pso_desc4(MTLRenderPipelineDescriptor *d, i
     }
     return m;
 }
+static int g_pso_whole = -1;
+static int pso_whole_on(void) {
+    if (g_pso_whole < 0) {
+        const char *e = getenv("DM_PSO_WHOLE");
+        g_pso_whole = !(e && !strcmp(e, "0"));
+        if (!g_pso_whole) MLOG("DM_PSO_WHOLE=0: Metal 4 render pipelines use unspecialized bases + specialization (diagnostic)");
+    }
+    return g_pso_whole;
+}
+// Direct-whole Metal 4 render pipelines: compile and archive with concrete colour attachments instead of an unspecialized base + specialization.
+// On Apple AGX, leaving colour state unspecialized disables dead colour-channel / dead-MRT-output elimination, stitches a separate blend epilogue
+// (preventing constant-alpha HSR folding), and incurs a large overdraw penalty with discard_fragment(). Pulling stand-ins (PSO_PULL) keep unspecialized
+// bases so one per-pair archive entry covers every colour state; SRC1+MRT keeps unspecialized bases so Metal 4 compiles it without splitting the render
+// pass (#4148); PSO_FACE uses its own colour-mapped non-archived path. PSO_WHOLE ([[primitive_id]]) always requires whole compilation and is archived
+// alongside normal whole pipelines.
+static int pso_whole_direct(MTLRenderPipelineDescriptor *d) {
+    if (!d || !d.rasterizationEnabled || !d.fragmentFunction) return 0;
+    if ([d.label isEqualToString:PSO_FACE]) return 0;
+    if ([d.label isEqualToString:PSO_WHOLE]) return 1;
+    if ([d.label isEqualToString:PSO_PULL]) return 0;
+    if (!pso_whole_on()) return 0;
+    if (pso_desc_has_src1_mrt(d)) return 0;
+    return 1;
+}
 static void pbase_key_of(MTLRenderPipelineDescriptor *d, uint64_t off, pbase_key *k) {
     memset(k, 0, sizeof *k); k->off = fn_off_canon(off);
     k->vf = (__bridge const void *)d.vertexFunction; k->ff = (__bridge const void *)d.fragmentFunction;
     k->samples = (uint32_t)d.rasterSampleCount; k->a2c = d.alphaToCoverageEnabled; k->rast = d.rasterizationEnabled; k->topo = (uint32_t)d.inputPrimitiveTopology; k->amp = (uint32_t)d.maxVertexAmplificationCount;
+    if (pso_whole_direct(d)) {
+        k->whole = 1;
+        for (int i = 0; i < 8; i++) {
+            MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
+            k->col[i].pf = (uint32_t)c.pixelFormat; k->col[i].wm = (uint8_t)c.writeMask; k->col[i].blend = c.blendingEnabled ? 1 : 0;
+            k->col[i].srgb = (uint8_t)c.sourceRGBBlendFactor; k->col[i].drgb = (uint8_t)c.destinationRGBBlendFactor;
+            k->col[i].sa = (uint8_t)c.sourceAlphaBlendFactor; k->col[i].da = (uint8_t)c.destinationAlphaBlendFactor;
+            k->col[i].orgb = (uint8_t)c.rgbBlendOperation; k->col[i].oa = (uint8_t)c.alphaBlendOperation;
+        }
+    }
     MTLVertexDescriptor *vd = d.vertexDescriptor;
     for (NSUInteger i = 0; vd && i < 31; i++) {
         MTLVertexAttributeDescriptor *a = vd.attributes[i]; MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
@@ -20733,28 +20769,14 @@ static id<MTLRenderPipelineState> pso_build_ex_a(MTLRenderPipelineDescriptor *d,
         return ps;
     }
     // A pipeline specialized from a base with open colour state gives its fragment function 0 for [[primitive_id]], where one built whole gives the real IDs (macOS 27.2, Apple M6: 4 triangles of a draw
-    // counted per ID, 16384 0 0 0 against 4096 each, whatever the vertex function). So a fragment shader that reads the ID gets a whole pipeline, with no base to share. Fire Emblem Fortune's Weave's
-    // ambient occlusion draws 4 triangles and writes the array layer of each one's primitive ID: every one wrote layer 0, so 3 pixels in 4 had no sun light. A platform limit: the ID has no other source
-    if (rast && g_comp4 && [d.label isEqualToString:PSO_WHOLE]) {
-        if (pso_desc_has_src1_mrt(d)) { if (compile && e) *e = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3 userInfo:@{NSLocalizedDescriptionKey: @"dual-source blending with multiple render targets is unsupported on whole pipelines"}]; return nil; }
-        MTL4RenderPipelineDescriptor *whole = pso_desc4(d, 0, off);
-        if (whole) {
-            if (!compile) return nil;
-            MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(whole);
-            if (fb && sparse_desc_known_bad(whole)) return plain_rps(fb, e);
-            NSError *e1 = nil;
-            id<MTLRenderPipelineState> ps = plain_rps(whole, &e1);
-            if (!ps && fb && err_compiler_died(e1)) {
-                NSError *e2 = nil; ps = plain_rps(fb, &e2);
-                if (ps) { sparse_desc_mark_bad(whole); MLOG("pipeline compiled with dm_sparse_off=false after compiler crash"); return ps; }
-                if (e) *e = e2 ?: e1;
-                return nil;
-            }
-            if (e && e1) *e = e1;
-            return ps;
-        }
+    // counted per ID, 16384 0 0 0 against 4096 each, whatever the vertex function). So a fragment shader that reads the ID always takes the whole path below (even under DM_PSO_WHOLE=0) and refuses
+    // SRC1+MRT with an NSError instead of falling back to a base or aborting in Metal's validator.
+    if (rast && [d.label isEqualToString:PSO_WHOLE] && pso_desc_has_src1_mrt(d)) {
+        if (compile && e) *e = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3 userInfo:@{NSLocalizedDescriptionKey: @"dual-source blending with multiple render targets is unsupported on whole pipelines"}];
+        return nil;
     }
-    MTL4RenderPipelineDescriptor *b = g_comp4 ? pso_desc4(d, rast, off) : nil;   // with rasterization off there is no colour state to leave open: the base is the pipeline
+    int whole = pso_whole_direct(d);
+    MTL4RenderPipelineDescriptor *b = g_comp4 ? pso_desc4(d, rast && !whole, off) : nil;   // whole (or rasterization off): concrete colour state in the archived pipeline, no specialization step
     if (!b) {
         if (!compile) return nil;
         if (pso_desc_has_src1_mrt(d)) { if (e) *e = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3 userInfo:@{NSLocalizedDescriptionKey: @"dual-source blending with multiple render targets is unsupported on MTLDevice pipelines"}]; return nil; }
@@ -20791,7 +20813,7 @@ static id<MTLRenderPipelineState> pso_build_ex_a(MTLRenderPipelineDescriptor *d,
     if (base) g_pb_reused++;
     else {
         uint64_t t0 = bp_now();
-        int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = bk.va[i][0] != 0;   // a vertex layout (MTLVertexFormatInvalid is 0)
+        int vd = whole; for (int i = 0; i < 31 && !vd; i++) vd = bk.va[i][0] != 0;   // whole pipelines always live in NNNNN-M.mtl4a, never p*.mtl4a; bases with no vertex layout live in p*.mtl4a
         int from_run = 0; MTL4PipelineDescriptor *fb_used = nil;
         base = known ? nil : arch_lookup_sparse_ex(b, vd, &from_run, NULL, &fb_used);
         uint64_t t1 = bp_now();
@@ -20829,7 +20851,10 @@ static id<MTLRenderPipelineState> pso_build_ex_a(MTLRenderPipelineDescriptor *d,
         os_unfair_lock_unlock(&g_pbase_lock);
         if (!base) { if (compile && e) *e = job->error; return nil; }
     }
-    if (!rast || g_pre_tool) return base;   // the prebuild tool wants the base alone (a specialization is never archived: g_comp4 has no serializer), its colour state is the device's
+    if (!rast || whole || g_pre_tool) {   // whole (or rasterization off) is the final pipeline; the prebuild tool wants the archive entry alone, no specialization
+        if (archived_out) *archived_out = base_arch;
+        return base;
+    }
     uint64_t ts = bp_now();
     MTL4RenderPipelineDescriptor *s = spec_desc(base, &g_spec_own);
     pso_fixed4(s, d);   // the base's fixed state, which the specialization descriptor comes back without
@@ -21120,6 +21145,7 @@ static MTLRenderPipelineDescriptor *pso_desc_pull(const pso_key *k, NvShader *vs
     id<MTLFunction> pf = pull_fn(vs); if (!pf) return nil;
     MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0);
     d.vertexFunction = pf; d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+    if (!d.label) d.label = PSO_PULL;   // keep unspecialized pulling base (preserve PSO_WHOLE for reads_prim_id / PSO_FACE)
     return d;
 }
 // A pulling base neither made nor archived: built in the background for the pair's next miss, once (any thread)
@@ -22107,7 +22133,7 @@ static int warm_keys_env_hash(uint8_t out[32]) {
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
     const char tag[] = "DMWARMK3:" DMSH_CHAIN;
     CC_SHA256_Update(&ctx, tag, (CC_LONG)sizeof tag);
-    uint64_t flags[6] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on(), (uint64_t)(pool_mark_skip_mode() != 0), (uint64_t)bc_sw_mode()};
+    uint64_t flags[7] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on(), (uint64_t)(pool_mark_skip_mode() != 0), (uint64_t)bc_sw_mode(), (uint64_t)pso_whole_on()};
     CC_SHA256_Update(&ctx, flags, sizeof flags);
     size_t bclen = 0; const void *bcb = host_msl_bytes("bias_clamp", &bclen);
     uint64_t bcl = (uint64_t)bclen;
@@ -22648,10 +22674,11 @@ static void warm_task(WarmTask *t) {
                 uint64_t off = pso_off(&k, fs, sk.merged);
                 if (compile_only) {
                     if (!pso_desc_formats_valid(desc, NULL, NULL)) { g_warm_done++; continue; }
-                    int non_arch = desc.rasterizationEnabled && ([desc.label isEqualToString:PSO_FACE] || [desc.label isEqualToString:PSO_WHOLE]);
-                    MTL4RenderPipelineDescriptor *b = !non_arch ? pso_desc4(desc, desc.rasterizationEnabled, off) : nil;
+                    int non_arch = desc.rasterizationEnabled && ([desc.label isEqualToString:PSO_FACE] || ([desc.label isEqualToString:PSO_WHOLE] && pso_desc_has_src1_mrt(desc)));
+                    int whole = pso_whole_direct(desc);
+                    MTL4RenderPipelineDescriptor *b = !non_arch ? pso_desc4(desc, desc.rasterizationEnabled && !whole, off) : nil;
                     if (b) {
-                        int vd = 0; MTLVertexDescriptor *mvd = b.vertexDescriptor;
+                        int vd = whole; MTLVertexDescriptor *mvd = b.vertexDescriptor;
                         for (NSUInteger i = 0; mvd && i < 31 && !vd; i++) vd = mvd.attributes[i].format != MTLVertexFormatInvalid;
                         int need_compact = 0; uint64_t ak = 0, ak3 = 0; MTL4PipelineDescriptor *fb_used = nil;
                         int hit = arch_index_has_sparse_ex(b, vd, &need_compact, &ak, &ak3, &fb_used);
@@ -23494,8 +23521,9 @@ static NSArray<MTL4PipelineDescriptor *> *pre_export_task(WarmTask *t) {
             MTLRenderPipelineDescriptor *desc = pull ? pso_desc_pull(&k, vs, fs) : nil;
             if (!desc) { pull = 0; desc = pso_desc(&k, vs, fs, fsfn, sk.merged); }
             if (!pso_desc_formats_valid(desc, NULL, NULL)) continue;
-            if (desc.rasterizationEnabled && ([desc.label isEqualToString:PSO_FACE] || [desc.label isEqualToString:PSO_WHOLE])) continue;   // built whole, never archived (pso_build_ex)
-            MTL4RenderPipelineDescriptor *b = pso_desc4(desc, desc.rasterizationEnabled, pso_off(&k, fs, sk.merged));
+            if (desc.rasterizationEnabled && ([desc.label isEqualToString:PSO_FACE] || ([desc.label isEqualToString:PSO_WHOLE] && pso_desc_has_src1_mrt(desc)))) continue;
+            int whole = pso_whole_direct(desc);
+            MTL4RenderPipelineDescriptor *b = pso_desc4(desc, desc.rasterizationEnabled && !whole, pso_off(&k, fs, sk.merged));
             if (b) [out addObject:b];
         }
         return out;
@@ -28560,7 +28588,7 @@ static int pso_base_made_d(const pso_key *k, NvShader *vs, NvShader *fs, MTLRend
     if (dp) *dp = nil; if (bkp_ok) *bkp_ok = 0;
     pso4_init(); if (!g_comp4) return 0;
     MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0); if (dp) *dp = d;
-    if ([d.label isEqualToString:PSO_WHOLE] || !pso_desc_formats_valid(d, NULL, NULL)) return 0;
+    if ([d.label isEqualToString:PSO_FACE] || ([d.label isEqualToString:PSO_WHOLE] && pso_desc_has_src1_mrt(d)) || !pso_desc_formats_valid(d, NULL, NULL)) return 0;
     pbase_key bk; pbase_key_of(d, pso_off(k, fs, 0), &bk); if (bkp) { *bkp = bk; *bkp_ok = 1; }
     os_unfair_lock_lock(&g_pbase_lock);
     int made = pso_gen_peek(&g_pbase, &g_pbase_warm, &bk) != NULL || nvn_hm_get(&g_pbase_trimmed, &bk) != NULL;
@@ -33227,7 +33255,7 @@ static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t
     // Specialize immediately only when the Metal 4 base is already resident in g_pbase (shared base or after g_pp slot reclamation),
     // avoiding archive lookups, archive misses, and compilation on the submit thread.
     pso4_init();
-    if (g_comp4 && ![d.label isEqualToString:PSO_WHOLE] && pso_desc_formats_valid(d, NULL, NULL)) {
+    if (g_comp4 && ![d.label isEqualToString:PSO_FACE] && !([d.label isEqualToString:PSO_WHOLE] && pso_desc_has_src1_mrt(d)) && pso_desc_formats_valid(d, NULL, NULL)) {
         pbase_key bk; pbase_key_of(d, off, &bk);
         os_unfair_lock_lock(&g_pbase_lock);
         int have_base = pso_gen_peek(&g_pbase, &g_pbase_warm, &bk) != NULL;

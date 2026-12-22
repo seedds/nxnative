@@ -43,10 +43,13 @@ static void pass(NvProg *p, int samples, int color, int a2c, const char *what) {
     mtl_sub_begin(); id<MTL4RenderCommandEncoder> e = rp_begin_ex(0);
     CHECK(e != nil, what);
     CHECK(g_pass.samples == (uint32_t)samples, "the pass takes its attachments' sample count");
-    uint64_t spec = g_pb_spec;
+    uint64_t spec = g_pb_spec, built = g_pb_built;
     id<MTLRenderPipelineState> ps = pso_get(p, nil);
     CHECK(ps != nil, "the pipeline builds");
-    if (g_comp4) CHECK(g_pb_spec == spec + 1, "the pipeline is specialized from a Metal 4 base (the path under test)");
+    if (g_comp4) {
+        if (pso_whole_on()) CHECK(g_pb_built == built + 1 && g_pb_spec == spec, "the pipeline builds whole directly on Metal 4");
+        else CHECK(g_pb_spec == spec + 1, "the pipeline is specialized from a Metal 4 base (DM_PSO_WHOLE=0)");
+    }
     uint32_t n = pso_samples(ps);
     if (!n) printf("SKIP: %s: the pipeline does not say its sample count (no debug layer: run with MTL_DEBUG_LAYER=1)\n", what);
     if (n) CHECK(n == (uint32_t)samples, "the pipeline reads as the pass's sample count");
@@ -67,20 +70,24 @@ static void pass(NvProg *p, int samples, int color, int a2c, const char *what) {
 // The rest of the base's fixed state: a layered pass's input primitive class and a slice-merged pass's amplification count (AMP_MARK), as pso_desc sets them, through pso_build
 static void fixed_state(NvProg *p) {
     if (!g_comp4) return;   // the MTLDevice builds pipelines whole: nothing is specialized
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = p->sh[0]->fn; d.fragmentFunction = p->sh[1]->fn;
-    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    d.rasterSampleCount = 4; d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle; d.maxVertexAmplificationCount = 2;
-    uint64_t spec = g_pb_spec; NSError *e = nil;
-    id<MTLRenderPipelineState> ps = pso_build(d, 0, &e);
-    CHECK(ps != nil, "a layered, amplified 4x pipeline builds");
-    CHECK(g_pb_spec == spec + 1, "the layered, amplified pipeline is specialized from a base");
-    id m = nil; @try { m = [(id)ps valueForKey:@"mtl4Descriptor"]; } @catch (id x) { m = nil; }
-    if (![m isKindOfClass:MTL4RenderPipelineDescriptor.class]) { printf("SKIP: the layered, amplified pipeline does not say its descriptor (no debug layer: run with MTL_DEBUG_LAYER=1)\n"); return; }
-    MTL4RenderPipelineDescriptor *s = m;
-    CHECK(s.rasterSampleCount == 4, "the specialization keeps its base's sample count");
-    CHECK(s.inputPrimitiveTopology == MTLPrimitiveTopologyClassTriangle, "the specialization keeps its base's input primitive class");
-    CHECK(s.maxVertexAmplificationCount == 2, "the specialization keeps its base's amplification count");
+    for (int pull = 0; pull < 2; pull++) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = p->sh[0]->fn; d.fragmentFunction = p->sh[1]->fn;
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        d.rasterSampleCount = 4; d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle; d.maxVertexAmplificationCount = 2;
+        if (pull) d.label = PSO_PULL;
+        uint64_t spec = g_pb_spec; NSError *e = nil;
+        id<MTLRenderPipelineState> ps = pso_build(d, 0, &e);
+        CHECK(ps != nil, pull ? "a layered, amplified 4x pulling pipeline builds" : "a layered, amplified 4x whole pipeline builds");
+        if (pull || !pso_whole_on()) CHECK(g_pb_spec == spec + 1, "the layered, amplified pulling pipeline is specialized from a base");
+        else CHECK(g_pb_spec == spec, "the layered, amplified direct pipeline builds whole without specialization");
+        id m = nil; @try { m = [(id)ps valueForKey:@"mtl4Descriptor"]; } @catch (id x) { m = nil; }
+        if (![m isKindOfClass:MTL4RenderPipelineDescriptor.class]) { printf("SKIP: the layered, amplified pipeline does not say its descriptor (no debug layer: run with MTL_DEBUG_LAYER=1)\n"); continue; }
+        MTL4RenderPipelineDescriptor *s = m;
+        CHECK(s.rasterSampleCount == 4, "the pipeline keeps its sample count");
+        CHECK(s.inputPrimitiveTopology == MTLPrimitiveTopologyClassTriangle, "the pipeline keeps its input primitive class");
+        CHECK(s.maxVertexAmplificationCount == 2, "the pipeline keeps its amplification count");
+    }
 }
 
 int main(void) { @autoreleasepool {

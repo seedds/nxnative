@@ -1073,6 +1073,11 @@ check_t_pso_msaa: t_pso_msaa
 	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_msaa
 	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_msaa
 	DM_NVN_ENC_THREAD=1 DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_msaa
+t_pso_whole: $(OBJ_DIR)/t/t_pso_whole.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_pso_whole
+check_t_pso_whole: t_pso_whole
+	MTL_DEBUG_LAYER=1 ./t_pso_whole
 t_buffer_image_bias: $(OBJ_DIR)/t/t_buffer_image_bias.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_buffer_image_bias: RUN_ENV = MTL_DEBUG_LAYER=1

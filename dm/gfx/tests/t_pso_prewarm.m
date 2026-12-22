@@ -90,7 +90,7 @@ static int open_run(NSString *root) {
     int in_bundle[40], in_device[40]; memset(in_bundle, 0, sizeof in_bundle); memset(in_device, 0, sizeof in_device);
     unsigned offs[] = {0, 4, 8, 16, 20, 24, 28}; int named_n = 0;
     for (unsigned o = 0; o < sizeof offs / sizeof offs[0]; o++) {
-        pso_key k = key_at(vs, fs, offs[o]); MTL4RenderPipelineDescriptor *b = pso_desc4(desc_of(&k, vs, fs), 1, !k.border);
+        pso_key k = key_at(vs, fs, offs[o]); MTLRenderPipelineDescriptor *d = desc_of(&k, vs, fs); MTL4RenderPipelineDescriptor *b = pso_desc4(d, !pso_whole_direct(d), !k.border);
         for (id<MTL4Archive> a in g_prewarm_open) if ([a newRenderPipelineStateWithDescriptor:b error:nil]) in_bundle[offs[o]]++;
         for (NSUInteger i = g_arch4.count - 1; i < g_arch4.count; i++) if ([g_arch4[i] newRenderPipelineStateWithDescriptor:b error:nil]) in_device[offs[o]]++;
         uint64_t key = arch_key(b); id<MTL4Archive> named = key ? (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &key) : nil;

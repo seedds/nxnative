@@ -388,6 +388,7 @@ DM_PSO_RECORD	diagnostic	`=<file>`: appends the shaders and pipelines used in th
 DM_PSO_USER	path	The per-device list of shaders and pipelines built on the spot (default: `pso_user.tsv` in the parent of `DM_SAVE`)
 DM_PSO_WAITLOG	diagnostic	`=1` logs each draw that waited more than 20 ms for its pipeline, with its shader pair and why no stand-in served it
 DM_PSO_WARM_MAX	player	`=<n>`: maximum prewarm manifest rows prepared upfront (`0` = no row cap, the default on both macOS and iOS and for offline prebuild; live launches always prioritize `pso_user.tsv` first and enforce the OS memory-pressure / iOS headroom early-stop guard regardless of `DM_PSO_WARM_MAX`). NVN launcher setting (**Startup shader limit**)
+DM_PSO_WHOLE	diagnostic	`0`: compiles and archives non-pulling Metal 4 rasterizing render pipelines as unspecialized bases plus colour-state specialization instead of direct whole pipelines (default `1`: direct whole pipelines; pulling stand-ins and `SRC1+MRT` pipelines stay on unspecialized bases)
 DM_PYTHON	path	`=<python executable>`: Python executable for `build_ipa.sh` and `dm/host/Makefile` (the NSP script sets it to its own Python; defaults to `python3` on `PATH`; `FONT_PY` still overrides it for `make_shared_fonts.py`)
 DM_QOS_EDGES	diagnostic	`=e1,e2`: the Switch priority edges of `DM_QOS_MAP` (default `44,59`)
 DM_QOS_MAP	diagnostic	`=1` maps guest thread priority to QoS class: ≤ 44 user-interactive, 45–59 user-initiated, the rest utility (off by default: every guest thread runs user-interactive)

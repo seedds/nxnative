@@ -498,14 +498,16 @@ static void draw_with(id<MTLRenderPipelineState> ps, MTLPixelFormat f0, MTLPixel
         else { __fp16 p[4]; [t[i] getBytes:p bytesPerRow:32 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0]; for (int c = 0; c < 4; c++) out[i][c] = p[c]; }
     }
 }
-static void same_pixels(const char *name, MTLPixelFormat f0, int blend, MTLPixelFormat f1, MTLColorWriteMask m1) {
+static void same_pixels_ex(const char *name, MTLPixelFormat f0, int blend, MTLPixelFormat f1, MTLColorWriteMask m1, int pull) {
     NSError *e = nil;
-    id<MTLRenderPipelineState> a = pso_build(desc(f0, blend, f1, m1, 1), 0, &e), b = [g_dev newRenderPipelineStateWithDescriptor:desc(f0, blend, f1, m1, 0) error:&e];
+    MTLRenderPipelineDescriptor *d = desc(f0, blend, f1, m1, 1); if (pull) d.label = PSO_PULL;
+    id<MTLRenderPipelineState> a = pso_build(d, 0, &e), b = [g_dev newRenderPipelineStateWithDescriptor:desc(f0, blend, f1, m1, 0) error:&e];
     checks++; if (!a || !b) { fprintf(stderr, "%s: no pipeline (%s)\n", name, e.localizedDescription.UTF8String); failed++; return; }
     float pa[2][4], pb[2][4]; draw_with(a, f0, f1, pa); draw_with(b, f0, f1, pb);
-    checks++; if (memcmp(pa, pb, sizeof pa)) { fprintf(stderr, "%s: the specialized pipeline drew (%g %g %g %g | %g %g %g %g), the MTLDevice one (%g %g %g %g | %g %g %g %g)\n", name,
+    checks++; if (memcmp(pa, pb, sizeof pa)) { fprintf(stderr, "%s: the Metal 4 pipeline drew (%g %g %g %g | %g %g %g %g), the MTLDevice one (%g %g %g %g | %g %g %g %g)\n", name,
         pa[0][0], pa[0][1], pa[0][2], pa[0][3], pa[1][0], pa[1][1], pa[1][2], pa[1][3], pb[0][0], pb[0][1], pb[0][2], pb[0][3], pb[1][0], pb[1][1], pb[1][2], pb[1][3]); failed++; }
 }
+static void same_pixels(const char *name, MTLPixelFormat f0, int blend, MTLPixelFormat f1, MTLColorWriteMask m1) { same_pixels_ex(name, f0, blend, f1, m1, 1); }
 static void depth_only(void) {
     MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatInvalid, 0, MTLPixelFormatInvalid, MTLColorWriteMaskNone, 1);
     d.fragmentFunction = nil; NSError *err = nil; uint64_t legacy = g_pb_legacy;
@@ -544,6 +546,7 @@ static void concurrent_bases(int fail) {
     NSMutableArray<MTLRenderPipelineDescriptor *> *ds = [NSMutableArray array];
     for (int i = 0; i < 8; i++) {
         MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, i & 1, MTLPixelFormatRGBA8Unorm, i, 1);
+        d.label = PSO_PULL;
         d.vertexDescriptor.layouts[16].stride = 512; [ds addObject:d];
     }
     dispatch_group_t group = dispatch_group_create(); __block int good = 0; NSObject *lock = [NSObject new];
@@ -668,7 +671,7 @@ static void compiler_death_notifications(void) {
     char cdir[] = "/tmp/t_pso_notify.XXXXXX"; if (!mkdtemp(cdir)) abort();
     arch_flush_wait(); NSString *saved = g_arch_dir; g_arch_dir = @(cdir); nvn_hm_clear(&g_pbase, hm_rel); g_arch4 = @[]; g_arch4p = @[];
     for (int kind = 1; kind <= 2; kind++) {
-        NSError *err = nil; MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1); d.vertexDescriptor.layouts[16].stride = 4704 + kind * 16;
+        NSError *err = nil; MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1); d.label = PSO_PULL; d.vertexDescriptor.layouts[16].stride = 4704 + kind * 16;
         EXPECT("notify: a captured base", 1, pso_build(d, 0, &err) != nil && atomic_load(&g_ep->n) == 1);
         ArchEpoch *ep = g_ep; ArchiveGateCompiler *gate = [ArchiveGateCompiler new]; gate->compiler = g_comp4; gate->fail_spec = kind; g_comp4 = (id<MTL4Compiler>)gate;
         EXPECT("notify: specialization refused with no error output", 1, pso_build(d, 0, NULL) == nil);
@@ -678,7 +681,7 @@ static void compiler_death_notifications(void) {
         arch_flush_wait();
         EXPECT("notify: only the ordinary error's period published", 1, archive_files(@(cdir)).count);
     }
-    NSError *err = nil; MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1); d.vertexDescriptor.layouts[16].stride = 4800;
+    NSError *err = nil; MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1); d.label = PSO_PULL; d.vertexDescriptor.layouts[16].stride = 4800;
     EXPECT("notify function: a captured base", 1, pso_build(d, 0, &err) != nil && atomic_load(&g_ep->n) == 1);
     ArchEpoch *ep = g_ep; FunctionGateLibrary *lib = [FunctionGateLibrary new]; lib->library = g_lib; lib->fail = 2;
     EXPECT("notify function: specialization refused with no error output", 1, fn_lib_spec((id<MTLLibrary>)lib, @"vs", [MTLFunctionConstantValues new], NULL) == nil);
@@ -1076,7 +1079,8 @@ static void bundle_recovery_repeated_failure(void) {
     atomic_store(&fep->transient_left, 1);
     ep0->comp = (id<MTL4Compiler>)fep;
 
-    uint64_t key6 = arch_key(pso_desc4(bundle_desc(6), 1, 0));
+    MTLRenderPipelineDescriptor *bd6 = bundle_desc(6);
+    uint64_t key6 = arch_key(pso_desc4(bd6, !pso_whole_direct(bd6), 0));
     for (int i = 0; i < 12; i++) {
         NSError *err = nil;
         id ps = pso_build(bundle_desc(i), 0, &err);
@@ -1135,7 +1139,8 @@ static void bundle_recovery_rejected_vs_lost(void) {
     fplain->compiler = saved_comp4; fplain->reject_stride = 16 * 112;
     g_comp4 = (id<MTL4Compiler>)fplain;
 
-    uint64_t key12 = arch_key(pso_desc4(bundle_desc(12), 1, 0));
+    MTLRenderPipelineDescriptor *bd12 = bundle_desc(12);
+    uint64_t key12 = arch_key(pso_desc4(bd12, !pso_whole_direct(bd12), 0));
     for (int i = 0; i < 13; i++) {
         NSError *err = nil;
         ArchEpoch *ep = g_ep;
@@ -1473,6 +1478,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         MTLRenderPipelineDescriptor *nd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
         nd.vertexFunction = fn4_note([g_lib newFunctionWithName:@"vs0"], g_lib, @"vs0", nil);
         nd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+        nd.label = PSO_PULL;
         EXPECT("adopt: misses before capture", 1, pso_build_ex(nd, 0, &err, 0) == nil);
         EXPECT("adopt: miss cached in g_pbase_miss", 1, g_pbase_miss.n == 1);
         MTL4RenderPipelineDescriptor *m4 = pso_desc4(nd, 1, 0);
@@ -1814,9 +1820,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     same_pixels("from the archive: RGBA8 blended, RGBA16F", MTLPixelFormatRGBA8Unorm, 1, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll);
     EXPECT("base from the archive", 1, g_pb_archived);
     EXPECT("no base compiled", built, g_pb_built);
-    // a flush whose bases all read their vertices themselves (no vertex layout) is a p<seq> file; a base with a layout is never looked up in one
+    // a flush whose bases all read their vertices themselves (pulling base, no vertex layout) is a p<seq> file; a base with a layout is never looked up in one
     MTLRenderPipelineDescriptor *nd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
-    nd.vertexFunction = fn4_note([g_lib newFunctionWithName:@"vs0"], g_lib, @"vs0", nil); nd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+    nd.vertexFunction = fn4_note([g_lib newFunctionWithName:@"vs0"], g_lib, @"vs0", nil); nd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; nd.label = PSO_PULL;
     EXPECT("no layout: a pipeline", 1, pso_build(nd, 0, &err) != nil);
     EXPECT("no layout: its base compiled", built + 1, g_pb_built);
     arch_flush_wait();
@@ -2569,9 +2575,9 @@ int main(int argc, char **argv) { @autoreleasepool {
         // two rotations retire archived bases into g_pbase_trimmed while keeping compiled bases, and reloading hits the archive with 0 compiles.
         {
             MTLRenderPipelineDescriptor *d_arch = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
-            d_arch.vertexDescriptor.layouts[16].stride = 16 * 91;
+            d_arch.label = PSO_PULL; d_arch.vertexDescriptor.layouts[16].stride = 16 * 91;
             MTLRenderPipelineDescriptor *d_arch2 = desc(MTLPixelFormatBGRA8Unorm, 1, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
-            d_arch2.vertexDescriptor.layouts[16].stride = 16 * 91;
+            d_arch2.label = PSO_PULL; d_arch2.vertexDescriptor.layouts[16].stride = 16 * 91;
             MTLRenderPipelineDescriptor *d_fresh = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
             d_fresh.vertexDescriptor.layouts[16].stride = 16 * 92;
             MTLRenderPipelineDescriptor *d_whole = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);

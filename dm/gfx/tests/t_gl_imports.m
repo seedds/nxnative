@@ -267,6 +267,39 @@ static void test_compressed_arrays(void) {
     sub(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 1, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, 15, patch);
     assert(h_glGetError() == GL_INVALID_VALUE);
     // Immutable allocation uses the same upload path; NULL defines storage.
+    GLuint etc_arr = 0;
+    h_glGenTextures(1, &etc_arr);
+    uint32_t (*is_tex)(GLuint) = import("glIsTexture");
+    assert(!is_tex(0) && !is_tex(etc_arr));   // OpenGL §8.1: generated name is not a texture until bound
+    h_glBindTexture(GL_TEXTURE_2D_ARRAY, etc_arr);
+    assert(is_tex(etc_arr));
+    void (*tex_storage3d)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei) = import("glTexStorage3D");
+    tex_storage3d(GL_TEXTURE_2D_ARRAY, 1, GL_COMPRESSED_RGBA8_ETC2_EAC, 8, 8, 2);
+    assert(h_glGetError() == GL_NO_ERROR);
+    uint8_t etc_layer[64];
+    for (unsigned i = 0; i < sizeof etc_layer; i++) etc_layer[i] = (uint8_t)(0xa0 + i);
+    sub(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 8, 8, 1, GL_COMPRESSED_RGBA8_ETC2_EAC, sizeof etc_layer, etc_layer);
+    assert(h_glGetError() == GL_NO_ERROR);
+    tex_t *et = tex_of(etc_arr);
+    assert(et && et->tex && et->tex.pixelFormat == MTLPixelFormatEAC_RGBA8 && et->tex.arrayLength == 2);
+    [et->tex getBytes:got bytesPerRow:32 bytesPerImage:0 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 slice:1];
+    assert(!memcmp(got, etc_layer, sizeof etc_layer));
+    // 2D ETC2 RGB8 upload and GL_MAX_ELEMENTS_* queries
+    GLuint etc2d = 0;
+    h_glGenTextures(1, &etc2d); h_glBindTexture(GL_TEXTURE_2D, etc2d);
+    assert(is_tex(etc2d));
+    void (*comp2d)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *) = import("glCompressedTexImage2D");
+    uint8_t etc_rgb[32]; memset(etc_rgb, 0x5c, sizeof etc_rgb);
+    comp2d(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGB8_ETC2, 8, 8, 0, sizeof etc_rgb, etc_rgb);
+    assert(h_glGetError() == GL_NO_ERROR);
+    tex_t *et2 = tex_of(etc2d); assert(tex_make(et2, 0) && et2->tex.pixelFormat == MTLPixelFormatETC2_RGB8);
+    GLuint del_etc[2] = {etc_arr, etc2d};
+    h_glDeleteTextures(2, del_etc);
+    assert(!is_tex(etc_arr) && !is_tex(etc2d));
+    GLint max_v = 0, max_i = 0;
+    h_glGetIntegerv(GL_MAX_ELEMENTS_VERTICES, &max_v);
+    h_glGetIntegerv(GL_MAX_ELEMENTS_INDICES, &max_i);
+    assert(max_v >= 1048576 && max_i >= 1048576 && h_glGetError() == GL_NO_ERROR);
     h_glDeleteTextures(1, &name); h_glGenTextures(1, &name); h_glBindTexture(GL_TEXTURE_2D_ARRAY, name);
     h_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 2, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, 4, 4, 2);
     sub(GL_TEXTURE_2D_ARRAY, 1, 0, 0, 0, 2, 2, 2, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, sizeof small, small);

@@ -592,13 +592,15 @@ def build_sources(exefs, romfs, modules, *, captured_gl=False, graphics=''):
             spirv = int(next(vk_shaders.bgfx_modules(main), None) is not None)
     gl_files = 0
     if gl_names or fixed_calls:
-        from gl_shaders import is_standalone_glsl, paired_sources, text_of
+        from gl_shaders import crab_sources, is_standalone_glsl, paired_sources, text_of
         for d, _, names in os.walk(romfs):
             for n in names:
                 low = n.lower()
                 if low.endswith(('.mvgl', '.vert', '.frag')): gl_files += 1
                 elif low.endswith('.glsl'):
                     with open(os.path.join(d, n), 'rb') as f: gl_files += is_standalone_glsl(text_of(f.read()))
+                elif low.endswith('.bar'):
+                    gl_files += int(next(crab_sources(os.path.join(d, n)), None) is not None)
             gl_files += len(paired_sources(d, names))
     dec = decoder_archives([romfs], mains=[exefs / 'main'])
     shared = len(uepak.unreal_paks(str(romfs), inline=False, mains=[exefs / 'main'])) + len(uepak.io_shader_tocs(str(romfs)))

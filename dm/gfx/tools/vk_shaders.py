@@ -39,6 +39,7 @@ from hovercraft import read_dtz, records
 import nso
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
+import crab
 import vk_geom
 import vk_gro
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
@@ -47,8 +48,8 @@ MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
 FSL_MAGIC = b'@FSL'
 FSL_HEADER_SIZES = (36, 12)   # The Forge 1.54+ (36-byte FSLHeader) and 1.53 (12-byte)
-CRAB_MAGIC = b'CRAB'
-CRAB_FOOTER = b'CAOE'
+CRAB_MAGIC = crab.MAGIC
+CRAB_FOOTER = crab.FOOTER
 MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 BGFX_SHADER = re.compile(rb'[VF]SH[\x05\x06\x08]|CSH\x03')
 OP_NAME, OP_ENTRY_POINT, OP_FUNCTION, OP_VARIABLE = 5, 15, 54, 59
@@ -153,30 +154,8 @@ def fsl_modules(data):
 
 def crab_modules(f):
     """Read uncompressed SPIR-V members from a Pixelbite CRAB (.bar) archive."""
-    total = f.seek(0, 2)
-    if total < 20: return
-    f.seek(0)
-    if f.read(8) != CRAB_MAGIC + struct.pack('<I', 1): return
-    f.seek(total - 8)
-    toc_off, footer = struct.unpack('<I4s', f.read(8))
-    if footer != CRAB_FOOTER or toc_off < 8 or toc_off + 4 > total - 8: return
-    f.seek(toc_off)
-    toc = f.read(total - 8 - toc_off)
-    count = struct.unpack_from('<I', toc, 0)[0]
-    pos = 4
-    entries = []
-    for _ in range(count):
-        if pos + 11 > len(toc): return
-        off, size, flags, name_len = struct.unpack_from('<IIBH', toc, pos); pos += 11
-        if pos + name_len + 4 > len(toc): return
-        name = toc[pos:pos + name_len].rstrip(b'\x00').decode('utf-8', 'replace')
-        pos += name_len + 4
-        if flags == 0 and name.lower().endswith('.spv') and off >= 8 and size >= 24 and size % 4 == 0 and off + size <= toc_off:
-            entries.append((name, off, size))
-    for name, off, size in entries:
-        f.seek(off)
-        data = f.read(size)
-        if len(data) == size and whole_module(data, 0, size): yield name, data
+    for name, data in crab.entries(f, ('.spv',)):
+        if whole_module(data, 0, len(data)): yield name, data
 
 
 def shader_inputs(root):

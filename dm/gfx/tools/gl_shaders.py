@@ -8,6 +8,7 @@
 #   · loose source files: *.vert / *.frag, and *.glsl, whose name says nothing of its stage (Mega Man Legacy Collection's shaders/nx/*.glsl, read and compiled as they are).
 #     libGDX's *.vs / *.fs are read where the directory has a complete source of each stage (Slay the Spire).
 #   · GameMaker's Switch data files (game.win): the GLSL ES source pair stored in each SHDR record.
+#   · Pixelbite CRAB v1 archives (*.bar): uncompressed .vsh / .fsh / .vert / .frag / .glsl members indexed by a trailing CAOE directory.
 # Per shader:
 #   · key = sha256(the source text up to its first NUL)[:16] (hex), as the host hashes the strings glShaderSource gets; the Metal function is gl_<key>_v or gl_<key>_f;
 #   · the stage: a capture's extension, an archive file's _vp / _fp; a string in main or a .glsl file says nothing of its stage, so it is translated as each stage that compiles (one of
@@ -34,6 +35,7 @@ import concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys,
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import mmap, os, open
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import crab
 import mvgl
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
@@ -124,6 +126,19 @@ def gamemaker_sources(path):
                     if is_standalone_glsl(source): yield source, stage, i
 
 
+CRAB_STAGES = {'.vsh': 'vert', '.fsh': 'frag', '.vert': 'vert', '.frag': 'frag', '.glsl': None}
+
+
+def crab_sources(path):
+    """Yield standalone GLSL sources stored in a Pixelbite CRAB v1 (.bar) archive."""
+    with open(path, 'rb') as f:
+        if f.read(8) != crab.HEADER: return
+        for name, data in crab.entries(f, tuple(CRAB_STAGES)):
+            source = text_of(data)
+            if not is_standalone_glsl(source): continue
+            yield source, CRAB_STAGES[os.path.splitext(name)[1].lower()], name
+
+
 def sources(roots):
     """(source bytes, stage or None, where) for every shader in the input paths"""
     for r in roots:
@@ -147,6 +162,8 @@ def sources(roots):
                         yield text_of(a.read(nm)), st, f'/{rel}:{nm}'
                 elif low == 'game.win':
                     for source, stage, i in gamemaker_sources(p): yield source, stage, f'/{rel}:SHDR#{i}'
+                elif low.endswith('.bar'):
+                    for source, stage, nm in crab_sources(p): yield source, stage, f'/{rel}:{nm}'
                 elif low.endswith(('.vert', '.frag', '.glsl')):
                     with open(p, 'rb') as f: source = text_of(f.read())
                     ext = low.rsplit('.', 1)[1]

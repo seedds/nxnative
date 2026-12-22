@@ -106,9 +106,25 @@ static const fmt_t g_fmts[] = {
     FB(BC4_SNORM_BLOCK, BC4_RSnorm, 8, 4, 4), FB(BC5_UNORM_BLOCK, BC5_RGUnorm, 16, 4, 4), FB(BC5_SNORM_BLOCK, BC5_RGSnorm, 16, 4, 4),
     FB(BC6H_UFLOAT_BLOCK, BC6H_RGBUfloat, 16, 4, 4), FB(BC6H_SFLOAT_BLOCK, BC6H_RGBFloat, 16, 4, 4), FB(BC7_UNORM_BLOCK, BC7_RGBAUnorm, 16, 4, 4),
     FB(BC7_SRGB_BLOCK, BC7_RGBAUnorm_sRGB, 16, 4, 4),
-    FB(ASTC_4x4_UNORM_BLOCK, ASTC_4x4_LDR, 16, 4, 4), FB(ASTC_4x4_SRGB_BLOCK, ASTC_4x4_sRGB, 16, 4, 4), FB(ASTC_5x5_UNORM_BLOCK, ASTC_5x5_LDR, 16, 5, 5),
-    FB(ASTC_5x5_SRGB_BLOCK, ASTC_5x5_sRGB, 16, 5, 5), FB(ASTC_6x6_UNORM_BLOCK, ASTC_6x6_LDR, 16, 6, 6), FB(ASTC_6x6_SRGB_BLOCK, ASTC_6x6_sRGB, 16, 6, 6),
+    FB(ETC2_R8G8B8_UNORM_BLOCK, ETC2_RGB8, 8, 4, 4), FB(ETC2_R8G8B8_SRGB_BLOCK, ETC2_RGB8_sRGB, 8, 4, 4),
+    FB(ETC2_R8G8B8A1_UNORM_BLOCK, ETC2_RGB8A1, 8, 4, 4), FB(ETC2_R8G8B8A1_SRGB_BLOCK, ETC2_RGB8A1_sRGB, 8, 4, 4),
+    FB(ETC2_R8G8B8A8_UNORM_BLOCK, EAC_RGBA8, 16, 4, 4), FB(ETC2_R8G8B8A8_SRGB_BLOCK, EAC_RGBA8_sRGB, 16, 4, 4),
+    FB(EAC_R11_UNORM_BLOCK, EAC_R11Unorm, 8, 4, 4), FB(EAC_R11_SNORM_BLOCK, EAC_R11Snorm, 8, 4, 4),
+    FB(EAC_R11G11_UNORM_BLOCK, EAC_RG11Unorm, 16, 4, 4), FB(EAC_R11G11_SNORM_BLOCK, EAC_RG11Snorm, 16, 4, 4),
+    FB(ASTC_4x4_UNORM_BLOCK, ASTC_4x4_LDR, 16, 4, 4), FB(ASTC_4x4_SRGB_BLOCK, ASTC_4x4_sRGB, 16, 4, 4),
+    FB(ASTC_5x4_UNORM_BLOCK, ASTC_5x4_LDR, 16, 5, 4), FB(ASTC_5x4_SRGB_BLOCK, ASTC_5x4_sRGB, 16, 5, 4),
+    FB(ASTC_5x5_UNORM_BLOCK, ASTC_5x5_LDR, 16, 5, 5), FB(ASTC_5x5_SRGB_BLOCK, ASTC_5x5_sRGB, 16, 5, 5),
+    FB(ASTC_6x5_UNORM_BLOCK, ASTC_6x5_LDR, 16, 6, 5), FB(ASTC_6x5_SRGB_BLOCK, ASTC_6x5_sRGB, 16, 6, 5),
+    FB(ASTC_6x6_UNORM_BLOCK, ASTC_6x6_LDR, 16, 6, 6), FB(ASTC_6x6_SRGB_BLOCK, ASTC_6x6_sRGB, 16, 6, 6),
+    FB(ASTC_8x5_UNORM_BLOCK, ASTC_8x5_LDR, 16, 8, 5), FB(ASTC_8x5_SRGB_BLOCK, ASTC_8x5_sRGB, 16, 8, 5),
+    FB(ASTC_8x6_UNORM_BLOCK, ASTC_8x6_LDR, 16, 8, 6), FB(ASTC_8x6_SRGB_BLOCK, ASTC_8x6_sRGB, 16, 8, 6),
     FB(ASTC_8x8_UNORM_BLOCK, ASTC_8x8_LDR, 16, 8, 8), FB(ASTC_8x8_SRGB_BLOCK, ASTC_8x8_sRGB, 16, 8, 8),
+    FB(ASTC_10x5_UNORM_BLOCK, ASTC_10x5_LDR, 16, 10, 5), FB(ASTC_10x5_SRGB_BLOCK, ASTC_10x5_sRGB, 16, 10, 5),
+    FB(ASTC_10x6_UNORM_BLOCK, ASTC_10x6_LDR, 16, 10, 6), FB(ASTC_10x6_SRGB_BLOCK, ASTC_10x6_sRGB, 16, 10, 6),
+    FB(ASTC_10x8_UNORM_BLOCK, ASTC_10x8_LDR, 16, 10, 8), FB(ASTC_10x8_SRGB_BLOCK, ASTC_10x8_sRGB, 16, 10, 8),
+    FB(ASTC_10x10_UNORM_BLOCK, ASTC_10x10_LDR, 16, 10, 10), FB(ASTC_10x10_SRGB_BLOCK, ASTC_10x10_sRGB, 16, 10, 10),
+    FB(ASTC_12x10_UNORM_BLOCK, ASTC_12x10_LDR, 16, 12, 10), FB(ASTC_12x10_SRGB_BLOCK, ASTC_12x10_sRGB, 16, 12, 10),
+    FB(ASTC_12x12_UNORM_BLOCK, ASTC_12x12_LDR, 16, 12, 12), FB(ASTC_12x12_SRGB_BLOCK, ASTC_12x12_sRGB, 16, 12, 12),
     // Vertex-only formats: integers read as unnormalized floats (USCALED / SSCALED, Metal converts the integer formats to the shader's float type) and three components.
     // Super Mario Galaxy's GX vertex data is mostly these (positions as R16G16B16_SSCALED, colours as R8G8B8A8_USCALED…)
     FV(R8_USCALED, UChar, 1), FV(R8_SSCALED, Char, 1), FV(R8G8_USCALED, UChar2, 2), FV(R8G8_SSCALED, Char2, 2),
@@ -118,6 +134,7 @@ static const fmt_t g_fmts[] = {
     FV(R16G16B16_UNORM, UShort3Normalized, 6), FV(R16G16B16_SNORM, Short3Normalized, 6), FV(R16G16B16_USCALED, UShort3, 6), FV(R16G16B16_SSCALED, Short3, 6),
     FV(R16G16B16_UINT, UShort3, 6), FV(R16G16B16_SINT, Short3, 6), FV(R16G16B16_SFLOAT, Half3, 6),
     FV(R16G16B16A16_USCALED, UShort4, 8), FV(R16G16B16A16_SSCALED, Short4, 8),
+    FV(A2B10G10R10_SNORM_PACK32, Int1010102Normalized, 4),
 };
 static const fmt_t *g_fmt_by[VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1];
 // VK_EXT_4444_formats: enum values are 1000340000 and up, past the dense table above indexed by VkFormat.
@@ -728,10 +745,25 @@ static void join_names(char *out, size_t n, const char *const *names, uint32_t c
     if (!count) strlcpy(out, "none", n);
 }
 
+static const char k_vi_swapchain_layer[] = "VK_LAYER_NN_vi_swapchain";
+
 VK(vkEnumerateInstanceVersion, VkResult, uint32_t *v) { *v = VK_API_VERSION_1_1; return VK_SUCCESS; }
-VK(vkEnumerateInstanceLayerProperties, VkResult, uint32_t *n, VkLayerProperties *p) { (void)p; *n = 0; return VK_SUCCESS; }
+VK(vkEnumerateInstanceLayerProperties, VkResult, uint32_t *n, VkLayerProperties *p) {
+    if (!p) { *n = 1; return VK_SUCCESS; }
+    if (!*n) return VK_INCOMPLETE;
+    memset(&p[0], 0, sizeof p[0]);
+    strlcpy(p[0].layerName, k_vi_swapchain_layer, sizeof p[0].layerName);
+    p[0].specVersion = VK_API_VERSION_1_1;
+    p[0].implementationVersion = 1;
+    strlcpy(p[0].description, "Nintendo VI swapchain layer", sizeof p[0].description);
+    *n = 1;
+    return VK_SUCCESS;
+}
 VK(vkEnumerateInstanceExtensionProperties, VkResult, const char *layer, uint32_t *n, VkExtensionProperties *p) {
-    if (layer) { *n = 0; return VK_ERROR_LAYER_NOT_PRESENT; }
+    if (layer) {
+        *n = 0;
+        return !strcmp(layer, k_vi_swapchain_layer) ? VK_SUCCESS : VK_ERROR_LAYER_NOT_PRESENT;
+    }
     return fill_names(g_inst_ext, sizeof g_inst_ext / sizeof *g_inst_ext, n, p);
 }
 VK(vkCreateInstance, VkResult, const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out) {
@@ -795,7 +827,7 @@ static void pdev_feats(VkPhysicalDeviceFeatures *f) {
     memset(f, 0, sizeof *f);
     f->robustBufferAccess = f->fullDrawIndexUint32 = f->imageCubeArray = f->independentBlend = f->sampleRateShading = f->dualSrcBlend = 1;
     f->multiDrawIndirect = f->drawIndirectFirstInstance = f->depthClamp = f->depthBiasClamp = f->fillModeNonSolid = f->largePoints = f->samplerAnisotropy = 1;
-    f->textureCompressionBC = f->textureCompressionASTC_LDR = f->occlusionQueryPrecise = f->fragmentStoresAndAtomics = 1;
+    f->textureCompressionETC2 = f->textureCompressionBC = f->textureCompressionASTC_LDR = f->occlusionQueryPrecise = f->fragmentStoresAndAtomics = 1;
     f->shaderImageGatherExtended = f->shaderClipDistance = f->shaderResourceMinLod = 1;
     f->multiViewport = max_viewports() > 1;
 }
@@ -973,7 +1005,11 @@ VK(vkGetPhysicalDeviceSurfacePresentModesKHR, VkResult, VkPhysicalDevice pd, VkS
 // ---------- Device and queue ----------
 VK(vkEnumerateDeviceLayerProperties, VkResult, VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p) { (void)pd; (void)p; *n = 0; return VK_SUCCESS; }
 VK(vkEnumerateDeviceExtensionProperties, VkResult, VkPhysicalDevice pd, const char *layer, uint32_t *n, VkExtensionProperties *p) {
-    (void)pd; if (layer) { *n = 0; return VK_ERROR_LAYER_NOT_PRESENT; }
+    (void)pd;
+    if (layer) {
+        *n = 0;
+        return !strcmp(layer, k_vi_swapchain_layer) ? VK_SUCCESS : VK_ERROR_LAYER_NOT_PRESENT;
+    }
     VkResult r = fill_names(g_dev_ext, sizeof g_dev_ext / sizeof *g_dev_ext, n, p);
     if (p && *n == sizeof g_dev_ext / sizeof *g_dev_ext) p[*n - 1].specVersion = VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION;
     return r;

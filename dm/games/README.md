@@ -581,6 +581,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [SONIC X SHADOW GENERATIONS](01005EA01C0FC000/README.md) | `01005EA01C0FC000` | v131072 (Shadow 1.10, Sonic 1.01) | 17.5.3 | Hedgehog Engine 2 / Hedgehog Engine, CRIWARE | NVN | [60 fps target](01005EA01C0FC000/README.md#frame-rate), <!-- frame-rate-note --> [60 fps mode in Sonic](01005EA01C0FC001/README.md#frame-rate) |
 | [South Park: The Fractured But Whole](01008F2005154000/README.md) | `01008F2005154000` | 1.05 | 3.5.1 | Ubisoft Snowdrop | NVN | [60 fps target](01008F2005154000/README.md#frame-rate) |
 | [South Park: The Stick of Truth](010095300B6A4000/README.md) | `010095300B6A4000` | 1.01 | 4.5.0 | Obsidian's Onyx engine, Bink | NVN | <!-- frame-rate-note --> [60 fps mode](010095300B6A4000/README.md#frame-rate) |
+| [Space Marshals 3](0100FC10159EC000/README.md) | `0100FC10159EC000` | 1.0.0 (Mac opening verified) | 13.3.5 | Pixelbite's BITE engine | Vulkan | — |
 | [Spelunker HD Deluxe](010042B015582000/README.md) | `010042B015582000` | 1.0.0 | 10.4.1 | Unity 2019.4.21f1 (IL2CPP), FMOD | NVN | — |
 | [Spelunky 2](01007EC013ABC000/README.md) | `01007EC013ABC000` | 1.28.0 (Mac tested) | 13.3.0 | Mossmouth's engine, FMOD | NVN | — |
 | [Splatoon 2](01003BC0000A0000/README.md) | `01003BC0000A0000` | 5.5.2 (provisional Mac profile) | 3.4.1 | Nintendo EPD (sead / agl / gsys) | NVN | — |

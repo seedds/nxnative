@@ -24,9 +24,11 @@
 namespace {
 
 constexpr uint32_t SPIRV_MAGIC = 0x07230203u;
+constexpr uint32_t OP_NAME = 5;
 constexpr uint32_t OP_TYPE_ARRAY = 28;
 constexpr uint32_t OP_TYPE_RTARRAY = 29;
 constexpr uint32_t OP_TYPE_STRUCT = 30;
+constexpr uint32_t OP_FUNCTION = 54;
 constexpr uint32_t OP_DECORATE = 71;
 constexpr uint32_t OP_MEMBER_DECORATE = 72;
 constexpr uint32_t DEC_ARRAY_STRIDE = 6;
@@ -116,6 +118,34 @@ std::vector<uint32_t> fix_strides(const uint32_t *raw, size_t nwords) {
     }
     words.insert(words.end(), raw + insert_at, raw + nwords);
     return words;
+}
+
+// Drop OpName debug names on OpFunction IDs so SPIRV-Cross helper functions cannot collide with Metal stdlib names
+// (e.g. metal::length_squared under using namespace metal; matches vk_shaders.py strip_fn_names).
+void strip_fn_names(std::vector<uint32_t> &words) {
+    std::unordered_set<uint32_t> fns;
+    for (size_t i = 5; i < words.size();) {
+        uint32_t op = words[i] & 0xffffu;
+        uint32_t n = words[i] >> 16;
+        if (op == OP_FUNCTION && n >= 3) fns.insert(words[i + 2]);
+        i += n;
+    }
+    if (fns.empty()) return;
+    std::vector<uint32_t> out;
+    out.reserve(words.size());
+    out.insert(out.end(), words.begin(), words.begin() + 5);
+    bool changed = false;
+    for (size_t i = 5; i < words.size();) {
+        uint32_t op = words[i] & 0xffffu;
+        uint32_t n = words[i] >> 16;
+        if (op == OP_NAME && n >= 2 && fns.count(words[i + 1])) {
+            changed = true;
+        } else {
+            out.insert(out.end(), words.begin() + i, words.begin() + i + n);
+        }
+        i += n;
+    }
+    if (changed) words.swap(out);
 }
 
 bool is_ident_char(char c) {
@@ -591,6 +621,7 @@ extern "C" int vk_spirv_translate(const void *code, size_t code_size, const char
 
     try {
         std::vector<uint32_t> words = fix_strides(raw, nwords);
+        strip_fn_names(words);
         spirv_cross::CompilerMSL probe(words);
         auto eps = probe.get_entry_points_and_stages();
         if (eps.empty()) {

@@ -1069,6 +1069,142 @@ OpFunctionEnd
         self.assertEqual(seen_extra[0][0], 'macosx')
         self.assertIn('-fmetal-math-mode=relaxed', seen_extra[0][1])
 
+    def test_strips_helper_function_opname_collision(self):
+        asm = '''OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out_c
+OpExecutionMode %main OriginUpperLeft
+OpName %main "main"
+OpName %helper "length_squared(vf3;"
+OpDecorate %out_c Location 0
+%void = OpTypeVoid
+%fn_void = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v3f = OpTypeVector %f32 3
+%v4f = OpTypeVector %f32 4
+%p_fn_v3 = OpTypePointer Function %v3f
+%fn_helper = OpTypeFunction %f32 %p_fn_v3
+%p_out = OpTypePointer Output %v4f
+%out_c = OpVariable %p_out Output
+%f05 = OpConstant %f32 0.5
+%f0 = OpConstant %f32 0
+%f1 = OpConstant %f32 1
+%cvec = OpConstantComposite %v3f %f05 %f05 %f0
+%main = OpFunction %void None %fn_void
+%entry = OpLabel
+%arg = OpVariable %p_fn_v3 Function
+OpStore %arg %cvec
+%r = OpFunctionCall %f32 %helper %arg
+%col = OpCompositeConstruct %v4f %r %f0 %f0 %f1
+OpStore %out_c %col
+OpReturn
+OpFunctionEnd
+%helper = OpFunction %f32 None %fn_helper
+%p = OpFunctionParameter %p_fn_v3
+%hl = OpLabel
+%v = OpLoad %v3f %p
+%d = OpDot %f32 %v %v
+OpReturnValue %d
+OpFunctionEnd
+'''
+        spv = self.assemble(asm)
+        data = spv.read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        _, _, _, msls, _ = vs.one((key, '/len.spv', data), str(self.tmp))
+        src = Path(msls[0]).read_text()
+        self.assertNotIn('length_squared', src)
+        self.assertIn('dot(', src)
+
+    def test_skips_duplicate_fragment_input_locations(self):
+        dup_asm = '''OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in0 %in1 %out_c
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %in0 Location 0
+OpDecorate %in1 Location 0
+OpDecorate %out_c Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v2f = OpTypeVector %f32 2
+%v4f = OpTypeVector %f32 4
+%p_in = OpTypePointer Input %v2f
+%p_out = OpTypePointer Output %v4f
+%in0 = OpVariable %p_in Input
+%in1 = OpVariable %p_in Input
+%out_c = OpVariable %p_out Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%a = OpLoad %v2f %in0
+%b = OpLoad %v2f %in1
+%ax = OpCompositeExtract %f32 %a 0
+%ay = OpCompositeExtract %f32 %a 1
+%bx = OpCompositeExtract %f32 %b 0
+%by = OpCompositeExtract %f32 %b 1
+%c = OpCompositeConstruct %v4f %ax %ay %bx %by
+OpStore %out_c %c
+OpReturn
+OpFunctionEnd
+'''
+        spv = self.assemble(dup_asm)
+        data = spv.read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        self.assertEqual(vs.one((key, '/dup.spv', data), str(self.tmp)), 'duplicate stage input location')
+
+        split_asm = dup_asm.replace('OpDecorate %in1 Location 0', 'OpDecorate %in1 Location 0\nOpDecorate %in1 Component 2')
+        spv2 = self.assemble(split_asm)
+        data2 = spv2.read_bytes()
+        key2 = hashlib.sha256(data2).hexdigest()[:16]
+        res = vs.one((key2, '/split.spv', data2), str(self.tmp))
+        self.assertNotIsInstance(res, str)
+
+
+class TestCrabArchives(unittest.TestCase):
+    @staticmethod
+    def pack_crab(entries):
+        body = bytearray(b'CRAB' + struct.pack('<I', 1))
+        toc = bytearray()
+        toc += struct.pack('<I', len(entries))
+        for name, payload, flags in entries:
+            off = len(body)
+            body += payload
+            raw_name = name.encode('utf-8') + b'\x00'
+            toc += struct.pack('<IIBH', off, len(payload), flags, len(raw_name))
+            toc += raw_name + struct.pack('<I', 0)
+        toc_off = len(body)
+        return bytes(body + toc + struct.pack('<I4s', toc_off, b'CAOE'))
+
+    def test_discovers_and_reads_crab_archives(self):
+        import romfs_image
+
+        first = spirv_with_bindings([(1, 0, 0)])
+        second = spirv_with_bindings([(1, 0, 1)])
+        shader_bar = self.pack_crab([
+            ('shaders_glsl/a.frag.spv', first, 0),
+            ('shaders_glsl/b.vert.spv', second, 0),
+            ('shaders_glsl/comp.spv', first, 1),   # compressed flag ignored
+            ('shaders_glsl/note.txt', b'hello', 0),
+        ])
+        asset_bar = self.pack_crab([('data/tex.pvr', b'PVR!' * 8, 0)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'; root.mkdir()
+            (root / 'shaders_glsl.bar').write_bytes(shader_bar)
+            (root / 'data.bar').write_bytes(asset_bar)
+            (root / 'bad.bar').write_bytes(b'CRAB' + struct.pack('<I', 1) + b'truncated')
+            image = Path(tmp) / 'RomFS.img'
+            romfs_image.pack(root, image)
+
+            for source in (str(root), str(image)):
+                inputs = sorted((Path(path).name, kind) for path, kind in vs.spirv_inputs(source))
+                self.assertEqual(inputs, [('shaders_glsl.bar', 'crab')])
+                found = list(vs.spirv_sources([source]))
+                self.assertEqual(
+                    found,
+                    [
+                        (hashlib.sha256(first).hexdigest()[:16], '/shaders_glsl.bar!shaders_glsl/a.frag.spv', first),
+                        (hashlib.sha256(second).hexdigest()[:16], '/shaders_glsl.bar!shaders_glsl/b.vert.spv', second),
+                    ],
+                )
 
 
 if __name__ == '__main__':

@@ -1241,6 +1241,52 @@ int main(void) {
         CHECK(g_ev.signaledValue == v_err, "older failed value does not lower g_ev.signaledValue (%llu == %llu)",
               (unsigned long long)g_ev.signaledValue, (unsigned long long)v_err);
     }
+    // ---- Switch VI swapchain instance layer, A2B10G10R10_SNORM vertex format, and ETC2/EAC + full ASTC texture formats ----
+    {
+        uint32_t nl = 0;
+        CHECK(h_vkEnumerateInstanceLayerProperties(&nl, NULL) == VK_SUCCESS && nl == 1,
+              "vkEnumerateInstanceLayerProperties reports 1 layer (got %u)", nl);
+        VkLayerProperties lp = {0};
+        uint32_t zero = 0;
+        CHECK(h_vkEnumerateInstanceLayerProperties(&zero, &lp) == VK_INCOMPLETE,
+              "vkEnumerateInstanceLayerProperties with count 0 returns VK_INCOMPLETE");
+        CHECK(h_vkEnumerateInstanceLayerProperties(&nl, &lp) == VK_SUCCESS && nl == 1 && !strcmp(lp.layerName, "VK_LAYER_NN_vi_swapchain"),
+              "vkEnumerateInstanceLayerProperties lists VK_LAYER_NN_vi_swapchain (got '%s')", lp.layerName);
+        uint32_t n_ext = 99;
+        CHECK(h_vkEnumerateInstanceExtensionProperties("VK_LAYER_NN_vi_swapchain", &n_ext, NULL) == VK_SUCCESS && n_ext == 0,
+              "vkEnumerateInstanceExtensionProperties accepts VK_LAYER_NN_vi_swapchain");
+        CHECK(h_vkEnumerateInstanceExtensionProperties("VK_LAYER_UNKNOWN", &n_ext, NULL) == VK_ERROR_LAYER_NOT_PRESENT,
+              "vkEnumerateInstanceExtensionProperties rejects unknown layer");
+        n_ext = 99;
+        CHECK(h_vkEnumerateDeviceExtensionProperties(&g_pdev, "VK_LAYER_NN_vi_swapchain", &n_ext, NULL) == VK_SUCCESS && n_ext == 0,
+              "vkEnumerateDeviceExtensionProperties accepts VK_LAYER_NN_vi_swapchain");
+        CHECK(h_vkEnumerateDeviceExtensionProperties(&g_pdev, "VK_LAYER_UNKNOWN", &n_ext, NULL) == VK_ERROR_LAYER_NOT_PRESENT,
+              "vkEnumerateDeviceExtensionProperties rejects unknown layer");
+
+        VkPhysicalDeviceFeatures feats = {0};
+        h_vkGetPhysicalDeviceFeatures(&g_pdev, &feats);
+        CHECK(feats.textureCompressionETC2 == VK_TRUE && feats.textureCompressionASTC_LDR == VK_TRUE,
+              "physical device advertises ETC2 and ASTC_LDR compression");
+
+        VkFormatProperties fp = {0};
+        h_vkGetPhysicalDeviceFormatProperties(&g_pdev, VK_FORMAT_A2B10G10R10_SNORM_PACK32, &fp);
+        CHECK((fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0,
+              "VK_FORMAT_A2B10G10R10_SNORM_PACK32 supports VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT");
+        const VkFormat comp_fmts[] = {
+            VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK,
+            VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+            VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, VK_FORMAT_EAC_R11_UNORM_BLOCK,
+            VK_FORMAT_EAC_R11G11_SNORM_BLOCK, VK_FORMAT_ASTC_5x4_UNORM_BLOCK,
+            VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK,
+        };
+        int all_sampled = 1;
+        for (size_t i = 0; i < sizeof comp_fmts / sizeof *comp_fmts; i++) {
+            memset(&fp, 0, sizeof fp);
+            h_vkGetPhysicalDeviceFormatProperties(&g_pdev, comp_fmts[i], &fp);
+            all_sampled &= (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+        }
+        CHECK(all_sampled, "ETC2/EAC and non-square/large ASTC formats advertise SAMPLED_IMAGE_BIT");
+    }
     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

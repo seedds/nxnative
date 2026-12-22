@@ -11657,6 +11657,7 @@ static int g_rt_sub;            // the game's targets are a leading part of the 
 static int g_rt_sub_ever;       // the open pass entered a leading-target subset at least once
 static uint64_t g_fb_bar;       // game barriers so far (OP_BARRIER with bits)
 static uint64_t g_pass_fb_bar;  // g_fb_bar when the current render pass opened
+static uint64_t g_fb_sh_from, g_fb_sh_to;   // the barriers counted from g_fb_sh_from to g_fb_sh_to invalidated shader caches alone, not texture caches (fb_live)
 static uint64_t g_rt_sub_n;
 static uint64_t g_rt_merge_n;   // Cumulative continuation count
 // DM_NVN_ENC_LABEL=1: label every render encoder with 'p<index of the render pass within the frame> <width>x<height> <first 8 digits of the first draw's fragment key> d<draw count>'; in Instruments (xctrace Game Performance / Metal System Trace)
@@ -29382,7 +29383,10 @@ typedef struct { MTLPixelFormat pf; MTLTextureType type; NSUInteger w, h, arr, n
 static inline int fb_shape(const fb_cache_t *e, const fb_shape_t *k) {
     return e->snap && e->snap.pixelFormat == k->pf && e->snap.textureType == k->type && e->snap.width == k->w && e->snap.height == k->h && e->snap.arrayLength == k->arr && e->snap.mipmapLevelCount == k->nl;
 }
-static inline int fb_live(const fb_cache_t *e) { return e->ser && e->bar == g_fb_bar && e->sub == g_sub_serial; }   // a later draw may still reuse it
+// A later draw may still reuse it. In a depth-only pass it also lives across barriers of INVALIDATE_SHADER without INVALIDATE_TEXTURE: that bit makes buffer writes visible, and the draws
+// still sample the depth their texture cache was promised (Link's Awakening has one before each cut-grass emitter's dispatch inside its shadow pass, which made
+// about four copies of 20 MB a frame, each with a pass end). Not in passes with colour, where a stale sample shows: not looked into there
+static inline int fb_live(const fb_cache_t *e) { return e->ser && (e->bar == g_fb_bar || (!R.rt.n && g_fb_sh_to == g_fb_bar && e->bar >= g_fb_sh_from)) && e->sub == g_sub_serial; }
 // The snapshot of an attachment's level and layer: the cached one (valid: *fresh = 0) or a texture to copy into (*fresh = 1; the entry is then valid from this barrier and submission on).
 // A new key takes an entry whose texture already has its format and size, one no later draw can reuse first, else the least recently used. Taking the entries in turn made a texture for
 // nearly every snapshot when a frame snapshots several sizes: Tears of the Kingdom's 4-5 a frame (1600x896 down to 400x224) each made one, 4-6 GB of textures every 300 frames on the Mac
@@ -32344,6 +32348,10 @@ static int ndve_dispatch_index(NvShader *cs), ndve_engine_dispatch(NvShader *cs,
 // image or transform feedback). Replay then skips it, and the pass stays open across it. A dispatch that samples the pass's depth attachment sees it as the pass began, so it moves
 // only while no draw before it in the pass has depth writes on (until then that depth is the same; Breath of the Wild's particle collision samples the G-buffer depth). On by default
 // (0 off): Breath of the Wild at 900p on an M2 Max, 28 → 8 compute encoders and 149 → 129 render passes a frame, frame p50 10.2 → 8.8 ms
+// A game barrier of CSH_BAR's bits alone does not stop the scan: it orders memory, the draws scanned write none, what a moved dispatch would overwrite of their reads is compared
+// (csh_hit), and a dispatch moved from behind the barrier keeps it against the dispatches moved before it (g_dsp_game_bar). Link's Awakening puts each cut-grass emitter's dispatch
+// between two barriers (0x20 before it, 0x1 after it) inside the 2048x2048 shadow pass: eight splits a frame, 20 MB loaded and 16 MB stored each
+enum { CSH_BAR = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT };
 static int cshoist_on(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_NVN_CS_HOIST"); m = !(e && !strcmp(e, "0")); if (!m) MLOG("DM_NVN_CS_HOIST=0: compute dispatches between the draws of a pass end it"); } return m; }
 typedef struct { uint64_t lo, hi; } csh_rng;
 enum { CSH_RN = 1024, CSH_MAX = 64 };
@@ -32351,6 +32359,7 @@ static const uint8_t *g_csh_op[CSH_MAX]; static int g_csh_n; static uint64_t g_c
 static int csh_take(const uint8_t *p) { for (int i = 0; i < g_csh_n; i++) if (g_csh_op[i] == p) { g_csh_op[i] = g_csh_op[--g_csh_n]; return 1; } return 0; }
 static int csh_add(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
     if (!a) return 1;
+    for (int i = 0; i < *n; i++) { if (i == 32 && *n > 64) i = *n - 32; if (r[i].lo == a && r[i].hi == a + sz) return 1; }   // listed already: the scan's first draw has what every draw shares, the last ones their emitter's
     // Sparse virtual addresses can name the same storage through different
     // pools. A guest-address comparison cannot establish independence there.
     if (!sz || sz > UINT64_MAX - a || *n >= CSH_RN || nvn_sparse_alias(a, a + sz)) return 0;
@@ -32386,7 +32395,8 @@ static int csh_draw_reads(NvProg *pr, const p_draw *dw, const p_draw_idx *di, cs
                     if (!t.serial || !csh_add(r, n, (uint64_t)t.mem, t.L.size)) return 0;
                     break; }
                 case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: return 0;
-                case NVN_RB_SBUFP: case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_IMGQ: case NVN_RB_IMGP: case NVN_RB_TBUF: case NVN_RB_GMEM: return 0;   // may write memory, or reads memory not listed here
+                case NVN_RB_SBUFP: if (b->reg >= 16 || (b->rw && !(sh->sb_ro >> b->reg & 1)) || !csh_add(r, n, S.ssbo[st][b->reg].addr, S.ssbo[st][b->reg].size)) return 0; break;   // one the shader only reads (light lists) is a read like a uniform buffer's
+                case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_IMGQ: case NVN_RB_IMGP: case NVN_RB_TBUF: case NVN_RB_GMEM: return 0;   // may write memory, or reads memory not listed here
                 default: break; } } }
     return 1;
 }
@@ -32417,7 +32427,7 @@ static int csh_dispatch_ahead(void) {
         if (!op_next(&cur, &q, &hq, &aq)) return 0;
         switch (hq.op) {
             case OP_DISPATCH: return 1;
-            case OP_BARRIER: { uint32_t bits; memcpy(&bits, aq, sizeof bits); if (bits) return 0; continue; }
+            case OP_BARRIER: { uint32_t bits; memcpy(&bits, aq, sizeof bits); if (bits & ~(uint32_t)CSH_BAR) return 0; continue; }
             case OP_DRAW: case OP_DRAW_IDX:
             case OP_ALPHA_REF: case OP_BIND_IMG: case OP_BIND_PROGRAM: case OP_BIND_SAMP: case OP_BIND_SSBO: case OP_BIND_STATE: case OP_BIND_TEX: case OP_BIND_TEX1:
             case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_VATTR: case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_VSTREAM: case OP_BLEND_COLOR: case OP_COPY_STRIDE:
@@ -32437,11 +32447,12 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
     if (!csh_draw_reads(pr0, dw0, di0, rd, &nrd)) { g_csh_stop[0]++; return; }
     op_cursor cur = {.p = g_exec_next}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
     static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty, moved = 0;
-    int dwrote = R.rt.depth && (S.ds.dw || S.ds.st);   // either plane: a compute texture view may read stencil
+    int dwrote = R.rt.depth && (S.ds.dw || S.ds.st), bar = 0;   // dwrote: either plane, a compute texture view may read stencil; bar: a game barrier passed since the last dispatch
+    int nran = g_csh_n; uint64_t ran = 0; _Static_assert(CSH_MAX <= 64, "ran holds a bit for each");   // dispatches an earlier scan ran, not yet met by replay: the pass they were moved ahead of ended (a snapshot, a write) and opens again before them
     for (int guard = 0; guard < 4096; guard++) {
         const uint8_t *q; op_hdr hq; const void *aq;
         if (!op_next(&cur, &q, &hq, &aq)) break;
-        if (hq.op == OP_BARRIER) { uint32_t bits; memcpy(&bits, aq, sizeof bits); if (bits) { g_csh_stop[5]++; break; } continue; }
+        if (hq.op == OP_BARRIER) { uint32_t bits; memcpy(&bits, aq, sizeof bits); if (bits & ~(uint32_t)CSH_BAR) { g_csh_stop[5]++; break; } bar |= bits != 0; continue; }
         if (hq.op == OP_DRAW || hq.op == OP_DRAW_IDX) {
             p_draw tdw; p_draw_idx tdi; const p_draw *d = hq.op == OP_DRAW ? draw_rec(aq, hq.size, &tdw) : NULL; const p_draw_idx *x = hq.op == OP_DRAW_IDX ? draw_idx_rec(aq, hq.size, &tdi) : NULL;
             prog_resolve(); __unsafe_unretained NvProg *pr = S.prog ? prog_get(S.prog) : nil;
@@ -32449,6 +32460,8 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
             if (R.rt.depth && (S.ds.dw || S.ds.st)) dwrote = 1;
             continue; }
         if (hq.op == OP_DISPATCH) {
+            int done = 0; for (int i = 0; i < nran && !done; i++) if (!(ran >> i & 1) && g_csh_op[i] == q) { ran |= 1ull << i; done = 1; }
+            if (done) continue;   // not a second time
             const p_dispatch *dp = aq; __unsafe_unretained NvShader *cs = S.cprog && prog_get(S.cprog) ? prog_get(S.cprog)->sh[5] : nil;
             static csh_rng wr[CSH_RN]; int nwr = 0, depth = 0;
             if (!csh_cs(cs, dp, wr, &nwr, &depth)) { g_csh_stop[2]++; break; }
@@ -32457,6 +32470,7 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
             if (g_nlc && lc_stage_conflicts(cs, 5)) { g_csh_stop[5]++; break; }   // would need to land a waiting clear ahead of earlier draws
             if (g_csh_n >= CSH_MAX) { g_csh_stop[4]++; break; }
             PD("H %llu dispatch %s moved ahead of the pass%s", g_stat_pass + 1, cs->key, depth ? " (samples the pass's depth, which no draw before it wrote)" : "");
+            if (bar) { g_dsp_game_bar = 1; bar = 0; }   // after the dispatches moved before it, as the game ordered them
             dispatch(dp); g_csh_op[g_csh_n++] = q; g_csh_moved++; g_csh_depth += depth; moved++;
             continue; }
         if (hq.op == OP_TF_STATE) { g_csh_stop[5]++; break; }   // saves/restores counters in GPU memory
@@ -37228,6 +37242,7 @@ void mtl_exec(const uint8_t *p) {
                 // Pure ordering / descriptor / zcull barriers (e.g. 0x3 ORDER_PRIMITIVES | ORDER_FRAGMENTS) do not invalidate texture or shader caches;
                 // advance g_fb_bar only on cache-invalidating, tiled-feedback, or unknown higher barrier bits.
                 enum { FB_BAR_NON_CACHE = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR_BIT | NVN_BARRIER_INVALIDATE_ZCULL_BIT };
+                if (bits & ~FB_BAR_NON_CACHE && !(bits & ~(FB_BAR_NON_CACHE | NVN_BARRIER_INVALIDATE_SHADER_BIT))) { if (g_fb_sh_to != g_fb_bar) g_fb_sh_from = g_fb_bar; g_fb_sh_to = g_fb_bar + 1; }
                 if (bits) { g_game_barrier |= bits; if (bits & ~FB_BAR_NON_CACHE) g_fb_bar++; g_dsp_game_bar = 1; } break; }   // g_fb_bar: snapshots taken before a cache-invalidating barrier are stale (see fb_prepare)
             case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: state_op(h.op, a); break;
             default: break;

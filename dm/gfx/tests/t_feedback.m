@@ -1624,6 +1624,15 @@ static void depth_array_snap_case(id<MTLLibrary> lib) {
     fb_prepare(pr);
     CHECK(g_enc == enc1 && g_fb_n == 1 && g_fb_use[0] == view1 && !g_fb_dread && g_fb_dsnaps == copies + 1 && g_fb_split == splits + 1,
           "second depth-writing draw reuses the cached 2D-array snapshot view with zero pass splits");
+    // A barrier that invalidates shader caches alone keeps the snapshot in a depth-only pass; not with colour, and not once texture caches are invalidated
+    {
+        uint64_t bar0 = g_fb_bar; exec_barrier(NVN_BARRIER_INVALIDATE_SHADER_BIT); fb_prepare(pr);
+        CHECK(g_fb_bar == bar0 + 1 && g_enc == enc1 && g_fb_n == 1 && g_fb_use[0] == view1 && g_fb_dsnaps == copies + 1, "a shader-cache barrier (0x20) keeps the depth snapshot and the pass of a depth-only pass");
+        fb_cache_t *live = NULL; for (int i = 0; i < 8; i++) if (g_fbc[i].ser == depth.serial && fb_live(&g_fbc[i])) live = &g_fbc[i];
+        R.rt.n = 1; CHECK(live && !fb_live(live), "the same barrier ends the snapshot in a pass with colour"); R.rt.n = 0;
+        uint64_t bar1 = g_fb_bar; exec_barrier(NVN_BARRIER_INVALIDATE_TEXTURE_BIT); CHECK(live && !fb_live(live), "a texture-cache barrier (0x10) ends it");
+        g_fb_bar = bar1;
+    }
     rp_end();
     // Overwrite real depth to 0.25, then sample through encode_args with g_fb_seq active to verify the GPU reads the 0.5 snapshot via texture2d_array.
     R.clear_d = 1; R.cd = 0.25; CHECK(rp_begin() != nil, "overwrite pass opens"); rp_end();

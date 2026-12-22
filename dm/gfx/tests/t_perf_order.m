@@ -614,15 +614,18 @@ static void hoists(id<MTLLibrary> lib) {
     serial_put(cp.serial,cs);
     void *mem=NULL; if(posix_memalign(&mem,getpagesize(),getpagesize())) abort(); memset(mem,0,getpagesize()); mtl_pool_add(mem,getpagesize());
     tex_t t=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
-    for(int hazard=0;hazard<2;hazard++) {
-        chain c={0}; rt(&c,&t,-1,NULL); bind(&c,&pg,3); bind(&c,&cp,32);
+    for(int hazard=0;hazard<3;hazard++) {   // 1: a barrier of every bit; 2: the barriers a particle dispatch comes between (Link's Awakening: 0x20 before, 0x1 after)
+        chain c={0}; memset(mem,0,4); rt(&c,&t,-1,NULL); bind(&c,&pg,3); bind(&c,&cp,32);
         p_bind_buf b={.stage=5,.index=0,.addr=(uint64_t)mem,.size=4}; emit(&c,OP_BIND_SSBO,&b,sizeof b);
 
         triangle(&c);
-        if(hazard) { uint32_t bits=~0u; emit(&c,OP_BARRIER,&bits,sizeof bits); }
-        p_dispatch d={.x=1,.y=1,.z=1}; emit(&c,OP_DISPATCH,&d,sizeof d); triangle(&c);
-        uint64_t before=g_csh_moved; execute(&c);
-        CHECK(hazard?"explicit game barrier prevents hoist":"independent dispatch hoisted once",g_csh_moved-before==(cshoist_on() && !hazard));
+        if(hazard) { uint32_t bits=hazard==1?~0u:0x20u; emit(&c,OP_BARRIER,&bits,sizeof bits); }
+        p_dispatch d={.x=1,.y=1,.z=1}; emit(&c,OP_DISPATCH,&d,sizeof d);
+        if(hazard==2) { uint32_t bits=1; emit(&c,OP_BARRIER,&bits,sizeof bits); triangle(&c); bits=0x20; emit(&c,OP_BARRIER,&bits,sizeof bits); emit(&c,OP_DISPATCH,&d,sizeof d); bits=1; emit(&c,OP_BARRIER,&bits,sizeof bits); }
+        triangle(&c);
+        uint64_t before=g_csh_moved, bars=g_dbar_game, passes=g_stat_pass; execute(&c);
+        CHECK(hazard==1?"explicit game barrier prevents hoist":hazard?"dispatches between ordering barriers hoisted":"independent dispatch hoisted once",g_csh_moved-before==(uint64_t)(cshoist_on() ? hazard==1?0:hazard?2:1 : 0));
+        if(hazard==2 && cshoist_on()) { CHECK("moved dispatches keep the game's barrier between them",!dbar_game() || g_dbar_game-bars==1); CHECK("one pass across both dispatches",g_stat_pass-passes==1); }
         CHECK("compute writes expected shared memory",*(uint32_t *)mem==73);
     }
     // Drive the production scanner with stencil writes and a stencil-only read.
@@ -636,8 +639,23 @@ static void hoists(id<MTLLibrary> lib) {
     p_draw dw={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.count=3};
     uint64_t before=g_csh_moved; mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
     CHECK("stencil read stays after stencil-writing draw",g_csh_moved==before);
+    // A pass that ends after its scan (a snapshot, a write) opens again before the dispatch it moved: the next scan finds the dispatch already run
+    if(cshoist_on()) {
+        cs->sh[5]->rf.nb=1; S.ds.st=0; S.tex[5][0]=0; g_csh_n=0; before=g_csh_moved;
+        mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); CHECK("dispatch moved by the first scan",g_csh_moved==before+1 && g_csh_n==1);
+        cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
+        CHECK("a second scan does not run it again",g_csh_moved==before+1 && g_csh_n==1 && csh_take(g_csh_op[0]) && !g_csh_n);
+        cs->sh[5]->rf.nb=2;
+    }
     g_exec_next=NULL;
     reset(); csh_rng ranges[CSH_RN]; int nr=0;
+    {   // a storage buffer a draw only reads is listed once and compared with the dispatch's writes; one it may write refuses the move
+        NvProg *sp=[NvProg new]; sp->sh[1]=[NvShader new]; sp->sh[1]->stage=1; sp->sh[1]->rf.nb=1; sp->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0};
+        S.ssbo[1][0]=(typeof(S.ssbo[1][0])){.addr=(uint64_t)mem,.size=64}; csh_rng wr={(uint64_t)mem+32,(uint64_t)mem+36}, off={(uint64_t)mem+64,(uint64_t)mem+68};
+        CHECK("read-only storage buffer of a draw is listed",csh_draw_reads(sp,&dw,NULL,ranges,&nr) && csh_draw_reads(sp,&dw,NULL,ranges,&nr) && nr==1 && csh_hit(&wr,1,ranges,nr) && !csh_hit(&off,1,ranges,nr));
+        sp->sh[1]->rf.b[0].rw=1; CHECK("a storage buffer a draw may write prevents hoist",!csh_draw_reads(sp,&dw,NULL,ranges,&nr));
+        reset(); nr=0;
+    }
     p_draw_idx indirect={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.ibuf=(uint64_t)mem,.ind=(uint64_t)mem+512};
     CHECK("unknown indirect index range prevents hoist",!csh_draw_reads(prog_get(&pg),NULL,&indirect,ranges,&nr));
     tex_t linear=t; linear.mem=mem; linear.d.flags=NVN_TEXTURE_FLAGS_LINEAR; linear.d.target=NVN_TEXTURE_TARGET_2D; linear.L.size=256;

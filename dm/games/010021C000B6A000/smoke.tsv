@@ -1,0 +1,9 @@
+# Fresh save: skip the opening, title, file 1, New Run, Isaac; stand in the starting room.
+save	new
+keys	f240:A,f360:A,f480:A,f600:A,f720:A
+secs	40
+quick	30
+reach	1500@30
+window	20	12
+shots	20,30
+hang	15

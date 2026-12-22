@@ -427,13 +427,18 @@ def ue3_oodle_package(h, ext=''):
 
 
 def romfs_glsl_files(romfs):
-    """Count text .vert / .frag files and Lua scripts containing GLSL for run-time compilation."""
+    """Count text .vert / .frag / .vs / .fs files and Lua scripts containing GLSL for run-time compilation."""
     n = 0
     for d, _, names in os.walk(romfs):
         for name in names:
-            if name.lower().endswith(('.vert', '.frag')):
+            low = name.lower()
+            if low.endswith(('.vert', '.frag')):
                 with open(Path(d) / name, 'rb') as f: n += glsl_text(f.read(4096))
-            elif name.lower().endswith('.lua'):
+            elif low.endswith(('.vs', '.fs')):
+                # Plain text .vs / .fs files with GLSL (#version or void main(); The Binding of Isaac: Afterbirth+'s resources/shaders/*.vs, *.fs).
+                with open(Path(d) / name, 'rb') as f: head = f.read(4096)
+                if glsl_text(head) and (b'#version' in head or re.search(GL_ENTRY, head)): n += 1
+            elif low.endswith('.lua'):
                 # Visionaire supplies #version separately. Look for a shader entry point and an output in the script.
                 with open(Path(d) / name, 'rb') as f: script = f.read(1 << 20)
                 if (b'gl_Position' in script or b'gl_FragColor' in script) and glsl_text(script) and re.search(GL_ENTRY, script): n += 1

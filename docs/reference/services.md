@@ -129,6 +129,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `make -C dm/host/tests GAME=010015100B514000 build/t_friends build/t_server_environment`, then running both binaries, resolves all four registered overloads and checks `RES_OK`, zero count, null-output handling, and untouched client storage.
 - **Found on:** [Double Dragon & Kunio-kun: Retro Brawler Bundle](../../dm/games/0100C0E00F0AC000/README.md) (1.0.0, SDK 6.4.2).
 
+### SDK 21's `friends::Profile::GetProfileImageUrl` connects to `friend:u`
+
+- **Symptom:** `[RED] sf: the game connects to service friend:u itself`, then an `nn::diag` abort with Result `0xe15` in `friends::detail::ipc::Initialize` (`sdk+0x3b30c4`) under `nn::friends::Profile::GetProfileImageUrl` (`sdk+0x3b1db8`) during start-up.
+- **Cause:** `hle_friends.c` left `Profile` getters unhooked assuming they only read in-memory fields, but `Profile::GetProfileImageUrl(Url*, ImageSize) const` calls `ShimLibraryGlobal::GetSyncSession()` and opens `friend:u`. The caller (`KAGE::System::UserProfile::download_icon`, `nro0+0x37332c`) aborts via `nn::diag::detail::AbortImpl` on any non-zero `Result` and skips downloading when `url->value[0] == '\0'`.
+- **Fix:** `_ZNK2nn7friends7Profile18GetProfileImageUrlEPNS0_3UrlENS0_9ImageSizeE` is hooked in `hle_friends.c` to write an empty string (`url[0] = '\0'`) and return `RES_OK`. Bound to the SDK symbol with no title or build gate.
+- **Check:** `make -C dm/host/tests GAME=<id> build/t_friends`, then `dm/host/tests/build/t_friends`, resolves the registered symbol and verifies `RES_OK`, empty URL output, and null tolerance.
+- **Found on:** [The Binding of Isaac: Afterbirth+](../../dm/games/010021C000B6A000/README.md) (`010021C000B6A000`, 1.7.17, SDK 21.4.4).
+
 ### SDK 6's `account::OpenPreselectedUser` returns a Result
 
 - **Symptom:** the first loading screen never ends; `DM_FS=1` shows `save:/system` "not found" and no `fs mount save`.

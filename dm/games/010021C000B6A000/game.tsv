@@ -1,0 +1,37 @@
+# The Binding of Isaac: Afterbirth+ 1.7.17 (update v589824), SDK 21.4.4, NVN.
+# No game-specific rewriter cuts or host overrides.
+
+# ---- Identity ----
+title_id	010021C000B6A000
+program_id	010021C000B6A000
+
+# ---- App ----
+name	The Binding of Isaac: Afterbirth+
+ipa	TheBindingOfIsaacAfterbirth.ipa
+app_category	public.app-category.games
+# Left stick moves; the right stick shoots. Face buttons also shoot.
+pad_layout	full
+
+# ---- Versions ----
+build	v589824	1.7.17	main=6966906394e3a43baec1b7437705ff29	subsdk0=d2f30df7fe91f56a5f9c95bcabe291ea	subsdk1=fc537f0b21c880e89d6f247d22a150ca	sdk=148394139d9d26ca8afd5c9ba5d30601
+package	v589824
+shader_versions	v589824
+
+# ---- Files ----
+# main imports from subsdk0 (GLSLC) and sdk; the loaded NROs also import from subsdk1 (NintendoSDK_movie)
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	resources/shaders/basic_colored.vs
+zip_store	.b:.mp4:.nro:.ogg:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource: no virtual address memory, as on Horizon.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/rp_patch/=rppatch /resources/=resources /resources.kr/=resourceskr /resources.jp/=resourcesjp /.nro/=nro /.nrr/=nrr
+shader_note	The Binding of Isaac: Afterbirth+ shaders

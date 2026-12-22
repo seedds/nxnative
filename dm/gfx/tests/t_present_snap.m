@@ -14,6 +14,15 @@ static int checks, failed;
 #define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
 static NVNdevice fixture_device;
 static NVNqueue fixture_queue;
+static void init_win(win_t *w, tex_t *textures, int n) {
+    NVNtexture *ptrs[4] = {0};
+    for (int i = 0; i < n; i++) ptrs[i] = (NVNtexture *)&textures[i];
+    NVNwindowBuilder wb = {0};
+    h_nvnWindowBuilderSetDefaults(&wb);
+    h_nvnWindowBuilderSetDevice(&wb, &fixture_device);
+    h_nvnWindowBuilderSetTextures(&wb, n, ptrs);
+    CHECK("window initialized", h_nvnWindowInitialize((NVNwindow *)w, &wb));
+}
 static void queue_encoded(void) {
     NVNsync sync; h_nvnSyncInitialize(&sync, &fixture_device);
     h_nvnQueueFenceSync(&fixture_queue, &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
@@ -78,8 +87,9 @@ static void suspend_case(void) {
 static void pacing_case(void) {
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     CHECK("prior submission completed", mtl_wait(mtl_sub_commit(), 2000000000ull));
-    tex_t textures[4]; win_t win = {.ntex=4}; int indices[4];
-    for (int i = 0; i < 4; i++) { textures[i] = source(i); win.tex[i] = (NVNtexture *)&textures[i]; }
+    tex_t textures[4]; win_t win; int indices[4];
+    for (int i = 0; i < 4; i++) textures[i] = source(i);
+    init_win(&win, textures, 4);
     // Several acquires can precede their presents. A full snapshot ring must fall back to texture tickets.
     for (int i = 0; i < 4; i++) h_nvnWindowAcquireTexture((NVNwindow *)&win, NULL, &indices[i]);
     mtl_present_test_stall(150000000); double longest = 0; uint64_t copies = g_snap_v;
@@ -118,6 +128,7 @@ static void pacing_case(void) {
         CHECK("reused snapshot completed", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
         int slot = (g_snap_next - 1) % g_snap_n; pixels(g_snap[slot].tex, 73 + idx);
     }
+    h_nvnWindowFinalize((NVNwindow *)&win);
 }
 static void pending_copy_case(void) {
     tex_t t = source(0);
@@ -176,8 +187,9 @@ static void ticket_case(void) {
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     CHECK("prior submission completed", mtl_wait(mtl_sub_commit(), 2000000000ull));
     g_snap_n = 4;   // more ring slots than window textures: ring capacity alone does not hold the acquire
-    tex_t textures[2]; win_t win = {.ntex=2};
-    for (int i = 0; i < 2; i++) { textures[i] = source(i); win.tex[i] = (NVNtexture *)&textures[i]; }
+    tex_t textures[2]; win_t win;
+    for (int i = 0; i < 2; i++) textures[i] = source(i);
+    init_win(&win, textures, 2);
     id<MTLSharedEvent> gpu_gate = [g_dev newSharedEvent]; if (!gpu_gate) abort();
     mtl_present_test_stall(400000000); uint64_t copies = g_snap_v; int idx;
     h_nvnWindowAcquireTexture((NVNwindow *)&win, NULL, &idx); h_nvnQueuePresentTexture(&fixture_queue, (NVNwindow *)&win, idx);
@@ -211,6 +223,7 @@ static void ticket_case(void) {
     h_nvnQueuePresentTexture(&fixture_queue, (NVNwindow *)&win, job.index); queue_encoded();
     mtl_present_flush(); mtl_present_test_stall(0); snap_commit_wait(g_snap_v);
     CHECK("the last snapshot completes", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
+    h_nvnWindowFinalize((NVNwindow *)&win);
 }
 static void queued_case(void) {
     uint8_t *memory = NULL; if (posix_memalign((void **)&memory, getpagesize(), 65536)) exit(2); memset(memory, 0, 65536);
@@ -223,7 +236,7 @@ static void queued_case(void) {
     h_nvnCommandBufferBeginRecording(&command); h_nvnCommandBufferWaitEvent(&command, &event, NVN_EVENT_WAIT_MODE_EQUAL, 1);
     NVNcommandHandle handle = h_nvnCommandBufferEndRecording(&command);
     tex_t texture = source(0); id<MTLTexture> original = serial_get(texture.serial);   // retain the original GPU backing throughout descriptor reuse
-    win_t win = {.ntex = 1}; win.tex[0] = (NVNtexture *)&texture;
+    win_t win; init_win(&win, &texture, 1);
     int index; h_nvnWindowAcquireTexture((NVNwindow *)&win, NULL, &index);
     dispatch_semaphore_t cancel = dispatch_semaphore_create(0), rescued = dispatch_semaphore_create(0);
     NVNevent *event_ptr = &event;
@@ -304,8 +317,7 @@ static void screen_case(void) {
     // Finite nvnSyncWait on a deferred acquire sync must honor its deadline when screen feedback is stalled (and must not latch g_sdw_silent).
     {
         tex_t stex[2] = {source(0), source(1)};
-        win_t swin = {.ntex = 2, .interval = 1};
-        swin.tex[0] = (NVNtexture *)&stex[0]; swin.tex[1] = (NVNtexture *)&stex[1];
+        win_t swin; init_win(&swin, stex, 2);
         NVNsync ssync; h_nvnSyncInitialize(&ssync, &fixture_device);
         uint64_t seen_now = atomic_load(&g_pres_seen);
         pthread_mutex_lock(&g_pq_mu); g_pq_in = seen_now + 3; pthread_mutex_unlock(&g_pq_mu);

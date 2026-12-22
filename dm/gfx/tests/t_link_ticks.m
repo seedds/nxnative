@@ -96,7 +96,12 @@ static void acquire_lateness(void) {
 static void deferred_acquire_sync(void) {
     g_link_mode = 1;
     nvn_present_config(60, 0);
-    win_t win = {.interval = 2, .ntex = 2};
+    NVNwindowBuilder wb = {0}; NVNtexture *tex[2] = {NULL, NULL};
+    h_nvnWindowBuilderSetDefaults(&wb);
+    h_nvnWindowBuilderSetTextures(&wb, 2, tex);
+    h_nvnWindowBuilderSetPresentInterval(&wb, 2);
+    win_t win;
+    h_nvnWindowInitialize((NVNwindow *)&win, &wb);
     NVNsync s;
     h_nvnSyncInitialize(&s, NULL);
     int idx = -1;

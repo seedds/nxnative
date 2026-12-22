@@ -34,6 +34,7 @@ Raw-pointer discovery validation (2026-11-18, Apple M6 16 GB, macOS 27.2, Xcode 
 
 ## Found on this game
 
+- On an M4 running macOS 27.2.1, a Bluetooth Pro Controller still sent left stick movement in report `0x30` while GameController read zero. Reconnecting restored movement. See [Switch Pro Controller stick stays zero in GameController](../../../docs/reference/services.md#switch-pro-controller-stick-stays-zero-in-gamecontroller) for the recovery test.
 - Turning the camera on the Chapter 1 forest path could stretch dark triangles across the screen ([sparse index buffer lookup](../../../docs/reference/memory.md#stretched-triangles-after-a-sparse-index-buffer-lookup)). On an M4 Mac with macOS 27.2.1 and update `v131072`, the corrected host drew the path and character through repeated turns with the original shader libraries. A separate trace of eight vertex shaders found no non-finite world positions over 2,442 consecutive gameplay frames.
 - The rewriter could not place patch areas for `main`, 185 MB of text with 90 MB of data after it ([Hops for sites neither patch area reaches](../../../docs/reference/rewriter.md#hops-for-sites-neither-patch-area-reaches)).
 - The shader split found no shaders: its SDF stage records have 0x60-byte headers ([SDF definitions in RE Engine PAKs](../../../docs/reference/shaders.md#sdf-definitions-in-re-engine-paks)).

@@ -216,7 +216,7 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 11; i++) report_sticks(a, 4091, 4, 4, 4091);
     assert(stick_notifies == 1 && dm_pro_sticks(2, mock_gc_nz, st) == 3);
     assert(st[0] == DM_STICK_MAX && st[1] == -DM_STICK_MAX && st[2] == -DM_STICK_MAX && st[3] == DM_STICK_MAX);
-    // Late GameController activity returns that stick to GameController and keeps it there
+    // Late GameController activity returns that stick to GameController for the current movement
     mock_gc_nz[0] = 1;
     report_sticks(a, 4091, 4, 4, 4091);
     assert(stick_notifies == 2);
@@ -224,14 +224,35 @@ int main(void) { @autoreleasepool {
     assert(dm_pro_sticks(2, mock_gc_nz, st) == 2 && st[0] == 55 && st[1] == -66 && st[2] == -DM_STICK_MAX && st[3] == DM_STICK_MAX);
     mock_gc_nz[0] = 0;
     for (int i = 0; i < 12; i++) report_sticks(a, 4091, 4, 4, 4091);
-    assert(dm_pro_sticks(2, mock_gc_nz, st) == 2);   // once GC was live, left stick never latches back
-    // Once both sticks are live in GameController (including a system-remapped stick via unmappedInput), pro_report stops polling GameController altogether (#3364)
+    assert(dm_pro_sticks(2, mock_gc_nz, st) == 2);   // no zero event from pad_read yet
+    // While both sticks are live in GameController (including a system-remapped stick via unmappedInput), pro_report stops polling GameController altogether (#3364)
     mock_gc_nz[0] = 1; mock_gc_nz[1] = 1;
     report_sticks(a, 4091, 4, 4, 4091);   // unlatches right stick -> both live
     assert(dm_pro_sticks(2, mock_gc_nz, st) == 0);
     int polls_both_live = gc_stick_polls;
     for (int i = 0; i < 15; i++) report_sticks(a, 4091, 4, 4, 4091);
     assert(gc_stick_polls == polls_both_live);
+    // After both sticks worked, the left returns to zero in pad_read and then stops reporting.
+    // Another GC event at zero must not restart the hold. The right stick still belongs to GC.
+    mock_gc_nz[0] = 0;
+    assert(dm_pro_sticks(2, mock_gc_nz, st) == 0);
+    report(a);
+    for (int i = 0; i < 10; i++) {
+        report_sticks(a, 4091, 2048, 4, 4091);
+        assert(dm_pro_sticks(2, mock_gc_nz, st) == 0);
+    }
+    assert(gc_stick_polls == polls_both_live);
+    report_sticks(a, 4091, 2048, 4, 4091);
+    st[2] = 71;
+    assert(dm_pro_sticks(2, mock_gc_nz, st) == 1 && st[0] == DM_STICK_MAX && st[2] == 71);
+    mock_gc_nz[0] = 1;
+    assert(dm_pro_sticks(2, mock_gc_nz, st) == 0);
+    // A release while unfocused may never reach pad_read. Recheck on a sustained tilt after focus returns.
+    dm_motion_pro_active(0);
+    mock_gc_nz[1] = 0;
+    dm_motion_pro_active(1);
+    for (int i = 0; i < 11; i++) report_sticks(a, 4091, 2048, 4, 2048);
+    assert(dm_pro_sticks(2, mock_gc_nz, st) == 2 && st[2] == -DM_STICK_MAX);
     // Opt-out (DM_PRO_STICKS=0): disables stick override while keeping motion independent
     g_pro_sticks = 0; st[2] = 77;
     assert(dm_pro_sticks(2, mock_gc_nz, st) == 0 && st[2] == 77);

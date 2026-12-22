@@ -40,7 +40,7 @@ static int pro_model_of_controller(const char *category, const char *vendor_name
 typedef struct pro_device {
     IOHIDDeviceRef hid; uint8_t report[512]; pro_motion motion; uint64_t heard; int model, short_logged;
     // Automatic per-stick fallback for Pro Controllers whose GameController stick stays zero (#2655):
-    // stick_live: GameController (unmappedInput or extendedGamepad) was non-zero for this stick -> GC owns it;
+    // stick_live: GameController owns the current deflection until pad_read sees zero or the window loses focus;
     // stick_hid: latched onto report 0x30; stick_since: when continuous raw deflection >= PRO_STICK_TRIG began while GC stayed zero;
     // stick_sent / stick_sent_mask: last values pushed through g_pro_stick_changed (so idle packets never trigger publishes)
     pad_pro sticks; int32_t stick[4]; int stick_live[2], stick_hid[2]; uint64_t stick_since[2];
@@ -89,7 +89,10 @@ static void pro_stick_arm_expire(uint64_t delay_ns) {
 static int dm_pro_sticks(int player, const int gc_nonzero[2], int32_t st[4]) {
     pro_pairing *g = &g_pro_pair[PRO_MODEL_PRO]; pro_device *d = g->bound;
     if (!g_pro_sticks || !g_pro_active || player != g->player || !d) return 0;
-    if (gc_nonzero) for (int s = 0; s < 2; s++) if (gc_nonzero[s]) {
+    if (gc_nonzero) for (int s = 0; s < 2; s++) {
+        // A working stick can go silent later. Re-arm the sustained HID check on release.
+        // Repeated zeroes (e.g. the other stick moving) must leave an in-progress hold alone.
+        if (!gc_nonzero[s]) { d->stick_live[s] = 0; continue; }
         d->stick_live[s] = 1; d->stick_since[s] = 0;
         if (d->stick_hid[s]) {
             d->stick_hid[s] = 0; d->stick_sent_mask &= ~(1 << s); d->stick_sent[2 * s] = d->stick_sent[2 * s + 1] = 0;
@@ -103,7 +106,7 @@ static int dm_pro_sticks(int player, const int gc_nonzero[2], int32_t st[4]) {
     return mask;
 }
 // Evaluate per-stick fallback on each Pro report 0x30: track raw deflection until a stick stays >= PRO_STICK_TRIG for PRO_STICK_HOLD_NS, and query GameController
-// (including unmappedInput) only right before latching or while already latched—never on idle packets or once both sticks are known live (#2655, #3364).
+// (including unmappedInput) only right before latching or while already latched—never on idle packets or while both sticks are live (#2655, #3364).
 // Notify front_mac.m only when a latched stick's value or mask changes.
 static void pro_stick_update(pro_device *d, int player, uint64_t now) {
     if (!g_pro_gc_sticks) return;
@@ -182,6 +185,8 @@ static void dm_motion_pro_active(int active) {
         if (g->bound) {
             g->bound->motion = (pro_motion){0};
             if (m == PRO_MODEL_PRO) {
+                // pad_read can miss a release in the background. Keep any HID latch.
+                if (!active) memset(g->bound->stick_live, 0, sizeof g->bound->stick_live);
                 memset(g->bound->stick_since, 0, sizeof g->bound->stick_since);
                 memset(g->bound->stick_sent, 0, sizeof g->bound->stick_sent);
                 g->bound->stick_sent_mask = 0;

@@ -143,6 +143,7 @@ enum Symbols {
         "DM_FRAMEGEN": "film.stack",
         "DM_DYNAMIC_RESOLUTION": "square.resize",
         "DM_RENDER_SCALE": "arrow.up.left.and.arrow.down.right",
+        "DM_DLSS_RENDER_HEIGHT": "rectangle.grid.3x2",
         "DM_OPMODE": "console.handheld",
         "DM_DISPLAY_RES": "tv",
         "DM_PRESENT_UPSCALE": "square.arrowtriangle.4.outward",

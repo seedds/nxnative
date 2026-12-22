@@ -24586,6 +24586,26 @@ static id<MTLTexture> pool_buffer_view(int tid, id<MTLTexture> t, int dpf, uint6
     r->palt_rid[k] = *rid = v.gpuResourceID._impl;
     return v;
 }
+// Mapped single-level (levels <= 1) 2D textures in sparse virtual pools (UI icon sheets, sprite atlases, fonts) have no mip tail for a coarse
+// stand-in: above STAND_SPARSE_GATHER (256 KB) pool_stand returns the 1x1 transparent dummy, and below it STAND_PICK decimates level 0 to 4 KB.
+// A one-shot atlas/UI bake that samples one on its first read (e.g., Cyberpunk 2077's dynamic item icon atlas, issue #4275) permanently bakes blank
+// or smudged pixels into its cached render target. Unlike non-sparse pools where games pre-register gigabytes of unread textures (Ocarina of Time),
+// sparse virtual textures only have physical pages mapped once streamed in; upload mapped ones up front past pool_budget() under POOL_REQ_BYTES
+// while residency headroom is healthy (treg_sparse_notes re-notifies unmapped ones once their pages are mapped).
+enum { POOL_SINGLE_LEVEL_MAX = 16u << 20 };
+static int pool_single_level_eager(const treg_t *r, int dtt) {
+    const tex_t *t = &r->t;
+    if (!g_walk_over || dtt != MTLTextureType2D || r->evicted || t->d.levels > 1 || t->d.samples > 1) return 0;
+    if (!t->pool || !nvn_sparse_pool(t->pool)) return 0;
+    if (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) return 0;
+    int tgt = tex_reg_target(r);
+    if (tgt != NVN_TEXTURE_TARGET_2D && tgt != NVN_TEXTURE_TARGET_RECTANGLE) return 0;
+    if (!t->L.size || t->L.size > POOL_SINGLE_LEVEL_MAX) return 0;
+    if (!tex_from_storage(t)) return 0;
+    if (!fmt_compressed(t->d.format) && !t->has_layout && !tex_cpu_written(t)) return 0;
+    if (res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) >= 1) return 0;
+    return nvn_sparse_mapped(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size);
+}
 static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, int *gone, int *left, int *left_req, int *transient, int *dead, uint32_t *lead) {
     if (id_ < 0 || (samp && !id_)) return 0;
     if (samp) return id_ < g_nsreg && g_sreg_ok[id_] && samp_fast(id_) ? g_srid[id_] : 0;
@@ -24606,8 +24626,13 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, 
         }
         if (r->evicted && !pool_seen(id_) && !own_peek_ref(r->t.serial) && (r->retired || !PE_SHARED())) return pool_stand(id_, dtt);   // freed idle or at memory pressure: made again when a shader reads it, not up front; retired IDs stay deferred even while their backing still lives in g_pkg_share (in-flight deferred release or another view) or g_alias, otherwise pool_walk immediately resurrects ghost-trimmed serials into g_ghost
         if (r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) {
-            if (pool_tex_size(&r->t) > limit && !(pool_seen(id_) && g_walk_req < POOL_REQ_BYTES) && !own_peek_ref(r->t.serial) && !PE_SHARED()) { ++*left; *left_req += pool_seen(id_); return pool_stand(id_, dtt); }   // BUFFER is a live view, with no upload for this budget to defer
-            if (!PE_SHARED()) { g_walk_spent += pool_tex_size(&r->t); if (pool_seen(id_)) g_walk_req += pool_tex_size(&r->t); }
+            if (pool_tex_size(&r->t) > limit && !own_peek_ref(r->t.serial) && !PE_SHARED()) {
+                int eager = pool_seen(id_) || pool_single_level_eager(r, dtt);
+                if (!(eager && g_walk_req < POOL_REQ_BYTES)) { ++*left; *left_req += eager; return pool_stand(id_, dtt); }   // BUFFER is a live view, with no upload for this budget to defer
+                g_walk_spent += pool_tex_size(&r->t); g_walk_req += pool_tex_size(&r->t);
+            } else if (!PE_SHARED()) {
+                g_walk_spent += pool_tex_size(&r->t); if (pool_seen(id_)) g_walk_req += pool_tex_size(&r->t);
+            }
         }
         #undef PE_SHARED
     }

@@ -210,6 +210,14 @@ vertex main0_out main0()
         self.assertIsNone(bad)
         self.assertIn('124', why)
 
+    def test_dedup_emitted_for_indexed_and_strip_draws(self):
+        msl, info = dmsh_pvm.variant(VS_PULL_SRC, [2])
+        self.assertIsNotNone(msl, info)
+        self.assertIn('bool dm_dedup = dm_d.itype != 0u || dm_d.prim != 4u;', msl)
+        self.assertIn('simd_prefix_exclusive_sum(uint(dm_is_new))', msl)
+        self.assertIn('threadgroup uint dm_uvid[', msl)
+        self.assertIn('threadgroup uchar dm_map[', msl)
+
     @unittest.skipUnless(os.environ.get('DMSH_TEST_METAL') and shutil.which('xcrun'), 'set DMSH_TEST_METAL=1 to compile with Metal')
     def test_generated_mesh_and_bpv_compile(self):
         vv = dmsh_rewrite.per_vertex(PS_SRC)
@@ -222,6 +230,144 @@ vertex main0_out main0()
                 for metal in (dmsh_chain.MAC_METAL, ios_metal.METAL):
                     r = subprocess.run([*metal, str(p), '-o', str(Path(d) / f'{name}.air')], capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, f'{name} ({metal}): {r.stderr}')
+
+    @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun') and shutil.which('clang'), 'set DMSH_TEST_GPU=1 on macOS')
+    def test_dedup_on_gpu_counts_vs_invocations_and_preserves_per_vertex_attrs(self):
+        # Vertex shader that increments an atomic counter per invocation and writes vertex_id into locn2.
+        # On a 4x4 grid (32 triangles, 25 unique vertices), indexed list and strip draws must shade each
+        # unique vertex once while delivering exact corner values dm_pv2_{0,1,2} to the fragment shader.
+        vs_cnt = """#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 m_2 [[user(locn2)]];
+    float4 gl_Position [[position]] [[invariant]];
+};
+
+vertex main0_out main0(device atomic_uint* ctr [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    atomic_fetch_add_explicit(ctr, 1u, memory_order_relaxed);
+    // 5x5 grid of vertices in clip space: vertex v at (v%5, v/5)
+    float gx = float(gl_VertexIndex % 5u) * 0.4 - 0.8;
+    float gy = float(gl_VertexIndex / 5u) * 0.4 - 0.8;
+    out.gl_Position = float4(gx, gy, 0.5, 1.0);
+    out.m_2 = float4(float(gl_VertexIndex), float(gl_VertexIndex * 3u + 1u), float(gl_VertexIndex * 7u + 2u), 1.0);
+    return out;
+}
+"""
+        pvm_src, info = dmsh_pvm.variant(vs_cnt, [2])
+        self.assertIsNotNone(pvm_src, info)
+        self.assertEqual(info['prims'], 32)
+        full_msl = pvm_src + """
+struct fs_in
+{
+    float4 pv0 [[user(locn70), flat]];
+    float4 pv1 [[user(locn71), flat]];
+    float4 pv2 [[user(locn72), flat]];
+};
+fragment uint4 dm_fs(fs_in in [[stage_in]])
+{
+    return uint4(uint(in.pv0.x), uint(in.pv1.x), uint(in.pv2.x), uint(in.pv0.y + in.pv1.z));
+}
+"""
+        host = r"""#import <Metal/Metal.h>
+#include <stdio.h>
+#include <string.h>
+typedef struct { uint64_t ib, ind; uint32_t itype, prim, first, count; int32_t base_vertex; uint32_t base_instance, restart, ri; } pvm_draw;
+int main(int ac, char **av) { @autoreleasepool {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); if (!dev) return 77;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&err];
+    if (!lib) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return 1; }
+    MTLMeshRenderPipelineDescriptor *pd = [MTLMeshRenderPipelineDescriptor new];
+    pd.meshFunction = [lib newFunctionWithName:@"dm_pvm"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"dm_fs"];
+    pd.maxTotalThreadsPerMeshThreadgroup = 96;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Uint;
+    id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithMeshDescriptor:pd options:0 reflection:nil error:&err];
+    if (!ps) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return 1; }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:64 height:64 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> ctr = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    // 4x4 grid = 32 triangles sharing 25 unique vertices
+    uint16_t idx[96]; int k = 0;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        uint16_t v0 = y * 5 + x, v1 = v0 + 1, v2 = v0 + 5, v3 = v0 + 6;
+        idx[k++] = v0; idx[k++] = v1; idx[k++] = v3;
+        idx[k++] = v0; idx[k++] = v3; idx[k++] = v2;
+    }
+    id<MTLBuffer> ib = [dev newBufferWithBytes:idx length:sizeof idx options:MTLResourceStorageModeShared];
+    // Case 1: indexed triangle list (32 tris, 25 unique vertices -> VS must run exactly 25 times, not 96)
+    *(uint32_t *)ctr.contents = 0;
+    pvm_draw d = { ib.gpuAddress, 0, 2, 4, 0, 96, 0, 0, 0, 0 };
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = tex; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+    [en setRenderPipelineState:ps];
+    [en setMeshBuffer:ctr offset:0 atIndex:0];
+    [en setMeshBytes:&d length:sizeof d atIndex:12];
+    [en useResource:ib usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+    [en drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(96, 1, 1)];
+    [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.error) { fprintf(stderr, "%s\n", cb.error.localizedDescription.UTF8String); return 1; }
+    uint32_t inv1 = *(uint32_t *)ctr.contents;
+    uint32_t px[64][64][4]; [tex getBytes:px bytesPerRow:64 * 16 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+    // Sample inside first triangle (v0=0, v1=1, v3=6): clip (-0.8,-0.8), (-0.4,-0.8), (-0.4,-0.4) -> NDC (-0.5,-0.7) -> pixel (16, 54)
+    int hit0 = 0, bad = 0;
+    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+        uint32_t a = px[y][x][0], b = px[y][x][1], c = px[y][x][2], chk = px[y][x][3];
+        if (chk == 0) continue;
+        if (chk != (a * 3u + 1u) + (b * 7u + 2u)) bad++;
+        if (a == 0 && b == 1 && c == 6) hit0++;
+    }
+    printf("indexed: inv=%u hit0=%d bad=%d\n", inv1, hit0, bad);
+    if (inv1 != 25 || hit0 == 0 || bad != 0) return 1;
+    // Case 2: non-indexed triangle strip of 10 verts (8 tris, 10 unique verts -> VS must run exactly 10 times, not 24)
+    *(uint32_t *)ctr.contents = 0;
+    pvm_draw d2 = { 0, 0, 0, 5, 0, 10, 0, 0, 0, 0 };
+    cb = [q commandBuffer]; en = [cb renderCommandEncoderWithDescriptor:rp];
+    [en setRenderPipelineState:ps]; [en setMeshBuffer:ctr offset:0 atIndex:0]; [en setMeshBytes:&d2 length:sizeof d2 atIndex:12];
+    [en drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(96, 1, 1)];
+    [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    uint32_t inv2 = *(uint32_t *)ctr.contents;
+    printf("strip: inv=%u\n", inv2);
+    if (inv2 != 10) return 1;
+    // Case 3: indexed draw with all-restart indices -> VS runs 0 times and draws nothing
+    uint16_t ridx[6] = { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff };
+    id<MTLBuffer> rib = [dev newBufferWithBytes:ridx length:sizeof ridx options:MTLResourceStorageModeShared];
+    *(uint32_t *)ctr.contents = 0;
+    pvm_draw d3 = { rib.gpuAddress, 0, 2, 4, 0, 6, 0, 0, 1, 0xffff };
+    cb = [q commandBuffer]; en = [cb renderCommandEncoderWithDescriptor:rp];
+    [en setRenderPipelineState:ps]; [en setMeshBuffer:ctr offset:0 atIndex:0]; [en setMeshBytes:&d3 length:sizeof d3 atIndex:12];
+    [en useResource:rib usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+    [en drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(96, 1, 1)];
+    [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    uint32_t inv3 = *(uint32_t *)ctr.contents;
+    printf("all-restart: inv=%u\n", inv3);
+    if (inv3 != 0) return 1;
+    return 0;
+} }
+"""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / 'p.metal').write_text(full_msl)
+            r = subprocess.run([*dmsh_chain.MAC_METAL, str(d / 'p.metal'), '-o', str(d / 'p.air')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(d / 'p.air'), '-o', str(d / 'p.metallib')], check=True)
+            (d / 'h.m').write_text(host)
+            subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(d / 'h.m'), '-o', str(d / 'h')], check=True)
+            out = subprocess.run([str(d / 'h'), str(d / 'p.metallib')], capture_output=True, text=True)
+            if out.returncode == 77:
+                self.skipTest('no Metal device')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
 
 if __name__ == '__main__':

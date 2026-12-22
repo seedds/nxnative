@@ -83,11 +83,26 @@ static inline uint4 dm_decode(device const uchar *p, uint fmt, bool al) {
 }
 // NVN attribute a of this draw, for vertex vid of instance iid ([[vertex_id]] and [[instance_id]], which include the base vertex and base instance; bi: [[base_instance]])
 static inline uint4 dm_fetch(constant dm_vlayout &L, uint a, uint vid, uint iid, uint bi) {
-    uint w = L.attr[a], off = (w >> 8) & 0x7ffffu, st = w >> 27;
-    if ((w & 0xffu) == 0u) return uint4(0u, 0u, 0u, 0x3f800000u);
+    uint w = L.attr[a], fmt = w & 0xffu;
+    if (fmt == 0u) return uint4(0u, 0u, 0u, 0x3f800000u);
+    uint st = w >> 27;
     if (st >= 16u || L.s[st].base == nullptr) return uint4(0u);
-    uint stride = L.s[st].stride, div = L.s[st].divisor;
-    uint idx = stride == 0u ? 0u : div != 0u ? (iid - bi) / div + bi : vid;
-    uint rel = idx * stride + off;
-    return dm_decode(L.s[st].base + rel, w & 0xffu, (rel & 3u) == 0u);
+    uint stride = L.s[st].stride, rel = (w >> 8) & 0x7ffffu;
+    if (stride != 0u) {
+        uint div = L.s[st].divisor, idx;
+        if (div == 0u) idx = vid;
+        else if (div == 1u) idx = iid;
+        else idx = (iid - bi) / div + bi;
+        rel += idx * stride;
+    }
+    device const uchar *p = L.s[st].base + rel;
+    bool al = (rel & 3u) == 0u;
+    // Uniform-per-draw fast paths for the most common vertex formats (skipping dm_ftab lookup and 11-way switch).
+    if (fmt == 0x22u) return uint4(uint3(*(device const packed_uint3 *)p), 0x3f800000u);
+    if (fmt == 0x2eu) return uint4(*(device const packed_uint4 *)p);
+    if (fmt == 0x16u) return uint4(uint2(*(device const packed_uint2 *)p), 0u, 0x3f800000u);
+    if (fmt == 0x29u) return as_type<uint4>(float4(al ? as_type<half4>(uint2(*(device const packed_uint2 *)p)) : half4(*(device const packed_half4 *)p)));
+    if (fmt == 0x11u) return uint4(as_type<uint2>(float2(al ? as_type<half2>(*(device const uint *)p) : half2(*(device const packed_half2 *)p))), 0u, 0x3f800000u);
+    if (fmt == 0x25u) return as_type<uint4>(unpack_unorm4x8_to_float(al ? *(device const uint *)p : as_type<uint>(uchar4(*(device const packed_uchar4 *)p))));
+    return dm_decode(p, fmt, al);
 }

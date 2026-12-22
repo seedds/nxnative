@@ -113,10 +113,11 @@ def _pack_u4(expr, base, width):
     return f'uint4(uint({expr}), 0u, 0u, 0x3f800000u)'
 
 
-def _prims_for(vbytes, pbytes, nlocs):
+def _prims_for(vbytes, pbytes, nlocs, p_extra=0):
     """Largest P in (32, 16, 8, 4, 2, 1) fitting Metal's mesh output and threadgroup staging budgets."""
+    tg_per_v = 16 * nlocs + 10 + 4 * p_extra   # dm_s{l} + dm_cut/dm_vids/dm_uvid/dm_map + optional layer/vp
     for p in (32, 16, 8, 4, 2, 1):
-        if 3 * p * vbytes + p * pbytes <= MESH_BYTES and 3 * p * (16 * nlocs + 1) <= TG_BUDGET:
+        if 3 * p * vbytes + p * pbytes <= MESH_BYTES and 3 * p * tg_per_v + 4 <= TG_BUDGET:
             return p
     raise ValueError(f'pvm: one triangle ({vbytes}B vert, {pbytes}B prim) exceeds Metal mesh limits')
 
@@ -189,7 +190,7 @@ def variant(vs_src, pv_locs) -> 'tuple[str, dict] | tuple[None, str]':
     v_bytes = sum(m['bytes'] for m in v_members)
     p_bytes = 4 + 4 * p_extra + 48 * len(locs)
     try:
-        P = _prims_for(v_bytes, p_bytes, len(locs))
+        P = _prims_for(v_bytes, p_bytes, len(locs), p_extra)
     except ValueError as e:
         return None, str(e)
 
@@ -311,13 +312,13 @@ def variant(vs_src, pv_locs) -> 'tuple[str, dict] | tuple[None, str]':
 
     prim_inits = ['dm_c0']
     if layer_m:
-        prim_inits.append('dm_slayer[dm_b]')
+        prim_inits.append('dm_slayer[dm_i0]')
     if vp_m:
-        prim_inits.append('dm_svp[dm_b]')
+        prim_inits.append('dm_svp[dm_i0]')
     for l in locs:
-        prim_inits.append(f'as_type<float4>(dm_s{l}[dm_b])')
-        prim_inits.append(f'as_type<float4>(dm_s{l}[dm_b + 1u])')
-        prim_inits.append(f'as_type<float4>(dm_s{l}[dm_b + 2u])')
+        prim_inits.append(f'as_type<float4>(dm_s{l}[dm_i0])')
+        prim_inits.append(f'as_type<float4>(dm_s{l}[dm_i1])')
+        prim_inits.append(f'as_type<float4>(dm_s{l}[dm_i2])')
     prim_ctor = ', '.join(prim_inits)
 
     mesh_param = f'metal::mesh<dm_pv_vout, dm_pv_prim, {3 * P}, {P}, metal::topology::triangle> dm_m'
@@ -332,6 +333,10 @@ def variant(vs_src, pv_locs) -> 'tuple[str, dict] | tuple[None, str]':
 {{
 {tg_decls}
     threadgroup uchar dm_cut[{3 * P}];
+    threadgroup uint dm_vids[{3 * P}];
+    threadgroup uint dm_uvid[{3 * P}];
+    threadgroup uchar dm_map[{3 * P}];
+    threadgroup atomic_uint dm_nu_a;
     uint dm_cnt = dm_d.ind ? dm_d.ind[0] : dm_d.count;
     uint dm_first = dm_d.ind ? dm_d.ind[2] : dm_d.first;
     int dm_bv_i = dm_d.ind ? (dm_d.itype != 0u ? int(dm_d.ind[3]) : 0) : dm_d.base_vertex;
@@ -341,40 +346,91 @@ def variant(vs_src, pv_locs) -> 'tuple[str, dict] | tuple[None, str]':
                    : (dm_cnt / 4u) * 2u;
     uint dm_p0 = dm_tg.x * {P}u;
     uint dm_np = dm_p0 < dm_nprims ? min({P}u, dm_nprims - dm_p0) : 0u;
-    if (dm_t < dm_np * 3u)
+    uint dm_nv = dm_np * 3u;
+    uint dm_nu = dm_nv;
+    uint dm_svid = 0u;
+    bool dm_dedup = dm_d.itype != 0u || dm_d.prim != 4u;
+    if (dm_dedup)
     {{
-        uint dm_tri = dm_p0 + dm_t / 3u;
-        uint dm_c = dm_t - (dm_t / 3u) * 3u;
-        uint dm_pos = dm_d.prim == 4u ? (dm_tri * 3u + dm_c)
-                    : dm_d.prim == 5u ? ((dm_tri & 1u) != 0u ? (dm_tri + (dm_c == 0u ? 1u : dm_c == 1u ? 0u : 2u)) : (dm_tri + dm_c))
-                    : dm_d.prim == 6u ? (dm_c == 0u ? 0u : dm_tri + dm_c)
-                    : ((dm_tri >> 1u) * 4u + (dm_c == 0u ? 0u : (dm_tri & 1u) + dm_c));
-        uint dm_i = dm_first + dm_pos;
-        uint dm_raw = dm_d.itype == 0u ? dm_i
-                    : dm_d.itype == 1u ? uint(dm_d.ib[dm_i])
-                    : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i])
-                    : ((device const uint*)dm_d.ib)[dm_i];
-        bool dm_r = dm_d.itype != 0u && dm_d.restart != 0u && dm_raw == dm_d.ri;
-        dm_cut[dm_t] = uchar(dm_r);
-        uint dm_vid = dm_r ? 0u : (dm_raw + uint(dm_bv_i));
+        if (dm_t == 0u) atomic_store_explicit(&dm_nu_a, 0u, memory_order_relaxed);
+        uint dm_c_vid = 0u;
+        bool dm_r = false;
+        if (dm_t < dm_nv)
+        {{
+            uint dm_tri = dm_p0 + dm_t / 3u;
+            uint dm_c = dm_t - (dm_t / 3u) * 3u;
+            uint dm_pos = dm_d.prim == 4u ? (dm_tri * 3u + dm_c)
+                        : dm_d.prim == 5u ? ((dm_tri & 1u) != 0u ? (dm_tri + (dm_c == 0u ? 1u : dm_c == 1u ? 0u : 2u)) : (dm_tri + dm_c))
+                        : dm_d.prim == 6u ? (dm_c == 0u ? 0u : dm_tri + dm_c)
+                        : ((dm_tri >> 1u) * 4u + (dm_c == 0u ? 0u : (dm_tri & 1u) + dm_c));
+            uint dm_i = dm_first + dm_pos;
+            uint dm_raw = dm_d.itype == 0u ? dm_i
+                        : dm_d.itype == 1u ? uint(dm_d.ib[dm_i])
+                        : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i])
+                        : ((device const uint*)dm_d.ib)[dm_i];
+            dm_r = dm_d.itype != 0u && dm_d.restart != 0u && dm_raw == dm_d.ri;
+            dm_c_vid = dm_r ? 0u : (dm_raw + uint(dm_bv_i));
+            dm_cut[dm_t] = uchar(dm_r);
+            dm_vids[dm_t] = dm_c_vid;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint dm_owner = dm_t;
+        bool dm_is_new = false;
+        if (dm_t < dm_nv && !dm_r)
+        {{
+            for (uint dm_j = 0u; dm_j < dm_t; dm_j++)
+            {{
+                if (dm_vids[dm_j] == dm_c_vid && !dm_cut[dm_j]) {{ dm_owner = dm_j; break; }}
+            }}
+            dm_is_new = (dm_owner == dm_t);
+        }}
+        uint dm_w_off = simd_prefix_exclusive_sum(uint(dm_is_new));
+        uint dm_w_cnt = simd_sum(uint(dm_is_new));
+        uint dm_w_base = 0u;
+        if (simd_is_first() && dm_w_cnt != 0u)
+            dm_w_base = atomic_fetch_add_explicit(&dm_nu_a, dm_w_cnt, memory_order_relaxed);
+        dm_w_base = simd_broadcast_first(dm_w_base);
+        uint dm_u = dm_w_base + dm_w_off;
+        if (dm_is_new)
+        {{
+            dm_map[dm_t] = uchar(dm_u);
+            dm_uvid[dm_u] = dm_c_vid;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (dm_t < dm_nv && !dm_r && !dm_is_new)
+            dm_map[dm_t] = dm_map[dm_owner];
+        dm_nu = atomic_load_explicit(&dm_nu_a, memory_order_relaxed);
+        if (dm_t < dm_nu) dm_svid = dm_uvid[dm_t];
+    }}
+    else if (dm_t < dm_nv)
+    {{
+        dm_svid = dm_first + dm_p0 * 3u + dm_t + uint(dm_bv_i);
+    }}
+    if (dm_t < dm_nu)
+    {{
+        uint dm_vid = dm_svid;
         uint dm_bv = dm_d.itype != 0u ? uint(dm_bv_i) : dm_first;
         uint dm_iid = dm_bi + dm_tg.y;
         (void)dm_vid; (void)dm_bv; (void)dm_iid;
-        main0_out dm_o = dm_r ? main0_out{{}} : dm_vs_{name}({', '.join(args)});
+        main0_out dm_o = dm_vs_{name}({', '.join(args)});
         dm_pv_vout dm_vo{{}};
 {copy_block}
         dm_m.set_vertex(dm_t, dm_vo);
 {store_block}
     }}
-    if (dm_t == 0u) dm_m.set_primitive_count(dm_np);
+    uint dm_out_np = dm_nu != 0u ? dm_np : 0u;
+    if (dm_t == 0u) dm_m.set_primitive_count(dm_out_np);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (dm_t < dm_np)
+    if (dm_t < dm_out_np)
     {{
         uint dm_b = dm_t * 3u;
-        bool dm_c0 = (dm_cut[dm_b] | dm_cut[dm_b + 1u] | dm_cut[dm_b + 2u]) != 0u;
-        dm_m.set_index(dm_b, dm_b);
-        dm_m.set_index(dm_b + 1u, dm_b + 1u);
-        dm_m.set_index(dm_b + 2u, dm_b + 2u);
+        bool dm_c0 = dm_dedup && ((dm_cut[dm_b] | dm_cut[dm_b + 1u] | dm_cut[dm_b + 2u]) != 0u);
+        uint dm_i0 = dm_c0 ? 0u : (dm_dedup ? uint(dm_map[dm_b]) : dm_b);
+        uint dm_i1 = dm_c0 ? 0u : (dm_dedup ? uint(dm_map[dm_b + 1u]) : dm_b + 1u);
+        uint dm_i2 = dm_c0 ? 0u : (dm_dedup ? uint(dm_map[dm_b + 2u]) : dm_b + 2u);
+        dm_m.set_index(dm_b, dm_i0);
+        dm_m.set_index(dm_b + 1u, dm_i1);
+        dm_m.set_index(dm_b + 2u, dm_i2);
         dm_m.set_primitive(dm_t, dm_pv_prim{{{prim_ctor}}});
     }}
 }}''')

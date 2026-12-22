@@ -161,7 +161,80 @@ def compose(vs_src, gs_src, reads):
         call_name = info['entry_z'] if raw_z and name == info['entry'] else name
         call_args = entries[call_name]
         fix = z_fix if raw_z and name == info['entry'] else ''
-        body = f'''
+        if n <= 16:
+            body = f'''
+    threadgroup float dm_rec[{3 * P * n}];
+    threadgroup uint dm_vids[{3 * P}];
+    threadgroup uint dm_uvid[{3 * P}];
+    threadgroup uchar dm_map[{3 * P}];
+    threadgroup atomic_uint dm_nu_a;
+    uint dm_p0 = dm_tg * {P}u, dm_np = min({P}u, dm_d.count / 3u - dm_p0);
+    uint dm_nv = dm_np * 3u, dm_nu = dm_nv, dm_ix = 0u;
+    bool dm_dedup = dm_d.itype != 0u;
+    if (dm_dedup) {{
+        if (dm_t == 0u) atomic_store_explicit(&dm_nu_a, 0u, memory_order_relaxed);
+        if (dm_t < dm_nv) {{
+            uint dm_i = dm_d.first + dm_p0 * 3u + dm_t;
+            dm_ix = dm_d.itype == 1u ? uint(dm_d.ib[dm_i]) : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i]) : ((device const uint*)dm_d.ib)[dm_i];
+            dm_vids[dm_t] = dm_ix;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint dm_owner = dm_t;
+        bool dm_is_new = false;
+        if (dm_t < dm_nv) {{
+            for (uint dm_j = 0u; dm_j < dm_t; dm_j++) {{
+                if (dm_vids[dm_j] == dm_ix) {{ dm_owner = dm_j; break; }}
+            }}
+            dm_is_new = (dm_owner == dm_t);
+        }}
+        uint dm_w_off = simd_prefix_exclusive_sum(uint(dm_is_new));
+        uint dm_w_cnt = simd_sum(uint(dm_is_new));
+        uint dm_w_base = 0u;
+        if (simd_is_first() && dm_w_cnt != 0u)
+            dm_w_base = atomic_fetch_add_explicit(&dm_nu_a, dm_w_cnt, memory_order_relaxed);
+        dm_w_base = simd_broadcast_first(dm_w_base);
+        uint dm_u = dm_w_base + dm_w_off;
+        if (dm_is_new) {{
+            dm_map[dm_t] = uchar(dm_u);
+            dm_uvid[dm_u] = dm_ix;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (dm_t < dm_nv && !dm_is_new) dm_map[dm_t] = dm_map[dm_owner];
+        dm_nu = atomic_load_explicit(&dm_nu_a, memory_order_relaxed);
+        if (dm_t < dm_nu) dm_ix = dm_uvid[dm_t];
+    }} else if (dm_t < dm_nv) {{
+        dm_ix = dm_d.first + dm_p0 * 3u + dm_t;
+    }}
+    if (dm_t < dm_nu) {{
+        uint dm_vid = dm_ix + uint(dm_d.base_vertex), dm_bv = uint(dm_d.base_vertex), dm_bi = dm_d.base_instance, dm_iid = dm_bi;
+        main0_out dm_o = dm_vs_{call_name}({', '.join(call_args)});
+        {stores}{fix}
+        dm_m.set_vertex(dm_t, dm_o);
+    }}
+    if (dm_t == 0u) dm_m.set_primitive_count(dm_np);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (dm_dedup) {{
+        float dm_tmp[{n}];
+        if (dm_t < dm_nv) {{
+            uint dm_src = uint(dm_map[dm_t]) * {n}u;
+            for (uint dm_k = 0u; dm_k < {n}u; dm_k++) dm_tmp[dm_k] = dm_rec[dm_src + dm_k];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (dm_t < dm_nv) {{
+            for (uint dm_k = 0u; dm_k < {n}u; dm_k++) dm_rec[dm_t * {n}u + dm_k] = dm_tmp[dm_k];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    if (dm_t < dm_np) {{
+        uint dm_mask = 0u;
+        dm_g::dm_gs({', '.join(gargs)}, dm_rec, dm_p0 * {3 * n}u, dm_mask);
+        uint dm_b = dm_t * 3u;
+        dm_m.set_index(dm_b, dm_dedup ? uint(dm_map[dm_b]) : dm_b); dm_m.set_index(dm_b + 1u, dm_dedup ? uint(dm_map[dm_b + 1u]) : dm_b + 1u); dm_m.set_index(dm_b + 2u, dm_dedup ? uint(dm_map[dm_b + 2u]) : dm_b + 2u);
+        dm_m.set_primitive(dm_t, dm_mesh_prim{{(dm_mask & 1u) == 0u}});
+    }}
+}}'''
+        else:
+            body = f'''
     threadgroup float dm_rec[{3 * P * n}];
     uint dm_p0 = dm_tg * {P}u, dm_np = min({P}u, dm_d.count / 3u - dm_p0);
     if (dm_t < dm_np * 3u) {{

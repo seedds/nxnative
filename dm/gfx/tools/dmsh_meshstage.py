@@ -244,13 +244,19 @@ def to_stage(msl, i, reads=None):
     wg, inp, out, prim = lay[0] >> 2, lay[1] >> 2, lay[2] >> 2, lay[3]
     bar = 'mem_flags::mem_device | mem_flags::mem_threadgroup' if spill else 'mem_flags::mem_threadgroup'   # the device slice is ordered by the same barriers
     fence = '    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n'
+    w4 = words // 4
+    pay_copy = kind == 'ms' and i['task'] and not pspill
+    z_start4 = out // 4 if pay_copy else 0
+    z_space = 'device' if spill else 'threadgroup'
+    # Vectorized uint4 zeroing (4 words per store); for task-fed meshes without payload spill, skip [0..out-1] since fill writes [0..3] and copies dm_payload.w into [inp..inp+pay-1]
+    zero = (f'    for (uint i = {f"{z_start4}u + " if z_start4 else ""}{lid}; i < {w4}u; i += {thr}u) (({z_space} uint4*)&{mem}[0])[i] = uint4(0u);\n' +
+            (f'    for (uint i = {w4 * 4}u + {lid}; i < {words}u; i += {thr}u) {mem}[i] = 0u;\n' if words % 4 else ''))
     if spill:
         # The slice (dmsh_abi.h DMSH_MESH_SCRATCH_*): lane 0 takes a ticket and claims the slice at ticket & mask when its flag is free or names a submission that is over, compare-and-swap to
         # this group's tag (a 32-thread group is one SIMD-group on Apple GPUs: lane 0's atomics, broadcast); a slice another group owns costs a new ticket. The entry clears the flag after its
         # last read, so a slice is handed out again only once its group finished (GitHub pull request #2308). A group that claims none in MESH_SCRATCH_TRIES tickets counts itself in the
         # overflow word and draws nothing: it never uses a slice it does not own. The device-scope fences order the previous owner's accesses before this group's and this group's before the
         # next owner's. The slice starts zero as the threadgroup array did: uint4 stores, then the words the vectors do not cover
-        w4 = words // 4
         h = '(device atomic_uint*)dm_scr'
         flag = f'{h} + {abi.MESH_SCRATCH_FLAGS // 4}u + dm_t'
         start = ('    uint dm_t = ~0u;\n'
@@ -266,16 +272,12 @@ def to_stage(msl, i, reads=None):
                  f'        if (dm_t == ~0u) atomic_fetch_add_explicit({h} + {abi.MESH_SCRATCH_OVER}, 1u, memory_order_relaxed);\n    }}\n'
                  '    dm_t = simd_broadcast_first(dm_t);\n'
                  f'    if (dm_t == ~0u)\n    {{\n        if ({lid} == 0u) dm_out.set_primitive_count(0u);\n        return;\n    }}\n' + fence +
-                 f'    device spvUnsafeArray<uint, {words}>& {mem} = *(device spvUnsafeArray<uint, {words}>*)(dm_scr + {abi.MESH_SCRATCH_HEAD}ul + ulong(dm_t) * {abi.MESH_SCRATCH_STRIDE}ul);\n'
-                 f'    for (uint i = {lid}; i < {w4}u; i += {thr}u) ((device uint4*)&{mem}[0])[i] = uint4(0u);\n' +
-                 (f'    for (uint i = {w4 * 4}u + {lid}; i < {words}u; i += {thr}u) {mem}[i] = 0u;\n' if words % 4 else '') +
-                 f'    threadgroup_barrier({bar});\n')
+                 f'    device spvUnsafeArray<uint, {words}>& {mem} = *(device spvUnsafeArray<uint, {words}>*)(dm_scr + {abi.MESH_SCRATCH_HEAD}ul + ulong(dm_t) * {abi.MESH_SCRATCH_STRIDE}ul);\n' +
+                 zero)
         release = (f'    threadgroup_barrier({bar});\n' + fence +   # every lane has read its outputs
                    f'    if ({lid} == 0u) atomic_store_explicit({flag}, 0u, memory_order_relaxed);\n')
     else:
-        start = (f'    threadgroup spvUnsafeArray<uint, {words}> {mem};\n'
-                 f'    for (uint i = {lid}; i < {words}u; i += {thr}u) {mem}[i] = 0u;\n'
-                 f'    threadgroup_barrier({bar});\n')
+        start = f'    alignas(16) threadgroup spvUnsafeArray<uint, {words}> {mem};\n' + zero
         release = ''
     head = 'struct dm_payload_t { ulong off; };\n' if pspill else f'struct dm_payload_t {{ uint w[{max(pay, 1)}]; }};\n'
     sig = ', '.join(params + extra + ([f'{"device" if kind == "ts" else "const device"} uint* dm_spill [[buffer({abi.MESH_SPILL_SLOT})]]'] if pspill and (kind == 'ts' or sin) else []))
@@ -325,29 +327,32 @@ def to_stage(msl, i, reads=None):
              f'using dm_mesh_t = metal::mesh<dm_vertex_t, {"dm_prim_t" if pm or pb else "void"}, {max_v}, {max_p}, metal::topology::{TOPOLOGY[verts]}>;\n')
     v_block = lambda v: f'{out}u + ({v} / {BLOCK}u) * {v_stride}u + {v} % {BLOCK}u'
     p_block = lambda p: f'{p_out}u + ({p} / {BLOCK}u) * {p_stride}u + {p} % {BLOCK}u'
-    sets = ''.join(f'        v.point_size = as_type<float>({word(c)[0]});\n' if n == 'psiz' else
-                   f'        v.position = {_value(4, word(c))};\n' if n is None else
-                   f'        v.a{n} = {_value(vw[n], word(c))};\n' for n, c in vm.items()) + \
-        ''.join(f'        v.dm_pad{n} = {_value(w, [None] * 4)};\n' for n, w in mw.items())
-    psets = ''.join(f'        p.{name} = {mem}[b + {k * BLOCK}u];\n' for name, _, k in pb) + ''.join(f'        p.p{n} = {_value(pw[n], word(c))};\n' for n, c in pm.items())
+    sets = ''.join(f'            v.point_size = as_type<float>({word(c)[0]});\n' if n == 'psiz' else
+                   f'            v.position = {_value(4, word(c))};\n' if n is None else
+                   f'            v.a{n} = {_value(vw[n], word(c))};\n' for n, c in vm.items()) + \
+        ''.join(f'            v.dm_pad{n} = {_value(w, [None] * 4)};\n' for n, w in mw.items())
+    psets = ''.join(f'            p.{name} = {mem}[b + {k * BLOCK}u];\n' for name, _, k in pb) + ''.join(f'            p.p{n} = {_value(pw[n], word(c))};\n' for n, c in pm.items())
     if None not in vm: raise ValueError('ms: its SPH enables no position component')
 
     def entry(name, gl):
-        # With a task the payload is the input, its word 0 the workgroup's number among the task's launches, as the hardware leaves it (+0 is not a word the task writes: it starts at +4)
+        # With a task the payload is the input, its word 0 the workgroup's number among the task's launches, as the hardware leaves it (+0 is not a word the task writes: it starts at +4).
+        # Lane 0 is the sole writer of mem[0..3] (and of mem[4] in both the payload copy and the zero loop when pay == 0), so one barrier before dm_stage_body orders all initial writes.
+        pay_pad = f'    for (uint i = {inp + pay}u + {lid}; i < {out}u; i += {thr}u) {mem}[i] = 0u;\n' if pay_copy and inp + pay < out else ''
         fill = ((('' if spill else fence) + (f'    dm_in_t dm_in = {{ dm_spill + dm_payload.off, {tg} }};\n' if sin else '') + f'    if ({lid} == 0u) {mem}[{wg}] = {tg};\n') if pspill else
-                (f'    for (uint i = {lid}; i < {pay}u; i += {thr}u) {mem}[{inp}u + i] = dm_payload.w[i];\n'
-                 f'    threadgroup_barrier({bar});\n'
-                 f'    if ({lid} == 0u) {{ {mem}[{wg}] = {tg}; {mem}[{inp}] = {tg}; }}\n')) if i['task'] else f'    if ({lid} == 0u) {mem}[{wg}] = dm_block.first + {tg};\n'
+                (f'    for (uint i = {lid}; i < {pay}u; i += {thr}u) {mem}[{inp}u + i] = dm_payload.w[i];\n' + pay_pad +
+                 f'    if ({lid} == 0u) {{ {mem}[{wg}] = {tg}; {mem}[1] = 0u; {mem}[2] = 0u; {mem}[3] = 0u; {mem}[{inp}] = {tg}; }}\n')) if i['task'] else f'    if ({lid} == 0u) {mem}[{wg}] = dm_block.first + {tg};\n'
+        v_loop = (f'        for (uint n = {lid}; n < {max_v}u; n += {thr}u)\n        {{\n            uint b = {v_block("n")};\n            dm_vertex_t v;\n{sets}' +
+                  ('            v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
+                  '            dm_out.set_vertex(n, v);\n        }\n')
+        p_loop = (f'        for (uint n = {lid}; n < np; n += {thr}u)\n        {{\n            uint b = {p_block("n")};\n            dm_prim_t p;\n{psets}            dm_out.set_primitive(n, p);\n        }}\n'
+                  if pm or pb else '')
+        i_loop = (f'        for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n        {{\n            uint at = {prim + 4}u + n;\n            dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n        }}\n')
         return (f'[[mesh]] void {name}({sig}, dm_mesh_t dm_out' + (', const object_data dm_payload_t& dm_payload [[payload]]' if i['task'] else ', const object_data dm_block_t& dm_block [[payload]]') +
                 scr + f')\n{{\n{start}{fill}'
                 f'    threadgroup_barrier({bar});\n    {call}\n    threadgroup_barrier({bar});\n'
                 f'    uint np = min({mem}[{prim >> 2}] >> 24, {max_p}u);\n'
                 f'    if ({lid} == 0u) dm_out.set_primitive_count(np);\n'
-                f'    for (uint n = {lid}; n < {max_v}u; n += {thr}u)\n    {{\n        uint b = {v_block("n")};\n        dm_vertex_t v;\n{sets}' +
-                ('        v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
-                '        dm_out.set_vertex(n, v);\n    }\n' +
-                (f'    for (uint n = {lid}; n < np; n += {thr}u)\n    {{\n        uint b = {p_block("n")};\n        dm_prim_t p;\n{psets}        dm_out.set_primitive(n, p);\n    }}\n' if pm or pb else '') +
-                f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n        uint at = {prim + 4}u + n;\n        dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n    }}\n' + release + '}\n')
+                f'    if (np > 0u)\n    {{\n{v_loop}{p_loop}{i_loop}    }}\n' + release + '}\n')
     if i['task']: return src + '\n' + head + entry('main0', True) + '\n' + entry('main0_z', False)
     # The object function of a mesh shader with no task: one thread a block of METAL_MAX_GRID workgroups
     head += 'struct dm_block_t { uint first; };\n'

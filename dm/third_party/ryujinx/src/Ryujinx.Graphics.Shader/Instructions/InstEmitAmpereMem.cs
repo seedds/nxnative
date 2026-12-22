@@ -1383,7 +1383,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool inUniform = x.Opcode == 0xf6f;
             bool bindless = x.Opcode == 0x370 || inUniform;
             (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
-            SamplerType type = bindless ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle);
+            int metaSlot = bindless ? -1 : context.TranslatorContext.GpuAccessor.QueryTextureMetadataSlot(handle, cbufSlot);
+            SamplerType type = bindless || metaSlot >= 0 ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle, cbufSlot);
             TextureFlags flags = bindless ? TextureFlags.Bindless : TextureFlags.None;
 
             int count = BitOperations.PopCount((uint)mask);
@@ -1402,7 +1403,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (query == 0)
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
                 int r = 0;
 
@@ -1416,7 +1417,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (query == 1)
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureQuerySamples, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
                 int r = 0;
 

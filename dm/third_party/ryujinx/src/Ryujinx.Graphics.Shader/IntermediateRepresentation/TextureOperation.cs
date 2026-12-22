@@ -3,6 +3,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
     class TextureOperation : Operation
     {
         public const int DefaultCbufSlot = -1;
+        public const int SlotQuerySet = -2;   // nxnative: sentinel Set for non-bindless TXQ lowered to per-slot descriptor metadata (Binding holds the NVN c[2] slot)
 
         public SamplerType Type { get; set; }
         public TextureFormat Format { get; set; }

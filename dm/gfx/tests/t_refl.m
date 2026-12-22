@@ -125,6 +125,18 @@ int main(void) { @autoreleasepool {
         check("stored image: 3D texture type", MTLTextureType3D, r.b[1].dtt);
         check("stored image: no atomic flag", 0, r.b[1].atom);
     }
+    {   // per-slot descriptor metadata (nvn_texq_<slot>, DMSH_KIND_TEX_META): valid c[2] slot accepted, out-of-range rejected
+        NSDictionary *ok = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @DMSH_KIND_TEX_META, @"reg": @131, @"arg_id": @0, @"msl_name": @"nvn_texq_131", @"msl_type": @"const device nvn_texq_131*"}]};
+        check("tex_meta: conversion succeeds", 0, nvn_refl_from_json(ok, &r, err, sizeof err));
+        check("tex_meta: kind", NVN_RB_TEXMETA, r.b[0].kind);
+        check("tex_meta: reg", 131, r.b[0].reg);
+        for (NSNumber *badReg in @[@(-1), @(DMSH_SEPTEX_SLOT0 + DMSH_C2_SEP_SLOTS)]) {
+            NSDictionary *bad = @{@"route": @"B", @"bindings": @[
+                @{@"kind": @DMSH_KIND_TEX_META, @"reg": badReg, @"arg_id": @0, @"msl_name": @"nvn_texq_bad", @"msl_type": @"const device nvn_texq_bad*"}]};
+            check("tex_meta: out-of-range slot rejected", 1, nvn_refl_from_json(bad, &r, err, sizeof err) != 0);
+        }
+    }
     {   // readable-tile calls (dmsh_fetch.py): one at an interpolated output, one projective, one at the pixel position times c[6].xy (frag_pos, Splatoon Raiders' ink stamps)
         NSDictionary *j = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[@{@"fc": @0, @"tex_reg": @1, @"varying_locn": @3},
             @{@"fc": @1, @"tex_reg": @2, @"varying_locn": @4, @"proj": @1}, @{@"fc": @2, @"tex_reg": @3, @"frag_pos": @[@[@0, @6, @0], @[@0, @6, @1]]}]}};

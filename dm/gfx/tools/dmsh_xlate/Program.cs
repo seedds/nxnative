@@ -36,37 +36,77 @@ static partial class SwshXlate
     {
         readonly byte[] _code; readonly JsonObject _job; int _binding = 1; public readonly List<string> Notes = new();
         readonly byte[] _c1;
-        public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; }
+        public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null, HashSet<int> metaQuerySlots = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; _metaQuerySlots = metaQuerySlots; }
         public bool QueryRawGlobalMemory() => _job["rt"] != null;
         public bool QueryHostSupportsImageLoadFormatted() => _job["rt"] == null;
         // A texture query on an image handle (TXQ on c2 0x120 + 8 r: Unreal's GetDimensions on the RWTexture3D a compute shader writes) asks the type of that handle, which a table built
         // without the game's PC shaders does not answer, and the 2D default took a 3D image's depth from its width. The shader's own surface instructions give the image's type: the
-        // first translation records that a query went unanswered (ImageQueryGuessed), and Main translates again with the types of the images it found, by c2 handle (ImageTypesOf)
+        // first translation records that a query went unanswered (ImageQueryGuessed), and Main translates again with the types of the images it found, by image slot (ImageTypesOf).
+        // The same for a texture (Princess Peach: Showtime!'s size query on a volume it also samples, 1,463 of its shaders), by texture slot (Slot).
+        // When a static TXQ's c[2] slot has neither an explicit answer nor a single non-query shape in the shader (e.g. Ace Combat 7's query-only cloud volume slot 131, or a slot sampled
+        // with mixed shapes), guessing 2D produces invalid SPIR-V for Z queries and fails Metal's texture-type check at runtime. Those slots go into _metaQuerySlots and lower on pass 2 to
+        // per-slot descriptor metadata (nvn_texq_<slot>, DMSH_KIND_TEX_META), which the host fills from tex_query_row().
         readonly Dictionary<int, SamplerType> _imageTypes; public bool ImageQueryGuessed;
-        public Dictionary<int, SamplerType> ImageTypesOf(ShaderProgram p)
-        {
-            var types = new Dictionary<int, SamplerType>();
-            foreach (var im in p.Info.Images) if (im.CbufSlot == (_job["rt"] != null ? 3 : 2) || im.CbufSlot < 0) types[im.HandleIndex] = im.Type & (SamplerType.Mask | SamplerType.Array);
-            return types;
-        }
-        // The same for a texture (Princess Peach: Showtime!'s size query on a volume it also samples, 1,463 of its shaders). A handle ORs a texture word and a sampler word, and the query's has
-        // another sampler word than the sample's, so Ryujinx's merge by handle (MergeTextureMeta) keeps them apart and the query gets its own binding, typed 2D, of a 3D texture: a binding Metal
-        // does not define. So the types go by texture slot, as the answer table does (Slot). A binding whose handle a query guessed counts only when it is not the guess: then an instruction typed
-        // it, through that merge. A slot two instructions give different types is left out. Only a slot a query guessed and another instruction types otherwise is returned, as nothing else would change
         readonly Dictionary<int, SamplerType> _textureTypes; readonly HashSet<int> _guessedHandles = new();
-        public Dictionary<int, SamplerType> TextureTypesOf(ShaderProgram p)
+        readonly HashSet<int> _metaQuerySlots; readonly HashSet<int> _queriedSlots = new();
+        public void ResolveQueries(ShaderProgram p, out Dictionary<int, SamplerType> imageTypes, out Dictionary<int, SamplerType> textureTypes, out HashSet<int> metaQuerySlots)
         {
-            var types = new Dictionary<int, SamplerType>(); var mixed = new HashSet<int>();
+            var imgBySlot = new Dictionary<int, SamplerType>(); var mixedImg = new HashSet<int>();
+            foreach (var im in p.Info.Images)
+            {
+                if (im.ArrayLength != 1) continue;
+                int islot = Slot(im.HandleIndex, im.CbufSlot, true);
+                if (islot < 0) continue;
+                SamplerType ity = im.Type & (SamplerType.Mask | SamplerType.Array);
+                if (imgBySlot.TryGetValue(islot, out SamplerType seen) && seen != ity) mixedImg.Add(islot); else imgBySlot[islot] = ity;
+            }
+            var accTex = new Dictionary<int, SamplerType>(); var mixedTex = new HashSet<int>();
             foreach (var t in p.Info.Textures)
             {
-                if (t.ArrayLength != 1) continue;
-                SamplerType ty = t.Type & (SamplerType.Mask | SamplerType.Array | SamplerType.Multisample);
+                if (t.ArrayLength != 1 || !t.AccurateType) continue;
                 int slot = Slot(t.HandleIndex, t.CbufSlot, false);
-                if (slot < 0 || (ty == SamplerType.Texture2D && _guessedHandles.Contains(t.HandleIndex))) continue;
-                if (types.TryGetValue(slot, out SamplerType seen) && seen != ty) mixed.Add(slot); else types[slot] = ty;
+                if (slot < 0) continue;
+                SamplerType ty = t.Type & (SamplerType.Mask | SamplerType.Array | SamplerType.Multisample);
+                if (accTex.TryGetValue(slot, out SamplerType seen) && seen != ty) mixedTex.Add(slot); else accTex[slot] = ty;
             }
-            var guessed = new HashSet<int>(_guessedHandles.Select(h => Slot(h, -1, false)));
-            return types.Where(kv => !mixed.Contains(kv.Key) && guessed.Contains(kv.Key) && kv.Value != SamplerType.Texture2D).ToDictionary(kv => kv.Key, kv => kv.Value);
+            var imgOut = new Dictionary<int, SamplerType>();
+            var texOut = new Dictionary<int, SamplerType>();
+            var metaOut = new HashSet<int>();
+            var guessedSlots = new HashSet<int>(_queriedSlots);
+            foreach (int h in _guessedHandles)
+            {
+                int s = Slot(h, -1, false);
+                if (s >= 0) guessedSlots.Add(s);
+            }
+            foreach (int slot in guessedSlots)
+            {
+                if (slot >= 32 && slot < 32 + ImgSlots)
+                {
+                    int islot = slot - 32;
+                    if (imgBySlot.TryGetValue(islot, out SamplerType ity) && !mixedImg.Contains(islot))
+                        imgOut[islot] = ity;
+                    else if (_queriedSlots.Contains(slot))
+                        metaOut.Add(slot);
+                }
+                else
+                {
+                    if (accTex.TryGetValue(slot, out SamplerType ty) && !mixedTex.Contains(slot))
+                    {
+                        if (ty != SamplerType.Texture2D) texOut[slot] = ty;
+                    }
+                    else if (_queriedSlots.Contains(slot))
+                    {
+                        metaOut.Add(slot);
+                    }
+                }
+            }
+            if (ImageQueryGuessed && _job["rt"] != null)
+            {
+                foreach (var kv in imgBySlot) if (!mixedImg.Contains(kv.Key)) imgOut[kv.Key] = kv.Value;
+            }
+            imageTypes = imgOut.Count > 0 ? imgOut : null;
+            textureTypes = texOut.Count > 0 ? texOut : null;
+            metaQuerySlots = metaOut.Count > 0 ? metaOut : null;
         }
         // c1 constant segment (the 0x100 bytes before the control segment in the shader package): the jump table of indirect jump BRX lives here (LDC c[1]); without it the translator cannot resolve jump targets and control flow goes wrong (particle shaders loop forever)
         public int QueryConstantBuffer1Size() => _c1.Length;
@@ -112,13 +152,31 @@ static partial class SwshXlate
             }
             return -1;
         }
+        public int QueryTextureMetadataSlot(int handle, int cbufSlot = -1)
+        {
+            if (_job["rt"] != null) return -1;
+            int slot = Slot(handle, cbufSlot, false), islot = Slot(handle, cbufSlot, true);
+            if ((slot >= 0 && Get("tex", slot) != null) || (islot >= 0 && Get("img", islot) != null)) return -1;
+            if (slot < 0 || (slot >= 32 + ImgSlots && slot < SepTexSlot0)) return -1;
+            if (_metaQuerySlots != null)
+            {
+                if (_metaQuerySlots.Contains(slot))
+                {
+                    Notes.Add($"texture handle {handle:X} is slot {slot}: query lowered to per-slot descriptor metadata (nvn_texq_{slot})");
+                    return slot;
+                }
+                return -1;
+            }
+            _queriedSlots.Add(slot);
+            return -1;
+        }
         public SamplerType QuerySamplerType(int handle, int cbufSlot = -1)
         {
             int slot = Slot(handle, cbufSlot, false), islot = Slot(handle, cbufSlot, true);
             string t = (slot >= 0 ? Get("tex", slot) : null) ?? (islot >= 0 ? Get("img", islot) : null);
-            if (t == null && islot >= 0 && cbufSlot < 0)
+            if (t == null && islot >= 0)
             {
-                if (_imageTypes != null && _imageTypes.TryGetValue(handle, out SamplerType it)) { Notes.Add($"texture handle {handle:X} is image slot {islot}: type {it} from the shader's image instructions"); return it; }
+                if (_imageTypes != null && _imageTypes.TryGetValue(islot, out SamplerType it)) { Notes.Add($"texture handle {handle:X} is image slot {islot}: type {it} from the shader's image instructions"); return it; }
                 ImageQueryGuessed = true;
             }
             if (t == null && slot >= 0 && islot < 0)
@@ -233,25 +291,23 @@ static partial class SwshXlate
                 var ctx = Context(acc);
                 bool geometry = job["geometry_topology"] != null;
                 ShaderProgram p = ctx.Translate(geometry);
-                Dictionary<int, SamplerType> imageTypes = null, textureTypes = null;
-                if (acc.ImageQueryGuessed && (imageTypes = acc.ImageTypesOf(p)).Count == 0) imageTypes = null;   // a query on an image handle went unanswered: again with the images' types (see Accessor)
-                if ((textureTypes = acc.TextureTypesOf(p)).Count == 0) textureTypes = null;   // and on a texture word: again with the types its other instructions gave it
-                if (imageTypes != null || textureTypes != null)
+                acc.ResolveQueries(p, out Dictionary<int, SamplerType> imageTypes, out Dictionary<int, SamplerType> textureTypes, out HashSet<int> metaQuerySlots);
+                if (imageTypes != null || textureTypes != null || metaQuerySlots != null)
                 {
-                    acc = new Accessor(code, job, imageTypes, textureTypes);
+                    acc = new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
                     ctx = Context(acc);
                     p = ctx.Translate(geometry);
                 }
                 if (UsesFloat64(p.BinaryCode))   // Tears of the Kingdom 1.4.3: 30 shaders used double and failed in the Metal compiler
                 {
-                    job["softfloat64"] = true; acc = new Accessor(code, job, imageTypes, textureTypes);
+                    job["softfloat64"] = true; acc = new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
                     ctx = Context(acc);
                     p = ctx.Translate(geometry); acc.Notes.Add("FP64 lowered to FP32 (DoubleToFloat)");
                 }
                 if (geometry)
                 {
                     // A fresh context: translation mutates the decoded program.
-                    var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
+                    var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
                     File.WriteAllBytes(Path.Combine(outDir, key + ".reader.spv"), reader.GenerateVertexPassthroughForCompute().BinaryCode);
                 }
                 File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), VertexCounterLowering.Apply(code, (string)job["stage"], p.BinaryCode, acc.Notes));

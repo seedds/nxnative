@@ -132,7 +132,9 @@
 #define DMSH_KIND_TEX_POOL "tex_pool"    // the game's texture pool, indexed by the handle's texture ID (a handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
 #define DMSH_KIND_TEX_QUERY "tex_query"  // registered texture view metadata, indexed by the 20-bit texture ID of a dynamic TXQ
 #define DMSH_TEX_QUERY_MEMBER "nvn_texture_query"
-#define DMSH_TEX_QUERY_WORDS 6           // u32 bound, then per ID: width, height, depth/layers, mip levels, sample count, mipmapped coordinate mask. Last row is all zero.
+#define DMSH_KIND_TEX_META "tex_meta"    // registered texture view metadata for one c[2] texture/image slot of an untyped static TXQ
+#define DMSH_TEX_META_PREFIX "nvn_texq_"
+#define DMSH_TEX_QUERY_WORDS 6           // u32 bound (tex_query only), then per ID or slot: width, height, depth/layers, mip levels, sample count, mipmapped coordinate mask. Last row is all zero.
 #define DMSH_KIND_SAMP_POOL "samp_pool"  // the sampler pool, indexed by the handle's sampler ID
 #define DMSH_KIND_IMG_POOL "img_pool"    // the image pool, indexed by the handle's image ID (an image handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
 #define DMSH_KIND_TEX_HTAB "tex_htab"    // a table the host builds of the handles in uniform slot reg from byte off, element k = the handle at off + 8k (nvn_mtl.m htab_gpu), laid out as a pool: elem = the element type

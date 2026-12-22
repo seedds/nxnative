@@ -479,6 +479,17 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// nxnative: when a static TXQ handle has no known texture shape (neither answered by the host nor
+        /// uniquely typed by another instruction in the shader), returns the NVN c[2] texture/image slot
+        /// (combined 0..31, image 32..39, separate 128..255) to lower the query to per-slot descriptor
+        /// metadata (nvn_texq_&lt;slot&gt;), or -1 to keep a typed texture binding.
+        /// </summary>
+        int QueryTextureMetadataSlot(int handle, int cbufSlot = -1)
+        {
+            return -1;
+        }
+
+        /// <summary>
         /// nxnative: a 1D integer-coordinate fetch (TLD / TLDS 1D) of the bound texture handle was translated as a 2D read at (x &amp; 0x3FFF, x &gt;&gt; 14),
         /// because the texture type query did not say it is a texture buffer.
         /// </summary>

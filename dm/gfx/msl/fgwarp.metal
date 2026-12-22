@@ -56,12 +56,38 @@ static float fgw_sad_f(texture2d<float> cur, texture2d<float> prev, int2 q, floa
     return c;
 }
 
+static inline float fgw_sad_cached(thread const float *cp, texture2d<float> prev, int2 q, int2 d, int r, int2 lim) {
+    float c = 0;
+    int k = 0;
+    for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++)
+        c += fabs(cp[k++] - fgw_px(prev, q + d + int2(x, y), lim));
+    return c;
+}
+
+static inline float fgw_sad_f_cached(thread const float *cp, texture2d<float> prev, int2 q, float2 d, int r, float2 inv_sz) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float c = 0;
+    int k = 0;
+    for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++) {
+        float2 puv = (float2(q + int2(x, y)) + d + 0.5f) * inv_sz;
+        c += fabs(cp[k++] - prev.sample(s, puv).r);
+    }
+    return c;
+}
+
 kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> prev [[texture(1)]], texture2d<float> coarse [[texture(2)]],
                        texture2d<float, access::write> mv [[texture(3)]], constant FgwParams &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     int2 sz = int2(cur.get_width(), cur.get_height()), lim = sz - 1;
     if (g.x > uint(lim.x) || g.y > uint(lim.y)) return;
     int2 q = int2(g); int r = p.patch;
     float2 inv_sz = 1.0f / float2(sz);
+    // Cache the reference (cur) patch once in registers instead of re-fetching it up to 100+ times per thread.
+    bool cached = (r <= 2);
+    float cp[25];
+    if (cached) {
+        int k = 0;
+        for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++) cp[k++] = fgw_px(cur, q + int2(x, y), lim);
+    }
     if (!p.coarse) {
         // Coarsest level: half-texel bilinear search so sub-texel perpendicular motion on sloped edges
         // resolves directly instead of sliding multiple texels along the edge aperture.
@@ -69,31 +95,36 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
         int R2 = p.R * 2;
         for (int y = -R2; y <= R2; y++) for (int x = -R2; x <= R2; x++) {
             float2 d = float2(x, y) * 0.5f;
-            float c = fgw_sad_f(cur, prev, q, d, r, lim, inv_sz) + p.zbias * length(d);
+            float sad = cached ? fgw_sad_f_cached(cp, prev, q, d, r, inv_sz) : fgw_sad_f(cur, prev, q, d, r, lim, inv_sz);
+            float c = sad + p.zbias * length(d);
             if (c < bestc) { bestc = c; best = d; }
         }
         mv.write(float4(best, 0, 0), g);
         return;
     }
     float2 base = 0;
-    float bc = fgw_sad(cur, prev, q, int2(0), r, lim);
+    float bc = cached ? fgw_sad_cached(cp, prev, q, int2(0), r, lim) : fgw_sad(cur, prev, q, int2(0), r, lim);
     int2 cl = int2(coarse.get_width(), coarse.get_height()) - 1, cq = q / 2;
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
         float2 v = coarse.read(uint2(clamp(cq + int2(x, y), int2(0), cl))).xy * 2.0f;
-        float c = fgw_sad(cur, prev, q, int2(round(v)), r, lim) + p.zbias * length(v);
+        float sad = cached ? fgw_sad_cached(cp, prev, q, int2(round(v)), r, lim) : fgw_sad(cur, prev, q, int2(round(v)), r, lim);
+        float c = sad + p.zbias * length(v);
         if (c < bc) { bc = c; base = v; }
     }
-    int2 b0 = int2(round(base)), best = b0; float bestc = 1e30f;
+    int2 b0 = int2(round(base)), best = b0; float bestc = 1e30f, best_sad = 0.0f;
     for (int y = -p.R; y <= p.R; y++) for (int x = -p.R; x <= p.R; x++) {
         int2 d = b0 + int2(x, y);
-        float c = fgw_sad(cur, prev, q, d, r, lim) + p.lambda * length(float2(x, y)) + p.zbias * length(float2(d));
-        if (c < bestc) { bestc = c; best = d; }
+        float sad = cached ? fgw_sad_cached(cp, prev, q, d, r, lim) : fgw_sad(cur, prev, q, d, r, lim);
+        float c = sad + p.lambda * length(float2(x, y)) + p.zbias * length(float2(d));
+        if (c < bestc) { bestc = c; best = d; best_sad = sad; }
     }
     float2 v = float2(best);
     if (p.sub) {
-        float c0 = fgw_sad(cur, prev, q, best, r, lim);
-        float cl_s = fgw_sad(cur, prev, q, best + int2(-1, 0), r, lim), cr_s = fgw_sad(cur, prev, q, best + int2(1, 0), r, lim);
-        float cu_s = fgw_sad(cur, prev, q, best + int2(0, -1), r, lim), cd_s = fgw_sad(cur, prev, q, best + int2(0, 1), r, lim);
+        float c0 = best_sad;
+        float cl_s = cached ? fgw_sad_cached(cp, prev, q, best + int2(-1, 0), r, lim) : fgw_sad(cur, prev, q, best + int2(-1, 0), r, lim);
+        float cr_s = cached ? fgw_sad_cached(cp, prev, q, best + int2( 1, 0), r, lim) : fgw_sad(cur, prev, q, best + int2( 1, 0), r, lim);
+        float cu_s = cached ? fgw_sad_cached(cp, prev, q, best + int2( 0,-1), r, lim) : fgw_sad(cur, prev, q, best + int2( 0,-1), r, lim);
+        float cd_s = cached ? fgw_sad_cached(cp, prev, q, best + int2( 0, 1), r, lim) : fgw_sad(cur, prev, q, best + int2( 0, 1), r, lim);
         float dx = cl_s - 2.0f * c0 + cr_s, dy = cu_s - 2.0f * c0 + cd_s;
         if (dx > 1e-4f) v.x += clamp(0.5f * (cl_s - cr_s) / dx, -0.5f, 0.5f);
         if (dy > 1e-4f) v.y += clamp(0.5f * (cu_s - cd_s) / dy, -0.5f, 0.5f);
@@ -118,22 +149,52 @@ kernel void fgw_median(texture2d<float> src [[texture(0)]], texture2d<float, acc
 }
 
 kernel void fgw_conf(texture2d<float> cur [[texture(0)]], texture2d<float> prev [[texture(1)]], texture2d<float> mv [[texture(2)]],
-                     texture2d<float, access::write> dst [[texture(3)]], device FgwParams &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+                     texture2d<float, access::write> dst [[texture(3)]], device FgwParams &p [[buffer(0)]],
+                     uint2 g [[thread_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint sgn [[simdgroups_per_threadgroup]]) {
     int2 lim = int2(cur.get_width(), cur.get_height()) - 1;
-    if (g.x > uint(lim.x) || g.y > uint(lim.y)) return;
-    float2 vf = mv.read(g).xy;
+    bool active = (g.x <= uint(lim.x) && g.y <= uint(lim.y));
+    float2 vf = active ? mv.read(g).xy : float2(0.0f);
+    int gx_i = active ? int(clamp(vf.x, -512.0f, 512.0f) * 16.0f) : 0;
+    int gy_i = active ? int(clamp(vf.y, -512.0f, 512.0f) * 16.0f) : 0;
+    // Reduce mean camera motion across the SIMDgroup and threadgroup so each TG issues 1 global atomic instead of 256.
+    int sgx = simd_sum(gx_i), sgy = simd_sum(gy_i);
+    threadgroup int tg_gx[32], tg_gy[32];
+    if (lane == 0u) { tg_gx[sg] = sgx; tg_gy[sg] = sgy; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        int tx = simd_sum(lane < sgn ? tg_gx[lane] : 0);
+        int ty = simd_sum(lane < sgn ? tg_gy[lane] : 0);
+        if (lane == 0u) {
+            if (tx) atomic_fetch_add_explicit((device atomic_int *)&p.gx, tx, memory_order_relaxed);
+            if (ty) atomic_fetch_add_explicit((device atomic_int *)&p.gy, ty, memory_order_relaxed);
+        }
+    }
+    if (!active) return;
     int2 d = int2(round(vf));
-    atomic_fetch_add_explicit((device atomic_int *)&p.gx, int(clamp(vf.x, -512.0f, 512.0f) * 16.0f), memory_order_relaxed);
-    atomic_fetch_add_explicit((device atomic_int *)&p.gy, int(clamp(vf.y, -512.0f, 512.0f) * 16.0f), memory_order_relaxed);
-    float r = fgw_sad(cur, prev, int2(g), d, 2, lim) / 25.0f;
-    float m = 0, a = 0;
-    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) m += fgw_px(cur, int2(g) + int2(x, y), lim);
+    float cp[25];
+    float m = 0.0f;
+    int k = 0;
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        float v = fgw_px(cur, int2(g) + int2(x, y), lim);
+        cp[k++] = v;
+        m += v;
+    }
     m /= 25.0f;
-    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) a += fabs(fgw_px(cur, int2(g) + int2(x, y), lim) - m);
+    float a = 0.0f, r_sum = 0.0f;
+    k = 0;
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        float v = cp[k++];
+        a += fabs(v - m);
+        r_sum += fabs(v - fgw_px(prev, int2(g) + d + int2(x, y), lim));
+    }
+    float r = r_sum / 25.0f;
     a /= 25.0f;
     float rel = r / (a + 0.004f + 0.02f * m), u = smoothstep(p.lambda, p.zbias, rel);
     if (p.sub > 0 && length(vf) >= 1.0f && a > 0.01f) {
-        float r0 = fgw_sad(cur, prev, int2(g), int2(0), 2, lim) / 25.0f;
+        float r0 = fgw_sad_cached(cp, prev, int2(g), int2(0), 2, lim) / 25.0f;
         if (r0 / (a + 0.004f + 0.02f * m) < float(p.sub) * 0.01f && r0 < 0.5f * r) u = 2.0f;
     }
     dst.write(float4(u), g);

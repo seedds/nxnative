@@ -29214,7 +29214,7 @@ static int tex_storage_overlap(const tex_t *a, const tex_t *b) {
 }
 static int g_samples_fb_left;   // draw_samples_rt: a fragment texture that is a colour attachment does not count: fb_prepare answers for it, as for any draw of a pass
 static const char *g_dsr_why;   // what draw_samples_rt found (the pass dump's split line)
-static int rt_texu_mode(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_TEXU", 1); if (!m) MLOG("DM_NVN_RT_TEXU=0: continued passes keep legacy bindless-buffer and TEXA/IMGU/TBUFU splits"); } return m; }
+static int rt_texu_mode(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_TEXU", 1); if (!m) MLOG("DM_NVN_RT_TEXU=0: continued passes keep conservative storage-buffer and TEXA/IMGU/TBUFU splits"); } return m; }
 static inline int rt_texu_on(void) { return sw_on(rt_texu_mode()); }
 static int dsr_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {
     static uint64_t sp_lo[4], sp_hi[4], sp_pgen;
@@ -29416,11 +29416,12 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
         int handles = st <= 1 && g_samples_fb_left && fb_mode();   // Resolve vertex and fragment uniform handles; slice merging keeps its conservative guard.
         if (!same_nobar && (sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !handles))) DSR("unknown-handles");
         for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
-            // A raw/storage buffer can read an attachment's pool bytes, including a mirror written only at pass end.
+            // A raw/storage buffer can read or write an attachment's pool bytes, including a mirror written only at pass end.
             // Without pool/dyn reflection the shader cannot index texture pools, so a disjoint [lo, hi) range proves no attachment alias.
-            if (!same_nobar && sh->rf.bindless && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) {
+            if (!same_nobar && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) {
                 if (!narrow || b->kind == NVN_RB_GMEM
-                    || dsr_sbuf_hits_rt(st, b, rt_n, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, c_any_bad, rt_sa, rt_sra)) DSR("bindless-buffer");
+                    || dsr_sbuf_hits_rt(st, b, rt_n, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, c_any_bad, rt_sa, rt_sra))
+                    DSR(sh->rf.bindless ? "bindless-buffer" : "storage-buffer");
                 continue;
             }
             // Tables, pool reads and dynamic/push image handles have no complete attachment proof here; TEXA/IMGU/TBUFU resolve when narrow is on.
@@ -37469,7 +37470,7 @@ static int sh_splits_sub_rt(__unsafe_unretained NvShader *sh, int st, int fm, in
     if (sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !handles)) return 1;
     for (int i = 0; i < sh->rf.nb; i++) {
         int k = sh->rf.b[i].kind;
-        if (sh->rf.bindless && (k == NVN_RB_GMEM || (!narrow && (k == NVN_RB_SBUFP || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ)))) return 1;
+        if (k == NVN_RB_GMEM || (!narrow && (k == NVN_RB_SBUFP || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ))) return 1;
         int res_u = narrow && handles && (k == NVN_RB_IMGU || k == NVN_RB_TBUFU);
         int res_a = narrow && handles && k == NVN_RB_TEXA;
         if (k == NVN_RB_TEXD || k == NVN_RB_TEXH || k == NVN_RB_TEXP || k == NVN_RB_IMGQ || k == NVN_RB_IMGP ||

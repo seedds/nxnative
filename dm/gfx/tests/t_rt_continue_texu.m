@@ -165,8 +165,35 @@ static void test_direct_guards(tex_t *rt_tex, tex_t *other_tex, void *pool_rt, v
     memcpy(S.push[0], &zero_addr, 8);
     CHECK(draw_samples_rt(pr) == 1, "SBUFQ null address stays conservative");
 
-    // TEXU with unbound UBO stays dummy (no regression vs main)
+    // Non-bindless (rf.bindless == 0) SBUFP / SBUFU / SBUFQ / GMEM: disjoint continues when DM_NVN_RT_TEXU=1, overlapping and GMEM always split
+    memset(&fs->rf, 0, sizeof fs->rf);
     fs->rf.nb = 1;
+    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
+    S.ssbo[1][0] = (p_bind_buf){.addr = buf_addr, .size = 64};
+    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "non-bindless SBUFP disjoint continues when DM_NVN_RT_TEXU=1");
+    S.ssbo[1][0] = (p_bind_buf){.addr = rt_addr, .size = 64};
+    CHECK(draw_samples_rt(pr) == 1, "non-bindless SBUFP overlapping RT splits");
+    S.ssbo[1][0] = (p_bind_buf){0};
+    CHECK(draw_samples_rt(pr) == 1, "non-bindless SBUFP null address stays conservative");
+    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .reg = 2, .off = 8};
+    S.ubo[1][2] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
+    memcpy((uint8_t *)pool_ubo + 8, &buf_addr, 8);
+    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "non-bindless SBUFU disjoint continues when DM_NVN_RT_TEXU=1");
+    memcpy((uint8_t *)pool_ubo + 8, &rt_addr, 8);
+    CHECK(draw_samples_rt(pr) == 1, "non-bindless SBUFU overlapping RT splits");
+    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0};
+    memcpy(S.push[0], &buf_addr, 8);
+    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "non-bindless SBUFQ disjoint continues when DM_NVN_RT_TEXU=1");
+    memcpy(S.push[0], &rt_addr, 8);
+    CHECK(draw_samples_rt(pr) == 1, "non-bindless SBUFQ overlapping RT splits");
+    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_GMEM};
+    CHECK(draw_samples_rt(pr) == 1, "non-bindless GMEM always splits");
+
+    // TEXU with unbound UBO stays dummy (no regression vs main)
+    memset(&fs->rf, 0, sizeof fs->rf);
+    fs->rf.bindless = 1;
+    fs->rf.nb = 1;
+    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0};
     S.ubo[1][2] = (p_bind_buf){0};
     CHECK(draw_samples_rt(pr) == 0, "TEXU unbound UBO binds dummy without false split");
 
@@ -221,6 +248,10 @@ int main(void) { @autoreleasepool {
          "struct TexArr { array<texture2d<float,access::read>, 2> tex [[id(0)]]; };\n"
          "fragment float4 read_texa(float4 p [[position]], constant TexArr &a [[buffer(0)]]) {\n"
          "    return a.tex[0].read(uint2(p.xy));\n"
+         "}\n"
+         "struct OnlySbuf { const device uint *buf [[id(0)]]; };\n"
+         "fragment float4 read_only_sbuf(constant OnlySbuf &a [[buffer(0)]]) {\n"
+         "    return a.buf[0] ? float4(0,1,0,1) : float4(0,0,1,1);\n"
          "}\n" options:nil error:&error];
     if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
 
@@ -269,7 +300,8 @@ int main(void) { @autoreleasepool {
     // Programs for Cases 1-4 (kept in static strong refs so ARC never reuses pointers in g_pso).
     prog_t sbufp_pg = {.serial = 991012}, sbufu_pg = {.serial = 991013};
     prog_t gmem_pg = {.serial = 991014}, pool_pg = {.serial = 991015}, texa_pg = {.serial = 991016};
-    static NvProg *sbufp_pr, *sbufu_pr, *gmem_pr, *pool_pr, *texa_pr;
+    prog_t nb_sbufp_pg = {.serial = 991017};
+    static NvProg *sbufp_pr, *sbufu_pr, *gmem_pr, *pool_pr, *texa_pr, *nb_sbufp_pr;
 
     sbufp_pr = [NvProg new]; sbufp_pr->sh[0] = vs; sbufp_pr->sh[1] = [NvShader new];
     sbufp_pr->sh[1]->stage = 1; sbufp_pr->sh[1]->fn = [lib newFunctionWithName:@"read_tex_sbuf"];
@@ -319,6 +351,16 @@ int main(void) { @autoreleasepool {
     texa_pr->sh[1]->rf.color_known = 1; texa_pr->sh[1]->rf.color_mask = 1;
     texa_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXA, .off = DMSH_C2_TEX, .n = 2, .aid = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
     serial_put(texa_pg.serial, texa_pr);
+
+    nb_sbufp_pr = [NvProg new]; nb_sbufp_pr->sh[0] = vs; nb_sbufp_pr->sh[1] = [NvShader new];
+    nb_sbufp_pr->sh[1]->stage = 1; nb_sbufp_pr->sh[1]->fn = [lib newFunctionWithName:@"read_only_sbuf"];
+    strcpy(nb_sbufp_pr->sh[1]->key, "rt-texu-nb-sbufp");
+    nb_sbufp_pr->sh[1]->ae = [nb_sbufp_pr->sh[1]->fn newArgumentEncoderWithBufferIndex:0];
+    nb_sbufp_pr->sh[1]->arg_len = nb_sbufp_pr->sh[1]->ae.encodedLength;
+    nb_sbufp_pr->sh[1]->rf.nb = 1;
+    nb_sbufp_pr->sh[1]->rf.color_known = 1; nb_sbufp_pr->sh[1]->rf.color_mask = 1;
+    nb_sbufp_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 0};
+    serial_put(nb_sbufp_pg.serial, nb_sbufp_pr);
 
     p_bind_buf ub = {.stage = 1, .index = 2, .addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
     uint64_t expected_cont = rt_texu_on() && rtc_on() ? 1u : 2u;
@@ -380,6 +422,20 @@ int main(void) { @autoreleasepool {
         uint64_t passes = replay_after_barrier(&red_pg, &texa_pg, &rt_tex, NULL, NULL, &t0, &t1);
         CHECK(passes == 2u, "Case 4b: colliding TEXA splits (2 passes)");
         check_pixels(&rt_tex, 0, 255, "Case 4b: colliding TEXA pixels exact");
+    }
+
+    // Case 4b: non-bindless SBUFP (rf.bindless == 0) disjoint vs colliding -> continues vs splits
+    {
+        p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)pool_buf, .size = 64};
+        uint64_t passes = replay_after_barrier(&red_pg, &nb_sbufp_pg, &rt_tex, NULL, &sb, NULL, NULL);
+        CHECK(passes == expected_cont, rt_texu_on() ? "Case 4c: non-bindless disjoint SBUFP continues (1 pass)" : "Case 5d: DM_NVN_RT_TEXU=0 splits non-bindless SBUFP (2 passes)");
+        check_pixels(&rt_tex, 0, 255, "Case 4c: non-bindless disjoint SBUFP pixels exact");
+    }
+    {
+        p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)pool_rt, .size = 64};
+        uint64_t passes = replay_after_barrier(&red_pg, &nb_sbufp_pg, &rt_tex, NULL, &sb, NULL, NULL);
+        CHECK(passes == 2u, "Case 4d: non-bindless overlapping SBUFP splits (2 passes)");
+        check_pixels(&rt_tex, 0, 255, "Case 4d: non-bindless overlapping SBUFP pixels exact");
     }
 
     test_direct_guards(&rt_tex, &green_tex, pool_rt, pool_buf, pool_ubo);

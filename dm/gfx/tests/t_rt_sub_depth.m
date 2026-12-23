@@ -150,7 +150,9 @@ static void stencil_state(chain *c, int dt, int dw, int df, int st, int sf, int 
 
 // Static cached synthetic shaders/programs (never freed or reallocated).
 static NvShader *s_vs_z0, *s_vs_z1, *s_fs_red, *s_fs_green, *s_fs_blue, *s_fs_read_d, *s_fs_pool_green, *s_gs_read_d;
+static NvShader *s_fs_sbufp_red, *s_fs_gmem_green;
 static NvProg *s_pr_z0_green, *s_pr_z0_blue, *s_pr_z1_red, *s_pr_z1_blue, *s_pr_read_d, *s_pr_pool_green, *s_pr_gs_read_d;
+static NvProg *s_pr_sbufp_red, *s_pr_gmem_green;
 static prog_t s_pg_z0_green   = {.serial = 892001};
 static prog_t s_pg_z0_blue    = {.serial = 892002};
 static prog_t s_pg_z1_red     = {.serial = 892003};
@@ -158,6 +160,8 @@ static prog_t s_pg_z1_blue    = {.serial = 892004};
 static prog_t s_pg_read_d     = {.serial = 892005};
 static prog_t s_pg_pool_green = {.serial = 892006};
 static prog_t s_pg_gs_read_d  = {.serial = 892007};
+static prog_t s_pg_sbufp_red  = {.serial = 892008};
+static prog_t s_pg_gmem_green = {.serial = 892009};
 
 static NvShader *make_shader(id<MTLLibrary> lib, NSString *entry, int stage) {
     NvShader *sh = [NvShader new];
@@ -181,6 +185,10 @@ static void init_programs(void) {
         "struct D { depth2d<float,access::read> source [[id(0)]]; };\n"
         "fragment float4 fs_read_d(float4 p [[position]], constant D &a [[buffer(0)]]) {\n"
         "    return float4(a.source.read(uint2(p.xy)), 1.0, 0.0, 1.0);\n"
+        "}\n"
+        "struct SB { const device uint *buf [[id(0)]]; };\n"
+        "fragment float4 fs_sbufp_red(constant SB &a [[buffer(0)]]) {\n"
+        "    return a.buf[0] ? float4(1, 0, 0, 1) : float4(0, 0, 1, 1);\n"
         "}\n" options:nil error:&error];
     if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
     s_vs_z0 = make_shader(lib, @"v_z0", 0);
@@ -202,6 +210,16 @@ static void init_programs(void) {
     s_gs_read_d->rf.nb = 1;
     s_gs_read_d->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 2, .dtt = MTLTextureType2D, .dpf = NVN_DPF_DEPTH};
 
+    s_fs_sbufp_red = make_shader(lib, @"fs_sbufp_red", 1);
+    s_fs_sbufp_red->ae = [s_fs_sbufp_red->fn newArgumentEncoderWithBufferIndex:0];
+    s_fs_sbufp_red->arg_len = s_fs_sbufp_red->ae.encodedLength;
+    s_fs_sbufp_red->rf.nb = 1;
+    s_fs_sbufp_red->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 0};
+
+    s_fs_gmem_green = make_shader(lib, @"fs_green", 1);
+    s_fs_gmem_green->rf.nb = 1;
+    s_fs_gmem_green->rf.b[0] = (nvn_rbind){.kind = NVN_RB_GMEM};
+
     s_pr_z0_green   = [NvProg new]; s_pr_z0_green->sh[0]   = s_vs_z0; s_pr_z0_green->sh[1]   = s_fs_green;      serial_put(s_pg_z0_green.serial,   s_pr_z0_green);
     s_pr_z0_blue    = [NvProg new]; s_pr_z0_blue->sh[0]    = s_vs_z0; s_pr_z0_blue->sh[1]    = s_fs_blue;       serial_put(s_pg_z0_blue.serial,    s_pr_z0_blue);
     s_pr_z1_red     = [NvProg new]; s_pr_z1_red->sh[0]     = s_vs_z1; s_pr_z1_red->sh[1]     = s_fs_red;        serial_put(s_pg_z1_red.serial,     s_pr_z1_red);
@@ -209,6 +227,8 @@ static void init_programs(void) {
     s_pr_read_d     = [NvProg new]; s_pr_read_d->sh[0]     = s_vs_z0; s_pr_read_d->sh[1]     = s_fs_read_d;     serial_put(s_pg_read_d.serial,     s_pr_read_d);
     s_pr_pool_green = [NvProg new]; s_pr_pool_green->sh[0] = s_vs_z0; s_pr_pool_green->sh[1] = s_fs_pool_green; serial_put(s_pg_pool_green.serial, s_pr_pool_green);
     s_pr_gs_read_d  = [NvProg new]; s_pr_gs_read_d->sh[0]  = s_vs_z1; s_pr_gs_read_d->sh[1]  = s_fs_red; s_pr_gs_read_d->sh[2] = s_gs_read_d; serial_put(s_pg_gs_read_d.serial, s_pr_gs_read_d);
+    s_pr_sbufp_red  = [NvProg new]; s_pr_sbufp_red->sh[0]  = s_vs_z1; s_pr_sbufp_red->sh[1]  = s_fs_sbufp_red;  serial_put(s_pg_sbufp_red.serial,  s_pr_sbufp_red);
+    s_pr_gmem_green = [NvProg new]; s_pr_gmem_green->sh[0] = s_vs_z0; s_pr_gmem_green->sh[1] = s_fs_gmem_green; serial_put(s_pg_gmem_green.serial, s_pr_gmem_green);
 }
 
 static chain make_seed(tex_t *color, tex_t *color2, tex_t *depth) {
@@ -446,6 +466,179 @@ int main(void) { @autoreleasepool {
         g_exec_next = NULL;
         g_geo_program = nil;
         CHECK(pre == 0, "case 8: stripped g_geo_program still checks S.prog stages for depth sampling hazard");
+    }
+
+    // Case 9: storage-buffer (SBUFP / SBUFU / SBUFQ) and GMEM overlap with D must be checked
+    // even when rf.bindless == 0, in both depth-preattach and depth-drop continuations.
+    {
+        size_t page = (size_t)getpagesize();
+        void *pool_d = NULL, *pool_buf = NULL, *pool_ubo = NULL;
+        if (posix_memalign(&pool_d, page, page) || posix_memalign(&pool_buf, page, page) || posix_memalign(&pool_ubo, page, page)) abort();
+        memset(pool_d, 0, page); memset(pool_buf, 0, page); memset(pool_ubo, 0, page);
+        *(uint32_t *)pool_d = 1;
+        *(uint32_t *)pool_buf = 1;
+        mtl_pool_add(pool_d, page);
+        mtl_pool_add(pool_buf, page);
+        mtl_pool_add(pool_ubo, page);
+
+        tex_t dm = make_tex(892104, NVN_FORMAT_DEPTH32F_STENCIL8);
+        dm.mem = pool_d;
+        p_set_rt rt_cdm = {.n = 1, .depth = &dm}; rt_cdm.color[0] = &c;
+        chain seed_dm = make_seed(&c, NULL, &dm);
+
+        // 9a: Direct rt_depth_preattach_try matrix (disjoint vs overlapping x bindless 0/1) + SBUFU/SBUFQ/GMEM.
+        chain tail = {0};
+        emit(&tail, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
+        program(&tail, &s_pg_z0_green, 3);
+        triangle(&tail);
+        emit(&tail, OP_END, NULL, 0);
+
+        prog_t test_pg = {.serial = 892010};
+        static NvProg *test_pr;
+        static NvShader *test_fs;
+        test_pr = [NvProg new];
+        test_fs = [NvShader new];
+        test_fs->stage = 1;
+        test_fs->rf.color_known = 1; test_fs->rf.color_mask = 1;
+        test_pr->sh[0] = s_vs_z1;
+        test_pr->sh[1] = test_fs;
+        serial_put(test_pg.serial, test_pr);
+
+        int expect_allow = rt_sub_depth_on() && rtc_on() ? 1 : 0;
+        for (int bindless = 0; bindless < 2; bindless++) {
+            for (int overlap = 0; overlap < 2; overlap++) {
+                state_reset();
+                memset(&R, 0, sizeof R);
+                R.rt = rt_c; R.has_rt = 1;
+                S.prog = &test_pg;
+                S.bst[0] = S.bst[1] = &test_pg;
+                memset(&test_fs->rf, 0, sizeof test_fs->rf);
+                test_fs->rf.color_known = 1; test_fs->rf.color_mask = 1;
+                test_fs->rf.bindless = (uint8_t)bindless;
+                test_fs->rf.nb = 1;
+                test_fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
+                S.ssbo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf), .size = 64};
+                g_exec_next = tail.p;
+                p_set_rt out_super = {0};
+                int pre = rt_depth_preattach_try(&out_super);
+                g_exec_next = NULL;
+                CHECK(pre == (overlap ? 0 : expect_allow),
+                      overlap ? (bindless ? "case 9a: overlapping bindless SBUFP refuses preattach"
+                                          : "case 9a: overlapping non-bindless SBUFP refuses preattach")
+                              : (bindless ? "case 9a: disjoint bindless SBUFP allows preattach"
+                                          : "case 9a: disjoint non-bindless SBUFP allows preattach"));
+            }
+        }
+        // Non-bindless SBUFU and SBUFQ: disjoint allows, overlapping refuses.
+        for (int kind_i = 0; kind_i < 2; kind_i++) {
+            for (int overlap = 0; overlap < 2; overlap++) {
+                state_reset();
+                memset(&R, 0, sizeof R);
+                R.rt = rt_c; R.has_rt = 1;
+                S.prog = &test_pg;
+                S.bst[0] = S.bst[1] = &test_pg;
+                memset(&test_fs->rf, 0, sizeof test_fs->rf);
+                test_fs->rf.color_known = 1; test_fs->rf.color_mask = 1;
+                test_fs->rf.nb = 1;
+                uint64_t addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf);
+                if (kind_i == 0) {
+                    test_fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .reg = 2, .off = 0};
+                    S.ubo[1][2] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
+                    memcpy(pool_ubo, &addr, 8);
+                } else {
+                    test_fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0};
+                    memcpy(S.push[0], &addr, 8);
+                }
+                g_exec_next = tail.p;
+                p_set_rt out_super = {0};
+                int pre = rt_depth_preattach_try(&out_super);
+                g_exec_next = NULL;
+                CHECK(pre == (overlap ? 0 : expect_allow),
+                      overlap ? (kind_i == 0 ? "case 9a: overlapping non-bindless SBUFU refuses preattach"
+                                             : "case 9a: overlapping non-bindless SBUFQ refuses preattach")
+                              : (kind_i == 0 ? "case 9a: disjoint non-bindless SBUFU allows preattach"
+                                             : "case 9a: disjoint non-bindless SBUFQ allows preattach"));
+            }
+        }
+        // Non-bindless GMEM on either the opening [C] draw or upcoming [C, D] draw refuses preattach upfront.
+        {
+            state_reset();
+            memset(&R, 0, sizeof R);
+            R.rt = rt_c; R.has_rt = 1;
+            S.prog = &s_pg_gmem_green;
+            S.bst[0] = S.bst[1] = &s_pg_gmem_green;
+            g_exec_next = tail.p;
+            p_set_rt out_super = {0};
+            int pre = rt_depth_preattach_try(&out_super);
+            g_exec_next = NULL;
+            CHECK(pre == 0, "case 9a: non-bindless GMEM on opening draw refuses preattach");
+
+            chain tail_gmem = {0};
+            emit(&tail_gmem, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
+            program(&tail_gmem, &s_pg_gmem_green, 3);
+            triangle(&tail_gmem);
+            emit(&tail_gmem, OP_END, NULL, 0);
+            state_reset();
+            memset(&R, 0, sizeof R);
+            R.rt = rt_c; R.has_rt = 1;
+            S.prog = &s_pg_z1_red;
+            S.bst[0] = S.bst[1] = &s_pg_z1_red;
+            g_exec_next = tail_gmem.p;
+            pre = rt_depth_preattach_try(&out_super);
+            g_exec_next = NULL;
+            CHECK(pre == 0, "case 9a: non-bindless GMEM on upcoming [C, D] draw refuses preattach upfront");
+        }
+
+        // 9b: Real replay [C] -> [C, D] with non-bindless SBUFP: disjoint merges, overlapping splits.
+        for (int overlap = 0; overlap < 2; overlap++) {
+            p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf), .size = 64};
+            chain ch = {0};
+            emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
+            depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
+            set_scissor(&ch, 0, 0, 8, 8);
+            emit(&ch, OP_BIND_SSBO, &sb, sizeof sb);
+            program(&ch, &s_pg_sbufp_red, 3);
+            triangle(&ch);
+            emit(&ch, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
+            depth_state(&ch, 1, 0, NVN_DEPTH_FUNC_LESS);
+            set_scissor(&ch, 0, 0, 4, 8);
+            program(&ch, &s_pg_z0_green, 3);
+            triangle(&ch);
+            uint64_t passes = seeded_replay(&seed_dm, &ch);
+            uint64_t want = (!overlap && rt_sub_depth_on() && rtc_on()) ? 1u : 2u;
+            CHECK(passes == want, overlap ? "case 9b: [C] with overlapping non-bindless SBUFP -> [C, D] refuses preattach"
+                                          : "case 9b: [C] with disjoint non-bindless SBUFP -> [C, D] merges when enabled");
+            check_color_halves(&c, 0, 255, 0, 255, 0, 0, "case 9b: color exact after [C] -> [C, D] SBUFP replay");
+            check_depth_halves(&dm, 0.5f, 0.5f, "case 9b: depth preserved after [C] -> [C, D] SBUFP replay");
+        }
+
+        // 9c: Real replay [C, D] -> [C] depth-drop with non-bindless SBUFP: disjoint merges, overlapping splits.
+        for (int overlap = 0; overlap < 2; overlap++) {
+            p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf), .size = 64};
+            chain ch = {0};
+            emit(&ch, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
+            depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
+            set_scissor(&ch, 0, 0, 4, 8);
+            program(&ch, &s_pg_z0_green, 3);
+            triangle(&ch);
+            emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
+            depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
+            set_scissor(&ch, 4, 0, 4, 8);
+            emit(&ch, OP_BIND_SSBO, &sb, sizeof sb);
+            program(&ch, &s_pg_sbufp_red, 3);
+            triangle(&ch);
+            uint64_t passes = seeded_replay(&seed_dm, &ch);
+            uint64_t want = (!overlap && rt_sub_depth_on() && rtc_on()) ? 1u : 2u;
+            CHECK(passes == want, overlap ? "case 9c: [C, D] -> [C] with overlapping non-bindless SBUFP splits"
+                                          : "case 9c: [C, D] -> [C] with disjoint non-bindless SBUFP merges when enabled");
+            check_color_halves(&c, 0, 255, 0, 255, 0, 0, "case 9c: color exact after [C, D] -> [C] SBUFP replay");
+            check_depth_halves(&dm, 0.25f, 0.5f, "case 9c: depth preserved after [C, D] -> [C] SBUFP replay");
+        }
+
+        mtl_tex_release(&dm);
+        mtl_pool_del(pool_d); free(pool_d);
+        mtl_pool_del(pool_buf); free(pool_buf);
+        mtl_pool_del(pool_ubo); free(pool_ubo);
     }
 
     mtl_tex_release(&c);

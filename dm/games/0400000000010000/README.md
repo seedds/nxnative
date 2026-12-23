@@ -23,6 +23,10 @@ Both runs exited cleanly with no `[RED]` lines. The logs showed occasional hitch
 
 Later kingdoms, the packaged Mac app and iOS remain untested.
 
+## Found on this game
+
+- **Resolved: crash opening the Action Guide before travelling to the Sand Kingdom ([issue #4365](https://github.com/seedds/nxnative/issues/4365)).** `main+0x8cbe90` calls Switch 2 SDK's `nn::web::ShowOfflineHtmlPageGen0` (same ABI and SDK body as `ShowOfflineHtmlPage`, targeting Switch 1 offline web applet ID `0x01000017`), which was not hooked and crashed in `nn::applet::StartLibraryAppletImmediately`. Fixed generally in [System applets opened by `Show…` calls](../../../docs/reference/services.md#system-applets-opened-by-show-calls) (`hle_web.c`). Verified with `t_web_stack` and a Mac host build; live confirmation on a pre-Sand Kingdom save remains pending.
+
 ## iPad community report
 
 [Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

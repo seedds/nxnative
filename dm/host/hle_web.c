@@ -205,12 +205,20 @@ HLE_FORCE("_ZN2nn3web17OfflineWebSession11RequestExitEv", "close the offline HTM
 HLE_FORCE("_ZN2nn3web17OfflineWebSession11WaitForExitEPNS0_26OfflineHtmlPageReturnValueE", "wait for the offline HTML page's end: its exit reason and last URL", Result, h_webs_Wait, void *s, void *rv) {
     (void)s; web_wait_end(); web_return(rv); return RES_OK; }
 
-// The page as an applet the calling thread waits for (Octopath Traveler 0 imports it): shown at once; without the page the cut of before (fails)
-HLE_FORCE("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE", "offline HTML page in the host's web view, waited for (fails without the page)",
-          Result, h_web_Offline, void *rv, const uint8_t *arg) {
+// The page as an applet the calling thread waits for (Octopath Traveler 0 imports ShowOfflineHtmlPage; Switch 2 SDK 20+ also exports ShowOfflineHtmlPageGen0 with the same ABI and
+// internal body, differing only in AppletId 0x01000017 vs 0x01000032, imported by Super Mario Odyssey Switch 2): shown at once; without the page the cut of before (fails)
+static Result web_show_offline(void *rv, const uint8_t *arg, const char *name) {
     web_start(arg, 1);
     pthread_mutex_lock(&g_web_mu); int real = g_web_real; pthread_mutex_unlock(&g_web_mu);
-    if (!real) { web_return(NULL); LOG("web::ShowOfflineHtmlPage: no page shown (cut)"); return RES_FAIL; }
+    if (!real) { web_return(NULL); LOG("web::%s: no page shown (cut)", name); return RES_FAIL; }
     web_wait_end(); web_return(rv);
     return RES_OK;
+}
+HLE_FORCE("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE", "offline HTML page in the host's web view, waited for (fails without the page)",
+          Result, h_web_Offline, void *rv, const uint8_t *arg) {
+    return web_show_offline(rv, arg, "ShowOfflineHtmlPage");
+}
+HLE_FORCE("_ZN2nn3web23ShowOfflineHtmlPageGen0EPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE", "Switch 1 / Gen0 offline HTML page in the host's web view, waited for (fails without the page)",
+          Result, h_web_OfflineGen0, void *rv, const uint8_t *arg) {
+    return web_show_offline(rv, arg, "ShowOfflineHtmlPageGen0");
 }

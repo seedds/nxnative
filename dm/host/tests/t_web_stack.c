@@ -84,9 +84,20 @@ int main(void) {
     assert(!pthread_join(thread, NULL));
     assert(on_host && !held && signals == 1 && closes == 3);
     assert(*(uint64_t *)result == 4 && result[8] == 0 && *(uint64_t *)(result + 0x1008) == 0);
+    // Switch 2 SDK Gen0 entry uses the same guarded host-stack path and return-value layout.
+    atomic_store(&opened, 0); on_host = 0;
+    end_reason = 3; end_url = "http://localhost/gen0";
+    assert(!pthread_create(&thread, NULL, end_page, NULL));
+    assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_OfflineGen0.fn) == RES_OK);
+    assert(!pthread_join(thread, NULL));
+    assert(on_host && !held && signals == 1 && closes == 4);
+    assert(*(uint64_t *)result == 3 && !strcmp((char *)result + 8, "http://localhost/gen0"));
+    assert(*(uint64_t *)(result + 0x1008) == strlen("http://localhost/gen0") + 1);
     // Missing pages keep the established failure result, including on a small guest stack.
     assert(!unlink(file));
     assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_Offline.fn) == RES_FAIL);
+    assert(!g_web_state && !held);
+    assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_OfflineGen0.fn) == RES_FAIL);
     assert(!g_web_state && !held);
     assert(binds == 1);   // Only the asynchronous session needs an SDK exit event.
     assert(!rmdir(root) && !munmap(m, page * 2));

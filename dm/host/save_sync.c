@@ -1224,6 +1224,13 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
     return SS_LOCK_OK;
 }
 
+void save_store_release_all(void) {
+    pthread_mutex_lock(&g_store_lock_mu);
+    for (size_t i = 0; i < g_store_lock_n; i++) store_lock_drop(g_store_locks[i].fd);
+    g_store_lock_n = 0;
+    pthread_mutex_unlock(&g_store_lock_mu);
+}
+
 int save_store_acquire(const char *base) { return store_lock_acquire_impl(base, 1, NULL); }
 
 int save_store_acquire_temp(const char *base, uint64_t *token_out) {

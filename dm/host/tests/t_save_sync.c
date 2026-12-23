@@ -1217,13 +1217,14 @@ int main(int argc, char **argv) {
             CHECK(WIFEXITED(stb3) && WEXITSTATUS(stb3) == 0, "lock: process B acquires LA after SIGKILL and sees committed A");
         }
 
-        // O_CLOEXEC: execve (e.g. oe::ExecuteProgram / relaunch) releases the previous process's lock fd
+        // A hand-over by execve (oe::ExecuteProgram, hle_oe.c prog_exec) releases the store first, so the next program mounts at once
         {
             fflush(stdout); fflush(stderr);
             pid_t px = fork();
             if (!px) {
                 setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
                 if (h_fs_MountSave("save", uid1) != RES_OK) _exit(10);
+                save_store_release_all();
                 execl(argv[0], argv[0], "--check-lock", LA, (char *)NULL);
                 _exit(11);
             }
@@ -1231,7 +1232,7 @@ int main(int argc, char **argv) {
             pid_t wp;
             do { wp = waitpid(px, &stx, 0); } while (wp < 0 && errno == EINTR);
             CHECK(wp == px && WIFEXITED(stx) && WEXITSTATUS(stx) == 0,
-                  "lock: O_CLOEXEC releases store lock across execve so relaunched host can mount (wp=%d px=%d st=0x%x exited=%d code=%d sig=%d)",
+                  "lock: the program started by execve mounts the save its predecessor released (wp=%d px=%d st=0x%x exited=%d code=%d sig=%d)",
                   (int)wp, (int)px, (unsigned)stx, WIFEXITED(stx), WIFEXITED(stx) ? WEXITSTATUS(stx) : -1, WIFSIGNALED(stx) ? WTERMSIG(stx) : 0);
         }
 

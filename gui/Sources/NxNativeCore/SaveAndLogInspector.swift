@@ -3,12 +3,15 @@ import Foundation
 
 public enum SaveBackupError: LocalizedError, Equatable, Sendable {
     case destinationInsideSave(destination: URL, source: URL)
+    case linkedSaveSource(source: URL)
     case saveChangedDuringBackup
 
     public var errorDescription: String? {
         switch self {
         case .destinationInsideSave(_, let source):
             return "Backup destination cannot be inside save directory \"\(source.lastPathComponent)\"."
+        case .linkedSaveSource(let source):
+            return "Cannot back up symbolic link \"\(source.lastPathComponent)\". Point DM_SAVE at the real save folder and remove symbolic links inside save data."
         case .saveChangedDuringBackup:
             return "Save data changed while the backup was being copied. Wait for the game to finish saving and try again."
         }
@@ -391,6 +394,63 @@ public enum SaveAndLogInspector {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
 
+    private static func isSymbolicLink(_ mode: mode_t) -> Bool {
+        (mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func isDirectory(_ mode: mode_t) -> Bool {
+        (mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func firstSymbolicLink(in directory: URL, reportingUnder sourceDirectory: URL) throws -> URL? {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        if fd < 0 {
+            if errno == ELOOP { return sourceDirectory }
+            if errno == ENOENT { return nil }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard let dir = fdopendir(fd) else {
+            let err = errno
+            close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        defer { closedir(dir) }
+
+        while true {
+            errno = 0
+            guard let entry = readdir(dir) else {
+                if errno != 0 {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                break
+            }
+            let nameLen = Int(entry.pointee.d_namlen)
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) {
+                    FileManager.default.string(withFileSystemRepresentation: $0, length: nameLen)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            let child = directory.appendingPathComponent(name, isDirectory: false)
+            var st = stat()
+            guard lstat(child.path, &st) == 0 else {
+                if errno == ENOENT { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if isSymbolicLink(st.st_mode) {
+                return sourceDirectory.appendingPathComponent(name, isDirectory: false)
+            }
+            if isDirectory(st.st_mode) {
+                let childDir = directory.appendingPathComponent(name, isDirectory: true)
+                let reportedDir = sourceDirectory.appendingPathComponent(name, isDirectory: true)
+                if let nested = try firstSymbolicLink(in: childDir, reportingUnder: reportedDir) {
+                    return nested
+                }
+            }
+        }
+        return nil
+    }
+
     private static func createUniqueBackupDirectory(in destinationFolder: URL, baseName: String) throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: destinationFolder, withIntermediateDirectories: true)
@@ -437,6 +497,16 @@ public enum SaveAndLogInspector {
 
         let itemsToCopy = committedSaveItems(for: saveURL)
         let before = try itemsToCopy.map { try pathIdentity(at: $0) }
+        for (item, identity) in zip(itemsToCopy, before) {
+            guard let identity else { continue }
+            if isSymbolicLink(identity.mode) {
+                throw SaveBackupError.linkedSaveSource(source: item)
+            }
+            if isDirectory(identity.mode),
+               let linkedChild = try firstSymbolicLink(in: item, reportingUnder: item) {
+                throw SaveBackupError.linkedSaveSource(source: linkedChild)
+            }
+        }
 
         let effectiveStamp: String
         if let stamp {
@@ -459,6 +529,17 @@ public enum SaveAndLogInspector {
             let after = try itemsToCopy.map { try pathIdentity(at: $0) }
             guard before == after else {
                 throw SaveBackupError.saveChangedDuringBackup
+            }
+            for (item, identity) in zip(itemsToCopy, before) where identity != nil {
+                let dest = backupRoot.appendingPathComponent(item.lastPathComponent)
+                guard let copiedIdentity = try pathIdentity(at: dest) else { continue }
+                if isSymbolicLink(copiedIdentity.mode) {
+                    throw SaveBackupError.linkedSaveSource(source: item)
+                }
+                if isDirectory(copiedIdentity.mode),
+                   let linkedChild = try firstSymbolicLink(in: dest, reportingUnder: item) {
+                    throw SaveBackupError.linkedSaveSource(source: linkedChild)
+                }
             }
             return backupRoot
         } catch {

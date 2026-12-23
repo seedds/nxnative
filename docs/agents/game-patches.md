@@ -56,7 +56,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 48 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 83 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 48 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 84 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -135,6 +135,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [STAR OCEAN First Departure R](#star-ocean-first-departure-r) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
 | [Super Mario Bros. 35](#super-mario-bros-35) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
+| [Super Mario Odyssey (0400000000010000)](#super-mario-odyssey-0400000000010000) | 0 | 0 | 2 | 0 | 0 | `game` | `structural` |
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
@@ -898,6 +899,14 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, runtime, at goal, checked: Switch 1.0.2 practice initializer and picker on Mac, with both function matches required on other builds: Offline Course Practice. The game's practice manager checks for a network connection, and its picker reads unlock flags that require battle progress
 
 - **function-matched** (`fingerprint`, `main` of builds without CUTS): Offline Course Practice: 2 functions, 2 cuts
+
+### Super Mario Odyssey (0400000000010000)
+
+[Super Mario Odyssey (0400000000010000)](../../dm/games/0400000000010000/README.md), `0400000000010000`, [patches.py](../../dm/games/0400000000010000/patches.py).
+
+- **`game`**, race, at goal, checked: 1.4.1 Switch 2 main (dfc5bb2d13bddab1): disassembled HakoniwaStateDemoOpening::exeStart, HakoniwaSequence::initSystem, AsyncFunctorThread::start/isDone, and StationedResourceHeap/al::ResourceSystem; structural locator and rewrite verified offline with zero false positives across 40 unrelated mains: serialize InitSystem before opening scene initialization. On a fresh save, HakoniwaStateDemoOpening starts InitializeThread and InitSystem together (both priority 47, core 0); on the host they run in parallel and race unlocked StationedResourceHeap and al::ResourceSystem tables. Deferring createSceneAsync until InitSystem completes matches HakoniwaStateBootLoadData without a host per-core lock
+
+- **anchored stub** (`structural`, `main` of builds without STUBS): serialize InitSystem before opening scene initialization: HakoniwaStateDemoOpening::exeStart (StartOpeningDemo + InitSystem + Sequence=ProductSequence), on the reviewed builds `+0x1c`, `+0x90` in it
 
 ### Super Smash Bros. Ultimate
 

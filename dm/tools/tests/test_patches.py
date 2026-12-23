@@ -5339,6 +5339,193 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_smo_opening_init_order_locator(self):
+        import importlib.util
+        import types
+        import nso_asm
+        from nso_match import MatchError, validate_stub
+
+        spec = importlib.util.spec_from_file_location(
+            'smo_s2_patches',
+            str(REPO / 'dm/games/0400000000010000/patches.py'),
+        )
+        assert spec is not None and spec.loader is not None
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        rules = m.MATCH_STUBS['main']
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        validate_stub(rule)
+        locate, stub = rule['locate'], rule['stub']
+
+        def adrp_add(rd, pc, target):
+            return [nso_asm.ADRP(rd, pc, target), nso_asm.ADDI(rd, rd, target & 0xfff)]
+
+        def build(
+            *,
+            this_reg=19,
+            seq_off=0x18,
+            init_thr_off=0x68,
+            done_off=0x1f8,
+            thr_done_off=0x18,
+            drop_init_str=False,
+            drop_done_store=False,
+            bad_is_done=False,
+            drop_start_after_create=False,
+            drop_scene_store=False,
+        ):
+            scene_off = seq_off + 8
+            is_first_fn = 0x800
+            create_scene_fn = 0x810
+            ge_step_fn = 0x820
+            demo_ctor_fn = 0x900
+            seq_init_fn = 0xa00
+            init_sys_fn = 0xb00
+            start_fn = 0xc00
+            is_done_fn = 0xc24
+            exe_start_fn = 0xd00
+
+            str_demo = 0x5100
+            str_init = 0x5120
+            str_seq = 0x5140
+            got_slot = 0x7080
+
+            demo_w = adrp_add(1, demo_ctor_fn, str_demo) + [0xd65f03c0]
+            seq_init_w = (
+                adrp_add(10, seq_init_fn, str_init)
+                + [
+                    nso_asm.ADRP(9, seq_init_fn + 8, got_slot),
+                    nso_asm.LDRX(9, 9, (got_slot & 0xfff) // 8),
+                    nso_asm.BL(seq_init_fn + 16, demo_ctor_fn),
+                    0xd65f03c0,
+                ]
+            )
+            init_sys_w = [
+                0x39400008 | (done_off << 10),        # ldrb w8, [x0, #done_off]
+                0x34000048,                           # cbz w8, +8 (init_sys_fn + 12)
+                0xd65f03c0,                           # ret
+                0x52800028,                           # mov w8, #1
+                (0xd503201f if drop_done_store else (0x39000268 | (done_off << 10))),
+                0xd65f03c0,
+            ]
+            start_w = [
+                0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
+                0xd63f0100,                           # blr x8
+                0x3900027f | (thr_done_off << 10),    # strb wzr, [x19, #thr_done_off]
+                0xd503201f, 0xd503201f,
+                0xd65f03c0,
+            ]
+            is_done_w = [
+                0x39400000 | (((thr_done_off + 1) if bad_is_done else thr_done_off) << 10),
+                0xd65f03c0,
+            ]
+
+            exe_w = [
+                nso_asm.MOVX(this_reg, 0),
+                nso_asm.BL(exe_start_fn + 4, is_first_fn),
+                0,  # +8: tbz w0, #0, check_60f
+                0xd503201f,  # +12: body
+                (0xd503201f if drop_scene_store else nso_asm.STRX(20, this_reg, scene_off // 8)),
+                0xa9400408 | (((seq_off // 8) & 0x7f) << 15) | (this_reg << 5),  # ldp x8, x1, [xThis, #seq_off]
+            ]
+            exe_w.extend(adrp_add(5, exe_start_fn + len(exe_w) * 4, str_seq))
+            create_i = len(exe_w)
+            exe_w.append(nso_asm.BL(exe_start_fn + create_i * 4, create_scene_fn))
+            exe_w.append(nso_asm.LDRX(0, this_reg, init_thr_off // 8))
+            start_call_i = len(exe_w)
+            exe_w.append(0xd503201f if drop_start_after_create else nso_asm.BL(exe_start_fn + start_call_i * 4, start_fn))
+            exe_w.append(0xd503201f)
+            check_60f_i = len(exe_w)
+            exe_w.extend([
+                0x52800781,  # mov w1, #0x3c
+                nso_asm.BL(exe_start_fn + (check_60f_i + 1) * 4, ge_step_fn),
+                0,           # tbz w0, #0, epilogue
+                0xd503201f,
+            ])
+            epilogue_i = len(exe_w)
+            exe_w.extend([0xd503201f, 0xd65f0fff])  # retab
+
+            exe_w[2] = 0x36000000 | (((check_60f_i - 2) & 0x3fff) << 5)
+            exe_w[check_60f_i + 2] = 0x36000000 | (((epilogue_i - (check_60f_i + 2)) & 0x3fff) << 5)
+
+            cw = [
+                (is_first_fn, [0xd65f03c0]),
+                (create_scene_fn, [0xd65f03c0]),
+                (ge_step_fn, [0xd65f03c0]),
+                (demo_ctor_fn, demo_w),
+                (seq_init_fn, seq_init_w),
+                (init_sys_fn, init_sys_w),
+                (start_fn, start_w),
+                (is_done_fn, is_done_w),
+                (exe_start_fn, exe_w),
+            ]
+            funcs = {addr: addr + len(ws) * 4 for addr, ws in cw}
+            ro = [
+                (str_demo, b'StartOpeningDemo\x00'),
+                (str_seq, b'Sequence=ProductSequence\x00'),
+            ]
+            if not drop_init_str:
+                ro.append((str_init, b'InitSystem\x00'))
+            mod = _synth_module(
+                funcs=funcs, code_writes=cw, ro_writes=ro,
+                relas=[(got_slot, init_sys_fn)], text_end=0x2000, img_size=0x8000,
+            )
+            return mod, exe_start_fn, init_sys_fn, start_fn, is_done_fn, start_call_i * 4
+
+        # Positive 1: canonical offsets/registers + stub emission check.
+        mod1, exe1, init1, start1, is_done1, sc1 = build()
+        got_fn, found1, others1 = locate(mod1)
+        self.assertEqual(got_fn, exe1)
+        self.assertEqual(others1, {
+            'InitSystem functor': init1,
+            'AsyncFunctorThread::start': start1,
+            'AsyncFunctorThread::isDone': is_done1,
+        })
+        self.assertEqual(
+            (found1['this_reg'], found1['seq_off'], found1['scene_off'], found1['init_thr_off'], found1['done_off'], found1['thr_done_off']),
+            (19, 0x18, 0x20, 0x68, 0x1f8, 0x18),
+        )
+
+        # Positive 2: shifted register and struct offsets + verify emitted stub instructions.
+        mod2, exe2, _, start2, is_done2, sc2 = build(this_reg=22, seq_off=0x28, init_thr_off=0x78, done_off=0x210, thr_done_off=0x20)
+        got_fn2, found2, others2 = locate(mod2)
+        self.assertEqual(got_fn2, exe2)
+        self.assertEqual(
+            (found2['this_reg'], found2['seq_off'], found2['scene_off'], found2['init_thr_off'], found2['done_off'], found2['thr_done_off']),
+            (22, 0x28, 0x30, 0x78, 0x210, 0x20),
+        )
+        emitted, puts = [], []
+        area = [0x10000]
+        def emit(w):
+            emitted.append(w)
+            area[0] += 4
+        ctx = types.SimpleNamespace(
+            here=lambda: area[0], emit=emit, base=got_fn2, others=others2, found=found2,
+            site=lambda a, orig: None, put=lambda a, ws, why: puts.append((a, ws)),
+        )
+        stub(ctx)
+        self.assertEqual(len(puts), 2)
+        self.assertEqual(puts[0][0], got_fn2 + found2['tbz_delta'])
+        self.assertEqual(puts[1], (got_fn2 + sc2, [nso_asm.NOP]))
+        self.assertEqual(len(emitted), 17)
+        self.assertEqual(emitted[1], nso_asm.LDRX(8, 22, 0x28 // 8))
+        self.assertEqual(emitted[2], 0x39400000 | (0x210 << 10) | (8 << 5) | 8)
+        self.assertEqual(emitted[6], nso_asm.BL(0x10018, start2))
+        self.assertEqual(emitted[12], nso_asm.BL(0x10030, is_done2))
+        self.assertEqual(emitted[15], 0xd5033bbf)  # dmb ish
+
+        # Fail-closed cases.
+        for label, bad_mod in (
+            ('missing_init_str', build(drop_init_str=True)[0]),
+            ('missing_done_store', build(drop_done_store=True)[0]),
+            ('mismatched_is_done', build(bad_is_done=True)[0]),
+            ('missing_start_call', build(drop_start_after_create=True)[0]),
+            ('missing_scene_store', build(drop_scene_store=True)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

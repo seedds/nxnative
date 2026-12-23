@@ -1477,6 +1477,13 @@ t_yaz0_asan: t_yaz0.c ../tools/yaz0.c
 yaz0-asan: t_yaz0_asan
 	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./t_yaz0_asan
 
+# HLE NVN hot-path stress & correctness (concurrent recording, FlushMappedRange span cache, pure-leaf dispatch)
+t_hle_rec_stress: $(OBJ_DIR)/t/t_hle_rec_stress.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_hle_rec_stress
+check_t_hle_rec_stress: t_hle_rec_stress
+	MTL_DEBUG_LAYER=1 ./t_hle_rec_stress
+
 .PHONY: clean
 clean:
 	rm -rf build

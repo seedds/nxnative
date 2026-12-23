@@ -63,9 +63,43 @@ int main(void) { @autoreleasepool {
         if (i & 1) pend_add(a, n, 1 + (int)(r >> 60) % 3); else mixed &= last_right(a, n) && since_right(a, a + n, (int)((r >> 40) % (g_npend + 1))); }
     CHECK(mixed && !g_pend_over, "20,000 mixed writes and lookups match a scan of every entry");
 
+    // DOOM Eternal shape: 5,163 repeated inline updates at one 16-byte range, plus 16-page and 64-page disjoint/overlapping queries
+    // (both outside and inside the submission bounding box, exercising both the bounding-box fast exit and PEND_LAST_SPAN chain walk)
+    pend_reset();
+    CHECK(pend_last(0x79a7b7f000ull, 0x10000) == -1 && pend_last(0x79a7b7f000ull, 0) == -1 && pend_last(0, 0) == -1, "empty submission returns -1 for wide and zero-length queries");
+    const uint64_t doom = 0x79a7b7f000ull;
+    for (int i = 0; i < 5163; i++) pend_add(doom, 16, 1);
+    int doom_ok = last_right(doom - 0x20000, 0x10000) && last_right(doom + 0x10000, 0x10000)
+        && last_right(doom - 0x50000, 0x40000) && last_right(doom + 0x1000, 0x40000)
+        && last_right(doom - 0x10000, 0x10000) && last_right(doom + 16, 0x10000)
+        && last_right(doom - 0xffff, 0x10000) && last_right(doom + 15, 0x10000)
+        && last_right(doom - 0x3fff0, 0x40000) && last_right(doom - 0x3ffff, 0x40000)
+        && last_right(doom - 0x40000, 0x40000) && last_right(doom, 0) && last_right(doom + 8, 0)
+        && last_right(doom + 16, 0) && last_right(doom - 1, 0) && last_right(0, 0)
+        && pend_last(doom + 8, 0) == 5162 && pend_last(doom, 0) == -1 && pend_last(doom + 16, 0) == -1;
+    // Widen bounding box with far-apart multi-level writes so middle 16-page/64-page queries walk hash chains (not bounding-box exit)
+    const uint64_t far_lo = 0x7900000000ull, far_hi = 0x7a00000000ull;
+    pend_add(far_lo, 0x20000, 2);       // lv=1 wide write
+    pend_add(far_hi, 0x200000, 3);      // lv=2 wider write
+    const uint64_t mid = 0x7950000000ull;
+    pend_add(mid + 0x18000, 64, 1);     // small lv=0 write in middle
+    pend_add(mid + 0x60000, 0x12000, 2); // lv=1 write in middle
+    uint64_t spans[] = {0, 1, 16, 0x1000, 0x8000, 0x10000, 0x11000, 0x3ffff, 0x40000, 0x41000, 0x100000};
+    for (size_t si = 0; si < sizeof spans / sizeof *spans; si++) {
+        uint64_t n = spans[si];
+        doom_ok &= last_right(mid - 0x80000, n) && last_right(mid, n) && last_right(mid + 0x10000, n)
+            && last_right(mid + 0x18000, n) && last_right(mid + 0x18008, n) && last_right(mid + 0x18040, n)
+            && last_right(mid + 0x58000, n) && last_right(mid + 0x60000, n) && last_right(mid + 0x72000, n)
+            && last_right(doom - 0x8000, n) && last_right(doom, n) && last_right(doom + 16, n)
+            && last_right(far_lo - 0x1000, n) && last_right(far_hi + 0x1ff000, n);
+    }
+    // Wraparound query (a + n < a) falls back safely and matches brute-force linear scan
+    doom_ok &= last_right(UINT64_MAX - 0x1000, 0x2000) && last_right(far_hi + 0x1000, UINT64_MAX - far_hi + far_lo + 0x100);
+    CHECK(doom_ok && !g_pend_over && (g_pend_lv & 7u) == 7u, "5,163 repeated updates + multi-level wide/boundary/zero/wrap queries match linear scan");
+
     // A write past the end of the address space cannot be indexed: the submission counts as a write anywhere
     pend_reset();
-    CHECK(pend_add(UINT64_MAX - 0x100, 0x200, 2) == -1 && g_pend_over && pend_last(0x1000, 4) == -2, "a write that wraps counts as a write anywhere");
+    CHECK(pend_add(UINT64_MAX - 0x100, 0x200, 2) == -1 && g_pend_over && pend_last(0x1000, 4) == -2 && pend_last(0x1000, 0) == -2, "a write that wraps counts as a write anywhere");
 
     // The next submission starts empty and keeps its storage; generation rollover clears the chains
     int cap = g_pend_cap; pend_reset();

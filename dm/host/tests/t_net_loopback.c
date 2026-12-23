@@ -46,10 +46,10 @@ static void ssl_lifecycle(void) {
 int main(void) {
     ssl_lifecycle();
     uint8_t a[16], b[16], from[16]; char data[64] = {0}; unsigned n;
-    int event = h_sk_EventFd(0, 6); assert(event == 0);
-    int self = bound(0, a); assert(self == 1); unsigned port = port_of(a); address(a, 0x7f000001, port);
+    int event = h_sk_EventFd(0, 6); assert(event == DM_LOCAL_FD_BASE);
+    int self = bound(0, a); assert(self == DM_LOCAL_FD_BASE + 1); unsigned port = port_of(a); address(a, 0x7f000001, port);
     // RakNet's offline startup: two UDP descriptors, ANY/loopback bind, four bytes sent to the sender itself.
-    int other = bound(0x7f000001, b); assert(other == 2);
+    int other = bound(0x7f000001, b); assert(other == DM_LOCAL_FD_BASE + 2);
     assert(dm_sk_sendto(self, "test", 4, 0, a, 16) == 4);
     n = sizeof from; assert(h_sk_RecvFrom(self, data, sizeof data, SK_MSG_DONTWAIT, from, &n) == 4 && !memcmp(data, "test", 4));
     assert(n == 16 && from[4] == 127 && port_of(from) == port);
@@ -86,8 +86,8 @@ int main(void) {
     uint8_t unspec[16] = {0}; assert(h_nsk_Connect(other, unspec, 16) == 0);
     assert(h_sk_Poll(&poll, 1, 1000) == 1 && poll.revents == SK_POLLIN); pthread_join(thread, NULL);
     assert(h_sk_EventFdWrite(event, 1) == 0);
-    uint64_t rs[16] = {0}; rs[0] = (1ull << event) | (1ull << other); int64_t zero[2] = {0, 0};
-    assert(h_sk_Select(other + 1, rs, NULL, NULL, zero) == 2 && rs[0] == ((1ull << event) | (1ull << other)));
+    uint64_t rs[16] = {0}; rs[event >> 6] |= 1ull << (event & 63); rs[other >> 6] |= 1ull << (other & 63); int64_t zero[2] = {0, 0};
+    assert(h_sk_Select(other + 1, rs, NULL, NULL, zero) == 2 && (rs[event >> 6] >> (event & 63) & 1) && (rs[other >> 6] >> (other & 63) & 1));
     assert(h_sk_Recv(other, data, sizeof data, 0) == 4 && !memcmp(data, "ping", 4));
     unsigned long count; assert(h_sk_EventFdRead(event, &count) == 0 && count == 1);
     count = 7; assert(h_nsk_Write(event, &count, sizeof count) == sizeof count);
@@ -122,7 +122,7 @@ int main(void) {
     v = 256; assert(h_nsk_SetSockOpt(reused, 0, 4, &v, sizeof v) == -1 && h_sk_GetLastError() == SK_EINVAL);
     assert(h_nsk_SetSockOpt(reused, 0, 10, &v, sizeof v) == -1 && h_sk_GetLastError() == SK_EINVAL);
     uint16_t badsz = 1; assert(h_nsk_SetSockOpt(reused, 0, 11, &badsz, sizeof badsz) == -1 && h_sk_GetLastError() == SK_EINVAL);
-    v = 1; assert(h_nsk_SetSockOpt(reused, 0, 0x123, &v, sizeof v) == -1 && h_sk_GetLastError() == 42);
+    v = 1; assert(h_nsk_SetSockOpt(reused, 0, 0x123, &v, sizeof v) == -1 && h_sk_GetLastError() == SK_ENOPROTOOPT);
     assert(h_nsk_SetSockOpt(reused, 0xffff, 0x12345, &v, sizeof v) == -1);
     // SO_NO_OFFLOAD (0x4000) and SO_NO_DDP (0x8000): FreeBSD's offload hints, which any socket takes and reads back as the option's bit
     { int got = -1; unsigned gl = sizeof got;
@@ -161,5 +161,17 @@ int main(void) {
     dm_sk_set_errno(0); assert(h_sk_GetHostEnt21("example.test") == NULL && dm_sk_errno() == SK_ENETDOWN);
     dm_sk_set_errno(0); assert(h_sk_RequestCancel() == 0 && dm_sk_errno() == SK_ENETDOWN);
     dm_sk_set_errno(0); assert(h_sk_Cancel(0) == -1 && dm_sk_errno() == SK_ENETDOWN);
+    // POSIX libc close / fcntl / read / write route open host sockets and EventFds through dm_sk_* without colliding with low nnmusl fds (0..63).
+    int posix_sock = h_sk_Socket(2, 2, 17); assert(posix_sock >= DM_LOCAL_FD_BASE);
+    assert(h_libc_Fcntl(posix_sock, 3, 0) == 0 && h_libc_Fcntl(posix_sock, 4, SK_NONBLOCK) == 0 && h_libc_Fcntl(posix_sock, 3, 0) == SK_NONBLOCK);
+    assert(h_sk_Recv(posix_sock, data, sizeof data, 0) == -1 && h_sk_GetLastError() == 11);
+    assert(h_libc_Close(posix_sock) == 0);
+    assert(h_libc_Close(posix_sock) == -1 && h_sk_GetLastError() == SK_EBADF);
+    assert(h_libc_Fcntl(0, 3, 0) == -1 && h_sk_GetLastError() == SK_EBADF);
+    int posix_ev = h_sk_EventFd(0, 6); assert(posix_ev >= DM_LOCAL_FD_BASE);
+    unsigned long ev_val = 5;
+    assert(h_libc_Write(posix_ev, &ev_val, sizeof ev_val) == sizeof ev_val);
+    ev_val = 0; assert(h_libc_Read(posix_ev, &ev_val, sizeof ev_val) == sizeof ev_val && ev_val == 5);
+    assert(h_libc_Close(posix_ev) == 0);
     puts("ok t_net_loopback"); return 0;
 }

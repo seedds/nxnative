@@ -162,6 +162,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Catherine: Full Body](0100BF00112C0000/README.md) | `0100BF00112C0000` | 1.0.1a | 8.2.1 | Atlus GFD (CRI middleware) | NVN | <!-- frame-rate-note --> [60 fps mode](0100BF00112C0000/README.md#frame-rate) |
 | [Cave Story+](0100B7D0022EE000/README.md) | `0100B7D0022EE000` | 1.3 | 11.4.3 | Native C++, GLSLC, NintendoSDK_movie | NVN | — |
 | [Celeste](01002B30028F6000/README.md) | `01002B30028F6000` | 1.4.1.1 | 15.3.2 | MonoGame (C# → C++ by BRUTE) | NVN | — |
+| [Chained Beasts](0100B04026946000/README.md) | `0100B04026946000` | 1.2.0 (Mac tutorial arena verified) | 22.2.8 | Unity 6000.3.21f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](0100B04026946000/README.md#frame-rate) |
 | [Chained Echoes](0100C510166F0000/README.md) | `0100C510166F0000` | 1.1.1 | 14.3.0 | Unity 2020.3.36f1 IL2CPP, NintendoSDK_movie | NVN | — |
 | [Chicory: A Colorful Tale](0100DEC01622A000/README.md) | `0100DEC01622A000` | 1.0.4 (Mac opening verified) | 13.3.0 | GameMaker, NintendoSDK_movie | OpenGL ES | — |
 | [Child of Light Ultimate Edition + Valiant Hearts: The Great War](01006C70146A2000/README.md) | `01006C70146A2000` | 1.0 (both openings verified on Mac) | 10.4.1 / 5.4.0 | Unity selector, UbiArt Framework | NVN | — |

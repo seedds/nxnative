@@ -23,10 +23,24 @@ void dm_thread_native_wait(int entering) {
 // Records the spans the transport prepares before the kernel writes guest memory
 static _Atomic(void *) g_prep_addr; static _Atomic size_t g_prep_len; static _Atomic int g_prep_count;
 void dm_guest_write_prepare(void *addr, size_t len) { atomic_store(&g_prep_addr, addr); atomic_store(&g_prep_len, len); atomic_fetch_add(&g_prep_count, 1); }
-// The game's own thread-local errno (its C library's __errno_location), which Horizon's nn::socket shares
+// The game's own thread-local errno (its C library's __errno_location), which Horizon's nn::socket shares, plus mock SDK POSIX libc fds (0..63).
 static __thread int g_game_errno;
 static int *game_errno_location(void) { return &g_game_errno; }
-void *guest_sym(const char *name) { return !strcmp(name, "__errno_location") ? (void *)game_errno_location : NULL; }
+static int g_sdk_close_fd = -1, g_sdk_fcntl_fd = -1, g_sdk_fcntl_cmd = -1;
+static intptr_t g_sdk_fcntl_arg;
+static int g_sdk_read_fd = -1, g_sdk_write_fd = -1;
+static int mock_sdk_close(int fd) { g_sdk_close_fd = fd; return 0; }
+static int mock_sdk_fcntl(int fd, int cmd, intptr_t arg) { g_sdk_fcntl_fd = fd; g_sdk_fcntl_cmd = cmd; g_sdk_fcntl_arg = arg; return 42; }
+static long mock_sdk_read(int fd, void *buf, unsigned long n) { g_sdk_read_fd = fd; if (buf && n) memset(buf, 'R', n); return (long)n; }
+static long mock_sdk_write(int fd, const void *buf, unsigned long n) { (void)buf; g_sdk_write_fd = fd; return (long)n; }
+void *guest_sym(const char *name) {
+    if (!strcmp(name, "__errno_location")) return (void *)game_errno_location;
+    if (!strcmp(name, "close")) return (void *)mock_sdk_close;
+    if (!strcmp(name, "fcntl")) return (void *)mock_sdk_fcntl;
+    if (!strcmp(name, "read")) return (void *)mock_sdk_read;
+    if (!strcmp(name, "write")) return (void *)mock_sdk_write;
+    return NULL;
+}
 
 static int checks, failed;
 #define CHECK(c, what) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); } } while (0)
@@ -385,6 +399,18 @@ int main(int argc, char **argv) {
     dm_nifm_submit_wait();
     CHECK(!h_nifm_OnHold() && h_nifm_Available() == want_internet, "internet SubmitNetworkRequestAndWait settles available only in online mode");
     h_nifm_Cancel();
+
+    // POSIX libc close / fcntl / read / write route open host sockets to dm_sk_* and forward regular nnmusl fds (0..63) to SDK libc.
+    int pf = h_sk_Socket(2, 2, 0);
+    CHECK(pf >= DM_NET_FD_BASE, "POSIX routing test socket allocated in network range");
+    CHECK((h_libc_Fcntl(pf, 3, 0) & 0x800) == 0 && h_libc_Fcntl(pf, 4, 0x800) == 0 && (h_libc_Fcntl(pf, 3, 0) & 0x800), "POSIX fcntl configures open host socket");
+    CHECK(g_sdk_fcntl_fd == -1, "POSIX fcntl on host socket does not fall through to SDK");
+    CHECK(h_libc_Close(pf) == 0 && g_sdk_close_fd == -1, "POSIX close closes open host socket without calling SDK");
+    char fbuf[4] = {0};
+    CHECK(h_libc_Fcntl(3, 4, 0x800) == 42 && g_sdk_fcntl_fd == 3 && g_sdk_fcntl_cmd == 4 && g_sdk_fcntl_arg == 0x800, "POSIX fcntl forwards non-socket fd to SDK");
+    CHECK(h_libc_Read(3, fbuf, sizeof fbuf) == 4 && g_sdk_read_fd == 3 && !memcmp(fbuf, "RRRR", 4), "POSIX read forwards non-socket fd to SDK");
+    CHECK(h_libc_Write(3, "ok", 2) == 2 && g_sdk_write_fd == 3, "POSIX write forwards non-socket fd to SDK");
+    CHECK(h_libc_Close(3) == 0 && g_sdk_close_fd == 3, "POSIX close forwards non-socket fd to SDK");
 
     h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);
     CHECK(atomic_load(&g_wait_depth) == 0, "no wait left the guest core released");

@@ -1,13 +1,14 @@
 // Network-mode nn::socket transport (hle_net_backend.c): real Darwin IPv4 TCP/UDP sockets behind the guest's BSD ABI.
 // Off by default. DM_NETWORK=lan turns on on-link LAN-isolated IPv4 sockets (+ optional LAN peer discovery/fanout); DM_NETWORK=online turns on unrestricted IPv4 sockets.
 // With DM_NETWORK off/unset, hle_net.c's offline local UDP/EventFd service answers every call unchanged.
-// The guest's descriptors here start at DM_NET_FD_BASE, above the offline service's range (0..63), so both fit one fd_set namespace. In network mode the event descriptors
-// are this table's too (dm_net_eventfd), so one host poll waits on sockets and event descriptors together.
+// The guest's descriptors start above nnmusl's stdio and low file-descriptor range (0..63): offline local UDP/EventFd descriptors use DM_LOCAL_FD_BASE..DM_NET_FD_BASE-1 (64..127),
+// and network-mode descriptors use DM_NET_FD_BASE..DM_NET_FD_END-1 (128..1023), so both stay disjoint from regular POSIX files while fitting one 1024-bit fd_set. In network mode
+// the event descriptors are this table's too (dm_net_eventfd), so one host poll waits on sockets and event descriptors together.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
-enum { DM_NET_FD_BASE = 64, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
+enum { DM_LOCAL_FD_BASE = 64, DM_NET_FD_BASE = 128, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
 typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2 } dm_net_mode_t;
 dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online", else off (read once)
 int dm_net_enabled(void);                   // dm_net_mode() != DM_NET_OFF (kept as a function so offline tests can stub it)
@@ -49,6 +50,7 @@ int dm_net_eventfd(uint64_t initial, int flags);
 int dm_net_eventfd_read(int fd, uint64_t *value);
 int dm_net_eventfd_write(int fd, uint64_t value);
 int dm_net_is_event(int fd);   // sets no errno
+int dm_net_is_open(int fd);    // sets no errno: true iff fd is an open network-mode socket or event descriptor
 // Readiness of network descriptors only: entries outside this transport's range are left untouched (revents 0)
 int dm_net_poll(void *fds, uint64_t count, int timeout_ms);
 // TLS (hle_ssl_apple.m): a duplicate of a network socket's native descriptor that the caller closes, and the slot's generation; -1 for a descriptor not open as a socket here.

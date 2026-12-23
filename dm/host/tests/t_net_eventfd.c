@@ -16,7 +16,7 @@ static void *closer(void *fd) { dm_guest_sleep_ns(20000000); assert(h_sk_Close((
 
 int main(void) {
     int fd = h_sk_EventFd(0, 6);   // the flags gRPC creates its descriptor with: never blocks
-    assert(fd == 0);   // the bsd service's numbers: the lowest free one, from 0
+    assert(fd == DM_LOCAL_FD_BASE);   // above nnmusl's stdio and low file-descriptor range (0..63)
     unsigned long v = 99;
     assert(h_sk_EventFdRead(fd, &v) == -1 && h_sk_GetLastError() == SK_EAGAIN && v == 99);
 
@@ -50,8 +50,8 @@ int main(void) {
     assert(h_sk_Select(fd + 1, rs, NULL, NULL, tv) == 0 && !(rs[fd >> 6] >> (fd & 63) & 1));   // nothing written: the timeout passes and the set comes back empty
     assert(guest_ns() - t0 >= 15000000);
     assert(h_sk_EventFdWrite(fd, 1) == 0);
-    rs[fd >> 6] |= 1ull << (fd & 63); ws[fd >> 6] |= 1ull << (fd & 63); ws[0] |= 1ull << 40;   // with a descriptor the host never made beside it: not ready
-    assert(h_sk_Select(41, rs, ws, NULL, tv) == 2 && rs[fd >> 6] >> (fd & 63) & 1 && ws[fd >> 6] >> (fd & 63) & 1 && !(ws[0] >> 40 & 1));
+    rs[fd >> 6] |= 1ull << (fd & 63); ws[fd >> 6] |= 1ull << (fd & 63); ws[(fd + 40) >> 6] |= 1ull << ((fd + 40) & 63);   // with a descriptor the host never made beside it: not ready
+    assert(h_sk_Select(fd + 41, rs, ws, NULL, tv) == 2 && (rs[fd >> 6] >> (fd & 63) & 1) && (ws[fd >> 6] >> (fd & 63) & 1) && !(ws[(fd + 40) >> 6] >> ((fd + 40) & 63) & 1));
     assert(h_sk_EventFdRead(fd, &v) == 0 && v == 1);
     uint64_t only[16] = {[15] = 1ull << 63};   // only a descriptor the host never made (1023): nothing ready at the timeout, as Poll
     t0 = guest_ns();
@@ -59,13 +59,13 @@ int main(void) {
     assert(h_sk_Select(0, NULL, NULL, NULL, tv) == 0);
 
     int sem = h_sk_EventFd(2, 1 | 2);   // one at a time
-    assert(sem == 1);
+    assert(sem == DM_LOCAL_FD_BASE + 1);
     assert(h_sk_EventFdRead(sem, &v) == 0 && v == 1 && h_sk_EventFdRead(sem, &v) == 0 && v == 1 && h_sk_EventFdRead(sem, &v) == -1);
 
-    assert(h_nsk_Close(fd) == 0 && h_sk_EventFd(0, 6) == 0 && h_nsk_Close(0) == 0);   // the lowest free number is taken again
+    assert(h_nsk_Close(fd) == 0 && h_sk_EventFd(0, 6) == DM_LOCAL_FD_BASE && h_nsk_Close(DM_LOCAL_FD_BASE) == 0);   // the lowest free number is taken again
     // Closed during a Select: EBADF, as select
     uint64_t cs[16] = {0}; int64_t tv1[2] = {5, 0};
-    cs[0] = 1ull << sem;
+    cs[sem >> 6] = 1ull << (sem & 63);
     pthread_create(&th, NULL, closer, (void *)(intptr_t)sem);
     assert(h_sk_Select(sem + 1, cs, NULL, NULL, tv1) == -1 && h_sk_GetLastError() == SK_EBADF);
     pthread_join(th, NULL);
@@ -75,13 +75,13 @@ int main(void) {
 
     // The table is reused and bounded
     int all[EFD_MAX];
-    for (int i = 0; i < EFD_MAX; i++) { all[i] = h_sk_EventFd(0, 6); assert(all[i] == i); }
+    for (int i = 0; i < EFD_MAX; i++) { all[i] = h_sk_EventFd(0, 6); assert(all[i] == DM_LOCAL_FD_BASE + i); }
     assert(h_sk_EventFd(0, 6) == -1 && h_sk_GetLastError() == 24);
     for (int i = 0; i < EFD_MAX; i++) assert(h_sk_Close(all[i]) == 0);
 
     // What needs the network stays offline
     assert(h_nsk_Socket(2, 1, 0) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
-    sk_pollfd bad = {EFD_MAX, SK_POLLIN, 0};
+    sk_pollfd bad = {DM_LOCAL_FD_BASE + EFD_MAX, SK_POLLIN, 0};
     assert(h_nsk_Poll(&bad, 1, 0) == 0 && bad.revents == 0);   // one the host never made: nothing ready, as a socket with nothing to say
     sk_pollfd none = {-1, SK_POLLIN, 0x7f};
     assert(h_nsk_Poll(&none, 1, 1) == 0 && none.revents == 0);

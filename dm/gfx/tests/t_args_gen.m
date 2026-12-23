@@ -389,6 +389,71 @@ int main(void) { @autoreleasepool {
             uint64_t dg0 = g_ubo_rc[1][0].dgen;
             sbw_note((uint64_t)(uintptr_t)y, 64, SBW_GPU);
             CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].dgen != dg0, "g_ubo_rc refreshes on sbw_note");
+
+            // Disjoint pend_add preserves c->base and c->dgen while advancing c->pend_n
+            pend_reset();
+            uint32_t saved_sb1_1 = sb1[1];
+            sb1[1] = 200;
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].base == (const uint8_t *)sb1, "g_ubo_rc primes after pend_reset");
+            uint64_t dg1 = g_ubo_rc[1][0].dgen;
+            int pn0 = g_ubo_rc[1][0].pend_n;
+            CHECK(pend_add((uint64_t)(uintptr_t)y, 16, 1) >= 0, "disjoint pend_add succeeds");
+            v = 0xdeadbeefu;
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].base == (const uint8_t *)sb1 && g_ubo_rc[1][0].dgen == dg1 && g_ubo_rc[1][0].pend_n == g_npend && g_ubo_rc[1][0].pend_n > pn0,
+                  "disjoint pend_add preserves ubo_read cache and returns guest data");
+            v = 0xdeadbeefu;
+            CHECK(ubo_read(1, 0, 4, sizeof v, &v) == 1 && v == 200 && g_ubo_rc[1][0].base == (const uint8_t *)sb1, "second read after disjoint pend_add hits fast path");
+
+            // Overlapping inline pend_add invalidates c->base and returns the inline-updated bytes
+            id<MTLBuffer> ubuf = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            uint32_t nv = 777;
+            memcpy(ubuf.contents, &nv, sizeof nv);
+            int pi = pend_add((uint64_t)(uintptr_t)sb1, 4, 1);
+            CHECK(pi >= 0, "overlapping inline pend_add succeeds");
+            if (pi >= 0) { g_upd[g_nupd] = (upd_ent){(uint64_t)(uintptr_t)sb1, 0, ubuf}; g_pend_upd[pi] = (uint32_t)++g_nupd; }
+            v = 0xdeadbeefu;
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 777 && g_ubo_rc[1][0].base == NULL && g_ubo_rc[1][0].state == 2,
+                  "overlapping inline pend_add invalidates c->base and returns new inline bytes");
+            v = 0xdeadbeefu;
+            CHECK(ubo_read(1, 0, 4, sizeof v, &v) == 1 && v == 200 && g_ubo_rc[1][0].base == NULL,
+                  "non-overlapping offset in inline-dirtied UBO still returns clean guest data");
+
+            // Overlapping non-inline GPU pend_add and g_pend_over invalidate c->base and zero out on failed read
+            pend_reset();
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].base == (const uint8_t *)sb1, "g_ubo_rc re-primes before GPU copy test");
+            CHECK(pend_add((uint64_t)(uintptr_t)sb1, 16, 2) >= 0, "overlapping non-inline pend_add succeeds");
+            v = 0xdeadbeefu;
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].base == NULL,
+                  "overlapping non-inline GPU pend_add invalidates c->base and falls back cleanly");
+            pend_reset();
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].base == (const uint8_t *)sb1, "g_ubo_rc re-primes before g_pend_over test");
+            g_pend_over = 1;
+            v = 0xdeadbeefu;
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].base == NULL,
+                  "g_pend_over invalidates c->base and falls back cleanly");
+            S.ubo[1][0] = (p_bind_buf){.addr = 0x10000ull, .size = 64};
+            v = 0xdeadbeefu;
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 0 && v == 0, "failed ubo_read under g_pend_over zeroes output");
+            pend_reset();
+
+            // Non-pend_add invalidations (snapshot, arena, deferred flush, sparse gen) invalidate c->base / refresh dgen/sgen
+            S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)sb1, .size = 64};
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].base == (const uint8_t *)sb1, "g_ubo_rc re-primes for non-pend invalidations");
+            dg1 = g_ubo_rc[1][0].dgen;
+            mtl_ubq_set(NULL);
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].dgen != dg1, "g_ubo_rc refreshes on mtl_ubq_set");
+            dg1 = g_ubo_rc[1][0].dgen;
+            arena_begin();
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].dgen != dg1, "g_ubo_rc refreshes on arena_begin");
+            dg1 = g_ubo_rc[1][0].dgen;
+            arena_commit(0);
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].dgen != dg1, "g_ubo_rc refreshes on arena_commit");
+            dg1 = g_ubo_rc[1][0].dgen;
+            ubd_flush();
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].dgen != dg1, "g_ubo_rc refreshes on ubd_flush");
+            g_ubo_rc[1][0].sgen = nvn_sparse_gen() + 1;
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].sgen == nvn_sparse_gen(), "g_ubo_rc refreshes on sparse_gen mismatch");
+            sb1[1] = saved_sb1_1;
             S.ubo[1][0] = saved;
         }
     }

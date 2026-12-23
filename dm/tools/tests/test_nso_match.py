@@ -571,14 +571,22 @@ class Matching(unittest.TestCase):
         def build(*, mc_m=9, mc_f=8, mu_m=8, mu_f=9, im_m=8, im_f=9, im_r=21, im_use_got=True,
                   spr_s=21, reg_r=8, reg_c=1, gmc_s=0, gmc_d=8, gmc_mgr=20, gmc_use_got=True,
                   ren_off=0x128, spm_off=0xb00, fw_h=19, fw_w=20,
+                  view_stride=0x158, spu_view_stride=None, mutex_off=0x28, vcnt_off=8, views_off=0x10,
+                  list_off=0x120, head_off=0x128, noff_off=0x134, slot_cap_off=0x24,
+                  rbbuf_off=0x98, ub_off=0x80, stride_off=0xc0, align_vt_off=0x28, tbl_off=0x10, field0_off=4,
+                  spr_add_ub=False, spr_cse_align=False,
                   mu_global=0x3820, mc_branch_bhs=False, drop_mu=False, drop_im=False,
-                  drop_spr=False, bad_spr_layout=False, drop_reg=False, bad_spu_layout=False,
+                  drop_spr=False, bad_spr_layout=False, drop_spr_tbl=False, bad_spr_tbl_base=False,
+                  drop_spr_deref=False, drop_spr_f0=False, bad_spr_add=False, bad_spr_tbnz=False,
+                  bad_spr_align_vcall=False, bad_spr_stride_math=False, bad_spr_stride_src=False, bad_spr_ub=False,
+                  drop_reg=False, bad_reg_cap=False, bad_spu_layout=False,
                   bad_spm_off=False, bad_gmc_skip=False, bad_gmc_prefix=False, bad_gmc_mgr=False,
                   drop_fw=False, dup_mc=False):
             mc_at, mu_at, gmc_at, im_at, spr_at = 0x100, 0x300, 0x500, 0x700, 0x900
-            reg_at, spu_at, spm_upd_at, ren_upd_at, fw_at = 0xa00, 0xb00, 0xd00, 0xe00, 0xe80
+            reg_at, spu_at, spm_upd_at, ren_upd_at, fw_at = 0xa80, 0xb80, 0xd00, 0xe00, 0xe80
             lock_at, unlock_at = 0xf00, 0xf20
             mc_global, im_got, mgr_global, mgr_got = 0x3820, 0x2800, 0x3880, 0x2880
+            if spu_view_stride is None: spu_view_stride = view_stride
 
             def make_mc(at):
                 a, b_reg, c_reg = 11, 10, 12
@@ -646,28 +654,106 @@ class Matching(unittest.TestCase):
             def make_spr(at):
                 if drop_spr: return [NOP, RET]
                 a_reg, c_reg = 8, 22
-                return [
-                    NOP if bad_spr_layout else LDRX(19, 8, 0x98 // 8),   # ldr x19, [x8, #0x98] (readback_buf)
-                    LDRX(8, 21, 2),                                      # ldr x8, [x21, #0x10] (field0 table)
-                    0xb9400400 | (8 << 5) | 8,                           # ldr w8, [x8, #4] (field0 offset)
+                ub_reg = spr_s
+                rb_reg, view_reg, st_reg = 19, 20, 25
+                ins = [
+                    0xb9400000 | ((vcnt_off // 4) << 10) | (0 << 5) | 8,               # ldr w8, [x0, #vcnt_off]
+                    LDRX(10, 0, views_off // 8),                                       # ldr x10, [x0, #views_off]
+                    0x52800000 | (view_stride << 5) | 9,                               # mov w9, #view_stride
+                    0x9b200000 | (9 << 16) | (10 << 10) | (8 << 5) | view_reg,         # smaddl xView, w8, w9, x10
+                ]
+                if bad_spr_ub:
+                    ins += [MOVX(ub_reg, 10), NOP]
+                elif spr_add_ub:
+                    ins += [ADDI(ub_reg, view_reg, ub_off), NOP]
+                else:
+                    ins += [
+                        MOVX(ub_reg, view_reg),
+                        0xf8400c00 | ((ub_off & 0x1ff) << 12) | (ub_reg << 5) | 8,     # ldr x8, [xUb, #ub_off]!
+                    ]
+                if spr_add_ub:
+                    # Direct stride load from xView, no pre-indexed xSt.
+                    ins.append(NOP)
+                else:
+                    ins += [
+                        MOVX(st_reg, view_reg),
+                        0xb8400c00 | ((stride_off & 0x1ff) << 12) | (st_reg << 5) | 11,  # ldr w11, [xSt, #stride_off]!
+                    ]
+                # Readback slot calculation block:
+                if spr_add_ub:
+                    ins.append(NOP if bad_spr_stride_src else (0xb9400000 | ((stride_off // 4) << 10) | (view_reg << 5) | 24))
+                    ins.append(NOP if bad_spr_layout else LDRX(rb_reg, view_reg, rbbuf_off // 8))
+                else:
+                    ins += [
+                        0x52800000 | (view_stride << 5) | 8,                           # mov w8, #view_stride
+                        NOP if bad_spr_stride_src else (0xb9400000 | (st_reg << 5) | 24),  # ldr w24, [xSt]
+                        0x9b200000 | (8 << 16) | (10 << 10) | (2 << 5) | 8,            # smaddl x8, w2, w8, x10
+                        NOP if bad_spr_layout else LDRX(rb_reg, 8, rbbuf_off // 8),    # ldr xRb, [x8, #rbbuf_off]
+                    ]
+                # First getAlign() vtable call on xUb:
+                ins += [
+                    MOVX(0, ub_reg),
+                    LDRX(8, ub_reg, 0),
+                    LDRX(8, 8, align_vt_off // 8),
+                    BLR(8),
+                ]
+                if spr_cse_align:
+                    ins += [
+                        0x2a0003e0 | (0 << 16) | 26,                                   # mov w26, w0
+                        0x0b000000 | (26 << 16) | (24 << 5) | 8,                       # add w8, w24, w26
+                        0x51000400 | (8 << 5) | 24,                                    # sub w24, w8, #1
+                        NOP if bad_spr_stride_math else (0x4b0003e0 | (26 << 16) | 8), # neg w8, w26
+                    ]
+                else:
+                    vt2 = align_vt_off + 8 if bad_spr_align_vcall else align_vt_off
+                    ins += [
+                        0x0b000000 | (0 << 16) | (24 << 5) | 8,                        # add w8, w24, w0
+                        MOVX(0, ub_reg),
+                        0x51000400 | (8 << 5) | 24,                                    # sub w24, w8, #1
+                        LDRX(8, ub_reg, 0),
+                        LDRX(8, 8, vt2 // 8),
+                        BLR(8),
+                        NOP if bad_spr_stride_math else (0x4b0003e0 | (0 << 16) | 8),  # neg w8, w0
+                    ]
+                ins += [
+                    0x0a000000 | (8 << 16) | (24 << 5) | 8,                            # and w8, w24, w8
+                    0x9ba00000 | (8 << 16) | (rb_reg << 10) | (9 << 5) | rb_reg,       # umaddl xRb, w9, w8, xRb
+                    # Member-table dereference chain feeding xS:
+                    NOP if drop_spr_tbl else LDRX(8, view_reg if bad_spr_tbl_base else ub_reg, tbl_off // 8),
+                    NOP if drop_spr_deref else LDRX(8, 8, 0),
+                    NOP if drop_spr_f0 else (0xb9400000 | ((field0_off // 4) << 10) | (8 << 5) | 8),
+                    0x8b000000 | (rb_reg << 16) | (8 << 5) | (12 if bad_spr_add else spr_s),
+                    0x39402000 | (c_reg << 5) | 8,                                     # ldrb w8, [xC, #8]
+                ]
+                tbnz_idx = len(ins)
+                cb_idx = tbnz_idx + 2
+                tbnz_delta = 1 if bad_spr_tbnz else (cb_idx - tbnz_idx)
+                ins += [
+                    0x37080000 | ((tbnz_delta & 0x3fff) << 5) | 8,                     # tbnz w8, #1, cb_idx
+                    RET,
+                    # Pointer-callback dispatch:
                     LDRX(a_reg, c_reg, 0),
                     MOVX(0, c_reg),
-                    LDRX(1, spr_s, 2),                                   # ldr x1, [xS, #0x10]
-                    LDRX(a_reg, a_reg, 3),                               # ldr xA, [xA, #0x18]
+                    LDRX(1, spr_s, 2),                                                 # ldr x1, [xS, #0x10]
+                    LDRX(a_reg, a_reg, 3),                                             # ldr xA, [xA, #0x18]
                     BLR(a_reg),
-                    0x39402000 | (c_reg << 5) | 8,                       # ldrb w8, [xC, #8]
-                    B(at + 36, at + 40),
+                    0x39402000 | (c_reg << 5) | 8,                                     # ldrb w8, [xC, #8]
+                    B(at + (cb_idx + 6) * 4, at + (cb_idx + 7) * 4),
                     RET,
                 ]
+                return ins
 
             def make_reg(at):
                 if drop_reg: return [NOP, RET]
+                cap_base = 12 if bad_reg_cap else 0
                 return [
-                    0xb9402400 | (0 << 5) | 10,                          # ldr w10, [x0, #0x24] (slot_count)
-                    0x3900d400 | (reg_c << 5) | 9,                       # strb w9, [xC, #0x35] (slot[0])
-                    0x3900d800 | (reg_c << 5) | reg_r,                   # strb wR, [xC, #0x36] (slot[1])
-                    0x52800040 | reg_r,                                  # mov wR, #2
-                    0x3900dc00 | (reg_c << 5) | reg_r,                   # strb wR, [xC, #0x37] (skip_frames)
+                    0x3900d400 | (reg_c << 5) | 9,                                     # strb w9, [xC, #0x35] (slot[0])
+                    0xb9400000 | ((slot_cap_off // 4) << 10) | (cap_base << 5) | 10,   # ldr w10, [x0, #slot_cap_off]
+                    0x1ac00800 | (10 << 16) | (9 << 5) | 11,                           # udiv w11, w9, w10
+                    0x1b008000 | (10 << 16) | (9 << 10) | (11 << 5) | reg_r,           # msub wR, w11, w10, w9
+                    0x3900d800 | (reg_c << 5) | reg_r,                                 # strb wR, [xC, #0x36] (slot[1])
+                    0x52800040 | reg_r,                                                # mov wR, #2
+                    0x3900dc00 | (reg_c << 5) | reg_r,                                 # strb wR, [xC, #0x37] (skip_frames)
                     RET,
                 ]
 
@@ -688,16 +774,24 @@ class Matching(unittest.TestCase):
 
             def make_spu(at):
                 return [
-                    ADDI(19, 0, 0x28),
-                    BL(at + 4, lock_at),
-                    0x52802b00 | 10,                                     # mov w10, #0x158
-                    0xf9409400 | (10 << 5) | 12,                         # ldr x12, [x10, #0x128]
-                    0x91048000 | (10 << 5) | 11,                         # add x11, x10, #0x120
-                    NOP if bad_spu_layout else (0xb9813400 | (10 << 5) | 13),  # ldrsw x13, [x10, #0x134]
-                    0xb9400800 | (21 << 5) | 9,                          # ldr w9, [x21, #8]
-                    0xf9400800 | (21 << 5) | 8,                          # ldr x8, [x21, #0x10]
-                    BL(at + 32, spr_at),
-                    B(at + 36, unlock_at),
+                    ADDI(19, 0, mutex_off),                                            # add x19, x0, #mutex_off
+                    MOVX(21, 0),                                                       # mov x21, x0 (sp)
+                    MOVX(0, 19),                                                       # mov x0, x19
+                    BL(at + 12, lock_at),                                              # bl lock_fn
+                    0xb9400000 | ((vcnt_off // 4) << 10) | (21 << 5) | 9,              # ldr w9, [x21, #vcnt_off]
+                    0x52800000 | (spu_view_stride << 5) | 10,                          # mov w10, #view_stride
+                    LDRX(8, 21, views_off // 8),                                       # ldr x8, [x21, #views_off]
+                    0x9b200000 | (10 << 16) | (8 << 10) | (9 << 5) | 10,               # smaddl x10, w9, w10, x8
+                    LDRX(12, 10, head_off // 8),                                       # ldr x12, [x10, #head_off]
+                    ADDI(11, 10, list_off),                                            # add x11, x10, #list_off
+                    0xeb00001f | (11 << 16) | (12 << 5),                               # cmp x12, x11
+                    NOP if bad_spu_layout else (0xb9800000 | ((noff_off // 4) << 10) | (10 << 5) | 13),  # ldrsw x13, [x10, #noff_off]
+                    0xcb000000 | (13 << 16) | (12 << 5) | 22,                          # sub x22, x12, x13
+                    0x8b000000 | (13 << 16) | (22 << 5) | 28,                          # add x28, x22, x13
+                    LDRX(28, 28, 1),                                                   # ldr x28, [x28, #8] (node->next)
+                    BL(at + 60, spr_at),                                               # bl ScreenPicker::read
+                    MOVX(0, 19),                                                       # mov x0, x19
+                    B(at + 68, unlock_at),                                             # b unlock_fn
                 ]
 
             def make_gmc(at):
@@ -748,14 +842,20 @@ class Matching(unittest.TestCase):
             (build(),
              (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08, 0x1a9f27f5, STRX(31, 21, 2),
               LDRX(12, 12, (0x2880 & 0xfff) // 8), LDRX(12, 12, 0x128 // 8), LDRX(12, 12, 0xb00 // 8),
-              LDRX(9, 26, 0x98 // 8), STRX(31, 9, 2), LDRX(11, 0, 4), ADDI(0, 20, 0x40), BLR(8)),
+              LDRX(23, 26, 0x98 // 8), ADDI(25, 26, 0x80), LDRX(8, 8, 0x28 // 8), LDRX(11, 25, 0x10 // 8),
+              STRX(31, 23, 2), LDRX(11, 0, 4), ADDI(0, 20, 0x40), BLR(8)),
              0x52800068),
             (build(mc_m=13, mc_f=14, mu_m=15, mu_f=16, im_m=10, im_f=11, im_r=22, im_use_got=False,
                    spr_s=23, reg_r=12, reg_c=2, gmc_s=19, gmc_d=20, gmc_mgr=24, gmc_use_got=False,
-                   ren_off=0x130, spm_off=0xb10, fw_h=21, fw_w=22),
+                   ren_off=0x130, spm_off=0xb10, fw_h=21, fw_w=22,
+                   view_stride=0x160, mutex_off=0x30, slot_cap_off=0x28, rbbuf_off=0xa8, ub_off=0x88,
+                   stride_off=0xc8, align_vt_off=0x30, tbl_off=0x18, field0_off=8,
+                   list_off=0x128, head_off=0x130, noff_off=0x13c, spr_add_ub=True, spr_cse_align=True),
              (0x3400006d, 0x31000dad, 0x340000af, 0x31000def, 0x31000d4a, 0x1a9f27f6, STRX(31, 23, 2),
               ADDI(12, 12, 0x3880 & 0xfff), LDRX(12, 12, 0x130 // 8), LDRX(12, 12, 0xb10 // 8),
-              LDRX(9, 26, 0x98 // 8), STRX(31, 9, 2), LDRX(11, 19, 4), ADDI(0, 22, 0x40), BLR(8)),
+              ADDI(0, 21, 0x30), LDRX(23, 26, 0xa8 // 8), ADDI(25, 26, 0x88), LDRX(8, 8, 0x30 // 8),
+              LDRX(11, 25, 0x18 // 8), 0xb9400800 | (11 << 5) | 11, ADDI(26, 26, 0x160),
+              STRX(31, 23, 2), LDRX(11, 19, 4), ADDI(0, 22, 0x40), BLR(8)),
              0x5280006c),
         ):
             matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
@@ -765,7 +865,7 @@ class Matching(unittest.TestCase):
                 (start, others['model unit render finished'], others['instanced model render finished'],
                  others['screen picker read'], others['screen picker register callback'],
                  others['game model controller try finalize'], others['pre actor model free wrapper']),
-                (0x100, 0x300, 0x700, 0x900, 0xa00, 0x500, 0xe80),
+                (0x100, 0x300, 0x700, 0x900, 0xa80, 0x500, 0xe80),
             )
             emitted, puts, pos = [], [], [0x10000]
             def _emit(w, emitted=emitted, pos=pos): emitted.append(w); pos[0] += 4
@@ -776,7 +876,7 @@ class Matching(unittest.TestCase):
             totk.stub_screen_pick_finalization(ctx)
             self.assertEqual(len(puts), 7)
             for w in want_words: self.assertIn(w, emitted)
-            self.assertIn((0xa00 + 12, [want_reg_word]), puts)
+            self.assertIn((0xa80 + 20, [want_reg_word]), puts)
 
         for bad_img, why in (
             (build(mu_global=0x3840), 'gsys frame counter global mismatch'),
@@ -785,8 +885,21 @@ class Matching(unittest.TestCase):
             (build(drop_im=True), 'InstancedModel::isRenderFinished'),
             (build(drop_spr=True), 'ScreenPicker::read'),
             (build(bad_spr_layout=True), 'ScreenPicker::read'),
+            (build(drop_spr_tbl=True), 'ScreenPicker::read'),
+            (build(tbl_off=0x18), 'ScreenPicker::read'),                 # ub_off(0x80)+0x18 collides with rbbuf_off(0x98)
+            (build(bad_spr_tbl_base=True), 'ScreenPicker::read'),
+            (build(drop_spr_deref=True), 'ScreenPicker::read'),
+            (build(drop_spr_f0=True), 'ScreenPicker::read'),
+            (build(bad_spr_add=True), 'ScreenPicker::read'),
+            (build(bad_spr_tbnz=True), 'ScreenPicker::read'),
+            (build(bad_spr_align_vcall=True), 'ScreenPicker::read'),
+            (build(bad_spr_stride_math=True), 'ScreenPicker::read'),
+            (build(bad_spr_stride_src=True), 'ScreenPicker::read'),
+            (build(bad_spr_ub=True), 'ScreenPicker::read'),
             (build(drop_reg=True), 'ScreenPicker::registerCallback'),
+            (build(bad_reg_cap=True), 'ScreenPicker::registerCallback'),
             (build(bad_spu_layout=True), 'ScreenPicker::update'),
+            (build(spu_view_stride=0x160), 'view layout mismatch'),
             (build(bad_spm_off=True), 'ScreenPickerMgr'),
             (build(bad_gmc_skip=True), 'GameModelController::tryFinalize'),
             (build(bad_gmc_prefix=True), 'GameModelController::tryFinalize'),

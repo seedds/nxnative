@@ -481,7 +481,7 @@ class Matching(unittest.TestCase):
         rule, = totk.MATCH_FRAME_STEP['main']
         base = imported(rule['calls'])
 
-        def build(fade_base=24, fade_dst=10, *, r1=19, r2=22, extra_view=(), step_touch_24=False, fade_branch_mid=False, drop_r2=False, v100_anchor=False):
+        def build(fade_base=24, fade_dst=10, *, r1=19, r2=22, extra_view=(), step_touch_24=False, fade_branch_mid=False, drop_r2=False, v100_anchor=False, fade_copy=None, fade_copy_swap_cmp=False):
             step_at, read1_at, read2_at, fade_at, swap_at, view_at = 0x300, 0x100, 0x500, 0x700, 0x900, 0xb00
             setter_at, iv_at = 0xd00, 0xd40
             # step: sub sp,#0x60; stp x29,x30,[sp,#0x20]; stp x20,x19,[sp,#0x50]; add x29,sp,#0x20; ldrb w9,[x0,#0x58]; mov x19,x1; mov x20,x0; ldr x8,[x1,#0x118]; ...
@@ -521,17 +521,23 @@ class Matching(unittest.TestCase):
                 0xbd402906, 0x1e2608a5, 0x1e260884, B(view_at + 40, view_at),
                 *extra_view, RET,
             ]
-            img = image({read1_at: read1_w, step_at: step_w, read2_at: read2_w, fade_at: fade_w, swap_at: swap_w, view_at: view_w, setter_at: setter_w, iv_at: iv_w})
+            functions = {read1_at: read1_w, step_at: step_w, read2_at: read2_w, fade_at: fade_w, swap_at: swap_w, view_at: view_w, setter_at: setter_w, iv_at: iv_w}
+            if fade_copy is not None:   # 1.5.0: a second copy of the fade in its caller (x25/s9), after adrp x10; add x10,x10,#fade_copy; cmp x8,x10 (or cmp x10,x8)
+                cmp_w = 0xeb08015f if fade_copy_swap_cmp else 0xeb0a011f
+                functions[0xe00] = [0x9000000a, 0x9100014a | fade_copy << 10, cmp_w, 0xbc5e0321, 0x1e202008, 0x1f080409, 0x79402b28, 0x121c6d08, 0x79002b28, 0xbc1e0329, NOP, RET]
+            img = image(functions)
             img[0x2000:0x3000] = base[0x2000:0x3000]; img[0x1800:0x1810] = base[0x1800:0x1810]
             struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
             return img
 
-        for label, fade_base, fade_dst, want_words in (
-            ('1.4.3', 24, 10, (0x785fa308, 0x785f8308, 0x1f08040a)),
-            ('1.4.2', 25, 9,  (0x785fa328, 0x785f8328, 0x1f080409)),
+        for label, fade_base, fade_dst, fade_copy, swap_cmp, want_words in (
+            ('1.4.3', 24, 10, None, False, (0x785fa308, 0x785f8308, 0x1e21280a, 0x1f08040a)),
+            ('1.4.2', 25, 9, None, False, (0x785fa328, 0x785f8328, 0x1e212809, 0x1f080409)),
+            ('1.5.0', 24, 10, 0x700, False, (0x785fa308, 0x785f8308, 0x1e21280a, 0x1f08040a, 0x785fa328, 0x785f8328, 0x1e212809, 0x1f080409)),
+            ('1.5.0-cmp-swapped', 24, 10, 0x700, True, (0x785fa308, 0x785f8308, 0x1e21280a, 0x1f08040a, 0x785fa328, 0x785f8328, 0x1e212809, 0x1f080409)),
         ):
             with self.subTest(build=label):
-                img = build(fade_base, fade_dst)
+                img = build(fade_base, fade_dst, fade_copy=fade_copy, fade_copy_swap_cmp=swap_cmp)
                 messages = []
                 got = locate_stub(img, 0x2000, [rule], messages.append)
                 assert got is not None, messages
@@ -545,13 +551,17 @@ class Matching(unittest.TestCase):
                 ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, state=0x20000, render_scale=0, step_max=0,
                                       base=start, others=others, found=found, capabilities=set())
                 totk.stub(ctx)
-                self.assertEqual(len(puts), 9)
+                self.assertEqual(others['menu fade'], 0x700)
+                self.assertEqual(len(puts), 10 if fade_copy else 9)
+                self.assertEqual(0xe10 in puts, bool(fade_copy))
                 self.assertEqual(ctx.render_scale, 1)
+                self.assertNotIn(0x1e2e1008, emitted)   # fade stub must not clobber callee-saved s8
                 for w in want_words: self.assertIn(w, emitted)
 
         for bad_img, why in (
             (build(drop_r2=True), 'second fps-reader'),
             (build(fade_branch_mid=True), 'D-pad menu fade'),
+            (build(fade_copy=0x704), 'inlined copies'),   # a second fade that is not a copy of the first
             (build(extra_view=[0x1e2e1010]), 'v7/v16'),
             (build(step_touch_24=True), 'timing +0x24'),
             (build(v100_anchor=True), 'step-call + fps-reader'),
@@ -581,7 +591,7 @@ class Matching(unittest.TestCase):
                   bad_spr_align_vcall=False, bad_spr_stride_math=False, bad_spr_stride_src=False, bad_spr_ub=False,
                   drop_reg=False, bad_reg_cap=False, bad_spu_layout=False,
                   bad_spm_off=False, bad_gmc_skip=False, bad_gmc_prefix=False, bad_gmc_mgr=False,
-                  drop_fw=False, dup_mc=False):
+                  drop_fw=False, dup_mc=False, mc_split=None):
             mc_at, mu_at, gmc_at, im_at, spr_at = 0x100, 0x300, 0x500, 0x700, 0x900
             reg_at, spu_at, spm_upd_at, ren_upd_at, fw_at = 0xa80, 0xb80, 0xd00, 0xe00, 0xe80
             lock_at, unlock_at = 0xf00, 0xf20
@@ -599,6 +609,7 @@ class Matching(unittest.TestCase):
                     0xf1002000 | (c_reg << 5) | c_reg,                   # subs xC, xC, #8
                     0x54ffff41,                                          # b.ne -24
                 ]
+                if mc_split: loop[-1:] = [mc_split, 0x17fffff9, 0x2a1f03e0 | mc_m]   # 1.5.0: b.eq out; b -28; mov wM, wzr
                 adrp_pc = at + len(loop) * 4
                 return loop + [
                     ADRP(mc_f, adrp_pc, mc_global),
@@ -857,6 +868,7 @@ class Matching(unittest.TestCase):
               LDRX(11, 25, 0x18 // 8), 0xb9400800 | (11 << 5) | 11, ADDI(26, 26, 0x160),
               STRX(31, 23, 2), LDRX(11, 19, 4), ADDI(0, 22, 0x40), BLR(8)),
              0x5280006c),
+            (build(mc_split=0x54000060), (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08), 0x52800068),   # b.eq +12, to the frame-counter load
         ):
             matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
             self.assertEqual(len(matches), 1)
@@ -881,6 +893,7 @@ class Matching(unittest.TestCase):
         for bad_img, why in (
             (build(mu_global=0x3840), 'gsys frame counter global mismatch'),
             (build(mc_branch_bhs=True), 'ModelComponent::tryFinalize'),
+            (build(mc_split=0x54000080), 'ModelComponent::tryFinalize'),   # b.eq past the start of the load
             (build(drop_mu=True), 'ModelUnit::isRenderFinished'),
             (build(drop_im=True), 'InstancedModel::isRenderFinished'),
             (build(drop_spr=True), 'ScreenPicker::read'),

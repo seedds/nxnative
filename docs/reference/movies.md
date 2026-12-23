@@ -109,6 +109,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Fix:** the two-argument constructor is taken over as a CPU-mode decoder (mode 1) with format 3 as NV12 and 2 as ABGR (`h_movie_Decoder3` in `hle_movie.c`), and its decoders report 0x20 as `GetOutputBufferSize`'s second output (`out_align`). The host's NV12 already has the SDK 3 layout (`md_nv12`).
 - **Found on:** [Hyrule Warriors: Definitive Edition](../../dm/games/0100AE00096EA000/README.md) (SDK 3.5.1, H.264 MP4 movies through its own player): the title's background and the opening movie play.
 
+### SDK 3 `movie::Decoder::GetOutputBuffer` ignores `Buffer::Capacity()`
+
+- **Symptom:** `[RED] movie: client output buffer is 921600 bytes, a frame needs 1382400` and black video while movie audio plays normally.
+- **Cause:** in NintendoSDK_movie 3.7.0, `DecoderImpl::GetOutputBuffer` (`subsdk1+0x2dd2cc`) copies the full NV12 frame (`w × h × 1.5`) straight into `Buffer::Base()` and calls `Buffer::SetRange(off, written)` without ever calling `Buffer::Capacity()`. GO VACATION allocates the full `1,382,400`-byte buffer returned by `GetOutputBufferSize` (`main+0xe80804`, flushed whole at `main+0xe7ede4`), but passes `width × height` (`921,600`) to `Buffer::SetDataAndCapacity` (`main+0xe7eda8..0xe7edb8`). The host's `cap < need` guard rejected every frame with `0x100b`.
+- **Fix:** `h_movie_GetOut` (`dm/host/hle_movie.c`) skips the `cap < need` check on CPU video output for SDK 3 decoders (`d->out_align != 0`) while keeping the null-pointer check and keeping the capacity check for SDK 4+ decoders and audio output.
+- **Check:** `t_movie_avc` (`sdk3_cpu_output_capacity`) verifies that SDK 3 CPU video output accepts an undersized reported capacity when the data pointer is valid, rejects null pointers, and keeps rejecting undersized capacities on SDK 4+. GO VACATION played three 1280×720 H.264/AAC attract movies (`1,550`, `602`, and `2,443` frames) on Mac with zero `[RED]` lines.
+- **Found on:** [GO VACATION](../../dm/games/0100C1800A9B6000/README.md) (1.0.0, SDK 3.7.0).
+
 ### The base-object constructors of `movie::Decoder`
 
 - **Symptom:** `CRASH sig=11 addr=0 pc=0` with `lr=h_movie_Configure+…`, as the first movie starts.

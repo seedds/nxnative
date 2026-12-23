@@ -1338,7 +1338,10 @@ HLE_FORCE("_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE", "movie decoder: ge
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
     size_t need = (size_t)stride * slice * 3 / 2, cap = md_g_cap(buf);
     uint8_t *p = md_g_data(buf);
-    if (!p || cap < need) { LOG("[RED] movie: client output buffer is %zu bytes, a frame needs %zu", cap, need); md_g_set_range(buf, 0, 0); return 0x100b; }
+    // SDK 3's DecoderImpl::GetOutputBuffer (NintendoSDK_movie 3.7.0 subsdk1+0x2dd2cc) copies the NV12 frame straight into Buffer::Base()
+    // without checking Buffer::Capacity(). GO VACATION allocates the full GetOutputBufferSize() buffer (main+0xe80804, flushed whole at main+0xe7ede4)
+    // but passes width * height to SetDataAndCapacity (main+0xe7eda8..0xe7edb8); keep the capacity check for SDK 4+ decoders.
+    if (!p || (!d->out_align && cap < need)) { LOG("[RED] movie: client output buffer is %zu bytes, a frame needs %zu", cap, need); md_g_set_range(buf, 0, 0); return 0x100b; }
     if (d->out[i].pic && d->out[i].frm) memcpy(p, d->out[i].frm, need);
     else { memset(p, 16, (size_t)stride * slice); memset(p + (size_t)stride * slice, 128, need - (size_t)stride * slice); }
     md_g_set_range(buf, 0, (int)need);

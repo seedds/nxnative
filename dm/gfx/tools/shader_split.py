@@ -7716,6 +7716,9 @@ def scan_file_in(args):
     if len(args) > 2 and args[2][0] == BIGANT_BLOB:
         found = bigant_blob_shaders(path, '/' + rel, *args[2][1:])
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == BNS_DAT:
+        bns_dat_shaders(path, rel, args[2][1], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == NLG_DICT:
         nlg_shaders(path, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -8517,6 +8520,146 @@ def bigant_blobset_jobs(files, heads):
     return jobs, claimed
 
 
+BNS_DAT = b'BNS_DAT'
+
+
+def bns_dat_shaders(path, rel, ents, out):
+    """Bandai Namco sector-aligned .DAT archive (GO VACATION's DISC.DAT, RIZ/RIZ.DAT, SHD/SHD.DAT):
+    each entry is either raw sectors (ctype 0) or a zlib stream right-aligned to its 2048-byte sector span (ctype 2)."""
+    with open(path, 'rb') as f:
+        for name, byte_off, read_len, ctype, usz in ents:
+            where = f'/{rel}#{name}' if name else f'/{rel}@0x{byte_off:x}'
+            f.seek(byte_off)
+            raw = f.read(read_len)
+            if len(raw) != read_len:
+                red(f'{where}: truncated archive entry ({len(raw)} of {read_len} bytes)')
+            if ctype == 2:
+                try:
+                    data = zlib.decompress(raw)
+                except zlib.error as e:
+                    red(f'{where}: zlib decompression failed: {e}')
+                if usz and len(data) != usz:
+                    red(f'{where}: decompressed size {len(data):#x} does not match table {usz:#x}')
+            else:
+                data = raw
+            if any(m in data for m in (b'BNSH\0\0\0\0', b'SARC', b'FSHA', GLSLC_MAGIC)):
+                scan_blob(data, where, out)
+
+
+def _bns_dat_name(img, nptr):
+    if nptr == 0:
+        return ''
+    if not (0x1000 <= nptr < len(img)):
+        return None
+    end = img.find(b'\0', nptr, min(len(img), nptr + 128))
+    if end <= nptr:
+        return None
+    raw = img[nptr:end]
+    if any(b < 0x20 or b > 0x7e for b in raw):
+        return None
+    return raw.decode('ascii')
+
+
+def _bns_dat_ent(img, o, max_sec):
+    if o < 0 or o + 0x28 > len(img):
+        return None
+    sec, nsec, _flg, ctype, csz, usz, z, nptr = struct.unpack_from('<IIIIIIQQ', img, o)
+    if z != 0 or ctype not in (0, 2) or sec + nsec > max_sec:
+        return None
+    if ctype == 2:
+        if not (0 < csz <= nsec * 0x800 and usz >= csz):
+            return None
+    elif csz != 0 or usz != 0:
+        return None
+    name = _bns_dat_name(img, nptr)
+    if name is None:
+        return None
+    return (sec, nsec, ctype, csz, usz, name)
+
+
+def bns_dat_jobs(files, mains, parts=32):
+    """Discover 40-byte Bandai Namco sector tables in main matching 2048-byte-aligned RomFS .DAT archives:
+    {u32 sector, u32 sectors, u32 flags, u32 ctype (0 raw / 2 right-aligned zlib), u32 comp_size, u32 uncomp_size, u64 zero, u64 name_ptr}."""
+    cands = []
+    for p, r in files:
+        if not r.upper().endswith('.DAT'):
+            continue
+        sz = os.path.getsize(p)
+        if sz >= 0x10000 and (sz & 0x7ff) == 0:
+            cands.append((p, r, sz, r.rsplit('/', 1)[-1].encode('ascii', 'ignore')))
+    if not cands or not mains:
+        return [], set()
+
+    matched = {}
+    for main_path in mains:
+        img = nso_image(main_path)
+        active = [(p, r, sz) for p, r, sz, base in cands if p not in matched and base and base in img]
+        if not active:
+            continue
+        max_sec_all = max(sz for _, _, sz in active) // 0x800
+
+        seen_ranges = []
+        for match in re.finditer(b'\x02\x00\x00\x00', img):
+            o = match.start() - 0x0c
+            if o < 0 or (o & 3) or any(lo <= o < hi for lo, hi in seen_ranges):
+                continue
+            e = _bns_dat_ent(img, o, max_sec_all)
+            if e is None or not e[5]:
+                continue
+            before = []
+            lo = o
+            while (pe := _bns_dat_ent(img, lo - 0x28, max_sec_all)) is not None and pe[5]:
+                before.append(pe)
+                lo -= 0x28
+            ents = list(reversed(before))
+            ents.append(e)
+            hi = o + 0x28
+            while (ne := _bns_dat_ent(img, hi, max_sec_all)) is not None:
+                ents.append(ne)
+                hi += 0x28
+                if not ne[5]:
+                    break
+            seen_ranges.append((lo, hi))
+            if len(ents) < 2:
+                continue
+            end_bytes = max((x[0] + x[1]) * 0x800 for x in ents)
+            z0 = next((x for x in ents if x[2] == 2), None)
+            if z0 is None:
+                continue
+            for p, r, sz in active:
+                if p in matched or end_bytes != sz:
+                    continue
+                boff = z0[0] * 0x800 + (z0[1] * 0x800 - z0[3])
+                with open(p, 'rb') as f:
+                    f.seek(boff)
+                    hdr = f.read(2)
+                if len(hdr) == 2 and hdr[0] == 0x78 and ((hdr[0] << 8) | hdr[1]) % 31 == 0:
+                    rows = []
+                    for sec, nsec, ctype, csz, usz, name in ents:
+                        if ctype == 2:
+                            rows.append((name, sec * 0x800 + (nsec * 0x800 - csz), csz, 2, usz))
+                        elif nsec > 0:
+                            rows.append((name, sec * 0x800, nsec * 0x800, 0, nsec * 0x800))
+                    matched[p] = (r, rows)
+                    break
+
+    if not matched:
+        return [], set()
+    jobs = []
+    step = max(1, sum(e[2] for _, rows in matched.values() for e in rows) / parts)
+    for p, (r, rows) in matched.items():
+        cur, size = [], 0
+        for e in rows:
+            cur.append(e)
+            size += e[2]
+            if size >= step:
+                jobs.append((p, r, (BNS_DAT, tuple(cur))))
+                cur, size = [], 0
+        if cur:
+            jobs.append((p, r, (BNS_DAT, tuple(cur))))
+    return jobs, set(matched)
+
+
 def plan_jobs(files, heads, romfs_v, main_v):
     import idcl, kpka
     liquid = [(p, r, (LIQUID_ARC, n)) for p, r in files if heads[p][:3] == LIQUID_ARC and (n := liquid_index(p)) is not None]
@@ -8560,8 +8703,9 @@ def plan_jobs(files, heads, romfs_v, main_v):
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
     sp_jobs, spkhs = shift_pkh_jobs(files, heads)   # Shift / Marvelous .pkh / .pk archives (GOD EATER 3)
     ba_jobs, ba_paths = bigant_blobset_jobs(files, heads)   # Big Ant Studios data-0.blobset.nx (Cricket 24): schedules shaders.blob and skips hashed non-shader assets
-    big += ba_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in ba_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas and p not in spkhs]
+    bn_jobs, bn_paths = bns_dat_jobs(files, main_v)   # Bandai Namco sector-aligned .DAT archives (GO VACATION: DISC.DAT, RIZ/RIZ.DAT, SHD/SHD.DAT)
+    big += bn_jobs + ba_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in bn_paths and p not in ba_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas and p not in spkhs]
     return big, files
 
 

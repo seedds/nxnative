@@ -755,6 +755,33 @@ static void native_buffers(void) {
     assert(md_out_tex(&d, 0, &b) == 0x100b && native_copies == 2);
     pthread_mutex_destroy(&d.mu);
 }
+static int last_range_off, last_range_size;
+static void save_range(void *b, int off, int size) { (void)b; last_range_off = off; last_range_size = size; }
+static void sdk3_cpu_output_capacity(void) {
+    // SDK 3's DecoderImpl::GetOutputBuffer (NintendoSDK_movie 3.7.0) copies the full NV12 frame
+    // into Buffer::Base() without checking Buffer::Capacity(); SDK 4+ keeps the capacity check.
+    mdec_t d = { .type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .mode = MD_MODE_CPU, .nout = 1, .w = 4, .h = 4, .out_align = 0x20 };
+    uint8_t src[24], dst[24];
+    for (size_t i = 0; i < sizeof src; i++) src[i] = (uint8_t)(0x20 + i);
+    memset(dst, 0, sizeof dst);
+    d.out[0].pic = 1; d.out[0].frm = src;
+    void *self[2] = { NULL, &d };
+    G.data = native_data; G.cap = native_capacity; G.set_range = save_range;
+
+    native_buffer b = { dst, 16 }; // width * height, matching GO VACATION's SetDataAndCapacity call
+    assert(!h_movie_GetOut(self, 0, &b));
+    assert(!memcmp(dst, src, sizeof src) && last_range_off == 0 && last_range_size == (int)sizeof src);
+
+    b.object = NULL;
+    assert(h_movie_GetOut(self, 0, &b) == 0x100b && last_range_size == 0);
+
+    d.out_align = 0; // SDK 4+ still enforces capacity on CPU video buffers
+    memset(dst, 0, sizeof dst);
+    b = (native_buffer){ dst, 16 };
+    assert(h_movie_GetOut(self, 0, &b) == 0x100b && last_range_size == 0 && dst[0] == 0);
+    b.capacity = sizeof dst;
+    assert(!h_movie_GetOut(self, 0, &b) && !memcmp(dst, src, sizeof src) && last_range_size == (int)sizeof src);
+}
 static void save_color_key(void *md, const char *key, int value) {
     if (!strcmp(key, "nv12-colorspace")) *(int *)md = value;
 }
@@ -858,6 +885,8 @@ int main(void) {
     puts("AVC boundaries: short sequences drain, non-IDR timestamps and SEI retain lookahead, Flush discards, zero-depth output stays immediate");
     native_buffers();
     puts("native texture buffers: zero and eight capacity accepted; null and invalid objects rejected");
+    sdk3_cpu_output_capacity();
+    puts("SDK 3 CPU video output buffers: undersized capacity accepted when data is valid; null and SDK 4+ undersized buffers rejected");
     tex_slots();
     puts("native texture: a rendered slot waits for the client's release, or for its next GetOutputBuffer while it has never released one");
     writer w;

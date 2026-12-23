@@ -1576,6 +1576,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** Cyberpunk 2077 (`0400DDB020648000`, update `v262144`). The two caches hold 18,567 material and 530 static records, which give 6,754 distinct shaders. [Initial bring-up](https://github.com/seedds/nxnative/issues/3194) · [PR #3293](https://github.com/seedds/nxnative/pull/3293)
 - **Check:** `test_split_redengine.py` exercises both versions, variable metadata, the material index boundary, the static record count, and NVN2's input map at the start of the code area. Reading the NVN1 offset covered only seven of the thirteen pixel inputs this game uses.
 
+### Bandai Namco sector-aligned `.DAT` archives
+
+- **Symptom:** `[RED] shader … is not in the shader map` on Marine Resort VFX particles (`a8986c9b6d4527db`, `fea35e9f4bdf3fdb`, `046134feb148927e`, `949a7211b3a8a68e`) even though `shader_split.py` extracted `9,110` shaders from `Shaders/`, `Bec/`, `SHD/SHD.DAT`, and `main`.
+- **How it is stored:** `DISC.DAT` (3.63 GB), `RIZ/RIZ.DAT` (416 MB), and `SHD/SHD.DAT` (147 MB) pack 2048-byte sector-aligned entries whose 40-byte index tables live in `main` (`{u32 sector, u32 sectors, u32 flags, u32 ctype, u32 comp_size, u32 uncomp_size, u64 zero, u64 name_ptr}`). Entries with `ctype == 2` store a raw zlib stream right-aligned to the end of their `sectors × 0x800` span (`byte_off = sector × 0x800 + sectors × 0x800 − comp_size`); `ctype == 0` entries are stored raw. Compressed `DISC.DAT#EffCT` and five compressed `RIZ/RIZ.DAT` `FRES` packs hold embedded `VFXB` / `BNSH` shader blocks.
+- **Fix:** `bns_dat_jobs` and `bns_dat_shaders` in `dm/gfx/tools/shader_split.py` structurally locate 40-byte sector tables in `main` whose maximum end offset matches a `.DAT` file's byte length and whose first compressed entry begins with a valid zlib header, then decompress and scan every entry for shaders alongside raw sector spans.
+- **Check:** `dm/tools/tests/test_split_bns_dat.py` verifies table discovery, right-aligned zlib extraction, raw sector extraction, and loud failure on corrupted zlib streams. On GO VACATION, `shader_split.py` rises from `9,110` to `9,981` shaders (`+765` from `DISC.DAT`, `+116` from `RIZ/RIZ.DAT`), all `9,981` compile cleanly on Mac, and the Marine Resort run has zero missing shaders.
+- **Found on:** [GO VACATION](../../dm/games/0100C1800A9B6000/README.md) (1.0.0).
+
 ## Control sections and code
 
 ### Code area and control section layout

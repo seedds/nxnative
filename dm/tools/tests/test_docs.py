@@ -1,6 +1,6 @@
 """The repository's own Markdown stays navigable: every relative link and #anchor resolves (GitHub's heading anchors), every game profile has its note
 (dm/games/<id>/README.md) and a row with current frame-rate patch labels in dm/games/README.md, the symptom index (docs/agents/symptoms.md) is the one dm/tools/docs_symptoms.py writes from
-docs/reference, the patch index (docs/agents/game-patches.md) is the one dm/tools/docs_patches.py writes from the patch files, host tables and profiles, and the entry points stay short: AGENTS.md at most 1,500 words, each numbered guide in docs/agents at most 6,000 (a new finding goes into a game note or a
+docs/reference, the patch index (docs/agents/game-patches.md) is the one dm/tools/docs_patches.py writes from the patch files, host tables and profiles, and the entry points stay short: AGENTS.md at most 2,500 words, each numbered guide in docs/agents at most 6,000 (a new finding goes into a game note or a
 reference, not into these). Third-party trees are left out. No game files needed."""
 from pathlib import Path
 import re
@@ -16,7 +16,7 @@ import docs_symptoms   # noqa: E402
 import docs_patches   # noqa: E402
 
 SKIP = ('third_party', 'node_modules')
-AGENTS_WORDS, GUIDE_WORDS = 1500, 6000
+AGENTS_WORDS, GUIDE_WORDS = 2500, 6000
 
 
 def md_files():

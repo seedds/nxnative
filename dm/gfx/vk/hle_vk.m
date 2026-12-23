@@ -4058,8 +4058,10 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAWIND: {
                 const c_drawind *x = c;
+                if (!x->count) break;
                 if (s->pipe && s->pipe->input_points) { RED1("indirect tessellation draw not implemented"); break; }
-                if (!x->count || !pre_draw(s)) break;
+                if (s->pipe && s->pipe->geom) { RED1("indirect geometry draw not implemented"); break; }
+                if (!pre_draw(s)) break;
                 if (!x->b->mem) { RED1("indirect draw: the buffer has no bound memory"); break; }
                 if (x->indexed && (!s->ib || !s->ib->mem)) { RED1("index buffer not bound"); break; }
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);

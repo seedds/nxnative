@@ -232,31 +232,58 @@ static void check_gpu_geometry_draws(void) {
         { 0.5f, -0.5f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f},  // line end
     };
     uint16_t indices[2] = {1, 2};  // + vertexOffset 1 => vertices 2 and 3
+    VkDrawIndirectCommand pt_ind = {1, 1, 0, 0};
+    VkDrawIndexedIndirectCommand ln_ind = {2, 1, 0, 1, 0};
     VkBuffer vb = make_buf(verts, sizeof verts, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     VkBuffer ib = make_buf(indices, sizeof indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    VkBuffer pt_ind_buf = make_buf(&pt_ind, sizeof pt_ind, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    VkBuffer ln_ind_buf = make_buf(&ln_ind, sizeof ln_ind, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
 
-    VkCommandBuffer cmd = begin_cb();
+    // Unsupported indirect geometry draws must skip cleanly without binding the mesh pipeline for primitive draws.
     VkClearValue clear = {.color = {.float32 = {0, 0, 0, 1}}};
     VkRenderPassBeginInfo rbi = {.renderPass = &rp, .framebuffer = &fb, .renderArea = {{0, 0}, {W, H}}, .clearValueCount = 1, .pClearValues = &clear};
+    VkDeviceSize off0 = 0;
+    float pt_pc[4] = {0.25f, 0.25f, 0, 0};
+    float ln_pc[4] = {0.0f, 0.25f, 0, 0};
+
+    uint64_t draws_before = g_n_draw;
+    VkCommandBuffer ind_cmd = begin_cb();
+    h_vkCmdBeginRenderPass(ind_cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    h_vkCmdBindVertexBuffers(ind_cmd, 0, 1, &vb, &off0);
+    h_vkCmdBindPipeline(ind_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pt_pipe);
+    h_vkCmdPushConstants(ind_cmd, &pl, VK_SHADER_STAGE_GEOMETRY_BIT, 0, 16, pt_pc);
+    h_vkCmdDrawIndirect(ind_cmd, pt_ind_buf, 0, 0, sizeof pt_ind);
+    h_vkCmdDrawIndirect(ind_cmd, pt_ind_buf, 0, 1, sizeof pt_ind);
+    h_vkCmdBindPipeline(ind_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ln_pipe);
+    h_vkCmdBindIndexBuffer(ind_cmd, ib, 0, VK_INDEX_TYPE_UINT16);
+    h_vkCmdPushConstants(ind_cmd, &pl, VK_SHADER_STAGE_GEOMETRY_BIT, 0, 16, ln_pc);
+    h_vkCmdDrawIndexedIndirect(ind_cmd, ln_ind_buf, 0, 1, sizeof ln_ind);
+    h_vkCmdEndRenderPass(ind_cmd);
+    id<MTLBuffer> ind_out = run_and_readback(ind_cmd, im);
+    assert(g_n_draw == draws_before);
+    const uint32_t *ind_px = ind_out.contents;
+    for (uint32_t i = 0; i < W * H; i++) assert(ind_px[i] == 0xff000000);
+
+    VkCommandBuffer cmd = begin_cb();
     h_vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 
-    VkDeviceSize off0 = 0;
     h_vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off0);
     // Point quad at (x=8, y=4): half_ext = (0.25, 0.25) -> covers 4x4 pixels x=[6..9], y=[2..5]
-    float pt_pc[4] = {0.25f, 0.25f, 0, 0};
     h_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pt_pipe);
     h_vkCmdPushConstants(cmd, &pl, VK_SHADER_STAGE_GEOMETRY_BIT, 0, 16, pt_pc);
     h_vkCmdDraw(cmd, 1, 1, 0, 0);
+    h_vkCmdDrawIndirect(cmd, pt_ind_buf, 0, 1, sizeof pt_ind);
 
     // Horizontal line band at y=12, x=[4..11]: half_ext.y = 0.25 -> covers 4 rows y=[10..13], x=[4..11]
-    float ln_pc[4] = {0.0f, 0.25f, 0, 0};
     h_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ln_pipe);
     h_vkCmdBindIndexBuffer(cmd, ib, 0, VK_INDEX_TYPE_UINT16);
     h_vkCmdPushConstants(cmd, &pl, VK_SHADER_STAGE_GEOMETRY_BIT, 0, 16, ln_pc);
     h_vkCmdDrawIndexed(cmd, 2, 1, 0, 1, 0);
+    h_vkCmdDrawIndexedIndirect(cmd, ln_ind_buf, 0, 1, sizeof ln_ind);
 
     h_vkCmdEndRenderPass(cmd);
     id<MTLBuffer> out = run_and_readback(cmd, im);
+    assert(g_n_draw == draws_before + 2);
     const uint32_t *px = out.contents;
 
     // Verify expanded point quad (red 0xff0000ff) spans multiple pixels around (8,4)
@@ -280,7 +307,7 @@ static void check_gpu_geometry_draws(void) {
 
     h_vkDestroyPipeline(&g_device, pt_pipe, NULL);
     h_vkDestroyPipeline(&g_device, ln_pipe, NULL);
-    free_buf(vb); free_buf(ib);
+    free_buf(vb); free_buf(ib); free_buf(pt_ind_buf); free_buf(ln_ind_buf);
     h_vkDestroyImage(&g_device, im, NULL);
     g_lib = nil;
     free(g_sh); g_sh = NULL; g_nsh = 0;

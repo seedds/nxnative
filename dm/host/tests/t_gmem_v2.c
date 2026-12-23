@@ -384,6 +384,23 @@ static void test_m1_runtime_budget_gate(void) {
     nvn_gmem_v2_plan(grown_rng, 3, 0, 0, rad_end, &plan_grown);
     assert(plan_grown.m1_valid == 0);
     assert(nvn_gmem_v2_clamp_fc(2, plan_grown.m1_valid, 0, 0) == 1);
+
+    // 4. Mode 1 2x-wrap expansion guard (cur_wrap_size + new_wrap_size > budget_bytes):
+    //    holding both old (deferred-released) and new wraps in g_res simultaneously must not exceed budget.
+    //    Example: 512 MiB budget, existing 256 MiB wrap, expanding to 320 MiB -> 256 + 320 = 576 > 512 -> refuse expand, keep existing wrap!
+    assert(nvn_gmem_v2_m1_within_budget(320ull * MiB, budget) == 1);
+    assert(nvn_gmem_v2_m1_expand_within_budget(256ull * MiB, 320ull * MiB, budget) == 0);
+    //    Expanding 200 MiB -> 312 MiB: 200 + 312 = 512 <= 512 -> allowed
+    assert(nvn_gmem_v2_m1_expand_within_budget(200ull * MiB, 312ull * MiB, budget) == 1);
+    //    Zero new wrap or uint64_t overflow -> refused
+    assert(nvn_gmem_v2_m1_expand_within_budget(256ull * MiB, 0, budget) == 0);
+    assert(nvn_gmem_v2_m1_expand_within_budget(UINT64_MAX - 10ull, 20ull, UINT64_MAX) == 0);
+    //    Keeping existing wrap active after skipping expand still yields m1_valid=1 with existing [sp1.wrap_lo, sp1.wrap_hi)
+    nvn_gmem_v2_plan_t plan_kept;
+    nvn_gmem_v2_plan(grown_rng, 3, 0, 0, rad_end, &plan_kept);
+    assert(nvn_gmem_v2_apply_m1_wrap(&plan_kept, 0, sp1.wrap_lo, sp1.wrap_hi, 0x0000005000000000ull, 0u) == 1);
+    assert(plan_kept.m1_valid == 1 && plan_kept.m1_lo == sp1.wrap_lo && plan_kept.m1_hi == sp1.wrap_hi);
+    assert(nvn_gmem_v2_clamp_fc(2, plan_kept.m1_valid, 1, 0) == 2);
 }
 
 static void test_interior_l2_block_dedup(void) {

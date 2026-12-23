@@ -24,9 +24,41 @@ from dmsh_rewrite import raw_cache_by_value, raw_noinline   # noqa: E402
 
 LDG = (0x000ea200081e890f, 0x0000000405067981)   # LDG.E R6, [R5.64 + UR4]: R5 the thread index, an address the translator traces to no storage buffer
 ATOMG_INC = (0x000fe200019ee100, 0x00000009050673a8)   # ATOMG.E.INC.STRONG.GPU PT, R6, [R5.64], R9: global atomic write through untraced address R5.64
-HELPER = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, const device (_\d+)& \w+\)\n\{\n')
-RW_LOAD_HELPER = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+\)\n\{\n')
-RW_ATOM_HELPER = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+, device (_\d+)& \w+\)\n\{\n')
+# Helpers may carry hoisted unified-gmem header/LICM int args and a trailing gmem_vec spvUnsafeArray ref (GlobalToStorage.UnifiedGmem.cs).
+_INT_ARGS = r'(?:thread const int& _\d+, )+'
+_VEC_TAIL = r'(?:, thread spvUnsafeArray<uint, 3>& (_\d+))?'
+HELPER = re.compile(rf'(?m)^int (_\d+)\(({_INT_ARGS}const device (_\d+)& \w+{_VEC_TAIL})\)\n\{{([\s\S]*?)^\}}')
+RW_LOAD_HELPER = re.compile(rf'(?m)^int (_\d+)\(({_INT_ARGS}device (_\d+)& \w+{_VEC_TAIL})\)\n\{{([\s\S]*?)^\}}')
+RW_ATOM_HELPER = re.compile(rf'(?m)^int (_\d+)\(({_INT_ARGS}device (_\d+)& \w+, device (_\d+)& \w+{_VEC_TAIL})\)\n\{{([\s\S]*?)^\}}')
+OFF_HELPER = re.compile(r'(?m)^int (_\d+)\(([^)]+)\)\n\{([\s\S]*?)^\}')
+
+
+def _find_scalar_helper(msl, rw=False):
+    pat = RW_LOAD_HELPER if rw else HELPER
+    for m in pat.finditer(msl):
+        if 'dmsh_raw_find(' in m.group(5) and 'device uint*>' in m.group(5):
+            return m
+    return None
+
+
+def _find_vec_helper(msl):
+    for m in HELPER.finditer(msl):
+        if m.group(4) and 'dmsh_raw_find(' in m.group(5) and 'const device uint*>' not in m.group(5) and re.search(r'reinterpret_cast<const device uint[24]\*>', m.group(5)):
+            return m
+    return None
+
+
+def _find_off_helper(msl):
+    for m in OFF_HELPER.finditer(msl):
+        b = m.group(3)
+        if 'dmsh_raw_find(' not in b and 'dmsh_raw_base(' not in b and re.search(r'int _\d+ = _\d+ \+ 4;\n\s+bool ', b):
+            return m
+    return None
+
+
+def _extra_int_zeros(params, base_ints):
+    n = params.count('thread const int&') - base_ints
+    return ', 0' * max(0, n)
 
 # The pool table as the host writes it (nvn_mtl.m gmem_map, dmsh_abi.h DMSH_GMEM_MAP_* / DMSH_GMEM_RADIX_WORD):
 # GMEM_MAP_ENTRIES entries of 8 words {start lo, start hi, end lo, end hi, delta lo, delta hi, 0, span}, followed at word
@@ -76,7 +108,8 @@ static int expect(uint64_t a, int64_t *pool) { for (int p = 0; p < POOLS; p++) i
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
-    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+    id<MTLFunction> fn = [l newFunctionWithName:@"k" constantValues:[MTLFunctionConstantValues new] error:&e]; if (!fn) { puts(e.description.UTF8String); return 2; }
+    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:fn error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
     id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:MAP_ENTRIES * 32 + 65536 options:MTLResourceStorageModeShared];
     uint32_t *t = map.contents; memset(t, 0, map.length); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
     for (int p = 0; p < POOLS; p++) {
@@ -111,7 +144,7 @@ class RawLast(Translated):
 
     def test_two_loads_use_direct_radix_find_without_software_cache(self):
         msl = self.msl()
-        m = HELPER.search(msl)
+        m = _find_scalar_helper(msl)
         self.assertTrue(m, msl[:3000])
         name = m.group(1)
         main = msl[msl.index('kernel void main0'):]
@@ -128,11 +161,15 @@ class RawLast(Translated):
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_reads_on_gpu(self):
         msl = self.msl()
-        m = HELPER.search(msl)
+        m = _find_scalar_helper(msl)
+        self.assertTrue(m, msl[:3000])
+        z = _extra_int_zeros(m.group(2), 2)
+        vdecl = '    spvUnsafeArray<uint, 3> vec;\n' if m.group(4) else ''
+        varg = ', vec' if m.group(4) else ''
         kernel = (msl[:msl.index('kernel void main0')] +
-                  f'kernel void k(const device {m.group(2)}& map [[buffer(0)]], const device uint2* addr [[buffer(1)]], device int* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n'
-                  '{\n    for (int s = 0; s < 26; s++)\n    {\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
-                  f'        out[id * 26 + s] = {m.group(1)}(lo, hi, map);\n    }}\n}}\n')
+                  f'kernel void k(const device {m.group(3)}& map [[buffer(0)]], const device uint2* addr [[buffer(1)]], device int* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n'
+                  f'{{\n{vdecl}    for (int s = 0; s < 26; s++)\n    {{\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
+                  f'        out[id * 26 + s] = {m.group(1)}(lo, hi{z}, map{varg});\n    }}\n}}\n')
         rewritten = raw_noinline(kernel)
         self.assertIn('static inline __attribute__((always_inline))\nint dmsh_raw_find(', rewritten)
         for form, src in (('inline', kernel), ('rewritten', rewritten)):
@@ -153,24 +190,29 @@ class RawLast(Translated):
         # 4 GiB-straddling pool log their entry bits in gmem_log, and unmapped writes log nothing.
         code = (s2r_tid(9), s2r_tid(5), LDG, STORE, ATOMG_INC, STORE)
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
-        ml = RW_LOAD_HELPER.search(msl)
+        ml = _find_scalar_helper(msl, rw=True)
         ma = RW_ATOM_HELPER.search(msl)
         self.assertTrue(ml and ma, msl[:4000])
+        zl = _extra_int_zeros(ml.group(2), 2)
+        za = _extra_int_zeros(ma.group(2), 4)
+        vdecl = '    spvUnsafeArray<uint, 3> vec;\n' if (ml.group(4) or ma.group(5)) else ''
+        vlarg = ', vec' if ml.group(4) else ''
+        vaarg = ', vec' if ma.group(5) else ''
         kernel = (msl[:msl.index('kernel void main0')] +
-                  f'kernel void k(device {ml.group(2)}& map [[buffer(0)]], device {ma.group(3)}& log [[buffer(1)]], const device uint2* addr [[buffer(2)]], device int* out [[buffer(3)]], uint id [[thread_position_in_grid]])\n'
-                  '{\n'
+                  f'kernel void k(device {ml.group(3)}& map [[buffer(0)]], device {ma.group(4)}& log [[buffer(1)]], const device uint2* addr [[buffer(2)]], device int* out [[buffer(3)]], uint id [[thread_position_in_grid]])\n'
+                  f'{{\n{vdecl}'
                   '    int lo0 = int(addr[id * 6 + 0].x), hi0 = int(addr[id * 6 + 0].y);\n'
-                  f'    out[id * 6 + 0] = {ml.group(1)}(lo0, hi0, map);\n'
+                  f'    out[id * 6 + 0] = {ml.group(1)}(lo0, hi0{zl}, map{vlarg});\n'
                   '    int lo1 = int(addr[id * 6 + 1].x), hi1 = int(addr[id * 6 + 1].y);\n'
-                  f'    out[id * 6 + 1] = {ml.group(1)}(lo1, hi1, map);\n'
+                  f'    out[id * 6 + 1] = {ml.group(1)}(lo1, hi1{zl}, map{vlarg});\n'
                   '    int lo2 = int(addr[id * 6 + 2].x), hi2 = int(addr[id * 6 + 2].y);\n'
-                  f'    out[id * 6 + 2] = {ma.group(1)}(lo2, hi2, 10, 11, map, log);\n'
+                  f'    out[id * 6 + 2] = {ma.group(1)}(lo2, hi2, 10, 11{za}, map, log{vaarg});\n'
                   '    int lo3 = int(addr[id * 6 + 3].x), hi3 = int(addr[id * 6 + 3].y);\n'
-                  f'    out[id * 6 + 3] = {ma.group(1)}(lo3, hi3, 11, 12, map, log);\n'
+                  f'    out[id * 6 + 3] = {ma.group(1)}(lo3, hi3, 11, 12{za}, map, log{vaarg});\n'
                   '    int lo4 = int(addr[id * 6 + 4].x), hi4 = int(addr[id * 6 + 4].y);\n'
-                  f'    out[id * 6 + 4] = {ma.group(1)}(lo4, hi4, 12, 13, map, log);\n'
+                  f'    out[id * 6 + 4] = {ma.group(1)}(lo4, hi4, 12, 13{za}, map, log{vaarg});\n'
                   '    int lo5 = int(addr[id * 6 + 5].x), hi5 = int(addr[id * 6 + 5].y);\n'
-                  f'    out[id * 6 + 5] = {ma.group(1)}(lo5, hi5, 0, 99, map, log);\n'
+                  f'    out[id * 6 + 5] = {ma.group(1)}(lo5, hi5, 0, 99{za}, map, log{vaarg});\n'
                   '}\n')
         rw_runner = MAP_DEFINES + '''#import <Metal/Metal.h>
 #include <stdio.h>
@@ -178,7 +220,8 @@ class RawLast(Translated):
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
-    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+    id<MTLFunction> fn = [l newFunctionWithName:@"k" constantValues:[MTLFunctionConstantValues new] error:&e]; if (!fn) { puts(e.description.UTF8String); return 2; }
+    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:fn error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
     id<MTLBuffer> pool[3], map = [d newBufferWithLength:MAP_ENTRIES * 32 + 65536 options:MTLResourceStorageModeShared], log = [d newBufferWithLength:(MAP_ENTRIES / 32) * 4 options:MTLResourceStorageModeShared];
     uint32_t *t = map.contents; memset(t, 0, map.length); memset(log.contents, 0, (MAP_ENTRIES / 32) * 4); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
     // Entry 1: pool A (L3-split with B). Entry 2: pool B. Entry 3: 4 GiB-straddling pool C.
@@ -238,50 +281,56 @@ class RawVector(Translated):
 
     def test_one_vector_load_for_the_four_words(self):
         msl = self.msl()
-        m = VEC_HELPER.search(msl)
+        m = _find_vec_helper(msl)
         self.assertTrue(m, msl[:3000])
-        helper = msl[m.end():msl.index('\n}\n', m.end())]
-        self.assertEqual(len(re.findall(r'uint4 _\d+ = \*\(reinterpret_cast<const device uint4\*>', helper)), 1, helper[-1500:])
+        helper = m.group(5)
+        # Exactly one 128-bit data load per path (FC=0 radix, FC=1 unified L1/L2, FC=2 Mode 1) writing vec[0..2], and zero scalar word loads
+        vec_var = re.escape(m.group(4))
+        self.assertGreaterEqual(len(re.findall(rf'uint4 (_\d+) = \*\(reinterpret_cast<const device uint4\*>', helper)), 1, helper[-1500:])
+        self.assertEqual(len(re.findall(rf'{vec_var}\[0\] = _\d+\.y;', helper)), 3 if 'dm_gmem_v2' in helper else 1, helper[-1500:])
         self.assertNotRegex(helper, r'reinterpret_cast<const device uint\*>')   # no word loads besides it
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(m.group(1) + r'\(', main)), 1)
-        scalar = HELPER.search(msl)
+        scalar = _find_scalar_helper(msl)
         self.assertFalse(scalar and re.search(scalar.group(1) + r'\(', main), 'a word of the 128-bit load went through the scalar helper')
-        for k in range(3): self.assertRegex(main, re.escape(m.group(3)) + rf'\[{k}\]')
+        for k in range(3): self.assertRegex(main, vec_var + rf'\[{k}\]')
 
     def test_a_miss_zeroes_the_other_words(self):   # gmem_vec has no initial value and the caller reads its words after the call
         msl = self.msl()
-        m = VEC_HELPER.search(msl)
-        helper = msl[m.end():msl.index('\n}\n', m.end())]
+        m = _find_vec_helper(msl)
+        self.assertTrue(m, msl[:3000])
+        helper = m.group(5)
         miss = helper[helper.rindex('return'):]
         self.assertTrue(miss.startswith('return 0;'), miss)
         before = helper[:helper.rindex('return')]
         before = before[max(before.rindex('}'), before.rindex('{')):]   # the miss path: the straight run of lines that ends in its return
-        for k in range(3): self.assertIn(f'{m.group(3)}[{k}] = 0u;', before, helper[-600:])
+        for k in range(3): self.assertIn(f'{m.group(4)}[{k}] = 0u;', before, helper[-600:])
 
     def test_a_64_bit_miss_zeroes_its_other_word(self):
         ldg64 = ((LDG[0] & ~(7 << 9)) | 5 << 9, (LDG[1] & ~(0xff << 16)) | 12 << 16)   # LDG.E.64 R12, [R5.64 + UR4]: size bits = 5 (B64), R12..R13
         code = (s2r_tid(9), s2r_tid(5), ldg64, sts(12, 0), sts(13, 4))
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
-        m = VEC_HELPER.search(msl)
+        m = _find_vec_helper(msl)
         self.assertTrue(m, msl[:3000])
-        helper = msl[m.end():msl.index('\n}\n', m.end())]
+        helper = m.group(5)
         self.assertIn('uint2 ', helper)
         before = helper[:helper.rindex('return')]
         before = before[max(before.rindex('}'), before.rindex('{')):]
         self.assertTrue(helper[helper.rindex('return'):].startswith('return 0;'))
-        self.assertIn(f'{m.group(3)}[0] = 0u;', before, helper[-600:])
-        self.assertNotIn(f'{m.group(3)}[1] = 0u;', before)
+        self.assertIn(f'{m.group(4)}[0] = 0u;', before, helper[-600:])
+        self.assertNotIn(f'{m.group(4)}[1] = 0u;', before)
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_reads_on_gpu(self):
         msl = self.msl()
-        m = VEC_HELPER.search(msl)
+        m = _find_vec_helper(msl)
+        self.assertTrue(m, msl[:3000])
+        z = _extra_int_zeros(m.group(2), 2)
         # each step's word 0 when words 1..3 are the next three of its pool (value() counts words), 0 where it reads no pool; the runner's addresses keep all four in one pool
         kernel = (msl[:msl.index('kernel void main0')] +
-                  f'kernel void k(const device {m.group(2)}& map [[buffer(0)]], const device uint2* addr [[buffer(1)]], device int* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n'
+                  f'kernel void k(const device {m.group(3)}& map [[buffer(0)]], const device uint2* addr [[buffer(1)]], device int* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n'
                   '{\n    spvUnsafeArray<uint, 3> vec;\n    for (int s = 0; s < 26; s++)\n    {\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
-                  f'        vec[0] = vec[1] = vec[2] = 0xdeadu; int w = {m.group(1)}(lo, hi, map, vec);\n'   # a miss must not leave them as they were
+                  f'        vec[0] = vec[1] = vec[2] = 0xdeadu; int w = {m.group(1)}(lo, hi{z}, map, vec);\n'   # a miss must not leave them as they were
                   '        out[id * 26 + s] = (w == 0 && vec[0] == 0u && vec[1] == 0u && vec[2] == 0u) || (vec[0] == uint(w) + 1u && vec[1] == uint(w) + 2u && vec[2] == uint(w) + 3u) ? w : int(0xdead);\n    }\n}\n')
         rewritten = raw_noinline(kernel)
         for form, src in (('inline', kernel), ('rewritten', rewritten)):
@@ -310,11 +359,11 @@ class RawVectorPair(Translated):
 
     def test_a_word_of_the_next_load_is_not_read_from_this_ones_vector(self):
         msl = self.msl()
-        vec, scalar = VEC_HELPER.search(msl), HELPER.search(msl)
+        vec, scalar = _find_vec_helper(msl), _find_scalar_helper(msl)
         self.assertTrue(vec, msl[:3000])
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(vec.group(1) + r'\(', main)), 1, main[:3000])
-        self.assertNotRegex(main, re.escape(vec.group(3)) + r'\[\d\]', 'a word was read from the vector call\'s gmem_vec')
+        self.assertNotRegex(main, re.escape(vec.group(4)) + r'\[\d\]', 'a word was read from the vector call\'s gmem_vec')
         self.assertTrue(scalar and len(re.findall(scalar.group(1) + r'\(', main)) == 1, 'the second load\'s word 2 has no lookup of its own:\n' + main[:3000])
 
 
@@ -332,7 +381,8 @@ static int expect(uint64_t a) { for (int p = 0; p < POOLS; p++) if (a >= GUEST[p
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
-    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+    id<MTLFunction> fn = [l newFunctionWithName:@"k" constantValues:[MTLFunctionConstantValues new] error:&e]; if (!fn) { puts(e.description.UTF8String); return 2; }
+    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:fn error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
     id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:MAP_ENTRIES * 32 + 65536 options:MTLResourceStorageModeShared];
     uint32_t *t = map.contents; memset(t, 0, map.length); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
     for (int p = 0; p < POOLS; p++) {
@@ -381,10 +431,9 @@ class RawCoalesced(Translated):
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'dmsh_raw_base\(', main)), 1, main)
         # Coalesced load helper takes no gmem_map buffer and makes no dmsh_raw_find call
-        off_fn = re.search(r'(?m)^int (_\d+)\(([^)]+)\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
-        body = msl[off_fn.end():msl.index('\n}\n', off_fn.end())]
-        self.assertNotIn('dmsh_raw_find(', body)
+        self.assertNotIn('dmsh_raw_find(', off_fn.group(3))
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 4, main)
 
     def test_ampere_task_mesh_stage_skips_coalescing(self):
@@ -397,24 +446,28 @@ class RawCoalesced(Translated):
                 sts(6, 0), sts(7, 4), sts(8, 8), sts(10, 12))
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000, stage_memory=[0, 0, 0, 0, 0])
         self.assertNotIn('dmsh_raw_base(', msl)
-        self.assertTrue(HELPER.search(msl), msl[:3000])
+        self.assertTrue(_find_scalar_helper(msl), msl[:3000])
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_coalesced_reads_and_boundary_straddles_on_gpu(self):
         msl = self.msl()
-        bm = re.search(r'(?m)^int dmsh_raw_base\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, const device (_\d+)& \w+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+\)', msl)
+        bm = re.search(rf'(?m)^int dmsh_raw_base\(({_INT_ARGS}const device (_\d+)& \w+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+{_VEC_TAIL})\)', msl)
         self.assertTrue(bm, msl[:4000])
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
+        zb = _extra_int_zeros(bm.group(1), 3)
+        vdecl = '    spvUnsafeArray<uint, 3> vec;\n' if bm.group(3) else ''
+        varg = ', vec' if bm.group(3) else ''
+        oz = _extra_int_zeros(off_fn.group(2), 8)
         kernel = (msl[:msl.index('kernel void main0')] +
-                  f'kernel void k(const device {bm.group(1)}& map [[buffer(0)]], const device uint2* bases [[buffer(1)]], device int* out [[buffer(2)]])\n'
-                  '{\n    uint h0lo = 0u, h0hi = 0u, h1lo = 0u, h1hi = 0u, sp = 0u, r1 = 0u;\n'
+                  f'kernel void k(const device {bm.group(2)}& map [[buffer(0)]], const device uint2* bases [[buffer(1)]], device int* out [[buffer(2)]])\n'
+                  f'{{\n{vdecl}    uint h0lo = 0u, h0hi = 0u, h1lo = 0u, h1hi = 0u, sp = 0u, r1 = 0u;\n'
                   '    const int offs[4] = {0, 4, 16, 32};\n'
                   '    for (int i = 0; i < 8; i++)\n    {\n'
                   '        int lo = int(bases[i].x), hi = int(bases[i].y);\n'
-                  '        int r0 = dmsh_raw_base(lo, hi, 36, map, h0lo, h0hi, h1lo, h1hi, sp, r1);\n'
+                  f'        int r0 = dmsh_raw_base(lo, hi, 36{zb}, map, h0lo, h0hi, h1lo, h1hi, sp, r1{varg});\n'
                   '        for (int j = 0; j < 4; j++)\n'
-                  f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), r0, int(h1lo), int(h1hi), int(sp), int(r1), offs[j]);\n'
+                  f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), r0, int(h1lo), int(h1hi), int(sp), int(r1), offs[j]{oz});\n'
                   '    }\n}\n')
         for form, src in (('inline', kernel), ('rewritten', raw_noinline(kernel))):
             with tempfile.TemporaryDirectory() as w:
@@ -477,11 +530,11 @@ class BindlessCbCoalesced(Translated):
         self.assertIn('int dmsh_raw_base(', msl)
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 4, main)
         # No uncoalesced scalar raw load helper remains.
-        self.assertIsNone(HELPER.search(msl))
+        self.assertIsNone(_find_scalar_helper(msl))
 
     def test_size_two_bindless_dynamic_pair_does_not_coalesce(self):
         # A standalone dynamic-index LDC.64 (2 loads: word and word+4) stays uncoalesced because dmsh_raw_base + 2 LoadRawOff
@@ -508,7 +561,7 @@ class BindlessCbCoalesced(Translated):
         self.assertIn('int dmsh_raw_base(', msl)
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
 
@@ -525,7 +578,7 @@ class BindlessCbCoalesced(Translated):
         self.assertIn('int dmsh_raw_base(', msl)
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
 
@@ -546,7 +599,7 @@ class BindlessCbCoalesced(Translated):
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
         self.assertIn('& (-4)', main)   # unaligned Rb keeps the 4-byte alignment mask once before dmsh_raw_base
-        self.assertIsNone(HELPER.search(msl))
+        self.assertIsNone(_find_scalar_helper(msl))
 
         # Aligned dynamic index Rb = R12 << 4 (via LEA R12, R12, RZ, 4): KnownAlign >= 4 elides the redundant & -4
         code_aligned = (
@@ -562,7 +615,7 @@ class BindlessCbCoalesced(Translated):
         main_a = msl_a[msl_a.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main_a)), 1, main_a)
         self.assertNotIn('& (-4)', main_a)   # redundant mask elided when Rb is already 16-byte aligned
-        self.assertIsNone(HELPER.search(msl_a))
+        self.assertIsNone(_find_scalar_helper(msl_a))
 
     def test_sibling_guarded_blocks_hoist_to_lca(self):
         # Four predicated bindless-CB loads across 4 sibling blocks sharing a dominating handle (UR4, UR5)
@@ -584,7 +637,7 @@ class BindlessCbCoalesced(Translated):
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
         # Hoisted dmsh_raw_base precedes the first guarded branch
         self.assertLess(main.index('dmsh_raw_base('), main.index('if ('), main)
-        self.assertIsNone(HELPER.search(msl))
+        self.assertIsNone(_find_scalar_helper(msl))
         # Generated Metal must compile cleanly (proves SSA dominance of all hoisted operands)
         if shutil.which('xcrun') and sys.platform == 'darwin':
             with tempfile.TemporaryDirectory() as w:
@@ -635,7 +688,7 @@ class BindlessCbCoalesced(Translated):
             sts(6, 0), sts(7, 4), sts(8, 8),
         )
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
-        bm = re.search(r'(?m)^int dmsh_raw_base\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+, thread uint&', msl)
+        bm = re.search(rf'(?m)^int dmsh_raw_base\({_INT_ARGS}device (_\d+)& \w+, thread uint&', msl)
         self.assertTrue(bm, msl[:4000])
         self.assertTrue(RW_ATOM_HELPER.search(msl), msl[:4000])
 

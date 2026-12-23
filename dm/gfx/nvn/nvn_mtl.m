@@ -26594,6 +26594,29 @@ static int gmem_v2_heap_wrap(const nvn_gmem_v2_range_t *ranges, size_t n_ranges,
     uint64_t ws_bytes = gmem_v2_platform_working_set();
     int64_t ov_mb = gmem_v2_m1_budget_override_mb();
     uint64_t budget_bytes = nvn_gmem_v2_m1_budget_bytes(ws_bytes, TARGET_OS_IPHONE ? 1 : 0, ov_mb);
+    if (g_gmem_heap_buf) {
+        uint64_t cur_wrap_size = g_gmem_heap_end - g_gmem_heap_base;
+        if (!nvn_gmem_v2_m1_expand_within_budget(cur_wrap_size, span.wrap_size, budget_bytes)) {
+            // Do NOT re-wrap/expand g_gmem_heap_buf: holding both old (deferred-released) and new
+            // wraps in g_res simultaneously would exceed budget_bytes (risking mlock errno 35 /
+            // IOGPUGroupMemory panic). Keep the existing g_gmem_heap_buf intact and active; GPU
+            // Option B per-pointer fallback handles any pool outside [g_gmem_heap_base, g_gmem_heap_end).
+            static int g_gmem_heap_expand_skip_logged;
+            if (!g_gmem_heap_expand_skip_logged) {
+                g_gmem_heap_expand_skip_logged = 1;
+                MLOG("raw global memory: [gmem_v2] m1=1 expand skipped (2x-wrap cur_mb=%llu + new_mb=%llu > budget_mb=%llu, working_set_mb=%llu); keeping existing wrap lo=0x%llx hi=0x%llx (Option B L1/L2 fallback for outside pools)",
+                     (unsigned long long)(cur_wrap_size >> 20), (unsigned long long)(span.wrap_size >> 20),
+                     (unsigned long long)(budget_bytes >> 20), (unsigned long long)(ws_bytes >> 20),
+                     (unsigned long long)g_gmem_heap_base, (unsigned long long)g_gmem_heap_end);
+            }
+            if (out_span) {
+                out_span->wrap_lo = g_gmem_heap_base;
+                out_span->wrap_hi = g_gmem_heap_end;
+                out_span->wrap_size = cur_wrap_size;
+            }
+            return 1;
+        }
+    }
     if (!nvn_gmem_v2_m1_within_budget(span.wrap_size, budget_bytes)) {
         snprintf(g_gmem_heap_fail, sizeof g_gmem_heap_fail, "wrap_%lluMiB_gt_budget_%lluMiB_ws_%lluMiB",
                  (unsigned long long)(span.wrap_size >> 20), (unsigned long long)(budget_bytes >> 20),

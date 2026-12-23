@@ -394,6 +394,16 @@ static inline int nvn_gmem_v2_m1_within_budget(uint64_t wrap_bytes, uint64_t bud
     return wrap_bytes > 0 && wrap_bytes <= budget_bytes;
 }
 
+// Expansion guard: replacing an existing Mode 1 wrap of cur_wrap_bytes with new_wrap_bytes
+// temporarily holds BOTH wraps in g_res simultaneously until defer_obj_release completes.
+// Refuse to re-wrap whenever cur_wrap_bytes + new_wrap_bytes > budget_bytes (keeping the
+// existing wrap active; GPU Option B falls back to L1/L2 for pools outside [cur_lo, cur_hi)).
+static inline int nvn_gmem_v2_m1_expand_within_budget(uint64_t cur_wrap_bytes, uint64_t new_wrap_bytes, uint64_t budget_bytes) {
+    if (new_wrap_bytes == 0) return 0;
+    if (cur_wrap_bytes > UINT64_MAX - new_wrap_bytes) return 0;
+    return (cur_wrap_bytes + new_wrap_bytes) <= budget_bytes;
+}
+
 // Fail-closed FC clamp: never dispatch FC=2 (Mode 1) when m1_valid==0 (would read all-0s from zeroed m1_hi),
 // and clamp gmem_log writers to FC=1 when Mode 1 wraps multi-pool g_heap (no per-pool map_idx).
 static inline int nvn_gmem_v2_clamp_fc(int req_fc, int m1_valid, int m1_is_heap, int has_gmem_log) {

@@ -282,7 +282,7 @@ kernel void main0(device uint* o [[buffer(0)]])
         mwa_sec = mwa_sec[:mwa_sec.index('\n}\n')]
         self.assertIn('strcmp(e, "0") != 0 : 0', mwa_sec)
         # Every host specialization path wires fc_set_mwa, and compute archive lookup recognizes dm_mwa3_fc
-        for fn_head in ('static id<MTLFunction> fn_load(', 'static FnOff *fn_off(', 'static id<MTLFunction> side_spec(', 'static MTL4FunctionDescriptor *pre_fn(', 'static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap) {'):
+        for fn_head in ('static id<MTLFunction> fn_load(', 'static FnOff *fn_off(', 'static id<MTLFunction> side_spec(', 'static MTL4FunctionDescriptor *pre_fn_ex(', 'static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap) {'):
             sec = m[m.index(fn_head):]
             sec = sec[:sec.index('\n}\n')]
             self.assertIn('fc_set_mwa(', sec, fn_head)

@@ -252,6 +252,52 @@ static void replay(prog_t *pg, prog_t *green_pg, tex_t *t, tex_t *copy) {
     }
     mtl_pool_del(mem); free(mem);
 }
+static void replay_unbind_barrier(prog_t *red_pg, prog_t *green_pg, id<MTLLibrary> lib, NvShader *vs, tex_t *t) {
+    prog_t rd = {.serial = 882020};
+    NvProg *pr = [NvProg new]; pr->sh[0] = vs;
+    pr->sh[1] = read_shader(lib, @"read_tex_at0", 1, NVN_RB_TEX, NVN_DPF_FLOAT);
+    serial_put(rd.serial, pr);
+    mtl_reg_tex(611, t, NULL);
+    p_set_rt rt = {.n = 1}; rt.color[0] = t; p_set_rt empty = {0};
+    p_scissor left = {.w = 4, .h = 8}, right = {.x = 4, .w = 4, .h = 8};
+    uint32_t bar32 = 0x32u;
+    chain seed = {0}; emit(&seed, OP_SET_RT, &rt, sizeof rt);
+    p_clear_color blue = {.index = 0, .mask = 0xf, .rgba = {0, 0, 1, 1}};
+    emit(&seed, OP_CLEAR_COLOR, &blue, sizeof blue);
+    // 1. A -> SET_RT(empty) + BAR(0x32) -> SET_RT(A) continues one pass under DM_NVN_UNBIND_DEFER=1.
+    {
+        chain c = {0}; emit(&c, OP_SET_RT, &rt, sizeof rt);
+        emit(&c, OP_SCISSOR, &left, sizeof left); program(&c, red_pg, 3); triangle(&c);
+        emit(&c, OP_SET_RT, &empty, sizeof empty);
+        emit(&c, OP_BARRIER, &bar32, sizeof bar32);
+        emit(&c, OP_SET_RT, &rt, sizeof rt);
+        emit(&c, OP_SCISSOR, &right, sizeof right); program(&c, green_pg, 3); triangle(&c);
+        CHECK(seeded_replay(&seed, &c) == (rtc_on() && unb_bar_on() ? 1u : 2u),
+              "empty unbind + non-indirect barrier (0x32) + rebind continues one pass");
+        id<MTLBuffer> b = read_pixels(t, MTLBlitOptionNone);
+        if (b) {
+            int ok = 1;
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+                const uint8_t *p = (const uint8_t *)b.contents + y * 256 + x * 4;
+                ok &= p[0] == (x < 4 ? 255 : 0) && p[1] == (x < 4 ? 0 : 255) && p[2] == 0 && p[3] == 255;
+            }
+            CHECK(ok, "continued pass across non-indirect barrier writes exact halves");
+        }
+    }
+    // 2. A -> SET_RT(empty) + BAR(0x32) -> SET_RT(A) + sample(A) splits to preserve read-after-write hazard.
+    {
+        chain c = {0}; emit(&c, OP_SET_RT, &rt, sizeof rt);
+        emit(&c, OP_SCISSOR, &left, sizeof left); program(&c, red_pg, 3); triangle(&c);
+        emit(&c, OP_SET_RT, &empty, sizeof empty);
+        emit(&c, OP_BARRIER, &bar32, sizeof bar32);
+        emit(&c, OP_SET_RT, &rt, sizeof rt);
+        p_bind_tex1 bt = {.stage = 1, .slot = 2, .h = 611};
+        emit(&c, OP_BIND_TEX1, &bt, sizeof bt);
+        emit(&c, OP_SCISSOR, &right, sizeof right); program(&c, &rd, 3); triangle(&c);
+        CHECK(seeded_replay(&seed, &c) == 2u, "sampling A after empty unbind + BAR(0x32) + rebind splits the pass");
+        pixels(t, 255, 0, "sampling A after BAR(0x32) reads red from the first pass");
+    }
+}
 static void replay_handles(prog_t *red_pg, prog_t *green_pg, id<MTLLibrary> lib, NvShader *vs, tex_t *t, tex_t *source) {
     void *mem=NULL; if (posix_memalign(&mem,getpagesize(),getpagesize())) abort(); memset(mem,0,getpagesize()); mtl_pool_add(mem,getpagesize());
     *(uint32_t *)mem=602; mtl_reg_tex(602,source,NULL);
@@ -537,6 +583,7 @@ int main(void) { @autoreleasepool {
         "fragment Two two_rg() { return {float4(1,0,0,1), float4(0,1,0,1)}; }\n"
         "struct A { texture2d<float,access::read> source [[id(0)]]; };\n"
         "fragment float4 read_tex(float4 p [[position]], constant A &a [[buffer(0)]]) { return a.source.read(uint2(p.xy)); }\n"
+        "fragment float4 read_tex_at0(constant A &a [[buffer(0)]]) { return a.source.read(uint2(0,0)); }\n"
         "struct D { depth2d<float,access::read> source [[id(0)]]; };\n"
         "struct T { texture2d<uint,access::read> source [[id(0)]]; };\n"
         "fragment float4 read_depth(float4 p [[position]], constant D &a [[buffer(0)]]) { return float4(a.source.read(uint2(p.xy)),1,0,1); }\n"
@@ -551,6 +598,7 @@ int main(void) { @autoreleasepool {
     prog_t green_pg={.serial=882005}; NvProg *gp=[NvProg new]; gp->sh[0]=pr->sh[0]; gp->sh[1]=[NvShader new];
     gp->sh[1]->fn=[lib newFunctionWithName:@"green"]; gp->sh[1]->stage=1; gp->sh[1]->rf.color_known=1; gp->sh[1]->rf.color_mask=1; serial_put(green_pg.serial,gp);
     tex_t t=texture(882001), cp=texture(882004); identity(&t); replay(&pg,&green_pg,&t,&cp);
+    replay_unbind_barrier(&pg,&green_pg,lib,pr->sh[0],&t);
     tex_t depth=texture(882010), other=texture(882011);
     depth.d.format=other.d.format=NVN_FORMAT_DEPTH32F_STENCIL8;
     nvn_tex_layout(&depth.d, &depth.L); nvn_tex_layout(&other.d, &other.L);

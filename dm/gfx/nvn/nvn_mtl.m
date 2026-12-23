@@ -12789,7 +12789,9 @@ static void ua_prepare_shader(NvShader *sh, int st); static void ua_prepare_prog
 // continuation. An op outside unb_keeps ends the pass first. The old attachments and queued mesh draws are finalized before the empty binding takes effect, including when the pass ends
 // for a reason other than SET_RT
 static int g_unb; static p_set_rt g_unb_rt; static uint64_t g_unb_n;
-static int unb_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UNBIND_DEFER"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_UNBIND_DEFER=0: unbinding the targets ends the pass"); } return v; }
+static int unb_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UNBIND_DEFER"); v = (e && !strcmp(e, "0")) ? 0 : (e && !strcmp(e, "nobar")) ? 2 : 1; if (!v) MLOG("DM_NVN_UNBIND_DEFER=0: unbinding the targets ends the pass"); } return v; }
+static inline int unb_on(void) { return unb_mode() != 0; }
+static inline int unb_bar_on(void) { return unb_mode() == 1; }
 static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_flush_pass(); PD("E %llu pass ends in %s:%d", g_stat_pass, fn, line);
     if (enc_label_on()) { static uint64_t lf = ~0ull, base; uint64_t f = atomic_load(&g_cur_frame); if (f != lf) { lf = f; base = g_stat_pass - 1; }   // Intra-frame serial: the same pass has the same name every frame, so the table can aggregate by name
         [(id)g_enc setLabel:[NSString stringWithFormat:@"p%02llu %dx%d %s d%d", (unsigned long long)(g_stat_pass - base), g_el_w, g_el_h, g_el_key[0] ? g_el_key : "-", g_el_draws]]; }
@@ -38417,6 +38419,21 @@ static int draw_binding_op(uint32_t op) {   // changes draw state without access
 static int unb_keeps(uint32_t op) {   // state an open pass carries over to the targets set again (see g_unb)
     return draw_binding_op(op) || op == OP_SET_RT || op == OP_SET_TEX_POOL || op == OP_SET_SAMP_POOL || op == OP_JUMP || op == OP_CALL;
 }
+// Non-indirect, known NVN barriers can stay across deferred unbind (DM_NVN_UNBIND_DEFER): OP_BARRIER still updates
+// g_fb_bar / g_game_barrier / g_pass_order (and splits if g_pass_swrite), and any subsequent draw sampling an open
+// attachment splits via draw_samples_rt because g_fb_bar advanced.
+static int unb_keeps_op(uint32_t op, const void *a, uint32_t size) {
+    if (unb_keeps(op)) return 1;
+    if (op == OP_BARRIER && unb_bar_on()) {
+        uint32_t bits = 0;
+        if (size >= 12) memcpy(&bits, a, 4);
+        enum { UNB_BAR_OK = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT |
+                            NVN_BARRIER_INVALIDATE_TEXTURE_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT |
+                            NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR_BIT | NVN_BARRIER_INVALIDATE_ZCULL_BIT };
+        return !(bits & ~(uint32_t)UNB_BAR_OK);
+    }
+    return 0;
+}
 // Far corner of the union of scissors for the draws that can continue in the large-target pass being opened (see g_rp_aw).
 // Returns 1 with (*pw, *ph) when the union fits within half the target, or 0 to leave the pass covering the whole target.
 static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph) {
@@ -38434,7 +38451,7 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
     for (int guard = 0; guard < 32768; guard++) {
         int prev_rest = cur.rest_i;
         if (!op_next(&cur, NULL, &hq, &aq)) break;
-        if (unb && (cur.rest_i != prev_rest || !unb_keeps(hq.op))) break;
+        if (unb && (cur.rest_i != prev_rest || !unb_keeps_op(hq.op, aq, hq.size))) break;
         switch (hq.op) {
             case OP_SCISSOR: sc = *(const p_scissor *)aq; break;
             case OP_MULTI_DRAW:
@@ -38562,7 +38579,7 @@ static int rt_depth_preattach_try(p_set_rt *out_super) {
     for (int guard = 0; guard < 512; guard++) {
         int prev_rest = op.rest_i;
         if (!op_next(&op, NULL, &hq, &aq)) break;
-        if (unb && (op.rest_i != prev_rest || !unb_keeps(hq.op))) break;
+        if (unb && (op.rest_i != prev_rest || !unb_keeps_op(hq.op, aq, hq.size))) break;
         switch (hq.op) {
             case OP_BIND_PROGRAM:
                 bst_apply_bind(bst, aq);
@@ -38691,7 +38708,7 @@ void mtl_exec(const uint8_t *p) {
         }
         const void *a = p + 8;
         if (__builtin_expect((g_unb | g_nlc | g_mrun.n | g_b2b_n | g_b2b_notes_pend | g_ndraw_copy) != 0, 0)) {
-            if (g_unb && !unb_keeps(h.op) && !(h.op == OP_END && g_ret_n)) { PD("M %llu unbound targets land before op %u", g_stat_pass, (unsigned)h.op); rp_flush(); }   // see g_unb
+            if (g_unb && !unb_keeps_op(h.op, a, h.size) && !(h.op == OP_END && g_ret_n)) { PD("M %llu unbound targets land before op %u", g_stat_pass, (unsigned)h.op); rp_flush(); }   // see g_unb
             if (g_nlc && !lc_keeps(h.op) && !(h.op == OP_END && g_ret_n)) lc_land();   // see lc_keeps (a sub-list's end returns to its caller)
             if (g_mrun.n && !geo_mesh_keeps(h.op) && !(h.op == OP_END && g_ret_n)) geo_mesh_flush();   // see geo_mesh_keeps
             if (g_b2b_n && h.op != OP_COPY_B2B && !(h.op == OP_END && g_ret_n)) b2b_flush();

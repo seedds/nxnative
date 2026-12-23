@@ -14,6 +14,8 @@ from nso_match import Function, MatchError, adrp_add_target, locator_searches
 # All six functions are located without fixed addresses or whole-function fingerprints (anchored on the one caller of nn::oe::TryPopNotificationMessage, read1, which calls step
 # directly right before reading timing +0x250), so updates that move code or reallocate registers (such as 1.4.2's D-pad fade using x25/s9 where 1.4.3 uses x24/s10) still match
 # with every assumption verified in that build's code, and earlier layouts (1.0.0's interval-based timing object) fail closed cleanly.
+# 1.5.0's compiler also inlined the D-pad fade's function into its caller, behind a comparison of the virtual call's target with that function: the screens that do not override it
+# run the copy, so every copy gets the stub (FPSLocker's 1.5.0 config changes only the function itself).
 
 _others = ('frame step', 'game step reader 2', 'menu fade', 'swapchain argument', 'view render size')
 _anchor = '_ZN2nn2oe25TryPopNotificationMessageEPj'
@@ -41,6 +43,18 @@ def _overwrites_reg(module, addr, names):
     read = {ins[0].reg_name(r) for r in rd}
     written = {ins[0].reg_name(r) for r in wr}
     return bool(written & names) and not (read & names)
+
+
+def _compares_with(fn, target):
+    """True when fn forms target's address (adrp xN; add xN,xN,#lo) and then compares with it (cmp xM,xN), as before a copy of target inlined in place of a virtual call."""
+    for i, w in enumerate(fn.words[:-1]):
+        rd = w & 31
+        if w & 0x9f000000 != 0x90000000 or fn.words[i + 1] & 0xffc003ff != 0x91000000 | rd << 5 | rd: continue
+        page = (fn.start + 4 * i & ~0xfff) + (_signed((w >> 5 & 0x7ffff) << 2 | w >> 29 & 3, 21) << 12)
+        if page + (fn.words[i + 1] >> 10 & 0xfff) != target: continue
+        for u in fn.words[i + 2:i + 6]:
+            if u & 0xfffffc1f == 0xeb00001f | rd << 16: return True
+    return False
 
 
 def _check_reader(fn, site_off):
@@ -196,10 +210,14 @@ def find_frame_step(fn):
         if (0xbc5e0001 | (base << 5)) not in fade_fn.words[max(0, rel_i - 8):rel_i]: continue
         if (0xbc1e0000 | (base << 5) | dst) not in fade_fn.words[rel_i + 5:rel_i + 24]: continue
         if 4 * i + 4 in fade_fn.branch_targets(): continue
-        fade_hits.append((s, (4 * i - s, base, dst)))
-    if len(fade_hits) != 1:
-        raise MatchError(f'{len(fade_hits)} D-pad menu fade sites in main (need one)')
-    (fade_start, fade_info), = fade_hits
+        fade_hits.append((fade_fn, (4 * i - s, base, dst)))
+    # The function itself: the one hit every other hit's function compares a virtual call's target with (1.5.0 inlined it into its caller).
+    owners = [hit for hit in fade_hits if all(other is hit or _compares_with(other[0], hit[0].start) for other in fade_hits)]
+    if len(owners) != 1:
+        raise MatchError(f'{len(fade_hits)} D-pad menu fade sites in main (need one function and its inlined copies)')
+    (fade_fn, fade_info), = owners
+    fade_start = fade_fn.start
+    fade_copies = tuple((copy.start + off - fn.start, base, dst) for copy, (off, base, dst) in fade_hits if copy is not fade_fn)
 
     # 5. Swapchain argument: unique 20-byte triple-buffer setter (2 vs 3 buffers) and its one direct caller.
     setters = []
@@ -268,6 +286,8 @@ def find_frame_step(fn):
     view_info = (view_addr - view_start, dyn_hits[0])
 
     found = {'step': step_info, 'read1': read1_info, 'read2': read2_info, 'fade': fade_info, 'swap': swap_info, 'view': view_info}
+    if fade_copies:
+        found['fade copies'] = fade_copies
     others = {'frame step': step_start, 'game step reader 2': read2_start, 'menu fade': fade_start, 'swapchain argument': swap_start, 'view render size': view_start}
     return found, others
 
@@ -354,21 +374,22 @@ def stub(ctx):
         emit(B(here(), site + 4))
         fs_put(site, [B(site, start)], 'game step reads the float fps (original integer fps and scvtf when off)')
         fs_put(cvt, [NOP], 'scvtf moved into the stub at the load')
-    # D-pad menu fade (w8 is overwritten right after the site; base and dst vary by build: x24/s10 on 1.4.3, x25/s9 on 1.4.2)
-    fade_off, fade_base, fade_dst = f['fade']
-    fmadd = 0x1f080400 | fade_dst
-    fs_site(fade + fade_off, '0820201e' + struct.pack('<I', fmadd).hex())
-    start = here(); emit(ADRP(8, here(), FS_STATE_OFF))
-    for w in (0xb9400108, 0x340001a8,                  # ldr w8,[x8]; cbz w8,off (+52)
-              0x1e202028, 0x54000101,                  # fcmp s1,#0.0; b.ne go
-              0x785fa008 | fade_base << 5, 0x7100151f, 0x540000a1,   # ldurh w8,[x<base>,#-6]; cmp w8,#5; b.ne go
-              0x785f8008 | fade_base << 5, 0x7100151f, 0x54000041,   # ldurh w8,[x<base>,#-8]; cmp w8,#5; b.ne go
-              0x1e2e1008,                              # fmov s8,#1.0
-              fmadd, 0x1e202008, 0x14000003,           # go: fmadd s<dst>,s0,s8,s1; fcmp s0,#0.0; b end
-              0x1e202008, fmadd):                      # off: the original fcmp s0,#0.0; fmadd s<dst>,s0,s8,s1
-        emit(w)
-    emit(B(here(), fade + fade_off + 8))
-    fs_put(fade + fade_off, [B(fade + fade_off, start), NOP], 'D-pad menu fade starts at full rate under fractional steps (FPSLocker)')
+    # D-pad menu fade (w8 is overwritten right after the site; base and dst vary by build: x24/s10 on 1.4.3 and 1.5.0, x25/s9 on 1.4.2 and in 1.5.0's inlined copy)
+    fade_off, *fade_regs = f['fade']
+    for site, fade_base, fade_dst in ((fade + fade_off, *fade_regs), *((read1 + off, *regs) for off, *regs in f.get('fade copies', ()))):
+        fmadd = 0x1f080400 | fade_dst
+        fs_site(site, '0820201e' + struct.pack('<I', fmadd).hex())
+        start = here(); emit(ADRP(8, here(), FS_STATE_OFF))
+        for w in (0xb9400108, 0x340001a8,                  # ldr w8,[x8]; cbz w8,off (+52)
+                  0x1e202028, 0x54000101,                  # fcmp s1,#0.0; b.ne go
+                  0x785fa008 | fade_base << 5, 0x7100151f, 0x540000a1,   # ldurh w8,[x<base>,#-6]; cmp w8,#5; b.ne go
+                  0x785f8008 | fade_base << 5, 0x7100151f, 0x54000041,   # ldurh w8,[x<base>,#-8]; cmp w8,#5; b.ne go
+                  0x1e2e1008,                              # fmov s8,#1.0
+                  fmadd, 0x1e202008, 0x14000003,           # go: fmadd s<dst>,s0,s8,s1; fcmp s0,#0.0; b end
+                  0x1e202008, fmadd):                      # off: the original fcmp s0,#0.0; fmadd s<dst>,s0,s8,s1
+            emit(w)
+        emit(B(here(), site + 8))
+        fs_put(site, [B(site, start), NOP], 'D-pad menu fade starts at full rate under fractional steps (FPSLocker)')
     # swapchain argument (x16 is dead before the bl that follows)
     swap_off, swap_word = f['swap']
     fs_site(swap + swap_off, struct.pack('<I', swap_word).hex())
@@ -409,12 +430,14 @@ def stub(ctx):
 
 
 # Anchored on the one caller of nn::oe::TryPopNotificationMessage (read1, which calls step directly), locating all six functions and verifying every site's instructions, branches and
-# dead registers in each build's code: survives updates that move code or change register allocation (1.4.3 checked byte-identical; 1.4.2's x25/s9 menu fade variant covered).
+# dead registers in each build's code: survives updates that move code or change register allocation (1.4.3 checked byte-identical; 1.4.2's x25/s9 menu fade variant covered) or inline
+# the menu fade's function into its caller (1.5.0).
 MATCH_FRAME_STEP = {'main': [
     {'name': '60 fps frame step and render scale', 'calls': _anchor, 'others': _others, 'find': find_frame_step, 'stub': stub,
      'reviewed': [
          {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x130, 24, 10), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c)},   # 1.4.3
          {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x130, 25, 9), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c)},    # 1.4.2 fade registers (x25/s9)
+         {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x128, 24, 10), 'fade copies': ((0x15b110, 25, 9),), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c)},   # 1.5.0
      ]},
 ]}
 
@@ -1622,7 +1645,8 @@ BINDING = [
             'without per-build addresses or whole-function fingerprints; no engine sibling shares the code (BotW, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, '
             'Metroid Dread, Origami King: no exact match, 2026-11-09)',
      'checked': '1.4.3 main: all six functions located uniquely and rewritten byte-identical to the former fingerprinted rule; 1.0.0 main (different interval-based timing object): '
-                'fails closed cleanly with no state page; 1.4.2\'s nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests'},
+                'fails closed cleanly with no state page; 1.4.2\'s nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests; '
+                '1.5.0 main: all six functions, five of them at the addresses of FPSLocker\'s config, plus the inlined copy of the menu fade, every rewritten site emulated'},
     {'what': 'screen-pick model finalization lifetime', 'now': 'game', 'goal': 'game', 'purpose': 'race',
      'why': "fixes a guest use-after-free in TotK's Ultrahand/Recall ScreenPicker (issues #2155, #4232): ModelComponent::tryFinalize, ModelUnit::isRenderFinished and "
             'InstancedModel::isRenderFinished (GameModelController bit-8 path) only wait 1 frame while ScreenPicker reads GameModelController->0x20 back during frame F+2 render '

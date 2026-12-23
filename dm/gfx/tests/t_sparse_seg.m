@@ -161,18 +161,23 @@ int main(void) { @autoreleasepool {
         CHECK("seg1 remains unmaterialized after interior direct lookup", i1_mid >= 0 && !g_pools[i1_mid].buf && !g_pools[i1_mid].res);
         os_unfair_lock_unlock(&g_mu);
         const uint32_t *gmw = (const uint32_t *)gmt;
-        uint32_t v0 = gmw[DMSH_GMEM_RADIX_WORD + ((va >> 39) & 511u)];
-        v0 = v0 ? gmw[v0 + ((va >> 30) & 511u)] : 0;
-        v0 = v0 ? gmw[v0 + ((va >> 21) & 511u)] : 0;
+        const uint32_t *hdr = gmw + DMSH_GMEM_HDR_WORD;
+        uint64_t l1_base = (uint64_t)hdr[2] | ((uint64_t)hdr[3] << 32);
+        uint64_t l1_span = (uint64_t)hdr[4] | ((uint64_t)hdr[5] << 32);
+        uint32_t l1_off = hdr[6];
+        uint64_t l2_gpu = (uint64_t)hdr[7] | ((uint64_t)hdr[8] << 32);
+        uint64_t l2_off = (l2_gpu - gm.gpuAddress) / sizeof(uint32_t);
         uint64_t a2 = va + SEG;
-        uint32_t v2 = gmw[DMSH_GMEM_RADIX_WORD + ((a2 >> 39) & 511u)];
-        v2 = v2 ? gmw[v2 + ((a2 >> 30) & 511u)] : 0;
-        v2 = v2 ? gmw[v2 + ((a2 >> 21) & 511u)] : 0;
+        uint32_t blk0 = (va - l1_base < l1_span) ? gmw[l1_off + ((va - l1_base) >> 20)] : 0u;
+        uint32_t blk2 = (a2 - l1_base < l1_span) ? gmw[l1_off + ((a2 - l1_base) >> 20)] : 0u;
+        const uint32_t *lf0 = gmw + l2_off + (((size_t)blk0 << 8) | ((va >> 12) & 255u)) * 4u;
+        const uint32_t *lf2 = gmw + l2_off + (((size_t)blk2 << 8) | ((a2 >> 12) & 255u)) * 4u;
+        unsigned e0 = blk0 ? (lf0[3] >> 16) : 0u, e2 = blk2 ? (lf2[3] >> 16) : 0u;
         uint64_t r0[2] = {0, 0}, r2[2] = {0, 0};
-        if (v0 & 0x80000000u) memcpy(r0, gmt + (size_t)(v0 & (DMSH_GMEM_MAP_ENTRIES - 1)) * DMSH_GMEM_MAP_ENTRY, sizeof r0);
-        if (v2 & 0x80000000u) memcpy(r2, gmt + (size_t)(v2 & (DMSH_GMEM_MAP_ENTRIES - 1)) * DMSH_GMEM_MAP_ENTRY, sizeof r2);
-        CHECK("4 MiB aligned segments and interior REACH_SPAN resolve directly at L2 radix leaves",
-              (v0 & 0x80000000u) && (v2 & 0x80000000u) && r0[0] <= va && va < r0[1] && r2[0] <= a2 && a2 < r2[1]);
+        if (e0) memcpy(r0, gmt + (size_t)e0 * DMSH_GMEM_MAP_ENTRY, sizeof r0);
+        if (e2) memcpy(r2, gmt + (size_t)e2 * DMSH_GMEM_MAP_ENTRY, sizeof r2);
+        CHECK("4 MiB aligned segments and interior REACH_SPAN resolve via unified L1/L2 leaves",
+              hdr[9] == 0u && e0 && e2 && r0[0] <= va && va < r0[1] && r2[0] <= a2 && a2 < r2[1]);
 
         // Unmapping seg1 invalidates overlapping REACH_SPAN while preserving seg0 and seg2
         CHECK("unmap seg1", map_req1(&virt, NULL, SEG, 0, SEG));

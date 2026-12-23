@@ -2516,8 +2516,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 context.TypePointer(StorageClass.PhysicalStorageBuffer, vectorType),
                 addr64);
 
+            bool directVector = memoryOperand.Value < 0;
             SpvInstruction value = context.Load(vectorType, pointer, MemoryAccessMask.Aligned);
-            value.AddOperand((SpvLiteralInteger)4);
+            value.AddOperand((SpvLiteralInteger)(directVector ? 16 : 4));
+
+            if (directVector)
+            {
+                return new OperationResult(AggregateType.Vector4 | AggregateType.U32, value);
+            }
 
             SpvInstruction wordPointerType = context.TypePointer(StorageClass.Private, context.TypeU32());
 

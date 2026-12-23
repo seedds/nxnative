@@ -164,13 +164,18 @@
 #define DMSH_RT_IMAGE_SLOTS 8
 #define DMSH_RT_MEMBERSHIP 24
 
-// Raw global memory: the translator reserves that table as a storage buffer under this constant buffer slot, which no game has (Ryujinx GlobalToStorage.GmemMapCbSlot), finds the pool
-// holding an address through a 4-level (9+9+9+9) page-table radix directory appended after the entries and accesses the address plus the pool's delta through a physical storage buffer pointer
+// Raw global memory: the translator reserves that table as a storage buffer under this constant buffer slot, which no game has (Ryujinx GlobalToStorage.GmemMapCbSlot),
+// finds the pool holding an address through a unified 2-level (1 MiB L1 / 4 KiB L2, 128-bit {delta, hi|(map_idx<<48)} leaves) directory appended after the entries (falling back
+// to a 4-level 9+9+9+9 radix directory when pool VA span exceeds 1 TiB), and accesses the address plus the pool's delta through a physical storage buffer pointer (or a 16 KiB zero bank on a read miss)
 #define DMSH_GMEM_MAP_CB_SLOT 0xFF
 #define DMSH_GMEM_MAP_LOG2 14
 #define DMSH_GMEM_MAP_ENTRIES 16384      // entries of the table (GlobalToStorage.GmemMapLog2 = 14), sorted by start: entry 0 is empty (start 0, end 0) and unused entries start at ~0
 #define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then reserved word and byte span if the range fits in one 4 GiB window (0 otherwise)
-#define DMSH_GMEM_RADIX_WORD 131072      // word offset (entries * 8) of the 4-level 512-way radix directory (L0: 512 GiB, L1: 1 GiB, L2: 2 MiB, L3: 4 KiB; covers 0..256 TiB): 0 = unmapped, bit 31 set = leaf entry index, else child table word offset
+// Unified raw global memory header appended at word 131072 (entries * 8; nvn_gmem_map.h, nvn_mtl.m gmem_map_ex):
+// 12 uint32 words (48 B): [0..1]=zero_bank GPU addr, [2..3]=l1_base (1 MiB-aligned), [4..5]=l1_span (l1_ncells << 20, or 0 on wide-VA radix fallback),
+// [6]=l1_word_off, [7..8]=l2_gpu_addr (16 B-aligned), [9]=radix_word_off (0 on normal <=1 TiB L1/L2 path, else L0 root word offset of the 4-level 512-way radix fallback covering 0..256 TiB), [10..11]=reserved
+#define DMSH_GMEM_HDR_WORD 131072
+#define DMSH_GMEM_HDR_WORDS 12
 // Where such a store or atomic lands is known only when the GPU runs it, so each one also sets the bit of its table entry in a write log, reserved under the same slot at offset 1
 // (Ryujinx GlobalToStorage.GmemLogCbOffset): a bitmap of the entries of the table bound beside it, bit i in 32-bit word i / 32. The host learns the pools from it
 #define DMSH_KIND_GMEM_LOG "gmem_log"    // that write log: the host gives each draw or dispatch its own, cleared (nvn_mtl.m gml_take)
@@ -252,6 +257,10 @@
 #define DMSH_TYPED_LOGIC_FC 233
 #define DMSH_TYPED_DUAL_FC 234
 #define DMSH_TYPED_DEPTH_FC 235
+// Wide-VA (> 1 TiB pool span) 4-level radix fallback function constant (bool, raw global memory shaders with dmsh_raw_find, dmsh_rewrite.py raw_noinline):
+// false (default, and when undefined) dead-strips the 4-level radix tree at Metal pipeline compile time so all normal <= 1 TiB games compile only the compact 2-level L1/L2 lookup;
+// true enables the 4-level radix fallback when nvn_gmem_plan sets plan.need_radix = 1 (nvn_mtl.m FN_OFF_GMEM_WIDE, g_gmem_need_radix).
+#define DMSH_GMEM_WIDE_FC 236
 // Compute shared memory past Metal's limit (dm/gfx/tools/dmsh_rewrite.py tg_spill): a kernel whose threadgroup arrays exceed DMSH_TG_MAX bytes takes them from a device buffer at this compute
 // buffer index, one slice of the reflection's tg_spill bytes per workgroup, at the workgroup's index in the whole grid (nvn_mtl.m dispatch binds a slice for every workgroup of the dispatch)
 #define DMSH_TG_SLOT 30

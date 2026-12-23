@@ -22,53 +22,85 @@ import dmsh_abi   # noqa: E402
 from dmsh_chain import MAC_METAL   # noqa: E402  (the build's Mac compile)
 from dmsh_rewrite import raw_cache_by_value, raw_noinline   # noqa: E402
 
+NVN_DIR = Path(__file__).resolve().parents[1] / 'nvn'
+
 LDG = (0x000ea200081e890f, 0x0000000405067981)   # LDG.E R6, [R5.64 + UR4]: R5 the thread index, an address the translator traces to no storage buffer
 ATOMG_INC = (0x000fe200019ee100, 0x00000009050673a8)   # ATOMG.E.INC.STRONG.GPU PT, R6, [R5.64], R9: global atomic write through untraced address R5.64
-HELPER = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, const device (_\d+)& \w+\)\n\{\n')
-RW_LOAD_HELPER = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+\)\n\{\n')
-RW_ATOM_HELPER = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+, device (_\d+)& \w+\)\n\{\n')
+# Unified gmem_map helpers pass 10 hoisted UnifiedHdr ints after the base args; scalar/store/atomic helpers take zero gmem_vec args
+# because the 128-bit L2 leaf load decodes directly into SSA uint4 locals.
+_HDR10 = r'(?:thread const int& _\d+, ){10}'
+HELPER = re.compile(rf'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, {_HDR10}const device (_\d+)& \w+\)\n\{{([\s\S]*?)^\}}')
+RW_LOAD_HELPER = re.compile(rf'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, {_HDR10}device (_\d+)& \w+\)\n\{{([\s\S]*?)^\}}')
+RW_ATOM_HELPER = re.compile(rf'(?m)^int (_\d+)\((?:thread const int& _\d+, ){{4}}{_HDR10}((?:thread const int& _\d+, ){{7}})?device (_\d+)& \w+, device (_\d+)& \w+\)\n\{{([\s\S]*?)^\}}')
+OFF_HELPER = re.compile(r'(?m)^int (_\d+)\(([^)]+)\)\n\{([\s\S]*?)^\}')
 
-# The pool table as the host writes it (nvn_mtl.m gmem_map, dmsh_abi.h DMSH_GMEM_MAP_* / DMSH_GMEM_RADIX_WORD):
-# GMEM_MAP_ENTRIES entries of 8 words {start lo, start hi, end lo, end hi, delta lo, delta hi, 0, span}, followed at word
-# GMEM_RADIX_WORD by a 4-level 512-way page-table radix directory (L0: 512 GiB, L1: 1 GiB, L2: 2 MiB, L3: 4 KiB).
-# Pools A and B are adjacent inside the same 2 MiB chunk (exercising L3 4 KiB splitting); C lies past a gap and above 4 GiB
-# (L2 leaf with unmapped gaps both before and after it in the same 2 MiB chunk); D straddles a 4 GiB boundary.
-MAP_DEFINES = (
-    '#include <stdint.h>\n#include <string.h>\n'
-    f'#define MAP_ENTRIES {dmsh_abi.GMEM_MAP_ENTRIES}\n'
-    f'#define RADIX_WORD {dmsh_abi.GMEM_RADIX_WORD}\n'
-    '''static uint32_t radix_alloc(uint32_t *t, uint32_t *rlen) { uint32_t off = *rlen; memset(t + RADIX_WORD + off, 0, 512 * sizeof(uint32_t)); *rlen += 512; return RADIX_WORD + off; }
-static void radix_fill_l3(uint32_t *t, uint32_t l3_w, uint64_t lo, uint64_t hi, uint64_t c2_lo, uint32_t k) {
-    uint64_t a = lo > c2_lo ? lo : c2_lo, b = hi < c2_lo + (1ull << 21) ? hi : c2_lo + (1ull << 21);
-    if (a >= b) return;
-    uint32_t p0 = (uint32_t)((a - c2_lo) >> 12), p1 = (uint32_t)((b - 1 - c2_lo) >> 12);
-    for (uint32_t p = p0; p <= p1; p++) t[l3_w + p] = 0x80000000u | k;
-}
-static void radix_build(uint32_t *t, int npools) {
-    uint32_t rlen = 0; (void)radix_alloc(t, &rlen);
-    for (int k = 1; k <= npools; k++) {
-        uint64_t lo, hi; memcpy(&lo, t + k * 8, 8); memcpy(&hi, t + k * 8 + 2, 8);
-        for (uint64_t c2 = lo >> 21; c2 <= (hi - 1) >> 21; c2++) {
-            uint32_t l0i = (uint32_t)((c2 >> 18) & 511u), l1_w = t[RADIX_WORD + l0i];
-            if (!l1_w) { l1_w = radix_alloc(t, &rlen); t[RADIX_WORD + l0i] = l1_w; }
-            uint32_t l1i = (uint32_t)((c2 >> 9) & 511u), l2_w = t[l1_w + l1i];
-            if (!l2_w) { l2_w = radix_alloc(t, &rlen); t[l1_w + l1i] = l2_w; }
-            uint32_t l2_pos = l2_w + (uint32_t)(c2 & 511u), slot = t[l2_pos];
-            if (!slot) t[l2_pos] = 0x80000000u | (uint32_t)k;
-            else if (slot & 0x80000000u) {
-                uint32_t pk = slot & (MAP_ENTRIES - 1), l3_w = radix_alloc(t, &rlen); t[l2_pos] = l3_w;
-                uint64_t plo, phi; memcpy(&plo, t + pk * 8, 8); memcpy(&phi, t + pk * 8 + 2, 8);
-                radix_fill_l3(t, l3_w, plo, phi, c2 << 21, pk);
-                radix_fill_l3(t, l3_w, lo, hi, c2 << 21, (uint32_t)k);
-            } else radix_fill_l3(t, slot, lo, hi, c2 << 21, (uint32_t)k);
+
+def _find_off_helper(msl):
+    for m in OFF_HELPER.finditer(msl):
+        b = m.group(3)
+        if 'dmsh_raw_find(' not in b and 'dmsh_raw_base(' not in b and re.search(r'int _\d+ = _\d+ \+ 4;\n\s+bool ', b):
+            return m
+    return None
+
+
+# The pool table as the host writes it (nvn_mtl.m gmem_map_ex, dmsh_abi.h DMSH_GMEM_HDR_WORD, nvn_gmem_map.h):
+# DMSH_GMEM_MAP_ENTRIES entries of 8 words, 12-word UnifiedHdr at DMSH_GMEM_HDR_WORD, then 2-level (1 MiB L1 / 4 KiB L2)
+# directory (or 4-level 9+9+9+9 radix fallback when pool VA span > 1 TiB), plus a 16 KiB shared zero bank.
+MAP_DEFINES = '''#import <Metal/Metal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "nvn_gmem_map.h"
+#define MAP_ENTRIES DMSH_GMEM_MAP_ENTRIES
+#define HDR_WORD DMSH_GMEM_HDR_WORD
+
+static id<MTLBuffer> build_gmem_map(id<MTLDevice> d, id<MTLBuffer> __strong *pools, const uint64_t *guest, int npools, uint64_t pool_bytes, id<MTLBuffer> __strong *zb_out) {
+    id<MTLBuffer> zb = [d newBufferWithLength:NVN_GMEM_ZERO_BANK_BYTES options:MTLResourceStorageModeShared];
+    memset(zb.contents, 0, NVN_GMEM_ZERO_BANK_BYTES);
+    *zb_out = zb;
+    size_t ent_bytes = (size_t)MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY;
+    uint8_t *t = calloc(1, ent_bytes);
+    for (int k = 1; k < MAP_ENTRIES; k++) memset(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
+    nvn_gmem_range_t raw[16], rng[16];
+    for (int p = 0; p < npools; p++) {
+        uint64_t s = guest[p], end = s + pool_bytes, delta = pools[p].gpuAddress - s;
+        uint64_t e[3] = {s, end, delta};
+        memcpy(t + (size_t)(p + 1) * DMSH_GMEM_MAP_ENTRY, e, sizeof e);
+        if ((s >> 32) == ((end - 1) >> 32)) {
+            uint32_t sp = (uint32_t)pool_bytes;
+            memcpy(t + (size_t)(p + 1) * DMSH_GMEM_MAP_ENTRY + 28, &sp, sizeof sp);
         }
+        raw[p] = (nvn_gmem_range_t){s, end, delta, (uint32_t)(p + 1)};
     }
+    size_t nr = nvn_gmem_coalesce(raw, (size_t)npools, rng);
+    uint32_t tail_off = DMSH_GMEM_HDR_WORD + DMSH_GMEM_HDR_WORDS;
+    nvn_gmem_plan_t plan;
+    nvn_gmem_plan(rng, nr, tail_off, &plan);
+    uint32_t *rad = NULL; size_t rlen = 0; uint32_t radix_off = 0;
+    if (plan.need_radix) {
+        radix_off = tail_off + (uint32_t)plan.total_words;
+        rad = nvn_gmem_radix_build(t, npools + 1, radix_off, &rlen);
+    }
+    size_t total_bytes = ent_bytes + (DMSH_GMEM_HDR_WORDS + plan.total_words + rlen) * sizeof(uint32_t);
+    id<MTLBuffer> map = [d newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
+    memcpy(map.contents, t, ent_bytes);
+    uint32_t *hdr = (uint32_t *)((uint8_t *)map.contents + ent_bytes);
+    uint32_t *tail = hdr + DMSH_GMEM_HDR_WORDS;
+    nvn_gmem_fill(&plan, rng, nr, zb.gpuAddress, map.gpuAddress + (uint64_t)plan.l2_word_off * sizeof(uint32_t), radix_off, hdr, tail);
+    if (rad && rlen) memcpy(tail + plan.total_words, rad, rlen * sizeof(uint32_t));
+    free(t); free(rad);
+    return map;
+}
+static id<MTLFunction> load_fn(id<MTLLibrary> l, NSString *name, BOOL wide, NSError **e) {
+    id<MTLFunction> f = [l newFunctionWithName:name];
+    if (!f || !f.functionConstantsDictionary.count) return f;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    if (f.functionConstantsDictionary[@"dm_gmem_wide"]) [cv setConstantValue:&wide type:MTLDataTypeBool atIndex:DMSH_GMEM_WIDE_FC];
+    return [l newFunctionWithName:name constantValues:cv error:e];
 }
 '''
-)
-RUNNER = MAP_DEFINES + '''#import <Metal/Metal.h>
-#include <stdio.h>
-#include <string.h>
+RUNNER = MAP_DEFINES + '''
 enum { POOLS = 4, WORDS = 1024, LANES = 64, STEPS = 26 };
 static const uint64_t GUEST[POOLS] = {0x10000000ull, 0x10001000ull, 0x200040000ull, 0x3fffff800ull};
 static uint32_t value(int p, uint64_t off) { return (uint32_t)(p + 1) << 24 | (uint32_t)(off / 4); }
@@ -76,15 +108,12 @@ static int expect(uint64_t a, int64_t *pool) { for (int p = 0; p < POOLS; p++) i
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
-    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
-    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:MAP_ENTRIES * 32 + 65536 options:MTLResourceStorageModeShared];
-    uint32_t *t = map.contents; memset(t, 0, map.length); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
+    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:load_fn(l, @"k", NO, &e) error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+    id<MTLBuffer> pool[POOLS], zb = nil;
     for (int p = 0; p < POOLS; p++) {
         pool[p] = [d newBufferWithLength:WORDS * 4 options:MTLResourceStorageModeShared]; uint32_t *w = pool[p].contents; for (int i = 0; i < WORDS; i++) w[i] = value(p, i * 4);
-        uint64_t s = GUEST[p], end = s + WORDS * 4, delta = pool[p].gpuAddress - s, *ent = (uint64_t *)(t + (p + 1) * 8); ent[0] = s; ent[1] = end; ent[2] = delta;
-        if ((s >> 32) == ((end - 1) >> 32)) t[(p + 1) * 8 + 7] = WORDS * 4;
     }
-    radix_build(t, POOLS);
+    id<MTLBuffer> map = build_gmem_map(d, pool, GUEST, POOLS, WORDS * 4, &zb);
     static const int64_t SEQ[STEPS][2] = {{0, 0}, {0, 4}, {0, 8}, {1, 0}, {1, 4}, {0, 12}, {1, 8}, {0, 16}, {1, 12}, {-1, 0x10002000}, {2, 0}, {2, 4}, {-1, 0x200000000}, {-1, 0x20003fffc}, {-1, 0x200041000}, {2, 8}, {0, 20}, {2, 12}, {1, 16}, {-1, 0}, {-1, 0xfff}, {0, 24}, {0, 28}, {-1, 0x110000000}, {3, 0}, {3, 0x800}};
     id<MTLBuffer> addr = [d newBufferWithLength:LANES * STEPS * 8 options:MTLResourceStorageModeShared], out = [d newBufferWithLength:LANES * STEPS * 4 options:MTLResourceStorageModeShared];
     uint64_t *a = addr.contents; int want[LANES * STEPS];
@@ -94,6 +123,7 @@ int main(int ac, char **av) { @autoreleasepool {
     }
     id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
     [ce setComputePipelineState:ps]; [ce setBuffer:map offset:0 atIndex:0]; [ce setBuffer:addr offset:0 atIndex:1]; [ce setBuffer:out offset:0 atIndex:2];
+    [ce useResource:zb usage:MTLResourceUsageRead];
     for (int p = 0; p < POOLS; p++) [ce useResource:pool[p] usage:MTLResourceUsageRead];
     [ce dispatchThreads:MTLSizeMake(LANES, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
     const int *got = out.contents; int bad = 0;
@@ -101,6 +131,14 @@ int main(int ac, char **av) { @autoreleasepool {
     printf("bad %d of %d\\n", bad, LANES * STEPS); return 0;
 } }
 '''
+HDR_LOAD_MSL = (
+    f'    int h0 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD}]), h1 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 1}]), '
+    f'h2 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 2}]), h3 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 3}]), '
+    f'h4 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 4}]), h5 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 5}]), '
+    f'h6 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 6}]), h7 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 7}]), '
+    f'h8 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 8}]), h9 = int(map._m0[{dmsh_abi.GMEM_HDR_WORD + 9}]);\n'
+)
+HDR_ARGS_MSL = 'h0, h1, h2, h3, h4, h5, h6, h7, h8, h9'
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -109,7 +147,7 @@ class RawLast(Translated):
         code = (s2r_tid(9), s2r_tid(5), LDG, STORE, (LDG[0], LDG[1] | 4 << 40), STORE)   # two loads, the second 4 bytes on, each kept by a store to shared memory
         return self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
 
-    def test_two_loads_use_direct_radix_find_without_software_cache(self):
+    def test_two_loads_use_unified_lookup_without_software_cache_or_gmem_vec(self):
         msl = self.msl()
         m = HELPER.search(msl)
         self.assertTrue(m, msl[:3000])
@@ -117,10 +155,14 @@ class RawLast(Translated):
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(re.findall(r'(?m)^    uint (_\d+) = 0u;$', main), [], main[:800])
         self.assertEqual(len(re.findall(rf'\b{name}\(', main)), 2)
+        # Scalar raw lookup hoists UnifiedHdr at DMSH_GMEM_HDR_WORD once in main0 and never threads gmem_vec
+        self.assertIn(f'._m0[{dmsh_abi.GMEM_HDR_WORD}]', main)
+        self.assertNotIn('spvUnsafeArray<uint, 3>', msl)
+        self.assertNotIn('spvUnsafeArray', m.group(0))
+        # Wide-VA >1 TiB fallback helper dmsh_raw_find takes 3 int args (lo, hi, radixOff) with no loop or software cache
         find_sig = re.search(r'(?m)^int dmsh_raw_find\(([^)]+)\)', msl)
         self.assertTrue(find_sig and 'thread uint&' not in find_sig.group(1), msl[:1500])
         find = msl[msl.index('dmsh_raw_find('):msl.index(name + '(')]
-        self.assertIn(str(dmsh_abi.GMEM_RADIX_WORD), find)
         self.assertIn('>> uint(21)', find)
         self.assertIn('>> uint(12)', find)
         self.assertNotIn('for (', find)
@@ -129,10 +171,11 @@ class RawLast(Translated):
     def test_reads_on_gpu(self):
         msl = self.msl()
         m = HELPER.search(msl)
+        self.assertTrue(m, msl[:3000])
         kernel = (msl[:msl.index('kernel void main0')] +
                   f'kernel void k(const device {m.group(2)}& map [[buffer(0)]], const device uint2* addr [[buffer(1)]], device int* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n'
-                  '{\n    for (int s = 0; s < 26; s++)\n    {\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
-                  f'        out[id * 26 + s] = {m.group(1)}(lo, hi, map);\n    }}\n}}\n')
+                  f'{{\n{HDR_LOAD_MSL}    for (int s = 0; s < 26; s++)\n    {{\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
+                  f'        out[id * 26 + s] = {m.group(1)}(lo, hi, {HDR_ARGS_MSL}, map);\n    }}\n}}\n')
         rewritten = raw_noinline(kernel)
         self.assertIn('static inline __attribute__((always_inline))\nint dmsh_raw_find(', rewritten)
         for form, src in (('inline', kernel), ('rewritten', rewritten)):
@@ -143,52 +186,106 @@ class RawLast(Translated):
                 self.assertEqual(r.returncode, 0, r.stderr[-3000:])
                 subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
                 (w / 'r.m').write_text(RUNNER)
-                subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
                 out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
                 self.assertIn('bad 0 of 1664', out.stdout, form + ': ' + out.stdout + out.stderr)
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
+    def test_wide_va_radix_fallback_on_gpu(self):
+        # Pools separated by > 1 TiB trigger plan.need_radix=1 (hdr[9] != 0) and resolve via dmsh_raw_find on GPU.
+        msl = self.msl()
+        m = HELPER.search(msl)
+        self.assertTrue(m, msl[:3000])
+        kernel = (msl[:msl.index('kernel void main0')] +
+                  f'kernel void k(const device {m.group(2)}& map [[buffer(0)]], const device uint2* addr [[buffer(1)]], device int* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n'
+                  f'{{\n{HDR_LOAD_MSL}    for (int s = 0; s < 6; s++)\n    {{\n        int lo = int(addr[s].x), hi = int(addr[s].y);\n'
+                  f'        out[s] = {m.group(1)}(lo, hi, {HDR_ARGS_MSL}, map);\n    }}\n}}\n')
+        rewritten = raw_noinline(kernel)
+        self.assertIn('dm_gmem_wide [[function_constant(236)]]', rewritten)
+        self.assertIn('dm_gmem_wide_live &&', rewritten)
+        wide_runner = MAP_DEFINES + '''
+int main(int ac, char **av) { @autoreleasepool {
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
+    id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
+    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:load_fn(l, @"k", YES, &e) error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+    uint64_t guest[3] = {0x10000000ull, 0x20000000000ull, 0x20000001000ull};
+    id<MTLBuffer> pool[3], zb = nil;
+    for (int p = 0; p < 3; p++) {
+        pool[p] = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        uint32_t *w = pool[p].contents; for (int i = 0; i < 1024; i++) w[i] = 0x1000u * (uint32_t)(p + 1) + (uint32_t)i;
+    }
+    id<MTLBuffer> map = build_gmem_map(d, pool, guest, 3, 4096, &zb);
+    uint32_t radix_off = ((const uint32_t *)map.contents)[HDR_WORD + 9];
+    if (!radix_off) { puts("expected radix_off != 0 for >1 TiB span"); return 3; }
+    id<MTLBuffer> addr = [d newBufferWithLength:6 * 8 options:MTLResourceStorageModeShared], out = [d newBufferWithLength:6 * 4 options:MTLResourceStorageModeShared];
+    uint64_t *a = addr.contents;
+    a[0] = guest[0] + 16; a[1] = guest[1] + 20; a[2] = guest[2] + 24;
+    a[3] = 0x10000000000ull; a[4] = guest[1] + 4094; a[5] = 0x1000000000000ull;
+    id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
+    [ce setComputePipelineState:ps]; [ce setBuffer:map offset:0 atIndex:0]; [ce setBuffer:addr offset:0 atIndex:1]; [ce setBuffer:out offset:0 atIndex:2];
+    [ce useResource:zb usage:MTLResourceUsageRead];
+    for (int p = 0; p < 3; p++) [ce useResource:pool[p] usage:MTLResourceUsageRead];
+    [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
+    const uint32_t *got = out.contents;
+    int ok = (got[0] == 0x1004u && got[1] == 0x2005u && got[2] == 0x3006u && got[3] == 0u && got[4] == 0u && got[5] == 0u);
+    printf("wide_ok=%d got=%x,%x,%x,%x,%x,%x\\n", ok, got[0], got[1], got[2], got[3], got[4], got[5]);
+    return ok ? 0 : 1;
+} }
+'''
+        for form, src in (('inline', kernel), ('rewritten', rewritten)):
+            with tempfile.TemporaryDirectory() as w:
+                w = Path(w)
+                (w / 'k.metal').write_text(src)
+                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+                subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
+                (w / 'r.m').write_text(wide_runner)
+                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+                out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
+                self.assertIn('wide_ok=1', out.stdout, form + ': ' + out.stdout)
+
+    @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_read_and_write_log_pool_bits_on_gpu(self):
-        # Raw loads and atomic writes through inline radix dmsh_raw_find: writes to L3-split pools and a
+        # Raw loads and atomic writes through unified gmem_map: writes to L2-split pools and a
         # 4 GiB-straddling pool log their entry bits in gmem_log, and unmapped writes log nothing.
         code = (s2r_tid(9), s2r_tid(5), LDG, STORE, ATOMG_INC, STORE)
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
         ml = RW_LOAD_HELPER.search(msl)
         ma = RW_ATOM_HELPER.search(msl)
         self.assertTrue(ml and ma, msl[:4000])
+        has_inv = bool(ma.group(2))
+        self.assertTrue(has_inv, 'ATOMG_INC CAS loop should hoist dmsh_raw_inv_base')
         kernel = (msl[:msl.index('kernel void main0')] +
-                  f'kernel void k(device {ml.group(2)}& map [[buffer(0)]], device {ma.group(3)}& log [[buffer(1)]], const device uint2* addr [[buffer(2)]], device int* out [[buffer(3)]], uint id [[thread_position_in_grid]])\n'
-                  '{\n'
+                  f'kernel void k(device {ml.group(2)}& map [[buffer(0)]], device {ma.group(4)}& log [[buffer(1)]], const device uint2* addr [[buffer(2)]], device int* out [[buffer(3)]], uint id [[thread_position_in_grid]])\n'
+                  f'{{\n{HDR_LOAD_MSL}'
                   '    int lo0 = int(addr[id * 6 + 0].x), hi0 = int(addr[id * 6 + 0].y);\n'
-                  f'    out[id * 6 + 0] = {ml.group(1)}(lo0, hi0, map);\n'
+                  f'    out[id * 6 + 0] = {ml.group(1)}(lo0, hi0, {HDR_ARGS_MSL}, map);\n'
                   '    int lo1 = int(addr[id * 6 + 1].x), hi1 = int(addr[id * 6 + 1].y);\n'
-                  f'    out[id * 6 + 1] = {ml.group(1)}(lo1, hi1, map);\n'
+                  f'    out[id * 6 + 1] = {ml.group(1)}(lo1, hi1, {HDR_ARGS_MSL}, map);\n'
                   '    int lo2 = int(addr[id * 6 + 2].x), hi2 = int(addr[id * 6 + 2].y);\n'
-                  f'    out[id * 6 + 2] = {ma.group(1)}(lo2, hi2, 10, 11, map, log);\n'
+                  '    uint ib0 = 0u, ib1 = 0u, ib2 = 0u, ib3 = 0u, ib4 = 0u, ib5 = 0u;\n'
+                  f'    int ibIdx = dmsh_raw_inv_base(lo2, hi2, {HDR_ARGS_MSL}, map, ib0, ib1, ib2, ib3, ib4, ib5);\n'
+                  f'    out[id * 6 + 2] = {ma.group(1)}(lo2, hi2, 10, 11, {HDR_ARGS_MSL}, int(ib0), int(ib1), int(ib2), int(ib3), int(ib4), int(ib5), ibIdx, map, log);\n'
                   '    int lo3 = int(addr[id * 6 + 3].x), hi3 = int(addr[id * 6 + 3].y);\n'
-                  f'    out[id * 6 + 3] = {ma.group(1)}(lo3, hi3, 11, 12, map, log);\n'
+                  f'    out[id * 6 + 3] = {ma.group(1)}(lo3, hi3, 11, 12, {HDR_ARGS_MSL}, int(ib0), int(ib1), int(ib2), int(ib3), int(ib4), int(ib5), ibIdx, map, log);\n'
                   '    int lo4 = int(addr[id * 6 + 4].x), hi4 = int(addr[id * 6 + 4].y);\n'
-                  f'    out[id * 6 + 4] = {ma.group(1)}(lo4, hi4, 12, 13, map, log);\n'
+                  f'    out[id * 6 + 4] = {ma.group(1)}(lo4, hi4, 12, 13, {HDR_ARGS_MSL}, 0, 0, 0, 0, 0, 0, 0, map, log);\n'
                   '    int lo5 = int(addr[id * 6 + 5].x), hi5 = int(addr[id * 6 + 5].y);\n'
-                  f'    out[id * 6 + 5] = {ma.group(1)}(lo5, hi5, 0, 99, map, log);\n'
+                  f'    out[id * 6 + 5] = {ma.group(1)}(lo5, hi5, 0, 99, {HDR_ARGS_MSL}, 0, 0, 0, 0, 0, 0, 0, map, log);\n'
                   '}\n')
-        rw_runner = MAP_DEFINES + '''#import <Metal/Metal.h>
-#include <stdio.h>
-#include <string.h>
+        rw_runner = MAP_DEFINES + '''
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
-    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
-    id<MTLBuffer> pool[3], map = [d newBufferWithLength:MAP_ENTRIES * 32 + 65536 options:MTLResourceStorageModeShared], log = [d newBufferWithLength:(MAP_ENTRIES / 32) * 4 options:MTLResourceStorageModeShared];
-    uint32_t *t = map.contents; memset(t, 0, map.length); memset(log.contents, 0, (MAP_ENTRIES / 32) * 4); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
-    // Entry 1: pool A (L3-split with B). Entry 2: pool B. Entry 3: 4 GiB-straddling pool C.
+    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:load_fn(l, @"k", NO, &e) error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+    id<MTLBuffer> pool[3], zb = nil, log = [d newBufferWithLength:(MAP_ENTRIES / 32) * 4 options:MTLResourceStorageModeShared];
+    memset(log.contents, 0, (MAP_ENTRIES / 32) * 4);
     uint64_t guest[3] = {0x10000000ull, 0x10002000ull, 0x3fffff800ull};
     for (int p = 0; p < 3; p++) {
         pool[p] = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared]; uint32_t *w = pool[p].contents; for (int i = 0; i < 1024; i++) w[i] = 10 + p;
-        uint64_t s = guest[p], end = s + 4096, delta = pool[p].gpuAddress - s, *ent = (uint64_t *)(t + (p + 1) * 8); ent[0] = s; ent[1] = end; ent[2] = delta;
-        if ((s >> 32) == ((end - 1) >> 32)) t[(p + 1) * 8 + 7] = 4096;
     }
-    radix_build(t, 3);
+    id<MTLBuffer> map = build_gmem_map(d, pool, guest, 3, 4096, &zb);
     id<MTLBuffer> addr = [d newBufferWithLength:6 * 8 options:MTLResourceStorageModeShared], out = [d newBufferWithLength:6 * 4 options:MTLResourceStorageModeShared];
     uint64_t *a = addr.contents;
     a[0] = guest[0];
@@ -199,6 +296,7 @@ int main(int ac, char **av) { @autoreleasepool {
     a[5] = 0x50000000ull;      // unmapped write -> returns 0 and logs no extra bit
     id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
     [ce setComputePipelineState:ps]; [ce setBuffer:map offset:0 atIndex:0]; [ce setBuffer:log offset:0 atIndex:1]; [ce setBuffer:addr offset:0 atIndex:2]; [ce setBuffer:out offset:0 atIndex:3];
+    [ce useResource:zb usage:MTLResourceUsageRead];
     for (int p = 0; p < 3; p++) [ce useResource:pool[p] usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
     uint32_t bits = *(uint32_t *)log.contents;
@@ -217,7 +315,7 @@ int main(int ac, char **av) { @autoreleasepool {
                 self.assertEqual(r.returncode, 0, r.stderr[-3000:])
                 subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
                 (w / 'r.m').write_text(rw_runner)
-                subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
                 out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
                 self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
                 self.assertIn('ok=1 bits=0xe', out.stdout, form + ': ' + out.stdout)
@@ -225,7 +323,7 @@ int main(int ac, char **av) { @autoreleasepool {
 
 LDG128 = ((LDG[0] & ~(7 << 9)) | 6 << 9, (LDG[1] & ~(0xff << 16)) | 12 << 16)   # LDG.E.128 R12, [R5.64 + UR4]: size bits 73..75 = 6 (B128), R12..R15
 def sts(rb, off): return (STORE[0], (STORE[1] & ~(0xffffffff << 32)) | rb << 32 | off << 40)   # STS.U32 [R9 * 16 + off], Rb
-VEC_HELPER = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, const device (_\d+)& \w+, thread spvUnsafeArray<uint, 3>& (_\d+)\)\n\{\n')
+VEC_HELPER = re.compile(rf'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, {_HDR10}const device (_\d+)& \w+, thread spvUnsafeArray<uint, 3>& (_\d+)\)\n\{{([\s\S]*?)^\}}')
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -240,8 +338,9 @@ class RawVector(Translated):
         msl = self.msl()
         m = VEC_HELPER.search(msl)
         self.assertTrue(m, msl[:3000])
-        helper = msl[m.end():msl.index('\n}\n', m.end())]
-        self.assertEqual(len(re.findall(r'uint4 _\d+ = \*\(reinterpret_cast<const device uint4\*>', helper)), 1, helper[-1500:])
+        helper = m.group(4)
+        # One uint4 load for the L2 leaf and one uint4 load for the 128-bit data (zero scalar uint* data loads)
+        self.assertEqual(len(re.findall(r'uint4 _\d+ = \*\(reinterpret_cast<const device uint4\*>', helper)), 2, helper[-1500:])
         self.assertNotRegex(helper, r'reinterpret_cast<const device uint\*>')   # no word loads besides it
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(m.group(1) + r'\(', main)), 1)
@@ -249,15 +348,13 @@ class RawVector(Translated):
         self.assertFalse(scalar and re.search(scalar.group(1) + r'\(', main), 'a word of the 128-bit load went through the scalar helper')
         for k in range(3): self.assertRegex(main, re.escape(m.group(3)) + rf'\[{k}\]')
 
-    def test_a_miss_zeroes_the_other_words(self):   # gmem_vec has no initial value and the caller reads its words after the call
+    def test_a_miss_zeroes_the_other_words(self):   # branchless zero-bank load writes all 3 vec words on hit and miss alike
         msl = self.msl()
         m = VEC_HELPER.search(msl)
-        helper = msl[m.end():msl.index('\n}\n', m.end())]
-        miss = helper[helper.rindex('return'):]
-        self.assertTrue(miss.startswith('return 0;'), miss)
-        before = helper[:helper.rindex('return')]
-        before = before[max(before.rindex('}'), before.rindex('{')):]   # the miss path: the straight run of lines that ends in its return
-        for k in range(3): self.assertIn(f'{m.group(3)}[{k}] = 0u;', before, helper[-600:])
+        self.assertTrue(m, msl[:3000])
+        helper = m.group(4)
+        for k, swz in enumerate(('y', 'z', 'w')):
+            self.assertRegex(helper, rf'{re.escape(m.group(3))}\[{k}\] = _\d+\.{swz};', helper[-600:])
 
     def test_a_64_bit_miss_zeroes_its_other_word(self):
         ldg64 = ((LDG[0] & ~(7 << 9)) | 5 << 9, (LDG[1] & ~(0xff << 16)) | 12 << 16)   # LDG.E.64 R12, [R5.64 + UR4]: size bits = 5 (B64), R12..R13
@@ -265,23 +362,21 @@ class RawVector(Translated):
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
         m = VEC_HELPER.search(msl)
         self.assertTrue(m, msl[:3000])
-        helper = msl[m.end():msl.index('\n}\n', m.end())]
+        helper = m.group(4)
         self.assertIn('uint2 ', helper)
-        before = helper[:helper.rindex('return')]
-        before = before[max(before.rindex('}'), before.rindex('{')):]
-        self.assertTrue(helper[helper.rindex('return'):].startswith('return 0;'))
-        self.assertIn(f'{m.group(3)}[0] = 0u;', before, helper[-600:])
-        self.assertNotIn(f'{m.group(3)}[1] = 0u;', before)
+        self.assertRegex(helper, rf'{re.escape(m.group(3))}\[0\] = _\d+\.y;', helper[-600:])
+        self.assertNotIn(f'{m.group(3)}[1]', helper)
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_reads_on_gpu(self):
         msl = self.msl()
         m = VEC_HELPER.search(msl)
+        self.assertTrue(m, msl[:3000])
         # each step's word 0 when words 1..3 are the next three of its pool (value() counts words), 0 where it reads no pool; the runner's addresses keep all four in one pool
         kernel = (msl[:msl.index('kernel void main0')] +
                   f'kernel void k(const device {m.group(2)}& map [[buffer(0)]], const device uint2* addr [[buffer(1)]], device int* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n'
-                  '{\n    spvUnsafeArray<uint, 3> vec;\n    for (int s = 0; s < 26; s++)\n    {\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
-                  f'        vec[0] = vec[1] = vec[2] = 0xdeadu; int w = {m.group(1)}(lo, hi, map, vec);\n'   # a miss must not leave them as they were
+                  f'{{\n{HDR_LOAD_MSL}    spvUnsafeArray<uint, 3> vec;\n    for (int s = 0; s < 26; s++)\n    {{\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
+                  f'        vec[0] = vec[1] = vec[2] = 0xdeadu; int w = {m.group(1)}(lo, hi, {HDR_ARGS_MSL}, map, vec);\n'   # a miss must not leave them as they were
                   '        out[id * 26 + s] = (w == 0 && vec[0] == 0u && vec[1] == 0u && vec[2] == 0u) || (vec[0] == uint(w) + 1u && vec[1] == uint(w) + 2u && vec[2] == uint(w) + 3u) ? w : int(0xdead);\n    }\n}\n')
         rewritten = raw_noinline(kernel)
         for form, src in (('inline', kernel), ('rewritten', rewritten)):
@@ -292,7 +387,7 @@ class RawVector(Translated):
                 self.assertEqual(r.returncode, 0, r.stderr[-3000:])
                 subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
                 (w / 'r.m').write_text(RUNNER)
-                subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
                 out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
                 self.assertIn('bad 0 of 1664', out.stdout, form + ': ' + out.stdout + out.stderr)
 
@@ -321,9 +416,7 @@ class RawVectorPair(Translated):
 # Unpredicated LDG.E [R5.64 + URZ + imm]: PT (bits 64..67 = 0) so loads live in one basic block, UR = URZ (63 in bits 32..37) so all share R5.64 directly.
 LDG_PT = (LDG[0] & ~0xf, (LDG[1] & ~(0x3f << 32)) | 63 << 32)
 LDG128_PT = (LDG128[0] & ~0xf, (LDG128[1] & ~(0x3f << 32)) | 63 << 32)
-COALESCE_RUNNER = MAP_DEFINES + '''#import <Metal/Metal.h>
-#include <stdio.h>
-#include <string.h>
+COALESCE_RUNNER = MAP_DEFINES + '''
 enum { POOLS = 4, WORDS = 1024, CASES = 8, OFFS = 4 };
 static const uint64_t GUEST[POOLS] = {0x10000000ull, 0x10001000ull, 0x200040000ull, 0x3fffff800ull};
 static const uint32_t OFF[OFFS] = {0, 4, 16, 32};
@@ -332,15 +425,12 @@ static int expect(uint64_t a) { for (int p = 0; p < POOLS; p++) if (a >= GUEST[p
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
-    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
-    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:MAP_ENTRIES * 32 + 65536 options:MTLResourceStorageModeShared];
-    uint32_t *t = map.contents; memset(t, 0, map.length); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
+    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:load_fn(l, @"k", NO, &e) error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+    id<MTLBuffer> pool[POOLS], zb = nil;
     for (int p = 0; p < POOLS; p++) {
         pool[p] = [d newBufferWithLength:WORDS * 4 options:MTLResourceStorageModeShared]; uint32_t *w = pool[p].contents; for (int i = 0; i < WORDS; i++) w[i] = value(p, i * 4);
-        uint64_t s = GUEST[p], end = s + WORDS * 4, delta = pool[p].gpuAddress - s, *ent = (uint64_t *)(t + (p + 1) * 8); ent[0] = s; ent[1] = end; ent[2] = delta;
-        if ((s >> 32) == ((end - 1) >> 32)) t[(p + 1) * 8 + 7] = WORDS * 4;
     }
-    radix_build(t, POOLS);
+    id<MTLBuffer> map = build_gmem_map(d, pool, GUEST, POOLS, WORDS * 4, &zb);
     static const uint64_t BASES[CASES] = {
         0x10000040ull, 0x10000100ull, 0x10000ff0ull, 0x0ffffff0ull,
         0x10001ff0ull, 0x3ffffffe0ull, 0x50000000ull, 0x200040100ull
@@ -350,6 +440,7 @@ int main(int ac, char **av) { @autoreleasepool {
     memcpy(addr.contents, BASES, sizeof BASES);
     id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
     [ce setComputePipelineState:ps]; [ce setBuffer:map offset:0 atIndex:0]; [ce setBuffer:addr offset:0 atIndex:1]; [ce setBuffer:out offset:0 atIndex:2];
+    [ce useResource:zb usage:MTLResourceUsageRead];
     for (int p = 0; p < POOLS; p++) [ce useResource:pool[p] usage:MTLResourceUsageRead];
     [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
     const int *got = out.contents; int bad = 0;
@@ -381,10 +472,9 @@ class RawCoalesced(Translated):
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'dmsh_raw_base\(', main)), 1, main)
         # Coalesced load helper takes no gmem_map buffer and makes no dmsh_raw_find call
-        off_fn = re.search(r'(?m)^int (_\d+)\(([^)]+)\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
-        body = msl[off_fn.end():msl.index('\n}\n', off_fn.end())]
-        self.assertNotIn('dmsh_raw_find(', body)
+        self.assertNotIn('dmsh_raw_find(', off_fn.group(3))
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 4, main)
 
     def test_ampere_task_mesh_stage_skips_coalescing(self):
@@ -402,19 +492,19 @@ class RawCoalesced(Translated):
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_coalesced_reads_and_boundary_straddles_on_gpu(self):
         msl = self.msl()
-        bm = re.search(r'(?m)^int dmsh_raw_base\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, const device (_\d+)& \w+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+\)', msl)
+        bm = re.search(rf'(?m)^int dmsh_raw_base\((?:thread const int& _\d+, ){{3}}{_HDR10}const device (_\d+)& \w+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+, thread uint& _\d+\)', msl)
         self.assertTrue(bm, msl[:4000])
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
         kernel = (msl[:msl.index('kernel void main0')] +
                   f'kernel void k(const device {bm.group(1)}& map [[buffer(0)]], const device uint2* bases [[buffer(1)]], device int* out [[buffer(2)]])\n'
-                  '{\n    uint h0lo = 0u, h0hi = 0u, h1lo = 0u, h1hi = 0u, sp = 0u, r1 = 0u;\n'
+                  f'{{\n{HDR_LOAD_MSL}    uint h0lo = 0u, h0hi = 0u, h1lo = 0u, h1hi = 0u, sp = 0u;\n'
                   '    const int offs[4] = {0, 4, 16, 32};\n'
                   '    for (int i = 0; i < 8; i++)\n    {\n'
                   '        int lo = int(bases[i].x), hi = int(bases[i].y);\n'
-                  '        int r0 = dmsh_raw_base(lo, hi, 36, map, h0lo, h0hi, h1lo, h1hi, sp, r1);\n'
+                  f'        (void)dmsh_raw_base(lo, hi, 36, {HDR_ARGS_MSL}, map, h0lo, h0hi, h1lo, h1hi, sp);\n'
                   '        for (int j = 0; j < 4; j++)\n'
-                  f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), r0, int(h1lo), int(h1hi), int(sp), int(r1), offs[j]);\n'
+                  f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), int(h1lo), int(h1hi), int(sp), offs[j], h0, h1);\n'
                   '    }\n}\n')
         for form, src in (('inline', kernel), ('rewritten', raw_noinline(kernel))):
             with tempfile.TemporaryDirectory() as w:
@@ -424,7 +514,7 @@ class RawCoalesced(Translated):
                 self.assertEqual(r.returncode, 0, r.stderr[-3000:])
                 subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
                 (w / 'r.m').write_text(COALESCE_RUNNER)
-                subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
                 out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
                 self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
                 self.assertIn('bad 0 of 32', out.stdout, form + ': ' + out.stdout)
@@ -477,7 +567,7 @@ class BindlessCbCoalesced(Translated):
         self.assertIn('int dmsh_raw_base(', msl)
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 4, main)
         # No uncoalesced scalar raw load helper remains.
@@ -508,7 +598,7 @@ class BindlessCbCoalesced(Translated):
         self.assertIn('int dmsh_raw_base(', msl)
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
 
@@ -525,7 +615,7 @@ class BindlessCbCoalesced(Translated):
         self.assertIn('int dmsh_raw_base(', msl)
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
-        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        off_fn = _find_off_helper(msl)
         self.assertTrue(off_fn, msl[:4000])
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
 
@@ -635,7 +725,7 @@ class BindlessCbCoalesced(Translated):
             sts(6, 0), sts(7, 4), sts(8, 8),
         )
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
-        bm = re.search(r'(?m)^int dmsh_raw_base\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+, thread uint&', msl)
+        bm = re.search(rf'(?m)^int dmsh_raw_base\((?:thread const int& _\d+, ){{3}}{_HDR10}device (_\d+)& \w+, thread uint&', msl)
         self.assertTrue(bm, msl[:4000])
         self.assertTrue(RW_ATOM_HELPER.search(msl), msl[:4000])
 

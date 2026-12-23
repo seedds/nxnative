@@ -146,6 +146,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Brotato](01002EF01A316000/README.md) | `01002EF01A316000` | 1.1.15.4 | 20.5.17 | Godot 3.6.1 (Seaven) | NVN | — |
 | [BUSTAFELLOWS season2](0100F6F0207CC000/README.md) | `0100F6F0207CC000` | 1.0.3 (Mac opening verified) | 18.3.5 | Unity 6000.0.25f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Burnout Paradise Remastered](0100DBF01000A000/README.md) | `0100DBF01000A000` | 1.0.0 (base) | 9.3.0 | Criterion's engine | NVN | — |
+| [BUSTAFELLOWS](0100A9101418C000/README.md) | `0100A9101418C000` | 1.0.3 (Mac opening verified) | 10.4.1 | Unity 2019.4.15f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Cadence of Hyrule: Crypt of the NecroDancer featuring The Legend of Zelda](01000B900D8B0000/README.md) | `01000B900D8B0000` | 1.5.0 | 6.5.0 | FMOD | NVN | — |
 | [Capcom Arcade 2nd Stadium](0100DC60167B4000/README.md) | `0100DC60167B4000` | 1.0.5 | 13.3.0 | Capcom's RE Engine | NVN | — |
 | [Capcom Arcade Stadium](01001E0013208000/README.md) | `01001E0013208000` | 1.0.9 | 10.4.1 | Capcom's RE Engine, Havok, Wwise | NVN | — |

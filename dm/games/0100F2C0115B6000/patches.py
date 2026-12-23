@@ -1046,9 +1046,12 @@ def _locate_screen_pick_finalization(module):
     fn_of, scan_words = locator_searches(module)
 
     mc_hits, mu_hits = [], []
-    for bne_addr in scan_words((0x54ffff41,)):   # b.ne -24 (6-instruction max(model->last_drawn_frame) loop)
-        j = bne_addr // 4
-        i = j - 6
+    # The 6-instruction max(model->last_drawn_frame) loop, as (first word, word it leaves to): closed by b.ne -24, or on 1.5.0 by b.eq out; b -28.
+    loops = [(at // 4 - 6, at // 4 + 1) for at in scan_words((0x54ffff41,))]
+    for at in scan_words((0x17fffff9,)):
+        j = at // 4 - 1
+        if j >= 0 and text[j] & 0xff00001f == 0x54000000: loops.append((j - 6, j + _signed((text[j] >> 5) & 0x7ffff, 19)))
+    for i, k in loops:
         if i < 0: continue
         w0, w1, w2, w3, w4, w5 = text[i], text[i + 1], text[i + 2], text[i + 3], text[i + 4], text[i + 5]
         if w0 & 0xfffffc00 != 0xf8408400: continue                        # ldr xA, [xB], #8
@@ -1063,9 +1066,9 @@ def _locate_screen_pick_finalization(module):
         bounds = fn_of(i * 4)
         if bounds is None: continue
         fn_start, fn_end = bounds
-        # Advance to the frame-counter load immediately after the loop (following one optional internal `b`).
-        k = j + 1
-        if k * 4 < fn_end and text[k] & 0xfc000000 == 0x14000000:
+        # Advance to the frame-counter load where the loop leaves to (following one optional internal `b`).
+        if not fn_start <= k * 4 < fn_end: continue
+        if text[k] & 0xfc000000 == 0x14000000:
             tgt = k * 4 + _signed(text[k] & 0x3ffffff, 26) * 4
             if not fn_start <= tgt < fn_end: continue
             k = tgt // 4
@@ -1633,6 +1636,14 @@ MATCH_STUBS = {'main': [
           'gmc': (0x40, 0, 8, 0x395dc78, True, 0x128, 0xf9400c08, 0xb00, 0x2bb7a60, 0x2bb7a70),
           'fw': (0x40, 20, 0xaa1403e0),
           'layout': (0x158, 0x28, 0x8, 0x10, 0x120, 0x128, 0x134, 0x24, 0x98, 0x80, 0xc0, 0x28, 0x10, 0x4, 0x10)},   # 1.4.3
+         {'mc': (0x8c, 0x194, 9, 8, 0x6b08013f, 0x54000822),
+          'mu': (0x48, 8, 9, 0x6b09011f, 0x1a9f27e0),
+          'im': (0xdc, 8, 9, 21, 0x6b09011f, 0x1a9f27f5),
+          'spr': (0x1e8, 21, 0xf9400aa1),
+          'reg': (0xe4, 8, 0x52800048),
+          'gmc': (0x40, 0, 8, 0x3ac0c58, True, 0x128, 0xf9400c08, 0xb00, 0x2cce540, 0x2cce550),
+          'fw': (0x40, 20, 0xaa1403e0),
+          'layout': (0x158, 0x28, 0x8, 0x10, 0x120, 0x128, 0x134, 0x24, 0x98, 0x80, 0xc0, 0x28, 0x10, 0x4, 0x10)},   # 1.5.0
      ]},
 ]}
 
@@ -1656,5 +1667,6 @@ BINDING = [
             'Analyze pick path is specific to TotK',
      'checked': '1.4.3 main: all seven functions (ModelComponent::tryFinalize, ModelUnit::isRenderFinished, InstancedModel::isRenderFinished, ScreenPicker::read, '
                 'ScreenPicker::registerCallback, GameModelController::tryFinalize, PreActorModelHandle::freeWrapper) located uniquely and verified by full patch_nso.py rewrite, '
-                'stub disassembly, and synthetic image tests'},
+                "stub disassembly, and synthetic image tests; 1.5.0 main: the same seven, ModelComponent::tryFinalize's loop closed by b.eq out; b loop instead of b.ne loop, "
+                'the other six at the same offsets in their functions and the same ScreenPicker layout, every rewritten site emulated'},
 ]

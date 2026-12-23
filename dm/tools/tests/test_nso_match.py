@@ -588,7 +588,7 @@ class Matching(unittest.TestCase):
                   bad_spr_align_vcall=False, bad_spr_stride_math=False, bad_spr_stride_src=False, bad_spr_ub=False,
                   drop_reg=False, bad_reg_cap=False, bad_spu_layout=False,
                   bad_spm_off=False, bad_gmc_skip=False, bad_gmc_prefix=False, bad_gmc_mgr=False,
-                  drop_fw=False, dup_mc=False):
+                  drop_fw=False, dup_mc=False, mc_split=None):
             mc_at, mu_at, gmc_at, im_at, spr_at = 0x100, 0x300, 0x500, 0x700, 0x900
             reg_at, spu_at, spm_upd_at, ren_upd_at, fw_at = 0xa80, 0xb80, 0xd00, 0xe00, 0xe80
             lock_at, unlock_at = 0xf00, 0xf20
@@ -606,6 +606,7 @@ class Matching(unittest.TestCase):
                     0xf1002000 | (c_reg << 5) | c_reg,                   # subs xC, xC, #8
                     0x54ffff41,                                          # b.ne -24
                 ]
+                if mc_split: loop[-1:] = [mc_split, 0x17fffff9, 0x2a1f03e0 | mc_m]   # 1.5.0: b.eq out; b -28; mov wM, wzr
                 adrp_pc = at + len(loop) * 4
                 return loop + [
                     ADRP(mc_f, adrp_pc, mc_global),
@@ -864,6 +865,7 @@ class Matching(unittest.TestCase):
               LDRX(11, 25, 0x18 // 8), 0xb9400800 | (11 << 5) | 11, ADDI(26, 26, 0x160),
               STRX(31, 23, 2), LDRX(11, 19, 4), ADDI(0, 22, 0x40), BLR(8)),
              0x5280006c),
+            (build(mc_split=0x54000060), (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08), 0x52800068),   # b.eq +12, to the frame-counter load
         ):
             matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
             self.assertEqual(len(matches), 1)
@@ -888,6 +890,7 @@ class Matching(unittest.TestCase):
         for bad_img, why in (
             (build(mu_global=0x3840), 'gsys frame counter global mismatch'),
             (build(mc_branch_bhs=True), 'ModelComponent::tryFinalize'),
+            (build(mc_split=0x54000080), 'ModelComponent::tryFinalize'),   # b.eq past the start of the load
             (build(drop_mu=True), 'ModelUnit::isRenderFinished'),
             (build(drop_im=True), 'InstancedModel::isRenderFinished'),
             (build(drop_spr=True), 'ScreenPicker::read'),

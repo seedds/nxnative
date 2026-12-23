@@ -12831,6 +12831,15 @@ static const img_ent *msl_image_file_slot(NSString *path, romfs_img **img, int *
 static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
     return msl_image_file_slot(path, img, NULL);
 }
+static int msl_has_packaged(NSString *key) {
+    uint8_t idx = msl_lib_index(key);
+    NSString *dir = msl_dir_at(idx);
+    if (!dir.length) return 0;
+    NSString *jp = [NSString stringWithFormat:@"%@/%@_b.json", dir, key];
+    if (!access(jp.fileSystemRepresentation, F_OK)) return 1;
+    romfs_img *m;
+    return msl_image_file(jp, &m) != NULL;
+}
 // Map the packed shader image (b-<chain>.img) once when the task map has room for it plus the 2 GiB runtime reserve (as arch_admit uses), so every library in the image is handed
 // to Metal as a zero-copy dispatch_data subrange: one VM mapping and reclaimable clean file pages on both macOS and iOS, instead of thousands of per-library mappings (#2965) or
 // copying ~1.3-1.5 GB of libraries into dirty malloc on iOS. Deferred to the first library load (after pso4_init admits pipeline archives); falls back cleanly to per-entry mapping
@@ -12950,25 +12959,37 @@ static void shmap_load_tables(NSString *shmap_path, NSString *msl_dir, NSString 
         NSArray *c = [ln componentsSeparatedByString:@"\t"];
         if (c.count == 2 && [c[0] isEqual:@"game"]) st_game = c[1]; else if (c.count == 2 && [c[0] isEqual:@"inputs"]) st_inputs = c[1];
     }
-    if (!st_inputs) MLOG("[RED] %sshader library %s has no stamp (inputs.tsv): no full dmsh_build.py run made it as it is, so c1_full.tsv and cb_extent.tsv are not taken", is_sib ? "sibling " : "", msl_dir.UTF8String);
+    NSString *st_pinputs = nil;
+    if (!st_inputs) {
+        NSData *pdata = [NSData dataWithContentsOfFile:[msl_dir stringByAppendingString:@".partial_inputs.tsv"]]
+                     ?: msl_data([NSString stringWithFormat:@"%@/partial_inputs.tsv", msl_dir]);
+        NSString *pstamp = pdata ? [[NSString alloc] initWithData:pdata encoding:NSUTF8StringEncoding] : nil;
+        for (NSString *ln in [pstamp componentsSeparatedByString:@"\n"]) {
+            NSArray *c = [ln componentsSeparatedByString:@"\t"];
+            if (c.count == 2 && [c[0] isEqual:@"game"]) st_game = c[1]; else if (c.count == 2 && [c[0] isEqual:@"inputs"]) st_pinputs = c[1];
+        }
+    }
+    if (!st_inputs && !st_pinputs) MLOG("[RED] %sshader library %s has no stamp (inputs.tsv): no full dmsh_build.py run made it as it is, so c1_full.tsv and cb_extent.tsv are not taken", is_sib ? "sibling " : "", msl_dir.UTF8String);
     else if (st_game && want_game && ![st_game isEqual:want_game]) MLOG("[RED] %sshader library %s was built for game %s, not %s", is_sib ? "sibling " : "", msl_dir.UTF8String, st_game.UTF8String, want_game.UTF8String);
-    else MLOG("%sshader library stamp: game %s, inputs %s", is_sib ? "sibling " : "", st_game.UTF8String, st_inputs.UTF8String);
+    else if (st_inputs) MLOG("%sshader library stamp: game %s, inputs %s", is_sib ? "sibling " : "", st_game.UTF8String, st_inputs.UTF8String);
+    else MLOG("%spartial shader library stamp: game %s, inputs %s (c1_full.tsv skipped; cb_extent.tsv enabled)", is_sib ? "sibling " : "", st_game ? st_game.UTF8String : "-", st_pinputs.UTF8String);
     NSString *cp = [[shmap_path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"c1_full.tsv"];   // Same directory as the mapping table (Mac: dm/games/<id>; iOS: dm/ inside the App, copied along by build_ipa.sh)
     NSString *ct = cp ? [NSString stringWithContentsOfFile:cp encoding:NSUTF8StringEncoding error:nil] : nil;
     NSString *head = ct ? [[ct componentsSeparatedByString:@"\n"] firstObject] : nil;
-    NSString *want = [NSString stringWithFormat:@"# chain b-%s inputs %@", DMSH_CHAIN, st_inputs ?: @"-"];   // a library without a stamp matches no table
+    NSString *want = [NSString stringWithFormat:@"# chain b-%s inputs %@", DMSH_CHAIN, st_inputs ?: @"-"];   // a library without a full stamp never matches c1_full.tsv
     if (!table_head_ok(head, want)) {
-        MLOG("[RED] %sc1_full.tsv is stale or missing (its header must name this library's chain and inputs; a full dmsh_build.py run makes it); every c1 gets its own 64 KiB", is_sib ? "sibling " : "");
+        if (!st_pinputs) MLOG("[RED] %sc1_full.tsv is stale or missing (its header must name this library's chain and inputs; a full dmsh_build.py run makes it); every c1 gets its own 64 KiB", is_sib ? "sibling " : "");
     } else {
         *c1_valid = 1; NSMutableSet *s = [NSMutableSet set];
         for (NSString *line in [ct componentsSeparatedByString:@"\n"]) if (line.length && ![line hasPrefix:@"#"]) [s addObject:[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]];
         *c1_set = s;
     }
-    {   // cb_extent.tsv (tools/cb_extent.py), beside c1_full.tsv: without it a uniform block updated in part inside a pass is copied whole, up to 64 KB (ubp_get)
+    {   // cb_extent.tsv (tools/cb_extent.py), beside c1_full.tsv: positive allowlist (absent shader falls back conservatively to full binding / writable storage)
         NSString *xp = [[shmap_path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"cb_extent.tsv"];
         NSString *xt = [NSString stringWithContentsOfFile:xp encoding:NSUTF8StringEncoding error:nil];
         NSString *xh = xt ? [[xt componentsSeparatedByString:@"\n"] firstObject] : nil;
-        if (!table_head_ok(xh, want)) MLOG("%scb_extent.tsv is stale or missing: uniform reads are taken to reach the whole binding", is_sib ? "sibling " : "");
+        NSString *cb_want = st_inputs ? want : (st_pinputs ? [NSString stringWithFormat:@"# chain b-%s partial-inputs %@", DMSH_CHAIN, st_pinputs] : want);
+        if (!table_head_ok(xh, cb_want)) MLOG("%scb_extent.tsv is stale or missing: uniform reads are taken to reach the whole binding", is_sib ? "sibling " : "");
         else { NSMutableDictionary *d = [NSMutableDictionary dictionary];
             for (NSString *line in [xt componentsSeparatedByString:@"\n"]) { if (!line.length || [line hasPrefix:@"#"]) continue;
                 NSRange t = [line rangeOfString:@"\t"]; if (t.location != NSNotFound) d[[line substringToIndex:t.location]] = [line substringFromIndex:t.location + 1]; }
@@ -13097,7 +13118,7 @@ typedef struct { int8_t fx[32]; uint8_t fbmask, lmap[8]; } bf_key;
 #include "nvn_feedback.h"
 @class NvRayProgram;
 enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved
-@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
+@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub, live_miss, live_zero; uint32_t live_gen; NSMutableArray *live_keys; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
 static void ad_draw(NvProg *pr);
 @implementation NvProg @end
 // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
@@ -13815,6 +13836,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     if (o->rf.has_c1) c1_store(o);
     NSDictionary<NSString *, NSString *> *cb_ext = sib ? sib->cb_ext : g_cb_ext;
     NSString *ext = cb_ext[[pc hasSuffix:@"_b"] ? [pc substringToIndex:pc.length - 2] : pc];   // bytes each uniform slot can read (cb_len), storage slots never written (sb_ro)
+    if (!ext && [j[@"cb_ext"] isKindOfClass:NSString.class]) ext = j[@"cb_ext"];
     for (NSString *f in [ext componentsSeparatedByString:@" "]) { int r = 0, n = 0;
         if (sscanf(f.UTF8String, "%d:%d", &r, &n) == 2 && r >= 0 && r < 16 && n > 0) o->cb_ext[r] = (uint32_t)n;
         else if (sscanf(f.UTF8String, "s%d", &r) == 1 && r >= 0 && r < 32) o->sb_ro |= 1u << r; }
@@ -13823,7 +13845,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
 // The part of uniform slot reg's binding the shader can read: its first cb_ext bytes when cb_extent.tsv bounds them, else the whole binding
 static inline uint64_t cb_len(NvShader *sh, int reg, uint64_t size) { uint32_t e = sh && reg >= 0 && reg < 16 ? sh->cb_ext[reg] : 0; return e && e < size ? e : size; }
 static NSString *shader_stage(NSString *key) {
-    return g_shmap[key] ?: live_lookup(key)[@"stage"];
+    return g_shmap[key] ?: live_stage_for(key);
 }
 static int stage_of(NSString *stage) {
     if ([stage isEqualToString:@"vertex"]) return 0; if ([stage isEqualToString:@"pixel"]) return 1; if ([stage isEqualToString:@"compute"]) return 5;
@@ -13928,7 +13950,11 @@ static const prog_t *g_pg_lp; static uint64_t g_pg_lser, g_pg_lgen; static NvPro
 #define prog_get(cp) ((__bridge NvProg *)prog_get_ref(cp))
 static void *prog_get_ref(const prog_t *cp);
 // PROG_GET: draw_'s per-draw form, the last result compared inline and prog_get_ref called only on a change
-static inline void *prog_fast(const prog_t *p) { return p && p == g_pg_lp && p->serial == g_pg_lser && g_prog_ser_gen == g_pg_lgen ? (__bridge void *)g_pg_lpr : NULL; }
+static inline void *prog_fast(const prog_t *p) {
+    return p && p == g_pg_lp && p->serial == g_pg_lser && g_prog_ser_gen == g_pg_lgen &&
+           (!g_pg_lpr->live_miss || g_pg_lpr->live_gen == atomic_load_explicit(&g_live_ready_gen, memory_order_relaxed))
+        ? (__bridge void *)g_pg_lpr : NULL;
+}
 static inline void *prog_get_v(const prog_t *p) { void *f = prog_fast(p); return f ? f : prog_get_ref(p); }
 #define PROG_GET(p) ((__bridge NvProg *)prog_get_v(p))   // into an __unsafe_unretained variable: no retain, release or autorelease
 static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
@@ -13951,10 +13977,59 @@ static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thr
     prog_t *p = (prog_t *)cp;
     if (!p) return NULL;   // no program bound: nil, as the callers that test S.prog first get (draw_'s passdump line tests it, the lines after it did not)
     uint64_t gen = g_prog_ser_gen;
-    if (p == g_pg_lp && p->serial == g_pg_lser && gen == g_pg_lgen && g_pg_lpr) return (__bridge void *)g_pg_lpr;
+    if (p == g_pg_lp && p->serial == g_pg_lser && gen == g_pg_lgen && g_pg_lpr &&
+        (!g_pg_lpr->live_miss || g_pg_lpr->live_gen == atomic_load_explicit(&g_live_ready_gen, memory_order_relaxed)))
+        return (__bridge void *)g_pg_lpr;
     __unsafe_unretained NvProg *have = p->serial ? serial_get(p->serial) : nil;
     if (!have && !p->nstage && p->serial) have = rtp_restore(p->serial);
-    if (have) { g_pg_lp = p; g_pg_lser = p->serial; g_pg_lgen = gen; g_pg_lpr = have; return (__bridge void *)have; }
+    if (have) {
+        if (have->live_miss) {
+            uint32_t lgen = atomic_load_explicit(&g_live_ready_gen, memory_order_acquire);
+            if (have->live_gen != lgen) {
+                warm_claim();
+                int loaded_any = 0;
+                for (int st = 0; st < 6; st++) {
+                    if (!(have->live_miss & (1u << st))) continue;
+                    id ko = have->live_keys && (NSUInteger)st < have->live_keys.count ? have->live_keys[(NSUInteger)st] : nil;
+                    NSString *k = [ko isKindOfClass:NSString.class] ? (NSString *)ko : nil;
+                    if (!k) { have->live_miss &= (uint8_t)~(1u << st); continue; }
+                    if (live_lookup(k)) {
+                        NvShader *sh = shader_get_z([k stringByAppendingString:@"_b"], st, have->live_zero);
+                        if (sh) {
+                            have->sh[st] = sh;
+                            have->live_miss &= (uint8_t)~(1u << st);
+                            loaded_any = 1;
+                            if (st == 2) have->gs_miss[0] = 0;
+                            if (st == 5) {
+                                for (unsigned si = 0; si < p->nstage; si++) {
+                                    uint8_t md[8];
+                                    if (prog_key(p, si, md)) {
+                                        char hx[17];
+                                        snprintf(hx, sizeof hx, "%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]);
+                                        if (!strcmp(hx, k.UTF8String)) { up_mfx_read_color(sh, p, si); break; }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (live_failed(k)) {
+                        have->live_miss &= (uint8_t)~(1u << st);
+                        if (st == 2) strlcpy(have->gs_miss, k.UTF8String, sizeof have->gs_miss);
+                    }
+                }
+                have->live_gen = lgen;
+                if (loaded_any) {
+                    have->c_sw = have->c_iw = have->c_img = 0;
+                    have->cs_ro_pub = 0;
+                    have->pso_c_ps = NULL; have->pso_c_stgen = 0; have->pso_c_pass = 0; have->pso_c_flags = 0;
+                    prog_fold_gs(have);
+                    if (p->serial && have->sh[5]) cs_ro_publish(p->serial, have);
+                }
+                if (!have->live_miss) have->live_keys = nil;
+            }
+        }
+        g_pg_lp = p; g_pg_lser = p->serial; g_pg_lgen = gen; g_pg_lpr = have;
+        return (__bridge void *)have;
+    }
     shmap_load();
     NvProg *o = [NvProg new];
     int zero = program_depth_zero(p);
@@ -13979,10 +14054,40 @@ static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thr
         int st = stage_of(stage);
         if (st >= 6) MDIE("[RED] ray-tracing modules require a ray-tracing program builder");
         o->stages |= prog_stage_bit(stage);
-        NvShader *sh = st >= 0 ? shader_get_z([k stringByAppendingString:@"_b"], st, zero) : nil;
-        if (sh) o->sh[st] = sh; else { MLOG("[RED] shader %s (%s) failed to load: build the shaders with dm/gfx/tools/dmsh_build.py first", k.UTF8String, stage.UTF8String); shader_missing_note(k.UTF8String); }
-        if (sh && st == 5) up_mfx_read_color(sh, p, i);
-        if (!sh && st == 2) strlcpy(o->gs_miss, k.UTF8String, sizeof o->gs_miss);
+        NvShader *sh = nil;
+        NSString *pc = [k stringByAppendingString:@"_b"];
+        if (st >= 0) {
+            NSString *ck = shcache_key(pc, st, zero);
+            if (g_shcache && g_shcache[ck]) {
+                sh = shader_get_z(pc, st, zero);
+            } else {
+                int can_load = msl_has_packaged(k) || live_lookup(k) != nil;
+                if (can_load) sh = shader_get_z(pc, st, zero);
+                if (!sh) {
+                    int lr = live_request_async(k, st, zero);
+                    if (lr == 2) {
+                        warm_claim();
+                        sh = shader_get_z(pc, st, zero);
+                    } else if (lr == 1) {
+                        if (!o->live_keys) o->live_keys = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
+                        o->live_keys[(NSUInteger)st] = k;
+                        o->live_miss |= (uint8_t)(1u << st);
+                        o->live_zero = (uint8_t)(zero != 0);
+                        o->live_gen = atomic_load_explicit(&g_live_ready_gen, memory_order_acquire);
+                    } else if (!can_load) {
+                        sh = shader_get_z(pc, st, zero);
+                    }
+                }
+            }
+        }
+        if (sh) {
+            o->sh[st] = sh;
+            if (st == 5) up_mfx_read_color(sh, p, i);
+        } else if (st < 0 || !(o->live_miss & (1u << st))) {
+            MLOG("[RED] shader %s (%s) failed to load: build the shaders with dm/gfx/tools/dmsh_build.py first", k.UTF8String, stage.UTF8String);
+            shader_missing_note(k.UTF8String);
+            if (st == 2) strlcpy(o->gs_miss, k.UTF8String, sizeof o->gs_miss);
+        }
     }
     prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
     if (p->serial && o->sh[5]) cs_ro_publish(p->serial, o);
@@ -21748,7 +21853,7 @@ static id<MTLRenderPipelineState> sm_amp_get(const pso_key *k, NvShader *vs, NvS
 static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t vbuf_bias) {
     g_pso_pull = 0;   // set again only where a pulling pipeline is returned: a stale 1 made the next draw, whose pipeline came from the cache, bind the layout block instead of its streams
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
-    if (!vs) { RED_ONCE(13, "program has no vertex shader (or it is not mapped)"); return NULL; }
+    if (!vs) { if (pr->live_miss & 1) return NULL; RED_ONCE(13, "program has no vertex shader (or it is not mapped)"); return NULL; }
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, g_pso_lmap != NULL);
     if (k.bias_clamp) fs = nil;
     pso_key_vbuf_bias(&k, vbuf_bias);
@@ -22225,7 +22330,6 @@ static int pool_mark_skip_mode(void);
 static int warm_keys_env_hash(uint8_t out[32]) {
 #if TARGET_OS_OSX
     live_configure();
-    if (g_live_shaders) return 0;
 #endif
     if (!g_msl_dir.length) return 0;
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
@@ -22401,7 +22505,8 @@ static NvShader *warm_shader_z(NSString *key, int stage, int zero, uint32_t dev_
     load = [WarmLoad new]; load->done = dispatch_group_create();
     dispatch_group_enter(load->done); g_warm_loads[ck] = load;
     os_unfair_lock_unlock(&g_warm_dict_lock);
-    NvShader *n = shader_load_z(key, stage, 0, zero, dev_gen);
+    NSString *bk = msl_base_key(key);
+    NvShader *n = (![key hasSuffix:@"_b"] || msl_has_packaged(bk) || live_lookup(bk)) ? shader_load_z(key, stage, 0, zero, dev_gen) : nil;
     int compile_only = g_pre_tool || atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed);
     if (!compile_only && n && n->stage == 0 && n->has_pull && !n->layer_out && hybrid_on()) pull_load(n);   // fully prepare before publishing
     if (n) g_warm_shaders++;
@@ -28757,6 +28862,7 @@ static void shader_prefetch_rest(void) {
             if (st < 0) continue;
             NSString *lk = [k stringByAppendingString:@"_b"], *ck = shcache_key(lk, st, zero);
             if (g_shcache[ck] || [seen containsObject:ck]) continue;
+            if (!msl_has_packaged(k) && !live_lookup(k)) continue;   // skip unseen shaders on partial (--seen-shaders) builds
             [seen addObject:ck]; [keys addObject:lk]; [ckeys addObject:ck]; [stages addObject:@(st)]; [depths addObject:@(zero)];
         }
     }
@@ -33302,7 +33408,7 @@ static void ad_flush_mid(int why, NvShader *sh) {
 }
 // Before each draw of a draw pass (after encode_args and any pass-reopen recovery): the writer kinds of the draw's program, and, in a relaxed pass whose flush is not encoded yet, any active stage's texture reads
 static void ad_draw(NvProg *pr) {
-    if (!pr || !barrier_game()) return;
+    if (!pr || !barrier_game() || pr->live_miss) return;
     ad_sync_ext();
     NvShader *ts = g_mtk.on ? g_mtk.ts : nil, *ms = g_mtk.on ? g_mtk.ms : nil, *lean = g_geo_mesh.on ? g_geo_mesh.lean : nil;
     static NvProg *lp; static NvShader *lts, *lms, *llean; static uint8_t lw, lbl; static uint16_t ltex;   // lw: writes a storage image 1, a storage buffer 2, global memory 4; lbl: pre-fragment 1 / fragment 2 reads resources the host cannot name here; ltex: stages with NVN_RB_TEX slots
@@ -34180,6 +34286,20 @@ static int prefetch_on(void) {
     }
     return v;
 }
+#if TARGET_OS_OSX
+static void live_bg_load_and_enqueue(NSString *key, int st, int zero) {
+    if (!g_dev || !key || st < 0 || st >= 6) return;
+    uint32_t gen = atomic_load(&g_depth_dev_gen);
+    NSString *pc = [key stringByAppendingString:@"_b"], *ck = shcache_key(pc, st, zero);
+    NvShader *sh = shader_load_z(pc, st, 0, zero, gen);
+    if (sh && st == 0 && sh->has_pull && !sh->layer_out && hybrid_on()) pull_load(sh);
+    if (!sh) return;
+    progpf_first(ck);
+    WarmItem *item = [WarmItem new];
+    item->kind = 0; item->key = ck; item->shader = sh;
+    warm_enqueue(item);
+}
+#endif
 void mtl_prog_prefetch(const prog_t *cp) {
     prog_t *p = (prog_t *)cp;
     if (!g_dev) return;
@@ -34192,20 +34312,38 @@ void mtl_prog_prefetch(const prog_t *cp) {
 #endif
     shmap_read_once();   // the map only: the prewarm starts on the submit thread (shmap_load)
     int zero = program_depth_zero(p);
-    for (unsigned i = 0; i < p->nstage; i++) {
+    unsigned nstage = p->nstage < 6 ? p->nstage : 6;
+    NSString *keys[6] = {nil};
+    for (unsigned i = 0; i < nstage; i++) {
         uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
-        NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
-        NSString *stage = shader_stage(k);
+        keys[i] = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
+    }
 #if TARGET_OS_OSX
-        if (!stage && g_live_shaders && !builtin_has(k.UTF8String)) {
-            live_compile(k, &p->sd[i]);
-            stage = shader_stage(k);
+    if (g_live_shaders) {
+        static int live_sync = -1;
+        if (live_sync < 0) {
+            const char *e = getenv("DM_NVN_LIVE_SYNC");
+            live_sync = e && !strcmp(e, "1");
         }
+        if (live_sync) {
+            for (unsigned i = 0; i < nstage; i++) {
+                NSString *k = keys[i];
+                if (!shader_stage(k) && !builtin_has(k.UTF8String))
+                    live_compile_sync(k, &p->sd[i]);
+            }
+        } else {
+            live_stash_program(p, keys, nstage);
+        }
+    }
 #endif
-        if (!prefetch) continue;
+    if (!prefetch) return;
+    uint32_t gen = atomic_load(&g_depth_dev_gen);
+    for (unsigned i = 0; i < nstage; i++) {
+        NSString *k = keys[i];
+        NSString *stage = shader_stage(k);
         int st = stage ? stage_of(stage) : -1;
-        if (st < 0) continue;   // not in the package: a built-in kernel (prog_get)
-        uint32_t gen = atomic_load(&g_depth_dev_gen);
+        if (st < 0 || st >= 6) continue;   // not in the package: a built-in kernel or RT (prog_get)
+        if (!msl_has_packaged(k) && !live_lookup(k)) continue;   // not built yet: avoid logging spurious load errors during scene preload
         NSString *pc = [k stringByAppendingString:@"_b"], *ck = shcache_key(pc, st, zero);
         if (!progpf_first(ck)) continue;
         dispatch_async(progpf_queue(), ^{ @autoreleasepool {
@@ -34401,7 +34539,7 @@ static void dispatch_(const p_dispatch *dp) {
     if (dp->ind) { static int once; if (!once++) MLOG("indirect dispatch: first time (the GPU reads the threadgroup counts from %#llx)", (unsigned long long)dp->ind); }
     NvProg *pr = prog_get(S.cprog);
     NvShader *cs = pr->sh[5];
-    if (!cs) { RED_ONCE(28, "the dispatched program has no compute shader (or it is not mapped)"); return; }
+    if (!cs) { if (pr->live_miss & (1u << 5)) return; RED_ONCE(28, "the dispatched program has no compute shader (or it is not mapped)"); return; }
     if (dp->ind) ind_fly_put(cs->key, dp->ind, io, ib);
     if (passdump()) { uint32_t n[3] = {0, 0, 0}; if (dp->ind && nvn_host_readable(dp->ind, 12)) memcpy(n, (const void *)(uintptr_t)dp->ind, 12);
         PD("g %llu dispatch %s %ux%ux%u indirect=%#llx (now %u %u %u)", g_stat_pass, cs->key, dp->x, dp->y, dp->z, (unsigned long long)dp->ind, n[0], n[1], n[2]); }

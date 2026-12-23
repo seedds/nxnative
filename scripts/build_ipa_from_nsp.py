@@ -3214,6 +3214,24 @@ def chain_tables(py, repo, sh, env, logs, g, chain):
     return True
 
 
+def partial_cb_extent(py, repo, sh, libs, env, logs, g, chain):
+    """For a partial (--seen-shaders) library: write a partial stamp beside b-<chain>.img and generate cb_extent.tsv (positive allowlist of bounded UBOs and read-only SSBOs; c1_full.tsv stays omitted)."""
+    pk = shader_profile_key(py, repo, env, g)
+    if not (isinstance(pk, tuple) and len(pk) == 3 and pk[0] == 'shader inputs'): return False
+    digest = pk[2]
+    pstamp = Path(shader_lib.folder_of(libs) + '.partial_inputs.tsv')
+    atomic_text(pstamp, f'# partial shader library stamp (cb_extent.tsv only; c1_full.tsv requires a full build)\ngame\t{g.id}\ninputs\t{digest}\n')
+    want = f'# chain b-{chain} partial-inputs {digest}'
+    p = g.table('cb_extent.tsv')
+    try: head = p.read_text(errors='replace').partition('\n')[0]
+    except OSError: head = ''
+    if head != want and not head.startswith(want + ' '):
+        PROG.set(step='uniform read extents')
+        run([py, repo / 'dm/gfx/tools/cb_extent.py', libs, p, '--partial-inputs', digest], logs / 'cb_extent.log', env=dict(env, DMSH_TABLE_MEMO=str(sh / 'cache')))
+        say(f'cb_extent.tsv made for {want[2:]} ({p})')
+    return True
+
+
 def heap_checked(g):   # the heap check's stamp in the profile ("# heap check: ..."): its result is kept, later runs skip it
     return any(l.startswith('# heap check: ') for l in (g.dir / 'game.tsv').read_text(encoding='utf-8').splitlines())
 
@@ -3810,6 +3828,7 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
         lost_pull = pull and not mac and not seen and shader_lib.left_out_pulling(libs)   # includes an image built before pulling libraries were kept by default
         if lost_pull: say('the app now needs the pulling vertex libraries, which this image left out: building them')
         if shader_lib.has_library(libs) and note is not None and not lost_pull and shared_ok and (seen or chain_tables(py, repo, sh, env, logs, g, chain)):
+            if seen: partial_cb_extent(py, repo, sh, libs, env, logs, g, chain)
             if not seen: prune_stale_chains(sh, chain); prune_shader_cache(sh, chain); pack_libraries(sh, chain, None if mac else pull)   # folders from before this become the one file here
             PROG.end(f'{note}, reused (inputs unchanged)'); return out
     else: key = None
@@ -3848,6 +3867,7 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     run([py, repo / 'dm/gfx/tools/own_compilers.py', sh / 'pkg', out if seen else sh / 'cache', *(seen or ())], log, env=benv)
     PROG.watch(None)
     if not seen and not chain_tables(py, repo, sh, env, logs, g, chain): raise BuildError(f'no stamped Mac shader outputs in {sh / "cache" / f"b-{chain}"} (inputs.tsv): dmsh_build.py did not finish a full build')
+    if seen: partial_cb_extent(py, repo, sh, libs, env, logs, g, chain)
     what = 'Mac' if mac else 'iOS'
     n = sum(1 for _ in shader_lib.view(libs).glob('*_b.metallib')) if shader_lib.exists(libs) else 0   # the image dmsh_build.py writes (a folder from an older chain)
     if n == 0: raise BuildError(f'no {what} shader libraries in {libs}')

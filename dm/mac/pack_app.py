@@ -341,7 +341,11 @@ def msl_inputs(msl):
 
 def copy_msl(msl, msls, dst, clone):
     """The shader libraries to dst, msl/<their name> in the app: an NVN game's as the one file dst.img, of what the host reads. Writing it costs the space of a copy, not a clone, as it leaves out the Mac build's sources"""
-    if is_chain_library(msl): shader_lib.subset(msl, f'{dst}.img'); return
+    if is_chain_library(msl):
+        shader_lib.subset(msl, f'{dst}.img')
+        pstamp = Path(shader_lib.folder_of(msl) + '.partial_inputs.tsv')
+        if pstamp.is_file(): shutil.copyfile(pstamp, f'{dst}.partial_inputs.tsv')
+        return
     dst.mkdir(parents=True); copy(msls, dst, clone)
 
 

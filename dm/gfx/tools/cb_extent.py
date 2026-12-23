@@ -110,14 +110,27 @@ def row(path):
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit(f"usage: {sys.argv[0]} <dmsh_b version dir> <output tsv>")
-    lib, output = map(os.path.abspath, sys.argv[1:])
+    args = sys.argv[1:]
+    partial_inputs = None
+    if len(args) == 4 and args[2] == "--partial-inputs":
+        lib, output, partial_inputs = os.path.abspath(args[0]), os.path.abspath(args[1]), args[3].strip()
+    elif len(args) == 2:
+        lib, output = map(os.path.abspath, args)
+    else:
+        raise SystemExit(f"usage: {sys.argv[0]} <dmsh_b version dir> <output tsv> [--partial-inputs <digest>]")
     version_dir = str(shader_lib.view(lib))   # its folder or its one file, read in place
     paths = [os.path.join(version_dir, n) for n in outputs(version_dir, "json") if n.endswith("_b.json")]
     rows = [r for r in memo_map("cb_extent", memo_row, paths) if r]
     slots, ro = sum(r.count(":") for r in rows), sum(len(re.findall(r"\bs\d+", r.split("\t", 1)[1])) for r in rows)
-    write_table(lib, output, ["# shader key, then reg:bytes for each uniform slot whose reads stay inside its first bytes, and s<reg> for each storage slot it never writes (cb_extent.py)", *rows])
+    header = "# shader key, then reg:bytes for each uniform slot whose reads stay inside its first bytes, and s<reg> for each storage slot it never writes (cb_extent.py)"
+    if partial_inputs:
+        tmp = f"{output}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"# chain {shader_lib.name_of(lib)} partial-inputs {partial_inputs}\n{header}\n")
+            for r in rows: f.write(r + "\n")
+        os.replace(tmp, output)
+    else:
+        write_table(lib, output, [header, *rows])
     print(f"bounded uniform reads: {slots} slots; storage slots never written: {ro}; {len(rows)} shaders")
 
 

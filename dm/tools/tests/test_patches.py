@@ -5342,20 +5342,22 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
     def test_smo_opening_init_order_locator(self):
         import importlib.util
         import types
+        import engine_patches
         import nso_asm
         from nso_match import MatchError, validate_stub
 
-        spec = importlib.util.spec_from_file_location(
-            'smo_s2_patches',
-            str(REPO / 'dm/games/0400000000010000/patches.py'),
-        )
-        assert spec is not None and spec.loader is not None
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        rules = m.MATCH_STUBS['main']
-        self.assertEqual(len(rules), 1)
-        rule = rules[0]
+        rule = engine_patches.smo_opening_init_order
         validate_stub(rule)
+        for gid in ('0100000000010000', '0400000000010000'):
+            spec = importlib.util.spec_from_file_location(
+                f'smo_{gid}_patches',
+                str(REPO / f'dm/games/{gid}/patches.py'),
+            )
+            assert spec is not None and spec.loader is not None
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            self.assertEqual(m.MATCH_STUBS['main'], [rule])
+            self.assertEqual(m.BINDING, engine_patches.smo_opening_init_order_binding)
         locate, stub = rule['locate'], rule['stub']
 
         def adrp_add(rd, pc, target):
@@ -5368,6 +5370,10 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             init_thr_off=0x68,
             done_off=0x1f8,
             thr_done_off=0x18,
+            shrink_wrapped_init=True,
+            align_is_done_16=False,
+            interleave_seq_adrp=False,
+            orr_3c_with_mov_x0=False,
             drop_init_str=False,
             drop_done_store=False,
             bad_is_done=False,
@@ -5382,7 +5388,7 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             seq_init_fn = 0xa00
             init_sys_fn = 0xb00
             start_fn = 0xc00
-            is_done_fn = 0xc24
+            is_done_fn = 0xc30 if align_is_done_16 else 0xc24
             exe_start_fn = 0xd00
 
             str_demo = 0x5100
@@ -5400,14 +5406,26 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                     0xd65f03c0,
                 ]
             )
-            init_sys_w = [
-                0x39400008 | (done_off << 10),        # ldrb w8, [x0, #done_off]
-                0x34000048,                           # cbz w8, +8 (init_sys_fn + 12)
-                0xd65f03c0,                           # ret
-                0x52800028,                           # mov w8, #1
-                (0xd503201f if drop_done_store else (0x39000268 | (done_off << 10))),
-                0xd65f03c0,
-            ]
+            if shrink_wrapped_init:
+                init_sys_w = [
+                    0x39400008 | (done_off << 10),        # ldrb w8, [x0, #done_off]
+                    0x34000048,                           # cbz w8, +8 (init_sys_fn + 12)
+                    0xd65f03c0,                           # ret
+                    0x52800028,                           # mov w8, #1
+                    (0xd503201f if drop_done_store else (0x39000268 | (done_off << 10))),
+                    0xd65f03c0,
+                ]
+            else:
+                init_sys_w = [
+                    0xd503201f,                           # prologue nop
+                    nso_asm.MOVX(19, 0),                  # mov x19, x0
+                    0x39400268 | (done_off << 10),        # ldrb w8, [x19, #done_off]
+                    0x35000068,                           # cbnz w8, +12 (epilogue at +24)
+                    0x52800028,                           # mov w8, #1
+                    (0xd503201f if drop_done_store else (0x39000268 | (done_off << 10))),
+                    0xd503201f,                           # epilogue nop
+                    0xd65f03c0,                           # ret
+                ]
             start_w = [
                 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
                 0xd63f0100,                           # blr x8
@@ -5428,7 +5446,15 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 (0xd503201f if drop_scene_store else nso_asm.STRX(20, this_reg, scene_off // 8)),
                 0xa9400408 | (((seq_off // 8) & 0x7f) << 15) | (this_reg << 5),  # ldp x8, x1, [xThis, #seq_off]
             ]
-            exe_w.extend(adrp_add(5, exe_start_fn + len(exe_w) * 4, str_seq))
+            if interleave_seq_adrp:
+                adrp_pc = exe_start_fn + len(exe_w) * 4
+                exe_w.extend([
+                    nso_asm.ADRP(5, adrp_pc, str_seq),
+                    0x9a8903e0,  # csel x0, xzr, x9, eq (interleaved)
+                    nso_asm.ADDI(5, 5, str_seq & 0xfff),
+                ])
+            else:
+                exe_w.extend(adrp_add(5, exe_start_fn + len(exe_w) * 4, str_seq))
             create_i = len(exe_w)
             exe_w.append(nso_asm.BL(exe_start_fn + create_i * 4, create_scene_fn))
             exe_w.append(nso_asm.LDRX(0, this_reg, init_thr_off // 8))
@@ -5436,17 +5462,28 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             exe_w.append(0xd503201f if drop_start_after_create else nso_asm.BL(exe_start_fn + start_call_i * 4, start_fn))
             exe_w.append(0xd503201f)
             check_60f_i = len(exe_w)
-            exe_w.extend([
-                0x52800781,  # mov w1, #0x3c
-                nso_asm.BL(exe_start_fn + (check_60f_i + 1) * 4, ge_step_fn),
-                0,           # tbz w0, #0, epilogue
-                0xd503201f,
-            ])
+            if orr_3c_with_mov_x0:
+                exe_w.extend([
+                    0x321e0fe1,                            # orr w1, wzr, #0x3c
+                    0xaa0003e0 | (this_reg << 16),         # mov x0, xThis
+                    nso_asm.BL(exe_start_fn + (check_60f_i + 2) * 4, ge_step_fn),
+                    0,                                     # tbz w0, #0, epilogue
+                    0xd503201f,
+                ])
+                tbz_ep_i = check_60f_i + 3
+            else:
+                exe_w.extend([
+                    0x52800781,                            # movz w1, #0x3c
+                    nso_asm.BL(exe_start_fn + (check_60f_i + 1) * 4, ge_step_fn),
+                    0,                                     # tbz w0, #0, epilogue
+                    0xd503201f,
+                ])
+                tbz_ep_i = check_60f_i + 2
             epilogue_i = len(exe_w)
             exe_w.extend([0xd503201f, 0xd65f0fff])  # retab
 
             exe_w[2] = 0x36000000 | (((check_60f_i - 2) & 0x3fff) << 5)
-            exe_w[check_60f_i + 2] = 0x36000000 | (((epilogue_i - (check_60f_i + 2)) & 0x3fff) << 5)
+            exe_w[tbz_ep_i] = 0x36000000 | (((epilogue_i - tbz_ep_i) & 0x3fff) << 5)
 
             cw = [
                 (is_first_fn, [0xd65f03c0]),
@@ -5472,7 +5509,7 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             )
             return mod, exe_start_fn, init_sys_fn, start_fn, is_done_fn, start_call_i * 4
 
-        # Positive 1: canonical offsets/registers + stub emission check.
+        # Positive 1: canonical Switch 2 1.4.1 shape.
         mod1, exe1, init1, start1, is_done1, sc1 = build()
         got_fn, found1, others1 = locate(mod1)
         self.assertEqual(got_fn, exe1)
@@ -5486,13 +5523,17 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             (19, 0x18, 0x20, 0x68, 0x1f8, 0x18),
         )
 
-        # Positive 2: shifted register and struct offsets + verify emitted stub instructions.
-        mod2, exe2, _, start2, is_done2, sc2 = build(this_reg=22, seq_off=0x28, init_thr_off=0x78, done_off=0x210, thr_done_off=0x20)
+        # Positive 2: Switch 1 1.0.0/1.4.1 compiler variants (non-shrink-wrapped initSystem, 16-byte aligned isDone,
+        # interleaved adrp+add, orr #0x3c + mov x0, xThis) + shifted register/offsets + stub emission check.
+        mod2, exe2, _, start2, is_done2, sc2 = build(
+            this_reg=22, seq_off=0x28, init_thr_off=0x78, done_off=0x1e8, thr_done_off=0x20,
+            shrink_wrapped_init=False, align_is_done_16=True, interleave_seq_adrp=True, orr_3c_with_mov_x0=True,
+        )
         got_fn2, found2, others2 = locate(mod2)
         self.assertEqual(got_fn2, exe2)
         self.assertEqual(
             (found2['this_reg'], found2['seq_off'], found2['scene_off'], found2['init_thr_off'], found2['done_off'], found2['thr_done_off']),
-            (22, 0x28, 0x30, 0x78, 0x210, 0x20),
+            (22, 0x28, 0x30, 0x78, 0x1e8, 0x20),
         )
         emitted, puts = [], []
         area = [0x10000]
@@ -5509,7 +5550,7 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
         self.assertEqual(puts[1], (got_fn2 + sc2, [nso_asm.NOP]))
         self.assertEqual(len(emitted), 17)
         self.assertEqual(emitted[1], nso_asm.LDRX(8, 22, 0x28 // 8))
-        self.assertEqual(emitted[2], 0x39400000 | (0x210 << 10) | (8 << 5) | 8)
+        self.assertEqual(emitted[2], 0x39400000 | (0x1e8 << 10) | (8 << 5) | 8)
         self.assertEqual(emitted[6], nso_asm.BL(0x10018, start2))
         self.assertEqual(emitted[12], nso_asm.BL(0x10030, is_done2))
         self.assertEqual(emitted[15], 0xd5033bbf)  # dmb ish
@@ -5518,6 +5559,7 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
         for label, bad_mod in (
             ('missing_init_str', build(drop_init_str=True)[0]),
             ('missing_done_store', build(drop_done_store=True)[0]),
+            ('missing_done_store_non_shrink', build(shrink_wrapped_init=False, drop_done_store=True)[0]),
             ('mismatched_is_done', build(bad_is_done=True)[0]),
             ('missing_start_call', build(drop_start_after_create=True)[0]),
             ('missing_scene_store', build(drop_scene_store=True)[0]),

@@ -316,6 +316,33 @@ int main(void) { @autoreleasepool {
         CHECK(k ? pixels(0,0,255,0) : pixels(0,0,0,255),k ? "ReportValue non-zero enables conditional draw" : "ReportValue zero skips conditional draw");
         CHECK(pair[0]==(k ? 7ull : 0ull) && pair[1]!=0,"ReportValue publishes 64-bit value (upper 32 bits cleared) and GPU timestamp");
     }
+    // Pre-linked O(1) occlusion visibility hints in nq_flatten:
+    // RESET->RESET and REPORT->RESET suppress visibility counting (g_vis_unseen increments), while RESET->REPORT and REPORT->REPORT count exact samples.
+    {
+        uint64_t *q1 = (uint64_t *)(memory + EVENT + 640), *q2 = (uint64_t *)(memory + EVENT + 704);
+        q1[0] = q2[0] = 99;
+        uint64_t unseen0 = g_vis_unseen;
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferSetRenderTargets)(&command, 1, colors, NULL, NULL, NULL);
+        P(nvnCommandBufferSetViewports)(&command, 0, 1, viewport); P(nvnCommandBufferSetScissor)(&command, 0, 0, W, H);
+        P(nvnCommandBufferBindProgram)(&command, &stable_red, 3);
+        // 1. RESET -> draw (unobserved) -> RESET (hint=1 -> g_vis_need=0)
+        P(nvnCommandBufferResetCounter)(&command, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        // 2. RESET -> draw (observed) -> REPORT q1 (hint=2 -> g_vis_need=1 -> W*H)
+        P(nvnCommandBufferResetCounter)(&command, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        // 3. REPORT q1 -> draw (observed, cumulative) -> REPORT q2 (hint=2 -> g_vis_need=1 -> 2*W*H)
+        P(nvnCommandBufferReportCounter)(&command, NVN_COUNTER_TYPE_SAMPLES_PASSED, (NVNbufferAddress)(uintptr_t)q1);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        // 4. REPORT q2 -> draw (unobserved) -> RESET (hint=1 -> g_vis_need=0)
+        P(nvnCommandBufferReportCounter)(&command, NVN_COUNTER_TYPE_SAMPLES_PASSED, (NVNbufferAddress)(uintptr_t)q2);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferResetCounter)(&command, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+        submit(0, P(nvnCommandBufferEndRecording)(&command), &sync); finish(&sync);
+        CHECK(q1[0] == W * H && q2[0] == 2 * W * H, "nq_flatten O(1) visibility hints preserve exact cumulative samples-passed counts");
+        CHECK(g_vis_unseen >= unseen0 + 2, "nq_flatten O(1) visibility hints skip visibility slots on RESET->RESET and REPORT->RESET draws");
+    }
     P(nvnSyncFinalize)(&dependency);P(nvnSyncFinalize)(&split_sync);
     P(nvnQueueFinish)(&queues[0]); P(nvnQueueFinish)(&queues[1]);
     P(nvnProgramFinalize)(&stable_red); P(nvnProgramFinalize)(&stable_green);

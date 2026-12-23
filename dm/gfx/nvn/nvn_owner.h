@@ -72,6 +72,7 @@ enum { NGHOST = 512,             // ghost entries kept once idle
 const void *own_live_ref(uint64_t k);       // the live entry
 const void *own_resolve_ref(uint64_t k);    // live, then ghost (a use of the ghost entry), then a texture pin
 const void *own_peek_ref(uint64_t k);       // live, then ghost (no use stamp), then a texture pin
+const void *own_peek_ref_locked(uint64_t k);   // same; caller holds g_smu
 const void *own_ghost_ref_locked(uint64_t k);   // the ghost entry alone (no use stamp); caller holds g_smu
 void own_ghost_each_locked(void (^fn)(uint64_t serial, id o));   // every ghost entry; caller holds g_smu
 static inline id serial_get(uint64_t k) { return (__bridge id)own_live_ref(k); }
@@ -105,7 +106,9 @@ uint32_t own_alias_take_over_range(const void *pool, int64_t lo, int64_t hi);   
 void own_treg_hold(const void *obj, int delta);                         // refcount of active g_treg buffer-texture roots (leaf lock, safe under g_rmu)
 id own_alias_peek(const alias_key *k);                                  // k's shared texture (not marked looked up)
 int own_alias_has_any(const alias_key *k, const uint8_t *twins);        // whether k or any of its sRGB/linear twin formats (up to 4, zero-terminated) has a shared texture
+int own_alias_has_any_locked(const alias_key *k, const uint8_t *twins); // same; caller holds g_smu
 int own_alias_overlaps(const alias_key *k);                             // whether another description in the sharing table overlaps k's byte range in k->pool (uses g_alias_cells)
+int own_alias_overlaps_locked(const alias_key *k);                      // same; caller holds g_smu
 // sRGB / linear views of a shared texture (tex_mtl_'s twins). A view is valid while its parent is in the sharing table or it or its parent is pinned; each decision is taken in the
 // same hold of g_smu as the entry it changes (docs/reference/nvn-objects.md, A finalized twin view left in the ghost ring)
 int own_view_put(uint64_t k, const alias_key *pk, id<MTLTexture> view);   // tex_put of the view only while its parent is pk's shared texture (pk marked looked up): 1 published, 0 nothing changed

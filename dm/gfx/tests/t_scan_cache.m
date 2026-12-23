@@ -148,11 +148,89 @@ static void test_fb_caches(void) {
     fb_prepare(pr_pool);
     CHECK(fs_pool->fb_c_pass == 0, "rf.pool shader never stamps fb_c_pass");
 
-    NvShader *fs_bl = [NvShader new]; fs_bl->stage = 1; fs_bl->rf.bindless = 1; fs_bl->rf.nb = 1;
-    fs_bl->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .off = 0, .dtt = MTLTextureType2D};
-    NvProg *pr_bl = [NvProg new]; pr_bl->sh[1] = fs_bl;
-    fb_prepare(pr_bl);
-    CHECK(fs_bl->fb_c_pass == 0 && fs_bl->fbd_dser == 0, "bindless/TEXU shader never stamps fb_c_pass or fbd_dser");
+    // 10c. TEXU-only bindless shader participates in fb_prepare & fb_depth_rule negative caches via ubomask + UBO epochs;
+    // unrelated UBO binds keep it cached, while mutating its TEXU UBO slot / inline update / GPU write invalidates immediately.
+    // TEXA and TEXH shaders remain uncached.
+    {
+        size_t usz = 4096;
+        uint32_t *umem = mmap(NULL, usz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(umem != MAP_FAILED, "mapped UBO pool for TEXU cache test");
+        memset(umem, 0, usz);
+        mtl_pool_add(umem, usz);
+        uint32_t *u_other = umem, *u_color = umem + 64, *u_depth = umem + 128, *u_unrel = umem + 192, *u_upd = umem + 256;
+        u_other[0] = (uint32_t)tid_other;
+        u_color[0] = (uint32_t)tid_color;
+        u_depth[0] = (uint32_t)tid_depth;
+        u_unrel[0] = 0x12345678u;
+        u_upd[0] = (uint32_t)tid_other;
+
+        NvShader *fs_bl = [NvShader new]; fs_bl->stage = 1; fs_bl->rf.bindless = 1; fs_bl->rf.nb = 1;
+        fs_bl->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .off = 0, .dtt = MTLTextureType2D};
+        NvProg *pr_bl = [NvProg new]; pr_bl->sh[1] = fs_bl;
+        bind_ubo_slot(1, 0, (uint64_t)(uintptr_t)u_other, 64);
+        fb_prepare(pr_bl);
+        CHECK(g_fb_n == 0 && fs_bl->fb_c_pass == g_pass.serial && fs_bl->fb_c_ubomask == 1u &&
+              fs_bl->fbd_dser == dtex.serial && fs_bl->fbd_ubomask == 1u,
+              "TEXU-only bindless shader populates fb_c_pass and fbd_dser with ubomask");
+
+        // Unrelated UBO slot (slot 3) changes -> TEXU shader stays on inline fast path.
+        bind_ubo_slot(1, 3, (uint64_t)(uintptr_t)u_unrel, 64);
+        uint64_t ugen_before = fs_bl->fb_c_ugen;
+        fb_prepare(pr_bl);
+        CHECK(g_fb_n == 0 && fs_bl->fb_c_pass == g_pass.serial && fs_bl->fb_c_ugen == g_args_ugen[1] && fs_bl->fb_c_ugen > ugen_before,
+              "unrelated UBO slot change preserves TEXU inline fast path and advances fb_c_ugen");
+
+        // Mutating TEXU's own UBO slot (slot 0) to point at color attachment invalidates and triggers snapshot.
+        bind_ubo_slot(1, 0, (uint64_t)(uintptr_t)u_color, 64);
+        fb_prepare(pr_bl);
+        CHECK(g_fb_n == 1 && fs_bl->fb_c_pass == 0, "TEXU UBO slot rebind to color attachment invalidates cache and triggers snapshot");
+        bind_ubo_slot(1, 0, (uint64_t)(uintptr_t)u_other, 64);
+        if (!g_enc) { R.clear_c[0] = 1; CHECK(rp_begin() != nil, "reopen pass after TEXU color snapshot"); }
+        fb_prepare(pr_bl);
+        CHECK(g_fb_n == 0 && fs_bl->fb_c_pass == g_pass.serial && fs_bl->fbd_dser == dtex.serial, "TEXU cache restored after restoring u_other");
+
+        // Mutating TEXU's own UBO slot (slot 0) to point at depth attachment invalidates fbd_dser and triggers depth feedback.
+        bind_ubo_slot(1, 0, (uint64_t)(uintptr_t)u_depth, 64);
+        fb_prepare(pr_bl);
+        CHECK(fs_bl->fbd_dser == 0 && (g_fb_n == 1 || g_fb_dread != 0), "TEXU UBO slot rebind to depth attachment invalidates fbd_dser");
+        bind_ubo_slot(1, 0, (uint64_t)(uintptr_t)u_other, 64);
+        rp_end(); R.clear_c[0] = 1; CHECK(rp_begin() != nil, "reopen pass after TEXU depth feedback");
+        fb_prepare(pr_bl);
+        CHECK(g_fb_n == 0 && fs_bl->fb_c_pass == g_pass.serial && fs_bl->fbd_dser == dtex.serial, "TEXU cache restored after depth test");
+
+        // Deferred inline UBO update overwriting u_upd[0] with tid_color invalidates via g_ubd_ver.
+        bind_ubo_slot(1, 0, (uint64_t)(uintptr_t)u_upd, 64);
+        fb_prepare(pr_bl);
+        CHECK(g_fb_n == 0 && fs_bl->fb_c_pass == g_pass.serial, "TEXU cache populated on u_upd");
+        uint32_t h_col = (uint32_t)tid_color, h_oth = (uint32_t)tid_other;
+        mtl_sub_update(&h_col, (uint64_t)(uintptr_t)u_upd, sizeof h_col);
+        fb_prepare(pr_bl);
+        CHECK(g_fb_n == 1 && fs_bl->fb_c_pass == 0, "mtl_sub_update on TEXU UBO invalidates cache and detects color feedback");
+        mtl_sub_update(&h_oth, (uint64_t)(uintptr_t)u_upd, sizeof h_oth);
+        ubd_flush();
+        if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+        if (!g_enc) { R.clear_c[0] = 1; CHECK(rp_begin() != nil, "reopen pass after ubd TEXU test"); }
+
+        // TEXA shader must never stamp fb_c_pass or fbd_dser.
+        NvShader *fs_ta = [NvShader new]; fs_ta->stage = 1; fs_ta->rf.bindless = 1; fs_ta->rf.nb = 1;
+        fs_ta->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXA, .reg = 0, .n = 2, .dtt = MTLTextureType2D};
+        NvProg *pr_ta = [NvProg new]; pr_ta->sh[1] = fs_ta;
+        fb_prepare(pr_ta);
+        CHECK(fs_ta->fb_c_pass == 0 && fs_ta->fbd_dser == 0, "TEXA bindless shader never stamps fb_c_pass or fbd_dser");
+
+        // fb_depth_planes_ex lock-free cache returns exact depth planes and invalidates on re-registration.
+        nvn_rbind tb2d = {.kind = NVN_RB_TEX, .reg = 0, .dtt = MTLTextureType2D};
+        CHECK(fb_depth_planes_ex(tid_depth, dtex.serial, &tb2d) == FB_DS_DEPTH, "fb_depth_planes_ex populates depth plane cache");
+        CHECK(fb_depth_planes_ex(tid_depth, dtex.serial, &tb2d) == FB_DS_DEPTH, "fb_depth_planes_ex hits depth plane cache");
+        tex_t s8tex; make_tex(&s8tex, 92009, NVN_FORMAT_STENCIL8);
+        mtl_reg_tex(tid_depth, &s8tex, NULL);
+        CHECK(fb_depth_planes_ex(tid_depth, s8tex.serial, &tb2d) == FB_DS_STENCIL, "fb_depth_planes_ex invalidates on re-registration");
+        mtl_reg_tex(tid_depth, &dtex, NULL);
+        mtl_tex_release(&s8tex);
+
+        bind_ubo_slot(1, 0, 0, 0); bind_ubo_slot(1, 3, 0, 0);
+        mtl_pool_del(umem); munmap(umem, usz);
+    }
 
     // 11. state_reset and mtl_queue_activate bump g_fbc_gen and clear g_vbuf_ubd_clean.
     rp_end();

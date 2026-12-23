@@ -3125,7 +3125,9 @@ static int rc_value(uint64_t addr, uint64_t *v) {   // 0 = unknown at encode tim
 // Counter records need not share a page with the buffer write. Include the previous
 // seven bytes so even an unaligned eight-byte counter crossing a page is covered.
 static rc_report *rc_containing(uint64_t addr) {
+    if (!g_rc_page_n) return NULL;
     uint64_t first=(addr>7 ? addr-7 : 0)>>12, last=addr>>12;
+    if (last<g_rc_page_order[0] || first>g_rc_page_order[g_rc_page_n-1]) return NULL;
     for (uint64_t page=first;page<=last;page++)
         for (rc_report *r=nvn_hm_get(&g_rc_pages,&page);r;r=r->page_next)
             if (addr>=r->addr && addr-r->addr<8) return r;
@@ -3181,8 +3183,9 @@ static void rc_overwrite(rc_report *r, uint64_t dst, uint64_t n, const void *dat
 // This does not make CPU-landed query reports ordered GPU sources: arbitrary
 // shader-produced predicates and GPU reads of an unfinished report remain unsupported.
 static void rc_change(uint64_t dst, uint64_t n, const void *data, unsigned period, uint64_t src, int opaque) {
-    if (!g_rc_reports.n || !n) return;
+    if (!g_rc_page_n || !n) return;
     uint64_t first=(dst>7 ? dst-7 : 0)>>12, last=(dst+n-1)>>12;
+    if (last<g_rc_page_order[0] || first>g_rc_page_order[g_rc_page_n-1]) return;
     // Large writable bindings are common on every draw. Search the recorded page
     // addresses, then visit only intersecting pages; scanning every report made
     // unrelated storage buffers cost several milliseconds per frame.
@@ -4462,12 +4465,13 @@ static void gww_prune(uint64_t done) {
     }
     g_ngww = k;
 }
+static uint64_t g_gww_max_fence;
 static void gww_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
     for (int i = 0; i < g_ngww; i++) {
-        if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; return; }
+        if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; if (fence > g_gww_max_fence) g_gww_max_fence = fence; return; }
     }
     if (g_ngww == GWW_N) gww_prune(done);
-    if (g_ngww < GWW_N) { g_gww[g_ngww].lo = lo; g_gww[g_ngww].hi = hi; g_gww[g_ngww++].fence = fence; }
+    if (g_ngww < GWW_N) { g_gww[g_ngww].lo = lo; g_gww[g_ngww].hi = hi; g_gww[g_ngww++].fence = fence; if (fence > g_gww_max_fence) g_gww_max_fence = fence; }
     else if (fence > g_gw_all) g_gw_all = fence;
 }
 // ---------- Submit-time uniform snapshots (DM_NVN_UB_SNAP) ----------
@@ -5354,7 +5358,9 @@ static int gw_live_in(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi) 
     if (hi <= lo) return 0;
     uint64_t done = g_done;   // read without the lock as elsewhere: a stale value only refuses more
     if (g_gw_all > done) return 1;
-    for (int i = 0; i < g_ngww; i++) if (g_gww[i].fence > done && lo < g_gww[i].hi && g_gww[i].lo < hi) return 1;
+    if (g_gww_max_fence > done) {
+        for (int i = 0; i < g_ngww; i++) if (g_gww[i].fence > done && lo < g_gww[i].hi && g_gww[i].lo < hi) return 1;
+    }
     return gw_set_live(t, bits, lo, hi, done);
 }
 // The records the host writes into guest memory when a submission completes (post_run): counter reports and samples-passed results, 16 bytes each. Until then memory holds what was there
@@ -17055,8 +17061,12 @@ static inline int args_changed(int st) { return g_args_gen[st] > g_args_wrote[st
 // Only the uniform slots change, so it marks them as a binding change does (args_dirty_ubo): a block whose shader reads its uniforms only as uniforms is patched (encode_args_)
 static void ubd_dirty(uint64_t lo, uint64_t hi) {
     for (int st = 0; st < NVN_RESOURCE_STAGES; st++) {
+        uint16_t mask = S.ubo_set[st];
+        if (!mask) continue;
         uint64_t seq = 0;
-        for (int r = 0; r < 16; r++) {
+        while (mask) {
+            int r = __builtin_ctz(mask);
+            mask &= (uint16_t)(mask - 1);
             const p_bind_buf *u = &S.ubo[st][r];
             uint64_t sz = u->size > UINT64_MAX - 255ull ? UINT64_MAX : u->size ? (u->size + 255ull) & ~UINT64_C(255) : 1ull;
             if (u->addr && (sz > UINT64_MAX - u->addr || (lo < u->addr + sz && u->addr < hi))) {
@@ -36163,7 +36173,8 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
 }
 // The other side of t's pair as registered (*o): 1 when t has one. Takes g_bcp_lk only, so any thread may ask, holding g_rmu or not
 static int bcp_find(const tex_t *t, tex_t *o) {
-    int k = bcp_kind(t); if (!k || !g_bcp_idx.n || !bcp_on()) return 0;
+    if (!g_bcp_idx.n || !bcp_on()) return 0;
+    int k = bcp_kind(t); if (!k) return 0;
     int got = 0; const void *key = t->mem;
     os_unfair_lock_lock(&g_bcp_lk);
     const bcp_cell *c = nvn_hm_get(&g_bcp_idx, &key);
@@ -36329,7 +36340,7 @@ static void bcp_up_follow(const tex_t *t, id<MTLTexture> mt) {
 enum { BCP_PEND = 16 };
 static struct { tex_t written, other; uint32_t levels; } g_bcp_pend[BCP_PEND];   // pair found when noted: the flush runs in rp_end_at and may hold g_rmu
 static void bcp_wrote(const tex_t *t, id<MTLTexture> m, unsigned level) {
-    if (!bcp_kind(t) || !g_bcp_idx.n || level >= 32) return;
+    if (!g_bcp_idx.n || level >= 32 || !bcp_kind(t)) return;
     tex_t o; if (!bcp_before(t, m, &o)) return;
     uint32_t bit = 1u << level;
     for (int i = 0; i < g_nbcp; i++) if (g_bcp_pend[i].written.serial == t->serial && g_bcp_pend[i].written.mem == t->mem) { g_bcp_pend[i].levels |= bit; return; }
@@ -36376,7 +36387,7 @@ static int bc_alias_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
     int nz = c->sr.depth ? c->sr.depth : 1;
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || nz <= 0 || nz != (c->dr.depth ? c->dr.depth : 1) || c->sr.width <= 0 || c->sr.height <= 0
         || c->sr.xoffset < 0 || c->sr.yoffset < 0 || c->sr.zoffset < 0 || c->dr.xoffset < 0 || c->dr.yoffset < 0 || c->dr.zoffset < 0) return 0;
-    if (bcp_kind(dt) <= 0 || dl >= MAX(dt->d.levels, 1u) || !bcp_find(dt, &o)) return 0;
+    if (!g_bcp_idx.n || bcp_kind(dt) <= 0 || dl >= MAX(dt->d.levels, 1u) || !bcp_find(dt, &o)) return 0;
     id<MTLTexture> have = bcp_have(dt);
     if (have && dl < have.mipmapLevelCount) return 0;   // an already-backed alias that holds dl takes the copy, and its pair follows (bcp_after)
     id<MTLTexture> bc = tex_mtl_replay(&o); while (bc.parentTexture) bc = bc.parentTexture;

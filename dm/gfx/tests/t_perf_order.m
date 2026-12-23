@@ -683,10 +683,59 @@ static void hoists(id<MTLLibrary> lib) {
         reset(); nr=0;
     }
     p_draw_idx indirect={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.ibuf=(uint64_t)mem,.ind=(uint64_t)mem+512};
-    CHECK("unknown indirect index range prevents hoist",!csh_draw_reads(prog_get(&pg),NULL,&indirect,ranges,&nr));
+    nr=0; int ind_ok=csh_draw_reads(prog_get(&pg),NULL,&indirect,ranges,&nr);
+    csh_rng ind_wr={(uint64_t)mem+1024,(uint64_t)mem+1028};
+    CHECK("pool-bounded indirect index draw records pool span and conflicts with pool writes",ind_ok && csh_hit(ranges,nr,&ind_wr,1));
+    p_draw_idx indirect_unmapped={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.ibuf=0x1000,.ind=(uint64_t)mem+512};
+    nr=0;
+    CHECK("unmapped indirect index range prevents hoist",!csh_draw_reads(prog_get(&pg),NULL,&indirect_unmapped,ranges,&nr));
     S.tf_on=1; nr=0;
     CHECK("active transform feedback prevents hoist",!csh_draw_reads(prog_get(&pg),&dw,NULL,ranges,&nr));
     S.tf_on=0;
+    // Extended cs_hoist cases: color clear, depth clear blocking depth-read, independent/conflicting OP_UPDATE_UB, empty+same OP_SET_RT, and texture/indirect barrier bits
+    if(cshoist_on()) {
+        cs->sh[5]->rf.nb=1; cs->sh[5]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=0,.rw=1};
+        // 1. Color clear + independent compute dispatch + OP_SET_RT unbind/rebind + texture/indirect barrier -> hoisted in one pass, no duplicate lazy clear
+        chain c={0}; memset(mem,0,4); rt(&c,&t,-1,NULL);
+        p_clear_color cc={.index=0,.mask=0xf,.rgba={0.25f,0.5f,0.75f,1.0f}}; emit(&c,OP_CLEAR_COLOR,&cc,sizeof cc);
+        bind(&c,&pg,3); bind(&c,&cp,32);
+        p_bind_buf b={.stage=5,.index=0,.addr=(uint64_t)mem,.size=4}; emit(&c,OP_BIND_SSBO,&b,sizeof b);
+        triangle(&c);
+        p_set_rt rt_empty={0}, rt_same_v={.n=1,.color={&t}};
+        emit(&c,OP_SET_RT,&rt_empty,sizeof rt_empty);
+        uint32_t bar_ext=NVN_BARRIER_INVALIDATE_TEXTURE_BIT|NVN_BARRIER_ORDER_INDIRECT_DATA_BIT;
+        emit(&c,OP_BARRIER,&bar_ext,sizeof bar_ext);
+        p_dispatch dp1={.x=1,.y=1,.z=1}; emit(&c,OP_DISPATCH,&dp1,sizeof dp1);
+        emit(&c,OP_SET_RT,&rt_same_v,sizeof rt_same_v);
+        triangle(&c);
+        uint64_t b0=g_csh_moved, p0=g_stat_pass, lc0=g_lc_landed; execute(&c);
+        CHECK("dispatch hoisted across color clear, unbind/rebind, and texture/indirect barrier",g_csh_moved-b0==1 && g_stat_pass-p0==1 && g_lc_landed==lc0 && *(uint32_t *)mem==73);
+        // 2. Depth clear blocks depth-sampling dispatch (dwrote = 1)
+        cs->sh[5]->rf.nb=2; cs->sh[5]->rf.b[1]=(nvn_rbind){.kind=NVN_RB_TEX,.reg=0,.aid=1};
+        reset(); R.has_rt=1; R.rt.n=1; R.rt.color[0]=&t; R.rt.depth=&ds; R.clear_d=1; R.cd=1.0f;
+        S.cprog=&cp; S.tex[5][0]=502; S.ssbo[5][0]=(typeof(S.ssbo[5][0])){.addr=(uint64_t)mem,.size=4};
+        S.ds.dw=0; S.ds.st=0;
+        b0=g_csh_moved; mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
+        CHECK("pending depth clear prevents hoisting depth-sampling dispatch",g_csh_moved==b0);
+        // 3. OP_UPDATE_UB: independent update permits hoist, conflicting update on compute's UBO prevents hoist
+        cs->sh[5]->rf.nb=2; cs->sh[5]->rf.b[1]=(nvn_rbind){.kind=NVN_RB_UBOP,.reg=0,.aid=1};
+        void *umem=NULL; if(posix_memalign(&umem,getpagesize(),getpagesize())) abort(); memset(umem,0,getpagesize()); mtl_pool_add(umem,getpagesize());
+        for(int conflict=0;conflict<2;conflict++) {
+            chain cu={0}; memset(mem,0,4); rt(&cu,&t,-1,NULL); bind(&cu,&pg,3); bind(&cu,&cp,32);
+            p_bind_buf sb_={.stage=5,.index=0,.addr=(uint64_t)mem,.size=4}; emit(&cu,OP_BIND_SSBO,&sb_,sizeof sb_);
+            p_bind_buf ub_={.stage=5,.index=0,.addr=(uint64_t)umem,.size=64}; emit(&cu,OP_BIND_UBO,&ub_,sizeof ub_);
+            triangle(&cu);
+            struct { uint64_t d, n; uint32_t val; } upd_rec={(uint64_t)umem+(conflict?0:256), 4, 123};
+            emit(&cu,OP_UPDATE_UB,&upd_rec,sizeof upd_rec);
+            emit(&cu,OP_DISPATCH,&dp1,sizeof dp1);
+            triangle(&cu);
+            b0=g_csh_moved; p0=g_stat_pass; execute(&cu);
+            CHECK(conflict?"conflicting OP_UPDATE_UB blocks hoist":"independent OP_UPDATE_UB permits hoist",
+                  g_csh_moved-b0==(uint64_t)(conflict?0:1) && *(uint32_t *)mem==73);
+        }
+        mtl_pool_del(umem); free(umem);
+        cs->sh[5]->rf.nb=1;
+    }
     tex_t linear=t; linear.mem=mem; linear.d.flags=NVN_TEXTURE_FLAGS_LINEAR; linear.d.target=NVN_TEXTURE_TARGET_2D; linear.L.size=256;
     mtl_reg_tex(503,&linear,NULL); S.tex[1][0]=503;
     NvProg *drawpr=prog_get(&pg); drawpr->sh[1]->rf.nb=1; drawpr->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_TEX,.reg=0};

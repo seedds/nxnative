@@ -322,6 +322,83 @@ int main(void) { @autoreleasepool {
         }
     }
 
+    // Relaxed alias-scope precision: SSBO writes to a plain non-aliased pool do not poison g_ad_all (while still setting g_rp_wrote_buf),
+    // whereas marking that pool's MTLBuffer aliased (buffer-backed texture) marks g_ad_ext_dirty and causes SSBO writes to set g_ad_all.
+    {
+        void *p_plain = NULL, *p_alias = NULL;
+        CHECK("posix_memalign plain/alias pools", !posix_memalign(&p_plain, 16384, 65536) && !posix_memalign(&p_alias, 16384, 65536));
+        memset(p_plain, 0, 65536); memset(p_alias, 0, 65536);
+        mtl_pool_add(p_plain, 65536);
+        mtl_pool_add(p_alias, 65536);
+
+        CHECK("Plain pool starts unaliased", !ad_buf_aliased((uint64_t)(uintptr_t)p_plain, 4096));
+        ad_clear();
+        S.ssbo[4][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)p_plain, .size = 65536};
+        g_args_gen[4]++;
+        g_mtk.on = 1; g_mtk.ts = nil; g_mtk.ms = ms_wr;
+        g_stat_pass++;
+        g_enc = enc_r_begin_pass(d_own);
+        sbufw0 = g_ad_sbufw;
+        g_rp_wrote_buf = 0;
+        ad_draw(p_raster);
+        CHECK("Plain-pool SSBO write keeps g_ad_all=0 and sets g_rp_wrote_buf=1", g_ad_all == 0 && g_ad_sbufw == sbufw0 && g_rp_wrote_buf == 1);
+        rp_end();
+
+        // Mark p_alias's backing MTLBuffer aliased (as buffer-backed texture creation does).
+        void *mb_alias = NULL; uint64_t mo_alias = 0;
+        CHECK("Materialize alias pool backing buffer", mtl_addr((uint64_t)(uintptr_t)p_alias, 64, &mb_alias, &mo_alias) && mb_alias != NULL);
+        id<MTLBuffer> ab = (__bridge id<MTLBuffer>)mb_alias;
+        atomic_store_explicit(&g_ad_ext_dirty, 0, memory_order_release);
+        pool_mark_buf_aliased(ab);
+        CHECK("pool_mark_buf_aliased marks pool aliased and sets g_ad_ext_dirty",
+              ad_buf_aliased((uint64_t)(uintptr_t)p_alias, 4096) == 1 && atomic_load_explicit(&g_ad_ext_dirty, memory_order_acquire) == 1);
+        atomic_store_explicit(&g_ad_ext_dirty, 0, memory_order_release);
+
+        ad_clear();
+        S.ssbo[4][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)p_alias, .size = 65536};
+        g_args_gen[4]++;
+        g_stat_pass++;
+        g_enc = enc_r_begin_pass(d_own);
+        sbufw0 = g_ad_sbufw;
+        ad_draw(p_raster);
+        CHECK("Aliased-pool SSBO write marks g_ad_all=1 and increments g_ad_sbufw", g_ad_all == 1 && g_ad_sbufw == sbufw0 + 1);
+        rp_end();
+        g_mtk.on = 0; g_mtk.ms = nil;
+        S.ssbo[4][0] = (p_bind_buf){0};
+        g_args_gen[4]++;
+
+        // Bound NVN_RB_TEXU pointing to an own-storage texture skips mid-pass flush,
+        // while updating the UBO handle to point to a dirty-heap aliased texture triggers a slot-texture mid-pass flush (why=1).
+        reg_view(64 + 8, own);
+        uint32_t *ub = (uint32_t *)p_plain;
+        ub[0] = 8u;   // pool-relative handle 8 -> host tid 72 (own)
+        S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)p_plain, .size = 256};
+        S.ubo_set[1] |= 1u;
+        g_args_ugen[1]++;
+        ad_clear(); ad_note(d1);
+        NvProg *p_fs_texu = [NvProg new]; NvShader *fs_texu = [NvShader new]; fs_texu->stage = 1;
+        fs_texu->rf.nb = 1; fs_texu->rf.b[0].kind = NVN_RB_TEXU; fs_texu->rf.b[0].reg = 0; fs_texu->rf.b[0].off = 0;
+        p_fs_texu->sh[1] = fs_texu;
+        g_stat_pass++;
+        g_enc = enc_r_begin_pass(d_own);
+        mid0 = g_ad_mid; midbl0 = g_ad_mid_bl;
+        ad_draw(p_fs_texu);
+        CHECK("Bound NVN_RB_TEXU pointing to own texture skips mid-pass flush", g_ad_flushed == 0 && g_ad_mid == mid0 && g_ad_mid_bl == midbl0);
+        ub[0] = 5u;   // pool-relative handle 5 -> host tid 69 (t2_view on dirty heap)
+        g_hu_gen++;
+        ad_draw(p_fs_texu);
+        CHECK("Bound NVN_RB_TEXU pointing to aliased heap texture triggers slot mid-pass flush", g_ad_flushed == 1 && g_ad_mid == mid0 + 1 && g_ad_mid_bl == midbl0);
+        rp_end();
+        S.ubo[1][0] = (p_bind_buf){0};
+        S.ubo_set[1] &= ~1u;
+        g_args_ugen[1]++;
+
+        mtl_pool_del(p_plain);
+        mtl_pool_del(p_alias);
+        free(p_plain);
+        free(p_alias);
+    }
+
     mtl_sub_commit();
     mtl_finish();
     atomic_fetch_sub(&g_image_heap_n, 1);

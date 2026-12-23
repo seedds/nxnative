@@ -878,6 +878,25 @@ static void hidpad_twins_take(GCController *gone) {
         if (pro) hidpad_pro_cal_ask(d, 3);
     }
 }
+static int g_switch_sleep_exit_registered;
+static int hidpad_switch_bt_sleepable(const hid_pad *d) {
+    if (strcmp(hidpad_transport(d), "Bluetooth")) return 0;
+    return (d->vid == 0x057e && d->pid >= 0x2000 && d->pid < 0x2060 && d->pid != 0x2006 && d->pid != 0x2007) || d->proto;
+}
+static void hidpad_switch_sleep_exit(void) {
+    void (^sleep_all)(void) = ^{
+        for (int pass = 0; pass < 2; pass++) for (hid_pad *d = pass ? g_hidpads : g_hidpads_gc; d; d = d->next) {
+            if (!hidpad_switch_bt_sleepable(d)) continue;
+            if (!d->opened && !hidpad_open(d)) continue;
+            uint8_t out[JC1_REPORT_LEN], arg = 0x00;
+            jc1_output_report(out, d->pro_counter++, JC1_SUB_HCI_STATE, &arg, 1);
+            IOReturn e = IOHIDDeviceSetReport(d->hid, kIOHIDReportTypeOutput, out[0], out, (CFIndex)sizeof out);
+            if (e == kIOReturnSuccess) LOG("[hid] '%s': sent sleep command on exit", d->name);
+            else LOG("[hid] '%s': sleep command on exit failed (0x%x)", d->name, e);
+        }
+    };
+    if (g_hidpad_out) dispatch_sync(g_hidpad_out, sleep_all); else sleep_all();
+}
 static void hidpad_start(void) {
     const char *e = getenv("DM_HID_PADS"); if (e && !atoi(e)) return;
     e = getenv("DM_HID_LOG"); g_hidpad_log = e && atoi(e);
@@ -885,6 +904,8 @@ static void hidpad_start(void) {
     e = getenv("DM_MOTION"); const char *h = getenv("DM_MOTION_HID"); g_hidpad_motion = !(e && !atoi(e)) && !(h && !atoi(h));   // a twin's gyro is HID motion, as motion_pro_mac.h's
     e = getenv("DM_STEAM_PAD"); g_steam_pad = !(e && !atoi(e));
     e = getenv("DM_DS3"); g_ds3_pad = !(e && !atoi(e));
+    e = getenv("DM_PAD_SLEEP_ON_EXIT");
+    if (e && !strcmp(e, "1") && !g_switch_sleep_exit_registered) { g_switch_sleep_exit_registered = 1; atexit(hidpad_switch_sleep_exit); }
     g_hidpad_manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDManagerOptionIndependentDevices); if (!g_hidpad_manager) return;
     g_hidpad_out = dispatch_queue_create("dm.hidpad.out", DISPATCH_QUEUE_SERIAL);   // Nintendo's protocol's output reports, in order
     g_hidpad_rumble_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());   // resumed while a pad rumbles (hidpad_rumble_sync)

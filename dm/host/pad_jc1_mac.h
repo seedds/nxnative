@@ -351,6 +351,21 @@ static void dm_jc1_active(int on) {
     g_jc1_active = on;
     if (!on) for (jc1_pad *p = g_jc1_pads; p; p = p->next) { int pl = jc1pad_player(p); if (pl >= 0) { dm_motion_clear_hid(pl); jc1_joy_release(pl, 0); jc1_joy_release(pl, 1); } }
 }
+static int g_jc1_sleep_exit_registered;
+static void jc1_sleep_exit(void) {
+    void (^sleep_all)(void) = ^{
+        for (jc1_dev *d = g_jc1_devs; d; d = d->next) {
+            NSString *t = (__bridge NSString *)IOHIDDeviceGetProperty(d->hid, CFSTR(kIOHIDTransportKey));
+            if (!t || strcmp(t.UTF8String, "Bluetooth")) continue;
+            uint8_t out[JC1_REPORT_LEN], arg = 0x00;
+            jc1_output_report(out, d->counter++, JC1_SUB_HCI_STATE, &arg, 1);
+            IOReturn r = IOHIDDeviceSetReport(d->hid, kIOHIDReportTypeOutput, out[0], out, (CFIndex)sizeof out);
+            if (r == kIOReturnSuccess) LOG("[jc1] %s Joy-Con (pid 0x%04x): sent sleep command on exit", jc1_name(d), d->pid);
+            else LOG("[jc1] %s Joy-Con (pid 0x%04x): sleep command on exit failed (0x%x)", jc1_name(d), d->pid, r);
+        }
+    };
+    if (g_jc1_out) dispatch_sync(g_jc1_out, sleep_all); else sleep_all();
+}
 // DM_JC1=0 turns it off (the Joy-Cons then play through GameController, without motion); DM_JC1_SIDE=L|R picks the half of a pair that feeds the merged six-axis stream (default:
 // right, or the left one when the right one is not streaming); DM_JC1_LOG=1 logs the handshake, the calibrations and failed writes, 2 a frame line a second per Joy-Con, 3 the raw
 // counts instead. merge: DM_PAD_MERGE, every pad is player 1 and no pad holds a game's Joy-Cons apart
@@ -362,6 +377,8 @@ static void dm_jc1_start(int merge) {
     g_jc1_log = e ? atoi(e) : 0;
     e = getenv("DM_JC1_SIDE");
     g_jc1_prefer = e && (*e == 'L' || *e == 'l') ? 0 : 1;
+    e = getenv("DM_PAD_SLEEP_ON_EXIT");
+    if (e && !strcmp(e, "1") && !g_jc1_sleep_exit_registered) { g_jc1_sleep_exit_registered = 1; atexit(jc1_sleep_exit); }
     NSArray *match = @[@{@kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2006},
                        @{@kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2007}];
     g_jc1_out = dispatch_queue_create("dm.jc1.out", DISPATCH_QUEUE_SERIAL);

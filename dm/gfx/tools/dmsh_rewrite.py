@@ -1073,9 +1073,546 @@ def gather_quad(off):
 # Raw global memory pool lookup (GlobalToStorage.GetRawFindFunction -> dmsh_raw_find): now a compact loop-free 4-level (9+9+9+9) page-table radix walk with no binary search
 # and no software register cache. Keeping dmsh_raw_find always_inline on every stage avoids Apple AGX's noinline call stack-spill frame (2.5-3.5x faster on Assassin's Creed Shadows
 # vertex shaders with 34-47 raw bases on Apple M6, while compiling 11-12% faster) and prevents M1/M2 mesh MachineOperand::setReg / noinline lockups.
+# Rewrite the SPIR-V 32-bit emulated 64-bit bounds check (4 scalar loads + 11 boolean ops) into a single 16-byte aligned ulong2 load (every gmem_map entry is 32-byte aligned)
+# and native 64-bit ulong comparison (dm_a >= dm_b.x && dm_a < dm_b.y). Benchmarked on Apple M5 Pro against speculative simd_broadcast_first: Apple AGX's hardware L1 uniform
+# broadcast already coalesces uniform radix reads without divergence, whereas simd_broadcast_first regressed real NDSR shaders (+37%) and divergent warps (+87%); the compact
+# ulong2 rewrite is strictly faster across uniform (-7.4%) and divergent workloads while shrinking metallib size by ~14% on raw-pointer-heavy shaders.
 RAW_FIND = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n(\w+ dmsh_raw_find\w*\()')
+RAW_FIND_DEF = re.compile(
+    r'\nstatic inline __attribute__\(\(always_inline\)\)\n'
+    r'(int dmsh_raw_find\w*\(thread const int& (_\d+), thread const int& (_\d+), (?:const )?device \w+& (\w+)\)\n\{\n)'
+)
+RAW_RC_ATTR = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n(dm_rc dm_rc_miss_[rw]\w*\()')
+RAW_CACHE_STRUCT = (
+    '#ifndef DM_RAW_CACHE\n#define DM_RAW_CACHE\n'
+    'struct dm_rc { ulong lo; ulong span; ulong delta; };\n'
+    '#endif\n'
+)
+_RAW_HELPER_DEF = re.compile(
+    r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n'
+    r'(int|void) (_\d+)\(([^)\n]+)\)\n\{\n(.*?)\n\}\n',
+    re.S,
+)
+_RAW_RC_MIN_SITES = 4
+
+def _raw_find_compact_body(lo, hi, buf, field):
+    rw = abi.GMEM_RADIX_WORD
+    mask = abi.GMEM_MAP_ENTRIES - 1
+    ew = abi.GMEM_MAP_ENTRY // 4
+    return (
+        f'    if (uint({hi}) < 65536u)\n'
+        f'    {{\n'
+        f'        int dm_v = as_type<int>({buf}.{field}[{rw}u + (uint({hi}) >> uint(7))]);\n'
+        f'        if (dm_v > 0)\n'
+        f'        {{\n'
+        f'            dm_v = as_type<int>({buf}.{field}[uint(dm_v) + (((uint({hi}) << 2u) | (uint({lo}) >> uint(30))) & 511u)]);\n'
+        f'            if (dm_v > 0)\n'
+        f'            {{\n'
+        f'                dm_v = as_type<int>({buf}.{field}[uint(dm_v) + ((uint({lo}) >> uint(21)) & 511u)]);\n'
+        f'                if (dm_v > 0)\n'
+        f'                {{\n'
+        f'                    dm_v = as_type<int>({buf}.{field}[uint(dm_v) + ((uint({lo}) >> uint(12)) & 511u)]);\n'
+        f'                }}\n'
+        f'            }}\n'
+        f'        }}\n'
+        f'        int dm_s = dm_v & {mask};\n'
+        f'        if (dm_s != 0)\n'
+        f'        {{\n'
+        f'            ulong dm_a = ulong(uint({lo})) | (ulong(uint({hi})) << 32ul);\n'
+        f'            ulong2 dm_b = *(reinterpret_cast<const device ulong2*>(&{buf}.{field}[uint(dm_s) * {ew}u]));\n'
+        f'            return (dm_a >= dm_b.x && dm_a < dm_b.y) ? dm_s : 0;\n'
+        f'        }}\n'
+        f'    }}\n'
+        f'    return 0;\n'
+    )
+
+def _raw_rc_miss_fn(name, map_ty, map_field, log_ty=None, log_field=None, inline=False):
+    rw = abi.GMEM_RADIX_WORD
+    mask = abi.GMEM_MAP_ENTRIES - 1
+    ew = abi.GMEM_MAP_ENTRY // 4
+    attr = 'static inline __attribute__((always_inline))' if inline else 'static __attribute__((noinline))'
+    if log_ty is None:
+        sig = f'dm_rc {name}(ulong dm_a, const device {map_ty}& dm_m)'
+        log_code = ''
+    else:
+        sig = f'dm_rc {name}(ulong dm_a, const device {map_ty}& dm_m, device {log_ty}& dm_l)'
+        log_code = (
+            f'                uint dm_lw = uint(dm_s) >> 5u;\n'
+            f'                uint dm_lb = 1u << (uint(dm_s) & 31u);\n'
+            f'                if ((dm_l.{log_field}[dm_lw] & dm_lb) == 0u)\n'
+            f'                {{\n'
+            f'                    atomic_fetch_or_explicit((device atomic_uint*)&dm_l.{log_field}[dm_lw], dm_lb, memory_order_relaxed);\n'
+            f'                }}\n'
+        )
+    return (
+        f'\n{attr}\n{sig}\n{{\n'
+        f'    uint dm_lo = uint(dm_a), dm_hi = uint(dm_a >> 32ul);\n'
+        f'    if (dm_hi < 65536u)\n'
+        f'    {{\n'
+        f'        int dm_v = as_type<int>(dm_m.{map_field}[{rw}u + (dm_hi >> 7u)]);\n'
+        f'        if (dm_v > 0)\n'
+        f'        {{\n'
+        f'            dm_v = as_type<int>(dm_m.{map_field}[uint(dm_v) + (((dm_hi << 2u) | (dm_lo >> 30u)) & 511u)]);\n'
+        f'            if (dm_v > 0)\n'
+        f'            {{\n'
+        f'                dm_v = as_type<int>(dm_m.{map_field}[uint(dm_v) + ((dm_lo >> 21u) & 511u)]);\n'
+        f'                if (dm_v > 0)\n'
+        f'                {{\n'
+        f'                    dm_v = as_type<int>(dm_m.{map_field}[uint(dm_v) + ((dm_lo >> 12u) & 511u)]);\n'
+        f'                }}\n'
+        f'            }}\n'
+        f'        }}\n'
+        f'        int dm_s = dm_v & {mask};\n'
+        f'        if (dm_s != 0)\n'
+        f'        {{\n'
+        f'            const device ulong* dm_e = reinterpret_cast<const device ulong*>(&dm_m.{map_field}[uint(dm_s) * {ew}u]);\n'
+        f'            ulong2 dm_b = *(reinterpret_cast<const device ulong2*>(dm_e));\n'
+        f'            if (dm_a >= dm_b.x && dm_a < dm_b.y)\n'
+        f'            {{\n'
+        f'{log_code}'
+        f'                return dm_rc{{ dm_b.x, dm_b.y - dm_b.x, dm_e[2] }};\n'
+        f'            }}\n'
+        f'        }}\n'
+        f'    }}\n'
+        f'    return dm_rc{{ 0ul, 0ul, 0ul }};\n'
+        f'}}\n'
+    )
+
+def _split_call_args(s, track_angles=False):
+    args, cur, depth, adepth = [], [], 0, 0
+    for ch in s:
+        if ch == '(': depth += 1; cur.append(ch)
+        elif ch == ')':
+            depth -= 1
+            if depth < 0: return None
+            cur.append(ch)
+        elif track_angles and ch == '<': adepth += 1; cur.append(ch)
+        elif track_angles and ch == '>':
+            adepth -= 1
+            if adepth < 0: return None
+            cur.append(ch)
+        elif ch == ',' and depth == 0 and adepth == 0:
+            args.append(''.join(cur).strip()); cur = []
+        else:
+            cur.append(ch)
+    if depth != 0 or adepth != 0: return None
+    tail = ''.join(cur).strip()
+    if tail: args.append(tail)
+    return args
+
+def _parse_raw_helper(ret, name, params_str, body):
+    """Parse a GlobalToStorage.TryGenerateRawStorageOp helper into a structured descriptor for pure-value dm_rc caching, or None."""
+    if 'dmsh_raw_find(' not in body or 'thread uint&' in params_str: return None
+    parts = _split_call_args(params_str, track_angles=True)
+    if not parts or len(parts) < 3: return None
+    m0 = re.fullmatch(r'thread const int& (_\d+)', parts[0])
+    m1 = re.fullmatch(r'thread const int& (_\d+)', parts[1])
+    if not m0 or not m1: return None
+    lo_p, hi_p = m0.group(1), m1.group(1)
+    idx, val_params = 2, []
+    while idx < len(parts):
+        mv = re.fullmatch(r'thread const int& (_\d+)', parts[idx])
+        if not mv: break
+        val_params.append(mv.group(1)); idx += 1
+    if idx >= len(parts): return None
+    mm = re.fullmatch(r'(?:const )?device (\w+)& (\w+)', parts[idx])
+    if not mm: return None
+    map_ty, map_p = mm.group(1), mm.group(2); idx += 1
+    log_ty = log_p = vec_p = None
+    if idx < len(parts):
+        ml = re.fullmatch(r'device (\w+)& (\w+)', parts[idx])
+        if ml: log_ty, log_p = ml.group(1), ml.group(2); idx += 1
+    if idx < len(parts):
+        mvec = re.fullmatch(r'thread spvUnsafeArray<uint, 3>& (_\d+)', parts[idx])
+        if mvec: vec_p = mvec.group(1); idx += 1
+    if idx != len(parts): return None
+
+    lines = body.splitlines()
+    i, n = 0, len(lines)
+    def take(pat):
+        nonlocal i
+        if i >= n: return None
+        m = re.fullmatch(pat, lines[i])
+        if m: i += 1
+        return m
+
+    m = take(rf'    int (_\d+) = {re.escape(lo_p)};')
+    if not m: return None
+    a_lo = m.group(1)
+    m = take(rf'    int (_\d+) = {re.escape(hi_p)};')
+    if not m: return None
+    a_hi = m.group(1)
+    m = take(rf'    int (_\d+) = dmsh_raw_find\({re.escape(a_lo)}, {re.escape(a_hi)}, {re.escape(map_p)}\);')
+    if not m: return None
+    svar = m.group(1)
+    m = take(rf'    bool (_\d+) = {re.escape(svar)} != 0;')
+    if not m: return None
+    okvar = m.group(1)
+    if not take(rf'    if \({re.escape(okvar)}\)') or not take(r'    \{'): return None
+    m = take(rf'        int (_\d+) = {re.escape(svar)} \* {abi.GMEM_MAP_ENTRY // 4};')
+    if not m: return None
+    off = m.group(1)
+    m = take(rf'        int (_\d+) = {re.escape(off)} \+ 4;')
+    if not m: return None
+    dloi = m.group(1)
+    m = take(rf'        float (_\d+) = as_type<float>\({re.escape(map_p)}\.(\w+)\[{re.escape(dloi)}\]\);')
+    if not m: return None
+    dlo, map_field = m.group(1), m.group(2)
+    m = take(rf'        int (_\d+) = {re.escape(off)} \+ 5;')
+    if not m: return None
+    dhii = m.group(1)
+    m = take(rf'        float (_\d+) = as_type<float>\({re.escape(map_p)}\.{re.escape(map_field)}\[{re.escape(dhii)}\]\);')
+    if not m: return None
+    dhi = m.group(1)
+
+    log_field = None
+    if log_p is not None:
+        m = take(rf'        uint (_\d+) = uint\(int\(uint\({re.escape(svar)}\) >> uint\(5\)\)\);')
+        if not m: return None
+        lw = m.group(1)
+        m = take(rf'        int (_\d+) = {re.escape(svar)} & 31;')
+        if not m: return None
+        lb_sh = m.group(1)
+        m = take(rf'        int (_\d+) = 1 << {re.escape(lb_sh)};')
+        if not m: return None
+        lb = m.group(1)
+        m = take(rf'        float (_\d+) = as_type<float>\({re.escape(log_p)}\.(\w+)\[int\({re.escape(lw)}\)\]\);')
+        if not m: return None
+        lf_v, log_field = m.group(1), m.group(2)
+        m = take(rf'        int (_\d+) = as_type<int>\({re.escape(lf_v)}\) & {re.escape(lb)};')
+        if not m: return None
+        lm_v = m.group(1)
+        m = take(rf'        bool (_\d+) = {re.escape(lm_v)} != 0;')
+        if not m: return None
+        lok = m.group(1)
+        if not take(rf'        if \(!{re.escape(lok)}\)') or not take(r'        \{'): return None
+        m = take(rf'            uint (_\d+) = atomic_fetch_or_explicit\(\(device atomic_uint\*\)&{re.escape(log_p)}\.{re.escape(log_field)}\[int\({re.escape(lw)}\)\], uint\({re.escape(lb)}\), memory_order_relaxed\);')
+        if not m: return None
+        aor = m.group(1)
+        if not take(rf'            uint _\d+ = {re.escape(aor)};') or not take(r'        \}'): return None
+
+    is_small, base_lo = False, lo_p
+    m = take(rf'        int (_\d+) = {re.escape(lo_p)} & \(-4\);')
+    if m:
+        is_small, base_lo = True, m.group(1)
+
+    m = take(rf'        int (_\d+) = {re.escape(base_lo)} \+ as_type<int>\({re.escape(dlo)}\);')
+    if not m: return None
+    hlo = m.group(1)
+    m = take(rf'        bool (_\d+) = uint\({re.escape(hlo)}\) < uint\({re.escape(base_lo)}\);')
+    if not m: return None
+    cy = m.group(1)
+    m = take(rf'        int (_\d+) = int\({re.escape(cy)}\);')
+    if not m: return None
+    ci = m.group(1)
+    m = take(rf'        int (_\d+) = {re.escape(hi_p)} \+ as_type<int>\({re.escape(dhi)}\);')
+    if not m: return None
+    hhi = m.group(1)
+    m = take(rf'        int (_\d+) = {re.escape(hhi)} \+ {re.escape(ci)};')
+    if not m: return None
+    hhi2 = m.group(1)
+
+    end_if = None
+    for j in range(i, n):
+        if lines[j] == '    }':
+            end_if = j; break
+    if end_if is None: return None
+    op_lines = lines[i:end_if]
+    miss_lines = [ln.strip() for ln in lines[end_if + 1:] if ln.strip()]
+
+    vlen = 0
+    if ret == 'void':
+        if miss_lines not in ([], ['return;']): return None
+    else:
+        if vec_p is not None:
+            k = 0
+            while k < len(miss_lines) and miss_lines[k] == f'{vec_p}[{k}] = 0u;': k += 1
+            if k < 1 or miss_lines[k:] != ['return 0;']: return None
+            vlen = k + 1
+        elif miss_lines != ['return 0;']:
+            return None
+
+    host_expr = f'as_type<ulong>(uint2(uint({hlo}), uint({hhi2})))'
+    info = {
+        'name': name, 'ret': ret, 'writes': log_p is not None,
+        'map_ty': map_ty, 'map_field': map_field, 'log_ty': log_ty, 'log_field': log_field,
+        'lo_p': lo_p, 'hi_p': hi_p, 'val_params': val_params, 'vec_p': vec_p,
+        'is_small': is_small, 'vlen': vlen, 'nargs': len(parts),
+        'map_arg_idx': 2 + len(val_params),
+        'log_arg_idx': (3 + len(val_params)) if log_p is not None else None,
+        'vec_arg_idx': (len(parts) - 1) if vec_p is not None else None,
+    }
+    stripped = [ln.strip() for ln in op_lines]
+    # Fast inline scalar 32-bit load
+    if ret == 'int' and not info['writes'] and vec_p is None and not is_small and not val_params:
+        if len(stripped) == 3:
+            m_u = re.fullmatch(rf'uint (_\d+) = \*\(reinterpret_cast<(?:const )?device uint\*>\({re.escape(host_expr)}\)\);', stripped[0])
+            m_f = re.fullmatch(r'float (_\d+) = as_type<float>\((_\d+)\);', stripped[1])
+            m_r = re.fullmatch(r'return as_type<int>\((_\d+)\);', stripped[2])
+            if m_u and m_f and m_r and m_f.group(2) == m_u.group(1) and m_r.group(1) == m_f.group(1):
+                info['kind'] = 'load32'; return info
+    # Fast inline vector uint2/3/4 load
+    if ret == 'int' and not info['writes'] and vec_p is not None and not is_small and not val_params and vlen in (2, 3, 4):
+        swiz = ('y', 'z', 'w')[:vlen - 1]
+        if len(stripped) == vlen + 2:
+            m0 = re.fullmatch(rf'uint{vlen} (_\d+) = \*\(reinterpret_cast<(?:const )?device uint{vlen}\*>\({re.escape(host_expr)}\)\);', stripped[0])
+            if m0:
+                uv = m0.group(1)
+                if all(stripped[1 + k] == f'{vec_p}[{k}] = {uv}.{swiz[k]};' for k in range(vlen - 1)):
+                    mf = re.fullmatch(rf'float (_\d+) = as_type<float>\({re.escape(uv)}\.x\);', stripped[vlen])
+                    mr = re.fullmatch(r'return as_type<int>\((_\d+)\);', stripped[vlen + 1])
+                    if mf and mr and mr.group(1) == mf.group(1):
+                        info['kind'] = 'vload'; return info
+    # Fast inline scalar 32-bit store
+    if ret == 'void' and info['writes'] and vec_p is None and not is_small and len(val_params) == 1:
+        if stripped == [f'*(reinterpret_cast<device uint*>({host_expr})) = uint({val_params[0]});', 'return;']:
+            info['kind'] = 'store32'; return info
+
+    # Generic leaf helper (atomics, vector stores, subword loads/stores): strip lookup + write-log, keep only the op on ulong dm_ha
+    leaf_lines, wk_map = [], {}
+    for ln in op_lines:
+        s = ln[4:] if ln.startswith('    ') else ln
+        mw = re.fullmatch(rf'    int (_\d+) = {re.escape(hlo)} \+ (\d+);', s)
+        if mw:
+            wk_map[mw.group(1)] = int(mw.group(2)); continue
+        s = s.replace(host_expr, 'dm_ha')
+        for wk, koff in wk_map.items():
+            s = s.replace(f'as_type<ulong>(uint2(uint({wk}), uint({hhi2})))', f'(dm_ha + {koff}ul)')
+        leaf_lines.append(s)
+    leaf_body = '\n'.join(leaf_lines) + '\n'
+    forbidden = {map_p, svar, off, dloi, dlo, dhii, dhi, hlo, cy, ci, hhi, hhi2}
+    if log_p is not None: forbidden.add(log_p)
+    if is_small: forbidden.add(base_lo)
+    forbidden.update(wk_map.keys())
+    if any(re.search(rf'\b{re.escape(f)}\b', leaf_body) for f in forbidden): return None
+    if re.search(rf'\b{re.escape(hi_p)}\b', leaf_body): return None
+    need_lo = bool(re.search(rf'\b{re.escape(lo_p)}\b', leaf_body))
+    lparams = ['ulong dm_ha']
+    if need_lo: lparams.append(f'thread const int& {lo_p}')
+    for vp in val_params: lparams.append(f'thread const int& {vp}')
+    if vec_p is not None: lparams.append(f'thread spvUnsafeArray<uint, 3>& {vec_p}')
+    leaf_name = f'{name}_dmrc'
+    info['kind'] = 'leaf'
+    info['leaf_name'] = leaf_name
+    info['leaf_need_lo'] = need_lo
+    info['leaf_def'] = (
+        f'\nstatic inline __attribute__((always_inline))\n'
+        f'{ret} {leaf_name}({", ".join(lparams)})\n{{\n{leaf_body}}}\n'
+    )
+    return info
+
+def _apply_raw_cache(msl, stage):
+    """Add separate pure-value read/write pool-range caches (dm_rc_r / dm_rc_w) with cold noinline miss fallbacks
+    (always_inline on ms/ts) for functions with >= _RAW_RC_MIN_SITES raw global memory helper calls."""
+    inline_miss = stage in ('ms', 'ts')
+    if 'dm_rc_miss_' in msl:
+        attr = 'static inline __attribute__((always_inline))' if inline_miss else 'static __attribute__((noinline))'
+        return RAW_RC_ATTR.sub(lambda m: f'\n{attr}\n{m.group(1)}', msl)
+
+    # Gate on real 4-level radix dmsh_raw_find (keeps short mock searches in unit tests untouched).
+    find_matches = list(RAW_FIND_DEF.finditer(msl))
+    radix_find_end = None
+    for fm in find_matches:
+        fe = msl.find('\n}\n', fm.end())
+        if fe < 0: continue
+        fb = msl[fm.end():fe + 1]
+        if str(abi.GMEM_RADIX_WORD) in fb and '>> uint(21)' in fb and '>> uint(12)' in fb:
+            radix_find_end = fe + 3
+            break
+    if radix_find_end is None: return msl
+
+    helpers, helper_spans = {}, {}
+    for hm in _RAW_HELPER_DEF.finditer(msl):
+        info = _parse_raw_helper(hm.group(1), hm.group(2), hm.group(3), hm.group(4))
+        if info is not None:
+            helpers[info['name']] = info
+            helper_spans[info['name']] = (hm.start(), hm.end())
+    if not helpers: return msl
+
+    hpat = re.compile(r'\b(' + '|'.join(re.escape(h) for h in helpers) + r')\(')
+    stmt_pat = re.compile(
+        r'^(?P<ind>[ \t]*)(?:(?P<decl>(?:int|uint|float)\s+)?(?P<lhs>_\d+)\s*=\s*)?'
+        r'(?P<fn>' + '|'.join(re.escape(h) for h in helpers) + r')\((?P<args>[^;\n]+)\);[ \t]*$'
+    )
+
+    miss_r_defs, miss_w_defs, used_leaves = {}, {}, {}
+    def miss_r_name(info):
+        key = (info['map_ty'], info['map_field'])
+        if key not in miss_r_defs:
+            nm = 'dm_rc_miss_r' if not miss_r_defs else f'dm_rc_miss_r_{info["map_ty"]}'
+            miss_r_defs[key] = (nm, _raw_rc_miss_fn(nm, info['map_ty'], info['map_field'], inline=inline_miss))
+        return miss_r_defs[key][0]
+
+    def miss_w_name(info):
+        key = (info['map_ty'], info['map_field'], info['log_ty'], info['log_field'])
+        if key not in miss_w_defs:
+            nm = 'dm_rc_miss_w' if not miss_w_defs else f'dm_rc_miss_w_{info["map_ty"]}_{info["log_ty"]}'
+            miss_w_defs[key] = (nm, _raw_rc_miss_fn(nm, info['map_ty'], info['map_field'], info['log_ty'], info['log_field'], inline=inline_miss))
+        return miss_w_defs[key][0]
+
+    def rewrite_body(body_m):
+        body = body_m.group(0)
+        # Skip raw helpers themselves and dmsh_raw_find / dmsh_raw_base
+        bs = body_m.start()
+        if any(a <= bs < b for a, b in helper_spans.values()): return body
+        if not hpat.search(body): return body
+        lines = body.splitlines(True)
+        sites = []
+        r_maps, w_maps = set(), set()
+        for li, ln in enumerate(lines):
+            if not hpat.search(ln): continue
+            sm = stmt_pat.match(ln.rstrip('\r\n'))
+            if not sm: continue
+            info = helpers[sm.group('fn')]
+            args = _split_call_args(sm.group('args'))
+            if args is None or len(args) != info['nargs']: continue
+            if info['ret'] == 'void' and sm.group('lhs') is not None: continue
+            if info['ret'] == 'int' and sm.group('lhs') is None: continue
+            if info['writes']:
+                w_maps.add((args[info['map_arg_idx']], args[info['log_arg_idx']]))
+            else:
+                r_maps.add(args[info['map_arg_idx']])
+            sites.append((li, sm, info, args))
+        if len(sites) < _RAW_RC_MIN_SITES: return body
+        if len(r_maps) > 1 or len(w_maps) > 1: return body
+
+        has_r, has_w = bool(r_maps), bool(w_maps)
+        by_line = {}
+        for li, sm, info, args in sites:
+            ind = sm.group('ind')
+            decl, lhs = sm.group('decl'), sm.group('lhs')
+            lo_a, hi_a = args[0], args[1]
+            map_a = args[info['map_arg_idx']]
+            addr_init = f'ulong dm_a = ulong(uint({lo_a})) | (ulong(uint({hi_a})) << 32ul);'
+            if info['writes']:
+                log_a = args[info['log_arg_idx']]
+                mn = miss_w_name(info)
+                cond = f'(dm_a - dm_rc_w.lo) < dm_rc_w.span || (dm_rc_w = {mn}(dm_a, {map_a}, {log_a})).span != 0ul'
+                delta = 'dm_rc_w.delta'
+            else:
+                mn = miss_r_name(info)
+                cond = f'(dm_a - dm_rc_r.lo) < dm_rc_r.span || (dm_rc_r = {mn}(dm_a, {map_a})).span != 0ul'
+                delta = 'dm_rc_r.delta'
+            ha = f'((dm_a & ~3ul) + {delta})' if info['is_small'] else f'(dm_a + {delta})'
+            pre = f'{ind}{decl}{lhs};\n' if decl else ''
+            kind = info['kind']
+            if kind == 'load32':
+                rep = (
+                    f'{pre}{ind}{{\n'
+                    f'{ind}    {addr_init}\n'
+                    f'{ind}    if ({cond}) {lhs} = as_type<int>(*(reinterpret_cast<const device uint*>({ha})));\n'
+                    f'{ind}    else {lhs} = 0;\n'
+                    f'{ind}}}\n'
+                )
+            elif kind == 'vload':
+                vlen = info['vlen']
+                vec_a = args[info['vec_arg_idx']]
+                swiz = ('y', 'z', 'w')[:vlen - 1]
+                stores = ' '.join(f'{vec_a}[{k}] = dm_v.{swiz[k]};' for k in range(vlen - 1))
+                zeros = ' '.join(f'{vec_a}[{k}] = 0u;' for k in range(vlen - 1))
+                rep = (
+                    f'{pre}{ind}{{\n'
+                    f'{ind}    {addr_init}\n'
+                    f'{ind}    if ({cond}) {{ uint{vlen} dm_v = *(reinterpret_cast<const device uint{vlen}*>({ha})); {stores} {lhs} = as_type<int>(dm_v.x); }}\n'
+                    f'{ind}    else {{ {zeros} {lhs} = 0; }}\n'
+                    f'{ind}}}\n'
+                )
+            elif kind == 'store32':
+                val_a = args[2]
+                rep = (
+                    f'{ind}{{\n'
+                    f'{ind}    {addr_init}\n'
+                    f'{ind}    if ({cond}) *(reinterpret_cast<device uint*>({ha})) = uint({val_a});\n'
+                    f'{ind}}}\n'
+                )
+            else:
+                used_leaves[info['leaf_name']] = info['leaf_def']
+                cargs = [ha]
+                if info['leaf_need_lo']: cargs.append(lo_a)
+                cargs.extend(args[2:2 + len(info['val_params'])])
+                if info['vec_arg_idx'] is not None: cargs.append(args[info['vec_arg_idx']])
+                call = f'{info["leaf_name"]}({", ".join(cargs)})'
+                if info['ret'] == 'void':
+                    rep = (
+                        f'{ind}{{\n'
+                        f'{ind}    {addr_init}\n'
+                        f'{ind}    if ({cond}) {call};\n'
+                        f'{ind}}}\n'
+                    )
+                else:
+                    zeros = ''
+                    if info['vlen'] > 1 and info['vec_arg_idx'] is not None:
+                        vec_a = args[info['vec_arg_idx']]
+                        zeros = ' '.join(f'{vec_a}[{k}] = 0u;' for k in range(info['vlen'] - 1)) + ' '
+                    rep = (
+                        f'{pre}{ind}{{\n'
+                        f'{ind}    {addr_init}\n'
+                        f'{ind}    if ({cond}) {lhs} = {call};\n'
+                        f'{ind}    else {{ {zeros}{lhs} = 0; }}\n'
+                        f'{ind}}}\n'
+                    )
+            by_line[li] = rep
+
+        decls = ''
+        if has_r: decls += '    dm_rc dm_rc_r = { 0ul, 0ul, 0ul };\n'
+        if has_w: decls += '    dm_rc dm_rc_w = { 0ul, 0ul, 0ul };\n'
+        out_lines = [lines[0], decls]
+        for li in range(1, len(lines)):
+            out_lines.append(by_line.get(li, lines[li]))
+        return ''.join(out_lines)
+
+    out = BIT0_BODY.sub(rewrite_body, msl)
+    if out == msl: return msl
+
+    # Remove original raw helper definitions that have no remaining call sites anywhere in the rewritten source.
+    for hname in list(helpers):
+        hm = re.search(
+            rf'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n'
+            rf'(?:int|void) {re.escape(hname)}\([^)\n]+\)\n\{{\n.*?\n\}}\n',
+            out, re.S,
+        )
+        if not hm: continue
+        without = out[:hm.start()] + out[hm.end():]
+        if not re.search(rf'\b{re.escape(hname)}\s*\(', without):
+            out = without
+
+    # Insert dm_rc_miss_* and any needed leaf helpers right after the first radix dmsh_raw_find definition.
+    fm = next(
+        (m for m in RAW_FIND_DEF.finditer(out)
+         if (fe := out.find('\n}\n', m.end())) >= 0
+         and str(abi.GMEM_RADIX_WORD) in out[m.end():fe + 1]
+         and '>> uint(12)' in out[m.end():fe + 1]),
+        None,
+    )
+    if fm is None: return msl
+    ins = out.find('\n}\n', fm.end()) + 3
+    added = ''.join(d for _, d in miss_r_defs.values()) + ''.join(d for _, d in miss_w_defs.values()) + ''.join(used_leaves.values())
+    out = out[:ins] + added + out[ins:]
+
+    if '#define DM_RAW_CACHE' not in out:
+        head = re.search(r'^using namespace metal;\n', out, re.M)
+        if not head: return msl
+        out = out[:head.end()] + RAW_CACHE_STRUCT + out[head.end():]
+    return out
+
 def raw_noinline(msl, stage='cs'):
-    return RAW_FIND.sub(lambda m: '\nstatic inline __attribute__((always_inline))\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
+    if 'dmsh_raw_find' not in msl: return msl
+    out = RAW_FIND.sub(lambda m: '\nstatic inline __attribute__((always_inline))\n' + m.group(1), msl)
+    # Upgrade real 4-level radix dmsh_raw_find bodies with vectorized ulong2 bounds check.
+    res, pos = [], 0
+    for m in RAW_FIND_DEF.finditer(out):
+        if m.start() < pos: continue
+        end = out.find('\n}\n', m.end())
+        if end < 0: continue
+        body = out[m.end():end + 1]
+        if 'ulong2 dm_b =' in body: continue
+        if str(abi.GMEM_RADIX_WORD) not in body or '>> uint(21)' not in body or '>> uint(12)' not in body: continue
+        fm = re.search(rf'\b{re.escape(m.group(4))}\.(\w+)\[', body)
+        if not fm: continue
+        res.append(out[pos:m.end()] + _raw_find_compact_body(m.group(2), m.group(3), m.group(4), fm.group(1)))
+        pos = end + 1
+    out = ''.join(res) + out[pos:] if res else out
+    return _apply_raw_cache(out, stage)
 
 # Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
 # directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c

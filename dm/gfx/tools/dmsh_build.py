@@ -1007,6 +1007,7 @@ def finish(key, w, j, c1):
     try: src = dmsh_reflect.pool_arrays(src)   # handles traced to no slot read the pools the replay keeps (see pool_arrays)
     except ValueError as e: return 'pool rewrite failed', str(e)[:160], None
     src = dmsh_wide.wide_loads(src)   # storage words the translator split, read whole again (see dmsh_wide.py)
+    src = dmsh_wide.wide_stores(src)   # consecutive scalar storage stores coalesced into packed_uint2/3/4 (see dmsh_wide.py)
     res = json.load(open(os.path.join(w, key + '.res.json')))
     src, cb_fixed = dmsh_rewrite.bounded_uniform_reads(src)   # statically-bounded computed uniform reads promoted into fixed (ub_padded covers short bindings)
     for b in res['cbufs']:

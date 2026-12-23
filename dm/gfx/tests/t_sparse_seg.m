@@ -311,6 +311,7 @@ int main(void) { @autoreleasepool {
         CHECK("budget-triggered mem_trim is rate-limited", atomic_load(&g_mp_trims) == tr1);
 
         // Escalating from 86% (bp==2 warn) to 93% (bp==3 critical) fires immediately without waiting PKG_SWEEP_DS,
+        // oscillating across 85% (86% -> 80% -> 86%) does not bypass PKG_SWEEP_DS, dropping below 75% resets hysteresis,
         // and sustained critical re-trims after BUDGET_TRIM_CRIT_DS (1 s)
         g_budget_trim_last = 0; g_budget_trim_lv = 0;
         g_tu_now += 200;
@@ -318,7 +319,12 @@ int main(void) { @autoreleasepool {
         uint64_t trw = atomic_load(&g_mp_trims);
         mtl_sub_begin(); finish();
         CHECK("86% residency budget triggers warn mem_trim", atomic_load(&g_mp_trims) == trw + 1 && g_budget_trim_lv == 2);
-        g_tu_now += 2;   // 0.2 s later (< PKG_SWEEP_DS)
+        g_tu_now += 2;   // 0.2 s later: dip to 80% (bp==1) and bounce back to 86% (bp==2) must NOT re-trim
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 80ull);
+        mtl_sub_begin(); finish();
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 86ull);
+        mtl_sub_begin(); finish();
+        CHECK("86%->80%->86% oscillation respects PKG_SWEEP_DS hysteresis", atomic_load(&g_mp_trims) == trw + 1 && g_budget_trim_lv == 2);
         defer_drain(); res_commit();
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
         mtl_sub_begin(); finish();
@@ -327,6 +333,13 @@ int main(void) { @autoreleasepool {
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
         mtl_sub_begin(); finish();
         CHECK("sustained 93% critical mem_trim re-runs after BUDGET_TRIM_CRIT_DS", atomic_load(&g_mp_trims) == trw + 3);
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 70ull);
+        mtl_sub_begin(); finish();
+        CHECK("dropping below 75% resets budget trim hysteresis", g_budget_trim_lv == 0);
+        g_tu_now += 2;
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 86ull);
+        mtl_sub_begin(); finish();
+        CHECK("re-entering 86% after <75% triggers warn mem_trim again", atomic_load(&g_mp_trims) == trw + 4 && g_budget_trim_lv == 2);
 
         atomic_store(&g_res_alloc_bytes, saved_res);
         mp_census_drain();

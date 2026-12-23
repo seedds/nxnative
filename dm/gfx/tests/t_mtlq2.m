@@ -893,6 +893,227 @@ static void test_gpu_lost_release_events(void) {
           "q2_gpu_lost_release advances g_ev as well as g_evq[0] and g_evq[1]");
 }
 
+static int sync_landed(NVNsync *s, uint64_t timeout_ns) {
+    NVNsyncWaitResult r = P(nvnSyncWait)(s, timeout_ns);
+    return r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED;
+}
+
+static void test_waitsync_intervening_q0_and_barrier(void) {
+    printf("=== test_waitsync_intervening_q0_and_barrier ===\n");
+    mtl_finish_gpu();
+    NVNdevice dev = {0}; NVNmemoryPool pool = {0};
+    NVNqueue q_prod = {0}, q_async = {0}, q_async2 = {0};
+    NVNcommandBuffer cb = {0};
+    NVNdeviceBuilder db = {0}; P(nvnDeviceBuilderSetDefaults)(&db);
+    CHECK(P(nvnDeviceInitialize)(&dev, &db), "public NVN device initializes for WaitSync/MTLQ2 test");
+    NVNqueueBuilder qb = {0}; P(nvnQueueBuilderSetDefaults)(&qb); P(nvnQueueBuilderSetDevice)(&qb, &dev);
+    CHECK(P(nvnQueueInitialize)(&q_prod, &qb) && P(nvnQueueInitialize)(&q_async, &qb) && P(nvnQueueInitialize)(&q_async2, &qb),
+          "producer and async-compute NVN queues initialize");
+    uint8_t *mem = NULL;
+    if (posix_memalign((void **)&mem, 4096, 131072) != 0 || !mem) abort();
+    memset(mem, 0, 131072);
+    NVNmemoryPoolBuilder pb = {0}; P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev);
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb, mem, 131072);
+    CHECK(P(nvnMemoryPoolInitialize)(&pool, &pb), "memory pool initializes");
+    NVNbuffer buf = {0}; NVNbufferBuilder bb = {0}; P(nvnBufferBuilderSetDefaults)(&bb); P(nvnBufferBuilderSetDevice)(&bb, &dev);
+    P(nvnBufferBuilderSetStorage)(&bb, &pool, 65536, 128);
+    CHECK(P(nvnBufferInitialize)(&buf, &bb), "data buffer initializes");
+    NVNbufferAddress base_addr = P(nvnBufferGetAddress)(&buf);
+    volatile uint32_t *w_src = (volatile uint32_t *)(mem + 65536);
+    volatile uint32_t *w_dst = (volatile uint32_t *)(mem + 65540);
+    volatile uint32_t *w_after = (volatile uint32_t *)(mem + 65544);
+    NVNbufferAddress a_src = base_addr, a_dst = base_addr + 4, a_after = base_addr + 8, a_scr0 = base_addr + 12, a_scr1 = base_addr + 16, a_cnt = base_addr + 32;
+    *w_after = 0xa1b2c3d4u;
+    P(nvnCommandBufferInitialize)(&cb, &dev);
+
+    // Warm q_async and q_async2 with 33 compute-only submissions so nq_q2_async()==1 routes their copies to Q1.
+    uint64_t q1_before = mtl_q2_last(1);
+    for (int i = 0; i < 33; i++) {
+        P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+        P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+        P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_scr0, a_scr1, 4, 0);
+        NVNcommandHandle h = P(nvnCommandBufferEndRecording)(&cb);
+        P(nvnQueueSubmitCommands)(&q_async, 1, &h);
+        P(nvnQueueSubmitCommands)(&q_async2, 1, &h);
+        P(nvnQueueFinish)(&q_async);
+        P(nvnQueueFinish)(&q_async2);
+    }
+    CHECK(mtl_q2_last(1) > q1_before, "warmed async-compute queues route CopyBufferToBuffer to Q1");
+
+    // 1. P1 repro: WaitSync(Q0) -> SetScissors (Q0, state-only) -> FenceSync -> CopyBufferToBuffer (Q1)
+    const uint32_t sentinel = 0x13579bdfu, stale = 0x01020304u, expected = 0xa1b2c3d4u;
+    *w_src = stale; *w_dst = sentinel;
+    id<MTLSharedEvent> gate0 = [g_dev newSharedEvent];
+    if (!gate0) abort();
+    pthread_mutex_lock(&g_sub_mu); rec_drain(); [g_q4 waitForEvent:gate0 value:1]; pthread_mutex_unlock(&g_sub_mu);
+
+    NVNsync prod_s = {0}, mid_s = {0}, done_s = {0};
+    P(nvnSyncInitialize)(&prod_s, &dev); P(nvnSyncInitialize)(&mid_s, &dev); P(nvnSyncInitialize)(&done_s, &dev);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    uint32_t payload = expected;
+    P(nvnCommandBufferUpdateUniformBuffer)(&cb, a_src, 4, 0, 4, &payload);
+    P(nvnCommandBufferFenceSync)(&cb, &prod_s, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle h_prod = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_prod, 1, &h_prod);
+
+    P(nvnQueueWaitSync)(&q_async, &prod_s);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    int scissor[4] = {0, 0, 16, 16};
+    P(nvnCommandBufferSetScissors)(&cb, 0, 1, scissor);
+    P(nvnCommandBufferFenceSync)(&cb, &mid_s, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle h_sc = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &h_sc);
+
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_src, a_dst, 4, 0);
+    P(nvnCommandBufferFenceSync)(&cb, &done_s, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle h_cp = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &h_cp);
+
+    int early_done = sync_landed(&done_s, 100000000ull);
+    uint32_t early_val = *w_dst;
+    gate0.signaledValue = 1;
+    int all_done = sync_landed(&prod_s, 5000000000ull) && sync_landed(&mid_s, 5000000000ull) && sync_landed(&done_s, 5000000000ull);
+    CHECK(!early_done && early_val == sentinel && all_done && *w_dst == expected,
+          "WaitSync(Q0) -> SetScissors -> FenceSync -> Copy(Q1) preserves Q0 dependency and reads 0xa1b2c3d4");
+    P(nvnSyncFinalize)(&prod_s); P(nvnSyncFinalize)(&mid_s); P(nvnSyncFinalize)(&done_s);
+
+    // 2. Symmetric direction: WaitSync(Q1) -> Copy(Q1) -> FenceSync -> Q0-kept Copy (with SAMPLES_PASSED hostpost)
+    *w_src = stale; *w_dst = sentinel;
+    id<MTLSharedEvent> gate1 = [g_dev newSharedEvent];
+    if (!gate1) abort();
+    pthread_mutex_lock(&g_sub_mu); rec_drain(); [g_q4b waitForEvent:gate1 value:1]; pthread_mutex_unlock(&g_sub_mu);
+
+    NVNsync p1 = {0}, m1 = {0}, d1 = {0};
+    P(nvnSyncInitialize)(&p1, &dev); P(nvnSyncInitialize)(&m1, &dev); P(nvnSyncInitialize)(&d1, &dev);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_after, a_src, 4, 0);
+    P(nvnCommandBufferFenceSync)(&cb, &p1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hp1 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hp1);
+
+    P(nvnQueueWaitSync)(&q_async2, &p1);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_scr0, a_scr1, 4, 0);
+    P(nvnCommandBufferFenceSync)(&cb, &m1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hm1 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async2, 1, &hm1);
+
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED, a_cnt);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_src, a_dst, 4, 0);
+    P(nvnCommandBufferFenceSync)(&cb, &d1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hd1 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async2, 1, &hd1);
+
+    int early1 = sync_landed(&d1, 100000000ull);
+    uint32_t early_val1 = *w_dst;
+    gate1.signaledValue = 1;
+    int all1 = sync_landed(&p1, 5000000000ull) && sync_landed(&m1, 5000000000ull) && sync_landed(&d1, 5000000000ull);
+    CHECK(!early1 && early_val1 == sentinel && all1 && *w_dst == expected,
+          "WaitSync(Q1) -> Copy(Q1) -> FenceSync -> Copy(Q0) preserves Q1 dependency and reads 0xa1b2c3d4");
+    P(nvnSyncFinalize)(&p1); P(nvnSyncFinalize)(&m1); P(nvnSyncFinalize)(&d1);
+
+    // 3. Barrier on Q0 survives intervening state-only SetScissors + FenceSync before Q1 Copy
+    *w_src = stale; *w_dst = sentinel;
+    id<MTLSharedEvent> gate2 = [g_dev newSharedEvent];
+    if (!gate2) abort();
+    pthread_mutex_lock(&g_sub_mu); rec_drain(); [g_q4 waitForEvent:gate2 value:1]; pthread_mutex_unlock(&g_sub_mu);
+
+    NVNsync b1 = {0}, b2 = {0}, b3 = {0};
+    P(nvnSyncInitialize)(&b1, &dev); P(nvnSyncInitialize)(&b2, &dev); P(nvnSyncInitialize)(&b3, &dev);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED, a_cnt);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_after, a_src, 4, 0);
+    P(nvnCommandBufferBarrier)(&cb, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+    P(nvnCommandBufferFenceSync)(&cb, &b1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hb1 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hb1);
+
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferSetScissors)(&cb, 0, 1, scissor);
+    P(nvnCommandBufferFenceSync)(&cb, &b2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hb2 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hb2);
+
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_src, a_dst, 4, 0);
+    P(nvnCommandBufferFenceSync)(&cb, &b3, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hb3 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hb3);
+
+    int early2 = sync_landed(&b3, 100000000ull);
+    uint32_t early_val2 = *w_dst;
+    gate2.signaledValue = 1;
+    int all2 = sync_landed(&b1, 5000000000ull) && sync_landed(&b2, 5000000000ull) && sync_landed(&b3, 5000000000ull);
+    CHECK(!early2 && early_val2 == sentinel && all2 && *w_dst == expected,
+          "Q0 Copy + Barrier -> SetScissors -> FenceSync -> Q1 Copy preserves Q0 barrier dependency");
+    P(nvnSyncFinalize)(&b1); P(nvnSyncFinalize)(&b2); P(nvnSyncFinalize)(&b3);
+
+    // 4. Active Q2 (Q1 producer): double GPU SignalEvent (1 then 7) latches parked EQUAL 1 waiter
+    NVNevent ev = {0}; NVNeventBuilder eb = {0};
+    P(nvnEventBuilderSetDefaults)(&eb); P(nvnEventBuilderSetStorage)(&eb, &pool, 65600);
+    CHECK(P(nvnEventInitialize)(&ev, &eb), "event initializes for Q1 double-signal latch test");
+    *w_src = stale; *w_dst = sentinel;
+    P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 0);
+    NVNsync ev_prod = {0}, ev_cons = {0};
+    P(nvnSyncInitialize)(&ev_prod, &dev); P(nvnSyncInitialize)(&ev_cons, &dev);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_src, a_dst, 4, 0);
+    P(nvnCommandBufferFenceSync)(&cb, &ev_cons, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle h_ec = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_prod, 1, &h_ec);
+    CHECK(!sync_landed(&ev_cons, 50000000ull) && *w_dst == sentinel, "consumer parks on EQUAL 1 before Q1 producer");
+    uint64_t q1_ev_before = mtl_q2_last(1);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_after, a_src, 4, 0);
+    P(nvnCommandBufferSignalEvent)(&cb, &ev, NVN_EVENT_SIGNAL_MODE_WRITE, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 1);
+    P(nvnCommandBufferSignalEvent)(&cb, &ev, NVN_EVENT_SIGNAL_MODE_WRITE, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 7);
+    P(nvnCommandBufferFenceSync)(&cb, &ev_prod, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle h_ep = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &h_ep);
+    int ep_done = sync_landed(&ev_prod, 5000000000ull);
+    int ec_done = sync_landed(&ev_cons, 2000000000ull);
+    CHECK(ep_done && ec_done && mtl_q2_last(1) > q1_ev_before && *w_dst == expected && P(nvnEventGetValue)(&ev) == 7,
+          "Q1 producer double SignalEvent (1 then 7) latches EQUAL 1 consumer and reads 0xa1b2c3d4");
+    if (!ec_done) { P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1); sync_landed(&ev_cons, 5000000000ull); }
+    P(nvnSyncFinalize)(&ev_prod); P(nvnSyncFinalize)(&ev_cons); P(nvnEventFinalize)(&ev);
+
+    P(nvnCommandBufferFinalize)(&cb);
+    P(nvnBufferFinalize)(&buf);
+    P(nvnQueueFinalize)(&q_prod);
+    P(nvnQueueFinalize)(&q_async);
+    P(nvnQueueFinalize)(&q_async2);
+    P(nvnMemoryPoolFinalize)(&pool);
+    P(nvnDeviceFinalize)(&dev);
+    free(mem);
+}
+
 int main(void) {
     setenv("DM_NVN_ENC_THREAD", "1", 1);
     setenv("DM_NVN_SUB_MERGE", "1", 1);
@@ -912,6 +1133,7 @@ int main(void) {
     }
     CHECK(q2_active() && g_q4b != nil && g_evq[0].signaledValue >= f_pre && g_evq[1].signaledValue >= f_pre && atomic_load(&g_qdone[0]) >= f_pre && atomic_load(&g_qdone[1]) >= f_pre,
           "mtl_q2_activate drains prior Q0 work and initializes g_evq/g_qdone to pre-activation fence");
+    test_waitsync_intervening_q0_and_barrier();
     test_qf2_and_sync();
     test_rc_gpu_fence_ooo();
     test_compact_ops_and_chain();

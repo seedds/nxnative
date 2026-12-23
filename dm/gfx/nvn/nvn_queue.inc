@@ -66,7 +66,7 @@ static void nq_as_snapshot(nq_job *j,p_as_build *p) {
 }
 typedef struct nq_queue {
     struct nq_queue *next; uint64_t serial, physical, present, copy, wait_passed; int origin;   // wait_passed: guest ns a wait it held for passed (mtl_sub_ready)
-    uint32_t q2_cmd, q2_comp; uint64_t qf[2], q1_seen_q0; int pend[2], lmq, q1_handoff; uint64_t q2_need[2];   // DM_NVN_MTLQ2
+    uint32_t q2_cmd, q2_comp; uint64_t qf[2], q1_seen_q0; int lmq, q1_handoff; uint64_t q2_need[2];   // DM_NVN_MTLQ2
     nq_job *first, *last; nq_receipt *tail; nq_cs cs;
 } nq_queue;
 static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -165,7 +165,7 @@ static inline unsigned nq_op_class(uint32_t op) {
 }
 static inline void nq_note_op(nq_node *n, const uint8_t *p, op_hdr h) {
     unsigned cls = nq_op_class(h.op);
-    if (cls) { n->cls_any |= 1u << cls; n->worked = 1; n->bar_tail = 0; }
+    if (cls) { n->cls_any |= 1u << cls; n->worked = 1; }
     else if (h.op == OP_BARRIER && h.size >= 12) {
         uint32_t bits; memcpy(&bits, p + 8, 4);
         if (bits) { n->bar_any = 1; if (n->worked) n->bar_tail = 1; }
@@ -241,10 +241,15 @@ void nvn_queue_gpu_progress(void) {
     nq_parked_cpu = 0;
     pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
 }
+// During post_run(gpu_fence), post_complete has already run every earlier fence on the same Metal queue
+// and has not raised g_done/g_qdone yet, so treat <= gpu_fence on the publishing queue as landed.
+static inline int nq_fence_done_at(uint64_t f, uint64_t gpu_fence) {
+    return !f || mtl_fence_done(f) || (f <= gpu_fence && mtl_fence_mq(f) == mtl_fence_mq(gpu_fence));
+}
 static int nq_gpu_landed(volatile uint32_t *word,uint64_t gpu_fence,uint64_t predecessor) {
     if(gpu_fence<predecessor) return 0;
     const nq_event_write *w=nq_event_write_of(word);
-    return (gpu_fence==predecessor || mtl_fence_done(predecessor)) && (!w || w->fence!=gpu_fence || nq_qf_done(w->qf));
+    return nq_fence_done_at(predecessor,gpu_fence) && (!w || w->fence!=gpu_fence || (nq_fence_done_at(w->qf[0],gpu_fence) && nq_fence_done_at(w->qf[1],gpu_fence)));
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
     pthread_mutex_lock(&nq_mu);
@@ -404,7 +409,7 @@ static void *nq_worker(void *unused) {
                 mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
                 uint64_t sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg);
                 uint64_t pre[2]={q->q2_need[0],q->q2_need[1]};
-                if(q->qf[1] && (q->pend[1] || n->bar_any) && q->qf[1]>pre[1]) pre[1]=q->qf[1];
+                if(q->qf[1] && (n->bar_any || n->signal_count) && q->qf[1]>pre[1]) pre[1]=q->qf[1];
                 mtl_sub_preneed(pre);
                 mtl_exec_rest(NULL,0);
                 unsigned sub_cls=n->cls_any, sub_bar_any=n->bar_any, sub_bar_tail=n->bar_tail;
@@ -431,27 +436,38 @@ static void *nq_worker(void *unused) {
                     if (!nx) break;
                     mtl_sub_coalesce_step();
                     if (nx->submit_rg > sub_rg) { sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg); }
+                    if (nx->bar_tail || (sub_cls && nx->bar_any)) sub_bar_tail = 1;
                     sub_cls |= nx->cls_any; sub_bar_any |= nx->bar_any;
-                    if (nx->bar_any && q->qf[1] > pre[1]) { pre[1] = q->qf[1]; mtl_sub_preneed(pre); }
-                    if (nx->worked) sub_bar_tail = nx->bar_tail; else if (nx->bar_any) sub_bar_tail = 1;
+                    if ((nx->bar_any || nx->signal_count) && q->qf[1] > pre[1]) { pre[1] = q->qf[1]; mtl_sub_preneed(pre); }
                     cur = nx;
                 }
                 int want_b = sub_cls == (1u << NQC_COMPUTE) && nq_q2_async(q);
-                if ((mtl_q2_waitall() & 4) && want_b && mtl_q2_on()) nq_q2_need(q, mtl_q2_last(0));
                 uint64_t nd[2] = {q->q2_need[0], q->q2_need[1]}; unsigned chk = 0;
-                for (int k = 0; k < 2; k++) if (q->qf[k] && (q->pend[k] || sub_bar_any) && !mtl_fence_done(q->qf[k])) { if (q->qf[k] > nd[k]) nd[k] = q->qf[k]; chk |= 1u << k; }
+                if ((mtl_q2_waitall() & 4) && want_b && mtl_q2_on()) {
+                    uint64_t l0 = mtl_q2_last(0);
+                    if (l0 > nd[0] && !mtl_fence_done(l0)) nd[0] = l0;
+                }
+                int need_prev = sub_bar_any || b_tail->signal_count != 0;
+                for (int k = 0; k < 2; k++) if (q->qf[k] && need_prev && !mtl_fence_done(q->qf[k])) { if (q->qf[k] > nd[k]) nd[k] = q->qf[k]; chk |= 1u << k; }
                 mtl_q2_chain(chk); mtl_sub_route(want_b, nd);
                 fence=mtl_sub_commit();
                 mtl_sub_set_reg_gen(0);
                 int mq = mtl_sub_mq(), ot = !mq;
-                if (!q->qf[ot] || mtl_fence_done(q->qf[ot]) || (nd[ot] && nd[ot] >= q->qf[ot])) { q->qf[ot] = 0; q->pend[ot] = 0; }
-                q->qf[mq] = fence; q->pend[mq] = sub_bar_tail; q->lmq = mq; q->q2_need[0] = q->q2_need[1] = 0;
+                uint64_t prev_mq = q->qf[mq];
+                if (q->qf[ot] && mtl_fence_done(q->qf[ot])) q->qf[ot] = 0;
+                q->qf[mq] = fence; q->lmq = mq;
+                // Queue mq waited for nd[ot] >= q->q2_need[ot], so both physical queues are now ordered after it.
+                // Queue ot has not waited for q->q2_need[mq] (nor for mq work separated by a barrier in this submission).
+                q->q2_need[ot] = 0;
+                if (sub_bar_tail) q->q2_need[mq] = fence;
+                else if (sub_bar_any && prev_mq > q->q2_need[mq]) q->q2_need[mq] = prev_mq;
+                if (q->q2_need[mq] && mtl_fence_done(q->q2_need[mq])) q->q2_need[mq] = 0;
                 if (mq == 0) q->q1_handoff = 0;
                 if (sub_cls) { q->q2_cmd++; if (sub_cls == (1u << NQC_COMPUTE)) q->q2_comp++; }
             } else {
                 nvn_cap_present(&n->texture,n->crop);
                 uint64_t w1 = q->qf[1] > q->q2_need[1] ? q->qf[1] : q->q2_need[1];
-                if(w1) { mtl_q2_note(Q2N_PRESENT); mtl_q2_wait_q0(w1); q->pend[1]=0; q->q2_need[1]=0; }
+                if(w1) { mtl_q2_note(Q2N_PRESENT); mtl_q2_wait_q0(w1); q->q2_need[1]=0; }
                 present=mtl_present(&n->texture,n->period,n->crop,n->present_flags,&copy); mtl_tex_unpin(n->texture.serial);
                 mtl_q2_present_mark();
                 { void dm_vi_frame_ticket(uint64_t,uint64_t); dm_vi_frame_ticket(j->frame+1,present); }
@@ -819,7 +835,7 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
                         dst = base + cur->length; dend = base + cur->capacity;
                     }
                     uint32_t opc = h.op & 0xff;
-                    if (opc >= OPC_DRAW && opc <= OPC_DRAW_IDX_IND) { cur->cls_any |= 1u << NQC_RENDER; cur->worked = 1; cur->bar_tail = 0; }
+                    if (opc >= OPC_DRAW && opc <= OPC_DRAW_IDX_IND) { cur->cls_any |= 1u << NQC_RENDER; cur->worked = 1; }
                     else if (opc == OPC_BARRIER && (h.op >> 8)) { cur->bar_any = 1; if (cur->worked) cur->bar_tail = 1; }
                     int want_ubq = snap && (opc == OPC_UBO || (opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_UBO_SMALL));
                     int want_ssbo = (sbq || track_w) && opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_SSBO;

@@ -319,10 +319,12 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); finish();
         CHECK("86% residency budget triggers warn mem_trim", atomic_load(&g_mp_trims) == trw + 1 && g_budget_trim_lv == 2);
         g_tu_now += 2;   // 0.2 s later (< PKG_SWEEP_DS)
+        defer_drain(); res_commit();
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
         mtl_sub_begin(); finish();
         CHECK("86%->93% escalation triggers critical mem_trim immediately", atomic_load(&g_mp_trims) == trw + 2 && g_budget_trim_lv == 3);
         g_tu_now += BUDGET_TRIM_CRIT_DS;
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
         mtl_sub_begin(); finish();
         CHECK("sustained 93% critical mem_trim re-runs after BUDGET_TRIM_CRIT_DS", atomic_load(&g_mp_trims) == trw + 3);
 

@@ -28563,6 +28563,9 @@ static inline void state_bind_program(const void *a) {
     int gbits = gfx_stage_bits(bp_->stages);
     if (__builtin_expect(gbits != 0, 1)) { const prog_t *np = bind_stages(bp_->prog, gbits); if (np != S.prog) { S.prog = np; PSO_DIRTY_PROG(); } }
 }
+static int g_rph_hoisting, g_rph_scanning;
+typedef struct { uint32_t start_step; uint8_t bucket; } rph_seg;
+static struct { int active; uint32_t step, total, seg_i, nseg; rph_seg seg[64]; } g_rph_run;
 static int state_op(uint32_t op, const void *a) {
     switch (op) {
         case OP_SCISSOR: state_scissor(a); break;
@@ -28602,7 +28605,7 @@ static int state_op(uint32_t op, const void *a) {
                     MLOG("[RED] bind record at %p (pass %llu) holds count %d: overwritten after recording; bytes from -0x20: %s", a, g_stat_pass + 1, b->n, hx); }
                 break; }
             bh_fresh(b);
-            if (passdump()) for (int k = 0; k < b->n; k++) { int tid = bound_tex_id(bound_handle(b->h[k])); if (tid >= 0) PD("T %llu bind st%d slot%d tid=%d sid=%d ser=%llu%s", g_stat_pass + 1, b->stage, b->first + k, tid, (int)(b->h[k] >> 20),
+            if (passdump() && !g_rph_scanning && !g_rph_run.active) for (int k = 0; k < b->n; k++) { int tid = bound_tex_id(bound_handle(b->h[k])); if (tid >= 0) PD("T %llu bind st%d slot%d tid=%d sid=%d ser=%llu%s", g_stat_pass + 1, b->stage, b->first + k, tid, (int)(b->h[k] >> 20),
                 tid_ser(tid), b->defer ? " deferred" : ""); }   // g_tser, not g_treg: the game thread reallocates g_treg under g_rmu (mtl_reg_tex) while this replay read takes no lock
             if (resource_range_fits(b->stage, b->first, b->n, NTEX) && memcmp(&S.tex[b->stage][b->first], b->h, 8 * b->n)) { memcpy(&S.tex[b->stage][b->first], b->h, 8 * b->n); args_dirty(b->stage); } break; }
         case OP_BIND_SAMP: { const p_bind_handles *b = a; bh_fresh(b); if (resource_range_fits(b->stage, b->first, b->n, 128) && memcmp(&S.samp[b->stage][b->first], b->h, 8 * b->n)) { memcpy(&S.samp[b->stage][b->first], b->h, 8 * b->n); args_dirty(b->stage); } break; }
@@ -29025,6 +29028,7 @@ static int rg_in_buf(const uint8_t *p) {
 }
 // From the op after the opening draw (p): the run's segments, each from the op after the previous draw through its own draw. Returns the regrouped copy, or NULL
 static const uint8_t *rg_plan(const uint8_t *p, NvProg *pr) {
+    if (g_rph_run.active || g_rph_hoisting) return NULL;
     // Occlusion queries: the scan stops at any samples-passed reset or report (default below), so a regrouped run lies between two of them, and the report sums every pass's
     // visibility slot: a run's draws move between passes, but all of them stay between the same reset and report, so the sum is the same.
     if (!rg_on() || !p || rg_in_buf(p) || S.tf_on || S.rast_discard || !rg_prog_ok(pr)) return NULL;
@@ -33606,16 +33610,16 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         for (int i = 1; i < R.rt.n && i < 8; i++) pend_hi |= R.clear_c[i];
         if (pend_hi) { rp_begin_ex(1); rp_end(); }
     }
-    if (!g_enc && !g_geo_program && cshoist_on() && !g_split_resume) cs_hoist_try(pr, dw, di);   // see DM_NVN_CS_HOIST
+    if (!g_enc && !g_geo_program && cshoist_on() && !g_split_resume && !g_rph_run.active && !g_rph_hoisting) cs_hoist_try(pr, dw, di);   // see DM_NVN_CS_HOIST
     g_split_resume = 0;
     g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out;
     if (g_enc && g_pass.layered != g_rp_layered) rp_end();   // a layered pass only for layer-writing vertex shaders (see rp_begin_ex)
     if (g_enc && g_sm_pass && draw_samples_rt(pr)) { PD("M %llu a draw in the slice-merged pass samples its attachment; split here", g_stat_pass); rp_end(); }
     if (g_enc && g_sm_pass && (g_wl.on || g_pvm.on)) { PD("M %llu a wide line or pv_mesh draw in the slice-merged pass: split here", g_stat_pass); rp_end(); }   // its pipeline is not amplified
     const trst_ent *tr = di ? trst_prepare(di) : NULL;
-    if (!g_enc && !g_rp_layered && !dual_c0 && g_exec_next && !g_geo_program && !g_wl.on && !g_pvm.on && sm_on()) sm_plan(pr);
-    if (!g_enc && !g_rp_layered && !dual_c0 && !g_geo_program && !g_wl.on && !g_pvm.on && !g_mtk.on && !g_geo_mesh.on) fsp_plan(pr, dw, di);
-    if (g_fsp_plan.on) fsm_plan(pr, dw, di);   // later face-split draws of the same level size that can join this pass (DM_NVN_FACE_MERGE)
+    if (!g_enc && !g_rp_layered && !dual_c0 && g_exec_next && !g_geo_program && !g_wl.on && !g_pvm.on && !g_rph_run.active && !g_rph_hoisting && sm_on()) sm_plan(pr);
+    if (!g_enc && !g_rp_layered && !dual_c0 && !g_geo_program && !g_wl.on && !g_pvm.on && !g_mtk.on && !g_geo_mesh.on && !g_rph_run.active && !g_rph_hoisting) fsp_plan(pr, dw, di);
+    if (g_fsp_plan.on && !g_rph_run.active && !g_rph_hoisting) fsm_plan(pr, dw, di);   // later face-split draws of the same level size that can join this pass (DM_NVN_FACE_MERGE)
     const nvn_refl *vertex = pr->sh[0] ? &pr->sh[0]->rf : NULL;
     int allow_bias = !g_geo_program && !g_mtk.on && !g_pvm.on && !g_wl.on && !g_sm_pass && !g_sm_plan.on && !g_fsp_plan.on && !S.rast_discard && !S.tf_on;
     uint32_t vbuf_bias = (g_geo_mesh.on || (g_pvm.on && vertex && vertex->pvm_pull)) ? vbuf_prepare_slow(vertex, dw, di, 1, 0) : g_pvm.on ? 0 : vbuf_prepare_draw(vertex, dw, di, allow_bias);
@@ -37039,6 +37043,7 @@ static uint64_t g_pass_splits, g_split_pass, g_split_skip_pass; static int g_spl
 static int pass_split_draws(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT"); v = e ? atoi(e) : 256; } return v; }
 static int pass_split_max(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT_MAX"); v = e ? atoi(e) : 2; } return v; }   // per NVN pass: each split stores and loads its attachments
 static int pass_split_enough_left(int min_draws) {
+    if (g_rph_run.active || g_rph_hoisting) return 0;
     if (!g_exec_next || g_ret_n > 8) return 1;
     op_cursor cur = {.p = g_exec_next};
     for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
@@ -37401,6 +37406,7 @@ static int unb_keeps(uint32_t op) {   // state an open pass carries over to the 
 // Far corner of the union of scissors for the draws that can continue in the large-target pass being opened (see g_rp_aw).
 // Returns 1 with (*pw, *ph) when the union fits within half the target, or 0 to leave the pass covering the whole target.
 static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph) {
+    if (g_rph_run.active || g_rph_hoisting) return 0;
     NSUInteger w = MIN(tw, (NSUInteger)MAX((long)R.sc.x + R.sc.w, 1));
     NSUInteger h = MIN(th, (NSUInteger)MAX((long)R.sc.y + R.sc.h, 1));
     if (w * h * 2 > tw * th) return 0;
@@ -37513,6 +37519,7 @@ static void bst_apply_bind(const prog_t *bst[5], const p_bind_program *bp) {
 // first, and without the current draw sampling D or upcoming draws forcing a subset split), pre-attach D
 // onto the new pass (MTLLoadActionLoad) so [C] and [C, D] stay in one render pass (DM_NVN_RT_SUB_DEPTH).
 static int rt_depth_preattach_try(p_set_rt *out_super) {
+    if (g_rph_run.active || g_rph_hoisting) return 0;
     if (!rt_sub_depth_on() || !rtc_on() || !g_exec_next || g_ret_n > 8 || g_rt_sub) return 0;
     if (g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) return 0;
     // Use the real bound program (including task/mesh/geometry stages before draw_() swaps in a raster stand-in).
@@ -37655,6 +37662,496 @@ static void b2b_flush(void) {
     g_b2b_n = 0; g_b2b_over = 0;
     g_b2b_notes_pend = 1;   // notify bindless pool tables outside g_rmu at the next command boundary in mtl_exec
 }
+// ---------- Ping-pong render-pass hoisting (DM_NVN_RP_HOIST): unified 2-way P1 + multi-bucket P3 ----------
+static int rph_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RP_HOIST", 1); if (!m) MLOG("DM_NVN_RP_HOIST=0: ping-pong render-pass hoisting is off"); } return sw_on(m); }
+typedef struct { const uint8_t *p, *ret[8]; int ret_n, bad; } rph_cursor;
+static uint32_t g_rph_break_gen, g_rph_ring_gen[4], g_rph_ring_idx;
+static uint64_t g_rph_ring_ser[4], g_rph_hot[64], g_rph_hot_frame[64], g_rph_hit_frame[64], g_rph_cool_frame;
+static uint8_t  g_rph_fail[64], g_rph_cool[64];
+static uint64_t g_rph_runs, g_rph_merges, g_rph_scans;
+
+static int rph_next(rph_cursor *c, const uint8_t **out, op_hdr *oh, const void **oa) {
+    for (int guard = 0; guard < 1000000; guard++) {
+        if (!c->p) return 0;
+        op_hdr h; memcpy(&h, c->p, sizeof h); const void *a = c->p + 8;
+        switch (h.op) {
+            case OP_MULTI_DRAW: c->bad = 1; return 0;
+            case OP_END:
+                if (c->ret_n) { c->p = c->ret[--c->ret_n]; continue; }
+                c->p = NULL; return 0;
+            case OP_JUMP: memcpy(&c->p, a, 8); continue;
+            case OP_CALL: {
+                uint64_t t; memcpy(&t, a, 8);
+                if (c->ret_n >= 8) { c->bad = 1; return 0; }
+                c->ret[c->ret_n++] = c->p + h.size; c->p = (const uint8_t *)t;
+                continue;
+            }
+            default: break;
+        }
+        const uint8_t *p = c->p; c->p += h.size;
+        if (out) *out = p; if (oh) *oh = h; if (oa) *oa = a;
+        return 1;
+    }
+    c->bad = 1; return 0;
+}
+static int rph_rt_overlap(const p_set_rt *a, const p_set_rt *b) {
+    for (int i = 0; i < 9; i++) {
+        const tex_t *ta = i == 8 ? a->depth : (i < a->n ? a->color[i] : NULL);
+        if (!ta) continue;
+        for (int j = 0; j < 9; j++) {
+            const tex_t *tb = j == 8 ? b->depth : (j < b->n ? b->color[j] : NULL);
+            if (tb && lc_rt_overlap(a, i, b, j)) return 1;
+        }
+    }
+    return 0;
+}
+static int rph_tex_hits_rt(const tex_t *t, const p_set_rt *rt) {
+    if (!t || !t->serial) return 0;
+    for (int k = 0; k < rt->n && k < 8; k++) if (rt->color[k] && tex_storage_overlap(t, rt->color[k])) return 1;
+    if (rt->depth && tex_storage_overlap(t, rt->depth)) return 1;
+    return 0;
+}
+static int rph_range_hits_rt(uint64_t addr, uint64_t size, const p_set_rt *rt) {
+    if (!addr) return 0;
+    if (!size || size > UINT64_MAX - addr) return 1;
+    uint64_t hi = addr + size;
+    for (int k = 0; k < 9; k++) {
+        const tex_t *t = k == 8 ? rt->depth : (k < rt->n ? rt->color[k] : NULL);
+        if (!t || !t->mem || !t->L.size) continue;
+        uint64_t lo = (uint64_t)(uintptr_t)t->mem;
+        if (t->L.size > UINT64_MAX - lo) return 1;
+        uint64_t t_hi = lo + t->L.size;
+        if (addr < t_hi && lo < hi) return 1;
+        if ((nvn_sparse_alias(addr, hi) && nvn_sparse_read_alias(lo, t_hi)) ||
+            (nvn_sparse_alias(lo, t_hi) && nvn_sparse_read_alias(addr, hi))) return 1;
+    }
+    return 0;
+}
+typedef struct { uint64_t lo, hi; } rph_rng;
+static int rph_buf_add(rph_rng *rb, int *nrb, uint64_t addr, uint64_t size, const p_set_rt *B, int nb) {
+    if (!addr) return 1;
+    if (!size || size > UINT64_MAX - addr) return 0;
+    for (int k = 0; k < nb; k++) if (rph_range_hits_rt(addr, size, &B[k])) return 0;
+    uint64_t hi = addr + size;
+    for (int i = 0; i < *nrb; i++) if (rb[i].lo == addr && rb[i].hi == hi) return 1;
+    if (*nrb >= 64) return 0;
+    rb[(*nrb)++] = (rph_rng){addr, hi};
+    return 1;
+}
+static int rph_draw_check(NvProg *pr, const p_draw *dw, const p_draw_idx *di,
+                          const p_set_rt *B, int nb, int cur_b, int *multi_ok,
+                          tex_t *rd_tex_m, int *nrd_m, rph_rng *rd_buf_m, int *nrb_m,
+                          tex_t *rd_tex_s, int *nrd_s, rph_rng *rd_buf_s, int *nrb_s) {
+    if (!pr || !pr->sh[0] || pr->sh[2] || pr->sh[3] || pr->sh[4]) return 0;
+    if (S.rast_discard || S.tf_on || g_enc_dual_c0 || draw_needs_dual_c0(pr)) return 0;
+    if (pr->sh[0]->layer_out) return 0;
+    if (dw && (DM_IS_MESH_TASKS(dw->prim) || dw->mdi_cnt || dw->ind)) return 0;
+    if (di && (di->mdi_cnt || di->ind)) return 0;
+    rph_rng *rb = cur_b == 0 ? rd_buf_m : rd_buf_s;
+    int *nrb = cur_b == 0 ? nrb_m : nrb_s;
+    for (int k = 0; k < 16; k++) if (S.vbuf[k].size) {
+        if (rph_range_hits_rt(S.vbuf[k].address, S.vbuf[k].size, &B[0])) return 0;
+        if (cur_b == 0) { if (!rph_buf_add(rb, nrb, S.vbuf[k].address, S.vbuf[k].size, B, 1)) return 0; }
+        else if (*multi_ok && !rph_buf_add(rb, nrb, S.vbuf[k].address, S.vbuf[k].size, B, nb)) *multi_ok = 0;
+    }
+    if (di && di->ibuf) {
+        uint64_t isz = (uint64_t)(di->count > 0 ? di->count : 0) * 4 + 16;
+        if (rph_range_hits_rt(di->ibuf, isz, &B[0])) return 0;
+        if (cur_b == 0) { if (!rph_buf_add(rb, nrb, di->ibuf, isz, B, 1)) return 0; }
+        else if (*multi_ok && !rph_buf_add(rb, nrb, di->ibuf, isz, B, nb)) *multi_ok = 0;
+    }
+    for (int st = 0; st < 2; st++) {
+        __unsafe_unretained NvShader *sh = pr->sh[st];
+        if (!sh) continue;
+        if (sh->rf.bindless || sh->rf.dyn || sh->rf.pool || sh->rf.htab || sh->rf.has_as) return 0;
+        for (int i = 0; i < sh->rf.nb; i++) {
+            const nvn_rbind *b = &sh->rf.b[i];
+            switch (b->kind) {
+                case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI:
+                case NVN_RB_SUPPORT: case NVN_RB_C1: case NVN_RB_DRV0: case NVN_RB_DRV2:
+                case NVN_RB_BORDER: case NVN_RB_PUSH: case NVN_RB_CBSIZE:
+                case NVN_RB_TBIAS: case NVN_RB_SBLEN: case NVN_RB_TEXMETA: case NVN_RB_TEXQUERY:
+                    break;
+                case NVN_RB_CBUF: case NVN_RB_UBOP:
+                    if (b->reg < 16 && S.ubo[st][b->reg].addr) {
+                        if (rph_range_hits_rt(S.ubo[st][b->reg].addr, S.ubo[st][b->reg].size, &B[0])) return 0;
+                        if (cur_b == 0) { if (!rph_buf_add(rb, nrb, S.ubo[st][b->reg].addr, S.ubo[st][b->reg].size, B, 1)) return 0; }
+                        else if (*multi_ok && !rph_buf_add(rb, nrb, S.ubo[st][b->reg].addr, S.ubo[st][b->reg].size, B, nb)) *multi_ok = 0;
+                    }
+                    break;
+                case NVN_RB_SBUFP:
+                    if (b->reg >= 16 || (b->rw && !(sh->sb_ro >> b->reg & 1))) return 0;
+                    if (S.ssbo[st][b->reg].addr) {
+                        if (rph_range_hits_rt(S.ssbo[st][b->reg].addr, S.ssbo[st][b->reg].size, &B[0])) return 0;
+                        if (cur_b == 0) { if (!rph_buf_add(rb, nrb, S.ssbo[st][b->reg].addr, S.ssbo[st][b->reg].size, B, 1)) return 0; }
+                        else if (*multi_ok && !rph_buf_add(rb, nrb, S.ssbo[st][b->reg].addr, S.ssbo[st][b->reg].size, B, nb)) *multi_ok = 0;
+                    }
+                    break;
+                case NVN_RB_TEX: {
+                    uint64_t h = bound_tex(st, b->reg);
+                    int tid = bound_tex_id(h);
+                    if (tid < 0) { if (h) return 0; break; }
+                    os_unfair_lock_lock(&g_rmu);
+                    tex_t t = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0};
+                    os_unfair_lock_unlock(&g_rmu);
+                    if (!t.serial) return 0;
+                    if (rph_tex_hits_rt(&t, &B[0])) return 0;
+                    if (cur_b == 0) {
+                        int seen = 0;
+                        for (int r = 0; r < *nrd_m; r++) if (rd_tex_m[r].serial == t.serial) { seen = 1; break; }
+                        if (!seen) { if (*nrd_m >= 64) return 0; rd_tex_m[(*nrd_m)++] = t; }
+                    } else if (*multi_ok) {
+                        for (int k = 1; k < nb; k++) if (rph_tex_hits_rt(&t, &B[k])) { *multi_ok = 0; break; }
+                        if (*multi_ok) {
+                            int seen = 0;
+                            for (int r = 0; r < *nrd_s; r++) if (rd_tex_s[r].serial == t.serial) { seen = 1; break; }
+                            if (!seen) { if (*nrd_s >= 64) *multi_ok = 0; else rd_tex_s[(*nrd_s)++] = t; }
+                        }
+                    }
+                    break;
+                }
+                default: return 0;
+            }
+        }
+    }
+    return 1;
+}
+static uint64_t rph_rt_key(const p_set_rt *r) {
+    for (int k = 0; k < r->n && k < 8; k++) if (r->color[k] && r->color[k]->serial) {
+        uint64_t lv = r->has_cview[k] && r->cview[k].set_levels ? (uint64_t)r->cview[k].base_level : 0;
+        uint64_t ly = r->has_cview[k] && r->cview[k].set_layers ? (uint64_t)r->cview[k].min_layer : 0;
+        return r->color[k]->serial ^ (lv << 16) ^ (ly << 24);
+    }
+    if (r->depth && r->depth->serial) {
+        uint64_t lv = r->has_dview && r->dview.set_levels ? (uint64_t)r->dview.base_level : 0;
+        uint64_t ly = r->has_dview && r->dview.set_layers ? (uint64_t)r->dview.min_layer : 0;
+        return r->depth->serial ^ (lv << 16) ^ (ly << 24);
+    }
+    return 0;
+}
+static void rph_note_barrier(int32_t bits) {
+    if (g_enc && (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT)))
+        g_pass_order |= (bits & NVN_BARRIER_ORDER_PRIMITIVES_BIT ? 1 : 0) | (bits & (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT) ? 2 : 0);
+    if (bits & GAME_BARRIER_FULL) {
+        if (g_mdx_wr != ~0ull && g_mdx_wr != g_vbuf_write_epoch) g_mdx_epoch++;
+        if (g_ixc_wr != ~0ull && g_ixc_wr != g_vbuf_write_epoch) { g_ixc_n = 0; g_ixc_wr = ~0ull; }
+        if (g_wide_wr != ~0ull && g_wide_wr != g_vbuf_write_epoch) { g_wide_n = 0; g_wide_wr = ~0ull; }
+        if (g_trst_wr != ~0ull && g_trst_wr != g_vbuf_write_epoch) { g_trst_n = 0; g_trst_wr = ~0ull; }
+        if (g_mdi_wr != ~0ull && g_mdi_wr != g_vbuf_write_epoch) { g_mdi_epoch = ~0ull; g_mdi_wr = ~0ull; }
+    }
+    if (bits & (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_PRIMITIVES_BIT)) g_fb_tiled_bar = 0;
+    else if (bits & NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT) g_fb_tiled_bar = 1;
+    enum { FB_BAR_NC = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR_BIT | NVN_BARRIER_INVALIDATE_ZCULL_BIT };
+    if (bits) { g_game_barrier |= bits; if (bits & ~FB_BAR_NC) g_fb_bar++; if (bits & ~(FB_BAR_NC | NVN_BARRIER_INVALIDATE_SHADER_BIT)) g_fb_tex_bar++; g_dsp_game_bar = 1; }
+}
+static int rph_pingpong_ahead(const rph_cursor *cur_start, const p_set_rt *m0) {
+    rph_cursor cur = *cur_start;
+    const p_set_rt *seen[4] = {m0, NULL, NULL, NULL};
+    int nseen = 1, cur_b = 0, saw_other = 0;
+    for (uint32_t guard = 0; guard < 4096; guard++) {
+        const uint8_t *q; op_hdr hq; const void *aq;
+        if (!rph_next(&cur, &q, &hq, &aq)) return 0;
+        switch (hq.op) {
+            case OP_SET_RT: {
+                const p_set_rt *r = aq;
+                int empty = !r->depth;
+                for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                if (empty) continue;
+                if (rt_same(m0, r)) { if (saw_other) return 1; cur_b = 0; continue; }
+                saw_other = 1;
+                int bk = -1;
+                for (int k = 1; k < nseen; k++) if (rt_same(seen[k], r)) { bk = k; break; }
+                if (bk >= 0) { if (bk != cur_b) return 1; continue; }
+                if (nseen < 4) { seen[nseen] = r; cur_b = nseen++; }
+                else cur_b = 1;
+                continue;
+            }
+            case OP_BEGIN: case OP_BARRIER: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_DRAW: case OP_DRAW_IDX:
+            case OP_ALPHA_REF: case OP_BIND_IMG: case OP_BIND_PROGRAM: case OP_BIND_SAMP: case OP_BIND_SSBO: case OP_BIND_STATE:
+            case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_VATTR: case OP_BIND_VBUF:
+            case OP_BIND_VBUF1: case OP_BIND_VSTREAM: case OP_BLEND_COLOR: case OP_COPY_STRIDE: case OP_DEPTH_CLAMP:
+            case OP_DEPTH_BOUNDS: case OP_DEPTH_RANGE: case OP_LINE_WIDTH: case OP_PATCH_SIZE: case OP_POLY_OFFSET:
+            case OP_PRIM_RESTART: case OP_PUSH_CONST: case OP_RAST_DISCARD: case OP_SCISSOR: case OP_SET_SAMP_POOL:
+            case OP_SET_TEX_POOL: case OP_STENCIL: case OP_TF_BIND: case OP_VIEWPORTS: case OP_VP_SWIZZLE:
+                continue;
+            default: return 0;
+        }
+    }
+    return 0;
+}
+static void rph_latch_set_rt(const p_set_rt *r) {
+    uint64_t ser0 = rph_rt_key(r);
+    if (!ser0) return;
+    uint32_t last = (g_rph_ring_idx + 3) & 3;
+    if (ser0 == g_rph_ring_ser[last]) { g_rph_ring_gen[last] = g_rph_break_gen; return; }
+    for (uint32_t k = 1; k <= 3; k++) {
+        uint32_t ri = (g_rph_ring_idx + 4 - k) & 3;
+        if (g_rph_ring_ser[ri] == ser0 && g_rph_ring_gen[ri] == g_rph_break_gen) {
+            uint32_t slot = (uint32_t)(ser0 & 63);
+            if (g_rph_hot[slot] != ser0) { g_rph_fail[slot] = 0; g_rph_cool[slot] = 0; }
+            g_rph_hot[slot] = ser0;
+            g_rph_hot_frame[slot] = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+            break;
+        }
+    }
+    g_rph_ring_ser[g_rph_ring_idx & 3] = ser0;
+    g_rph_ring_gen[g_rph_ring_idx & 3] = g_rph_break_gen;
+    g_rph_ring_idx++;
+}
+static void rph_hoist_run(const rph_cursor *cur_start, const rph_seg *seg, uint32_t nseg,
+                          uint32_t proved_steps, int n_passes) {
+    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S);
+    static typeof(R) Rsave; Rsave = R;
+    const uint8_t *ecur_save = g_exec_cur, *enext_save = g_exec_next;
+    g_exec_cur = NULL; g_exec_next = NULL;
+    g_rph_hoisting = 1;
+    for (int b = 1; b < n_passes; b++) {
+        memcpy(&S, &Ssave, sizeof S); R = Rsave;
+        memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar);
+        R.clear_d = R.clear_s = 0; R.has_rt = 0; R.dup_prefer = 0;
+        g_pso_dirty = g_dss_dirty = 1; state_restore_caches(); prog_resolve();
+        rph_cursor cur = *cur_start;
+        uint32_t si = 0;
+        for (uint32_t step = 0; step < proved_steps; step++) {
+            const uint8_t *q; op_hdr hq; const void *aq;
+            if (!rph_next(&cur, &q, &hq, &aq)) break;
+            while (si + 1 < nseg && seg[si + 1].start_step <= step) si++;
+            if (state_op(hq.op, aq)) continue;
+            if ((int)seg[si].bucket != b) continue;
+            switch (hq.op) {
+                case OP_SET_RT: {
+                    const p_set_rt *r = aq;
+                    int empty = !r->depth;
+                    for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                    if (empty) break;
+                    g_setrt_n++; g_split_resume = 0;
+                    int pend = R.clear_d || R.clear_s;
+                    for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
+                    if (g_enc && R.has_rt && !pend && g_enc_mode != 1 && !g_enc_dual_c0 && rt_same(&R.rt, r)) {
+                        g_rt_merged = 1; R.rt = *r;
+                    } else {
+                        rp_flush(); g_fb_tiled_bar = 0; sub_cut();
+                        R.rt = *r; R.has_rt = 1; R.dup_prefer = 0;
+                    }
+                    break;
+                }
+                case OP_CLEAR_COLOR: {
+                    const p_clear_color *c = aq;
+                    g_fb_tiled_bar = 0;
+                    if (c->index < 0 || c->index >= R.rt.n || !R.rt.color[c->index]) break;
+                    if (!g_enc && c->mask == 0xf && !c->rgba[0] && !c->rgba[1] && !c->rgba[2] && !c->rgba[3] && R.has_sc
+                        && !scissor_full(R.rt.color[c->index], &R.rt.cview[c->index], R.rt.has_cview[c->index]) && clear_rect_zero(c->index)) break;
+                    if (g_rt_merged || g_sm_pass || g_fsp_pass) rp_end();
+                    if (g_enc || c->mask != 0xf || !scissor_full(R.rt.color[c->index], &R.rt.cview[c->index], R.rt.has_cview[c->index])) {
+                        clear_color_tri(c); break;
+                    }
+                    fb_snap_invalidate(R.rt.color[c->index]->serial);
+                    R.clear_c[c->index] = 1; R.clear_c_bar[c->index] = g_fb_bar + 1;
+                    R.cc[c->index] = MTLClearColorMake(c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3]);
+                    break;
+                }
+                case OP_CLEAR_DS: {
+                    const p_clear_ds *c = aq;
+                    g_fb_tiled_bar = 0;
+                    if (g_rt_merged || g_sm_pass || g_fsp_pass) rp_end();
+                    unsigned sm = (unsigned)c->stencil_mask & 0xff;
+                    if (R.rt.depth && !g_enc && c->depth_mask && sm && sm != 0xff && scissor_full(R.rt.depth, &R.rt.dview, R.rt.has_dview)) {
+                        fb_snap_invalidate(R.rt.depth->serial);
+                        R.clear_d = 1; R.cd = c->depth; p_clear_ds s = *c; s.depth_mask = 0; clear_ds_tri(&s); break;
+                    }
+                    if (R.rt.depth && (!scissor_full(R.rt.depth, &R.rt.dview, R.rt.has_dview) || (sm && sm != 0xff))) { clear_ds_tri(c); break; }
+                    if (g_enc) rp_end();
+                    if (R.rt.depth && (c->depth_mask || c->stencil_mask)) fb_snap_invalidate(R.rt.depth->serial);
+                    if (c->depth_mask) { R.clear_d = 1; R.cd = c->depth; }
+                    if (c->stencil_mask) { R.clear_s = 1; R.cs = (uint32_t)c->stencil; }
+                    break;
+                }
+                case OP_BARRIER: {
+                    int32_t bits; memcpy(&bits, aq, 4);
+                    rph_note_barrier(bits);
+                    break;
+                }
+                case OP_DRAW: case OP_DRAW_IDX: {
+                    p_draw tdw; p_draw_idx tdi;
+                    const p_draw *d = hq.op == OP_DRAW ? draw_rec(aq, hq.size, &tdw) : NULL;
+                    const p_draw_idx *x = hq.op == OP_DRAW_IDX ? draw_idx_rec(aq, hq.size, &tdi) : NULL;
+                    draw(d, x);
+                    break;
+                }
+                default: break;
+            }
+        }
+        rp_flush();
+    }
+    g_rph_hoisting = 0; g_split_resume = 0;
+    memcpy(&S, &Ssave, sizeof S); R = Rsave;
+    g_pso_dirty = g_dss_dirty = 1; state_restore_caches(); prog_resolve();
+    g_exec_cur = ecur_save; g_exec_next = enext_save;
+}
+static void rph_try(const p_draw *dw0, const p_draw_idx *di0) {
+    if (!g_exec_next || g_ret_n > 8 || g_nlc || g_unb || g_mrun.n || g_b2b_n || g_enc_dual_c0) return;
+    uint64_t cur_frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (cur_frame != g_rph_cool_frame) {
+        uint64_t df = cur_frame > g_rph_cool_frame ? cur_frame - g_rph_cool_frame : 1;
+        for (int i = 0; i < 64; i++) if (g_rph_cool[i]) g_rph_cool[i] = df >= g_rph_cool[i] ? 0 : (uint8_t)(g_rph_cool[i] - df);
+        g_rph_cool_frame = cur_frame;
+    }
+    uint64_t ser0 = rph_rt_key(&R.rt);
+    if (!ser0) return;
+    uint32_t slot = (uint32_t)(ser0 & 63);
+    if (cur_frame >= 2 && (g_rph_hot[slot] != ser0 || cur_frame - g_rph_hot_frame[slot] > 4 || g_rph_cool[slot])) return;
+
+    g_rph_scans++;
+    rph_cursor cur0 = {.p = g_exec_next};
+    for (int k = 0; k < g_ret_n; k++) cur0.ret[cur0.ret_n++] = g_ret[k];
+    int recent_hit = g_rph_hit_frame[slot] && cur_frame + 1 - g_rph_hit_frame[slot] <= 2;
+    if (!rph_pingpong_ahead(&cur0, &R.rt)) {
+        if (cur_frame >= 2 && g_rph_hot[slot] == ser0 && !recent_hit && ++g_rph_fail[slot] >= 2) { g_rph_cool[slot] = 32; g_rph_fail[slot] = 0; }
+        return;
+    }
+
+    static p_set_rt B[4]; B[0] = R.rt; int nb = 1, multi_ok = 1;
+    static tex_t rd_tex_m[64], rd_tex_s[64]; int nrd_m = 0, nrd_s = 0;
+    static rph_rng rd_buf_m[64], rd_buf_s[64]; int nrb_m = 0, nrb_s = 0;
+    prog_resolve();
+    __unsafe_unretained NvProg *pr0 = S.prog ? prog_get(S.prog) : nil;
+    if (!rph_draw_check(pr0, dw0, di0, B, nb, 0, &multi_ok, rd_tex_m, &nrd_m, rd_buf_m, &nrb_m, rd_tex_s, &nrd_s, rd_buf_s, &nrb_s)) {
+        if (cur_frame >= 2 && g_rph_hot[slot] == ser0 && !recent_hit && ++g_rph_fail[slot] >= 2) { g_rph_cool[slot] = 32; g_rph_fail[slot] = 0; }
+        return;
+    }
+
+    rph_cursor cur = cur0;
+    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S);
+    static typeof(R) Rsave; Rsave = R;
+    int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty, any_state = 0;
+
+    rph_seg seg[64]; seg[0] = (rph_seg){.start_step = 0, .bucket = 0};
+    uint32_t nseg = 1, step = 0;
+    uint32_t p1_steps = 0, p1_nseg = 0, p3_steps = 0, p3_nseg = 0;
+    int cur_b = 0, p_draws = 1, p_clears = 0, b_passes[4] = {0}, p3_bp[4] = {0};
+    int p1_merges = 0, p3_merges = 0, p3_tot = 0, p3_nb = 1, failed_draw = 0;
+
+    g_rph_scanning = 1;
+    for (uint32_t guard = 0; guard < 8192; guard++) {
+        const uint8_t *q; op_hdr hq; const void *aq;
+        if (!rph_next(&cur, &q, &hq, &aq)) {
+            if (cur.bad) failed_draw = 1;
+            break;
+        }
+        if (hq.op == OP_BEGIN || hq.op == OP_BARRIER) { step++; continue; }
+        if (hq.op == OP_SET_RT) {
+            const p_set_rt *r = aq;
+            int empty = !r->depth;
+            for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+            if (empty) { step++; continue; }
+            if (p_draws >= 1 || p_clears >= 1) {
+                if (cur_b == 0) {
+                    if (++b_passes[0] >= 2 && p_draws >= 1) {
+                        p1_merges++; p1_steps = step; p1_nseg = nseg;
+                        if (multi_ok) { p3_tot++; p3_merges = p3_tot; p3_steps = step; p3_nseg = nseg; p3_nb = nb; memcpy(p3_bp, b_passes, sizeof p3_bp); }
+                    }
+                } else if (multi_ok) {
+                    if (++b_passes[cur_b] >= 2 && p_draws >= 1) {
+                        p3_tot++; p3_merges = p3_tot; p3_steps = step; p3_nseg = nseg; p3_nb = nb; memcpy(p3_bp, b_passes, sizeof p3_bp);
+                    }
+                }
+                p_draws = 0; p_clears = 0;
+            }
+            int bk = -1;
+            if (rt_same(&B[0], r)) {
+                bk = 0;
+            } else {
+                if (rph_rt_overlap(&B[0], r)) break;
+                int war_m = 0;
+                for (int i = 0; i < nrd_m && !war_m; i++) if (rph_tex_hits_rt(&rd_tex_m[i], r)) war_m = 1;
+                for (int i = 0; i < nrb_m && !war_m; i++) if (rph_range_hits_rt(rd_buf_m[i].lo, rd_buf_m[i].hi - rd_buf_m[i].lo, r)) war_m = 1;
+                if (war_m) break;
+                if (multi_ok) {
+                    for (int k = 1; k < nb; k++) if (rt_same(&B[k], r)) { bk = k; break; }
+                    if (bk < 0) {
+                        int m_conf = nb >= 4;
+                        for (int k = 1; k < nb && !m_conf; k++) if (rph_rt_overlap(&B[k], r)) m_conf = 1;
+                        for (int i = 0; i < nrd_s && !m_conf; i++) if (rph_tex_hits_rt(&rd_tex_s[i], r)) m_conf = 1;
+                        for (int i = 0; i < nrb_s && !m_conf; i++) if (rph_range_hits_rt(rd_buf_s[i].lo, rd_buf_s[i].hi - rd_buf_s[i].lo, r)) m_conf = 1;
+                        if (m_conf) { multi_ok = 0; bk = 1; }
+                        else { B[nb] = *r; bk = nb++; }
+                    }
+                } else {
+                    bk = 1;
+                }
+            }
+            if (bk != cur_b) {
+                if (nseg >= 64) break;
+                seg[nseg++] = (rph_seg){.start_step = step, .bucket = (uint8_t)bk};
+                cur_b = bk;
+            }
+            R.rt = *r; R.has_rt = 1;
+            step++; continue;
+        }
+        if (hq.op == OP_CLEAR_COLOR || hq.op == OP_CLEAR_DS) {
+            if (cur_b == 0) { if (b_passes[0] > 0 || p_draws > 0) { failed_draw = 1; break; } }
+            else if (multi_ok && (b_passes[cur_b] > 0 || p_draws > 0)) multi_ok = 0;
+            p_clears++; step++; continue;
+        }
+        if (hq.op == OP_DRAW || hq.op == OP_DRAW_IDX) {
+            p_draw tdw; p_draw_idx tdi;
+            const p_draw *d = hq.op == OP_DRAW ? draw_rec(aq, hq.size, &tdw) : NULL;
+            const p_draw_idx *x = hq.op == OP_DRAW_IDX ? draw_idx_rec(aq, hq.size, &tdi) : NULL;
+            prog_resolve();
+            __unsafe_unretained NvProg *pr = S.prog ? prog_get(S.prog) : nil;
+            if (!rph_draw_check(pr, d, x, B, nb, cur_b, &multi_ok, rd_tex_m, &nrd_m, rd_buf_m, &nrb_m, rd_tex_s, &nrd_s, rd_buf_s, &nrb_s)) { failed_draw = 1; break; }
+            p_draws++; step++; continue;
+        }
+        if (hq.op == OP_TF_STATE) break;
+        if (state_op(hq.op, aq)) { any_state = 1; step++; continue; }
+        break;
+    }
+    g_rph_scanning = 0;
+    if (!failed_draw && p_draws >= 1) {
+        if (cur_b == 0) {
+            if (++b_passes[0] >= 2) {
+                p1_merges++; p1_steps = step; p1_nseg = nseg;
+                if (multi_ok) { p3_tot++; p3_merges = p3_tot; p3_steps = step; p3_nseg = nseg; p3_nb = nb; memcpy(p3_bp, b_passes, sizeof p3_bp); }
+            }
+        } else if (multi_ok) {
+            if (++b_passes[cur_b] >= 2) {
+                p3_tot++; p3_merges = p3_tot; p3_steps = step; p3_nseg = nseg; p3_nb = nb; memcpy(p3_bp, b_passes, sizeof p3_bp);
+            }
+        }
+    }
+    R = Rsave;
+    if (any_state) {
+        memcpy(&S, &Ssave, sizeof S);
+        g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; state_restore_caches(); prog_resolve();
+    }
+
+    int rep_p3 = 0;
+    for (int k = 0; k < p3_nb; k++) if (p3_bp[k] >= 2) rep_p3++;
+    int use_p3 = p3_merges >= 1 && (rep_p3 >= 2 ? p3_merges >= p1_merges : p1_merges == 0);
+    int proved_merges = use_p3 ? p3_merges : p1_merges;
+    uint32_t proved_steps = use_p3 ? p3_steps : p1_steps;
+    uint32_t proved_nseg = use_p3 ? p3_nseg : p1_nseg;
+
+    if (!proved_merges || !proved_steps) {
+        if (cur_frame >= 2 && g_rph_hot[slot] == ser0 && !recent_hit && ++g_rph_fail[slot] >= 2) { g_rph_cool[slot] = 32; g_rph_fail[slot] = 0; }
+        return;
+    }
+    g_rph_hot[slot] = ser0; g_rph_hot_frame[slot] = cur_frame;
+    g_rph_hit_frame[slot] = cur_frame + 1; g_rph_fail[slot] = 0; g_rph_cool[slot] = 0;
+    int n_passes = use_p3 ? p3_nb : 2;
+    if (!use_p3) {
+        for (uint32_t i = 0; i < proved_nseg; i++) if (seg[i].bucket > 0) seg[i].bucket = 1;
+    }
+    rph_hoist_run(&cur0, seg, proved_nseg, proved_steps, n_passes);
+    g_rph_run.active = 1; g_rph_run.step = 0; g_rph_run.total = proved_steps;
+    g_rph_run.seg_i = 0; g_rph_run.nseg = proved_nseg;
+    memcpy(g_rph_run.seg, seg, proved_nseg * sizeof(rph_seg));
+    g_rph_runs++; g_rph_merges += (uint64_t)proved_merges;
+    static int once;
+    if (!once++) MLOG("ping-pong render-pass hoist (DM_NVN_RP_HOIST): first case pass %llu, %d merges across %d buckets (%u ops)",
+                      g_stat_pass + 1, proved_merges, n_passes, proved_steps);
+}
+
 void mtl_exec(const uint8_t *p) {
     g_tess_nrun = 0;
     if (!g_state_inited) state_reset();
@@ -37671,6 +38168,23 @@ void mtl_exec(const uint8_t *p) {
             { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
         }
         const void *a = p + 8;
+        if (__builtin_expect(g_rph_run.active, 0) && h.op != OP_END && h.op != OP_JUMP && h.op != OP_CALL) {
+            uint32_t s = g_rph_run.step++;
+            while (g_rph_run.seg_i + 1 < g_rph_run.nseg && g_rph_run.seg[g_rph_run.seg_i + 1].start_step <= s) g_rph_run.seg_i++;
+            uint8_t b = g_rph_run.seg[g_rph_run.seg_i].bucket;
+            if (g_rph_run.step >= g_rph_run.total) g_rph_run.active = 0;
+            if (b != 0) {
+                if (h.op == OP_BARRIER) { int32_t bits; memcpy(&bits, a, 4); rph_note_barrier(bits); }
+                else { if (h.op == OP_DEPTH_BOUNDS) g_dbnd_ops++; state_op(h.op, a); }
+                p += h.size;
+                continue;
+            }
+            if (h.op == OP_SET_RT) {
+                const p_set_rt *r = a; int empty = !r->depth;
+                for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                if (empty) { p += h.size; continue; }
+            }
+        }
         if (__builtin_expect((g_unb | g_nlc | g_mrun.n | g_b2b_n | g_b2b_notes_pend | g_ndraw_copy) != 0, 0)) {
             if (g_unb && !unb_keeps(h.op) && !(h.op == OP_END && g_ret_n)) { PD("M %llu unbound targets land before op %u", g_stat_pass, (unsigned)h.op); rp_flush(); }   // see g_unb
             if (g_nlc && !lc_keeps(h.op) && !(h.op == OP_END && g_ret_n)) lc_land();   // see lc_keeps (a sub-list's end returns to its caller)
@@ -37686,15 +38200,16 @@ void mtl_exec(const uint8_t *p) {
         }
         switch (h.op) {
             case OP_END: g_exec_cur = NULL;
+                if (!g_ret_n) { g_rph_break_gen++; if (g_rph_run.active) g_rph_run.active = 0; }
                 return;   // An end-of-pass triggered outside a list (present / CPU readback etc.) must not scan expired command memory: a null start point means store everything
             case OP_BEGIN: break;
             case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }
             case OP_CALL: { uint64_t t; memcpy(&t, a, 8);
                 if (g_ret_n < 16) g_ret[g_ret_n] = p + h.size; g_ret_n++;   // Return stack for lookahead: after a sub-list ends, continue looking at the caller
                 mtl_exec((const uint8_t *)t); g_ret_n--; break; }
-            case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4);
+            case OP_SIGNAL_EVENT: { g_rph_break_gen++; volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4);
                 PD("Y signal_event cmd=%p dst=%p mode=%u value=%u", p, val, m, v); mtl_sub_event(val, m, v); break; }
-            case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8); g_cnt_report[t & 31]++;
+            case OP_REPORT_COUNTER: { g_rph_break_gen++; uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8); g_cnt_report[t & 31]++;
                 PD("Q report type=%llu cmd=%p dst=%#llx", (unsigned long long)t, p, (unsigned long long)ad);
                 rc_note(ad, t == 0 || t == 0x10 ? 1 : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 2 : 3);
                 if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
@@ -37704,7 +38219,7 @@ void mtl_exec(const uint8_t *p) {
                     nvn_shadow_arm(ad, 16); hw_note(ad); vis_post(VIS_REPORT, ad); vis_need_scan(p + h.size); }   // written at completion, as a counter report
                 else mtl_sub_counter(ad, (uint32_t)t);
                 break; }
-            case OP_REPORT_VALUE: { const p_report_value *rv = a;
+            case OP_REPORT_VALUE: { g_rph_break_gen++; const p_report_value *rv = a;
                 PD("Q report_value value=%u cmd=%p dst=%#llx", rv->value, p, (unsigned long long)rv->addr);
                 rc_note_val(rv->addr, 1, (uint64_t)rv->value);
                 mtl_sub_report_value(rv->addr, rv->value);
@@ -37715,19 +38230,19 @@ void mtl_exec(const uint8_t *p) {
                     g_rc_skip = known && (rc->mode ? x == y : x != y);
                     PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass, rc->mode ? "draw if not equal" : "draw if equal", (unsigned long long)rc->addr, (unsigned long long)x, (unsigned long long)y, known ? "" : " (unknown, drawn)", g_rc_skip ? " → not drawn" : ""); }
                 break; }
-            case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_fence + 1; s->fenced = 1;   // the fence value this submission (segment) commits with
+            case OP_FENCE_SYNC: { g_rph_break_gen++; sync_t *s; memcpy(&s, a, 8); s->fence = g_fence + 1; s->fenced = 1;   // the fence value this submission (segment) commits with
                 PD("Y fence_sync cmd=%p sync=%p fence=%llu", p, (void *)s, (unsigned long long)s->fence); break; }
-            case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); g_cnt_reset[t & 31]++; PD("Q reset type=%llu cmd=%p", (unsigned long long)t, p);
+            case OP_RESET_COUNTER: { g_rph_break_gen++; uint64_t t; memcpy(&t, a, 8); g_cnt_reset[t & 31]++; PD("Q reset type=%llu cmd=%p", (unsigned long long)t, p);
                 if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
                     g_vis_on = 1; g_vis_counting = 1; vis_clear(); post((post_op){3, NULL, VIS_ZERO, 0, 0, (uint32_t)t, NULL}); vis_need_scan(p + h.size);
                     // The first reset can come inside a render pass that was begun without a visibility buffer (Octopath Traveler 0: Unreal's occlusion queries, once at boot): split the pass
                     // here, so the continuation is begun with the buffer and its samples are counted (they used not to be: RED "occlusion query counting began in a pass without a visibility buffer")
                     if (g_enc && !g_enc_has_vis) { PD("M %llu occlusion query counting starts: render pass split here", g_stat_pass); rp_end(); } }
                 break; }
-            case OP_CLEAR_BUF: { const p_clear_buf *cb = a; mtl_sub_fill(cb->addr, cb->size, cb->value); break; }
-            case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);
+            case OP_CLEAR_BUF: { g_rph_break_gen++; const p_clear_buf *cb = a; mtl_sub_fill(cb->addr, cb->size, cb->value); break; }
+            case OP_COPY_B2B: { g_rph_break_gen++; uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);
                 PD("Y copy_b2b cmd=%p src=%#llx dst=%#llx bytes=%llu", p, (unsigned long long)s_, (unsigned long long)d, (unsigned long long)n); sub_copy(s_, d, n, 1); break; }
-            case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
+            case OP_UPDATE_UB: { g_rph_break_gen++; uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
                 mdx_note_update(p, d, n);   // invalidates cached mdx_mask copies if this update writes a record or count (or hits the lookahead stop)
                 PD("Y update_ub cmd=%p src=%#llx dst=%#llx bytes=%llu f=%g,%g,%g,%g", p, (unsigned long long)((const uint8_t *)a + 16), (unsigned long long)d, (unsigned long long)n,
                    n >= 4 ? ((const float *)((const uint8_t *)a + 16))[0] : 0.f, n >= 8 ? ((const float *)((const uint8_t *)a + 16))[1] : 0.f, n >= 12 ? ((const float *)((const uint8_t *)a + 16))[2] : 0.f, n >= 16 ? ((const float *)((const uint8_t *)a + 16))[3] : 0.f); mtl_sub_update((const uint8_t *)a + 16, d, n); break; }
@@ -37735,6 +38250,7 @@ void mtl_exec(const uint8_t *p) {
                 const p_set_rt *r = a; g_setrt_n++; g_split_resume = 0;   // a split's resume is for its own pass only
                 int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
                 int empty = !r->depth; for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                if (!empty) rph_latch_set_rt(r);
                 PD("M %llu set_rt n=%d depth=%d empty=%d enc=%d", g_stat_pass, r->n, !!r->depth, empty, !!g_enc);
                 if (empty && g_enc && g_enc_mode != 1 && !g_enc_dual_c0 && !pend && R.has_rt && rtc_on() && unb_on()) { g_unb = 1; g_unb_rt = *r;
                     if (!g_unb_n++) MLOG("deferred unbind: first case pass %llu", g_stat_pass); break; }
@@ -37823,10 +38339,13 @@ void mtl_exec(const uint8_t *p) {
                 g_exec_next = NULL;
                 break;
             case OP_DRAW: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
-                p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(DM_IS_MESH_TASKS(dw->prim), 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
+                p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t);
+                if (!g_enc && R.has_rt && !g_rph_run.active && !g_rph_hoisting && !DM_IS_MESH_TASKS(dw->prim) && rtc_on() && rph_on()) rph_try(dw, NULL);
+                cp_stamp cs = cp_begin(); if (__builtin_expect(DM_IS_MESH_TASKS(dw->prim), 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
             case OP_DRAW_IDX: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
                 p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; cp_stamp cs = cp_begin();
                 const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
+                if (!g_enc && R.has_rt && !g_rph_run.active && !g_rph_hoisting && !g_ndraw_copy && rtc_on() && rph_on()) rph_try(NULL, di);
                 if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
                 g_draw_copy_ib = g_enc ? di->ibuf : 0;
                 cp_end(5, cs); g_exec_next = NULL; break; }
@@ -37856,27 +38375,27 @@ void mtl_exec(const uint8_t *p) {
                     for (int i = 0; i < b->n && i < 4; i++) PD("O %llu   vp[%d] = %.0f,%.0f,%.0f,%.0f", pn, b->first + i, b->v[i][0], b->v[i][1], b->v[i][2], b->v[i][3]); }
                 break; }
             case OP_TF_BIND: { const p_tf_bind *b = a; PD("Y tf bind %d addr=%#llx size=%llu", b->index, (unsigned long long)b->addr, (unsigned long long)b->size); state_op(h.op, a); break; }
-            case OP_TF_STATE: { const p_tf_state *b = a; static const char *const w[4] = {"begin", "end", "pause", "resume"}; PD("Y tf %s ctl=%#llx", w[b->what & 3], (unsigned long long)b->ctl);
+            case OP_TF_STATE: { g_rph_break_gen++; const p_tf_state *b = a; static const char *const w[4] = {"begin", "end", "pause", "resume"}; PD("Y tf %s ctl=%#llx", w[b->what & 3], (unsigned long long)b->ctl);
                 state_op(h.op, a); tf_state_gpu(b); break; }
             case OP_PRIM_RESTART: state_op(h.op, a); break;
             case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
-            case OP_COPY_B2T: g_fb_tiled_bar = 0; copy_b2t(a, h.size); break;
-            case OP_COPY_T2B: g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
-            case OP_COPY_T2T: g_fb_tiled_bar = 0; copy_t2t(a); break;
-            case OP_DRAW_TEX: g_fb_tiled_bar = 0; draw_tex(a); break;
+            case OP_COPY_B2T: g_rph_break_gen++; g_fb_tiled_bar = 0; copy_b2t(a, h.size); break;
+            case OP_COPY_T2B: g_rph_break_gen++; g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
+            case OP_COPY_T2T: g_rph_break_gen++; g_fb_tiled_bar = 0; copy_t2t(a); break;
+            case OP_DRAW_TEX: g_rph_break_gen++; g_fb_tiled_bar = 0; draw_tex(a); break;
             case OP_CLEAR_TEX: {
-                g_fb_tiled_bar = 0;
+                g_rph_break_gen++; g_fb_tiled_bar = 0;
                 const uint8_t *next = clear_tex_batch(p);
                 if (next != p) { p = next; continue; }
                 clear_tex(a);
                 break; }
-            case OP_DLSS: g_fb_tiled_bar = 0; dlss_eval(a); break;
-            case OP_AS_BUILD: as_exec_build(a); break;
-            case OP_AS_COPY: as_exec_copy(a); break;
-            case OP_BIND_AS: as_exec_bind(a); break;
-            case OP_RT_DISPATCH: g_fb_tiled_bar = 0; dispatch_rays(a); break;
+            case OP_DLSS: g_rph_break_gen++; g_fb_tiled_bar = 0; dlss_eval(a); break;
+            case OP_AS_BUILD: g_rph_break_gen++; as_exec_build(a); break;
+            case OP_AS_COPY: g_rph_break_gen++; as_exec_copy(a); break;
+            case OP_BIND_AS: g_rph_break_gen++; as_exec_bind(a); break;
+            case OP_RT_DISPATCH: g_rph_break_gen++; g_fb_tiled_bar = 0; dispatch_rays(a); break;
             case OP_DISPATCH: if (g_csh_n && csh_take(p)) { PD("H %llu dispatch already run ahead of the pass", g_stat_pass); break; }
-                g_fb_tiled_bar = 0; dispatch(a); break;
+                g_rph_break_gen++; g_fb_tiled_bar = 0; dispatch(a); break;
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4);   // ordered at the next draw pass (barrier_game); inside a pass with shader writes, the pass ends first (swrite_note); in one without, before its next write (prog_swrites)
                 int order = g_enc && (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT));
                 int split = g_enc && g_pass_swrite && (order || (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT));

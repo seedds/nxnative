@@ -155,6 +155,14 @@ check_t_rt_continue_texu: t_rt_continue_texu
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_rt_continue_texu
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_rt_continue_texu
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_TEXU=0 ./t_rt_continue_texu
+t_rp_hoist: $(OBJ_DIR)/t/t_rp_hoist.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_rp_hoist
+check_t_rp_hoist: t_rp_hoist
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RP_HOIST=1 ./t_rp_hoist
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RP_HOIST=1 ./t_rp_hoist
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RP_HOIST=0 ./t_rp_hoist
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RP_HOIST=0 ./t_rp_hoist
 t_rt_sub_depth: $(OBJ_DIR)/t/t_rt_sub_depth.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_rt_sub_depth

@@ -464,6 +464,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Overcooked! 2 – Nintendo Switch 2 Edition](04006FD0080B2001/README.md) | `04006FD0080B2001` | 1.0.19 (Switch 2, Mac opening kitchen verified) | 20.5.14 (Ounce) | Unity 6000.0.46f1 IL2CPP, FMOD | NVN2 | — |
 | [Overcooked! All You Can Eat](0100F28011892000/README.md) | `0100F28011892000` | 1.0.12 | 10.4.1 | Unity 2019.4.11f1 IL2CPP, FMOD | NVN | [60 fps target](0100F28011892000/README.md#frame-rate-and-memory) |
 | [Overcooked! Special Edition](01009B900401E000/README.md) | `01009B900401E000` | 1.1.1 | 1.6.0 | Unity 5.5.0p1 IL2CPP, FMOD | NVN | [60 fps target](01009B900401E000/README.md#frame-rate) |
+| [Owlboy](0100BC2004FF4000/README.md) | `0100BC2004FF4000` | 1.0.5 (Mac opening verified) | 4.5.0 | MonoGame | NVN | — |
 | [Paper Mario: The Origami King](0100A3900C3E2000/README.md) | `0100A3900C3E2000` | 1.0.1 | 8.3.1 | Intelligent Systems' engine on NintendoWare | NVN | [60 fps target](0100A3900C3E2000/README.md#frame-rate) |
 | [Paper Mario: The Thousand-Year Door](0100ECD018EBE000/README.md) | `0100ECD018EBE000` | 1.0.1 | 15.3.2 | Intelligent Systems' engine on NintendoWare | NVN | [60 fps target](0100ECD018EBE000/README.md#frame-rate) |
 | [PARANORMASIGHT: The Mermaid's Curse](0100FA801DB0A000/README.md) | `0100FA801DB0A000` | 1.1.1 | 19.3.13 | Unity 6000.0.46f1 IL2CPP, FMOD | NVN | — |

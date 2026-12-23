@@ -1,0 +1,26 @@
+# Owlboy, Switch update 1.0.5 (v327680), Nintendo SDK 4.5.0.
+title_id	0100BC2004FF4000
+program_id	0100BC2004FF4000
+name	Owlboy
+ipa	Owlboy.ipa
+app_category	public.app-category.games
+
+build	v327680	1.0.5	main=378b1cf2ed0e0dd2162c3a64bd91752e	sdk=d95547528dcd684e2813ec83d338a472
+package	v327680
+shader_versions	v327680
+
+modules	main sdk
+romfs_marker	Content/Sound/Wave Bank.xwb
+zip_store	.csv:.ogg:.raw:.ttf:.xnz:.xwb:.zip:.metallib
+
+# No NPDM system resource. The 3.14 GiB heap fits in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match MonoGame's NVN near plane in offline pipelines.
+depth_mode	zero
+shader_groups	/Content/=content /Resources/=resources
+shader_note	Owlboy shaders

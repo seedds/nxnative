@@ -135,6 +135,20 @@ class MgfxV10Readers(unittest.TestCase):
         self.assertEqual(extra, {})
         self.assertEqual(log.getvalue(), '')
 
+    def test_xnz_length_prefixed_zlib(self):
+        xnb = xnb_effect(mgfx_v8_effect())
+        packed = struct.pack('<I', len(xnb)) + zlib.compress(xnb)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'Effect.XNZ'
+            path.write_bytes(packed)
+            _, shaders, _, extra = ss.scan_file((str(path), path.name))
+            self.assertEqual(set(shaders), {ss.skey(*fz.PS)})
+            self.assertEqual(extra, {})
+            for bad in (packed[:-2], struct.pack('<I', len(xnb) + 1) + packed[4:]):
+                path.write_bytes(bad)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(ss.scan_file((str(path), path.name))[3][0], 'unreadable')
+
     def test_zxnb_skips_sound_effect_reader_and_non_effect_assets(self):
         sfx = b'XNBS\x05\x01' + struct.pack('<I', 0x20000) + b'\x01' + net_str(b'Microsoft.Xna.Framework.Content.SoundEffectReader') + bytes(0x20000)
         tex = b'XNBS\x05\x01' + struct.pack('<I', 0x20000) + b'\x01' + net_str(b'Microsoft.Xna.Framework.Content.Texture2DReader') + bytes(0x20000)

@@ -3968,6 +3968,7 @@ class _Rd:   # a little-endian reader over bytes, with .NET's BinaryReader strin
             if b < 0x80: return s.raw(n)
 
 MGFX = b'MGFX'
+XNB_EXTENSIONS = ('.xnb', '.zxnb', '.xnz')
 def mgfx_effect(d, p, label):
     """A MonoGame effect at d[p:] (Celeste: MonoGame for the Switch, its C# compiled to C++ by Sickhead's BRUTE; 13 in Content/Effects/*.xnb, whose XNB 'S' files are read by EffectReader,
     and SpriteBatch's in main): 'MGFX', u8 version 8, u8 profile, u32 effect key; the constant buffers {name, i16 size, u8 count, {u8 parameter, u16 offset} each}; the shaders {u8 vertex (1) or
@@ -3982,7 +3983,7 @@ def mgfx_effect(d, p, label):
     ver = d[p + 4] if p + 5 <= len(d) else None
     if ver not in (5, 8, 10): return None
     v5, v10 = ver == 5, ver == 10
-    xnb = label.lower().endswith(('.xnb', '.zxnb'))
+    xnb = label.lower().endswith(XNB_EXTENSIONS)
     r = _Rd(d, p + (6 if v5 else 10))
     def count() -> int: return r.i32() if v10 else r.u8()
     try:
@@ -4088,18 +4089,24 @@ def _xnb_has_effect_reader(d):
 def mgfx_shaders(d, label, offsets=None):
     out = []
     for at in ((m.start() for m in re.finditer(MGFX, d)) if offsets is None else offsets): out += mgfx_effect(d, at, label) or []
-    if label.lower().endswith(('.xnb', '.zxnb')) and (_xnb_has_effect_reader(d) or b'.EffectReader' in d[:0x200]) and not out:
+    if label.lower().endswith(XNB_EXTENSIONS) and (_xnb_has_effect_reader(d) or b'.EffectReader' in d[:0x200]) and not out:
         red(f'{label}: an XNB effect without an MGFX version 5, 8 or 10 effect of NVN shaders')
     return out
 
-def zxnb_effect(path, label):
-    """Peek a raw-DEFLATE .zxnb (Tribute Games' ParisEngine: TMNT: Shredder's Revenge has 1,547, only 13 effects):
-    parse the XNB header and type reader table incrementally and return the full decompressed XNB only when a reader entry
-    names .EffectReader (or the XNB itself is LZX/LZ4-compressed), b'' for other raw-DEFLATE .zxnb assets (textures, fonts,
-    SoundEffectReader audio), or None if the file is not raw DEFLATE."""
+def deflated_xnb_effect(path, label):
+    """Raw DEFLATE (.zxnb, TMNT) or a little-endian XNB size and a zlib stream (.xnz, Owlboy).
+    Peek at the reader table and inflate only effects and internally compressed XNBs.
+    Return b'' for other assets and None for an unrelated file with the same extension."""
     limit = max(GZIP_FLOOR, NEST * os.path.getsize(path))
     with open(path, 'rb') as f:
-        dec, head = zlib.decompressobj(-zlib.MAX_WBITS), bytearray()
+        expected = None
+        if path.lower().endswith('.xnz'):
+            prefix = f.read(6)
+            if not _zlib_header(prefix, 4): return None
+            expected = struct.unpack_from('<I', prefix)[0]
+            f.seek(4)
+        dec = zlib.decompressobj(zlib.MAX_WBITS if expected is not None else -zlib.MAX_WBITS)
+        head = bytearray()
         def pull(need):
             while len(head) < need and not dec.eof and len(head) <= limit:
                 want = min(need, limit + 1) - len(head)
@@ -4134,16 +4141,16 @@ def zxnb_effect(path, label):
                         ln, pos = read_varint(pos)
                         if ln is None or not 0 <= ln <= 0x10000: break
                         pull(pos + ln + 4)
-                        if len(head) > limit: red(f'{label}: raw-DEFLATE stream expands beyond its {limit:#x} byte budget')
+                        if len(head) > limit: red(f'{label}: DEFLATE stream expands beyond its {limit:#x} byte budget')
                         if pos + ln > len(head):
-                            if not dec.eof: red(f'{label}: truncated raw-DEFLATE stream')
+                            if not dec.eof: red(f'{label}: truncated DEFLATE stream')
                             break
                         if b'.EffectReader' in head[pos:pos + ln]:
                             is_effect = True
                             break
                         pos += ln + 4
             except zlib.error as e:
-                red(f'{label}: invalid raw-DEFLATE stream ({e})')
+                red(f'{label}: invalid DEFLATE stream ({e})')
         if not is_effect:
             return b''
         out, total = [bytes(head)], len(head)
@@ -4160,9 +4167,11 @@ def zxnb_effect(path, label):
                 part = dec.flush()
                 out.append(part); total += len(part)
         except zlib.error as e:
-            red(f'{label}: invalid raw-DEFLATE stream ({e})')
-        if total > limit: red(f'{label}: raw-DEFLATE stream expands beyond its {limit:#x} byte budget')
-        if not dec.eof: red(f'{label}: truncated raw-DEFLATE stream')
+            red(f'{label}: invalid DEFLATE stream ({e})')
+        if total > limit: red(f'{label}: DEFLATE stream expands beyond its {limit:#x} byte budget')
+        if not dec.eof: red(f'{label}: truncated DEFLATE stream')
+        if expected is not None and total != expected:
+            red(f'{label}: XNZ declares {expected} bytes, decoded {total}')
         return b''.join(out)
 
 def rel_targets(img):
@@ -6455,7 +6464,7 @@ def scan_blob(d, label, out, depth=0, left=None, hits=None):
         if SUMO_NX in d or NVNSH in d: out.extend(sumo_shaders(d, label))
         if CTL_MAGIC in d and NXSH_RE.search(d): out.extend(nxsh_embedded(d, label))
     else:
-        if hits.offsets[MGFX] or (hits.has_mgfx and label.lower().endswith(('.xnb', '.zxnb'))):
+        if hits.offsets[MGFX] or (hits.has_mgfx and label.lower().endswith(XNB_EXTENSIONS)):
             out.extend(mgfx_shaders(d, label, offsets=hits.offsets[MGFX]))
         if hits.offsets[NEEDLE]: out.extend(needle_shaders(d, label, offsets=hits.offsets[NEEDLE]))
         if hits.offsets[SUMO_NX] or hits.offsets[NVNSH]: out.extend(sumo_shaders(d, label, sumo_offsets=hits.offsets[SUMO_NX], nvnsh_offsets=hits.offsets[NVNSH]))
@@ -7584,8 +7593,8 @@ def scan_file_in(args):
                     red(f'{where}: {why}')
                 shaders.append((where, stage, ctl, code))
             return rel, uniq_keys(shaders), set(), {}
-    if ext.lower() == '.zxnb':
-        d = zxnb_effect(path, '/' + rel)
+    if ext.lower() in ('.zxnb', '.xnz'):
+        d = deflated_xnb_effect(path, '/' + rel)
         if d is not None:
             if not d: return rel, {}, set(), {}
             if d[:3] == b'XNB' and d[4] == 5 and d[5] & 0xC0 and len(d) > 14: d = xnb_decompress(d)

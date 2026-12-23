@@ -982,11 +982,18 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### MGFX effects in MonoGame XNB files
 
-- **How it is stored:** the 13 XNB files in `Content/Effects` (XNB platform `S`, uncompressed, read by `EffectReader`) each hold one MGFX effect, and `main` holds SpriteBatch's built-in one; no other file and no GLSLC output. A compressed XNB (MonoGame's LZX flag 0x80 or LZ4 flag 0x40, as in Stardew Valley) is decompressed first (`xnb_decompress`). Tribute Games' ParisEngine wraps XNB assets in raw DEFLATE as `.zxnb` files; `zxnb_effect` peeks the first 0x200 decompressed bytes to skip non-effect assets (including `SoundEffectReader`) and inflates only `.EffectReader` streams.
+- **How it is stored:** the 13 XNB files in `Content/Effects` (XNB platform `S`, uncompressed, read by `EffectReader`) each hold one MGFX effect, and `main` holds SpriteBatch's built-in one; no other file and no GLSLC output. A compressed XNB (MonoGame's LZX flag 0x80 or LZ4 flag 0x40, as in Stardew Valley) is decompressed first (`xnb_decompress`). Tribute Games' ParisEngine wraps XNB assets in raw DEFLATE as `.zxnb` files; `deflated_xnb_effect` reads the type reader table incrementally and inflates the full file for effects and internally compressed XNBs.
 - **Layout:** MGFX version 8 is MonoGame's own layout: `MGFX`, u8 version, u8 profile, u32 effect key, the constant buffers, then each shader as u8 vertex (1) / pixel (0), u32 length, the bytecode (u32 control length, the control section, u32 code length, the code area: GLSLC's output without its header), the samplers, the constant buffer indices and an attribute list (as MonoGame's OpenGL backend writes it), then the parameters and the techniques with their passes (`mgfx_effect`). MGFX version 10 (MonoGame 3.8+) keeps the same header and per-shader layout, widens effect-level counts and indices (constant buffers, parameter bindings, shaders, parameters, annotations, techniques, passes and pass shader indices, with −1 for none) from u8 to i32, and appends a trailing `MGFX` signature.
 - **Reader:** the reader parses every effect to its end, which checks the layout; in `main`, four bytes `MGFX` count only when version 5, 8 or 10 and a control section (or GLSLC output for v5) follow.
 - **Pairing:** a pass names its vertex and pixel shader by index, 255 for none (v5/v8) or −1 for none (v10), and 10 of Celeste's 13 effects have no vertex shader: SpriteBatch binds its own and the effect's pass only replaces the pixel shader. Vertex and pixel shaders therefore combine across effects, and they are paired as single-stage programs.
 - **Found on:** [Celeste](../../dm/games/01002B30028F6000/README.md) (MonoGame for the Switch, its C# compiled to C++ by Sickhead's BRUTE): 26 shaders (20 pixel, 6 vertex), all with Mario's binding layout; every binding decodes. [Stardew Valley](../../dm/games/0100E65002BB8000/README.md) (compressed XNB). [Teenage Mutant Ninja Turtles: Shredder's Revenge](../../dm/games/0100FE701475A000/README.md#shaders) (update 1.0.9): MGFX version 10 in 6 built-in effects in `main` and 13 `.zxnb` effects in `Content/Shaders/`.
+
+### Length-prefixed zlib XNB files
+
+- **Symptom:** The shader split finds the MonoGame sprite shaders in `Resources` but misses the effects in `Content/Effects/*.xnz`.
+- **Cause:** An `.xnz` file stores the XNB byte count as a little-endian u32 followed by a zlib stream. The outer compression hides the MGFX signature.
+- **Fix:** `deflated_xnb_effect` recognizes the zlib header after the size, checks the decoded length for the files it inflates fully and feeds the same XNB and MGFX readers as `.zxnb`.
+- **Found on:** [Owlboy](../../dm/games/0100BC2004FF4000/README.md).
 
 ### MGFX version 5 effects (MonoGame 3.0)
 

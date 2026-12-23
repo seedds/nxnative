@@ -38,6 +38,7 @@ static int consistent(const char *when) {
         const bcp_cell *b = nvn_hm_get(&g_bcp_idx, &k);
         const ua_reg_cell *u = nvn_hm_get(&g_ua_reg, &k);
         if ((b ? (int)b->n : 0) != want || (u ? (int)u->n : 0) != want) { fprintf(stderr, "%s: address %d holds %u / %u, the model %d\n", when, m, b ? b->n : 0, u ? u->n : 0, want); ok = 0; continue; }
+        if (b && (b->nk[bcp_side(16)] != b->n || b->nk[bcp_side(8)] || b->nk[bcp_side(-8)] || b->nk[bcp_side(-16)])) { fprintf(stderr, "%s: address %d miscounts its sides\n", when, m); ok = 0; }
         memset(seen, 0, sizeof seen);
         for (uint32_t i = 0; b && i < b->n; i++) {
             int id_ = b->e[i].id;
@@ -90,6 +91,24 @@ int main(void) { @autoreleasepool {
 
     for (int i = 0; i < NID; i++) move_to(i, -1);
     CHECK(consistent("all removed"), "every ID removed leaves no cell");
+
+    // Pairs are still found among many entries of one side, from either side, and only while both are there
+    {
+        for (int i = 0; i < 500; i++) reg(i, 0, 1);
+        tex_t bc = tex_at(0); bc.serial = 1; bc.d.format = NVN_FORMAT_BPTC_UNORM; bc.d.width = bc.d.height = 256;
+        tex_t other = bc; other.d.format = NVN_FORMAT_RGBA_DXT1;   // 8 bytes a block: no side of a 16-byte pair
+        uint64_t g0 = g_bcp_pair_gen; bcp_idx(600, &other, 1);
+        CHECK(g_bcp_pair_gen == g0 && !g_nbcp_uncomp, "a side of another block size pairs with none");
+        bcp_idx(601, &bc, 1);
+        CHECK(g_bcp_pair_gen == g0 + 1 && g_nbcp_uncomp == 500, "a compressed side added last pairs with every uncompressed one");
+        reg(700, 0, 1);
+        CHECK(g_bcp_pair_gen == g0 + 2 && g_nbcp_uncomp == 501, "an uncompressed side added last finds the compressed one");
+        bcp_idx(601, &other, 1); reg(701, 0, 1);   // registered again in place, as another side
+        CHECK(g_bcp_pair_gen == g0 + 2 && g_nbcp_uncomp == 501, "a side replaced in place pairs no more");
+        bcp_idx(601, &other, 0); bcp_idx(600, &other, 0); reg(700, 0, 0); reg(701, 0, 0);
+        for (int i = 0; i < 500; i++) reg(i, 0, 0);
+        const void *k = g_store[0]; CHECK(!nvn_hm_get(&g_bcp_idx, &k) && !g_nbcp_uncomp, "the pairs' cell empties");
+    }
 
     // KTGL's ring: 20,000 IDs, each registration moving the next ID onto one of 3 textures
     {

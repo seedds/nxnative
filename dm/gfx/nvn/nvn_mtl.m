@@ -36052,7 +36052,8 @@ static void id_pos_set(id_pos_tab *tab, int id_, const void *mem, uint32_t idx) 
 // and a registration made again as its pool's storage goes and comes back. It replaced a walk of every registration for each copy into a candidate, which image stores would have
 // taken after every dispatch writing an 8- or 16-byte image. Under its own leaf lock, so that a lookup needs no g_rmu: tex_mtl_ (a side made, bcp_up_fill) runs under g_rmu as often as not
 typedef struct { int id; tex_t t; } bcp_ent;
-typedef struct { uint32_t n, cap; bcp_ent e[]; } bcp_cell;
+typedef struct { uint32_t n, cap, nk[4]; bcp_ent e[]; } bcp_cell;   // nk: the entries of each side (bcp_side)
+static inline int bcp_side(int k) { return (k < 0 ? 2 : 0) + (k == 16 || k == -16); }   // a nonzero bcp_kind → its count in bcp_cell.nk; the other side of its pairs is bcp_side(-k)
 static nvn_hmap g_bcp_idx = {.klen = sizeof(void *)};
 static id_pos_tab g_bcp_pos;   // under g_bcp_lk
 static os_unfair_lock g_bcp_lk = OS_UNFAIR_LOCK_INIT;
@@ -36083,15 +36084,17 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
         if (!c || i == c->n) {
             if (!c || c->n == c->cap) {
                 uint32_t cap = c ? c->cap * 2 : 2; bcp_cell *nc = realloc_or_die(c, sizeof *nc + cap * sizeof nc->e[0], "the compressed-alias index");
-                if (!c) nc->n = 0;
+                if (!c) { nc->n = 0; memset(nc->nk, 0, sizeof nc->nk); }
                 nc->cap = cap; c = nc; nvn_hm_put(&g_bcp_idx, &k, c);
             }
             i = c->n++;
-        }
-        c->e[i] = (bcp_ent){id_, *t};
+        } else c->nk[bcp_side(bcp_kind(&c->e[i].t))]--;   // registered again where it is, perhaps as the other side
+        c->e[i] = (bcp_ent){id_, *t}; c->nk[bcp_side(kt)]++;
         id_pos_set(&g_bcp_pos, id_, k, i);
+        // A pair takes one entry of each side with the same block bytes (bcp_match), so the walk ends with the last entry of the other side, and a cell without one needs none:
+        // a ring of thousands of IDs over a few uncompressed textures walked its whole cell here at every registration, as the ID lookups did before id_pos
         int paired = 0;
-        for (uint32_t j = 0; j < c->n; j++) if (j != i && bcp_match(t, kt, &c->e[j].t, bcp_kind(&c->e[j].t))) {
+        for (uint32_t j = 0, left = c->nk[bcp_side(-kt)]; left; j++) if (bcp_kind(&c->e[j].t) == -kt && left-- && bcp_match(t, kt, &c->e[j].t, -kt)) {
             paired = 1;
             if (kt > 0) { bcp_uncomp_set(id_, t, 1); break; }
             bcp_uncomp_set(c->e[j].id, &c->e[j].t, 1);
@@ -36100,6 +36103,7 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
     } else if (c && i < c->n) {
         if (kt > 0) bcp_uncomp_set(id_, t, 0);
         id_pos_set(&g_bcp_pos, id_, NULL, 0);
+        c->nk[bcp_side(bcp_kind(&c->e[i].t))]--;
         c->e[i] = c->e[--c->n];
         if (i < c->n) id_pos_set(&g_bcp_pos, c->e[i].id, k, i);   // the last entry moved into the hole
         if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); }

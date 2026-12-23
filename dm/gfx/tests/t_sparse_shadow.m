@@ -16,6 +16,11 @@ uint64_t now_ns(void) { return bp_now(); }
 
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+static uint64_t g_race_commit_fence;
+static void commit_between_active_fence_reads(void) {
+    g_active_fence_between = NULL;
+    g_race_commit_fence = mtl_sub_commit();
+}
 
 static void init_pool(NVNdevice *dev, NVNmemoryPool *p, void *mem, size_t size, int flags) {
     NVNmemoryPoolBuilder b;
@@ -477,6 +482,23 @@ int main(void) {
         CHECK("nvn_shadow_sync waited for in-flight B2B into existing shadow source", vbase[2 * pg] == 0xAB && vbase[3 * pg - 1] == 0xAB);
         CHECK("nvn_shadow_sync synced completed B2B bytes into freshly mapped shadow", vbase[6 * pg] == 0xAB && vbase[7 * pg - 1] == 0xAB);
         CHECK("Sub 1 and Sub 2 completed", mtl_wait(f_b2b, 5000000000ull) && mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        // (3) Commit landing between mtl_active_fence()'s reads during fresh vshadow_map:
+        // Sub 3 encodes B2B into p2_mem (b2b_flush stamps p2_mem while it still holds 0x00), then commits right inside mtl_active_fence().
+        CHECK("unmap in-flight B2B shadows before commit-between-reads test", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)unmap_twin));
+        mtl_drain();
+        dm_guest_write_prepare(p1_mem, pg); memset(p1_mem, 0, pg);
+        dm_guest_write_prepare(p2_mem, pg); memset(p2_mem, 0, pg);
+        mtl_sub_begin();
+        mtl_exec(b2b_cmd);
+        g_race_commit_fence = 0;
+        g_active_fence_between = commit_between_active_fence_reads;
+        CHECK("fresh vshadow_map with commit between mtl_active_fence reads succeeded", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p2));
+        CHECK("commit-between-reads hook fired during vshadow_map", g_active_fence_between == NULL && g_race_commit_fence != 0);
+        mtl_sub_begin();
+        CHECK("nvn_shadow_sync synced completed B2B bytes after commit between mtl_active_fence reads",
+              p2_mem[0] == 0xAB && vbase[6 * pg] == 0xAB && vbase[7 * pg - 1] == 0xAB);
+        CHECK("commit-between-reads submissions completed", mtl_wait(g_race_commit_fence, 5000000000ull) && mtl_wait(mtl_sub_commit(), 5000000000ull));
 
         CHECK("unmap in-flight B2B shadows", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)unmap_twin));
         h_nvnMemoryPoolFinalize(&p_dsrc); h_nvnMemoryPoolFinalize(&p_ddst); h_nvnMemoryPoolFinalize(&p_ksrc);

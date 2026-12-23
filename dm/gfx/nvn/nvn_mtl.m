@@ -281,6 +281,7 @@ static id<MTLSharedEvent> g_ev;
 static _Atomic uint64_t g_fence;                // Highest committed fence value (incremented exclusively by the submit thread)
 static _Atomic uint64_t g_sub_open;             // the open submission's fence, 0 with none open: from mtl_sub_begin until its commit has taken that fence and encoded everything (pool_gone_release)
 static void (*g_pool_gone_between)(void);       // test hook (t_pool_retire): runs between pool_gone_release's two reads; the host never sets it
+static void (*g_active_fence_between)(void);    // test hook (t_sparse_shadow): runs between mtl_active_fence's two reads; the host never sets it
 static int g_cut_copy;                          // a buffer → texture copy was encoded since the last commit: the next pass boundary commits the segment (sub_cut)
 static os_unfair_lock g_mu = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -6058,10 +6059,14 @@ uint64_t mtl_sub_commit(void) {
 static void sub_commit_wait(uint64_t fence) { if (fence && rec_on()) rec_note_wait(&g_sub_cmt, fence); }
 uint64_t mtl_completed_fence(void) { return atomic_load_explicit(&g_done,memory_order_acquire); }
 uint64_t mtl_last_fence(void) { return g_fence; }
+// Same read order as pool_gone_release(): read g_sub_open before g_fence behind a seq_cst fence
+// so a commit (++g_fence then g_sub_open = 0) landing between the two reads cannot return the
+// pre-commit fence while that submission is still in flight.
 uint64_t mtl_active_fence(void) {
-    uint64_t f = atomic_load_explicit(&g_fence, memory_order_acquire);
+    atomic_thread_fence(memory_order_seq_cst);
     uint64_t o = atomic_load_explicit(&g_sub_open, memory_order_acquire);
-    return o > f ? o : f;
+    if (g_active_fence_between) g_active_fence_between();
+    return o ? o : atomic_load_explicit(&g_fence, memory_order_acquire);
 }
 static int cb_write_pending(uint64_t lo, uint64_t len) {
     if (!g_cb || !len) return 0;

@@ -580,8 +580,27 @@ def early_fragment_tests(ctl, code):
     lattice on the Great Sky Island; 1,677 of its 13,646 pixel shaders set it, none writes depth). A shader whose SPH (code, after the 0x30 header) writes depth (word 19 bit 1, OmapDepth)
     is left as it is: tested early, the depth it computes would not be the one tested. NVN2 (Switch 2) keeps the flag at control +0x5b (dmsh_ampere.early_fragment_tests), its
     0x80-byte SPH starting the code as here, with word 19 where Maxwell's has it"""
+    # A shader that can kill pixels (SPH common word 0 bit 15, Ryujinx ShaderHeader.KillsPixels) keeps main0 late; early_killer gives it an early entry for read-only depth
+    return early_flag(ctl, code) and not early_killer(ctl, code)
+
+
+def early_flag(ctl, code):   # the control section's early fragment tests flag, for a pixel shader whose SPH does not write depth (early_fragment_tests)
     flag = dmsh_ampere.early_fragment_tests(ctl) if dmsh_ampere.is_nvn2(ctl) else len(ctl) > 0x718 and ctl[0x718] != 0
-    return flag and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2
+    return bool(flag) and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2
+
+
+def kills_pixels(code):   # SPH common word 0 bit 15 (Ryujinx ShaderHeader.KillsPixels): the shader may discard
+    return len(code) >= 4 and bool(struct.unpack_from('<I', code, 0)[0] >> 15 & 1)
+
+
+def early_killer(ctl, code):
+    """A pixel shader that sets the early fragment tests flag and may discard. Its main0 stays late: with [[early_fragment_tests]] Apple's GPU writes depth and stencil before
+    the shader runs, so a fragment it then discards still blocks what is drawn behind it and keeps stale tile contents (Fallout 4 0400B7A02454A000: the cut-out parts of the hair
+    cards, drawn with depth write and stencil REPLACE, hid the inner hair layer and faces drawn after them, white streaks along every strand). It gets the early entry main0_early
+    marked early_read_only instead (as pool_early_variant's discarding shaders), which the host takes only for a draw that tests depth without writing it, with stencil off and no
+    occlusion count (nvn_mtl.m pso_early_read_only): there a discard changes no depth or stencil, so testing early gives the console's culling and the prepass's exact depth for an
+    EQUAL pass"""
+    return early_flag(ctl, code) and kills_pixels(code) and bool(ps_omap(code))
 
 def ps_omap(code):
     """A pixel shader's output map: SPH word 18 (Maxwell's 0x50-byte SPH and NVN2's 0x80-byte one alike, at the start of the job's code; Ryujinx ShaderHeader OmapTargets),
@@ -664,6 +683,7 @@ def job_for(key, name, rec, w):
         tf = tf_layout(key, rec[ci:]) if stage in ('vs', 'gs') else None
         if tf: extra['tf'] = tf
     if stage == 'ps' and early_fragment_tests(rec[ci:], code): extra['early_fragment_tests'] = True
+    elif stage == 'ps' and early_killer(rec[ci:], code): extra['early_killer'] = True   # main0 late, main0_early for read-only depth (early_killer)
     if stage in ('hs', 'ds') and (tm := dmsh_tess.control_mode(rec[ci:], stage)) is not None: extra['tess_mode'] = tm   # hull / domain tessellation mode (dmsh_tess.py): the translator answers a fixed default
     cp = os.path.join(w, key + '.bin'); open(cp, 'wb').write(code)
     j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), **extra,
@@ -1083,8 +1103,11 @@ def finish(key, w, j, c1):
     if j['stage'] == 'ds' and tess and 'unsupported' not in tess:   # the domain is the last stage before the rasterizer: the two depth-convention entry points (see vs_depth)
         capture = dmsh_geometry.capture(src)   # and its capture entry, for a geometry shader after it (nvn_tess.inc, as a vertex shader's for nvn_geometry.inc)
         src, full = dmsh_entry.vs_depth(src); open(msl, 'w').write(full + capture)
+    if j['stage'] == 'ps' and j.get('early_killer') and dmsh_reflect.fragment_stores(src):   # its own memory writes must not run for hidden fragments: tested early as flagged (early_killer)
+        e = dmsh_side.entry(src, 'main0')
+        if e and not e['attr']: src = src[:e['start']] + '[[early_fragment_tests]] ' + src[e['start']:]; open(msl, 'w').write(src); del j['early_killer']; j['early_fragment_tests'] = True
     fu = dmsh_entry.fs_uint(src) if j['stage'] == 'ps' else None   # the typed-output entry point (see fs_uint); the analysis below uses the source with only main0
-    early = j['stage'] == 'ps' and dmsh_reflect.pool_early_variant(src)
+    early = j['stage'] == 'ps' and (dmsh_reflect.pool_early_variant(src) or (j.get('early_killer') and '[[early_fragment_tests]]' not in src and 'read_only'))
     shared = dmsh_side.shared_body(src) if fu or early else None
     early_src = ''
     if shared and early:

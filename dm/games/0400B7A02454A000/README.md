@@ -26,11 +26,11 @@ Tested on an Apple M6 Mac (macOS 27.3, Xcode 27.3 / Apple metal 32023.928) with 
 ## Found on this game
 
 - [Creation Engine FXP shaders in BSA archives](../../../docs/reference/shaders.md#creation-engine-fxp-shaders-in-bsa-archives): all 2,064 NVN2 shaders (1,767 in `Data/Fallout4 - Shaders.ba2` and 297 in `main`) extract and compile through the shared Creation Engine reader.
+- [Texture copy views honor format overrides](../../../docs/reference/rendering.md#texture-copy-views-honor-format-overrides): face textures composed into `RGBA8` targets and copied into `RGBA8_SRGB` through an `RGBA8` destination view (`dv.set_format = 1`) were double-gamma-encoded when `copy_t2t_enc` ignored view format overrides, washing out faces; honoring `sv`/`dv` format overrides fixes face skin tones with zero `PixelFormatView` upgrades.
+- [Early fragment tests from the control section](../../../docs/reference/shaders.md#early-fragment-tests-from-the-control-section): G-buffer hair pixel shader `638c4ddd089f2096` sets `+0x5b` and discards cut-out hair-card pixels while writing depth and stencil ahead of the inner hair layer and head; keeping colour-writing pixel killers without stores late on `main0` (with `main0_early` for read-only depth) fixes the hair streaks at the character-creation mirror (51 of 2,064 shaders changed).
 
 ## Open
 
-- **Pale / washed-out faces:** face textures composed into `RGBA8` targets and copied (flags 0, equal size) into `RGBA8_SRGB` textures are double-gamma-encoded by the draw copy path; tracked by [PR #4346](https://github.com/seedds/nxnative/pull/4346) ([discussion #3920](https://github.com/seedds/nxnative/discussions/3920)).
-- **Hair streaks at the character-creation mirror:** the G-buffer hair pixel shader (`638c4ddd089f2096`) sets the NVN2 early fragment tests flag (`+0x5b`) and discards cut-out hair-card pixels while writing depth and stencil ahead of the inner hair layer and head; tracked by [PR #4347](https://github.com/seedds/nxnative/pull/4347) ([discussion #3920](https://github.com/seedds/nxnative/discussions/3920)).
 - **Runtime `[RED]` lines (no crash or visible failure in checked scenes):**
   - `nvnDeviceGetInteger item 0x7d` (`main+0xea03e8`, read alongside `0x67`) is an NVN2 runtime GPU query currently returning 0.
   - `texture type mismatch` on `e86d8342b7de3dd5_b` (slot 130 declared `texture2d_ms<float>` using `gl_SampleID`, bound to a 1-sample `NVN_TEXTURE_TARGET_2D` `Depth32Float_Stencil8` texture once per frame).

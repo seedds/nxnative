@@ -163,6 +163,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Chicory: A Colorful Tale](0100DEC01622A000/README.md) | `0100DEC01622A000` | 1.0.4 (Mac opening verified) | 13.3.0 | GameMaker, NintendoSDK_movie | OpenGL ES | — |
 | [Child of Light Ultimate Edition + Valiant Hearts: The Great War](01006C70146A2000/README.md) | `01006C70146A2000` | 1.0 (both openings verified on Mac) | 10.4.1 / 5.4.0 | Unity selector, UbiArt Framework | NVN | — |
 | [CHRONO CROSS: THE RADICAL DREAMERS EDITION](0100AC20128AC000/README.md) | `0100AC20128AC000` | 1.0.3 (Mac) | 13.3.0 | Collection launcher, Chrono Cross remaster, Radical Dreamers | NVN | — |
+| [Cities: Skylines - Nintendo Switch Edition](0100D8800B87C000/README.md) | `0100D8800B87C000` | 1.0.3.37670 (Mac opening verified) | 4.5.0 | Unity 2017.4.2f2 IL2CPP, FMOD | NVN | — |
 | [Clubhouse Games: 51 Worldwide Classics](010047700D540000/README.md) | `010047700D540000` | 2.0.1 | 20.5.3 | NintendoWare Bezel Engine 1.44.0 | NVN | — |
 | [Core Keeper](010070201D1BA000/README.md) | `010070201D1BA000` | 1.3.0.5 | 20.5.21 | Unity 6000.0.59f2 IL2CPP, FMOD | NVN | [60 fps target](010070201D1BA000/README.md#frame-rate) |
 | [Cozy Land](0100777022394000/README.md) | `0100777022394000` | 1.0.0 (base) | 17.5.8 | Unity 2023.2.20f1 IL2CPP | NVN | — |

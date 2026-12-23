@@ -1,0 +1,40 @@
+# Cities: Skylines - Nintendo Switch Edition (Switch, base v0 + update 1.0.3.37670 = v196608)
+# Unity 2017.4.2f2 IL2CPP with FMOD, Nintendo SDK 4.5.0 and NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100D8800B87C000
+program_id	0100D8800B87C000
+
+# ---- App ----
+name	Cities: Skylines - Nintendo Switch Edition
+ipa	CitiesSkylinesNintendoSwitchEdition.ipa
+app_category	public.app-category.simulation-games
+
+# ---- Versions ----
+build	v196608	1.0.3.37670	main=9c010911589c624fb6f70877fee236d1	subsdk0=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# Load order from the imports. subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.resource
+zip_store	.assets:.crp:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. Unity sets a 3.14 GB heap, which fits the 3.25 GB heap region.
+sys_resource	0x0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shader split ----
+# Unity shader objects in Data/ plus the embedded GLSLC outputs that the splitter finds in main.
+shader_groups	/Data/=data
+shader_note	Cities: Skylines - Nintendo Switch Edition shaders
+
+# ---- Graphics ----
+# The game sets near=0 when it initializes NVN. Offline pipeline prebuild uses the same depth convention.
+depth_mode	zero

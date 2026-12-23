@@ -196,6 +196,60 @@ int main(void) { @autoreleasepool {
         CHECK(consistent(), "ghost index agrees with g_ghost after bulk takeovers");
         os_unfair_lock_unlock(&g_smu);
     }
+    {   // Live texture finalization refreshes g_alias_seen: a texture created > ALIAS_IDLE frames before
+        // finalization keeps its ALIAS_IDLE grace window instead of being evicted on the finalize frame.
+        static uint8_t fp_mem[65536];
+        static pool_t fp = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = fp_mem, .size = sizeof fp_mem};
+        tex_t x = tex(91101, NVN_FORMAT_RGBA8, 64), y = tex(91102, NVN_FORMAT_R32F, 64);
+        x.pool = y.pool = &fp; x.mem = y.mem = fp_mem;
+        mtl_tex_init(&x); mtl_tex_init(&y);
+        id<MTLTexture> tx = tex_mtl(&x);
+        CHECK(tx && shared(tx) && held(tx), "long-lived texture enters sharing table");
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE + 4); next_submission();
+        mtl_tex_release(&x);   // finalized after ALIAS_IDLE + 4 frames: must refresh g_alias_seen
+        CHECK(!held(tx) && shared(tx), "finalized long-lived texture drops live hold and stays shared");
+        id<MTLTexture> ty = tex_mtl(&y);
+        CHECK(ty && shared(tx), "immediate overlapping takeover after finalize spares freshly finalized texture");
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); next_submission();
+        tex_t z = tex(91103, NVN_FORMAT_RG16F, 64); z.pool = &fp; z.mem = fp_mem; mtl_tex_init(&z);
+        id<MTLTexture> tz = tex_mtl(&z);
+        CHECK(tz && !shared(tx), "after ALIAS_IDLE more frames the finalized texture is reclaimed");
+        mtl_tex_release(&y); mtl_tex_release(&z);
+        mtl_alias_drop_pool(&fp);
+    }
+    {   // Same-MTLHeap siblings (NvImageHeap resolution families) do not evict each other on publish.
+        static pool_t hp = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.size = 1 << 20;
+        id<MTLHeap> heap = [g_dev newHeapWithDescriptor:hd];
+        CHECK(heap != nil, "placement heap allocates for same-heap sibling check");
+        if (heap) {
+            res_add(heap);
+            MTLTextureDescriptor *d1 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+            MTLTextureDescriptor *d2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+            d1.storageMode = d2.storageMode = MTLStorageModePrivate;
+            d1.usage = d2.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            id<MTLTexture> t1 = [heap newTextureWithDescriptor:d1 offset:0], t2 = [heap newTextureWithDescriptor:d2 offset:0];
+            CHECK(t1 && t2 && t1.heap == heap && t2.heap == heap, "two family textures share one MTLHeap");
+            if (t1 && t2) {
+                res_add(t1); res_add(t2);
+                alias_key k1 = akey(&hp, 0, NVN_FORMAT_RGBA8, 64), k2 = akey(&hp, 0, NVN_FORMAT_RGBA8, 32), k3 = akey(&hp, 0, NVN_FORMAT_R32F, 64);
+                os_unfair_lock_lock(&g_smu); idle_put(&k1, t1); os_unfair_lock_unlock(&g_smu);
+                id<MTLTexture> got = own_alias_publish_retired(&k2, t2);
+                CHECK(got == t2 && shared(t1) && shared(t2), "publishing a sibling on the same MTLHeap spares idle same-heap sibling");
+                MTLTextureDescriptor *d3 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:64 height:64 mipmapped:NO];
+                d3.storageMode = MTLStorageModePrivate; d3.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+                id<MTLTexture> t3 = [g_dev newTextureWithDescriptor:d3];
+                if (t3) {
+                    res_add(t3);
+                    atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); next_submission();
+                    id<MTLTexture> got3 = own_alias_publish_retired(&k3, t3);
+                    CHECK(got3 == t3 && !shared(t1) && !shared(t2) && shared(t3), "an unrelated allocation still evicts idle family siblings");
+                }
+            }
+            mtl_alias_drop_pool(&hp);
+            res_remove(heap);
+        }
+    }
     mtl_tex_release(&b); mtl_tex_release(&c);
     next_submission(); defer_drain();
     printf("t_alias_takeover: %d checks, %d failed\n", checks, failed); return failed != 0;

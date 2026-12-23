@@ -1477,6 +1477,14 @@ t_yaz0_asan: t_yaz0.c ../tools/yaz0.c
 yaz0-asan: t_yaz0_asan
 	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./t_yaz0_asan
 
+# Rotating scratch render-target recycling & small_working_set (8 GB / iOS) memory-cap regression test
+t_rt_churn_memcap: $(OBJ_DIR)/t/t_rt_churn_memcap.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_rt_churn_memcap
+check_t_rt_churn_memcap: t_rt_churn_memcap
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_rt_churn_memcap
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_rt_churn_memcap
+
 .PHONY: clean
 clean:
 	rm -rf build

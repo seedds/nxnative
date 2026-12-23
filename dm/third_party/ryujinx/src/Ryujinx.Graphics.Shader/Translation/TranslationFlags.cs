@@ -33,5 +33,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         // Offline Metal: fold FMNMX signed-zero tie-breaks (under reduced precision), provably-redundant FTZ guards against normal non-zero constants,
         // and clean FP32 Clamp(x, 0, 1) without NoContraction (DMSH_FMNMX_FTZ=0 kill switch)
         FmnmxFtz = 1 << 9,
+        // Offline Metal: prune dead-Phi SCCs, unobserved loop-header Phis, and complementary diamond Phi slots on real SSA CFG (DMSH_LOOP_PHI_PRUNE=0 kill switch)
+        LoopPhiPrune = 1 << 10,
     }
 }

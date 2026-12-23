@@ -193,7 +193,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return false;
         }
 
-        private static bool Dominates(BasicBlock candidate, BasicBlock block)
+        internal static bool Dominates(BasicBlock candidate, BasicBlock block)
         {
             return candidate != null && (candidate == block || StrictlyDominates(candidate, block));
         }

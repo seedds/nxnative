@@ -1272,6 +1272,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         private static OperationResult GenerateShuffleDown(CodeGenContext context, AstOperation operation)
         {
+            context.AddCapability(Capability.GroupNonUniformShuffleRelative);
+
             SpvInstruction value = context.GetFP32(operation.GetSource(0));
             SpvInstruction index = context.GetU32(operation.GetSource(1));
 
@@ -1282,6 +1284,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         private static OperationResult GenerateShuffleUp(CodeGenContext context, AstOperation operation)
         {
+            context.AddCapability(Capability.GroupNonUniformShuffleRelative);
+
             SpvInstruction value = context.GetFP32(operation.GetSource(0));
             SpvInstruction index = context.GetU32(operation.GetSource(1));
 

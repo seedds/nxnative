@@ -130,27 +130,36 @@ class QuadShuffleLowering(unittest.TestCase):
                     self.assertNotIn('ShuffleXor(', msl)
                     self.assertNotIn('simd_lane_id', msl)
 
-    def test_refused_cases_keep_helper(self):
+    def test_refused_cases_skip_quad_ops(self):
         cases = [
-            ('idx_b4',        'cs', cs_program([shfl_sm86(0, b=4, c=0x1c03)]), None),
-            ('idx_var_b',     'cs', cs_program([shfl_sm86(0, b=1, c=0x1c03, b_imm=False)]), None),
-            ('bfly_b0',       'cs', cs_program([shfl_sm86(3, b=0, c=0x1c03)]), None),
-            ('bfly_b4',       'cs', cs_program([shfl_sm86(3, b=4, c=0x1c03)]), None),
-            ('full_warp_c',   'cs', cs_program([shfl_sm86(3, b=1, c=0x001f)]), None),
-            ('segmask_0c',    'cs', cs_program([shfl_sm86(3, b=1, c=0x0c03)]), None),
-            ('segmask_18',    'cs', cs_program([shfl_sm86(3, b=1, c=0x1807)]), None),
-            ('clamp_01',      'cs', cs_program([shfl_sm86(3, b=1, c=0x1c01)]), None),
-            ('up_mode',       'cs', cs_program([shfl_sm86(1, b=1, c=0x1c03)]), None),
-            ('down_mode',     'cs', cs_program([shfl_sm86(2, b=1, c=0x1c03)]), None),
-            ('vertex_stage',  'vs', vs_program([shfl_sm86(3, b=1, c=0x1c03)]), None),
-            ('mesh_stage',    'cs', cs_program([shfl_sm86(3, b=1, c=0x1c03)]), {'stage_memory': [0, 0, 0, 0]}),
+            ('idx_b4',        'cs', cs_program([shfl_sm86(0, b=4, c=0x1c03)]), None, 'helper'),
+            ('idx_var_b',     'cs', cs_program([shfl_sm86(0, b=1, c=0x1c03, b_imm=False)]), None, 'helper'),
+            ('bfly_b0',       'cs', cs_program([shfl_sm86(3, b=0, c=0x1c03)]), None, 'copy'),
+            ('bfly_b4',       'cs', cs_program([shfl_sm86(3, b=4, c=0x1c03)]), None, 'helper'),
+            ('full_warp_c',   'cs', cs_program([shfl_sm86(3, b=1, c=0x001f)]), None, 'xor'),
+            ('segmask_0c',    'cs', cs_program([shfl_sm86(3, b=1, c=0x0c03)]), None, 'helper'),
+            ('segmask_18',    'cs', cs_program([shfl_sm86(3, b=1, c=0x1807)]), None, 'xor'),
+            ('clamp_01',      'cs', cs_program([shfl_sm86(3, b=1, c=0x1c01)]), None, 'helper'),
+            ('up_mode',       'cs', cs_program([shfl_sm86(1, b=1, c=0x1c03)]), None, 'helper'),
+            ('down_mode',     'cs', cs_program([shfl_sm86(2, b=1, c=0x1c03)]), None, 'helper'),
+            ('vertex_stage',  'vs', vs_program([shfl_sm86(3, b=1, c=0x1c03)]), None, 'xor'),
+            ('mesh_stage',    'cs', cs_program([shfl_sm86(3, b=1, c=0x1c03)]), {'stage_memory': [0, 0, 0, 0]}, 'xor'),
         ]
-        for name, stage, code, extra in cases:
+        for name, stage, code, extra, expected in cases:
             with self.subTest(case=name):
                 msl = self.translate(code, stage=stage, extra_job=extra)
                 self.assertNotIn('quad_broadcast', msl)
                 self.assertNotIn('quad_shuffle_xor', msl)
-                self.assertIn('spvSubgroupShuffle', msl)
+                helpers = re.findall(r'static inline __attribute__\(\(always_inline\)\)\nint (_\d+)\(', msl)
+                if expected == 'helper':
+                    self.assertIn('spvSubgroupShuffle(', msl)
+                    self.assertEqual(len(helpers), 1)
+                elif expected == 'xor':
+                    self.assertIn('spvSubgroupShuffleXor(', msl)
+                    self.assertEqual(len(helpers), 0)
+                else:
+                    self.assertNotIn('spvSubgroupShuffle', msl)
+                    self.assertEqual(len(helpers), 0)
 
     def test_mixed_shader_emits_quad_and_helper_once(self):
         code = b''.join([

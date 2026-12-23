@@ -1,0 +1,48 @@
+# Tinykin (Switch, base v65536 + update 1.1.1 = v262144)
+# Unity 2020.3.35f1 IL2CPP with Wwise and FMOD, Nintendo SDK 14.3.0 and NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A73016576000
+program_id	0100A73016576000
+
+# ---- App ----
+name	Tinykin
+ipa	Tinykin.ipa
+app_category	public.app-category.adventure-games
+
+# ---- Versions ----
+build	v262144	1.1.1	main=4e2aa28721aff2c1601b334cae0a96f7	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# Load order from the imports. subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Audio/GeneratedSoundBanks/Switch/BubbleGGJ_Soundbank.bnk
+zip_store	.assets:.bnk:.bundle:.dat:.ress:.wem:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory).
+# Without stdalloc_cap, StandardAllocator::Initialize (main+0x3d29c0) reserves 3.14 GiB,
+# pushing the boot check to alias +4.25 GiB of unentitled iOS's 4.375 GiB layout before loading a 3D level.
+# Capping StandardAllocator to 1 GiB keeps the hardware app pool while leaving 1.37 GiB of alias headroom in Transidor Crossing.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0x40000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Tinykin shaders
+
+# ---- Graphics ----
+# The game sets NVN near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero
+
+# ---- Frame rate ----
+# Native Switch present interval is 2 (30 fps). The Unity internal-call matcher finds
+# Application.targetFrameRate and QualitySettings.vSyncCount (2 -> 1) for 60 fps at 1.0x game speed.
+fps_target	60

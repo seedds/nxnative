@@ -1907,10 +1907,15 @@ static void depth_rect_case(NvProg *pr) {
 static void read_only_depth_case(void) {
     NvShader *fs = [NvShader new];
     fs->early_read_only = 1;
+    const tex_t *saved_attachment = R.rt.depth;
+    tex_t depth = {0};
     __typeof__(S.ds) saved_depth = S.ds;
     int saved_counting = g_vis_counting, saved_need = g_vis_need;
     S.ds.dt = 1; S.ds.dw = 0; S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.st = 0;
     g_vis_counting = 0; g_vis_need = 1;
+    R.rt.depth = NULL;
+    CHECK(!pso_early_read_only(fs), "no early rejection without a bound depth target");
+    R.rt.depth = &depth;
     CHECK(pso_early_read_only(fs), "discard can test read-only depth early");
     S.ds.dw = 1;
     CHECK(!pso_early_read_only(fs), "discard must precede depth writes");
@@ -1922,6 +1927,7 @@ static void read_only_depth_case(void) {
     CHECK(!pso_early_read_only(fs), "occlusion reports must exclude discarded fragments");
     g_vis_need = 0;
     CHECK(pso_early_read_only(fs), "an unobserved occlusion query permits early rejection");
+    R.rt.depth = saved_attachment;
     S.ds = saved_depth;
     g_vis_counting = saved_counting;
     g_vis_need = saved_need;
@@ -1932,6 +1938,9 @@ static void probe_split_depth_case(id<MTLLibrary> lib) {
     __typeof__(S.ms) saved_ms = S.ms;
     __typeof__(S.color) saved_color = S.color;
     __typeof__(g_pass) saved_pass = g_pass;
+    const tex_t *saved_attachment = R.rt.depth;
+    tex_t depth = {0};
+    R.rt.depth = &depth;
     g_pass.hd = 1; g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm;
     S.ds.dt = 1; S.ds.dw = 1; S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.st = 0;
     S.ms.a2c = 0; S.color.alpha_func = NVN_ALPHA_FUNC_ALWAYS; S.color.logic_op = NVN_LOGIC_OP_COPY; S.color.blend_en = 0;
@@ -1958,10 +1967,15 @@ static void probe_split_depth_case(id<MTLLibrary> lib) {
     CHECK(!pm_depth_late(pr, pso_early_read_only(fs)), "read-only EQUAL draw with early_fn active does not split");
     S.ds.st = 1;
     CHECK(pm_depth_late(pr, pso_early_read_only(fs)), "read-only EQUAL draw blocked from early_fn by stencil splits");
+    // The Metal pass can retain depth after the game unbinds it.
+    R.rt.depth = NULL;
+    CHECK(!pm_depth_late(pr, 0), "a retained pass attachment alone does not split the probe");
+    R.rt.depth = &depth;
     S.ds.df = NVN_DEPTH_FUNC_ALWAYS;
     CHECK(!pm_depth_late(pr, pso_early_read_only(fs)), "read-only ALWAYS depth draw does not split");
     S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.dw = 1; g_pass.hd = 0;
     CHECK(!pm_depth_late(pr, 0), "depthless render pass does not split");
+    R.rt.depth = saved_attachment;
     S.ds = saved_ds; S.ms = saved_ms; S.color = saved_color; g_pass = saved_pass;
 }
 int main(int argc, char **argv) { @autoreleasepool {

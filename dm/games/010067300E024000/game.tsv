@@ -1,0 +1,35 @@
+# Super Mega Baseball 3 1.8.0, Metalhead Software (PhyreEngine, Wwise), SDK 9.3.0, NVN.
+
+# ---- Identity ----
+title_id	010067300E024000
+program_id	010067300E024000
+
+# ---- App ----
+name	Super Mega Baseball 3
+ipa	SuperMegaBaseball3.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v524288	1.8.0	main=a091ccad880b30c5c69676e5969104e7	sdk=230994acc1eb0f13878dd155361beff3
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	bigfly/media/audio/wwise/Music.bnk
+zip_store	.bnk:.mt:.sqlite:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory) and main never sets a conventional heap.
+# Exhibition stadium gameplay reaches alias +4.50 GiB (2.55 GiB actively mapped within the 3.21 GiB application pool).
+# Reserve 6 GiB of alias space plus the standard 640 MiB partition (needs extended VA / increased memory limit on iOS).
+mem_reserve	0x1A8000000
+mem_alias	0x180000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/bigfly/=bigfly /metaltech/=metaltech
+shader_note	Super Mega Baseball 3 shaders

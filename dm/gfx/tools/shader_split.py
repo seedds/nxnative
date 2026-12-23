@@ -4320,6 +4320,83 @@ def length_prefixed_code(d):
     c = k + kn
     return kn >= 0x80 and cn >= 0x760 and c + cn <= len(d) and d[c:c + 4] == CTL_MAGIC and struct.unpack_from('<I', d, c + 0x704)[0] == kn
 
+PHYRE_STAGE_CLS = {
+    'PShaderVertexProgram': 'vs',
+    'PShaderFragmentProgram': 'ps',
+    'PShaderGeometryProgram': 'gs',
+    'PShaderHullProgram': 'hs',
+    'PShaderDomainProgram': 'ds',
+    'PShaderComputeProgram': 'cs',
+}
+
+
+def phyre_cluster_shaders(d, label):
+    """PhyreEngine NVN RYHP clusters (Metalhead's Super Mega Baseball 3 .mt archives): concatenated RYHP (' NVN') clusters whose PShader*Program instance lists store each
+    stage's control blob (u32 size at +0, 16-byte aligned) followed by its code area (u32 size at +5; headerless for compute)."""
+    out, pos, n = [], 0, len(d)
+    while True:
+        base = d.find(b'RYHP', pos)
+        if base < 0 or base + 0x5c > n:
+            break
+        _, hdr_sz, ns_sz, plat, ilist_cnt = struct.unpack_from('<5I', d, base)
+        if plat != 0x4e564e20 or hdr_sz < 0x5c or base + hdr_sz + ns_sz > n:
+            pos = base + 4
+            continue
+        ns_off = base + hdr_sz
+        if ns_sz < 32:
+            pos = base + 4
+            continue
+        ns_magic, _, n_types, n_classes, n_members, str_sz, _, _ = struct.unpack_from('<8I', d, ns_off)
+        if ns_magic != 0x01020304:
+            pos = base + 4
+            continue
+        cls_off = ns_off + 32 + n_types * 4
+        str_off = cls_off + n_classes * 36 + n_members * 24
+        ilist_off = ns_off + ns_sz
+        if str_off + str_sz > ilist_off or ilist_off + ilist_cnt * 36 > n:
+            pos = base + 4
+            continue
+        cur = ilist_off + ilist_cnt * 36
+        for i in range(ilist_cnt):
+            cid, cnt, tot_sz, obj_sz, arr_sz = struct.unpack_from('<5I', d, ilist_off + i * 36)
+            if cur + tot_sz > n:
+                break
+            if 1 <= cid <= n_classes and cnt > 0 and obj_sz <= tot_sz and arr_sz >= 0x760:
+                _, cf1, cf2 = struct.unpack_from('<3I', d, cls_off + (cid - 1) * 36)
+                if cf2 < str_sz and (name_end := d.find(b'\0', str_off + cf2, str_off + str_sz)) >= 0:
+                    cname = d[str_off + cf2:name_end].decode('ascii', 'replace')
+                    st = PHYRE_STAGE_CLS.get(cname)
+                    if st and d[cur + obj_sz:cur + obj_sz + 4] == CTL_MAGIC:
+                        obj_stride = cf1 & 0x0fffffff
+                        if obj_stride < 9 or cnt * obj_stride > obj_sz:
+                            red(f'{label}: {cname} stride {obj_stride} does not fit {obj_sz} bytes for {cnt} instances')
+                        apos = cur + obj_sz
+                        for j in range(cnt):
+                            o = cur + j * obj_stride
+                            ctl_blob_sz, = struct.unpack_from('<I', d, o)
+                            code_sz, = struct.unpack_from('<I', d, o + 5)
+                            ctl_aligned = (ctl_blob_sz + 15) & ~15
+                            code_aligned = (code_sz + 15) & ~15
+                            where = f'{label} {cname}[{j}]'
+                            if ctl_blob_sz < 0x760 or code_sz < 8 or apos + ctl_aligned + code_sz > cur + tot_sz:
+                                red(f'{where}: shader spans ({ctl_blob_sz:#x}, {code_sz:#x}) exceed instance array')
+                            ctl_raw = d[apos:apos + ctl_blob_sz]
+                            code = d[apos + ctl_aligned:apos + ctl_aligned + code_sz]
+                            if ctl_raw[:4] != CTL_MAGIC:
+                                red(f'{where}: missing NVN control magic at {apos:#x}')
+                            cn, = struct.unpack_from('<I', ctl_raw, 0x20)
+                            if cn < 0x760 or cn > ctl_blob_sz:
+                                red(f'{where}: control length {cn:#x} exceeds blob {ctl_blob_sz:#x}')
+                            ctl = ctl_raw[:cn]
+                            if why := check(where, st, ctl, code):
+                                red(f'{where}: {why}')
+                            out.append((f'{label}#PHYRE@{apos:#x}', st, ctl, code))
+                            apos += ctl_aligned + code_aligned
+            cur += tot_sz
+        pos = max(base + 4, cur)
+    return out
+
+
 def phyre_shaders(d, label):
     """Phyre's NVN code immediately precedes its control section, unaligned in RYHP effects; loose blobs also prefix their two lengths (FFX/X-2). Unravel TWO also has headerless compute code."""
     out = []
@@ -6442,6 +6519,8 @@ def scan_blob(d, label, out, depth=0, left=None, hits=None):
     if (shaders := viper_shader(d, label)) is not None: out.extend(shaders); return   # Star Fox's shader binaries
     if shaders := octane_shader(d, label): out.extend(shaders); return   # Avalanche Octane's shader binaries
     if shaders := nvn_loose(d, label): out.extend(shaders); return
+    if d[:4] == b'RYHP':
+        if shaders := phyre_cluster_shaders(d, label): out.extend(shaders); return
     if d[:4] == b'RYHP' or d[8:12] == GFX_MAGIC or length_prefixed_code(d):
         if shaders := phyre_shaders(d, label): out.extend(shaders); return
         if d[:4] == b'RYHP' and GLSLC_MAGIC in d:
@@ -7719,6 +7798,9 @@ def scan_file_in(args):
     if len(args) > 2 and args[2][0] == BNS_DAT:
         bns_dat_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == METALTECH_MT:
+        found = metaltech_mt_shaders(args[2][1], '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == NLG_DICT:
         nlg_shaders(path, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -8660,6 +8742,79 @@ def bns_dat_jobs(files, mains, parts=32):
     return jobs, set(matched)
 
 
+METALTECH_MT = b'MT_IDX'
+
+
+def metaltech_mt_index(data):
+    """Parse a Metalhead .mt.index file: back-to-back u8 length + ASCII .mt chunk filename."""
+    pos, n, names = 0, len(data), []
+    if not n:
+        return None
+    while pos < n:
+        ln = data[pos]
+        pos += 1
+        if not ln or pos + ln > n:
+            return None
+        try:
+            name = data[pos:pos + ln].decode('ascii')
+        except UnicodeDecodeError:
+            return None
+        if '/' in name or '\\' in name or not name.endswith('.mt'):
+            return None
+        names.append(name)
+        pos += ln
+    return names
+
+
+def metaltech_mt_shaders(parts, label):
+    """Join a Metalhead .mt.index's raw-deflate chunks (or a standalone .mt) and extract PhyreEngine NVN shaders."""
+    chunks = []
+    for part in parts:
+        with open(part, 'rb') as f:
+            chunks.append(f.read())
+    raw = b''.join(chunks)
+    if not raw:
+        return []
+    if raw[:4] == b'RYHP':
+        data = raw
+    else:
+        try:
+            data = zlib.decompress(raw, -15)
+        except zlib.error as e:
+            red(f'{label}: raw deflate failed: {e}')
+    return phyre_cluster_shaders(data, label)
+
+
+def metaltech_mt_jobs(files):
+    """Metalhead PhyreEngine .mt / .mt.index archives (Super Mega Baseball 3): join chunked raw-deflate .mt streams listed by each .mt.index and decode standalone .mt files."""
+    jobs, claimed = [], set()
+    by_path = dict(files)
+    for p, rel in files:
+        if not rel.endswith('.mt.index'):
+            continue
+        with open(p, 'rb') as f:
+            names = metaltech_mt_index(f.read())
+        if not names:
+            continue
+        base_dir = os.path.dirname(p)
+        parts = []
+        for nm in names:
+            cp = os.path.join(base_dir, nm)
+            if cp not in by_path:
+                red(f'{rel}: index lists missing chunk {nm}')
+            parts.append(cp)
+            claimed.add(cp)
+        claimed.add(p)
+        jobs.append((p, rel, (METALTECH_MT, tuple(parts))))
+    if jobs:
+        for p, rel in files:
+            if rel.endswith('.mt') and p not in claimed:
+                claimed.add(p)
+                if os.path.getsize(p) > 0:
+                    jobs.append((p, rel, (METALTECH_MT, (p,))))
+    return jobs, claimed
+
+
 def plan_jobs(files, heads, romfs_v, main_v):
     import idcl, kpka
     liquid = [(p, r, (LIQUID_ARC, n)) for p, r in files if heads[p][:3] == LIQUID_ARC and (n := liquid_index(p)) is not None]
@@ -8704,8 +8859,9 @@ def plan_jobs(files, heads, romfs_v, main_v):
     sp_jobs, spkhs = shift_pkh_jobs(files, heads)   # Shift / Marvelous .pkh / .pk archives (GOD EATER 3)
     ba_jobs, ba_paths = bigant_blobset_jobs(files, heads)   # Big Ant Studios data-0.blobset.nx (Cricket 24): schedules shaders.blob and skips hashed non-shader assets
     bn_jobs, bn_paths = bns_dat_jobs(files, main_v)   # Bandai Namco sector-aligned .DAT archives (GO VACATION: DISC.DAT, RIZ/RIZ.DAT, SHD/SHD.DAT)
-    big += bn_jobs + ba_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in bn_paths and p not in ba_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas and p not in spkhs]
+    mt_jobs, mt_paths = metaltech_mt_jobs(files)   # Metalhead PhyreEngine .mt / .mt.index raw-deflate archives (Super Mega Baseball 3)
+    big += bn_jobs + ba_jobs + mt_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in bn_paths and p not in ba_paths and p not in mt_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas and p not in spkhs]
     return big, files
 
 

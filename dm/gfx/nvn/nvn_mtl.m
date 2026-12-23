@@ -14953,8 +14953,8 @@ static void big_promote(const void *mem, const char *why) { @autoreleasepool {
     }
     os_unfair_lock_unlock(&g_mu);
 } }
-static void big_prepare_addr(uint64_t addr, const char *why) {
-    if (!addr || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
+static const void *big_chunk_mem_for_addr(uint64_t addr) {
+    if (!addr || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return NULL;
     const void *mem = NULL;
     os_unfair_lock_lock(&g_mu);
     int k = big_of(addr);
@@ -14963,6 +14963,10 @@ static void big_prepare_addr(uint64_t addr, const char *why) {
         if (!big_bbuf_bound(addr, g_big[k].lo, g_big[k].hi, &blo, &bhi)) mem = g_big[k].mem;
     }
     os_unfair_lock_unlock(&g_mu);
+    return mem;
+}
+static void big_prepare_addr(uint64_t addr, const char *why) {
+    const void *mem = big_chunk_mem_for_addr(addr);
     if (mem) big_promote(mem, why);
 }
 // On < 6 GiB working sets (8 GB iOS devices), avoid wiring a multi-GB chunked pool whole for DrawElementsIndirect
@@ -14985,6 +14989,15 @@ static int big_ind_should_resolve(uint64_t ibuf) {
     }
     os_unfair_lock_unlock(&g_mu);
     return need;
+}
+static int big_gmem_needs_promote(void) {
+    if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return 0;
+    int hit = 0;
+    os_unfair_lock_lock(&g_mu);
+    for (int k = 0; k < g_nbig && !hit; k++)
+        if (!g_big[k].full && g_big[k].has_chunks && addr_meets(g_big[k].lo, g_big[k].hi)) hit = 1;
+    os_unfair_lock_unlock(&g_mu);
+    return hit;
 }
 static void big_prepare_gmem(void) {
     if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
@@ -30014,6 +30027,31 @@ static void big_prepare_draw(NvProg *pr, const p_draw_idx *di) {
     if (di && di->ind) big_prepare_addr(di->ibuf, "indirect index buffer");
     if (!pr) return;
     for (int st = 0; st < 5; st++) if (pr->sh[st]) big_prepare_shader(pr->sh[st], st);
+}
+static int big_prog_needs_promote(NvProg *pr) {
+    if (!pr || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return 0;
+    for (int st = 0; st < 5; st++) {
+        NvShader *sh = pr->sh[st];
+        if (!sh) continue;
+        sh_lists(sh);
+        if (!sh->has_unk_buf) continue;
+        for (int i = 0; i < sh->buf_n; i++) {
+            const nvn_rbind *b = &sh->rf.b[sh->buf_idx[i]];
+            if (b->kind == NVN_RB_SBUFP) {
+                if (b->reg < 16 && S.ssbo[st][b->reg].addr && !S.ssbo[st][b->reg].size && big_chunk_mem_for_addr(S.ssbo[st][b->reg].addr)) return 1;
+            } else if (b->kind == NVN_RB_SBUFU) {
+                uint64_t addr = 0; ubo_read(st, b->reg, b->off, 8, &addr);
+                if (big_chunk_mem_for_addr(ucb_handle_addr(addr))) return 1;
+            } else if (b->kind == NVN_RB_SBUFQ) {
+                uint64_t addr = 0; const uint8_t *pb = S.push[0];
+                if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
+                if (big_chunk_mem_for_addr(ucb_handle_addr(addr))) return 1;
+            } else if (b->kind == NVN_RB_GMEM) {
+                if (big_gmem_needs_promote()) return 1;
+            }
+        }
+    }
+    return 0;
 }
 // The texture slots (bit per slot 0-255) whose attachment this draw reads from the tile; 0 = none (then g_fb_tfn and the rest are not this draw's)
 // The game's last fragment-ordering barrier in this target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES: by NVN's contract, later fragments

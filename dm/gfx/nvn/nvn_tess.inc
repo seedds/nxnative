@@ -379,9 +379,15 @@ static int tess_prep_hoist(NvProg *pr, const p_draw *dw, const p_draw_idx *di, c
         free(cpi); return 0;
     }
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = (int32_t)ni, .base_instance = (int32_t)binst};
-    // Avoid hoisting draws that need per-draw g_vbuf_need zero-padding (which shares global g_vbuf_need state across draws).
+    // Avoid hoisting draws that need per-draw g_vbuf_need zero-padding (which shares global g_vbuf_need state across draws)
+    // or would promote a chunked large pool (which drains g_cb and invalidates already-allocated run scratch).
     if (vbuf_need(&vs->rf, &range, NULL), g_vbuf_need_mask) { free(cpi); return 0; }
+    if (allocate && __builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0) && big_prog_needs_promote(pr)) { free(cpi); return 0; }
     if (!allocate) { free(cpi); return 1; }
+    // Sync lazy uncompressed texture aliases and deferred RT storage mirrors for every draw in the run before Phase 1
+    // captures vertices and Phase 2 dispatches hulls (also covers draw 0 after lc_land/rp_flush/rp_end/ubd_land).
+    ua_prepare_prog(pr, 0x1f);
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
     vbuf_prepare(&vs->rf, &range, NULL);
     id<MTLBuffer> b_cap, b_idx, b_par, b_ka;
     size_t o_cap = arena_alloc(512, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
@@ -561,6 +567,8 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     }
     uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     lc_land(); rp_flush(); rp_end(); ubd_land();
+    ua_prepare_prog(pr, 0x1f);
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
     // GPU-side indexed control-point setup: when reading the index buffer on the CPU would force a synchronous GPU drain (mdi_wait),
     // compute [lo, hi] and build the control-point index list on the GPU instead whenever the index buffer and vertex streams bind directly.
     // Unbounded vertex streams (e.g. 32-bit indices with SSBO vertex pulling) clamp to TESS_GPU_BUDGET inside geo_big_take's reusable 64 MiB

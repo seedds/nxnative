@@ -185,6 +185,36 @@ kernel void main0(constant Args& a [[buffer(0)]])
         _, sites = rewrite.compute_loops(nested)
         self.assertEqual(len(sites), 2)
 
+    def test_overflow_and_narrowing_bounds_keep_loop_guard(self):
+        tmpl = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]], uint tid [[thread_position_in_grid]])
+{
+%(setup)s
+    int _13 = 0;
+    do
+    {
+        a.buf[1] += uint(_13);
+        int _14 = _13 + 1;
+        _13 = _14;
+        bool _15 = uint(_14) >= uint(_12);
+        if (_15)
+        {
+            break;
+        }
+    } while (true);
+}
+'''
+        cases = (
+            ('mul_overflow_min', '    int _10 = int(tid) & 65535;\n    int _11 = _10 * 65536;\n    int _12 = min(_11, 64);'),
+            ('short_narrow_min', '    int _10 = int(tid) & 65535;\n    int _11 = int(short(_10));\n    int _12 = min(_11, 64);'),
+            ('uint_to_int_min', '    uint _10 = a.buf[0];\n    int _11 = int(_10);\n    int _12 = min(_11, 64);'),
+            ('max_add_overflow_min', '    int _10 = max(int(tid), 0);\n    int _11 = _10 + 1;\n    int _12 = min(_11, 64);'),
+        )
+        for name, setup in cases:
+            with self.subTest(name):
+                _, sites = rewrite.compute_loops(tmpl % {'setup': setup})
+                self.assertEqual(len(sites), 1)
+
     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1')
     def test_gpu_host_attribution_and_legitimate_budgets(self):
         with tempfile.TemporaryDirectory() as tmp:

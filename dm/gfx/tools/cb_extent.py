@@ -12,7 +12,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from c1_guard import Definitions, Interval, known, memo_answer, memo_map, memo_reflection, outputs, read_bytes, text_of, write_table   # noqa: E402  (memo_map: DMSH_TABLE_MEMO, see c1_guard.py)
+from c1_guard import Definitions, Interval, memo_answer, memo_map, memo_reflection, outputs, read_bytes, text_of, write_table   # noqa: E402  (memo_map: DMSH_TABLE_MEMO, see c1_guard.py)
 import dmsh_abi as abi   # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
 import shader_lib   # noqa: E402
@@ -51,7 +51,7 @@ def extents(source, bindings):
         for index in set(reads):
             if definitions is None: definitions = Definitions(source)
             low, top = Interval(definitions).expression(index)
-            if not known(low, top) or low < 0: high = None; break
+            if low is None or top is None or low < 0: high = None; break
             high = max(high, top)
         if high is None or 16 * (high + 1) >= MAX: continue
         out[b["reg"]] = 16 * (high + 1)

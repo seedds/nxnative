@@ -753,9 +753,9 @@ def _bf2_camera_step(ctx):
     setter = ctx.others['Monolith interval setter']
     if setter is None:
         return
-    interval = ctx.address(setter)  # GOT slot for the live interval
-    assert interval % 8 == 0
     f = ctx.found
+    interval = ctx.address(setter + f['interval_adrp'], setter + f['interval_ldr'])  # GOT slot for the live interval
+    assert interval % 8 == 0
     angular_step = ctx.base + f['step_delta']
     ctx.site(angular_step, f['orig'])  # fmul s9, s9, s0
 
@@ -814,7 +814,13 @@ def _locate_bf2_camera_step(module):
         raise MatchError(f'expected 1 direct caller of BF2 camera orbit, found {len(callers)}')
 
     setter_s = locate_interval_setter(module)
-    return orbit_s, {'step_delta': step_at - orbit_s, 'orig': '2909201e'}, {'Monolith interval setter': setter_s}
+    itv_adrp, itv_ldr = setter_current_got_offsets(module, setter_s)
+    return orbit_s, {
+        'step_delta': step_at - orbit_s,
+        'orig': '2909201e',
+        'interval_adrp': itv_adrp,
+        'interval_ldr': itv_ldr,
+    }, {'Monolith interval setter': setter_s}
 
 
 # The orbit routine has one direct caller in each reviewed build. The camera is BF2 game code,
@@ -826,7 +832,7 @@ bf2_camera_step = {
     'others': ('Monolith interval setter',),
     'stub': _bf2_camera_step,
     'fps_required': True,
-    'reviewed': [{'step_delta': 0x8b4, 'orig': '2909201e'}],
+    'reviewed': [{'step_delta': 0x8b4, 'orig': '2909201e', 'interval_adrp': 0, 'interval_ldr': 4}],
 }
 bf2_camera_binding = [
     {'what': 'player camera angular step follows the native interval', 'now': 'game', 'goal': 'game',

@@ -37,6 +37,8 @@ source = REPO / 'dm/tools/patch_nso.py'; tree = ast.parse(source.read_text())
 start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
 end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'BUILD_ID')
 REGISTRY_CODE = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+_STUB_ADDRESS_FN = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'stub_address')
+STUB_ADDRESS_CODE = compile(ast.Module(body=[_STUB_ADDRESS_FN], type_ignores=[]), str(source), 'exec')
 
 
 def builds_of(g):   # {build ID: module name} of a profile's build rows (a profile or its title ID)
@@ -47,11 +49,9 @@ class Registry(unittest.TestCase):
     def test_stub_data_address_accepts_interleaved_low_instruction(self):
         import struct
         from nso_asm import ADRP, LDRX
-        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'stub_address')
-        code = compile(ast.Module(body=[fn], type_ignores=[]), str(source), 'exec')
         words = [ADRP(8, 0, 0x123450), ADRP(9, 4, 0x456700), LDRX(8, 8, 0x450 // 8)]
         env = {'struct': struct, 'ORIG_TEXT': struct.pack('<3I', *words)}
-        exec(code, env)
+        exec(STUB_ADDRESS_CODE, env)
         self.assertEqual(env['stub_address'](0, 'test', 8), 0x123450)
         with self.assertRaisesRegex(AssertionError, 'adrp register'): env['stub_address'](4, 'test', 8)
         with self.assertRaisesRegex(AssertionError, 'invalid address'): env['stub_address'](0, 'test', 0)
@@ -1567,17 +1567,24 @@ class Registry(unittest.TestCase):
                 self.assertEqual(locate_stubs(make_image(fns), 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
-    def _run_stub_ctx(self, rule, base, others, found, img, *, patch_base=0x1800, slot=0x2800, unity_qs=None, unity_target=None):
+    def _stub_address(self, img):
+        import struct
+        env = {'struct': struct, 'ORIG_TEXT': img}
+        exec(STUB_ADDRESS_CODE, env)
+        return lambda off, lo_off=None: env['stub_address'](off, 'stub', lo_off)
+
+    def _run_stub_ctx(self, rule, base, others, found, img, *, patch_base=0x1800, slot=None, state=0x2800, unity_qs=None, unity_target=None):
         import types
         emitted, sites, puts = [], [], []
+        addr_fn = (lambda off, lo_off=None: slot) if slot is not None else self._stub_address(img)
         ctx = types.SimpleNamespace(
-            base=base, others=others, found=found, state=slot,
+            base=base, others=others, found=found, state=state if slot is None else slot,
             render_scale=0, step_max=0, capabilities=set(), unity_qs=unity_qs, unity_target=unity_target,
             here=lambda: patch_base + 4 * len(emitted),
             emit=lambda w: emitted.append(w & 0xffffffff),
             site=lambda off, orig: sites.append((off, orig)),
             put=lambda off, words, why: puts.append((off, list(words), why)),
-            address=lambda off, lo_off=None: slot,
+            address=addr_fn,
         )
         rule['stub'](ctx)
         for off, orig in sites:
@@ -2250,24 +2257,30 @@ class Registry(unittest.TestCase):
     def test_bf2_camera_step_locator(self):
         import struct
         import engine_patches
-        from nso_asm import ADRP, BL, NOP
+        from nso_asm import ADRP, BL, LDRX, NOP
         from nso_match import locate_stubs
 
         rule = engine_patches.bf2_camera_step
         self.assertTrue(callable(rule.get('locate')))
 
-        def make_img(*, two_callers=False, wrong_got=False, drop_orbit=False):
+        def make_img(*, two_callers=False, wrong_got=False, drop_orbit=False, interleaved=False, prev_first=False):
             orb, c1, c2, setter = 0x200, 0x300, 0x400, 0x500
             interval_addr, got0, got1 = 0x2400, 0x2500, 0x2508
             orb_ws = [
                 NOP, 0x528a5c09, 0xbc696900, NOP, NOP, NOP,
                 0x1e200929 if not drop_orbit else NOP, 0xbd40ba60, 0x1e202900, 0xbd00be60, 0x1e212000, 0xd65f03c0,
             ]
-            set_ws = [
-                ADRP(8, setter, got0), 0xf9400108 | ((got0 & 0xfff) // 8 << 10),
-                ADRP(9, setter + 8, got1), 0xf9400129 | ((got1 & 0xfff) // 8 << 10),
-                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
-            ]
+            cur_ldr = 0xf9400108 | ((got0 & 0xfff) // 8 << 10)
+            prev_ldr = 0xf9400129 | ((got1 & 0xfff) // 8 << 10)
+            if not interleaved and not prev_first:
+                setup = [ADRP(8, setter, got0), cur_ldr, ADRP(9, setter + 8, got1), prev_ldr]
+            elif interleaved and not prev_first:
+                setup = [ADRP(8, setter, got0), ADRP(9, setter + 4, got1), cur_ldr, prev_ldr]
+            elif not interleaved and prev_first:
+                setup = [ADRP(9, setter, got1), prev_ldr, ADRP(8, setter + 8, got0), cur_ldr]
+            else:
+                setup = [ADRP(9, setter, got1), ADRP(8, setter + 4, got0), prev_ldr, cur_ldr]
+            set_ws = setup + [0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0]
             fns = {orb: orb_ws, c1: [BL(c1, orb), 0xd65f03c0], setter: set_ws}
             if two_callers:
                 fns[c2] = [BL(c2, orb), 0xd65f03c0]
@@ -2278,14 +2291,23 @@ class Registry(unittest.TestCase):
             struct.pack_into('<QQq', out, 0x3618, got1, 1027, interval_addr + 4)
             return out
 
-        img = make_img()
-        matched = locate_stubs(img, 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], lambda _: None)
-        self.assertEqual(len(matched), 1)
-        _, base, others, found = matched[0]
-        self.assertEqual((base, others), (0x200, {'Monolith interval setter': 0x500}))
-        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
-        self.assertEqual(sites, [(0x218, '2909201e')])
-        self.assertEqual(len(puts), 1)
+        for interleaved, prev_first, want_offs in (
+            (False, False, (0, 4)),
+            (True, False, (0, 8)),
+            (False, True, (8, 12)),
+            (True, True, (4, 12)),
+        ):
+            with self.subTest(interleaved=interleaved, prev_first=prev_first):
+                img = make_img(interleaved=interleaved, prev_first=prev_first)
+                matched = locate_stubs(img, 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], lambda _: None)
+                self.assertEqual(len(matched), 1)
+                _, base, others, found = matched[0]
+                self.assertEqual((base, others), (0x200, {'Monolith interval setter': 0x500}))
+                self.assertEqual((found['interval_adrp'], found['interval_ldr']), want_offs)
+                emitted, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+                self.assertEqual(sites, [(0x218, '2909201e')])
+                self.assertEqual(emitted[1:3], [ADRP(9, 0x1804, 0x2500), LDRX(9, 9, 0x500 // 8)])
+                self.assertEqual(len(puts), 1)
         for bad_kw in ({'two_callers': True}, {'wrong_got': True}, {'drop_orbit': True}):
             bad_logs = []
             self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], bad_logs.append), [])
@@ -2553,7 +2575,7 @@ class Registry(unittest.TestCase):
 
     def test_xcx_de_locators(self):
         import struct
-        from nso_asm import ADRP, B, BL, NOP
+        from nso_asm import ADRP, B, BL, LDRX, NOP
         from nso_match import locate_stubs, resolve
 
         m = MODS[REPO / 'dm/games/0100453019AA8000/patches.py']
@@ -2585,16 +2607,22 @@ class Registry(unittest.TestCase):
             (0x42c, '2800c0f2', '4800a4f2'),
         ])
 
-        def make_stub_img(*, drop_clamp=False, wrong_got=False, dup_orbit=False):
+        def make_stub_img(*, drop_clamp=False, wrong_got=False, dup_orbit=False, interleaved=True, prev_first=False):
             cs, es, getter, setter, orb = 0x200, 0x300, 0x400, 0x500, 0x600
             interval_addr, got0, got1 = 0x2400, 0x2500, 0x2508
             es_ws = [ADRP(8, es, 0x2200), 0x91000108, 0xf9400108, 0xb4000068, 0xbd626d00, 0xd65f03c0, 0x2f00e400, 0xd65f03c0]
             get_ws = [ADRP(8, getter, interval_addr), 0x91000108 | ((interval_addr & 0xfff) << 10), 0xb9400100, 0xd65f03c0]
-            set_ws = [
-                ADRP(8, setter, got0), ADRP(9, setter + 4, got1),
-                0xf9400108 | ((got0 & 0xfff) // 8 << 10), 0xf9400129 | ((got1 & 0xfff) // 8 << 10),
-                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
-            ]
+            cur_ldr = 0xf9400108 | ((got0 & 0xfff) // 8 << 10)
+            prev_ldr = 0xf9400129 | ((got1 & 0xfff) // 8 << 10)
+            if interleaved and not prev_first:
+                setup = [ADRP(8, setter, got0), ADRP(9, setter + 4, got1), cur_ldr, prev_ldr]
+            elif not interleaved and not prev_first:
+                setup = [ADRP(8, setter, got0), cur_ldr, ADRP(9, setter + 8, got1), prev_ldr]
+            elif interleaved and prev_first:
+                setup = [ADRP(9, setter, got1), ADRP(8, setter + 4, got0), prev_ldr, cur_ldr]
+            else:
+                setup = [ADRP(9, setter, got1), prev_ldr, ADRP(8, setter + 8, got0), cur_ldr]
+            set_ws = setup + [0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0]
             cs_ws = [NOP] * 18
             cs_ws[2:5] = [BL(cs + 8, getter), 0x7100001f, 0x52800048]
             if not drop_clamp:
@@ -2613,14 +2641,23 @@ class Registry(unittest.TestCase):
             struct.pack_into('<QQq', out, 0x3618, got1, 1027, interval_addr + 4)
             return out
 
-        img = make_stub_img()
-        matched = locate_stubs(img, 0x2000, [stub_rule], lambda _: None)
-        self.assertEqual(len(matched), 1)
-        _, base, others, found = matched[0]
-        self.assertEqual((base, others), (0x600, {'interval setter': 0x500, 'elapsed seconds': 0x300, 'clamped task step': 0x200}))
-        _, sites, puts = self._run_stub_ctx(stub_rule, base, others, found, img)
-        self.assertEqual(sites, [(0x608, 'a8b640bd')])
-        self.assertEqual(len(puts), 1)
+        for interleaved, prev_first, want_offs in (
+            (True, False, (0, 8)),
+            (False, False, (0, 4)),
+            (True, True, (4, 12)),
+            (False, True, (8, 12)),
+        ):
+            with self.subTest(interleaved=interleaved, prev_first=prev_first):
+                img = make_stub_img(interleaved=interleaved, prev_first=prev_first)
+                matched = locate_stubs(img, 0x2000, [stub_rule], lambda _: None)
+                self.assertEqual(len(matched), 1)
+                _, base, others, found = matched[0]
+                self.assertEqual((base, others), (0x600, {'interval setter': 0x500, 'elapsed seconds': 0x300, 'clamped task step': 0x200}))
+                self.assertEqual((found['interval_adrp'], found['interval_ldr']), want_offs)
+                emitted, sites, puts = self._run_stub_ctx(stub_rule, base, others, found, img)
+                self.assertEqual(sites, [(0x608, 'a8b640bd')])
+                self.assertEqual(emitted[1:3], [ADRP(8, 0x1804, 0x2500), LDRX(8, 8, 0x500 // 8)])
+                self.assertEqual(len(puts), 1)
         for bad_kw in ({'drop_clamp': True}, {'wrong_got': True}, {'dup_orbit': True}):
             bad_logs = []
             self.assertEqual(locate_stubs(make_stub_img(**bad_kw), 0x2000, [stub_rule], bad_logs.append), [])

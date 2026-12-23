@@ -172,5 +172,63 @@ int main(void){@autoreleasepool{
     CHECK("rc_gpu_write_ranges invalidates cross-page overlapping report and leaves non-overlapping ones",!rc_value(los[1]-3,&x)&&rc_value(los[1]-16,&x)&&rc_value(his[1],&x));
     rc_forget();}
     pend_reset();
+    // Wide-interval cutoff (GW_PAGES = 64), done-pruning, span coalescing, and boundary cases.
+    {uint64_t was_done=g_done, was_all=g_gw_all, was_ubwp_all=g_ubwp_all;
+    uint64_t wbase=0x9000000000ull, d0=was_done+50000;
+    g_done=d0; g_gw_all=0; g_ubwp_all=0; g_ngww=0; g_ubwp_nwide=0; memset(g_gwx,0,sizeof g_gwx);
+    // 1. Boundary: 64 aligned pages stays per-page; 65 aligned pages (and unaligned 64-page write spanning 65 pages) enter g_gww + g_ubwp_wide.
+    pend_reset();
+    pend_add(wbase, (uint64_t)GW_PAGES<<12, 2);
+    gw_commit(d0+1);
+    CHECK("64 aligned pages stay in per-page tables", g_ngww==0 && g_ubwp_nwide==0 && gw_live_in(g_gwx,GW_BITS,wbase,wbase+16) && ubwp_since(wbase,wbase+16,d0));
+    pend_reset();
+    uint64_t w65=wbase+0x1000000ull;
+    pend_add(w65, (uint64_t)(GW_PAGES+1)<<12, 2);
+    gw_commit(d0+2);
+    CHECK("65 aligned pages enter wide rings without g_gw_all overflow", g_ngww==1 && g_ubwp_nwide==1 && g_gw_all==0 && g_ubwp_all==0 && gw_live_in(g_gwx,GW_BITS,w65+0x20000,w65+0x20010) && ubwp_since(w65+0x20000,w65+0x20010,d0) && ubwp_since_exact(w65+0x20000,w65+0x20010,d0));
+    CHECK("wide ring misses outside and handles partial overlap and empty range", !gw_live_in(g_gwx,GW_BITS,w65-16,w65) && !gw_live_in(g_gwx,GW_BITS,w65+((uint64_t)(GW_PAGES+1)<<12),w65+((uint64_t)(GW_PAGES+1)<<12)+16) && gw_live_in(g_gwx,GW_BITS,w65-16,w65+1) && gw_live_in(g_gwx,GW_BITS,w65+((uint64_t)(GW_PAGES+1)<<12)-1,w65+((uint64_t)(GW_PAGES+1)<<12)+16) && !gw_live_in(g_gwx,GW_BITS,w65,w65) && !ubwp_since_exact(w65,w65,d0));
+    pend_reset();
+    uint64_t wun=wbase+0x2000000ull+0x800;
+    pend_add(wun, (uint64_t)GW_PAGES<<12, 2);   // spans 65 pages -> wide, exact [wun, wun+256KB)
+    gw_commit(d0+3);
+    CHECK("unaligned 64-page write spanning 65 pages enters wide ring with exact byte bounds", g_ngww==2 && g_ubwp_nwide==2 && gw_live_in(g_gwx,GW_BITS,wun,wun+1) && !gw_live_in(g_gwx,GW_BITS,wun-1,wun) && !ubwp_since_exact(wun-1,wun,d0) && !ubwp_since_exact(wun+((uint64_t)GW_PAGES<<12),wun+((uint64_t)GW_PAGES<<12)+1,d0));
+    // 2. Wide ring sizing (>=128 entries) and done-pruning of retired entries.
+    g_done=d0+10; pend_reset(); gw_commit(d0+11);   // prune earlier entries
+    CHECK("done-pruning clears retired wide entries on commit", g_ngww==0 && g_ubwp_nwide==0);
+    for(int i=0;i<160;i++){ pend_reset(); sbw_note(wbase+0x10000000ull+(uint64_t)i*0x400000ull, 0x80000, SBW_GPU); gw_commit(d0+20); }   // 160 distinct 512 KB writes
+    CHECK("160 distinct live 512 KB writes fit in wide rings without overflowing g_gw_all", g_ngww==160 && g_ubwp_nwide==160 && g_gw_all==0 && g_ubwp_all==0 && gw_live_in(g_gwx,GW_BITS,wbase+0x10000000ull+159ull*0x400000ull,wbase+0x10000000ull+159ull*0x400000ull+16) && ubwp_since(wbase+0x10000000ull+159ull*0x400000ull,wbase+0x10000000ull+159ull*0x400000ull+16,d0+10));
+    g_done=d0+20; pend_reset();
+    sbw_note(wbase+0x80000000ull, 0x400000, SBW_GPU);   // 4 MB write after retiring the 160 entries
+    gw_commit(d0+21);
+    CHECK("retired 160 wide entries are pruned before new 4 MB write", g_ngww==1 && g_ubwp_nwide==1 && g_gw_all==0 && !gw_live_in(g_gwx,GW_BITS,wbase+0x10000000ull,wbase+0x10000010ull) && gw_live_in(g_gwx,GW_BITS,wbase+0x80000000ull+0x200000,wbase+0x80000000ull+0x200010));
+    // 3. Coalescing adjacent, duplicate, and overlapping g_pend + g_sbw_list + g_sbw_w spans.
+    g_done=d0+21; pend_reset();
+    uint64_t coal=wbase+0xa0000000ull;
+    // Out-of-order + duplicate + overlapping 4 KB pend copies spanning 80 pages (320 KB), plus an adjacent 512 KB sbw_w write -> single merged 832 KB wide entry.
+    for(int i=79;i>=0;i--) pend_add(coal+(uint64_t)i*0x1000ull, 0x1000, 2);
+    pend_add(coal+0x2000, 0x4000, 2);   // duplicate/overlap
+    sbw_note(coal+80ull*0x1000ull, 0x80000, SBW_GPU);   // adjacent wide write
+    gw_commit(d0+22);
+    CHECK("out-of-order/duplicate pend copies + adjacent sbw_w coalesce into one wide entry", g_ngww==1 && g_ubwp_nwide==1 && g_gww[0].lo==coal && g_gww[0].hi==coal+80ull*0x1000ull+0x80000);
+    // 80 contiguous 1-page sbw_note writes (recorded in g_sbw_list) coalesce into one wide entry.
+    g_done=d0+22; pend_reset();
+    uint64_t sbwc=wbase+0xb0000000ull;
+    for(int i=0;i<80;i++) sbw_note(sbwc+(uint64_t)i*0x1000ull, 0x1000, SBW_GPU);
+    gw_commit(d0+23);
+    CHECK("80 contiguous 1-page sbw_list writes coalesce into one wide entry", g_ngww==1 && g_ubwp_nwide==1 && g_gww[0].lo==sbwc && g_gww[0].hi==sbwc+80ull*0x1000ull);
+    // Partial-page sbw_note writes keep sub-page precision in ubwp_since_exact.
+    g_done=d0+23; pend_reset();
+    uint64_t sbwp=wbase+0xc0000000ull;
+    sbw_note(sbwp, 64, SBW_GPU);
+    gw_commit(d0+24);
+    CHECK("partial-page sbw_list write keeps sub-page precision in ubwp_since_exact", g_ngww==0 && ubwp_since_exact(sbwp,sbwp+64,d0+23) && !ubwp_since_exact(sbwp+256,sbwp+320,d0+23));
+    // 4. Wraparound guards: lo + size past UINT64_MAX sets overflow cleanly without wrapping hi.
+    pend_reset();
+    sbw_note(UINT64_MAX-0x100, 0x200, SBW_GPU);
+    CHECK("sbw_note wraparound sets g_sbw_over cleanly", g_sbw_over && g_nsbw==0 && g_nsbw_w==0);
+    pend_reset();
+    CHECK("pend_add exact 2^64 wraparound sets g_pend_over cleanly", pend_add(UINT64_MAX-15, 16, 2)==-1 && g_pend_over);
+    g_done=was_done; g_gw_all=was_all; g_ubwp_all=was_ubwp_all; g_ngww=0; g_ubwp_nwide=0; memset(g_gwx,0,sizeof g_gwx);}
+    pend_reset();
     printf("t_sbw: %d checks, %d failed\n",checks,failed);return failed!=0;
 }}

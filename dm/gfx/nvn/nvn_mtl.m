@@ -7437,6 +7437,17 @@ static int tex_2d_size_exceeds_limit(const tex_t *t) {
     // Apple10 raised the 2D limit to 32768. Keep the existing bounds for other targets.
     return size > 32768 || t->d.target != NVN_TEXTURE_TARGET_2D || ![g_dev supportsFamily:MTLGPUFamilyApple10];
 }
+// The sample count a multisample texture of n samples is made with: n where the GPU has it, else the most it has below that (NVN has 2, 4, 8 and 16; Metal 8 from Apple10 on, 4 before)
+static uint32_t gpu_samples(uint32_t n) {
+    static _Atomic uint8_t have[17];   // 0: not asked yet
+    if (n < 3 || n > 16) return n;
+    uint8_t h = atomic_load_explicit(&have[n], memory_order_relaxed);
+    if (!h) {
+        uint32_t m = n; while (m > 2 && ![g_dev supportsTextureSampleCount:m]) m >>= 1;
+        atomic_store_explicit(&have[n], h = (uint8_t)m, memory_order_relaxed);
+    }
+    return h;
+}
 static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     uint32_t pf = 0; uint8_t swz[4];
     if (!nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf) { RED_ONCE(0, "texture format %#x has no Metal equivalent (first case)", t->d.format); return nil; }
@@ -7466,8 +7477,9 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     }
     // Fields NVN takes that Metal refuses: Metal aborts the process on them (-[MTLTextureDescriptorInternal validateWithDevice:]). An array or 3D texture of no layers gets one; one of
     // more than 2048 is not made. More levels than the size holds (on NVN the extra ones are 1x1; a mod's 1x1 texture declaring 9, MacNativeGames f864eb0): made with the levels the
-    // size holds, and copies to the others are skipped (tex_level_ok). A multisample texture of a sample count the GPU lacks (Apple GPUs have 2 and 4; NVN also 8 and 16), or of
-    // one sample, has no Metal form and is not made, as a texture past Metal's size limits (fewer samples would leave shaders that read sample 4 or higher reading past the texture)
+    // size holds, and copies to the others are skipped (tex_level_ok). A multisample texture of a sample count the GPU lacks
+    // (gpu_samples) is made with the most it has: not made, all that is drawn into it was lost (Bad North's islands, 8 samples, black on an M2 Max). A shader that reads a sample past the last gets 0,
+    // as from a texture not made. One of one sample has no Metal form and is not made, as a texture past Metal's size limits
     if (d.depth < 1) d.depth = 1;
     if (d.arrayLength < 1) d.arrayLength = 1;
     if (d.arrayLength > 2048) { RED_ONCE(113, "texture of %lu layers exceeds Metal's 2048: not made (format %#x target %d, first case ser=%llu)", (unsigned long)d.arrayLength, t->d.format, t->d.target, (unsigned long long)t->serial); return nil; }
@@ -7480,6 +7492,12 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
         d.mipmapLevelCount = fit;
     }
     if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
+        uint32_t have = gpu_samples((uint32_t)d.sampleCount);
+        if (have != d.sampleCount) {
+            static _Atomic int once;
+            if (!atomic_exchange(&once, 1)) MLOG("multisample texture of %lu samples: made with %u, the most this GPU has (format %#x, first case ser=%llu)", (unsigned long)d.sampleCount, have, t->d.format, (unsigned long long)t->serial);
+            d.sampleCount = have;
+        }
         if (d.sampleCount < 2 || ![g_dev supportsTextureSampleCount:d.sampleCount]) {
             RED_ONCE(115, "multisample texture of %lu samples: this GPU has no such texture, not made (format %#x, first case ser=%llu)", (unsigned long)d.sampleCount, t->d.format, (unsigned long long)t->serial);
             return nil;
@@ -23128,6 +23146,7 @@ static NSArray<WarmTask *> *warm_parse_datas_ex(NSArray<NSData *> *datas, NSArra
                     if (!c1_len || c1_len > sizeof(pso_skey) * 2) continue;
                     memcpy(hex, c1, c1_len); hex[c1_len] = 0;
                     pso_skey sk; if (pso_skey_parse(hex, &sk) || !pso_formats_valid(sk.k.cfmt, sk.k.dfmt, sk.k.sfmt) || !pso_fz_valid(&sk)) continue;
+                    if (!g_pre_tool) sk.k.samples = gpu_samples(sk.k.samples);   // a row from a GPU with more samples: the pipeline the draws ask for here
                     NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk]; if ([seen_k containsObject:kd]) continue;
                     [seen_k addObject:kd];
                     if (seed_only) continue;
@@ -23145,6 +23164,7 @@ static NSArray<WarmTask *> *warm_parse_datas_ex(NSArray<NSData *> *datas, NSArra
                     if (!c2_len || c2_len > sizeof(pso_skey) * 2) continue;
                     memcpy(hex, c2, c2_len); hex[c2_len] = 0;
                     pso_skey sk; if (pso_mesh_skey_parse(hex, &sk)) continue;
+                    if (!g_pre_tool) sk.k.samples = gpu_samples(sk.k.samples);
                     NSString *c1s = [[NSString alloc] initWithBytes:c1 length:c1_len encoding:NSUTF8StringEncoding];
                     if (!c1s) continue;
                     NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk];
@@ -29659,11 +29679,11 @@ static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
     for (int k = 0; k < nb; k++) {
         const tex_t *t = b->color[k]; if (!t || rt_dup_slot(b, k) || nvn_fmt_bc(t->d.format)) continue;
         uint32_t lv = b->has_cview[k] && b->cview[k].set_levels ? b->cview[k].base_level : 0, w = 0, h = 0;
-        tex_lsize(t, lv, &w, &h, NULL); bw = bw ? MIN(bw, w) : w; bh = bh ? MIN(bh, h) : h; bsamp = t->d.samples > 1 ? (uint32_t)t->d.samples : 1;
+        tex_lsize(t, lv, &w, &h, NULL); bw = bw ? MIN(bw, w) : w; bh = bh ? MIN(bh, h) : h; bsamp = t->d.samples > 1 ? gpu_samples((uint32_t)t->d.samples) : 1;
     }
     if (b->depth) {
         const tex_t *t = b->depth; uint32_t lv = b->has_dview && b->dview.set_levels ? b->dview.base_level : 0, w = 0, h = 0;
-        tex_lsize(t, lv, &w, &h, NULL); bw = bw ? MIN(bw, w) : w; bh = bh ? MIN(bh, h) : h; bsamp = t->d.samples > 1 ? (uint32_t)t->d.samples : 1;
+        tex_lsize(t, lv, &w, &h, NULL); bw = bw ? MIN(bw, w) : w; bh = bh ? MIN(bh, h) : h; bsamp = t->d.samples > 1 ? gpu_samples((uint32_t)t->d.samples) : 1;
     }
     return bw && g_pass.tw == bw && g_pass.th == bh && g_pass.samples == bsamp;
 }

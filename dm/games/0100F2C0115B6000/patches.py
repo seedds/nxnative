@@ -420,23 +420,30 @@ MATCH_FRAME_STEP = {'main': [
 
 
 # Ultrahand / Recall screen-pick use-after-free (issues #2155, #4232):
-# Model(Analyze/Opa) writes each pickable actor's 8-byte GameModelController->0x20 pointer (holding Actor*) into the transient "ptr" target, ScreenPicker::draw writes it to a
-# double-buffered CPU-visible slot via a graphics-stage SSBO draw, ScreenPicker::update reads it back during render on frame F+2 into [Player+0x6b0] (leaving the slot non-zero),
-# and BaseProcExecutor dereferences *[Player+0x6b0] on frame F+3 after BaseProcMgr::updateDeleteList has already run tryFinalize and enqueued the actor to BaseProcCreateAndDeleteThread
-# (which frees both the 8-byte slot and the Actor on the same frame). ModelComponent::tryFinalize, ModelUnit::isRenderFinished and GameModelController's bit-8 instanced-model check
-# only wait 1 frame (last_drawn_frame < current_frame), and GameModelController::tryFinalize only guards the Camera/Compendium picker ([SceneRenderer+0xb70]), leaving Ultrahand/Recall's
-# ScreenPicker unguarded.
-# Root-cause fix across all five sites (located structurally):
+# Model(Analyze/Opa) writes each pickable actor's 8-byte GameModelController->0x20 pointer (holding Actor*) — or for LOD PreActors, &PreActorModelWrapper->0x40 (holding PreActor*|1) —
+# into the transient "ptr" target, ScreenPicker::draw writes it to a circular-ring CPU-visible slot via a graphics-stage SSBO draw, ScreenPicker::update (running before draw in each
+# frame) reads it back during render on frame F+2 into [Player+0x6b0] (leaving the slot non-zero), and BaseProcExecutor dereferences *[Player+0x6b0] on frame F+3 after
+# BaseProcMgr::updateDeleteList has already run tryFinalize and enqueued the actor to BaseProcCreateAndDeleteThread (freeing both the 8-byte slot and the Actor on the same frame).
+# Seven bugs compound: ModelComponent::tryFinalize, ModelUnit::isRenderFinished and GameModelController's bit-8 instanced-model check only wait 1 frame (last_drawn_frame < current_frame);
+# ScreenPicker::read never zeroes [slot+0x10] after reading; ScreenPicker::registerCallback initializes cb->skip_frames = 2 instead of 3 and reuses unzeroed circular-ring slots
+# (ScreenPicker #0 has 8 slots = 4 callback pairs), so calc(F0) decrements 2->1, draw(F0) writes only slot[1-p], calc(F1) decrements 1->0, and update(F1) reads the never-written
+# slot[p] holding a freed pointer left behind by an earlier cancelled callback; GameModelController::tryFinalize only guards Camera/Compendium ([SceneRenderer+0xb70]), not
+# ScreenPicker #0's active callbacks or readback_buf[]; and PreActorModelHandle::freeWrapper frees PreActorModelWrapper (0x50 bytes, +0x40) on map-cell teardown without scrubbing
+# ScreenPicker #0.
+# Root-cause fix across all seven sites (located structurally):
 # 1-3. Require 3 extra frames (last_drawn_frame + 3 < current_frame when != 0, matching gsys's own 3-frame GPU drain) in ModelComponent::tryFinalize, ModelUnit::isRenderFinished,
 #      and InstancedModel::isRenderFinished (GameModelController bit-8 path) so an actor and its 8-byte slot live through frame F+3 until frame F+3's ScreenPicker::update overwrites [Player+0x6b0].
 # 4.   Consume-once ScreenPicker::read: zero [slot+0x10] right after reading it so skipped Analyze passes or late GPU writes never replay a stale, already-freed pointer.
-# 5.   GameModelController::tryFinalize: clear *this->0x20 and, under ScreenPicker #0's mutex, clear any active ScreenPickCallback whose getPtr() still equals this->0x20 (mirroring
-#      Nintendo's Camera/Compendium guard so [Player+0x6b0] can never outlive the freed 8-byte slot even across pauses or inactive pickers).
+# 5.   ScreenPicker::registerCallback: initialize cb->skip_frames to 3 instead of 2 so both ping-pong slots are drawn and GPU-completed 2 frames earlier before update() reads either.
+# 6-7. Shared ScreenPicker #0 scrub helper called from GameModelController::tryFinalize (with this->0x20) and PreActorModelHandle::freeWrapper (with wrapper+0x40): zero *P and, under
+#      ScreenPicker #0's mutex, clear any active ScreenPickCallback whose getPtr() equals P and zero any readback_buf[0..slot_count-1] entry whose [slot+0x10] equals P.
 _pick_others = (
     'model unit render finished',
     'instanced model render finished',
     'screen picker read',
+    'screen picker register callback',
     'game model controller try finalize',
+    'pre actor model free wrapper',
 )
 
 
@@ -462,7 +469,7 @@ def _adrp_global_target(img, text, idx, end_i):
 
 
 def _locate_screen_pick_finalization(module):
-    """Locate ModelComponent::tryFinalize, ModelUnit::isRenderFinished, InstancedModel::isRenderFinished, ScreenPicker::read and GameModelController::tryFinalize structurally."""
+    """Locate all seven screen-pick finalization sites structurally across ModelComponent, ModelUnit, InstancedModel, ScreenPicker, GameModelController and PreActorModelHandle."""
     img, te, text = module.image, module.text_end, module.text
     fn_of, scan_words = locator_searches(module)
 
@@ -575,7 +582,26 @@ def _locate_screen_pick_finalization(module):
         if w_cnz & 0xff00001f != (0xb5000000 | g): continue
         guard_tgt = (si - 1) * 4 + _signed((w_cnz >> 5) & 0x7ffff, 19) * 4
         if not (i - 7) * 4 <= guard_tgt <= (i - 5) * 4: continue
-        gmc_hits.append((gmc_start, gmc_end, (skip_bne - gmc_start, s, d, mgr_reg, ren_off, int(w_site))))
+        # Locate the SceneMgr global/GOT address loaded into mgr_reg earlier in GameModelController::tryFinalize so the shared scrub helper can address SceneMgr from any caller.
+        mgr_addr = mgr_is_got = None
+        for k in range(si - 6, gmc_start // 4 - 1, -1):
+            wk = text[k]
+            if wk & 0x9f00001f != (0x90000000 | mgr_reg): continue        # adrp xMgr, page
+            imm = (((wk >> 5) & 0x7ffff) << 2) | ((wk >> 29) & 3)
+            page = ((k * 4) & ~0xfff) + (_signed(imm, 21) << 12)
+            for j in range(k + 1, min(si - 5, k + 4)):
+                wj = text[j]
+                if wj & 0xffc003ff == (0xf9400000 | (mgr_reg << 5) | mgr_reg):   # ldr xMgr, [xMgr, #got_off]
+                    mgr_addr, mgr_is_got = page + (((wj >> 10) & 0xfff) << 3), True
+                    break
+                if wj & 0xff8003ff == (0x91000000 | (mgr_reg << 5) | mgr_reg):   # add xMgr, xMgr, #imm
+                    off = (wj >> 10) & 0xfff
+                    if wj & (1 << 22): off <<= 12
+                    mgr_addr, mgr_is_got = page + off, False
+                    break
+            if mgr_addr is not None: break
+        if mgr_addr is None: continue
+        gmc_hits.append((gmc_start, gmc_end, (skip_bne - gmc_start, s, d, mgr_addr, mgr_is_got, ren_off, int(w_site))))
 
     if len(gmc_hits) != 1:
         raise MatchError(f'{len(gmc_hits)} GameModelController::tryFinalize sites in main (need one)')
@@ -638,6 +664,66 @@ def _locate_screen_pick_finalization(module):
     if len(spr_hits) != 1:
         raise MatchError(f'{len(spr_hits)} ScreenPicker::read pointer-callback sites in main (need one)')
     (spr_start, spr_info), = spr_hits
+    spr_end = module.functions[spr_start]
+    spr_words = text[spr_start // 4:spr_end // 4]
+    # Verify ScreenPicker::read uses [view+0x98] (readback_buf) and [view+0x90] ([x21+0x10]) -> [x8] -> [x8+4] field offset so the shared scrub helper matches its slot layout.
+    has_rbbuf = any(w & 0xfffffc00 == 0xf9404c00 for w in spr_words)       # ldr x?, [x?, #0x98]
+    has_f0tbl = any(w & 0xfffffc00 == 0xf9400800 for w in spr_words)       # ldr x?, [x?, #0x10]
+    has_f0off = any(w & 0xfffffc00 == 0xb9400400 for w in spr_words)       # ldr w?, [x?, #4]
+    if not (has_rbbuf and has_f0tbl and has_f0off):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x} does not match expected readback_buf layout')
+
+    # Locate ScreenPicker::registerCallback's `mov wR, #2; strb wR, [xC, #0x37]` (cb->skip_frames) right after storing slot[0] ([xC, #0x35]) and slot[1] ([xC, #0x36]) modulo [x0, #0x24].
+    reg_hits = []
+    for i in range(16, len(text) - 1):
+        w = text[i]
+        if w & 0xffffffe0 != 0x52800040: continue                          # mov wR, #2
+        r = w & 31
+        if r == 31: continue
+        w1 = text[i + 1]
+        if w1 & 0xfffffc1f != (0x3900dc00 | r): continue                   # strb wR, [xC, #0x37]
+        c = (w1 >> 5) & 31
+        if c == 31: continue
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        fn_start, _ = bounds
+        win_lo = max(fn_start // 4, i - 16)
+        win = text[win_lo:i]
+        has_s0 = any(u & 0xffffffe0 == (0x3900d400 | (c << 5)) for u in win)    # strb w?, [xC, #0x35]
+        has_s1 = any(u & 0xffffffe0 == (0x3900d800 | (c << 5)) for u in win)    # strb w?, [xC, #0x36]
+        has_cap = any(u & 0xfffffc00 == 0xb9402400 for u in win)                # ldr w?, [x?, #0x24]
+        if not (has_s0 and has_s1 and has_cap): continue
+        reg_hits.append((fn_start, (i * 4 - fn_start, r, int(w))))
+    if len(reg_hits) != 1:
+        raise MatchError(f'{len(reg_hits)} ScreenPicker::registerCallback skip_frames sites in main (need one)')
+    (reg_start, reg_info), = reg_hits
+
+    # Locate PreActorModelHandle::freeWrapper's `mov x0, xW; bl free; str xzr, [xH, #8]` right after destroying wrapper->0x30 and wrapper->8.
+    fw_hits = []
+    for i in range(10, len(text)):
+        w = text[i]
+        if w & 0xfffffc1f != 0xf900041f: continue                          # str xzr, [xH, #8]
+        h = (w >> 5) & 31
+        if h == 31: continue
+        if text[i - 1] & 0xfc000000 != 0x94000000: continue                # bl free
+        w_mov = text[i - 2]
+        if w_mov & 0xffe0ffff != 0xaa0003e0: continue                      # mov x0, xW
+        wr = (w_mov >> 16) & 31
+        if wr in (0, 30, 31, h): continue
+        if text[i - 3] & 0xfc000000 != 0x94000000: continue                # bl dtor_8
+        if text[i - 4] != (0x91002000 | (wr << 5)): continue               # add x0, xW, #8
+        if text[i - 5] & 0xfc000000 != 0x94000000: continue                # bl dtor_30
+        if text[i - 6] != 0xaa1f03e1: continue                             # mov x1, xzr
+        if text[i - 7] != (0x9100c000 | (wr << 5)): continue               # add x0, xW, #0x30
+        if not any(text[k] == (0xf9400400 | (h << 5) | wr) for k in range(i - 10, i - 7)): continue   # ldr xW, [xH, #8]
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        fn_start, _ = bounds
+        if (i - 2) * 4 in Function(module, fn_start, []).branch_targets(): continue
+        fw_hits.append((fn_start, ((i - 2) * 4 - fn_start, wr, int(w_mov))))
+    if len(fw_hits) != 1:
+        raise MatchError(f'{len(fw_hits)} PreActorModelHandle::freeWrapper sites in main (need one)')
+    (fw_start, fw_info), = fw_hits
 
     # Locate ScreenPicker::update (unique direct caller of ScreenPicker::read) to verify ScreenPicker layout and extract LockMutex / UnlockMutex and ScreenPickerMgr offset.
     spu_callers = []
@@ -695,24 +781,28 @@ def _locate_screen_pick_finalization(module):
     spm_off, = spm_offs
 
     gmc_info = gmc_raw + (spm_off, lock_fn, unlock_fn)
-    found = {'mc': mc_info, 'mu': mu_info, 'im': im_info, 'spr': spr_info, 'gmc': gmc_info}
+    found = {'mc': mc_info, 'mu': mu_info, 'im': im_info, 'spr': spr_info, 'reg': reg_info, 'gmc': gmc_info, 'fw': fw_info}
     others = {
         'model unit render finished': mu_start,
         'instanced model render finished': im_start,
         'screen picker read': spr_start,
+        'screen picker register callback': reg_start,
         'game model controller try finalize': gmc_start,
+        'pre actor model free wrapper': fw_start,
     }
     return mc_start, found, others
 
 
 def stub_screen_pick_finalization(ctx):
-    """Hold model finalization 3 extra frames, consume-once ScreenPicker::read, and clear *GameModelController->0x20 plus matching ScreenPicker #0 callbacks on tryFinalize."""
+    """Hold model finalization 3 extra frames, consume-once ScreenPicker::read, bump skip_frames 2->3, and scrub ScreenPicker #0 callbacks and readback_buf on GameModelController and PreActorModelWrapper teardown."""
     here, emit, st_site, st_put = ctx.here, ctx.emit, ctx.site, ctx.put
     mc_off, wait_off, mc_m, mc_f, mc_cmp_w, mc_bhs_w = ctx.found['mc']
     mu_off, mu_m, mu_f, mu_cmp_w, mu_cset_w = ctx.found['mu']
     im_off, im_m, im_f, im_r, im_cmp_w, im_cset_w = ctx.found['im']
     spr_off, spr_s, spr_site_w = ctx.found['spr']
-    gmc_off, gmc_s, gmc_d, gmc_mgr, ren_off, gmc_site_w, spm_off, lock_fn, unlock_fn = ctx.found['gmc']
+    reg_off, reg_r, reg_site_w = ctx.found['reg']
+    gmc_off, gmc_s, gmc_d, mgr_addr, mgr_is_got, ren_off, gmc_site_w, spm_off, lock_fn, unlock_fn = ctx.found['gmc']
+    fw_off, fw_w, fw_site_w = ctx.found['fw']
 
     # 1. ModelComponent::tryFinalize: require max_drawn_frame + 3 < current_frame when max_drawn_frame != 0.
     mc_at, mc_wait, mc_allow = ctx.base + mc_off, ctx.base + wait_off, ctx.base + mc_off + 8
@@ -770,30 +860,34 @@ def stub_screen_pick_finalization(ctx):
     emit(B(here(), spr_at + 4))
     st_put(spr_at, [B(spr_at, start)], 'zero ScreenPicker readback pointer slot after reading so stale pointers cannot replay')
 
-    # 5. GameModelController::tryFinalize: clear *this->0x20 and, under ScreenPicker #0's mutex, clear any active callback holding this->0x20.
-    gmc_base = ctx.others['game model controller try finalize']
-    gmc_at = gmc_base + gmc_off
-    st_site(gmc_at, struct.pack('<I', gmc_site_w).hex())
-    start = here()
+    # 5. ScreenPicker::registerCallback: initialize cb->skip_frames to 3 (not 2) so update(F1) does not read the unwritten circular-ring slot[p] before draw(F1) writes it.
+    reg_base = ctx.others['screen picker register callback']
+    reg_at = reg_base + reg_off
+    st_site(reg_at, struct.pack('<I', reg_site_w).hex())
+    st_put(reg_at, [0x52800060 | reg_r], 'initialize ScreenPicker callback skip_frames to 3 so unwritten ping-pong slot is not read on frame F1')
+
+    # Shared AAPCS64 helper scrub_sp0(x0 = P): zero *P and, under ScreenPicker #0's mutex, clear any active callback holding P and any readback_buf slot holding P.
+    scrub_sp0 = here()
     ops = [
-        LDRX(11, gmc_s, 4),                                     # ldr x11, [xS, #0x20] (analyze user-data slot)
-        ('cbz64', 11, 'done'),                                  # cbz x11, done
-        STRX(31, 11, 0),                                        # str xzr, [x11] (*slot = 0)
-        LDRX(12, gmc_mgr, 0),                                   # ldr x12, [xMgr] (SceneMgr)
-        ('cbz64', 12, 'done'),
+        ('cbz64', 0, 'ret_early'),                              # cbz x0, ret_early
+        STRX(31, 0, 0),                                         # str xzr, [x0] (*P = 0)
+        ('adrp', 12, mgr_addr),                                 # adrp x12, page(mgr_addr)
+        (LDRX(12, 12, (mgr_addr & 0xfff) // 8) if mgr_is_got else ADDI(12, 12, mgr_addr & 0xfff)),
+        ('cbz64', 12, 'ret_early'),
+        LDRX(12, 12, 0),                                        # ldr x12, [x12] (SceneMgr)
+        ('cbz64', 12, 'ret_early'),
         LDRX(12, 12, ren_off // 8),                             # ldr x12, [x12, #ren_off] (SceneRenderer)
-        ('cbz64', 12, 'done'),
+        ('cbz64', 12, 'ret_early'),
         LDRX(12, 12, spm_off // 8),                             # ldr x12, [x12, #spm_off] (ScreenPickerMgr)
-        ('cbz64', 12, 'done'),
+        ('cbz64', 12, 'ret_early'),
         LDRX(12, 12, 1),                                        # ldr x12, [x12, #8] (ScreenPicker #0)
-        ('cbz64', 12, 'done'),
+        ('cbz64', 12, 'ret_early'),
         STP_PRE(27, 30, 31, -80),
         STP(19, 20, 31, 16),
         STP(21, 22, 31, 32),
         STP(23, 24, 31, 48),
         STP(25, 26, 31, 64),
-        MOVX(19, gmc_s),                                        # x19 = this
-        MOVX(20, 11),                                           # x20 = this->0x20 (P)
+        MOVX(20, 0),                                            # x20 = P
         MOVX(21, 12),                                           # x21 = ScreenPicker #0
         ADDI(0, 21, 0x28),                                      # &sp->mutex
         ('bl', lock_fn),
@@ -803,11 +897,12 @@ def stub_screen_pick_finalization(ctx):
         LDRX(26, 21, 2),                                        # ldr x26, [x21, #0x10] (views array)
         ('cbz64', 26, 'unlock'),
         ('label', 'view_loop'),
+        # Scrub active ScreenPickCallbacks in view->list:
         ADDI(22, 26, 0x120),                                    # sentinel = &view->list
         LDRX(23, 26, 0x128 // 8),                               # node = view->list.head
-        ('cbz64', 23, 'next_view'),
+        ('cbz64', 23, 'scrub_rb'),
         CMPR(23, 22),
-        ('bcond', 0x0, 'next_view'),                            # b.eq next_view
+        ('bcond', 0x0, 'scrub_rb'),                             # b.eq scrub_rb
         0xb9800000 | ((0x134 // 4) << 10) | (26 << 5) | 24,     # ldrsw x24, [x26, #0x134] (node_off)
         ('label', 'cb_loop'),
         0xcb000000 | (24 << 16) | (23 << 5) | 25,               # sub x25, x23, x24 (cb = node - node_off)
@@ -826,9 +921,39 @@ def stub_screen_pick_finalization(ctx):
         LDRX(8, 8, 3),                                          # cb->setPtr(NULL) (vtable + 0x18)
         BLR(8),
         ('label', 'next_cb'),
-        ('cbz64', 23, 'next_view'),
+        ('cbz64', 23, 'scrub_rb'),
         CMPR(23, 22),
         ('bcond', 0x1, 'cb_loop'),                              # b.ne cb_loop
+        # Scrub all readback_buf[0..slot_count-1] slots in this view so cancelled callbacks or skipped Analyze passes never leave P in the ring:
+        ('label', 'scrub_rb'),
+        0xb9402400 | (21 << 5) | 8,                             # ldr w8, [x21, #0x24] (slot_count)
+        0x7100001f | (8 << 5),                                  # cmp w8, #0
+        ('bcond', 0xd, 'next_view'),                            # b.le next_view
+        LDRX(9, 26, 0x98 // 8),                                 # ldr x9, [x26, #0x98] (view->readback_buf)
+        ('cbz64', 9, 'next_view'),
+        0xb9400000 | ((0xc0 // 4) << 10) | (26 << 5) | 10,      # ldr w10, [x26, #0xc0] (stride)
+        0xb9400000 | ((0x108 // 4) << 10) | (26 << 5) | 11,     # ldr w11, [x26, #0x108] (align)
+        ('cbz32', 11, 'next_view'),
+        0x0b000000 | (11 << 16) | (10 << 5) | 10,               # add w10, w10, w11
+        0x51000400 | (10 << 5) | 10,                            # sub w10, w10, #1
+        0x4b0003e0 | (11 << 16) | 11,                           # neg w11, w11
+        0x0a000000 | (11 << 16) | (10 << 5) | 10,               # and w10, w10, w11 (aligned_stride, zero-extended in x10)
+        ('cbz32', 10, 'next_view'),
+        LDRX(11, 26, 0x90 // 8),                                # ldr x11, [x26, #0x90] (member offset table)
+        ('cbz64', 11, 'rb_loop'),
+        LDRX(11, 11, 0),
+        ('cbz64', 11, 'rb_loop'),
+        0xb9400400 | (11 << 5) | 11,                            # ldr w11, [x11, #4] (field0 offset)
+        0x8b000000 | (11 << 16) | (9 << 5) | 9,                 # add x9, x9, x11
+        ('label', 'rb_loop'),
+        LDRX(12, 9, 2),                                         # ldr x12, [x9, #0x10] (slot->ptr)
+        CMPR(12, 20),                                           # == P?
+        ('bcond', 0x1, 'rb_next'),                              # b.ne rb_next
+        STRX(31, 9, 2),                                         # str xzr, [x9, #0x10]
+        ('label', 'rb_next'),
+        0x8b000000 | (10 << 16) | (9 << 5) | 9,                 # add x9, x9, x10
+        0x71000400 | (8 << 5) | 8,                              # subs w8, w8, #1
+        ('bcond', 0x1, 'rb_loop'),                              # b.ne rb_loop
         ('label', 'next_view'),
         ADDI(26, 26, 0x158),                                    # view += 0x158
         0x71000400 | (27 << 5) | 27,                            # subs w27, w27, #1
@@ -836,20 +961,15 @@ def stub_screen_pick_finalization(ctx):
         ('label', 'unlock'),
         ADDI(0, 21, 0x28),
         ('bl', unlock_fn),
-    ]
-    if gmc_s not in range(19, 28):
-        ops.append(MOVX(gmc_s, 19))                             # restore caller-saved this
-    ops += [
         LDP(25, 26, 31, 64),
         LDP(23, 24, 31, 48),
         LDP(21, 22, 31, 32),
         LDP(19, 20, 31, 16),
         LDP_POST(27, 30, 31, 80),
-        ('label', 'done'),
-        LDRX(gmc_d, gmc_s, 3),                                  # ldr xD, [xS, #0x18] (original)
-        ('b', gmc_at + 4),
+        ('label', 'ret_early'),
+        0xd65f03c0,                                             # ret
     ]
-    labels, pc = {}, start
+    labels, pc = {}, scrub_sp0
     for op in ops:
         if isinstance(op, tuple) and op[0] == 'label': labels[op[1]] = pc
         else: pc += 4
@@ -861,19 +981,51 @@ def stub_screen_pick_finalization(ctx):
             if kind == 'cbz64':
                 off = labels[op[2]] - cur; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
                 emit(0xb4000000 | (((off >> 2) & 0x7ffff) << 5) | op[1])
+            elif kind == 'cbz32':
+                off = labels[op[2]] - cur; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+                emit(0x34000000 | (((off >> 2) & 0x7ffff) << 5) | op[1])
             elif kind == 'bcond':
                 off = labels[op[2]] - cur; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
                 emit(0x54000000 | (((off >> 2) & 0x7ffff) << 5) | op[1])
             elif kind == 'tbz':
                 off = labels[op[3]] - cur; assert -(1 << 15) <= off < (1 << 15) and off % 4 == 0
                 emit(0x36000000 | ((op[2] & 0x1f) << 19) | (((off >> 2) & 0x3fff) << 5) | op[1])
+            elif kind == 'adrp':
+                emit(ADRP(op[1], cur, op[2]))
             elif kind == 'bl':
                 emit(BL(cur, op[1]))
             elif kind == 'b':
                 emit(B(cur, op[1]))
         else:
             emit(op)
-    st_put(gmc_at, [B(gmc_at, start)], 'clear *GameModelController->0x20 and matching ScreenPicker #0 callbacks on tryFinalize')
+
+    # 6. GameModelController::tryFinalize: scrub this->0x20 from ScreenPicker #0 callbacks and readback_buf.
+    gmc_base = ctx.others['game model controller try finalize']
+    gmc_at = gmc_base + gmc_off
+    st_site(gmc_at, struct.pack('<I', gmc_site_w).hex())
+    start = here()
+    emit(LDRX(11, gmc_s, 4))                                    # ldr x11, [xS, #0x20]
+    emit(0xb40000a0 | 11)                                       # cbz x11, +20 (skip call)
+    emit(STP_PRE(gmc_s, 30, 31, -16))                           # stp xS, x30, [sp, #-16]!
+    emit(MOVX(0, 11))                                           # mov x0, x11
+    emit(BL(here(), scrub_sp0))                                 # bl scrub_sp0
+    emit(LDP_POST(gmc_s, 30, 31, 16))                           # ldp xS, x30, [sp], #16
+    emit(LDRX(gmc_d, gmc_s, 3))                                 # ldr xD, [xS, #0x18] (original)
+    emit(B(here(), gmc_at + 4))
+    st_put(gmc_at, [B(gmc_at, start)], 'clear *GameModelController->0x20 and scrub ScreenPicker #0 callbacks and readback_buf on tryFinalize')
+
+    # 7. PreActorModelHandle::freeWrapper: scrub &wrapper->0x40 before freeing PreActorModelWrapper.
+    fw_base = ctx.others['pre actor model free wrapper']
+    fw_at = fw_base + fw_off
+    st_site(fw_at, struct.pack('<I', fw_site_w).hex())
+    start = here()
+    emit(STP_PRE(fw_w, 30, 31, -16))                            # stp xW, x30, [sp, #-16]!
+    emit(ADDI(0, fw_w, 0x40))                                   # add x0, xW, #0x40 (&wrapper->0x40)
+    emit(BL(here(), scrub_sp0))                                 # bl scrub_sp0
+    emit(LDP_POST(fw_w, 30, 31, 16))                            # ldp xW, x30, [sp], #16
+    emit(MOVX(0, fw_w))                                         # mov x0, xW (original)
+    emit(B(here(), fw_at + 4))
+    st_put(fw_at, [B(fw_at, start)], 'clear wrapper->0x40 and scrub ScreenPicker #0 callbacks and readback_buf before freeing PreActorModelWrapper')
 
 
 MATCH_STUBS = {'main': [
@@ -885,7 +1037,9 @@ MATCH_STUBS = {'main': [
           'mu': (0x48, 8, 9, 0x6b09011f, 0x1a9f27e0),
           'im': (0xdc, 8, 9, 21, 0x6b09011f, 0x1a9f27f5),
           'spr': (0x1e8, 21, 0xf9400aa1),
-          'gmc': (0x40, 0, 8, 20, 0x128, 0xf9400c08, 0xb00, 0x2bb7a60, 0x2bb7a70)},   # 1.4.3
+          'reg': (0xe4, 8, 0x52800048),
+          'gmc': (0x40, 0, 8, 0x395dc78, True, 0x128, 0xf9400c08, 0xb00, 0x2bb7a60, 0x2bb7a70),
+          'fw': (0x40, 20, 0xaa1403e0)},   # 1.4.3
      ]},
 ]}
 
@@ -902,9 +1056,11 @@ BINDING = [
     {'what': 'screen-pick model finalization lifetime', 'now': 'game', 'goal': 'game', 'purpose': 'race',
      'why': "fixes a guest use-after-free in TotK's Ultrahand/Recall ScreenPicker (issues #2155, #4232): ModelComponent::tryFinalize, ModelUnit::isRenderFinished and "
             'InstancedModel::isRenderFinished (GameModelController bit-8 path) only wait 1 frame while ScreenPicker reads GameModelController->0x20 back during frame F+2 render '
-            '(consumed by BaseProcExecutor on frame F+3, and leaving the readback slot non-zero) and GameModelController::tryFinalize only guards Camera/Compendium '
-            '([SceneRenderer+0xb70]); located structurally across all five functions without fixed addresses or whole-function fingerprints; Ultrahand/Recall Analyze pick path is '
-            'specific to TotK',
-     'checked': '1.4.3 main: all five functions (ModelComponent::tryFinalize, ModelUnit::isRenderFinished, InstancedModel::isRenderFinished, ScreenPicker::read, '
-                'GameModelController::tryFinalize) located uniquely and verified by full patch_nso.py rewrite, stub disassembly, and synthetic image tests'},
+            '(consumed by BaseProcExecutor on frame F+3, and leaving the readback slot non-zero); ScreenPicker::registerCallback sets skip_frames=2 instead of 3 on unzeroed '
+            'circular-ring slots so update(F1) reads the unwritten ping-pong slot; and neither GameModelController::tryFinalize nor PreActorModelHandle::freeWrapper scrubs '
+            'ScreenPicker #0 callbacks and readback_buf[]; located structurally across all seven functions without fixed addresses or whole-function fingerprints; Ultrahand/Recall '
+            'Analyze pick path is specific to TotK',
+     'checked': '1.4.3 main: all seven functions (ModelComponent::tryFinalize, ModelUnit::isRenderFinished, InstancedModel::isRenderFinished, ScreenPicker::read, '
+                'ScreenPicker::registerCallback, GameModelController::tryFinalize, PreActorModelHandle::freeWrapper) located uniquely and verified by full patch_nso.py rewrite, '
+                'stub disassembly, and synthetic image tests'},
 ]

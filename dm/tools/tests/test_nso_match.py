@@ -569,13 +569,16 @@ class Matching(unittest.TestCase):
         rule, = totk.MATCH_STUBS['main']
 
         def build(*, mc_m=9, mc_f=8, mu_m=8, mu_f=9, im_m=8, im_f=9, im_r=21, im_use_got=True,
-                  spr_s=21, gmc_s=0, gmc_d=8, gmc_mgr=20, ren_off=0x128, spm_off=0xb00,
+                  spr_s=21, reg_r=8, reg_c=1, gmc_s=0, gmc_d=8, gmc_mgr=20, gmc_use_got=True,
+                  ren_off=0x128, spm_off=0xb00, fw_h=19, fw_w=20,
                   mu_global=0x3820, mc_branch_bhs=False, drop_mu=False, drop_im=False,
-                  drop_spr=False, bad_spu_layout=False, bad_spm_off=False,
-                  bad_gmc_skip=False, bad_gmc_prefix=False, dup_mc=False):
+                  drop_spr=False, bad_spr_layout=False, drop_reg=False, bad_spu_layout=False,
+                  bad_spm_off=False, bad_gmc_skip=False, bad_gmc_prefix=False, bad_gmc_mgr=False,
+                  drop_fw=False, dup_mc=False):
             mc_at, mu_at, gmc_at, im_at, spr_at = 0x100, 0x300, 0x500, 0x700, 0x900
-            spu_at, spm_upd_at, ren_upd_at, lock_at, unlock_at = 0xb00, 0xd00, 0xe00, 0xf00, 0xf20
-            mc_global, im_got = 0x3820, 0x2800
+            reg_at, spu_at, spm_upd_at, ren_upd_at, fw_at = 0xa00, 0xb00, 0xd00, 0xe00, 0xe80
+            lock_at, unlock_at = 0xf00, 0xf20
+            mc_global, im_got, mgr_global, mgr_got = 0x3820, 0x2800, 0x3880, 0x2880
 
             def make_mc(at):
                 a, b_reg, c_reg = 11, 10, 12
@@ -644,13 +647,42 @@ class Matching(unittest.TestCase):
                 if drop_spr: return [NOP, RET]
                 a_reg, c_reg = 8, 22
                 return [
+                    NOP if bad_spr_layout else LDRX(19, 8, 0x98 // 8),   # ldr x19, [x8, #0x98] (readback_buf)
+                    LDRX(8, 21, 2),                                      # ldr x8, [x21, #0x10] (field0 table)
+                    0xb9400400 | (8 << 5) | 8,                           # ldr w8, [x8, #4] (field0 offset)
                     LDRX(a_reg, c_reg, 0),
                     MOVX(0, c_reg),
                     LDRX(1, spr_s, 2),                                   # ldr x1, [xS, #0x10]
                     LDRX(a_reg, a_reg, 3),                               # ldr xA, [xA, #0x18]
                     BLR(a_reg),
                     0x39402000 | (c_reg << 5) | 8,                       # ldrb w8, [xC, #8]
-                    B(at + 24, at + 28),
+                    B(at + 36, at + 40),
+                    RET,
+                ]
+
+            def make_reg(at):
+                if drop_reg: return [NOP, RET]
+                return [
+                    0xb9402400 | (0 << 5) | 10,                          # ldr w10, [x0, #0x24] (slot_count)
+                    0x3900d400 | (reg_c << 5) | 9,                       # strb w9, [xC, #0x35] (slot[0])
+                    0x3900d800 | (reg_c << 5) | reg_r,                   # strb wR, [xC, #0x36] (slot[1])
+                    0x52800040 | reg_r,                                  # mov wR, #2
+                    0x3900dc00 | (reg_c << 5) | reg_r,                   # strb wR, [xC, #0x37] (skip_frames)
+                    RET,
+                ]
+
+            def make_fw(at):
+                if drop_fw: return [NOP, RET]
+                return [
+                    LDRX(fw_w, fw_h, 1),                                 # ldr xW, [xH, #8]
+                    0x9100c000 | (fw_w << 5),                            # add x0, xW, #0x30
+                    0xaa1f03e1,                                          # mov x1, xzr
+                    BL(at + 12, lock_at),                                # bl dtor_30
+                    0x91002000 | (fw_w << 5),                            # add x0, xW, #8
+                    BL(at + 20, lock_at),                                # bl dtor_8
+                    MOVX(0, fw_w),                                       # mov x0, xW  (+24)
+                    BL(at + 28, unlock_at),                              # bl free
+                    STRX(31, fw_h, 1),                                   # str xzr, [xH, #8]
                     RET,
                 ]
 
@@ -670,33 +702,38 @@ class Matching(unittest.TestCase):
 
             def make_gmc(at):
                 g_reg, a_reg, b_reg = 7, 9, 10
-                cbz_imm = -3                                             # +36 -> +24
-                bne_imm = (-8 if bad_gmc_skip else -9)                   # +60 -> +24 (or +28 when bad)
+                cbz_imm = -3                                             # +44 -> +32
+                bne_imm = (-8 if bad_gmc_skip else -9)                   # +68 -> +32 (or +36 when bad)
+                mgr_tgt = mgr_got if gmc_use_got else mgr_global
+                mgr_lo = LDRX(gmc_mgr, gmc_mgr, (mgr_got & 0xfff) // 8) if gmc_use_got else ADDI(gmc_mgr, gmc_mgr, mgr_global & 0xfff)
                 return [
-                    NOP if drop_im else BL(at, im_at),                   # +0  call InstancedModel::isRenderFinished
-                    LDRX(g_reg, gmc_mgr, 0),                             # +4  ldr xG, [xMgr]
-                    LDRX(g_reg, g_reg, 0 if bad_gmc_prefix else ren_off // 8),  # +8  ldr xG, [xG, #ren_off]
-                    0xb4000000 | ((3 & 0x7ffff) << 5) | g_reg,           # +12 cbz xG, skip (+24)
-                    LDRX(g_reg, g_reg, 0xb70 // 8),                      # +16 ldr xG, [xG, #0xb70]
-                    0xb5000000 | ((3 & 0x7ffff) << 5) | g_reg,           # +20 cbnz xG, guard (+32)
-                    LDRX(gmc_d, gmc_s, 3),                               # +24 skip: ldr xD, [xS, #0x18]
-                    RET,                                                 # +28
-                    0xf9400400 | (g_reg << 5) | a_reg,                   # +32 guard: ldr xA, [xG, #8]
-                    0xb4000000 | ((cbz_imm & 0x7ffff) << 5) | a_reg,     # +36 cbz xA, skip (+24)
-                    0xf9400000 | (a_reg << 5) | a_reg,                   # +40 ldr xA, [xA]
-                    0xf240001f | (a_reg << 5),                           # +44 tst xA, #1
-                    0xf9400c00 | (gmc_s << 5) | b_reg,                   # +48 ldr xB, [xS, #0x18]
-                    0x9a9f0000 | (a_reg << 5) | a_reg,                   # +52 csel xA, xA, xzr, eq
-                    0xeb00001f | (a_reg << 16) | (b_reg << 5),           # +56 cmp xB, xA
-                    0x54000001 | ((bne_imm & 0x7ffff) << 5),             # +60 b.ne skip (+24)
-                    0x2a1f03e0,                                          # +64 mov w0, wzr
-                    0x3900001f | (g_reg << 5),                           # +68 strb wzr, [xG]
-                    RET,                                                 # +72
+                    NOP if bad_gmc_mgr else ADRP(gmc_mgr, at, mgr_tgt),  # +0  adrp xMgr, page
+                    NOP if bad_gmc_mgr else mgr_lo,                      # +4  ldr/add xMgr
+                    NOP if drop_im else BL(at + 8, im_at),               # +8  call InstancedModel::isRenderFinished
+                    LDRX(g_reg, gmc_mgr, 0),                             # +12 ldr xG, [xMgr]
+                    LDRX(g_reg, g_reg, 0 if bad_gmc_prefix else ren_off // 8),  # +16 ldr xG, [xG, #ren_off]
+                    0xb4000000 | ((3 & 0x7ffff) << 5) | g_reg,           # +20 cbz xG, skip (+32)
+                    LDRX(g_reg, g_reg, 0xb70 // 8),                      # +24 ldr xG, [xG, #0xb70]
+                    0xb5000000 | ((3 & 0x7ffff) << 5) | g_reg,           # +28 cbnz xG, guard (+40)
+                    LDRX(gmc_d, gmc_s, 3),                               # +32 skip: ldr xD, [xS, #0x18]
+                    RET,                                                 # +36
+                    0xf9400400 | (g_reg << 5) | a_reg,                   # +40 guard: ldr xA, [xG, #8]
+                    0xb4000000 | ((cbz_imm & 0x7ffff) << 5) | a_reg,     # +44 cbz xA, skip (+32)
+                    0xf9400000 | (a_reg << 5) | a_reg,                   # +48 ldr xA, [xA]
+                    0xf240001f | (a_reg << 5),                           # +52 tst xA, #1
+                    0xf9400c00 | (gmc_s << 5) | b_reg,                   # +56 ldr xB, [xS, #0x18]
+                    0x9a9f0000 | (a_reg << 5) | a_reg,                   # +60 csel xA, xA, xzr, eq
+                    0xeb00001f | (a_reg << 16) | (b_reg << 5),           # +64 cmp xB, xA
+                    0x54000001 | ((bne_imm & 0x7ffff) << 5),             # +68 b.ne skip (+32)
+                    0x2a1f03e0,                                          # +72 mov w0, wzr
+                    0x3900001f | (g_reg << 5),                           # +76 strb wzr, [xG]
+                    RET,                                                 # +80
                 ]
 
             fns = {
                 mc_at: make_mc(mc_at), mu_at: make_mu(mu_at), gmc_at: make_gmc(gmc_at),
-                im_at: make_im(im_at), spr_at: make_spr(spr_at), spu_at: make_spu(spu_at),
+                im_at: make_im(im_at), spr_at: make_spr(spr_at), reg_at: make_reg(reg_at),
+                spu_at: make_spu(spu_at), fw_at: make_fw(fw_at),
                 spm_upd_at: [LDRX(0, 0, 1), BL(spm_upd_at + 4, spu_at), RET],
                 ren_upd_at: [LDRX(0, 19, 0 if bad_spm_off else spm_off // 8), BL(ren_upd_at + 4, spm_upd_at), RET],
                 lock_at: [RET], unlock_at: [RET],
@@ -704,26 +741,31 @@ class Matching(unittest.TestCase):
             if dup_mc: fns[0x1100] = make_mc(0x1100)
             out = image(fns)
             struct.pack_into('<Q', out, im_got, mc_global)
+            struct.pack_into('<Q', out, mgr_got, mgr_global)
             return out
 
-        for img, want_words, want_restore in (
+        for img, want_words, want_reg_word in (
             (build(),
              (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08, 0x1a9f27f5, STRX(31, 21, 2),
-              LDRX(11, 0, 4), STRX(31, 11, 0), LDRX(12, 20, 0), LDRX(12, 12, 0x128 // 8), LDRX(12, 12, 0xb00 // 8), BLR(8)),
-             True),
+              LDRX(12, 12, (0x2880 & 0xfff) // 8), LDRX(12, 12, 0x128 // 8), LDRX(12, 12, 0xb00 // 8),
+              LDRX(9, 26, 0x98 // 8), STRX(31, 9, 2), LDRX(11, 0, 4), ADDI(0, 20, 0x40), BLR(8)),
+             0x52800068),
             (build(mc_m=13, mc_f=14, mu_m=15, mu_f=16, im_m=10, im_f=11, im_r=22, im_use_got=False,
-                   spr_s=23, gmc_s=19, gmc_d=20, gmc_mgr=24, ren_off=0x130, spm_off=0xb10),
+                   spr_s=23, reg_r=12, reg_c=2, gmc_s=19, gmc_d=20, gmc_mgr=24, gmc_use_got=False,
+                   ren_off=0x130, spm_off=0xb10, fw_h=21, fw_w=22),
              (0x3400006d, 0x31000dad, 0x340000af, 0x31000def, 0x31000d4a, 0x1a9f27f6, STRX(31, 23, 2),
-              LDRX(11, 19, 4), STRX(31, 11, 0), LDRX(12, 24, 0), LDRX(12, 12, 0x130 // 8), LDRX(12, 12, 0xb10 // 8), BLR(8)),
-             False),
+              ADDI(12, 12, 0x3880 & 0xfff), LDRX(12, 12, 0x130 // 8), LDRX(12, 12, 0xb10 // 8),
+              LDRX(9, 26, 0x98 // 8), STRX(31, 9, 2), LDRX(11, 19, 4), ADDI(0, 22, 0x40), BLR(8)),
+             0x5280006c),
         ):
             matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
             self.assertEqual(len(matches), 1)
             _, start, others, found = matches[0]
             self.assertEqual(
                 (start, others['model unit render finished'], others['instanced model render finished'],
-                 others['screen picker read'], others['game model controller try finalize']),
-                (0x100, 0x300, 0x700, 0x900, 0x500),
+                 others['screen picker read'], others['screen picker register callback'],
+                 others['game model controller try finalize'], others['pre actor model free wrapper']),
+                (0x100, 0x300, 0x700, 0x900, 0xa00, 0x500, 0xe80),
             )
             emitted, puts, pos = [], [], [0x10000]
             def _emit(w, emitted=emitted, pos=pos): emitted.append(w); pos[0] += 4
@@ -732,9 +774,9 @@ class Matching(unittest.TestCase):
             def _here(pos=pos): return pos[0]
             ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, base=start, others=others, found=found)
             totk.stub_screen_pick_finalization(ctx)
-            self.assertEqual(len(puts), 5)
+            self.assertEqual(len(puts), 7)
             for w in want_words: self.assertIn(w, emitted)
-            self.assertEqual(MOVX(0, 19) in emitted, want_restore)
+            self.assertIn((0xa00 + 12, [want_reg_word]), puts)
 
         for bad_img, why in (
             (build(mu_global=0x3840), 'gsys frame counter global mismatch'),
@@ -742,10 +784,14 @@ class Matching(unittest.TestCase):
             (build(drop_mu=True), 'ModelUnit::isRenderFinished'),
             (build(drop_im=True), 'InstancedModel::isRenderFinished'),
             (build(drop_spr=True), 'ScreenPicker::read'),
+            (build(bad_spr_layout=True), 'ScreenPicker::read'),
+            (build(drop_reg=True), 'ScreenPicker::registerCallback'),
             (build(bad_spu_layout=True), 'ScreenPicker::update'),
             (build(bad_spm_off=True), 'ScreenPickerMgr'),
             (build(bad_gmc_skip=True), 'GameModelController::tryFinalize'),
             (build(bad_gmc_prefix=True), 'GameModelController::tryFinalize'),
+            (build(bad_gmc_mgr=True), 'GameModelController::tryFinalize'),
+            (build(drop_fw=True), 'PreActorModelHandle::freeWrapper'),
             (build(dup_mc=True), 'ModelComponent::tryFinalize'),
         ):
             messages = []

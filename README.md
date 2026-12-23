@@ -26,6 +26,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [EA SPORTS FC 26](dm/games/0400C460219B2000/README.md)
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md)
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
+- [Fallout 4 Anniversary Edition](dm/games/0400B7A02454A000/README.md) — character-creation mirror and opening Sanctuary Hills tested with the Mac development build
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
 - [FATAL FRAME II: Crimson Butterfly REMAKE](dm/games/04005550254B8000/README.md) — opening cutscene and forest path tested with the Mac development build
 - [FINAL FANTASY VII REBIRTH](dm/games/04008BE0262BC000/README.md) — opening and Sector 0 tested with the Mac development build

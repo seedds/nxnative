@@ -13,6 +13,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         public readonly TargetLanguage TargetLanguage;
         public readonly ShaderStage Stage;
         public readonly bool Ampere;   // nxnative: the code is Ampere (NVN2) machine code (TranslationFlags.Ampere)
+        public readonly bool ConstShfl;   // nxnative: specialize constant-mask SHFL directly to SPIR-V subgroup shuffle ops (TranslationFlags.MetalConstShfl)
         public readonly ref FeatureFlags UsedFeatures;
 
         public TransformContext(
@@ -25,7 +26,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             TargetLanguage targetLanguage,
             ShaderStage stage,
             bool ampere,
-            ref FeatureFlags usedFeatures)
+            ref FeatureFlags usedFeatures,
+            bool constShfl = false)
         {
             Hfm = hfm;
             Blocks = blocks;
@@ -36,6 +38,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             TargetLanguage = targetLanguage;
             Stage = stage;
             Ampere = ampere;
+            ConstShfl = constShfl;
             UsedFeatures = ref usedFeatures;
         }
     }

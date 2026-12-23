@@ -355,7 +355,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Options.TargetLanguage,
                         Definitions.Stage,
                         Options.Flags.HasFlag(TranslationFlags.Ampere),
-                        ref usedFeatures);
+                        ref usedFeatures,
+                        Options.Flags.HasFlag(TranslationFlags.MetalConstShfl));
 
                     Optimizer.RunPass(context, hasGlobalWrite);
                     TransformPasses.RunPass(context);

@@ -710,7 +710,7 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
 // Metal 4 compiler compiles it again into the current flush period in the background (arch_harvest), so the next start takes it from the file that period writes; the capture
 // compiles it whole, which the draw or the prewarm does not wait for. A pipeline written with other pipelines may sit in a plain file, which a compacting prewarm replaces, so one
 // taken from such a file then is captured again. Without the compiler, or for a function with no Metal 4 descriptor, only the MTLDevice build. *archived: taken from the archive
-static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, NSError **error, int *archived) {
+static id<MTLRenderPipelineState> mtk_build_ex(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, NSError **error, int *archived, int compile) {
     if (archived) *archived = 0;
     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
@@ -731,6 +731,7 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
             if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(fb_used ?: m4, 1);
             return ps;
         }
+        if (!compile) return nil;
         if (g_pre_tool) {
             // The prebuild tool keeps nothing and only wants the archive capture: capture directly on the worker thread instead
             // of compiling via MTLDevice (dev_mps, a plain compile) and then compiling a second time serially on arch_harvest_q.
@@ -738,7 +739,7 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
             if (ps) g_mtk_built++;
             return ps;
         }
-    }
+    } else if (!compile) return nil;
     MTL4FunctionDescriptor *tfd = (off & FN_OFF_SPARSE) && ts ? fn4_of_b(ts->fn, off & FN_OFF_MASK) : nil;
     MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b(ms->fn, off & FN_OFF_MASK) : nil;
     MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) ? fn4_of_b(ff, off) : nil;
@@ -776,6 +777,30 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     if (ps) { if (m4) { g_mtk_built++; arch_harvest(m4, 0); } else g_mtk_dev++; }
     return ps;
 }
+static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, NSError **error, int *archived) {
+    return mtk_build_ex(k, ts, ms, fs, error, archived, 1);
+}
+enum { MTK_PEND_MAX = 64 };
+static struct { pso_key k; id ps; int used, done, archived; } g_mtk_pend[MTK_PEND_MAX];
+static os_unfair_lock g_mtk_pend_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic int g_mtk_pend_done;
+static void mtk_pend_claim(void) {
+    if (!atomic_exchange_explicit(&g_mtk_pend_done, 0, memory_order_acq_rel)) return;
+    pso_key rk[MTK_PEND_MAX]; id rps[MTK_PEND_MAX]; int rarch[MTK_PEND_MAX]; int n = 0;
+    os_unfair_lock_lock(&g_mtk_pend_lock);
+    for (int i = 0; i < MTK_PEND_MAX; i++) {
+        if (g_mtk_pend[i].used && g_mtk_pend[i].done) {
+            rk[n] = g_mtk_pend[i].k; rps[n] = g_mtk_pend[i].ps; rarch[n] = g_mtk_pend[i].archived; n++;
+            g_mtk_pend[i].ps = nil; g_mtk_pend[i].used = g_mtk_pend[i].done = g_mtk_pend[i].archived = 0;
+        }
+    }
+    os_unfair_lock_unlock(&g_mtk_pend_lock);
+    int compacting = g_compact_enabled && atomic_load_explicit(&g_warm_running, memory_order_relaxed);
+    for (int i = 0; i < n; i++) {
+        id val = rps[i] ?: (id)NSNull.null;
+        pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &rk[i], val, rps[i] && rarch[i] && !compacting);
+    }
+}
 static void mtk_bind_key(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
     k->vs = (__bridge void *)ms; k->fs = (__bridge void *)fs;
     k->fsfn = (__bridge void *)(ts ? ts->fn : ms ? ms->fn : nil);   // the third function, distinct from a specialized fragment
@@ -800,13 +825,58 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     k.sb_checked = sb_checked_need3(ts, ms, fs);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
+    mtk_pend_claim();
     id ps = (__bridge id)pso_gen_get(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k);
     if (ps) return ps == NSNull.null ? nil : ps;
+    const char *task = ts ? ts->key : "-";
+    if (pso_async_skip_ready(raster)) {
+        NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
+        ps = mtk_build_ex(&k, ts, ms, fs, &error, &archived, 0);
+        if (ps) {
+            g_bp_pso_n++; g_bp_pso_ns += bp_now() - start;
+            int evictable = archived && !(g_compact_enabled && atomic_load_explicit(&g_warm_running, memory_order_relaxed));
+            pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k, ps, evictable);
+            k.fsfn = NULL;
+            pso_skey sk; char hex[sizeof sk * 2 + 1];
+            pso_skey_from(&k, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+            pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
+            return ps;
+        }
+        int slot = -1, already = 0;
+        os_unfair_lock_lock(&g_mtk_pend_lock);
+        for (int i = 0; i < MTK_PEND_MAX; i++) {
+            if (g_mtk_pend[i].used && !memcmp(&g_mtk_pend[i].k, &k, sizeof k)) { already = 1; break; }
+            if (!g_mtk_pend[i].used && slot < 0) slot = i;
+        }
+        if (!already && slot >= 0) {
+            g_mtk_pend[slot].k = k; g_mtk_pend[slot].ps = nil; g_mtk_pend[slot].done = 0; g_mtk_pend[slot].archived = 0; g_mtk_pend[slot].used = 1;
+        }
+        os_unfair_lock_unlock(&g_mtk_pend_lock);
+        if (already) { atomic_fetch_add_explicit(&g_pso_async_skips, 1, memory_order_relaxed); return nil; }
+        if (slot >= 0) {
+            pso_key rk = k; rk.fsfn = NULL;
+            pso_skey sk; char hex[sizeof sk * 2 + 1];
+            pso_skey_from(&rk, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+            pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
+            atomic_fetch_add_explicit(&g_pso_async_skips, 1, memory_order_relaxed);
+            pso_key bk = k;
+            dispatch_async(pp_bg_queue(), ^{ @autoreleasepool {
+                NSError *be = nil; int arch = 0;
+                id<MTLRenderPipelineState> built = mtk_build_ex(&bk, ts, ms, fs, &be, &arch, 1);
+                if (!built) MLOG("[RED] async task / mesh pipeline failed: task %s mesh %s fragment %s: %s",
+                                 ts ? ts->key : "-", ms->key, fs ? fs->key : "-", be ? be.localizedDescription.UTF8String : "invalid depth/stencil formats");
+                os_unfair_lock_lock(&g_mtk_pend_lock);
+                g_mtk_pend[slot].ps = built; g_mtk_pend[slot].archived = arch; g_mtk_pend[slot].done = 1;
+                os_unfair_lock_unlock(&g_mtk_pend_lock);
+                atomic_store_explicit(&g_mtk_pend_done, 1, memory_order_release);
+            } });
+            return nil;
+        }
+    }
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
     uint64_t elapsed = bp_now() - start;
     g_bp_pso_n++; g_bp_pso_ns += elapsed;
-    const char *task = ts ? ts->key : "-";
     if (!ps) {
         MLOG("[RED] task / mesh pipeline failed: task %s mesh %s fragment %s: %s", task, ms->key, fs ? fs->key : "-",
              error ? error.localizedDescription.UTF8String : "invalid depth/stencil formats");

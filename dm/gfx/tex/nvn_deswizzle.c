@@ -95,12 +95,33 @@ int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void
 int nvn_deswizzle_pick(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, uint32_t step, void *dst, uint32_t nx, uint32_t ny) {
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
     if (!step || nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || slices != 1 || bpb > 16 || (bpb & (bpb - 1))) return -1;
+    if (!nx || !ny) return 0;
     uint32_t lb = nvn_tex_level_gobs(d, level) * 64, bx = row_bytes / bpb;   // lb: the row as laid out (move)
     if (lb < row_bytes) lb = row_bytes;
-    const uint8_t *bl = (const uint8_t *)src + base; uint8_t *o = dst;
-    for (uint32_t j = 0; j < ny; j++) {
-        uint32_t y = j * step + step / 2; if (y >= rows) y = rows - 1;
-        for (uint32_t i = 0; i < nx; i++, o += bpb) { uint32_t x = i * step + step / 2; if (x >= bx) x = bx - 1; memcpy(o, bl + nvn_bl_offset(x * bpb, y, 0, lb, rows, th, td, nvn_gob_order(d)), bpb); }
+    const uint8_t *bl = (const uint8_t *)src + base;
+    const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];
+    uint32_t bh = 1u << th, bd = 1u << td, y_shift = 3 + th, y_mask = (8u * bh) - 1u, half = step >> 1;
+    uint64_t block = 512ull * bh * bd, gobs_x = ((uint64_t)lb + 63) >> 6, row_stride = gobs_x * block;
+    uint64_t xoff[256];
+    for (uint32_t i0 = 0; i0 < nx; i0 += 256) {
+        uint32_t n = nx - i0 < 256 ? nx - i0 : 256;
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t x = (i0 + k) * step + half; if (x >= bx) x = bx - 1;
+            uint32_t xb = x * bpb;
+            xoff[k] = (uint64_t)(xb >> 6) * block + gob->x[(xb >> 4) & 3] + (xb & 15);
+        }
+        for (uint32_t j = 0; j < ny; j++) {
+            uint32_t y = j * step + half; if (y >= rows) y = rows - 1;
+            const uint8_t *row = bl + (uint64_t)(y >> y_shift) * row_stride + (uint64_t)((y & y_mask) >> 3) * 512ull + gob->y[y & 7];
+            uint8_t *o = (uint8_t *)dst + ((size_t)j * nx + i0) * bpb;
+            switch (bpb) {
+            case 16: for (uint32_t k = 0; k < n; k++, o += 16) memcpy(o, row + xoff[k], 16); break;
+            case 8:  for (uint32_t k = 0; k < n; k++, o += 8)  memcpy(o, row + xoff[k], 8);  break;
+            case 4:  for (uint32_t k = 0; k < n; k++, o += 4)  memcpy(o, row + xoff[k], 4);  break;
+            case 2:  for (uint32_t k = 0; k < n; k++, o += 2)  memcpy(o, row + xoff[k], 2);  break;
+            case 1:  for (uint32_t k = 0; k < n; k++)          o[k] = row[xoff[k]];          break;
+            }
+        }
     }
     return 0;
 }

@@ -6996,6 +6996,7 @@ static _Atomic uint64_t g_upload_ns;   // Cumulative time of deswizzle + upload 
 static _Atomic uint64_t g_upload_gpu_ns;
 static id<MTL4CommandBuffer> g_up_cb;
 static id<MTL4ComputeCommandEncoder> g_up_ce;
+static int g_up_dispatched;
 static _Atomic int g_up_alloc_busy[3];
 // Waiting for upload batches to finish (g_up_pending, g_up_alloc_busy): up_complete broadcasts after updating them, so waiters sleep until then (they used to poll every 0.2–1 ms;
 // Three Houses' loader calls QueueFinish after each resource, each one waited up to a millisecond late). The 10 ms timeout is only a safety net
@@ -7161,22 +7162,27 @@ static void up_diag(void);
 static void up_flush(void) {
     up_owner_check("up_flush");
     if (!g_up_cb) return;
-    if (g_up_ce) {
-        m4_end(g_up_ce); g_up_ce = nil;
-    }
-    id<MTL4ComputeCommandEncoder> b = g_nup_blits ? g_up_ce = [g_up_cb computeCommandEncoder] : nil;
-    if (b) [b barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
-    id<MTLTexture> from = nil;
-    for (int i = 0; b && i < g_nup_blits; i++) {
-        up_blit *x = &g_up_blits[i];
-        if (x->bar) [b barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-        if (x->t2b) { enc_b_copy_texture_buffer(b, x->tsrc, x->slice, x->level, x->at, x->size, x->src, x->off, x->row, x->image); continue; }
-        if (!x->tsrc) { enc_b_copy_buffer_texture(b, x->src, x->off, x->row, x->image, x->size, x->dst, x->slice, x->level, x->at); continue; }
-        // The source may be the target of this encoder's earlier copies (a texture uploaded and replaced within one batch)
-        if (x->tsrc != from) { from = x->tsrc; [b barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice]; }
-        enc_b_copy_texture(b, x->tsrc, x->slice, x->level, MTLOriginMake(0, 0, 0), x->size, x->dst, x->slice, x->level, MTLOriginMake(0, 0, 0));
+    id<MTL4ComputeCommandEncoder> b = g_up_ce;
+    if (g_nup_blits) {
+        if (b) {
+            if (g_up_dispatched) [b barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        } else {
+            b = g_up_ce = [g_up_cb computeCommandEncoder];
+            [b barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:resource_vis()];
+        }
+        id<MTLTexture> from = nil;
+        for (int i = 0; i < g_nup_blits; i++) {
+            up_blit *x = &g_up_blits[i];
+            if (x->bar) [b barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+            if (x->t2b) { enc_b_copy_texture_buffer(b, x->tsrc, x->slice, x->level, x->at, x->size, x->src, x->off, x->row, x->image); continue; }
+            if (!x->tsrc) { enc_b_copy_buffer_texture(b, x->src, x->off, x->row, x->image, x->size, x->dst, x->slice, x->level, x->at); continue; }
+            // The source may be the target of this encoder's earlier copies (a texture uploaded and replaced within one batch)
+            if (x->tsrc != from) { from = x->tsrc; [b barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice]; }
+            enc_b_copy_texture(b, x->tsrc, x->slice, x->level, MTLOriginMake(0, 0, 0), x->size, x->dst, x->slice, x->level, MTLOriginMake(0, 0, 0));
+        }
     }
     if (b) { m4_end(b); g_up_ce = nil; }
+    g_up_dispatched = 0;
     id<MTL4CommandBuffer> cb = g_up_cb;
     unsigned slot = (g_up_seq - 1) % 3;
     // Only this upload batch uses its overflow staging. Retire it on upload
@@ -7412,7 +7418,7 @@ static id<MTLBuffer> up_shared_alloc(size_t n, size_t *off) {
     *off = g_up_pblock_off; g_up_pblock_off += need;
     return g_up_pblock;
 }
-static id<MTLBuffer> up_param_alloc(size_t *off) { return up_shared_alloc(64, off); }
+static id<MTLBuffer> up_param_alloc(size_t *off) { return up_shared_alloc(128, off); }
 static void up_blit_add_at(id<MTLBuffer> src, size_t off, size_t row, size_t image, MTLSize size,
                            id<MTLTexture> dst, NSUInteger slice, NSUInteger level, MTLOrigin at) {
     if (g_nup_blits == g_up_blitcap) {
@@ -7783,6 +7789,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                 for(unsigned l=0;l<d.mipmapLevelCount;l++) {
                     size_t poff;id<MTLBuffer> params=up_param_alloc(&poff);
                     if(nvn_deswz_gpu_direct_m4(g_up_ce,g_up_ct,params,poff,(__bridge id<MTLBuffer>)mb,mo,&t->d,l,view)){ok=0;break;}
+                    g_up_dispatched = 1;
                     g_direct_dispatches++;
                 }
                 if(ok){fbd_written(mt);[g_up_texs addObject:mt];g_direct_uploads++;if(!g_cb)up_flush();return mt;}
@@ -7814,13 +7821,19 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         size_t off = 0; int enc_ok = g_up_ce != nil && mb != NULL, nb0 = g_nup_blits;
         for (unsigned l = 0; enc_ok && l < d.mipmapLevelCount; l++) {
             uint32_t w, h, z; tex_lsize(t, l, &w, &h, &z);
-            size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
-            for (unsigned y = 0; y < layers; y++) {
-                if (need && !need[l * layers + y]) { up_copy_add(prev, MTLSizeMake(w, h, z), mt, y, l); continue; }
+            size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh, img = pitch * rows;
+            for (unsigned y = 0; y < layers; ) {
+                if (need && !need[l * layers + y]) { up_copy_add(prev, MTLSizeMake(w, h, z), mt, y, l); y++; continue; }
+                unsigned run = 1;
+                if (z == 1) while (y + run < layers && (!need || need[l * layers + y + run])) run++;
                 size_t poff; id<MTLBuffer> params = up_param_alloc(&poff);   // Metal 4 has no setBytes: the parameter block of each deswizzle is cut from a shared block (no new GPU buffer each time)
-                if (nvn_deswz_gpu_encode_m4(g_up_ce, g_up_ct, params, poff, (__bridge id<MTLBuffer>)mb, src_buf_off, mo, sparse, &t->d, l, y, stg, stg_off + off, pitch)) { enc_ok = 0; break; }
-                up_blit_add(stg, stg_off + off, pitch, pitch * rows, MTLSizeMake(w, h, z), mt, y, l);
-                off += pitch * rows * z;
+                if (nvn_deswz_gpu_encode_layers_m4(g_up_ce, g_up_ct, params, poff, (__bridge id<MTLBuffer>)mb, src_buf_off, mo, sparse, &t->d, l, y, run, stg, stg_off + off, pitch, img)) { enc_ok = 0; break; }
+                g_up_dispatched = 1;
+                for (unsigned k = 0; k < run; k++) {
+                    up_blit_add(stg, stg_off + off, pitch, img, MTLSizeMake(w, h, z), mt, y + k, l);
+                    off += img * z;
+                }
+                y += run;
             }
         }
         if (enc_ok) {
@@ -8277,11 +8290,27 @@ static void sp_op(sp_ops *o, MTL4UpdateSparseTextureMappingOperation x) {
     o->op[o->n++] = x;
 }
 // One look at a texture's tiles: the mapping operations by heap (unmaps, with no heap, last) and the staging of what is uploaded
-typedef struct { NvSparse *s; const tex_t *t; id<MTLTexture> tex; sp_ops *ops; uint32_t nheaps; uint8_t *tile, *tail; id<MTLBuffer> stg, zb; size_t stg_off; uint64_t up, unmapped, stamp; int bw, bh, bpb, force, blitted, need_bar; } sp_look;
+typedef struct { NvSparse *s; const tex_t *t; id<MTLTexture> tex; sp_ops *ops; uint32_t nheaps; uint8_t *tile, *tail; id<MTLBuffer> stg, gpu_stg, zb; size_t stg_off, gpu_stg_off; uint64_t up, unmapped, stamp; int bw, bh, bpb, force, blitted, need_bar; } sp_look;
 static void sp_stg(sp_look *c, size_t n) {
     if (c->stg && c->stg_off + n <= c->stg.length) return;
     c->stg = [g_dev newBufferWithLength:MAX((size_t)8 << 20, n) options:MTLResourceStorageModeShared]; if (!c->stg) MDIE("sparse upload staging");
     up_begin(); res_add(c->stg); [g_up_keep addObject:c->stg]; c->stg_off = 0;
+}
+// Private GPU staging for GPU-deswizzled 64 KB sparse tiles: reuses the open upload block when space remains (never calling up_flush before updateTextureMappings lands).
+static id<MTLBuffer> sp_gpu_stg(sp_look *c, size_t n, size_t *off) {
+    up_begin();
+    size_t need = (n + 255u) & ~((size_t)255u);
+    if (g_up_block && g_up_block_off + need <= g_up_block_size) {
+        *off = g_up_block_off; g_up_block_off += need;
+        return g_up_block;
+    }
+    if (!c->gpu_stg || c->gpu_stg_off + need > c->gpu_stg.length) {
+        c->gpu_stg = [g_dev newBufferWithLength:MAX((size_t)8 << 20, need) options:MTLResourceStorageModePrivate];
+        if (!c->gpu_stg) MDIE("sparse GPU upload staging");
+        res_add(c->gpu_stg); [g_up_keep addObject:c->gpu_stg]; c->gpu_stg_off = 0;
+    }
+    *off = c->gpu_stg_off; c->gpu_stg_off += need;
+    return c->gpu_stg;
 }
 static void sp_zero_3d(sp_look *c, uint32_t l, uint32_t ox, uint32_t oy, uint32_t oz, uint32_t cw, uint32_t ch, uint32_t cz) {
     if (!cw || !ch || !cz || !c->zb) return;
@@ -8382,17 +8411,39 @@ static void sp_tile_3d(sp_look *c, uint32_t i) {
     }
     sp_pidx_set_vrange(s, i, t->pool, a, SP_TILE);
     nvn_sparse_protect_tile(t->pool, a, SP_TILE);
-    nvn_sparse_copy(t->pool, c->tile, a, SP_TILE);
-    sp_stg(c, SP_TILE);
     size_t tpitch = (size_t)(s->tw / c->bw) * c->bpb, trows = s->th / c->bh, timg = tpitch * trows;
-    uint32_t wb, rows, nz;
-    if (nvn_deswizzle_tile_3d(&t->d, l, tx, ty, tz, c->tile, (uint8_t *)c->stg.contents + c->stg_off, tpitch, timg, &wb, &rows, &nz)) { RED_ONCE(148, "sparse tile of format %#x not decoded", t->d.format); return; }
-    if (wb && rows && nz) {
-        up_blit_add_at(c->stg, c->stg_off, tpitch, timg, MTLSizeMake(cw, ch, cz), c->tex, 0, l, MTLOriginMake(x0, y0, z0));
-        if (c->need_bar) { g_up_blits[g_nup_blits - 1].bar = 1; c->need_bar = 0; }
-        c->blitted = 1;
+    uint32_t wb = 0, rows = 0, nz = 0;
+    int gpu_done = 0;
+    if (g_nvn_deswz_gpu && nvn_deswz_gpu_tile_sparse_supported() && !(a & 0xFFFull)) {
+        uint64_t pt[16];
+        up_begin();
+        if (g_up_ce && sp_pages_gpu(t->pool, a, SP_TILE, pt, 0)) {
+            size_t pt_off = 0, poff = 0, dst_off = 0;
+            id<MTLBuffer> pt_buf = up_shared_alloc(sizeof pt, &pt_off);
+            memcpy((uint8_t *)pt_buf.contents + pt_off, pt, sizeof pt);
+            id<MTLBuffer> params = up_param_alloc(&poff);
+            id<MTLBuffer> dst_buf = sp_gpu_stg(c, SP_TILE, &dst_off);
+            if (!nvn_deswz_gpu_tile_m4(g_up_ce, g_up_ct, params, poff, pt_buf, pt_off, 0, 1, &t->d, l, tx, ty, tz, dst_buf, dst_off, tpitch, timg, &wb, &rows, &nz)) {
+                g_up_dispatched = 1; gpu_done = 1;
+                if (wb && rows && nz) {
+                    up_blit_add_at(dst_buf, dst_off, tpitch, timg, MTLSizeMake(cw, ch, cz), c->tex, 0, l, MTLOriginMake(x0, y0, z0));
+                    if (c->need_bar) { g_up_blits[g_nup_blits - 1].bar = 1; c->need_bar = 0; }
+                    c->blitted = 1;
+                }
+            }
+        }
     }
-    c->stg_off += SP_TILE;
+    if (!gpu_done) {
+        nvn_sparse_copy(t->pool, c->tile, a, SP_TILE);
+        sp_stg(c, SP_TILE);
+        if (nvn_deswizzle_tile_3d(&t->d, l, tx, ty, tz, c->tile, (uint8_t *)c->stg.contents + c->stg_off, tpitch, timg, &wb, &rows, &nz)) { RED_ONCE(148, "sparse tile of format %#x not decoded", t->d.format); return; }
+        if (wb && rows && nz) {
+            up_blit_add_at(c->stg, c->stg_off, tpitch, timg, MTLSizeMake(cw, ch, cz), c->tex, 0, l, MTLOriginMake(x0, y0, z0));
+            if (c->need_bar) { g_up_blits[g_nup_blits - 1].bar = 1; c->need_bar = 0; }
+            c->blitted = 1;
+        }
+        c->stg_off += SP_TILE;
+    }
     c->up++;
 }
 // Tile i of layer y (the tail at s->tail_at): the game has mapped all its pages or not, and the Metal tile follows; its content is uploaded when it is newly mapped or its pages were written. Caller holds g_sp_mu
@@ -8448,12 +8499,43 @@ static void sp_tile(sp_look *c, uint32_t y, uint32_t i) {
             up_blit_add_at(c->stg, c->stg_off, pitch, pitch * rows, MTLSizeMake(w, h, 1), c->tex, y, tl, MTLOriginMake(0, 0, 0)); c->stg_off += (pitch * rows + 255) & ~(size_t)255;
         }
     } else {
-        if (p) memcpy(c->tile, p, SP_TILE); else nvn_sparse_copy(t->pool, c->tile, a, SP_TILE);
-        sp_stg(c, SP_TILE);
-        uint32_t wb, rows; size_t tpitch = (size_t)(s->tw / bw) * bpb;   // a tile's row of blocks: 64 KB / its block rows
-        if (nvn_deswizzle_tile(&t->d, l, tx, ty, c->tile, (uint8_t *)c->stg.contents + c->stg_off, tpitch, &wb, &rows)) { RED_ONCE(148, "sparse tile of format %#x not decoded", t->d.format); return; }
-        if (wb && rows) up_blit_add_at(c->stg, c->stg_off, tpitch, tpitch * rows, MTLSizeMake(MIN(s->tw, lw - x0), MIN(s->th, lh - y0), 1), c->tex, y, l, MTLOriginMake(x0, y0, 0));
-        c->stg_off += SP_TILE;
+        uint32_t wb = 0, rows = 0; size_t tpitch = (size_t)(s->tw / bw) * bpb;   // a tile's row of blocks: 64 KB / its block rows
+        int gpu_done = 0;
+        if (g_nvn_deswz_gpu) {
+            up_begin();
+            if (p && nvn_deswz_gpu_tile_supported() && g_up_ce) {
+                void *mb = NULL; uint64_t mo = 0;
+                if (mtl_addr((uint64_t)(uintptr_t)p, SP_TILE, &mb, &mo) && !(mo & 15)) {
+                    size_t poff = 0, dst_off = 0;
+                    id<MTLBuffer> params = up_param_alloc(&poff);
+                    id<MTLBuffer> dst_buf = sp_gpu_stg(c, SP_TILE, &dst_off);
+                    if (!nvn_deswz_gpu_tile_m4(g_up_ce, g_up_ct, params, poff, (__bridge id<MTLBuffer>)mb, 0, mo, 0, &t->d, l, tx, ty, 0, dst_buf, dst_off, tpitch, 0, &wb, &rows, NULL)) {
+                        g_up_dispatched = 1; gpu_done = 1;
+                        if (wb && rows) up_blit_add_at(dst_buf, dst_off, tpitch, tpitch * rows, MTLSizeMake(MIN(s->tw, lw - x0), MIN(s->th, lh - y0), 1), c->tex, y, l, MTLOriginMake(x0, y0, 0));
+                    }
+                }
+            } else if (!p && nvn_deswz_gpu_tile_sparse_supported() && g_up_ce && !(a & 0xFFFull)) {
+                uint64_t pt[16];
+                if (sp_pages_gpu(t->pool, a, SP_TILE, pt, 0)) {
+                    size_t pt_off = 0, poff = 0, dst_off = 0;
+                    id<MTLBuffer> pt_buf = up_shared_alloc(sizeof pt, &pt_off);
+                    memcpy((uint8_t *)pt_buf.contents + pt_off, pt, sizeof pt);
+                    id<MTLBuffer> params = up_param_alloc(&poff);
+                    id<MTLBuffer> dst_buf = sp_gpu_stg(c, SP_TILE, &dst_off);
+                    if (!nvn_deswz_gpu_tile_m4(g_up_ce, g_up_ct, params, poff, pt_buf, pt_off, 0, 1, &t->d, l, tx, ty, 0, dst_buf, dst_off, tpitch, 0, &wb, &rows, NULL)) {
+                        g_up_dispatched = 1; gpu_done = 1;
+                        if (wb && rows) up_blit_add_at(dst_buf, dst_off, tpitch, tpitch * rows, MTLSizeMake(MIN(s->tw, lw - x0), MIN(s->th, lh - y0), 1), c->tex, y, l, MTLOriginMake(x0, y0, 0));
+                    }
+                }
+            }
+        }
+        if (!gpu_done) {
+            if (p) memcpy(c->tile, p, SP_TILE); else nvn_sparse_copy(t->pool, c->tile, a, SP_TILE);
+            sp_stg(c, SP_TILE);
+            if (nvn_deswizzle_tile(&t->d, l, tx, ty, c->tile, (uint8_t *)c->stg.contents + c->stg_off, tpitch, &wb, &rows)) { RED_ONCE(148, "sparse tile of format %#x not decoded", t->d.format); return; }
+            if (wb && rows) up_blit_add_at(c->stg, c->stg_off, tpitch, tpitch * rows, MTLSizeMake(MIN(s->tw, lw - x0), MIN(s->th, lh - y0), 1), c->tex, y, l, MTLOriginMake(x0, y0, 0));
+            c->stg_off += SP_TILE;
+        }
         if (p) sp_tl_of(*sl - 1)->stamp = c->stamp;   // taken before the protection above
     }
     c->up++;
@@ -8734,7 +8816,7 @@ static void tex_zero_fill(id<MTLTexture> mt) {
     }
     if (depth || stencil || multisample) {
         up_begin();
-        if (g_up_ce) { m4_end(g_up_ce); g_up_ce = nil; }
+        if (g_up_ce) { m4_end(g_up_ce); g_up_ce = nil; g_up_dispatched = 0; }
         NSUInteger slices = mt.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
         for (NSUInteger l = 0; l < mt.mipmapLevelCount; l++) for (NSUInteger y = 0; y < slices; y++) {
             MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];

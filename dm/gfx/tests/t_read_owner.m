@@ -106,6 +106,36 @@ static void clear_rgba8(tex_t *t, float r, float g, float b, float a) {
     rp.colorAttachments[0].clearColor = MTLClearColorMake(r, g, b, a);
     enc_r_end(enc_r_begin(rp));
 }
+static void commit_held_and_read(const tex_t *dst, id<MTLTexture> mt_dst, const NVNcopyRegion *reg, uint8_t *out, size_t row, size_t img, const char *label) {
+    uint64_t f_pend = atomic_load_explicit(&g_fence, memory_order_relaxed) + 1;
+    id<MTLTexture> root = mt_dst;
+    while (root.parentTexture) root = root.parentTexture;
+    uint64_t f_rec = atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)root)], memory_order_acquire);
+    char msg[128];
+    snprintf(msg, sizeof msg, "  %s records destination write fence", label);
+    CHECK(f_rec == f_pend, msg);
+    id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
+    rec_drain();
+    [g_q4 waitForEvent:gate value:1];
+    uint64_t f_sub = mtl_sub_commit();
+    dispatch_semaphore_t released = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        usleep(10000);
+        gate.signaledValue = 1;
+        dispatch_semaphore_signal(released);
+    });
+    as_reader();
+    memset(out, 0xEE, img);
+    mtl_read_texels(dst, 0, 0, reg, out, row, img);
+    snprintf(msg, sizeof msg, "  %s ReadTexels waited for held submission", label);
+    CHECK(atomic_load_explicit(&g_done, memory_order_acquire) >= f_sub, msg);
+    dispatch_semaphore_wait(released, DISPATCH_TIME_FOREVER);
+    g_sub_thread = pthread_self();
+}
+static int all_byte(const uint8_t *p, size_t n, uint8_t v) {
+    for (size_t i = 0; i < n; i++) if (p[i] != v) return 0;
+    return 1;
+}
 static void case_d_readback_fence(void) {
     printf("d: per-texture ReadTexels write-fence wait\n");
     uint8_t *gmem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (gmem == MAP_FAILED) abort();
@@ -188,8 +218,69 @@ static void case_d_readback_fence(void) {
     } else {
         CHECK(1, "  heap-aliased check skipped (no shared heap)");
     }
+
+    // 6. Uncompressed alias lazy copy and zero-fill (ua_sync_tex) record the destination write fence:
+    //    with the R8 write completed in an earlier submission and the R8 -> RGBA8 copy held on g_q4,
+    //    a non-submit-thread ReadTexels on RGBA8 must wait instead of reading stale zeros from q_cb().
+    NVNtexture ua_r8 = {0}, ua_rgba = {0};
+    h_nvnTextureBuilderSetFlags(&tb, 0);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&gpool, 0x40000);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R8);
+    h_nvnTextureBuilderSetWidth(&tb, 16); h_nvnTextureBuilderSetHeight(&tb, 4);
+    CHECK(h_nvnTextureInitialize(&ua_r8, &tb), "  uncompressed alias R8 initialized");
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetWidth(&tb, 4); h_nvnTextureBuilderSetHeight(&tb, 4);
+    CHECK(h_nvnTextureInitialize(&ua_rgba, &tb), "  uncompressed alias RGBA8 initialized");
+    tex_t *r8 = (tex_t *)&ua_r8, *rgba = (tex_t *)&ua_rgba;
+    id<MTLBuffer> pat37 = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    res_add(pat37);
+    memset(pat37.contents, 37, 64);
+    mtl_sub_begin();
+    id<MTLTexture> mt_r8 = tex_mtl(r8), mt_rgba = tex_mtl(rgba);
+    enc_b_copy_buffer_texture(blit(), pat37, 0, 16, 64, MTLSizeMake(16, 4, 1), mt_r8, 0, 0, MTLOriginMake(0, 0, 0));
+    ua_note_write(r8, mt_r8, 0, 0);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "  R8 store submission completes");
+    mtl_sub_begin();
+    ua_before_read(rgba, mt_rgba);
+    commit_held_and_read(rgba, mt_rgba, &reg, px, 16, sizeof px, "uncompressed alias copy");
+    CHECK(all_byte(px, sizeof px, 37), "  uncompressed alias copy returns 37 instead of stale 0");
+
+    mtl_sub_begin();
+    ua_note_write(r8, mt_r8, 1, 1);   // whole-level zero clear on R8 -> ua_sync_tex zero-fill on RGBA8
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "  R8 zero-clear note completes");
+    mtl_sub_begin();
+    ua_before_read(rgba, mt_rgba);
+    commit_held_and_read(rgba, mt_rgba, &reg, px, 16, sizeof px, "uncompressed alias zero-fill");
+    CHECK(all_byte(px, sizeof px, 0), "  uncompressed alias zero-fill returns 0 instead of stale 37");
+
+    // 7. Compressed partner copy (bcp_after_to -> bcp_blocks) records the compressed partner's write fence.
+    NVNtexture bc_u = {0}, bc_c = {0};
+    h_nvnTextureBuilderSetFlags(&tb, 0);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&gpool, 0x50000);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA32UI);
+    h_nvnTextureBuilderSetWidth(&tb, 4); h_nvnTextureBuilderSetHeight(&tb, 4);
+    CHECK(h_nvnTextureInitialize(&bc_u, &tb), "  compressed alias RGBA32UI initialized");
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_BPTC_UNORM);
+    h_nvnTextureBuilderSetWidth(&tb, 16); h_nvnTextureBuilderSetHeight(&tb, 16);
+    CHECK(h_nvnTextureInitialize(&bc_c, &tb), "  compressed alias BC7 initialized");
+    tex_t *bcu = (tex_t *)&bc_u, *bcc = (tex_t *)&bc_c;
+    mtl_reg_tex(20, bcu, NULL); mtl_reg_tex(21, bcc, NULL);
+    mtl_sub_begin();
+    id<MTLTexture> mt_bcu = tex_mtl(bcu), mt_bcc = tex_mtl(bcc);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "  compressed alias init completes");
+    id<MTLBuffer> pat5a = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    res_add(pat5a);
+    memset(pat5a.contents, 0x5A, 256);
+    mtl_sub_begin();
+    enc_b_copy_buffer_texture(blit(), pat5a, 0, 64, 256, MTLSizeMake(4, 4, 1), mt_bcu, 0, 0, MTLOriginMake(0, 0, 0));
+    bcp_after(bcu, 0, 0, NULL);
+    uint8_t bc_px[256]; NVNcopyRegion bc_reg = {0, 0, 0, 16, 16, 1};
+    commit_held_and_read(bcc, mt_bcc, &bc_reg, bc_px, 64, sizeof bc_px, "compressed partner copy");
+    CHECK(all_byte(bc_px, sizeof bc_px, 0x5A), "  compressed partner copy returns 0x5A instead of stale 0");
     as_reader();
 
+    h_nvnTextureFinalize(&bc_c); h_nvnTextureFinalize(&bc_u);
+    h_nvnTextureFinalize(&ua_rgba); h_nvnTextureFinalize(&ua_r8);
     h_nvnTextureFinalize(&h2); h_nvnTextureFinalize(&h1);
     h_nvnTextureFinalize(&tc); h_nvnTextureFinalize(&tbx); h_nvnTextureFinalize(&ta);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&gpool);

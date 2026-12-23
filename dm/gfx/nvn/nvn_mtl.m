@@ -17267,14 +17267,24 @@ static const uint8_t *index_cpu_view_(const p_draw_idx *di, int after_drain) {
 }
 static const uint8_t *index_cpu_view(const p_draw_idx *di) { return index_cpu_view_(di, 0); }
 // A failed full-stream lookup can recover a prefix for a direct indexed draw when the CPU can see the same indices the GPU will read.
+// Returns 1 with the highest effective vertex index in *last, 0 when indices cannot be read on the CPU (or all indices are restart markers),
+// and -1 when CPU-visible indices demonstrably produce an out-of-range vertex index.
 static int vbuf_index_last(const p_draw_idx *di, uint64_t *last) {
     const uint8_t *src = index_cpu_view(di);
     if (!src) return 0;
     int isz = 1 << di->itype;
-    uint32_t mn, mx;
-    ix_minmax(src, isz, di->count, &mn, &mx);   // Including restart indices can only make this proof more conservative.
+    uint32_t mn = UINT32_MAX, mx = 0;
+    if (S.restart.on && (uint64_t)S.restart.index < (1ull << (8u * (unsigned)isz))) {
+        uint32_t rst = S.restart.index;
+        if (isz == 1) for (int32_t i = 0; i < di->count; i++) { uint32_t x = src[i]; if (x == rst) continue; if (x < mn) mn = x; if (x > mx) mx = x; }
+        else if (isz == 2) for (int32_t i = 0; i < di->count; i++) { uint32_t x = ((const uint16_t *)(const void *)src)[i]; if (x == rst) continue; if (x < mn) mn = x; if (x > mx) mx = x; }
+        else for (int32_t i = 0; i < di->count; i++) { uint32_t x = ((const uint32_t *)(const void *)src)[i]; if (x == rst) continue; if (x < mn) mn = x; if (x > mx) mx = x; }
+        if (mn > mx) return 0;
+    } else {
+        ix_minmax(src, isz, di->count, &mn, &mx);
+    }
     int64_t hi = (int64_t)mx + di->base_vertex;
-    if ((int64_t)mn + di->base_vertex < 0 || hi > UINT32_MAX) return 0;
+    if ((int64_t)mn + di->base_vertex < 0 || hi > UINT32_MAX) return -1;
     *last = (uint64_t)hi;
     return 1;
 }
@@ -17290,15 +17300,22 @@ static uint64_t vbuf_draw_bytes(int st, const nvn_refl *rf, const p_draw *dw, co
         uint64_t end = S.attr[a].offset + (uint64_t)width;
         if (end > attr_end) attr_end = end;
     }
-    if (!attr_end || (!vstream_last(st, dw, di, &last) && (S.stream[st].divisor || !vbuf_index_last(di, &last)))) return 0;
-    return last * S.stream[st].stride + attr_end;
+    if (!attr_end) return 0;
+    if (!vstream_last(st, dw, di, &last)) {
+        if (S.stream[st].divisor) return 0;
+        int ir = vbuf_index_last(di, &last);
+        if (ir <= 0) return ir < 0 ? UINT64_MAX : 0;
+    }
+    uint64_t stride = S.stream[st].stride;
+    if (stride && last > (UINT64_MAX - attr_end) / stride) return UINT64_MAX;
+    return last * stride + attr_end;
 }
-// A sparse virtual vertex pool can bind its full virtual reservation while only the leading pages used by the draw are mapped
-// (RE Engine's indirect vertex stream on Monster Hunter Stories 3). When the draw cannot bound the fetched range (e.g. an indirect
-// draw or GPU-written index buffer), fall back to the contiguous mapped prefix of a virtual pool just as storage buffers do.
-static int vbuf_sparse_prefix(uint64_t addr, uint64_t size, void **mb, uint64_t *mo, uint64_t *gpu, uint64_t *mapped_out) {
-    uint64_t plo = 0, phi = 0; uint32_t pflags = 0;
-    if (!mtl_pool_span_flags(addr, &plo, &phi, &pflags) || !(pflags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || phi <= addr) return 0;
+// A vertex stream can bind from an offset inside a memory pool with a declared size extending past the pool end (MGS4's double-buffered
+// dynamic VFX ring buffer) or past the mapped pages of a sparse virtual pool (RE Engine on Monster Hunter Stories 3). When the draw cannot
+// bound the fetched range on the CPU (e.g. an indirect draw or GPU-written index buffer), fall back to the contiguous mapped prefix [addr, phi).
+static int vbuf_pool_prefix(uint64_t addr, uint64_t size, void **mb, uint64_t *mo, uint64_t *gpu, uint64_t *mapped_out) {
+    uint64_t plo = 0, phi = 0;
+    if (!mtl_pool_span(addr, &plo, &phi) || phi <= addr) return 0;
     uint64_t mapped = phi - addr;
     if (mapped >= size || !mtl_gpu_addr(addr, mapped, mb, mo, gpu)) return 0;
     if (mapped_out) *mapped_out = mapped;
@@ -17420,10 +17437,10 @@ static int bind_vbufs_ex(__unsafe_unretained id<MTL4RenderCommandEncoder> en, co
                     enc_r_vbuf_vb_s(en, VB_SLOT(s), gpu, S.stream[s].stride);   // this lookup only proved the current draw's range
                     continue;
                 }
-                if (!bytes && !(addr & 3) && (used >> s & 1) && vbuf_sparse_prefix(addr, size, &mb, &mo, &gpu, &mapped)) {
+                if (!bytes && !(addr & 3) && (used >> s & 1) && vbuf_pool_prefix(addr, size, &mb, &mo, &gpu, &mapped)) {
                     g_vbuf_prefix_mask |= 1u << s;
                     g_vbuf_prefix_bytes[s] = mapped;
-                    PD("v %llu stream %d at %#llx: mapped sparse prefix %llu of %llu declared bytes", g_stat_pass, s,
+                    PD("v %llu stream %d at %#llx: mapped pool prefix %llu of %llu declared bytes", g_stat_pass, s,
                        (unsigned long long)addr, (unsigned long long)mapped, (unsigned long long)size);
                     enc_r_vbuf_vb_s(en, VB_SLOT(s), gpu, S.stream[s].stride);
                     continue;
@@ -17496,8 +17513,8 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
                     const pc_ent *c = pc_get(addr, size); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { m->pc = *c; vbp_insert_addr(gen, addr, c); } else m->pc.hi = 0; }
             } else {
                 uint64_t bytes = !(addr & 3) ? vbuf_draw_bytes(st, rf, dw, di) : 0;
-                if (!((bytes && bytes < size && mtl_gpu_addr(addr, (bytes + 3) & ~3ull, &mb, &mo, &gpu))
-                      || (!bytes && !(addr & 3) && vbuf_sparse_prefix(addr, size, &mb, &mo, &gpu, NULL)))) {
+                if (!((bytes && bytes < size && bytes <= UINT64_MAX - 3 && mtl_gpu_addr(addr, (bytes + 3) & ~3ull, &mb, &mo, &gpu))
+                      || (!bytes && !(addr & 3) && vbuf_pool_prefix(addr, size, &mb, &mo, &gpu, NULL)))) {
                     bad_mask |= 1u << st; continue;   // the pulling shader loads whole words
                 }
             }

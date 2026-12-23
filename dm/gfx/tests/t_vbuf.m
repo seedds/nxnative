@@ -337,7 +337,8 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 4; i++) EXPECT("the read empty stream reads zero", 0, ((const uint32_t *)out.contents)[24 * 4 + i]);
     S.vbuf[0] = (NVNbufferRange){(uint64_t)tri, 8};
     S.nattr = 0; S.stream[0].stride = 0; vbuf_prepare(NULL, NULL, NULL);
-    // Snowdrop binds the whole size of a buffer from an offset inside it. A draw within the mapped prefix can read it; a larger or unknown draw cannot.
+    // Snowdrop and MGS4 bind the whole size of a buffer from an offset inside it. A direct draw within the mapped prefix uses its exact bound,
+    // a draw with unknown CPU bounds (indirect or GPU-written indices) binds the contiguous mapped pool prefix, and a provably over-range draw fails.
     uint32_t *pool_tail = (uint32_t *)((uint8_t *)mem + size - 16);
     *pool_tail = 0x5a17c0deu;
     S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x0a, .stream = 0}; S.stream[0].stride = 4;
@@ -350,7 +351,8 @@ int main(void) { @autoreleasepool {
     uint16_t indices[] = {0, 2, 1};
     memcpy((void *)indexed.ibuf, indices, sizeof indices);
     indexed.ind = (uint64_t)mem;
-    EXPECT("an indirect draw cannot reuse a shorter binding", 0, bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("an indirect draw binds the mapped pool tail instead of reusing the 4-byte cache", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("indirect draw on physical pool records mapped tail length", 16, g_vbuf_prefix_bytes[0]);
     indexed.ind = 0;
     EXPECT("a direct draw can bind the mapped prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &short_draw, NULL));
     EXPECT("format conversion uses the mapped prefix", 1, g_vbuf_prefix_mask);
@@ -367,15 +369,31 @@ int main(void) { @autoreleasepool {
     EXPECT("indexed prefix includes the largest index plus base vertex", 16, g_vbuf_prefix_bytes[0]);
     pull_layout_fill(&L, &rf, NULL, &indexed);
     EXPECT("indexed pulling can bind the same prefix", g_vt_addr[VB_SLOT(0)], L.s[0].base);
+    // Primitive restart sentinels in CPU-readable index buffers do not count as vertex indices when restart is enabled.
+    uint16_t rst_indices[] = {0, 0xffffu, 1};
+    memcpy((void *)indexed.ibuf, rst_indices, sizeof rst_indices);
+    S.restart = (p_prim_restart){.on = 0, .index = 0xffffu};
+    EXPECT("0xffff index without restart enabled is rejected as out of pool", 0, bind_vbufs(en, &rf, NULL, &indexed));
+    S.restart.on = 1;
+    EXPECT("0xffff restart index with restart enabled binds real vertex prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("restart-aware prefix excludes 0xffff sentinel", 12, g_vbuf_prefix_bytes[0]);
+    S.restart.on = 0;
+    memcpy((void *)indexed.ibuf, indices, sizeof indices);
     indexed.base_vertex = 2;
     EXPECT("indexed draw that reaches beyond the pool is rejected", 0, bind_vbufs(en, &rf, NULL, &indexed));
     indexed.base_vertex = -1;
-    EXPECT("negative effective index cannot prove a prefix", 0, bind_vbufs(en, &rf, NULL, &indexed));
-    indexed.base_vertex = 1;
-    pend_add(indexed.ibuf, sizeof indices, 2);
-    EXPECT("pending index copy prevents a prefix based on stale data", 0, bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("negative effective index is rejected", 0, bind_vbufs(en, &rf, NULL, &indexed));
     pull_layout_fill(&L, &rf, NULL, &indexed);
-    EXPECT("indexed pulling also rejects pending indices", 0, L.s[0].base);
+    EXPECT("pulling also rejects negative effective index", 0, L.s[0].base);
+    indexed.base_vertex = 1;
+    // Pending GPU copy into the index buffer (e.g. MGS4 dynamic VFX): CPU does not trust stale index bytes and binds the mapped pool tail.
+    uint16_t stale_bad[] = {99, 99, 99};
+    memcpy((void *)indexed.ibuf, stale_bad, sizeof stale_bad);
+    pend_add(indexed.ibuf, sizeof indices, 2);
+    EXPECT("pending index copy ignores stale CPU bytes and binds mapped pool tail", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("pending index copy uses pool tail length", 16, g_vbuf_prefix_bytes[0]);
+    pull_layout_fill(&L, &rf, NULL, &indexed);
+    EXPECT("indexed pulling with pending index copy also binds mapped pool tail", g_vt_addr[VB_SLOT(0)], L.s[0].base);
     enc_r_end(en); finish();
     EXPECT("mapped prefix reads its vertex", *pool_tail, ((const uint32_t *)out.contents)[25 * 4]);
     S.vbuf[0] = (NVNbufferRange){(uint64_t)tri, 8};
@@ -454,8 +472,13 @@ int main(void) { @autoreleasepool {
         pull_layout Lp; pull_layout_fill(&Lp, &rf, &ind, NULL);
         EXPECT("pulling layout binds sparse virtual prefix", vgpu, Lp.s[0].base);
         EXPECT("direct draw past sparse mapped prefix still fails", 0, (uint64_t)bind_vbufs(en, &rf, &over, NULL));
+        uint64_t p_gpu = 0; mtl_gpu_addr((uint64_t)(uintptr_t)mem, size, &b_, &o_, &p_gpu);
         S.vbuf[0] = (NVNbufferRange){(uint64_t)(uintptr_t)mem, 1024 * 1024};
-        EXPECT("indirect draw past non-virtual pool still fails", 0, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
+        EXPECT("indirect draw on physical pool binds mapped pool prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
+        EXPECT("physical pool prefix length matches pool size", size, g_vbuf_prefix_bytes[0]);
+        EXPECT("physical pool prefix GPU address matches pool base", p_gpu, g_vt_addr[VB_SLOT(0)]);
+        pull_layout_fill(&Lp, &rf, &ind, NULL);
+        EXPECT("pulling layout binds physical pool prefix", p_gpu, Lp.s[0].base);
         enc_r_end(en); finish();
         memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0;
         mtl_pool_del(vmem); mtl_drain(); free(vmem);

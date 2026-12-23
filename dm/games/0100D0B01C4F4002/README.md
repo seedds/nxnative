@@ -24,6 +24,13 @@ keeps stray triangles from crossing the scene.
   shaders and `main` supplied 15. All 998 compiled on the Mac.
 - [Queue builder size getters](../../../docs/reference/nvn-objects.md#queue-builder-size-getters)
   covers the size requested at startup.
+- [A vertex stream bound past its memory pool](../../../docs/reference/rendering.md#a-vertex-stream-bound-past-its-memory-pool):
+  MGS4 double-buffers its 3 MiB dynamic VFX vertex stream inside an
+  `0x810000`-byte physical pool and uploads its indices via
+  `CopyBufferToBuffer`, causing 52–68 indexed soft-particle draws to be
+  skipped on every odd frame (flickering smoke, [GitHub issue #4345](https://github.com/seedds/nxnative/issues/4345)).
+  `vbuf_pool_prefix()` binds the mapped pool tail so all odd-frame draws
+  execute cleanly with zero `[RED]` lines.
 
 ## Frame rate
 
@@ -63,8 +70,8 @@ getter runs at setup and no speedup is attributed to it.
 
 Campaign performance and later transitions remain untested.
 
-**Open.** A draw was skipped on some entries to the range at both 30
-and 60 fps (vertex stream 0 outside a tracked pool). The scene appeared
-intact in both modes. The cause and any visible effect are unknown.
-The warning is reported only once per process, so it cannot establish
-a count of dropped draws.
+**Resolved.** The skipped vertex stream 0 draws (reported once per process
+on entry to the range and during Act 1 gameplay) were the odd-frame dynamic
+VFX draws fixed by [A vertex stream bound past its memory pool](../../../docs/reference/rendering.md#a-vertex-stream-bound-past-its-memory-pool);
+a 6-frame Act 1 Ground Zero pass dump after the fix logged 0 skipped draws
+and 0 `[RED]` lines (53–70 odd-frame draws bound via `vbuf_pool_prefix`).

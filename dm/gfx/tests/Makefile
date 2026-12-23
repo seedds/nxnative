@@ -163,6 +163,14 @@ check_t_rt_sub_depth: t_rt_sub_depth
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RT_SUB_DEPTH=1 ./t_rt_sub_depth
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_SUB_DEPTH=0 ./t_rt_sub_depth
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RT_SUB_DEPTH=0 ./t_rt_sub_depth
+t_rpa_dead_load: $(OBJ_DIR)/t/t_rpa_dead_load.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_rpa_dead_load
+check_t_rpa_dead_load: t_rpa_dead_load
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_DEAD_LOAD=1 ./t_rpa_dead_load
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_DEAD_LOAD=1 ./t_rpa_dead_load
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_DEAD_LOAD=0 ./t_rpa_dead_load
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_DEAD_LOAD=0 ./t_rpa_dead_load
 # The run list: every t_*.c and t_*.m but those in NOT_RUN. `make run` builds them all (in parallel with -j), then runs them one after another, each through its check_
 # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
 # runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_present_queue_front, t_gpu_lost_front, t_link_ticks_screen),

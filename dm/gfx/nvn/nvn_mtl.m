@@ -6174,7 +6174,7 @@ static uintptr_t g_q2_hw_htk[Q2_HAZ_HT], g_q2_hr_htk[Q2_HAZ_HT];
 static uint32_t g_q2_hw_htg[Q2_HAZ_HT], g_q2_hr_htg[Q2_HAZ_HT];
 static uint32_t g_q2_sub_gen = 1;
 static uint64_t g_q2_hneed[2];
-static inline uintptr_t q2_haz_root(__unsafe_unretained id<MTLTexture> t) {
+static uintptr_t q2_haz_walk(__unsafe_unretained id<MTLTexture> t) {
     while (t.parentTexture) t = t.parentTexture;
     // Placement-heap textures (resolution families NvImageHeap, storage pairs NvStoragePair, recycled heaps NvRecycledHeap)
     // alias the same GPU memory at offset 0 of their heap; automatic heaps (STAND_HEAP) pack unrelated textures and keep per-texture keys.
@@ -6182,6 +6182,35 @@ static inline uintptr_t q2_haz_root(__unsafe_unretained id<MTLTexture> t) {
     if (h && h.type == MTLHeapTypePlacement) return (uintptr_t)(__bridge void *)h;
     return (uintptr_t)(__bridge void *)t;
 }
+// A texture's parent and heap never change, so its key is cached by address (4096 sets, 2 ways). Each cached texture owns a tag as an
+// associated object: the runtime releases it as the texture deallocates, before the address can be reused, and the tag empties the entry.
+// Only the replay stream fills entries; tags die on any thread. read_gen: the g_q2_sub_gen that last recorded a read of this texture.
+typedef struct { _Atomic uintptr_t tex; uintptr_t key; uint32_t read_gen; } q2_rc_entry;
+static q2_rc_entry g_q2_rc[4096][2];
+static inline q2_rc_entry *q2_rc_set(uintptr_t p) { return g_q2_rc[(uint64_t)p * 0x9e3779b97f4a7c15ull >> 52]; }
+@interface NvQ2Tag : NSObject { @public uintptr_t tex; } @end
+@implementation NvQ2Tag
+- (void)dealloc {
+    q2_rc_entry *s = q2_rc_set(tex);
+    for (int w = 0; w < 2; w++) { uintptr_t p = tex; atomic_compare_exchange_strong(&s[w].tex, &p, 0); }
+}
+@end
+static q2_rc_entry *q2_rc_get(__unsafe_unretained id<MTLTexture> t) {
+    uintptr_t p = (uintptr_t)(__bridge void *)t;
+    q2_rc_entry *s = q2_rc_set(p);
+    for (int w = 0; w < 2; w++) if (atomic_load_explicit(&s[w].tex, memory_order_relaxed) == p) return &s[w];
+    static const char tag_key;
+    if (!objc_getAssociatedObject(t, &tag_key)) {
+        NvQ2Tag *tag = [NvQ2Tag new]; tag->tex = p;
+        objc_setAssociatedObject(t, &tag_key, tag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    static unsigned evict;
+    int w = !atomic_load(&s[0].tex) ? 0 : !atomic_load(&s[1].tex) ? 1 : (int)(evict++ & 1);
+    s[w].key = q2_haz_walk(t); s[w].read_gen = 0;
+    atomic_store(&s[w].tex, p);
+    return &s[w];
+}
+static inline uintptr_t q2_haz_root(__unsafe_unretained id<MTLTexture> t) { return q2_rc_get(t)->key; }
 static inline uintptr_t q2_haz_page_key(uint64_t pg) { return (uintptr_t)((pg << 1) | 1u); }
 static inline unsigned q2_haz_slot(uintptr_t k) {
     uint64_t h = (uint64_t)k;
@@ -6238,6 +6267,7 @@ static void q2_haz_sub_reset(void) {
     if (!++g_q2_sub_gen) {
         memset(g_q2_hw_htg, 0, sizeof g_q2_hw_htg);
         memset(g_q2_hr_htg, 0, sizeof g_q2_hr_htg);
+        for (int i = 0; i < 4096; i++) g_q2_rc[i][0].read_gen = g_q2_rc[i][1].read_gen = 0;
         g_q2_sub_gen = 1;
     }
 }
@@ -6303,8 +6333,12 @@ static void q2_haz_note_read_key(uintptr_t k) {
 static inline void q2_haz_note_write(__unsafe_unretained id<MTLTexture> t) {
     if (__builtin_expect(q2_active_sub() && t != nil, 0)) q2_haz_note_write_key(q2_haz_root(t));
 }
+// The hazard table only changes at commit, which starts a new generation: a repeated read within one records nothing new.
 static inline void q2_haz_note_read(__unsafe_unretained id<MTLTexture> t) {
-    if (__builtin_expect(q2_active_sub() && t != nil, 0)) q2_haz_note_read_key(q2_haz_root(t));
+    if (__builtin_expect(q2_active_sub() && t != nil, 0)) {
+        q2_rc_entry *e = q2_rc_get(t);
+        if (e->read_gen != g_q2_sub_gen) { e->read_gen = g_q2_sub_gen; q2_haz_note_read_key(e->key); }
+    }
 }
 static void q2_haz_note_pool_write(void) {
     if (!q2_active_sub()) return;

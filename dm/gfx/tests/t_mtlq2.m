@@ -883,6 +883,67 @@ static void test_symmetric_hazard_tracker(void) {
     res_remove(sib_b); res_remove(sib_a); res_remove(pheap); res_commit();
 }
 
+static int q2_rc_holds(uintptr_t p) {
+    q2_rc_entry *e = q2_rc_set(p);
+    return atomic_load(&e[0].tex) == p || atomic_load(&e[1].tex) == p;
+}
+static void test_hazard_key_cache(void) {
+    printf("=== test_hazard_key_cache ===\n");
+    mtl_finish_gpu();
+    q2_haz_reset_all();
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    enum { N = 64 };
+    uintptr_t at[N], view_at[N];
+    int keyed = 1, held = 1, emptied = 1;
+    // Textures and views die and new ones may take their addresses: no entry may outlive its texture
+    for (int round = 0; round < 4; round++) {
+        @autoreleasepool {
+            for (int i = 0; i < N; i++) {
+                id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
+                id<MTLTexture> v = [t newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+                at[i] = (uintptr_t)(__bridge void *)t; view_at[i] = (uintptr_t)(__bridge void *)v;
+                keyed &= q2_haz_root(v) == at[i]; held &= q2_rc_holds(view_at[i]);
+                keyed &= q2_haz_root(t) == at[i]; held &= q2_rc_holds(at[i]);
+                keyed &= q2_haz_root(v) == at[i];
+            }
+        }
+        for (int i = 0; i < N; i++) emptied &= !q2_rc_holds(at[i]) && !q2_rc_holds(view_at[i]);
+    }
+    CHECK(keyed, "Cached keys of a texture and its view equal the root texture, before and after its address is reused");
+    CHECK(held, "A looked-up texture and view are cached");
+    CHECK(emptied, "A texture's cache entry is emptied as the texture deallocates");
+    // More live textures than one set holds: eviction and refill keep each key right
+    enum { M = 12000 };
+    static id<MTLTexture> many[M];
+    static uintptr_t many_at[M];
+    int right = 1;
+    @autoreleasepool {
+        for (int i = 0; i < M; i++) { many[i] = [g_dev newTextureWithDescriptor:td]; many_at[i] = (uintptr_t)(__bridge void *)many[i]; }
+        for (int pass = 0; pass < 2; pass++)
+            for (int i = 0; i < M; i++) right &= q2_haz_root(many[i]) == many_at[i];
+        for (int i = 0; i < M; i++) many[i] = nil;
+    }
+    for (int i = 0; i < M; i++) right &= !q2_rc_holds(many_at[i]);
+    CHECK(right, "Keys stay right through eviction, and evicted or cached textures leave no entry when released");
+    // Within one generation a repeated read records once; the next generation records it again
+    id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
+    mtl_sub_begin();
+    q2_haz_note_read(t); q2_haz_note_read(t);
+    int once = g_q2_nhr == 1;
+    uint64_t zero_need[2] = {0, 0};
+    mtl_sub_route(0, zero_need);
+    uint64_t f = mtl_sub_commit();
+    int stamped = q2_haz_get_r(q2_haz_root(t), 0) == f;
+    mtl_sub_begin();
+    q2_haz_note_read(t);
+    CHECK(once && stamped && g_q2_nhr == 1, "A read is recorded once per generation and again in the next");
+    mtl_sub_route(0, zero_need);
+    mtl_sub_commit();
+    mtl_finish_gpu();
+}
+
 static void test_gpu_lost_release_events(void) {
     printf("=== test_gpu_lost_release_events ===\n");
     mtl_finish_gpu();
@@ -920,6 +981,7 @@ int main(void) {
     test_guard1b_fast_freed_event_write();
     test_guard2_ub_snap_um_overlay();
     test_symmetric_hazard_tracker();
+    test_hazard_key_cache();
     test_gpu_lost_release_events();
     printf("t_mtlq2: %d/%d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;

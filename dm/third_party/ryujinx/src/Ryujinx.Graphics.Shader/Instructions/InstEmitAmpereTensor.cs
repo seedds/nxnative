@@ -549,6 +549,27 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return;
             }
 
+            if (!x.Bit(80))
+            {
+                (ASrc sa, ASrc sb, ASrc sc) = AAluSrcs(context, x, abs: false, neg: false);
+                sa = sa.WithMods(x.Bit(72), x.Bit(73));
+                ASrc slot32 = x.Form is 1 or 4 or 5 or 6 ? sb : sc;
+                slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+                int swA = x.Bits(74, 76);
+                int swB = slot32.Kind == AKind.Imm ? 0 : x.Bits(60, 62);
+                if (swA != 1 && swB != 1)
+                {
+                    Operand oa = AGet(context, sa);
+                    Operand ob = AGet(context, slot32);
+                    if (!(oa.Type == OperandType.Constant && ob.Type == OperandType.Constant))
+                    {
+                        int flags = AHalf2Mod(sa, swA) | (AHalf2Mod(slot32, swB) << 4) | (nan ? (1 << 15) : 0);
+                        ASet(context, x, context.Add(Instruction.Half2MinMax, Local(), oa, ob, p, Const(flags)));
+                        return;
+                    }
+                }
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
             Operand[] r = new Operand[2];
 

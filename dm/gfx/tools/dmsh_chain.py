@@ -33,6 +33,7 @@ FILES += ['../tools/decomp.py']
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
     'IGpuAccessor.cs', 'Decoders/DecoderAmpere.cs', 'Instructions/InstEmitAmpere.cs',
     'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereMem.cs',
+    'Instructions/InstEmitAmpereTensor.cs', 'Instructions/InstEmitFloatArithmetic.cs',
     'IntermediateRepresentation/Instruction.cs', 'StructuredIr/InstructionInfo.cs',
     'StructuredIr/GotoElimination.cs', 'CodeGen/Spirv/CodeGenContext.cs', 'CodeGen/Spirv/Declarations.cs',
     'CodeGen/Spirv/RayQuery.cs', 'Translation/NativeFunctionState.cs',

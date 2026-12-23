@@ -97,6 +97,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.Floor,                    GenerateFloor);
             Add(Instruction.FusedMultiplyAdd,         GenerateFusedMultiplyAdd);
             Add(Instruction.HalfFusedMultiplyAdd,     GenerateHalfFusedMultiplyAdd);
+            Add(Instruction.Half2Add,                 GenerateHalf2Add);
+            Add(Instruction.Half2Mul,                 GenerateHalf2Mul);
+            Add(Instruction.Half2Fma,                 GenerateHalf2Fma);
+            Add(Instruction.Half2MinMax,              GenerateHalf2MinMax);
             Add(Instruction.GroupMemoryBarrier,       GenerateGroupMemoryBarrier);
             Add(Instruction.ImageAtomic,              GenerateImageAtomic);
             Add(Instruction.ImageLoad,                GenerateImageLoad);
@@ -611,6 +615,284 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             // Widen the already rounded result exactly for the existing half-pair modifiers and packing.
             return new OperationResult(AggregateType.FP32, context.FConvert(context.TypeFP32(), result));
+        }
+
+        // Packed native FP16 (v2f16) arithmetic: keeps both lanes in packed 16-bit half2 without FP32 unpack/pack churn.
+        // Flags layout:
+        //   bits  0..3 : srcA (0..1 = swizzle 0:H0_H1 2:H0_H0 3:H1_H1, bit 2 = abs, bit 3 = neg)
+        //   bits  4..7 : srcB
+        //   bits  8..11: srcC (Half2Fma)
+        //   bit  12    : SAT  (clamp [0, 1], NaN -> 0)
+        //   bit  13    : RELU (NaN-preserving max(r, 0))
+        //   bit  14    : H0_NH1 (Half2Fma: rotate B to half2(-B.y, B.x))
+        //   bit  15    : NAN  (Half2MinMax: any NaN lane -> canonical 0x7fff)
+        private static bool IsPlainFiniteHalf(ushort bits)
+        {
+            int exp = (bits >> 10) & 0x1f;
+            return (exp > 0 && exp < 31) || bits == 0;
+        }
+
+        private static (ushort Lo, ushort Hi) EvalHalf2Const(uint raw, int mod)
+        {
+            ushort lo = (ushort)raw;
+            ushort hi = (ushort)(raw >> 16);
+            int swizzle = mod & 3;
+            if (swizzle == 2)
+            {
+                hi = lo;
+            }
+            else if (swizzle == 3)
+            {
+                lo = hi;
+            }
+
+            if ((mod & 4) != 0)
+            {
+                lo &= 0x7fff;
+                hi &= 0x7fff;
+            }
+
+            if ((mod & 8) != 0)
+            {
+                lo ^= 0x8000;
+                hi ^= 0x8000;
+            }
+
+            return (lo, hi);
+        }
+
+        private static SpvInstruction GetHalf2Operand(CodeGenContext context, IAstNode node, int mod, SpvInstruction half, SpvInstruction v2half)
+        {
+            if (node is AstOperand { Type: OperandType.Constant } c)
+            {
+                (ushort lo, ushort hi) = EvalHalf2Const((uint)c.Value, mod);
+                if (IsPlainFiniteHalf(lo) && IsPlainFiniteHalf(hi))
+                {
+                    return context.ConstantComposite(v2half, context.Constant(half, (uint)lo), context.Constant(half, (uint)hi));
+                }
+
+                uint packed = (uint)lo | ((uint)hi << 16);
+                return context.Bitcast(v2half, context.Constant(context.TypeU32(), packed));
+            }
+
+            SpvInstruction v = context.Bitcast(v2half, context.GetU32(node));
+            int swizzle = mod & 3;
+            if (swizzle == 2)
+            {
+                v = context.VectorShuffle(v2half, v, v, 0, 0);
+            }
+            else if (swizzle == 3)
+            {
+                v = context.VectorShuffle(v2half, v, v, 1, 1);
+            }
+
+            if ((mod & 4) != 0)
+            {
+                v = context.GlslFAbs(v2half, v);
+            }
+
+            if ((mod & 8) != 0)
+            {
+                v = context.FNegate(v2half, v);
+            }
+
+            return v;
+        }
+
+        private static OperationResult ApplyHalf2ResultMods(CodeGenContext context, SpvInstruction result, int flags, SpvInstruction half, SpvInstruction v2half)
+        {
+            if ((flags & (1 << 13)) != 0)
+            {
+                SpvInstruction zero = context.ConstantComposite(v2half, context.Constant(half, 0u), context.Constant(half, 0u));
+                SpvInstruction v2bool = context.TypeVector(context.TypeBool(), 2);
+                result = context.Select(v2half, context.IsNan(v2bool, result), result, context.GlslNMax(v2half, result, zero));
+            }
+
+            if ((flags & (1 << 12)) != 0)
+            {
+                SpvInstruction zero = context.ConstantComposite(v2half, context.Constant(half, 0u), context.Constant(half, 0u));
+                SpvInstruction one = context.ConstantComposite(v2half, context.Constant(half, 0x3c00u), context.Constant(half, 0x3c00u));
+                result = context.GlslFClamp(v2half, result, zero, one);
+            }
+
+            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), result));
+        }
+
+        private static OperationResult GenerateHalf2Add(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.Float16);
+            SpvInstruction half = context.TypeFloat(16);
+            SpvInstruction v2half = context.TypeVector(half, 2);
+            int flags = ((AstOperand)operation.GetSource(2)).Value;
+            SpvInstruction a = GetHalf2Operand(context, operation.GetSource(0), flags & 0xf, half, v2half);
+            SpvInstruction b = GetHalf2Operand(context, operation.GetSource(1), (flags >> 4) & 0xf, half, v2half);
+            SpvInstruction result = context.FAdd(v2half, a, b);
+            if (!context.HostCapabilities.ReducedPrecision || operation.ForcePrecise)
+            {
+                context.Decorate(result, Decoration.NoContraction);
+            }
+
+            return ApplyHalf2ResultMods(context, result, flags, half, v2half);
+        }
+
+        private static OperationResult GenerateHalf2Mul(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.Float16);
+            SpvInstruction half = context.TypeFloat(16);
+            SpvInstruction v2half = context.TypeVector(half, 2);
+            int flags = ((AstOperand)operation.GetSource(2)).Value;
+            SpvInstruction a = GetHalf2Operand(context, operation.GetSource(0), flags & 0xf, half, v2half);
+            SpvInstruction b = GetHalf2Operand(context, operation.GetSource(1), (flags >> 4) & 0xf, half, v2half);
+            SpvInstruction result = context.FMul(v2half, a, b);
+            if (!context.HostCapabilities.ReducedPrecision || operation.ForcePrecise)
+            {
+                context.Decorate(result, Decoration.NoContraction);
+            }
+
+            return ApplyHalf2ResultMods(context, result, flags, half, v2half);
+        }
+
+        private static OperationResult GenerateHalf2Fma(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.Float16);
+            SpvInstruction half = context.TypeFloat(16);
+            SpvInstruction v2half = context.TypeVector(half, 2);
+            int flags = ((AstOperand)operation.GetSource(3)).Value;
+            SpvInstruction a = GetHalf2Operand(context, operation.GetSource(0), flags & 0xf, half, v2half);
+            SpvInstruction b = GetHalf2Operand(context, operation.GetSource(1), (flags >> 4) & 0xf, half, v2half);
+            SpvInstruction c = GetHalf2Operand(context, operation.GetSource(2), (flags >> 8) & 0xf, half, v2half);
+            if ((flags & (1 << 14)) != 0)
+            {
+                b = context.VectorShuffle(v2half, context.FNegate(v2half, b), b, 1, 2);
+            }
+
+            SpvInstruction result = context.GlslFma(v2half, a, b, c);
+            return ApplyHalf2ResultMods(context, result, flags, half, v2half);
+        }
+
+        private static bool IsNonZeroHalf2Const(IAstNode node, int mod)
+        {
+            if (node is not AstOperand { Type: OperandType.Constant } c)
+            {
+                return false;
+            }
+
+            (ushort lo, ushort hi) = EvalHalf2Const((uint)c.Value, mod);
+            return (lo & 0x7fff) != 0 && (hi & 0x7fff) != 0;
+        }
+
+        private static bool IsExactHalf2Const(IAstNode node, int mod, ushort want)
+        {
+            if (node is not AstOperand { Type: OperandType.Constant } c)
+            {
+                return false;
+            }
+
+            (ushort lo, ushort hi) = EvalHalf2Const((uint)c.Value, mod);
+            return lo == want && hi == want;
+        }
+
+        private static OperationResult GenerateHalf2MinMax(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.Float16);
+            SpvInstruction half = context.TypeFloat(16);
+            SpvInstruction v2half = context.TypeVector(half, 2);
+            SpvInstruction v2bool = context.TypeVector(context.TypeBool(), 2);
+            int flags = ((AstOperand)operation.GetSource(3)).Value;
+            bool nanWins = (flags & (1 << 15)) != 0;
+            IAstNode srcA = operation.GetSource(0);
+            IAstNode srcB = operation.GetSource(1);
+            IAstNode srcPred = operation.GetSource(2);
+            int modA = flags & 0xf, modB = (flags >> 4) & 0xf;
+            SpvInstruction a = GetHalf2Operand(context, srcA, modA, half, v2half);
+            SpvInstruction b = GetHalf2Operand(context, srcB, modB, half, v2half);
+            bool needSignedZero = !IsNonZeroHalf2Const(srcA, modA) && !IsNonZeroHalf2Const(srcB, modB);
+            bool bPosZero = IsExactHalf2Const(srcB, modB, 0x0000);
+            bool aPosZero = IsExactHalf2Const(srcA, modA, 0x0000);
+            bool bNegZero = IsExactHalf2Const(srcB, modB, 0x8000);
+            bool aNegZero = IsExactHalf2Const(srcA, modA, 0x8000);
+            SpvInstruction u16 = null, v2u16 = null, ua = null, ub = null, bothZero = null;
+            if (needSignedZero || nanWins)
+            {
+                context.AddCapability(Capability.Int16);
+                u16 = context.TypeInt(16, 0);
+                v2u16 = context.TypeVector(u16, 2);
+                if (needSignedZero)
+                {
+                    SpvInstruction oneU16 = context.ConstantComposite(v2u16, context.Constant(u16, 1u), context.Constant(u16, 1u));
+                    SpvInstruction zeroU16 = context.ConstantComposite(v2u16, context.Constant(u16, 0u), context.Constant(u16, 0u));
+                    if (bPosZero || bNegZero)
+                    {
+                        ua = context.Bitcast(v2u16, a);
+                        bothZero = context.IEqual(v2bool, context.ShiftLeftLogical(v2u16, ua, oneU16), zeroU16);
+                    }
+                    else if (aPosZero || aNegZero)
+                    {
+                        ub = context.Bitcast(v2u16, b);
+                        bothZero = context.IEqual(v2bool, context.ShiftLeftLogical(v2u16, ub, oneU16), zeroU16);
+                    }
+                    else
+                    {
+                        ua = context.Bitcast(v2u16, a);
+                        ub = context.Bitcast(v2u16, b);
+                        bothZero = context.IEqual(v2bool, context.ShiftLeftLogical(v2u16, context.BitwiseOr(v2u16, ua, ub), oneU16), zeroU16);
+                    }
+                }
+            }
+
+            SpvInstruction EmitMin()
+            {
+                SpvInstruction r = context.GlslNMin(v2half, a, b);
+                if (needSignedZero)
+                {
+                    SpvInstruction zMin;
+                    if (bNegZero || aNegZero) zMin = context.Bitcast(v2half, context.Constant(context.TypeU32(), 0x80008000u));
+                    else if (bPosZero) zMin = a;
+                    else if (aPosZero) zMin = b;
+                    else zMin = context.Bitcast(v2half, context.BitwiseOr(v2u16, ua, ub));
+                    r = context.Select(v2half, bothZero, zMin, r);
+                }
+
+                return r;
+            }
+
+            SpvInstruction EmitMax()
+            {
+                SpvInstruction r = context.GlslNMax(v2half, a, b);
+                if (needSignedZero)
+                {
+                    SpvInstruction zMax;
+                    if (bPosZero || aPosZero) zMax = context.ConstantComposite(v2half, context.Constant(half, 0u), context.Constant(half, 0u));
+                    else if (bNegZero) zMax = a;
+                    else if (aNegZero) zMax = b;
+                    else zMax = context.Bitcast(v2half, context.BitwiseAnd(v2u16, ua, ub));
+                    r = context.Select(v2half, bothZero, zMax, r);
+                }
+
+                return r;
+            }
+
+            SpvInstruction result;
+            if (srcPred is AstOperand { Type: OperandType.Constant } cp)
+            {
+                result = cp.Value != 0 ? EmitMin() : EmitMax();
+            }
+            else
+            {
+                SpvInstruction p = context.Get(AggregateType.Bool, srcPred);
+                SpvInstruction vp = context.CompositeConstruct(v2bool, p, p);
+                result = context.Select(v2half, vp, EmitMin(), EmitMax());
+            }
+
+            if (nanWins)
+            {
+                SpvInstruction anyNan = context.LogicalOr(v2bool, context.IsNan(v2bool, a), context.IsNan(v2bool, b));
+                SpvInstruction canon = context.ConstantComposite(v2u16, context.Constant(u16, 0x7fffu), context.Constant(u16, 0x7fffu));
+                SpvInstruction ru = context.Select(v2u16, anyNan, canon, context.Bitcast(v2u16, result));
+                return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), ru));
+            }
+
+            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), result));
         }
 
         private static OperationResult GenerateGroupMemoryBarrier(CodeGenContext context, AstOperation operation)

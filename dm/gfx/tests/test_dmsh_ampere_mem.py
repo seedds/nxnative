@@ -883,23 +883,16 @@ class Pokopia(Translated):
     HFMA2_NH1 = (0x000fe200004000ff, 0x0000000c0c0c7231)   # HFMA2 R12, R12, R12.H0_NH1, RZ
     HFMA2_PLAIN = (0x000fe200000000ff, 0x0000000c0c0c7231)   # HFMA2 R12, R12, R12, RZ
 
-    def hfma2_lanes(self, hfma2):   # the generated code, and the names of A.lo, A.hi, B.lo, B.hi, unpacked in that order
-        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, hfma2)
-        lanes = re.findall(r'float (_\d+) = float2\(as_type<half2>\(uint\(_\d+\)\)\)\.[xy];', msl)
-        self.assertEqual(len(lanes), 4, msl)
-        return (msl, *lanes)
-
     def test_hfma2_nh1_rotates_b(self):
-        msl, a_lo, a_hi, b_lo, b_hi = self.hfma2_lanes(self.HFMA2_NH1)
-        negated = re.search(rf'float (_\d+) = -{b_hi};', msl)
-        self.assertTrue(negated, msl)
-        self.assertIn(f'fma(half({a_lo}), half({negated.group(1)}), half(0.0))', msl)   # low lane: A.lo * -B.hi
-        self.assertIn(f'fma(half({a_hi}), half({b_lo}), half(0.0))', msl)               # high lane: A.hi * B.lo
+        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, self.HFMA2_NH1)
+        # Packed half2 .H0_NH1 rotates B to half2((-B).y, B.x) via FNegate + VectorShuffle(1, 2)
+        self.assertRegex(msl, r'half2\(\(?-_\d+\)?\.y,\s*_\d+\.x\)')
+        self.assertRegex(msl, r'fma\(as_type<half2>\(|fma\(_\d+,\s*half2\(')
 
     def test_hfma2_without_nh1_keeps_the_lanes(self):
-        msl, a_lo, a_hi, b_lo, b_hi = self.hfma2_lanes(self.HFMA2_PLAIN)
-        self.assertIn(f'fma(half({a_lo}), half({b_lo}), half(0.0))', msl)
-        self.assertIn(f'fma(half({a_hi}), half({b_hi}), half(0.0))', msl)
+        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, self.HFMA2_PLAIN)
+        self.assertNotRegex(msl, r'half2\(\(?-_\d+\)?\.y,\s*_\d+\.x\)')
+        self.assertIn('fma(as_type<half2>(', msl)
 
     # FSEL keeps each operand's modifiers (161,748 of the game's register forms negate B): "x or -x" from one register is how its character and prop lighting picks a sign
     FSEL_NEG_B = (0x000fe40000000000, 0x8000000c0c0c7208)   # FSEL R12, P0, R12, -R12

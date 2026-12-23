@@ -196,8 +196,11 @@ class HalfFmaAlias(Alu):
                     normal = self.kept(self.R2UR, (hi, lo), srcs=(19, 20, 21))
                     if modifier == 1 << (78 - 64):
                         self.assertNotIn('fma(half(', normal)
-                    else:
+                        self.assertNotIn('fma(as_type<half2>', normal)
+                    elif modifier == 1 << (80 - 64):
                         self.assertIn('fma(half(', normal)
+                    else:
+                        self.assertTrue('fma(as_type<half2>' in normal or 'fma(half2(' in normal, normal)
                     normal_info = self.res
                     mma = self.kept(self.R2UR, (hi, lo | 4), srcs=(19, 20, 21))
                     self.assertEqual(mma, normal)
@@ -267,11 +270,11 @@ class HalfSwizzle(Alu):
     C_H0 = (0x000fe20000000800, 0x20005a0013067a32)    # HMUL2 R6, R19.H0_H0, c[0x0] [0x168].H0_H0
     C_H1 = (0x000fe20000000c00, 0x30005a0013067a32)    # HMUL2 R6, R19.H1_H1, c[0x0] [0x168].H1_H1
     F32 = (0x000fe20000000800, 0x1000001413067232)     # HMUL2 R6, R19.H0_H0, R20.F32
-    LANE = re.compile(r'float2\(as_type<half2>\([^;]*?\)\)\.([xy])')
+    LANE = re.compile(r'as_type<half2>\([^;]*?\)\)?\.(xx|yy|[xy])\b')
 
     def lanes(self, *code, srcs=(19,)):
         msl = self.kept(*code, srcs=srcs)
-        return msl, set(self.LANE.findall(msl))
+        return msl, {m[0] for m in self.LANE.findall(msl)}
 
     def test_constant_low_half_in_both_lanes(self):
         msl, read = self.lanes(self.C_H0)

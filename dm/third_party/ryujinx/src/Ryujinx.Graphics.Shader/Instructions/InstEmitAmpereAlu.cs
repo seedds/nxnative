@@ -1130,9 +1130,60 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res);
         }
 
+        private static int AHalf2Mod(ASrc s, int swizzle)
+        {
+            int sw = s.Kind == AKind.Imm ? 0 : swizzle;
+            return (sw & 3) | (s.Abs ? 4 : 0) | (s.Neg ? 8 : 0);
+        }
+
+        private static bool ATryHalf2Binary(EmitterContext context, AmpereOp x, Instruction inst)
+        {
+            if (x.Bit(85) || x.Bit(80) || x.Bit(78))
+            {
+                return false;
+            }
+
+            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, abs: false, neg: false);
+            a = a.WithMods(x.Bit(72), x.Bit(73));
+            ASrc slot32 = x.Form is 1 or 4 or 5 or 6 ? b : c;
+            slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+            int swA = x.Bits(74, 76);
+            int swB = slot32.Kind == AKind.Imm ? 0 : x.Bits(60, 62);
+            if (swA == 1 || swB == 1)
+            {
+                return false;
+            }
+
+            Operand oa = AGet(context, a);
+            Operand ob = AGet(context, slot32);
+            if (oa.Type == OperandType.Constant && ob.Type == OperandType.Constant)
+            {
+                return false;
+            }
+
+            int flags = AHalf2Mod(a, swA) | (AHalf2Mod(slot32, swB) << 4);
+            if (x.Bit(77))
+            {
+                flags |= 1 << 12;
+            }
+
+            if (x.Bit(79) && (x.Opcode & 0x1ff) is 0x031 or 0x032 or 0x035)
+            {
+                flags |= 1 << 13;
+            }
+
+            ASet(context, x, context.Add(inst, Local(), oa, ob, Const(flags)));
+            return true;
+        }
+
         public static void AHadd2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            if (ATryHalf2Binary(context, x, Instruction.Half2Add))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
 
             AHalfResult(context, x, context.FPAdd(a[0], b[0]), context.FPAdd(a[1], b[1]));
@@ -1141,6 +1192,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AHmul2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            if (ATryHalf2Binary(context, x, Instruction.Half2Mul))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
 
             AHalfResult(context, x, context.FPMultiply(a[0], b[0]), context.FPMultiply(a[1], b[1]));
@@ -1149,26 +1205,68 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AHfma2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
-            (Operand[] a, Operand[] b, Operand[] c, bool allHalf) = AHalfSrcs(context, x);
+            if (!x.Bit(85) && !x.Bit(80) && !x.Bit(78))
+            {
+                (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, abs: false, neg: false);
+                a = a.WithMods(x.Bit(72), x.Bit(73));
+                bool bIn32 = x.Form is 1 or 4 or 5 or 6;
+                ASrc slot32 = bIn32 ? b : c;
+                ASrc slot64 = bIn32 ? c : b;
+                slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+                slot64 = slot64.WithMods(x.Bit(84), x.Bit(83));
+                int swA = x.Bits(74, 76);
+                int sw32 = slot32.Kind == AKind.Imm ? 0 : x.Bits(60, 62);
+                int sw64 = x.Bits(81, 83);
+                if (swA != 1 && sw32 != 1 && sw64 != 1)
+                {
+                    (ASrc sb, int swB, ASrc sc, int swC) = bIn32 ? (slot32, sw32, slot64, sw64) : (slot64, sw64, slot32, sw32);
+                    Operand oa = AGet(context, a);
+                    Operand ob = AGet(context, sb);
+                    Operand oc = AGet(context, sc);
+                    if (!(oa.Type == OperandType.Constant && ob.Type == OperandType.Constant && oc.Type == OperandType.Constant))
+                    {
+                        int flags = AHalf2Mod(a, swA) | (AHalf2Mod(sb, swB) << 4) | (AHalf2Mod(sc, swC) << 8);
+                        if (x.Bit(77))
+                        {
+                            flags |= 1 << 12;
+                        }
+
+                        if (x.Bit(79))
+                        {
+                            flags |= 1 << 13;
+                        }
+
+                        if (x.Bit(86))
+                        {
+                            flags |= 1 << 14;
+                        }
+
+                        ASet(context, x, context.Add(Instruction.Half2Fma, Local(), oa, ob, oc, Const(flags)));
+                        return;
+                    }
+                }
+            }
+
+            (Operand[] a2, Operand[] b2, Operand[] c2, bool allHalf) = AHalfSrcs(context, x);
 
             if (x.Bit(80))
             {
-                (a, b, c) = (AHalfFlush(context, a), AHalfFlush(context, b), AHalfFlush(context, c));
+                (a2, b2, c2) = (AHalfFlush(context, a2), AHalfFlush(context, b2), AHalfFlush(context, c2));
             }
 
             // .H0_NH1 (86), named high lane first: the high lane reads B's low half, the low lane B's high half negated (a rotation by 90 degrees, what cross products and 2D rotations need).
             // Pokemon Pokopia's sun shadow mask crosses its two lanes without it (the shadow against the cloud map rather than the cascade fade), which lights cave floors and drops cloud shadows
             if (x.Bit(86))
             {
-                b = [context.FPNegate(b[1]), b[0]];
+                b2 = [context.FPNegate(b2[1]), b2[0]];
             }
 
             // For packed half operands and results, round the exact FMA straight to half.
             // A .F32 operand or destination goes through the full-width path.
             bool roundToHalf = allHalf && !x.Bit(78);
             Operand Fma(int lane) => roundToHalf
-                ? context.Add(Instruction.HalfFusedMultiplyAdd, Local(), a[lane], b[lane], c[lane])
-                : context.FPFusedMultiplyAdd(a[lane], b[lane], c[lane]);
+                ? context.Add(Instruction.HalfFusedMultiplyAdd, Local(), a2[lane], b2[lane], c2[lane])
+                : context.FPFusedMultiplyAdd(a2[lane], b2[lane], c2[lane]);
 
             AHalfResult(context, x, Fma(0), Fma(1));
         }

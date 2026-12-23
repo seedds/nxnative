@@ -2721,7 +2721,16 @@ void front_run(void (*guest)(void)) {
             if (!g_text_box) display_awake(1);
             input_sync(1, win.miniaturized, g_text_box);
             sync_hold(v.pauseOnFocusLoss, YES, win.miniaturized);
-            if (!win.miniaturized) dm_focus_set(1);
+            if (!win.miniaturized) {
+                // Refresh latency-critical activity on focus return so macOS re-promotes the process onto P-cores after background throttling,
+                // and settle frame-step pacing so the focus-transition frame does not trigger a 60 -> 30 fps hold drop.
+                if (game_activity) {
+                    [NSProcessInfo.processInfo endActivity:game_activity];
+                    game_activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"game"];
+                }
+                dm_fstep_settle();
+                dm_focus_set(1);
+            }
         }];
         [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;

@@ -3432,7 +3432,7 @@ static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char
 #define RT_THREADS 8
 typedef struct {
     const char *name; mach_port_t port; uint64_t tid; int acq;   // tid: the thread's ID (pthread_threadid_np), which the port is checked against before another thread acts on it; acq: an acquire thread
-    nvn_rt r; uint64_t cyc;   // the thread's cycles at its last sample
+    nvn_rt r; uint64_t cyc, reassert_seen;   // the thread's cycles at its last sample; last g_rt_reassert_gen applied
     _Atomic uint64_t period_ns, comp_us;   // the period and computation declared (0: none), read by the thread policy line
     unsigned ndecl; int retired;   // retired: an acquire thread that stopped acquiring, put back on the standard policy (rt_retire); the slot may go to the next acquire thread
     _Atomic uint64_t seen_ns;   // an acquire thread's last acquire (now_ns), which rt_stall_check reads: wall time, as the frame count stands still while the only acquire thread is away
@@ -3442,10 +3442,11 @@ typedef struct {
 } rt_thr;
 static rt_thr g_rtt[RT_THREADS]; static _Atomic int g_rtt_n;
 static _Atomic uint64_t g_rt_frame_ns;   // the period the acquire thread declares; the frame threads follow it
+static _Atomic uint64_t g_rt_reassert_gen;   // bumped on focus/settle or 30->60 probe start so macOS re-evaluates P-core placement & clock for RT frame threads
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;   // the acquire threads' slots (rt_acquire): several threads may acquire, and one retires another's
 static void rt_init(rt_thr *t, const char *name, int acq, uint64_t tid) {   // on the thread itself
     t->name = name; t->acq = acq; t->tid = tid; t->port = pthread_mach_thread_np(pthread_self());
-    memset(&t->r, 0, sizeof t->r); t->cyc = 0; t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
+    memset(&t->r, 0, sizeof t->r); t->cyc = 0; t->reassert_seen = atomic_load_explicit(&g_rt_reassert_gen, memory_order_relaxed); t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
     atomic_store(&t->seen_ns, 0);
     atomic_store(&t->frames, 0); atomic_store(&t->demoted, 0); atomic_store(&t->cpu_ns, 0); atomic_store(&t->cycles, 0); atomic_store(&t->ready, 1);
 }
@@ -3470,8 +3471,10 @@ static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
 // On the thread itself, before each piece of its work: one sample a presented frame (its CPU and cycles, its priority), and the declaration when the period or the need moved
 static void rt_tick(rt_thr *t, uint64_t period_ns) {
     uint64_t f = atomic_load_explicit(&g_frame, memory_order_relaxed), declared = atomic_load_explicit(&t->period_ns, memory_order_relaxed);
+    uint64_t rgen = atomic_load_explicit(&g_rt_reassert_gen, memory_order_relaxed);
+    int reassert = rgen != t->reassert_seen && declared && rt_allowed(t);
     int period_moved = period_ns && period_ns != declared && (t->acq || t->r.comp_ms > 0);
-    if (f == t->r.frame && !period_moved) return;
+    if (f == t->r.frame && !period_moved && !reassert) return;
     if (f != t->r.frame) {
         uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), ins, cyc; thr_counts(&ins, &cyc);
         if (t->r.frame && f > t->r.frame) {
@@ -3484,11 +3487,13 @@ static void rt_tick(rt_thr *t, uint64_t period_ns) {
         }
         t->cyc = cyc;
         double c = nvn_rt_sample(&t->r, f, cpu, (double)(period_ns ? period_ns : declared) / 1e6);
-        if (c > 0 && period_ns && rt_allowed(t) && !(t->acq && rt_comp_fixed_ms() > 0) && (declared || !t->acq)) { rt_declare(t, period_ns, c); return; }
+        if (c > 0 && period_ns && rt_allowed(t) && !(t->acq && rt_comp_fixed_ms() > 0) && (declared || !t->acq)) { t->reassert_seen = rgen; rt_declare(t, period_ns, c); return; }
     }
-    if (period_moved && rt_allowed(t)) {   // a new period: the acquire thread declares at once (DM_RT_COMP, what it declared so far, or 2 ms the first time), a frame thread with what it measured
+    if ((period_moved || reassert) && rt_allowed(t)) {   // a new period or P-core recovery nudge: re-assert the thread's time-constraint policy
+        t->reassert_seen = rgen;
         int fx = t->acq ? rt_comp_fixed_ms() : -1;
-        rt_declare(t, period_ns, fx > 0 ? fx : t->r.comp_ms > 0 ? t->r.comp_ms : 2);
+        uint64_t pn = period_ns ? period_ns : declared;
+        rt_declare(t, pn, fx > 0 ? fx : t->r.comp_ms > 0 ? t->r.comp_ms : 2);
     }
 }
 // Back from a time-constraint policy, set from another thread. That policy took the thread's QoS away, which the standard policy does not restore and the thread cannot set again
@@ -4033,6 +4038,8 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.gpu_on = gpu_on; g_fs.gpu = gpu;   // an idle GPU's late frames do not step up; a hold the GPU does not explain is probed (nvn_fstep.h)
     g_fs.gpu_to = gto;
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow ? FSTEP_SLOW_FAST : gslow);
+    if (settled || (g_fs.probes != probes0 && k0 && g_fs.k < k0))
+        atomic_fetch_add_explicit(&g_rt_reassert_gen, 1, memory_order_relaxed);
     nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);
     if (state) __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_k, g_fs.k);

@@ -297,10 +297,10 @@ int main(void) { @autoreleasepool {
         uint64_t old_all = g_ubwp_all;
         for (int i = 0; i < UBWP_WIDE + 64; i++) {
             uint64_t lo = 0x100000000ull + (uint64_t)i * 0x2000000ull;
-            ubwp_mark(lo, lo + ((uint64_t)GW_PAGES << 12), f_old);
+            ubwp_mark(lo, lo + ((uint64_t)(GW_PAGES + 1) << 12), f_old);
         }
-        CHECK(g_ubwp_all == old_all && g_ubwp_nwide <= UBWP_WIDE, "ubwp_wide evicts completed entries instead of poisoning g_ubwp_all");
-        ubwp_mark(0x900000000ull, 0x900000000ull + ((uint64_t)GW_PAGES << 12), f_live);
+        CHECK(g_ubwp_all == old_all && g_ubwp_nwide > 0 && g_ubwp_nwide <= UBWP_WIDE, "ubwp_wide evicts completed entries instead of poisoning g_ubwp_all");
+        ubwp_mark(0x900000000ull, 0x900000000ull + ((uint64_t)(GW_PAGES + 1) << 12), f_live);
         CHECK(ubwp_since(0x900000000ull, 0x900001000ull, f_old) == 1, "ubwp_since still catches live wide GPU write after eviction");
         uint64_t cap0 = g_ubwp_cap ? g_ubwp_cap : (1ull << 14);
         for (uint64_t i = 0; i < cap0; i++) ubwp_page(0x800000ull + i, f_old);

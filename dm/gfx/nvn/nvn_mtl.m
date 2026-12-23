@@ -3260,6 +3260,7 @@ static void ubd_dirty(uint64_t lo, uint64_t hi);   // invalidate cached argument
 static void sbw_record_range(uint64_t lo, uint64_t n, int src) {
     if (!n) { if (src == SBW_GPU) g_sbw_over = 1; return; }
     if (src == SBW_GPU && g_sbw_over) return;   // already overflowed: gw_commit raises g_gw_all and all readers check g_sbw_over first
+    if (n > UINT64_MAX - lo) { if (src == SBW_GPU) g_sbw_over = 1; return; }
     uint64_t hi = lo + n;
     if (src == SBW_GPU && ((hi - 1) >> 12) - (lo >> 12) >= SBW_WPAGES) {   // a report is 16 bytes, never wide
         for (int i = 0; i < g_nsbw_w; i++) if (lo <= g_sbw_whi[i] && g_sbw_wlo[i] <= hi) { g_sbw_wlo[i] = MIN(lo, g_sbw_wlo[i]); g_sbw_whi[i] = MAX(hi, g_sbw_whi[i]); return; }
@@ -3325,7 +3326,7 @@ static int pend_add(uint64_t dst, uint64_t n, int kind) {
     if (g_pend_over) return -1;
     uint64_t last = dst + (n ? n : 1) - 1; int lv = 0;
     while (lv < PEND_LV && (last >> pend_shift(lv)) - (dst >> pend_shift(lv)) >= PEND_SPAN) lv++;
-    if (last < dst || lv == PEND_LV) { g_pend_over = 1; return -1; }
+    if (last < dst || n > UINT64_MAX - dst || lv == PEND_LV) { g_pend_over = 1; return -1; }
     uint64_t g0 = dst >> pend_shift(lv), g1 = last >> pend_shift(lv);
     if (!pend_room((int)(g1 - g0 + 1))) { g_pend_over = 1; return -1; }
     int e = g_npend;
@@ -4359,7 +4360,7 @@ static void ubd_read(uint64_t lo, size_t n, void *out) {
 // Breath of the Wild updates part of a bound block about 226 times a frame outdoors and ended a pass for nearly every one (about 900 MB of attachment loads and stores a frame on an iPhone).
 // DM_NVN_UB_PARTIAL=0 turns it off
 static int ub_partial_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UB_PARTIAL"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_UB_PARTIAL=0: a binding the deferred uniform updates cover only in part ends the pass as before"); } return v; }
-enum { GW_BITS = 15, GW_SETS = 1 << GW_BITS, GW_WAYS = 7, GW_PAGES = 4096, GWR_BITS = 10, GWR_SETS = 1 << GWR_BITS };   // 7-way set-associative with a non-latching per-set overflow fence, padded/aligned to one 128-byte Apple Silicon cache line: a direct-mapped slot that collapsed to ~0 on a 2-page collision stayed latched as ~0 forever while any page in that slot kept writing each frame, causing false gw_live hits in rc_source()
+enum { GW_BITS = 15, GW_SETS = 1 << GW_BITS, GW_WAYS = 7, GW_PAGES = 64, GWR_BITS = 10, GWR_SETS = 1 << GWR_BITS };   // 7-way set-associative with a non-latching per-set overflow fence, padded/aligned to one 128-byte Apple Silicon cache line: a direct-mapped slot that collapsed to ~0 on a 2-page collision stayed latched as ~0 forever while any page in that slot kept writing each frame, causing false gw_live hits in rc_source()
 typedef struct { _Alignas(128) uint64_t page[GW_WAYS]; uint64_t fence[GW_WAYS], over_fence, pad; } gw_set;
 _Static_assert(sizeof(gw_set) == 128 && _Alignof(gw_set) == 128, "gw_set fits one 128-byte cache line");
 static gw_set g_gwx[GW_SETS];   // GPU writes of running submissions except inline updates remembered in g_um (um_ent): what a uniform shadow cannot read from memory; gw_live checks g_gwx, g_um and hw_live
@@ -4370,14 +4371,25 @@ static uint64_t g_ubp_made, g_ubp_reused, g_ubp_refused;   // partial shadows ma
 static uint64_t g_ubp_why[6];   // why ubp_get refused: 0 too large or off, 1 other GPU writes in this submission (sbw), 2 GPU writes of an earlier submission still running, 3 a copy, fill or feedback write queued, 4 unreadable or too many writes, 5 a report of an earlier submission still to land (hw_live)
 static inline unsigned gw_slot_b(uint64_t pg, unsigned bits) { return (unsigned)((pg * 0x9E3779B97F4A7C15ull) >> (64 - bits)) & ((1u << bits) - 1); }
 static inline unsigned gw_slot(uint64_t pg) { return gw_slot_b(pg, GW_BITS); }
-// Writes of GW_PAGES pages or more, kept whole. They used to count as a write anywhere (g_gw_all): one storage binding over 16 MB in each submission (Splatoon Raiders) refused every uniform shadow of the next one, and the
-// pass ended for each. The same range comes back every submission, so few are live at a time; only when none of the slots is free does it still count as a write anywhere
-enum { GWW_N = 32 };
+// Writes spanning more than GW_PAGES pages (256 KB aligned; matching SBW_WPAGES), kept whole as exact byte intervals instead of exploding into thousands of 4 KB page inserts.
+// Compacts retired entries (fence <= done) on commit and before overflow so active wide writes do not spill into g_gw_all.
+enum { GWW_N = 256 };
 static struct { uint64_t lo, hi, fence; } g_gww[GWW_N];
+static int g_ngww;
+static void gww_prune(uint64_t done) {
+    int k = 0;
+    for (int i = 0; i < g_ngww; i++) {
+        if (g_gww[i].fence > done) g_gww[k++] = g_gww[i];
+        else gw_note_evict(g_gww[i].fence);
+    }
+    g_ngww = k;
+}
 static void gww_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
-    int free_slot = -1;
-    for (int i = 0; i < GWW_N; i++) { if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; return; } if (free_slot < 0 && g_gww[i].fence <= done) free_slot = i; }
-    if (free_slot >= 0) { gw_note_evict(g_gww[free_slot].fence); g_gww[free_slot].lo = lo; g_gww[free_slot].hi = hi; g_gww[free_slot].fence = fence; }
+    for (int i = 0; i < g_ngww; i++) {
+        if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; return; }
+    }
+    if (g_ngww == GWW_N) gww_prune(done);
+    if (g_ngww < GWW_N) { g_gww[g_ngww].lo = lo; g_gww[g_ngww].hi = hi; g_gww[g_ngww++].fence = fence; }
     else if (fence > g_gw_all) g_gw_all = fence;
 }
 // ---------- Submit-time uniform snapshots (DM_NVN_UB_SNAP) ----------
@@ -5179,16 +5191,18 @@ static void ubwp_page_range(uint64_t pg, uint64_t fence, unsigned lo, unsigned h
     if (fence > g_ubwp[s].fence) g_ubwp[s].fence = fence;
 }
 static void ubwp_page(uint64_t pg, uint64_t fence) { ubwp_page_range(pg, fence, 0, 4096); }
+static void ubwp_wide_prune(void) {
+    if (!g_ubwp_nwide) return;
+    uint64_t wm = ubwp_watermark(); int k = 0;
+    for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > wm) g_ubwp_wide[k++] = g_ubwp_wide[i];
+    g_ubwp_nwide = k;
+}
 static void ubwp_mark(uint64_t lo, uint64_t hi, uint64_t fence) {
     if (hi <= lo || (mtl_ub_snap_mode() < 2 && !mtl_b2t_snap_on() && !mtl_sb_snap_on())) return;
     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
     if (p1 - p0 >= GW_PAGES) {
         for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].lo == lo && g_ubwp_wide[i].hi == hi) { if (fence > g_ubwp_wide[i].fence) g_ubwp_wide[i].fence = fence; return; }
-        if (g_ubwp_nwide == UBWP_WIDE) {
-            uint64_t wm = ubwp_watermark(); int k = 0;
-            for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > wm) g_ubwp_wide[k++] = g_ubwp_wide[i];
-            g_ubwp_nwide = k;
-        }
+        if (g_ubwp_nwide == UBWP_WIDE) ubwp_wide_prune();
         if (g_ubwp_nwide < UBWP_WIDE) { g_ubwp_wide[g_ubwp_nwide].lo = lo; g_ubwp_wide[g_ubwp_nwide].hi = hi; g_ubwp_wide[g_ubwp_nwide++].fence = fence; }
         else if (fence > g_ubwp_all) g_ubwp_all = fence;
         return;
@@ -5197,9 +5211,10 @@ static void ubwp_mark(uint64_t lo, uint64_t hi, uint64_t fence) {
         ubwp_page_range(pg, fence, pg == p0 ? (unsigned)(lo & 4095) : 0, pg == p1 ? (unsigned)((hi - 1) & 4095) + 1 : 4096);
 }
 static int ubwp_since(uint64_t lo, uint64_t hi, uint64_t done) {
+    if (hi <= lo) return 0;
     if (g_gw_all > done || g_ubwp_all > done) return 1;
     for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > done && lo < g_ubwp_wide[i].hi && g_ubwp_wide[i].lo < hi) return 1;
-    if (!g_ubwp_n || hi <= lo) return 0;
+    if (!g_ubwp_n) return 0;
     for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
         uint64_t s = ubwp_slot(pg, g_ubwp_cap);
         while (g_ubwp[s].fence) {
@@ -5211,9 +5226,10 @@ static int ubwp_since(uint64_t lo, uint64_t hi, uint64_t done) {
 }
 // Sub-page variant of ubwp_since (byte range within each 4 KB page) for storage buffers sharing a page with GPU writes (sbq_find).
 static int ubwp_since_exact(uint64_t lo, uint64_t hi, uint64_t done) {
+    if (hi <= lo) return 0;
     if (g_gw_all > done || g_ubwp_all > done) return 1;
     for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > done && lo < g_ubwp_wide[i].hi && g_ubwp_wide[i].lo < hi) return 1;
-    if (!g_ubwp_n || hi <= lo) return 0;
+    if (!g_ubwp_n) return 0;
     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
     for (uint64_t pg = p0; pg <= p1; pg++) {
         unsigned a = pg == p0 ? (unsigned)(lo & 4095) : 0;
@@ -5257,9 +5273,10 @@ static int gw_set_live(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi,
     return 0;
 }
 static int gw_live_in(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return 0;
     uint64_t done = g_done;   // read without the lock as elsewhere: a stale value only refuses more
     if (g_gw_all > done) return 1;
-    for (int i = 0; i < GWW_N; i++) if (g_gww[i].fence > done && lo < g_gww[i].hi && g_gww[i].lo < hi) return 1;
+    for (int i = 0; i < g_ngww; i++) if (g_gww[i].fence > done && lo < g_gww[i].hi && g_gww[i].lo < hi) return 1;
     return gw_set_live(t, bits, lo, hi, done);
 }
 // The records the host writes into guest memory when a submission completes (post_run): counter reports and samples-passed results, 16 bytes each. Until then memory holds what was there
@@ -5342,22 +5359,73 @@ static void um_put(uint64_t lo, uint64_t hi, const uint8_t *src, uint64_t fence,
         unsigned o = (unsigned)(at & 4095), n = (unsigned)(end - at);
         memcpy(&m->val[o], src + (at - lo), n); for (unsigned i = 0; i < n; i++) m->f[o + i] = fence; }
 }
+// Coalesce contiguous, duplicate, and overlapping GPU write spans within one submission before inserting into g_ubwp and g_gwx.
+typedef struct { uint64_t lo, hi; } gw_span;
+static gw_span *g_gw_span; static int g_gw_span_cap;
+static int gw_span_cmp(const void *a, const void *b) {
+    uint64_t x = ((const gw_span *)a)->lo, y = ((const gw_span *)b)->lo;
+    return (x > y) - (x < y);
+}
+static int gw_span_push(int n, int *sorted, uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return n;
+    if (n && lo <= g_gw_span[n - 1].hi && g_gw_span[n - 1].lo <= hi) {
+        if (lo < g_gw_span[n - 1].lo) {
+            g_gw_span[n - 1].lo = lo;
+            if (n > 1 && lo < g_gw_span[n - 2].lo) *sorted = 0;
+        }
+        if (hi > g_gw_span[n - 1].hi) g_gw_span[n - 1].hi = hi;
+        return n;
+    }
+    if (n == g_gw_span_cap) {
+        if (g_gw_span_cap > INT_MAX / 2) return -1;
+        int c = g_gw_span_cap ? g_gw_span_cap * 2 : 512;
+        gw_span *p = realloc(g_gw_span, (size_t)c * sizeof *p);
+        if (!p) return -1;
+        g_gw_span = p; g_gw_span_cap = c;
+    }
+    if (n && lo < g_gw_span[n - 1].lo) *sorted = 0;
+    g_gw_span[n].lo = lo; g_gw_span[n].hi = hi;
+    return n + 1;
+}
 // The submission's GPU writes go into the page tables with its fence (mtl_sub_commit)
 static void gw_commit(uint64_t fence) {
     uint64_t done = g_done;
+    gww_prune(done);
+    ubwp_wide_prune();
     if ((g_pend_over || g_sbw_over) && fence > g_gw_all) g_gw_all = fence;
+    int nsp = 0, sorted = 1;
     for (int e = 0; e < g_npend; e++) {
         if (g_pend_kind[e] == 1 && g_pend_upd[e]) { const upd_ent *u = &g_upd[g_pend_upd[e] - 1]; um_put(g_pend_lo[e], g_pend_hi[e], (const uint8_t *)u->buf.contents + u->off + (g_pend_lo[e] - u->lo), fence, done); }
-        else gw_put_in(g_gwx, GW_BITS, g_pend_lo[e], g_pend_hi[e], fence, done); }
+        else { int nn = gw_span_push(nsp, &sorted, g_pend_lo[e], g_pend_hi[e]); if (nn >= 0) nsp = nn; else gw_put_in(g_gwx, GW_BITS, g_pend_lo[e], g_pend_hi[e], fence, done); }
+    }
     for (uint32_t i = 0; i < g_nsbw; i++) {
         unsigned h = g_sbw_list[i];
-        if (g_sbwp[h].src & SBW_GPU) {
+        if ((g_sbwp[h].src & SBW_GPU) && g_sbwp[h].lo <= g_sbwp[h].hi) {
             uint64_t pa = g_sbwp[h].page << 12;
-            ubwp_mark(pa + 16u * g_sbwp[h].lo, pa + 16u * g_sbwp[h].hi + 16, fence);
-            gw_put_pages(g_gwx, GW_BITS, pa, pa + 4096, fence, done);
+            uint64_t lo = pa + 16u * g_sbwp[h].lo;
+            uint64_t len = 16u * (uint64_t)(g_sbwp[h].hi - g_sbwp[h].lo + 1u);
+            uint64_t hi = len > UINT64_MAX - lo ? UINT64_MAX : lo + len;
+            int nn = gw_span_push(nsp, &sorted, lo, hi);
+            if (nn >= 0) nsp = nn; else gw_put_in(g_gwx, GW_BITS, lo, hi, fence, done);
         }
     }   // reports: below
-    for (int i = 0; i < g_nsbw_w; i++) gw_put(g_sbw_wlo[i], g_sbw_whi[i], fence, done);
+    for (int i = 0; i < g_nsbw_w; i++) {
+        int nn = gw_span_push(nsp, &sorted, g_sbw_wlo[i], g_sbw_whi[i]);
+        if (nn >= 0) nsp = nn; else gw_put(g_sbw_wlo[i], g_sbw_whi[i], fence, done);
+    }
+    if (nsp > 1) {
+        if (!sorted) qsort(g_gw_span, (size_t)nsp, sizeof *g_gw_span, gw_span_cmp);
+        int m = 0;
+        for (int i = 1; i < nsp; i++) {
+            if (g_gw_span[i].lo <= g_gw_span[m].hi) {
+                if (g_gw_span[i].hi > g_gw_span[m].hi) g_gw_span[m].hi = g_gw_span[i].hi;
+            } else {
+                g_gw_span[++m] = g_gw_span[i];
+            }
+        }
+        nsp = m + 1;
+    }
+    for (int i = 0; i < nsp; i++) gw_put_in(g_gwx, GW_BITS, g_gw_span[i].lo, g_gw_span[i].hi, fence, done);
     int ring = g_nhw_sub <= HW_N && (!g_nhw_sub || g_hwr[(g_nhwr + (uint64_t)g_nhw_sub - 1) % HW_N].fence <= done);   // the slots they take have finished (the farthest is the newest of them)
     if (!ring) g_hw_overflow_fence = fence;
     for (int i = 0; i < g_nhw_sub; i++) { uint64_t a = g_hw_sub[i];
@@ -5380,7 +5448,7 @@ static uint64_t gw_fence_since(uint64_t lo, uint64_t hi, uint64_t since) {
     uint64_t f = 0;
     if (g_gw_evict_fence > since) f = g_gw_evict_fence;
     if (g_gw_all > since && g_gw_all > f) f = g_gw_all;
-    for (int i = 0; i < GWW_N; i++)
+    for (int i = 0; i < g_ngww; i++)
         if (g_gww[i].fence > since && g_gww[i].fence > f && lo < g_gww[i].hi && g_gww[i].lo < hi) f = g_gww[i].fence;
     uint64_t sf = gw_set_fence(g_gwx, GW_BITS, lo, hi, since);
     if (sf > f) f = sf;
@@ -39089,7 +39157,8 @@ void dm_gfx_addr_note(uint64_t a, char *note, size_t n) {
     if (g_um) { const um_ent *m = &g_um[um_slot(pg)]; if (m->page == pg && m->fence > wf) wf = m->fence; }
     if (s->over_fence > wf) { wf = s->over_fence; shared = 1; }
     if (wf) NOTE(" GPU write recorded on the page%s: fence %llu (completed %llu, last %llu)", shared ? " (shared set)" : "", (unsigned long long)wf, (unsigned long long)done, (unsigned long long)mtl_last_fence());
-    for (int i = 0; i < GWW_N; i++) if (g_gww[i].fence && a >= g_gww[i].lo && a < g_gww[i].hi) NOTE(" in a large GPU write %#llx..%#llx: fence %llu", (unsigned long long)g_gww[i].lo, (unsigned long long)g_gww[i].hi, (unsigned long long)g_gww[i].fence);
+    int ngw = g_ngww; if (ngw > GWW_N) ngw = GWW_N;
+    for (int i = 0; i < ngw; i++) if (g_gww[i].fence && a >= g_gww[i].lo && a < g_gww[i].hi) NOTE(" in a large GPU write %#llx..%#llx: fence %llu", (unsigned long long)g_gww[i].lo, (unsigned long long)g_gww[i].hi, (unsigned long long)g_gww[i].fence);
     id<MTLBuffer> gm = g_gmem_buf;   // the raw global memory table (gmem_map): what a raw load or store of the address reaches
     if (gm) { const uint64_t *t = (const uint64_t *)gm.contents; int hit = 0;
         for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES && t[(size_t)k * (DMSH_GMEM_MAP_ENTRY / 8)] != ~0ull; k++) { const uint64_t *e = t + (size_t)k * (DMSH_GMEM_MAP_ENTRY / 8); if (a >= e[0] && a < e[1]) { hit = k; break; } }

@@ -3401,6 +3401,8 @@ void mtl_prepare(void) {
     }
 }
 static void sub_cut_begin(void); static void ts_sub_begin(void), ts_boundary(void); static int ts_on(void);
+static void pm_probe_sync(void);
+static void pm_probe_commit(uint64_t fence);
 static void tu_tick(void);
 static void gmem_commit_patch(void);   // the raw pool table words of the arguments encoded so far follow the pools (gmem_slot_note)
 static void treg_sparse_notes(void);
@@ -3447,6 +3449,7 @@ void mtl_sub_begin(void) {
     sub_cut_begin();
     defer_drain();
     rh_trim();
+    pm_probe_sync();   // advance g_pm_probe_tu only once a complete mark-ON frame has finished on the GPU
     tu_tick();   // the render targets drawn over since their last use go, once a second
     spare_trim(0, NULL);   // packaged textures' spares no re-upload took
     movie_trim(0);   // idle direct-upload movie staging buffers
@@ -5997,6 +6000,7 @@ uint64_t mtl_sub_commit(void) {
     rt_preserve_bound();   // The game may reuse completed command memory; queue bindings must not point into its texture snapshots.
     queue_program_preserve(); // Submitted metadata may retire while these programs remain bound.
     uint64_t fence = ++g_fence;
+    pm_probe_commit(fence);
     if (g_nvs) vis_post(VIS_FOLD, 0);   // this submission's slots after its last report: read at its completion (Occlusion queries)
     gw_commit(fence); rc_commit(fence);
     if (g_vis_ring_i >= 0) g_vis_ring[g_vis_ring_i].fence = fence;
@@ -25321,11 +25325,68 @@ static own_dead_stats tu_pass_ex(uint32_t idle_ds, uint32_t max_evict, uint32_t 
 }
 static void tu_pass(void) { (void)tu_pass_ex(TU_IDLE, TU_MAX, ALIAS_IDLE); }
 static uint32_t g_nua_bdirty;
-static uint32_t g_pm_probe_tu;   // g_tu_now when the last mark-ON frame ran
+static uint32_t g_pm_probe_tu;   // g_tu_now of the last complete mark-ON frame whose GPU fence completed
+enum { PM_PROBE_RING = 16 };
+typedef struct { uint64_t fence; uint32_t tu; } pm_probe_pend;
+static pm_probe_pend g_pm_pend[PM_PROBE_RING];
+static unsigned g_pm_pend_head, g_pm_pend_n;
+static uint64_t g_pm_cur_frame, g_pm_cur_fence;
+static uint32_t g_pm_cur_tu;
+static int g_pm_cur_open, g_pm_cur_on, g_pm_cur_skip, g_pm_sub_on;
+static void pm_probe_drain(void) {
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    while (g_pm_pend_n && g_pm_pend[g_pm_pend_head].fence <= done) {
+        uint32_t tu = g_pm_pend[g_pm_pend_head].tu;
+        if (tu > g_pm_probe_tu) g_pm_probe_tu = tu;
+        g_pm_pend_head = (g_pm_pend_head + 1) % PM_PROBE_RING;
+        g_pm_pend_n--;
+    }
+}
+static void pm_probe_push(uint64_t fence, uint32_t tu) {
+    if (!fence || !tu) return;
+    pm_probe_drain();
+    if (g_pm_pend_n == PM_PROBE_RING) {
+        g_pm_pend_head = (g_pm_pend_head + 1) % PM_PROBE_RING;
+        g_pm_pend_n--;
+    }
+    g_pm_pend[(g_pm_pend_head + g_pm_pend_n) % PM_PROBE_RING] = (pm_probe_pend){fence, tu};
+    g_pm_pend_n++;
+}
+static void pm_probe_roll(uint64_t f) {
+    if (g_pm_cur_open && f != g_pm_cur_frame) {
+        if (g_pm_cur_on && !g_pm_cur_skip && g_pm_cur_fence)
+            pm_probe_push(g_pm_cur_fence, g_pm_cur_tu);
+        g_pm_cur_open = 0; g_pm_cur_on = 0; g_pm_cur_skip = 0;
+        g_pm_cur_fence = 0; g_pm_cur_tu = 0; g_pm_sub_on = 0;
+    }
+}
+static void pm_probe_note(uint64_t f, int mark_on) {
+    if (!g_cb) return;
+    pm_probe_roll(f);
+    if (!g_pm_cur_open) {
+        g_pm_cur_open = 1;
+        g_pm_cur_frame = f;
+        g_pm_cur_tu = g_tu_now;
+    }
+    if (mark_on) { g_pm_cur_on = 1; g_pm_sub_on = 1; }
+    else g_pm_cur_skip = 1;
+}
+static void pm_probe_commit(uint64_t fence) {
+    if (g_pm_cur_open && g_pm_sub_on) {
+        g_pm_cur_fence = fence;
+        g_pm_sub_on = 0;
+    }
+    pm_probe_roll(atomic_load(&g_cur_frame));
+}
+static void pm_probe_sync(void) {
+    pm_probe_roll(atomic_load(&g_cur_frame));
+    pm_probe_drain();
+}
 static own_dead_stats tu_pass_pressure(int critical) {
+    pm_probe_sync();
     uint32_t idle_ds = critical ? TU_IDLE_CRIT_DS : TU_IDLE_WARN_DS;
     uint32_t alias_idle = critical ? TU_ALIAS_IDLE_CRIT : ALIAS_IDLE;
-    // If shader pool read marks were recently skipped, never cut below the time since the last mark-ON frame so live bindless targets are not evicted on stale stamps.
+    // If shader pool read marks were recently skipped, never cut below the time since the last completed mark-ON frame so live bindless targets are not evicted on stale stamps.
     if (g_pm_skipped_since_tu) {
         if (!g_pm_probe_tu || g_tu_now < g_pm_probe_tu) idle_ds = TU_IDLE;
         else {
@@ -25338,22 +25399,27 @@ static own_dead_stats tu_pass_pressure(int critical) {
 static int pool_mark_skip_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_POOL_MARK_SKIP", 1); return m; }
 static int pool_mark_off(void) {
     if (!sw_on(pool_mark_skip_mode()) || !g_seen_buf) return 0;
-    // Keep shader pool read marks live under residency-budget (>=75%) or OS memory pressure so mem_trim's short-idle dead-target eviction has exact per-frame stamps.
-    if (mp_act_level()) {
-        if (atomic_load_explicit(&g_mp_cur, memory_order_relaxed) >= mp_act_level() ||
-            res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) >= 1) {
-            g_pm_probe_tu = g_tu_now;
-            return 0;
-        }
-    }
     uint64_t f = atomic_load(&g_cur_frame);
-    if (f <= atomic_load_explicit(&g_pm_on_until, memory_order_relaxed)) { g_pm_probe_tu = g_tu_now; return 0; }
-    if (g_pm_tu_probe_frame && f <= g_pm_tu_probe_frame) { g_pm_probe_tu = g_tu_now; return 0; }
-    // Periodic 1-frame discovery probe every 30 frames (or every GHOST_IDLE / 2 frames while g_ghost > NGHOST so active retired bindless textures refresh before ghost_trim).
-    uint64_t period = own_ghost_over_cap() ? (uint64_t)(GHOST_IDLE / 2) : 30u;
-    if ((f % period) == 0) { g_pm_probe_tu = g_tu_now; return 0; }
-    g_pm_skipped_since_tu = 1;
-    return 1;
+    int mark_on = 0;
+    // Keep shader pool read marks live under residency-budget (>=75%) or OS memory pressure so mem_trim's short-idle dead-target eviction has exact per-frame stamps.
+    if (mp_act_level() &&
+        (atomic_load_explicit(&g_mp_cur, memory_order_relaxed) >= mp_act_level() ||
+         res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) >= 1))
+        mark_on = 1;
+    else if (f <= atomic_load_explicit(&g_pm_on_until, memory_order_relaxed))
+        mark_on = 1;
+    else if (g_pm_tu_probe_frame && f <= g_pm_tu_probe_frame)
+        mark_on = 1;
+    else {
+        // Periodic 1-frame discovery probe every 30 frames (or every GHOST_IDLE / 2 frames while g_ghost > NGHOST so active retired bindless textures refresh before ghost_trim).
+        uint64_t period = own_ghost_over_cap() ? (uint64_t)(GHOST_IDLE / 2) : 30u;
+        if ((f % period) == 0) mark_on = 1;
+    }
+    if (!g_pso_pred) {
+        if (mark_on) pm_probe_note(f, 1);
+        else { pm_probe_note(f, 0); g_pm_skipped_since_tu = 1; }
+    }
+    return !mark_on;
 }
 static int g_tu_manual;   // the tests keep the clock themselves and call tu_pass
 static int tu_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_RT_DEAD", 1); return m; }

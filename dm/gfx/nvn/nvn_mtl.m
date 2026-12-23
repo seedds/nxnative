@@ -946,6 +946,7 @@ static _Atomic uint64_t g_mp_n[3], g_mp_trims, g_mp_freed;   // events by level 
 static _Atomic uint64_t g_sweep_n, g_sweep_bytes;   // idle uploaded textures freed without memory pressure (pkg_sweep)
 static uint32_t g_sweep_last;   // g_tu_now of the last pkg_evict_idle scan (mem_trim or pkg_sweep)
 static uint32_t g_budget_trim_last;   // g_tu_now of the last residency-budget-triggered mem_trim
+static int g_budget_trim_lv;          // last res_budget_pressure level (2 warn, 3 critical) that triggered a budget trim
 static int mp_act_level(void) {
     static int lv = -1;
     if (lv < 0) { const char *e = getenv("DM_NVN_MEM_PRESSURE"); lv = e && *e ? atoi(e) : (TARGET_OS_IPHONE ? 1 : 2); if (lv < 0 || lv > 2) lv = 2; }
@@ -7306,9 +7307,12 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
 // Memory pressure asked for a trim (mem_pressure_event): at a submission's start, on the submit thread, which owns the upload slots, before anything of the submission is encoded. What goes
 // is what no frame needs and nothing waits for: the recycled render-target heaps waiting for a target (rh_trim_n), every packaged texture's spare (spare_trim), uploaded textures unused for
 // 30 s (pkg_evict_idle; 5 s on critical pressure), the staging blocks of upload slots with no batch open or in flight, and completed deferred releases. Each trim is logged with what it freed and the system's free memory after it
-enum { PKG_IDLE_DS = 300, PKG_IDLE_CRIT_DS = 50, PKG_SWEEP_DS = 100 };   // deciseconds: 30 s normal/warn idle threshold, 5 s on critical pressure (> 3x 1.5 s pool-mark probe interval), 10 s periodic sweep
+enum { PKG_IDLE_DS = 300, PKG_IDLE_CRIT_DS = 50, PKG_SWEEP_DS = 100, BUDGET_TRIM_CRIT_DS = 10,
+       TU_IDLE_WARN_DS = 5, TU_IDLE_CRIT_DS = 2, TU_ALIAS_IDLE_CRIT = 2 };   // deciseconds: 30 s normal/warn, 5 s critical uploaded-texture cutoffs; 10 s warn / 1 s critical budget-trim cooldowns; 0.5 s warn / 0.2 s critical (2-frame) drawn-over render-target cutoffs
 static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out);
 static uint64_t geo_big_trim(uint64_t idle, unsigned *n_out);
+static own_dead_stats tu_pass_pressure(int critical);
+static int tu_mode(void);
 static dispatch_queue_t mp_census_queue(void) {
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("dm.mem_census", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
@@ -7321,10 +7325,17 @@ static void mem_trim(void) {
     int from_budget = 0;
     if (!lv && mp_act_level()) {
         int bp = res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0);
-        if (bp >= 2 && (!g_budget_trim_last || g_tu_now < g_budget_trim_last || g_tu_now - g_budget_trim_last >= PKG_SWEEP_DS)) {
-            g_budget_trim_last = g_tu_now;
-            lv = bp >= 3 ? 2 : 1;
-            from_budget = 1;
+        if (bp < 2) g_budget_trim_lv = 0;
+        else {
+            // Escalating from warn (85%, bp==2) to critical (92%, bp==3) bypasses the 10 s warn cooldown; critical re-trims up to once per second so rapid dynamic-resolution bursts drain newly freed heaps before OOM.
+            uint32_t cd = bp >= 3 ? BUDGET_TRIM_CRIT_DS : PKG_SWEEP_DS;
+            int escalated = bp > g_budget_trim_lv;
+            if (!g_budget_trim_last || escalated || g_tu_now < g_budget_trim_last || g_tu_now - g_budget_trim_last >= cd) {
+                g_budget_trim_last = g_tu_now;
+                g_budget_trim_lv = bp;
+                lv = bp >= 3 ? 2 : 1;
+                from_budget = 1;
+            }
         }
     }
     if (!lv) return;
@@ -7340,7 +7351,8 @@ static void mem_trim(void) {
             atomic_store_explicit(&g_mp_census_busy, 0, memory_order_release);
         });
     }
-    unsigned rn = 0; uint64_t rb = rh_trim_n(1, &rn);
+    // Evict drawn-over render targets before draining deferred releases and flushing waiting recycled heaps, so bursts of dynamic-resolution targets over virtual pools do not outrun TU_IDLE (3 s) and TU_MAX (256/s).
+    own_dead_stats tu_st = sw_on(tu_mode()) ? tu_pass_pressure(lv >= 2) : (own_dead_stats){0};
     unsigned sn = 0; uint64_t sb = spare_trim(1, &sn);   // every packaged texture's spare (NvPkg)
     movie_trim(1);   // idle direct-upload movie staging buffers
     wt_trim(1);      // idle WriteTexels sub-region staging slabs
@@ -7365,11 +7377,12 @@ static void mem_trim(void) {
     pthread_mutex_lock(&g_deferred_mu); unsigned long d0 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     defer_drain();
     pthread_mutex_lock(&g_deferred_mu); unsigned long d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+    unsigned rn = 0; uint64_t rb = rh_trim_n(1, &rn);   // after defer_drain so heaps just returned by completed textures leave g_res in this commit
     res_commit();
-    atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub);
+    atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub + tu_st.bytes);
     sys_mem_t m = sys_mem(); char snap_s[40]; snap_res_note(snap_s, sizeof snap_s);
-    MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, placed / heap %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB%s",
-         from_budget ? (lv == 2 ? "residency budget critical" : "residency budget") : (lv == 2 ? "critical" : "warn"), rn, (unsigned long long)(rb >> 20), sn, (unsigned long long)(sb >> 20), idle_ds / 10, en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
+    MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; drawn-over render targets %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, placed / heap %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB%s",
+         from_budget ? (lv == 2 ? "residency budget critical" : "residency budget") : (lv == 2 ? "critical" : "warn"), rn, (unsigned long long)(rb >> 20), tu_st.n, (unsigned long long)(tu_st.bytes >> 20), sn, (unsigned long long)(sb >> 20), idle_ds / 10, en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
          (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s);
 }
 
@@ -25235,55 +25248,81 @@ static int tu_use_of(id o, own_use *u) {   // own_use_fn; the pass's mark keeps 
         u->unheld_only = 1;
     return r != NULL;
 }
-static void tu_pass(void) { @autoreleasepool {
-    uint64_t t0 = bp_now(); uint32_t now = g_tu_now, since = g_tu_last; g_tu_last = now;
-    os_unfair_lock_lock(&g_tu_lk); g_tu_pass_no++; os_unfair_lock_unlock(&g_tu_lk);
-    // The reads by texture ID since the last pass: those the shaders marked in a pool (the marks pool_seen_scan has folded into g_seen_done go from the bitmap, so the next pass
-    // sees only new ones; the others it folds first) and the bindings (tex_fast_rid), onto their textures' records
-    os_unfair_lock_lock(&g_rmu);
-    seen_stamp_used(now, 1);
-    if (g_tu.n) {
-        os_unfair_lock_lock(&g_tu_lk);
-        for (int i = 0; i < g_ntreg; i++) { const treg_t *r = &g_treg[i];
-            if (!r->ok || !r->view || r->used < since) continue;
-            tu_rec *rec = tu_find((__bridge id)r->view); if (rec && rec->stamp.use < r->used) rec->stamp.use = r->used; }
-        os_unfair_lock_unlock(&g_tu_lk);
-    }
-    os_unfair_lock_unlock(&g_rmu);
-    if (!g_tu.n) return;
-    uint64_t *sers = NULL; uint32_t nser = 0;
-    os_unfair_lock_lock(&g_smu);
-    own_dead_stats st = own_alias_dead_locked(now, TU_IDLE, tu_use_of, TU_MAX, &sers, &nser);
-    os_unfair_lock_unlock(&g_smu);
-    if (nser) {
+static own_dead_stats tu_pass_ex(uint32_t idle_ds, uint32_t max_evict, uint32_t alias_idle) {
+    own_dead_stats st = {0};
+    @autoreleasepool {
+        uint64_t t0 = bp_now(); uint32_t now = g_tu_now, since = g_tu_last <= now ? g_tu_last : 0; g_tu_last = now;
+        os_unfair_lock_lock(&g_tu_lk); g_tu_pass_no++; os_unfair_lock_unlock(&g_tu_lk);
+        // The reads by texture ID since the last pass: those the shaders marked in a pool (the marks pool_seen_scan has folded into g_seen_done go from the bitmap, so the next pass
+        // sees only new ones; the others it folds first) and the bindings (tex_fast_rid), onto their textures' records
         os_unfair_lock_lock(&g_rmu);
-        for (uint32_t i = 0; i < nser; i++) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &sers[i]); k; k = g_treg[k - 1].next) treg_drop_views(&g_treg[k - 1]);
+        seen_stamp_used(now, 1);
+        if (g_tu.n) {
+            os_unfair_lock_lock(&g_tu_lk);
+            for (int i = 0; i < g_ntreg; i++) { const treg_t *r = &g_treg[i];
+                if (!r->ok || !r->view || r->used < since) continue;
+                tu_rec *rec = tu_find((__bridge id)r->view); if (rec && rec->stamp.use < r->used) rec->stamp.use = r->used; }
+            os_unfair_lock_unlock(&g_tu_lk);
+        }
         os_unfair_lock_unlock(&g_rmu);
+        if (!g_tu.n) return st;
+        uint64_t *sers = NULL; uint32_t nser = 0;
+        os_unfair_lock_lock(&g_smu);
+        st = own_alias_dead_locked(now, idle_ds, alias_idle, tu_use_of, max_evict, &sers, &nser);
+        os_unfair_lock_unlock(&g_smu);
+        if (nser) {
+            os_unfair_lock_lock(&g_rmu);
+            for (uint32_t i = 0; i < nser; i++) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &sers[i]); k; k = g_treg[k - 1].next) treg_drop_views(&g_treg[k - 1]);
+            os_unfair_lock_unlock(&g_rmu);
+        }
+        // The records of textures that left the sharing table (no mark from this pass) go; the released serials are kept to count those made again
+        os_unfair_lock_lock(&g_tu_lk);
+        if (g_tu_gone.n > 65536) nvn_hm_clear(&g_tu_gone, NULL);
+        for (uint32_t i = 0; i < nser; i++) nvn_hm_put(&g_tu_gone, &sers[i], (void *)1);
+        uintptr_t *ks = NULL; uint32_t nk = 0;
+        for (uint32_t i = 0; i < g_tu.cap; i++) { tu_rec *r = g_tu.vals[i]; if (!r || r->pass == g_tu_pass_no) continue;
+            if (!(nk & (nk + 1))) { uintptr_t *n = realloc(ks, (nk * 2 + 2) * sizeof *ks); if (!n) break; ks = n; }
+            memcpy(&ks[nk++], g_tu.keys + (size_t)i * g_tu.klen, sizeof *ks); }
+        for (uint32_t i = 0; i < nk; i++) free(nvn_hm_del(&g_tu, &ks[i]));   // collected first: a removal shifts entries
+        uint32_t live = g_tu.n; uint64_t remade = g_tu_remade;
+        os_unfair_lock_unlock(&g_tu_lk);
+        free(ks); free(sers);
+        g_tu_n += st.n; g_tu_bytes += st.bytes; g_tu_serials += st.serials; g_tu_pinned += st.pinned; g_tu_ns += bp_now() - t0; g_tu_passes++;
+        static uint64_t at, was; uint64_t f = atomic_load(&g_cur_frame);
+        if (f >= at + 300 && g_tu_n != was) { at = f; was = g_tu_n;
+            MLOG("render targets drawn over and unused for %u s, released up to frame %llu: %llu textures, %llu MB (%llu serial entries with them; %llu kept by a pin), %llu made again; %u covered now; %llu passes, %.2f ms in all",
+                 TU_IDLE / 10, (unsigned long long)f, (unsigned long long)g_tu_n, (unsigned long long)(g_tu_bytes >> 20), (unsigned long long)g_tu_serials, (unsigned long long)g_tu_pinned, (unsigned long long)remade, live,
+                 (unsigned long long)g_tu_passes, g_tu_ns / 1e6); }
     }
-    // The records of textures that left the sharing table (no mark from this pass) go; the released serials are kept to count those made again
-    os_unfair_lock_lock(&g_tu_lk);
-    if (g_tu_gone.n > 65536) nvn_hm_clear(&g_tu_gone, NULL);
-    for (uint32_t i = 0; i < nser; i++) nvn_hm_put(&g_tu_gone, &sers[i], (void *)1);
-    uintptr_t *ks = NULL; uint32_t nk = 0;
-    for (uint32_t i = 0; i < g_tu.cap; i++) { tu_rec *r = g_tu.vals[i]; if (!r || r->pass == g_tu_pass_no) continue;
-        if (!(nk & (nk + 1))) { uintptr_t *n = realloc(ks, (nk * 2 + 2) * sizeof *ks); if (!n) break; ks = n; }
-        memcpy(&ks[nk++], g_tu.keys + (size_t)i * g_tu.klen, sizeof *ks); }
-    for (uint32_t i = 0; i < nk; i++) free(nvn_hm_del(&g_tu, &ks[i]));   // collected first: a removal shifts entries
-    uint32_t live = g_tu.n; uint64_t remade = g_tu_remade;
-    os_unfair_lock_unlock(&g_tu_lk);
-    free(ks); free(sers);
-    g_tu_n += st.n; g_tu_bytes += st.bytes; g_tu_serials += st.serials; g_tu_pinned += st.pinned; g_tu_ns += bp_now() - t0; g_tu_passes++;
-    static uint64_t at, was; uint64_t f = atomic_load(&g_cur_frame);
-    if (f >= at + 300 && g_tu_n != was) { at = f; was = g_tu_n;
-        MLOG("render targets drawn over and unused for %u s, released up to frame %llu: %llu textures, %llu MB (%llu serial entries with them; %llu kept by a pin), %llu made again; %u covered now; %llu passes, %.2f ms in all",
-             TU_IDLE / 10, (unsigned long long)f, (unsigned long long)g_tu_n, (unsigned long long)(g_tu_bytes >> 20), (unsigned long long)g_tu_serials, (unsigned long long)g_tu_pinned, (unsigned long long)remade, live,
-             (unsigned long long)g_tu_passes, g_tu_ns / 1e6); }
-} }
+    return st;
+}
+static void tu_pass(void) { (void)tu_pass_ex(TU_IDLE, TU_MAX, ALIAS_IDLE); }
 static uint32_t g_nua_bdirty;
 static uint32_t g_pm_probe_tu;   // g_tu_now when the last mark-ON frame ran
+static own_dead_stats tu_pass_pressure(int critical) {
+    uint32_t idle_ds = critical ? TU_IDLE_CRIT_DS : TU_IDLE_WARN_DS;
+    uint32_t alias_idle = critical ? TU_ALIAS_IDLE_CRIT : ALIAS_IDLE;
+    // If shader pool read marks were recently skipped, never cut below the time since the last mark-ON frame so live bindless targets are not evicted on stale stamps.
+    if (g_pm_skipped_since_tu) {
+        if (!g_pm_probe_tu || g_tu_now < g_pm_probe_tu) idle_ds = TU_IDLE;
+        else {
+            uint32_t floor_ds = (g_tu_now - g_pm_probe_tu) + 2;
+            if (idle_ds < floor_ds) idle_ds = floor_ds;
+        }
+    }
+    return tu_pass_ex(idle_ds, UINT32_MAX, alias_idle);
+}
 static int pool_mark_skip_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_POOL_MARK_SKIP", 1); return m; }
 static int pool_mark_off(void) {
     if (!sw_on(pool_mark_skip_mode()) || !g_seen_buf) return 0;
+    // Keep shader pool read marks live under residency-budget (>=75%) or OS memory pressure so mem_trim's short-idle dead-target eviction has exact per-frame stamps.
+    if (mp_act_level()) {
+        if (atomic_load_explicit(&g_mp_cur, memory_order_relaxed) >= mp_act_level() ||
+            res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) >= 1) {
+            g_pm_probe_tu = g_tu_now;
+            return 0;
+        }
+    }
     uint64_t f = atomic_load(&g_cur_frame);
     if (f <= atomic_load_explicit(&g_pm_on_until, memory_order_relaxed)) { g_pm_probe_tu = g_tu_now; return 0; }
     if (g_pm_tu_probe_frame && f <= g_pm_tu_probe_frame) { g_pm_probe_tu = g_tu_now; return 0; }

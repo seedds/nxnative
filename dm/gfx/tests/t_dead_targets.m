@@ -126,7 +126,7 @@ int main(void) { @autoreleasepool {
         mtl_tex_release(&pk_over);
         mtl_alias_drop_pool(&cpool); nvn_dirty_remove_range(cmem); mtl_pool_del(cmem); free(cmem);
         // Live COMPRESSIBLE ShaderWrite target is spared by tu_pass while bindless image pools are active (preventing an img_pool_elem 3 s churn loop),
-        // and evicted cleanly once finalized (unheld).
+        // and evicted cleanly once finalized (including when a retired/late lookup still holds it in g_ghost).
         at(290);
         tex_t ip_a = target(&pool, 97024, 7 << 20, NVN_FORMAT_RGBA8, 64);
         ip_a.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE;
@@ -139,10 +139,82 @@ int main(void) { @autoreleasepool {
         pass(330);
         CHECK(shared(t_ipa), "live COMPRESSIBLE ShaderWrite target stays while bindless image pools are active");
         mtl_tex_release(&ip_a);
+        tex_put(ip_a.serial, t_ipa);   // finalized serial still held in g_ghost
+        CHECK(!own_live_ref(ip_a.serial) && own_peek_ref(ip_a.serial) == (__bridge const void *)t_ipa, "finalized ShaderWrite target sits in g_ghost");
         pass(340);
-        CHECK(!shared(t_ipa) && shared(t_ipb), "finalized (unheld) COMPRESSIBLE ShaderWrite target is still evicted by tu_pass");
+        CHECK(!shared(t_ipa) && !own_peek_ref(ip_a.serial) && shared(t_ipb), "finalized ShaderWrite target in g_ghost is still evicted by tu_pass");
         g_stat_ipool_builds = saved_ipool_builds;
         mtl_tex_release(&ip_b);
+    }
+    {   // Residency-budget pressure (mem_trim -> tu_pass_pressure): evicts drawn-over targets well before TU_IDLE (3 s),
+        // escalates immediately from 85% warn to 92% critical, keeps pool_mark_off disabled at >=75%, and honors the skipped-mark probe floor.
+        uint64_t real_ws = (uint64_t)g_dev.recommendedMaxWorkingSetSize;
+        uint64_t saved_res = atomic_load(&g_res_alloc_bytes);
+        uint32_t saved_bt_last = g_budget_trim_last, saved_tu_last = g_tu_last, saved_tu_now = g_tu_now;
+        int saved_bt_lv = g_budget_trim_lv;
+        int saved_pm_skip = g_pm_skipped_since_tu; uint32_t saved_pm_tu = g_pm_probe_tu;
+        uint64_t saved_pm_until = atomic_load(&g_pm_on_until), saved_frame = atomic_load(&g_cur_frame);
+        (void)pool_seen_gpu();
+        atomic_store(&g_pm_on_until, 0);
+        atomic_store(&g_cur_frame, 1001);   // non-probe frame
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+        CHECK(!pool_mark_off(), "pool_mark_off stays disabled at >=75% working set");
+
+        g_pm_skipped_since_tu = 0; g_pm_probe_tu = 0;
+        g_budget_trim_last = 0; g_budget_trim_lv = 0;
+        at(400);
+        tex_t pa = target(&pool, 97030, 7 << 20, NVN_FORMAT_RGBA8, 64), pb = target(&pool, 97031, 7 << 20, NVN_FORMAT_R32F, 64);
+        id<MTLTexture> t_pa = tex_mtl(&pa); drawn(t_pa);
+        at(401);
+        id<MTLTexture> t_pb = tex_mtl(&pb); drawn(t_pb);
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "warn setup submission completes");
+        at(406);   // only 0.6 s idle (< TU_IDLE = 3 s, >= TU_IDLE_WARN_DS = 0.5 s)
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 86ull);
+        mtl_sub_begin();   // triggers mem_trim (bp == 2 warn)
+        CHECK(!shared(t_pa) && shared(t_pb) && g_budget_trim_lv == 2, "86% budget mem_trim evicts drawn-over render target at 0.6 s idle");
+
+        // Escalate 86% -> 93% within 0.3 s (well inside 10 s warn cooldown) and 3 frames (< ALIAS_IDLE = 8, >= TU_ALIAS_IDLE_CRIT = 2)
+        tex_t ca = target(&pool, 97032, (7 << 20) + (128 << 10), NVN_FORMAT_RGBA16F, 64), cb = target(&pool, 97033, (7 << 20) + (128 << 10), NVN_FORMAT_R32F, 64);
+        tex_t la = target(&pool, 97034, (7 << 20) + (256 << 10), NVN_FORMAT_RGBA8, 64), lb = target(&pool, 97035, (7 << 20) + (256 << 10), NVN_FORMAT_R32F, 64);
+        id<MTLTexture> t_ca = tex_mtl(&ca); drawn(t_ca);
+        id<MTLTexture> t_la = tex_mtl(&la); drawn(t_la);
+        at(407);
+        id<MTLTexture> t_cb = tex_mtl(&cb); drawn(t_cb);
+        id<MTLTexture> t_lb = tex_mtl(&lb); drawn(t_lb);
+        atomic_fetch_add(&g_cur_frame, 3);
+        at(409);   // 0.3 s idle (< 0.5 s warn, >= 0.2 s critical)
+        CHECK(tex_mtl(&la) == t_la, "active neighbor target refreshed on current frame");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "critical setup submission completes");
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
+        mtl_sub_begin();   // escalates immediately from bp==2 to bp==3
+        CHECK(!shared(t_ca) && shared(t_cb) && shared(t_la) && g_budget_trim_lv == 3, "93% escalation fires immediately and evicts 0.3 s / 3-frame dead target while keeping active target");
+
+        // Probe safety floor: when shader read marks were skipped since t=415, a target used at t=420 is spared at t=426 (floor 13 ds) until a newer mark-ON frame runs.
+        atomic_store(&g_res_alloc_bytes, saved_res);
+        at(420);
+        tex_t sa = target(&pool, 97036, (7 << 20) + (512 << 10), NVN_FORMAT_RGBA8, 64), sb = target(&pool, 97037, (7 << 20) + (512 << 10), NVN_FORMAT_R32F, 64);
+        id<MTLTexture> t_sa = tex_mtl(&sa); drawn(t_sa);
+        at(421);
+        id<MTLTexture> t_sb = tex_mtl(&sb); drawn(t_sb);
+        submissions();
+        at(426);
+        g_pm_skipped_since_tu = 1; g_pm_probe_tu = 415;
+        (void)tu_pass_pressure(1);
+        CHECK(shared(t_sa), "tu_pass_pressure respects skipped-mark probe safety floor");
+        g_pm_probe_tu = 425;   // mark-ON frame ran at 425 -> floor = 3 ds, sa idle 6 ds >= 3
+        (void)tu_pass_pressure(1);
+        CHECK(!shared(t_sa) && shared(t_sb), "tu_pass_pressure evicts once mark-ON probe is recent");
+
+        mtl_tex_release(&pa); mtl_tex_release(&pb); mtl_tex_release(&ca); mtl_tex_release(&cb);
+        mtl_tex_release(&la); mtl_tex_release(&lb); mtl_tex_release(&sa); mtl_tex_release(&sb);
+        g_budget_trim_last = saved_bt_last; g_budget_trim_lv = saved_bt_lv;
+        g_tu_last = saved_tu_last; g_tu_now = saved_tu_now;
+        g_pm_skipped_since_tu = saved_pm_skip; g_pm_probe_tu = saved_pm_tu;
+        atomic_store(&g_pm_on_until, saved_pm_until); atomic_store(&g_cur_frame, saved_frame);
+        mp_census_drain();
+        os_unfair_lock_lock(&g_smu); char why2[256] = ""; int ok2 = own_check_locked(why2, sizeof why2); os_unfair_lock_unlock(&g_smu);
+        CHECK(ok2, why2);
     }
     {   // The cost: 4,000 covered targets in 2,000 overlapping pairs, half of them released
         enum { N = 2000 }; static tex_t ts[2 * N];

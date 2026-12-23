@@ -260,12 +260,16 @@ static void obj_drop(id o) { own_hook_drop(o, own_keeps_locked(o)); }   // calle
 static void alias_seen(const alias_key *k, uint64_t frame, uint64_t sub) {
     nvn_hm_put(&g_alias_seen, k, alias_seen_pack(frame, sub));
 }
-static int alias_recent_locked(const alias_key *k, uint64_t frame, uint64_t sub) {
+static int alias_recent_window_locked(const alias_key *k, uint64_t frame, uint64_t sub, uint32_t idle_frames) {
+    if (!idle_frames) return 0;
     uintptr_t packed = (uintptr_t)nvn_hm_get(&g_alias_seen, k);
     if (!packed) return 0;
     uint32_t df = ((uint32_t)frame - alias_seen_frame(packed)) & 0x7fffffffu;
     uint32_t ds = (uint32_t)sub - alias_seen_sub(packed);
-    return df < ALIAS_IDLE && ds < ALIAS_IDLE_SUBS;
+    return df < idle_frames && ds < ALIAS_IDLE_SUBS;
+}
+static int alias_recent_locked(const alias_key *k, uint64_t frame, uint64_t sub) {
+    return alias_recent_window_locked(k, frame, sub, ALIAS_IDLE);
 }
 // The sharing table's two writers: an entry goes in and out with its cells (alias_index), its place in g_alias_set and its last lookup (g_alias_seen), so none of them can be left out.
 // A removed texture is retired (deferred release, own_hook_drop). Caller holds g_smu
@@ -818,7 +822,7 @@ uint32_t own_pool_unmap_range_locked(const void *pool, int64_t lo, int64_t hi, u
     else free(sers);
     return n;
 }
-own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use_of, uint32_t max, uint64_t **serials, uint32_t *nserials) {
+own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias_idle, own_use_fn use_of, uint32_t max, uint64_t **serials, uint32_t *nserials) {
     own_dead_stats st = {0}; *serials = NULL; *nserials = 0;
     if (!g_alias.n) return st;
     uint64_t frame = own_hook_frame(), sub = own_hook_submission();
@@ -826,17 +830,21 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use
     for (uint32_t i = 0; i < g_tex_pins.cap; i++) { tex_pin *pin = g_tex_pins.vals[i]; if (!pin || !pin->object) continue;
         for (id o = (__bridge id)pin->object; o; o = view_parent(o)) CFSetAddValue(pinned, (__bridge const void *)o); }
     alias_key *vk = NULL; uint32_t nv = 0, cap = 0;
-    for (uint32_t i = 0; i < g_alias.cap; i++) {   // every entry is asked (the replay layer keeps the stamps of those it is asked about)
+    for (uint32_t i = 0; i < g_alias.cap; i++) {   // every non-buffer entry is asked (the replay layer keeps the stamps of those it is asked about)
         void *val = g_alias.vals[i]; if (!val) continue;
         const alias_key *k = (const alias_key *)(const void *)(g_alias.keys + (size_t)i * g_alias.klen);
-        own_use u; if (!use_of((__bridge id)val, &u) || nv >= max || !u.use || now - u.use < idle) continue;
-        if (u.unheld_only && (entry_holds(val) || treg_table_holds(val))) continue;
-        if (alias_recent_locked(k, frame, sub)) continue;
+        if (k->d.target == NVN_TEXTURE_TARGET_BUFFER) continue;
+        own_use u; if (!use_of((__bridge id)val, &u) || nv >= max || !u.use || now < u.use || now - u.use < idle) continue;
+        // Spare only live serials (and treg roots), not finalized g_ghost entries: finalized ShaderWrite / non-COMPRESSIBLE targets
+        // overwritten by another texture are dead and their ghost entries are dropped below via drop_entries_naming_locked.
+        if (u.unheld_only && (serial_table_holds(val) || treg_table_holds(val))) continue;
+        if (alias_recent_window_locked(k, frame, sub, alias_idle)) continue;
         nvn_texlayout L; nvn_tex_layout(&k->d, &L); if (!L.size) continue;
         int64_t lo = k->off, hi = k->off + (int64_t)L.size; int over = 0;
         for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !over; c++) {   // the entries whose bytes reach into its cells (alias_index)
             uint64_t ck[2] = {k->pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
             for (uint32_t j = 0; v && j < v->n && !over; j++) {
+                if (v->e[j].k.d.target == NVN_TEXTURE_TARGET_BUFFER) continue;
                 int64_t start = v->e[j].k.off;
                 // Each entry is indexed in every cell it reaches. Check a pair once, in its first shared cell.
                 if ((MAX(lo, start) >> ALIAS_CELL) != c || start >= hi || v->e[j].end <= lo) continue;

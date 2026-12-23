@@ -261,7 +261,7 @@ int main(void) { @autoreleasepool {
         CHECK("budget pressure 3 at >=92%", res_budget_pressure((ws16 * 92) / 100, ws16) == 3 && res_budget_pressure(ws16, ws16) == 3);
 
         // Live integration: simulate residency set at 76% (sweep) and 93% (critical budget trim) with zero OS memory pressure
-        g_tu_manual = 1; g_tu_now = 2000; g_sweep_on = 0; g_sweep_last = 0; g_budget_trim_last = 0;
+        g_tu_manual = 1; g_tu_now = 2000; g_sweep_on = 0; g_sweep_last = 0; g_budget_trim_last = 0; g_budget_trim_lv = 0;
         atomic_store(&g_mp_cur, 0); atomic_store(&g_mp_want, 0);
         uint8_t *mem = pages(1 << 20); memset(mem, 0x33, 1 << 20);
         pool_t pool; pool_init_sz(&pool, mem, 1 << 20, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
@@ -300,10 +300,26 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); finish();
         CHECK("93% residency budget triggers critical mem_trim (5 s cutoff)", g_evict_n == ev0 + 1 && atomic_load(&g_mp_trims) == tr0 + 1 && tex_get(tx.serial) == nil);
 
-        // Immediate next submission is rate-limited (no back-to-back trim within PKG_SWEEP_DS)
+        // Immediate next submission is rate-limited (no back-to-back trim within cooldown)
         uint64_t tr1 = atomic_load(&g_mp_trims);
         mtl_sub_begin(); finish();
-        CHECK("budget-triggered mem_trim is rate-limited by PKG_SWEEP_DS", atomic_load(&g_mp_trims) == tr1);
+        CHECK("budget-triggered mem_trim is rate-limited", atomic_load(&g_mp_trims) == tr1);
+
+        // Escalating from 86% (bp==2 warn) to 93% (bp==3 critical) fires immediately without waiting PKG_SWEEP_DS,
+        // and sustained critical re-trims after BUDGET_TRIM_CRIT_DS (1 s)
+        g_budget_trim_last = 0; g_budget_trim_lv = 0;
+        g_tu_now += 200;
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 86ull);
+        uint64_t trw = atomic_load(&g_mp_trims);
+        mtl_sub_begin(); finish();
+        CHECK("86% residency budget triggers warn mem_trim", atomic_load(&g_mp_trims) == trw + 1 && g_budget_trim_lv == 2);
+        g_tu_now += 2;   // 0.2 s later (< PKG_SWEEP_DS)
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
+        mtl_sub_begin(); finish();
+        CHECK("86%->93% escalation triggers critical mem_trim immediately", atomic_load(&g_mp_trims) == trw + 2 && g_budget_trim_lv == 3);
+        g_tu_now += BUDGET_TRIM_CRIT_DS;
+        mtl_sub_begin(); finish();
+        CHECK("sustained 93% critical mem_trim re-runs after BUDGET_TRIM_CRIT_DS", atomic_load(&g_mp_trims) == trw + 3);
 
         atomic_store(&g_res_alloc_bytes, saved_res);
         mp_census_drain();

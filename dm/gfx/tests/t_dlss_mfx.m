@@ -266,6 +266,21 @@ int main(void) { @autoreleasepool {
     CHECK(drawn == 16, "the passes around the evaluation are drawn");
     CHECK(!stale_in, "the scaler reads the colour the pass just before it wrote, in every round");
     CHECK(!stale_out, "the pass after the scaler reads its output, in every round");
+    // A scaler MetalFX keeps alive after its network is finalized goes to the next network (dlss_left_take): its first picture is a new scaler's, with nothing of the old network's
+    {
+        p_dlss o1 = c; o1.net = 60; o1.tex[DLSS_COLOR] = &col; o1.tex[DLSS_OUTPUT] = &out; o1.reset = 0;
+        static __fp16 px[960 * 540 * 4]; for (int i = 0; i < 960 * 540 * 4; i++) px[i] = (i & 3) == 3 ? 1 : (float)((((i / 4 % 960) / 4) ^ ((i / 4 / 960) / 4)) & 1) * 0.8f + 0.1f;
+        upload(tex_mtl(&col), px, 8); mtl_sub_begin(); dlss_eval(&o1); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "a new network's first evaluation completes");
+        float *want = readback(tex_mtl(&out)); const void *was = NULL; for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].net == 60) was = (__bridge void *)g_dlss[i].sc;
+        fill(tex_mtl(&col), MTLClearColorMake(4, 0, 0, 1), 0); mtl_sub_begin(); dlss_eval(&o1); mtl_dlss_forget(60); dlss_retire_drain();
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the old network's last submission completes"); defer_drain();
+        int alive = 0; for (int i = 0; i < DLSS_LEFT; i++) alive |= g_dlss_left[i].sc && (__bridge void *)g_dlss_left[i].sc == was;
+        upload(tex_mtl(&col), px, 8); o1.net = 61; mtl_sub_begin(); dlss_eval(&o1); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the next network's first evaluation completes");
+        float *got = readback(tex_mtl(&out)); int same = 0; for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].net == 61) same = (__bridge void *)g_dlss[i].sc == was;
+        CHECK(!alive || same, "the next network takes the scaler MetalFX kept");
+        CHECK(!memcmp(want, got, 1920 * 1080 * 4 * sizeof *got), "and draws the same picture as a new scaler");
+        printf("scaler after its network: %s\n", alive ? same ? "kept by MetalFX, taken again" : "kept by MetalFX, not taken" : "freed"); free(want); free(got);
+    }
     const float kept = moved_board(10, 0), dropped = moved_board(11, 1);
     printf("moved board, mean distance to a reset: mask 0 %.4f, mask 1 %.4f\n", kept, dropped);
     CHECK(kept > 0.02f, "with the reactive mask at 0 the scaler keeps history the motion vectors do not carry");

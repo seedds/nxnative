@@ -48,7 +48,7 @@ int main(void) { @autoreleasepool {
     dlss_scaler_for(&c[1], col, dep, mot, out, nil, 960, 540);
     dlss_scaler *eN = dlss_scaler_for(&c[N], col, dep, mot, out, nil, 960, 540);
     check(eN && eN->sc && dlss_scaler_for(&c[1], col, dep, mot, out, nil, 960, 540)->sc == sc[1], "a network past the slots leaves the network drawn with last its scaler");
-    check(held(sc[2]), "the scaler of the network it replaces is held until the submission completes");
+    check(held(sc[2]) && eN->sc != sc[2], "the scaler of the network it replaces is held until the submission completes, and not given to another before");
     int others = 1; for (int i = 3; i < N; i++) others &= !held(sc[i]);
     check(!held(sc[1]) && others, "the other networks' scalers are not");
 
@@ -76,7 +76,11 @@ int main(void) { @autoreleasepool {
     sc[2] = nil;
     g_done = g_fence + 1; defer_drain();
     check(!held(w2), "a completed fence releases them");
-    @autoreleasepool {} check(w2 == nil, "and nothing else keeps them alive");
+    // MetalFX of macOS 27.2.1 keeps a reference to every temporal scaler it makes, so the host's last release does not free one: the next network with its descriptor takes it
+    @autoreleasepool {
+        p_dlss next = {.net = 0x50000}; dlss_scaler *en = dlss_scaler_for(&next, col, dep, mot, out, nil, 960, 540);
+        check(en && en->sc && en->fresh && (!w2 || en->sc == w2), "and one MetalFX keeps alive goes to the next network of those sizes, with a reset");
+    }
 
     // A network made again in the same memory, with the same sizes: another serial, so another scaler, which starts a new history
     void (*b_def)(dlss_builder_t *) = (void (*)(dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderSetDefaults");
@@ -115,7 +119,25 @@ int main(void) { @autoreleasepool {
     __weak id<MTL4FXTemporalScaler> wb1 = sb1, wb2 = sb2;
     sb1 = sb2 = nil;
     g_done = g_fence + 1; defer_drain();
-    @autoreleasepool {} check(wb1 == nil && wb2 == nil, "completed fence releases the finalized network's scalers");
+    check(!held(wb1) && !held(wb2), "completed fence releases the finalized network's scalers");
+
+    // A game that makes and finalizes networks for as long as it runs: neither the scalers nor the textures they were last given pile up
+    int made = 1, freed = 1; const NSUInteger mem0 = g_dev.currentAllocatedSize; enum { TURNS = 24 };
+    for (int i = 0; i < TURNS; i++) {
+        __weak id<MTLTexture> wt;
+        @autoreleasepool {
+            net_init(n, &b); p_dlss ct = {.net = n->serial}; dlss_scaler *et = dlss_scaler_for(&ct, col, dep, mot, out, nil, 960, 540);
+            made &= et && et->sc && et->fresh;
+            if (et) { id<MTLTexture> t = tex(MTLPixelFormatRGBA16Float, 960, 540); et->sc.colorTexture = t; wt = t; }
+            net_fin(n); dlss_retire_drain(); g_done = g_fence + 1; defer_drain(); dlss_retire_drain();
+        }
+        @autoreleasepool { freed &= wt == nil; }
+    }
+    const double grown = ((double)g_dev.currentAllocatedSize - (double)mem0) / 1048576.0;
+    printf("%d networks made and finalized: Metal memory %+.0f MB\n", TURNS, grown);
+    check(made, "every network made after another is finalized takes a scaler with a reset");
+    check(freed, "a retired scaler lets go of its textures");
+    check(grown < 400, "networks made and finalized one after another do not add up in memory");
 
     // A network can return to a supported input size while keeping the same textures.
     float max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev];

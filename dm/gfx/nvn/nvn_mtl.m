@@ -37201,8 +37201,45 @@ static uint64_t g_dlss_use;
 static id<MTL4Compiler> g_dlss_comp;
 static int g_dlss_no_native_out_mv;   // test hook for t_dlss_mfx.m to exercise the pre-27 downscale fallback on macOS 27+
 static int g_dlss_no_native_subout;   // test hook for t_dlss_mfx.m to exercise the pre-27 staged-output fallback on macOS 27+
+// MetalFX keeps a reference of its own to every temporal scaler it makes (macOS 27.2.1, with and without Metal 4), so one the host drops is never freed: about 130 MB at 960x540 to
+// 1920x1080, and the textures it was last given. The dropped scalers are remembered by weak references. One still alive after its fence has nobody else, so the next network with
+// the same descriptor takes it, with a reset, instead of making another. On a system that frees them the references clear and nothing is kept.
+typedef struct { __weak id<MTL4FXTemporalScaler> sc; NSUInteger key[11]; float lo, hi; int mask, out_mv, idle; uint64_t fence; } dlss_left;   // idle: its textures were let go
+#define DLSS_LEFT 64
+static dlss_left g_dlss_left[DLSS_LEFT];
+static int g_dlss_left_busy;   // entries whose textures are still to be let go
+static void dlss_left_note(const dlss_scaler *e) {
+    dlss_left *l = &g_dlss_left[0];
+    for (int i = 0; i < DLSS_LEFT; i++) {
+        if (!g_dlss_left[i].sc) { l = &g_dlss_left[i]; break; }
+        if (g_dlss_left[i].fence < l->fence) l = &g_dlss_left[i];
+    }
+    l->sc = e->sc; memcpy(l->key, e->key, sizeof l->key); l->lo = e->lo; l->hi = e->hi; l->mask = e->mask; l->out_mv = e->out_mv; l->idle = 0;
+    l->fence = t_defer_in ? t_defer_fence : g_fence + 1; g_dlss_left_busy = 1;   // as defer_obj_release
+}
+static void dlss_left_idle(void) {
+    if (!g_dlss_left_busy) return;
+    g_dlss_left_busy = 0;
+    @autoreleasepool { for (int i = 0; i < DLSS_LEFT; i++) {
+        dlss_left *l = &g_dlss_left[i]; if (l->idle || !l->fence) continue;
+        if (l->fence > g_done) { g_dlss_left_busy = 1; continue; }
+        id<MTL4FXTemporalScaler> sc = l->sc; l->idle = 1;
+        sc.colorTexture = nil; sc.depthTexture = nil; sc.motionTexture = nil; sc.outputTexture = nil; sc.exposureTexture = nil; sc.reactiveMaskTexture = nil;
+    } }
+}
+static int dlss_left_take(dlss_scaler *e, float s_lo, float s_hi) {
+    dlss_left_idle();
+    for (int i = 0; i < DLSS_LEFT; i++) {
+        dlss_left *l = &g_dlss_left[i];
+        if (!l->idle || memcmp(l->key, e->key, sizeof l->key) || s_lo < l->lo || s_hi > l->hi) continue;
+        id<MTL4FXTemporalScaler> sc = l->sc; if (!sc) continue;
+        e->sc = sc; e->lo = l->lo; e->hi = l->hi; e->mask = l->mask; e->out_mv = l->out_mv;
+        l->sc = nil; l->fence = 0; l->idle = 0; return 1;
+    }
+    return 0;
+}
 static void dlss_scaler_drop(dlss_scaler *e) {
-    if (e->sc) defer_obj_release(e->sc);
+    if (e->sc) { dlss_left_note(e); defer_obj_release(e->sc); }
     e->sc = nil;
     for (int k = 0; k < DLSS_TEXTURES; k++) {
         if (e->inputs[k]) defer_obj_release(e->inputs[k]);
@@ -37232,6 +37269,7 @@ void mtl_dlss_forget(uint64_t serial) {
     pthread_mutex_unlock(&g_dlss_retire_mu);
 }
 void dlss_retire_drain(void) {
+    dlss_left_idle();
     if (!atomic_load_explicit(&g_dlss_retire_pending, memory_order_acquire)) return;
     for (;;) {
         uint64_t batch[16]; size_t n = 0;
@@ -37345,6 +37383,7 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
         return e->sc ? e : NULL;
     }
     memcpy(e->key, key, sizeof key); dlss_scaler_drop(e); e->fresh = 1; e->staged = staged; e->out_mv = native_out_mv;
+    if (dlss_left_take(e, s_lo, s_hi)) return e;
     NSError *err = nil;
     if (!g_dlss_comp) g_dlss_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
     e->lo = MIN(s_lo, MAX(MIN((float)ow / (float)bw, (float)oh / (float)bh), min_scale));

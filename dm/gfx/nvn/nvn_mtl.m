@@ -2049,6 +2049,71 @@ static void pidx_sort(void) {
     }
     g_pidx_ok = 1;
 }
+static inline int pidx_less_ent(const pool_ent *a, const pool_ent *b) {
+    return a->lo != b->lo ? a->lo < b->lo : a->hi > b->hi;
+}
+static int pidx_lower_bound(const pool_ent *target, int n) {
+    int l = 0, r = n;
+    while (l < r) {
+        int m = l + (r - l) / 2;
+        if (pidx_less_ent(&g_pools[g_pidx[m]], target)) l = m + 1;
+        else r = m;
+    }
+    return l;
+}
+// Incrementally insert newly appended g_pools[idx] into sorted g_pidx/g_pidx_maxhi (caller holds g_mu).
+static void pidx_insert_locked(int idx) {
+    if (!g_pidx_ok) return;
+    if (g_pidx_cap < g_npool) {
+        g_pidx_cap = g_npool * 2;
+        g_pidx = realloc_or_die(g_pidx, (size_t)g_pidx_cap * sizeof *g_pidx, "the memory pool index");
+        g_pidx_maxhi = realloc_or_die(g_pidx_maxhi, (size_t)g_pidx_cap * sizeof *g_pidx_maxhi, "the memory pool index max hi");
+    }
+    int n = g_npool - 1;
+    int pos = pidx_lower_bound(&g_pools[idx], n);
+    if (pos < n) {
+        memmove(g_pidx + pos + 1, g_pidx + pos, (size_t)(n - pos) * sizeof *g_pidx);
+        memmove(g_pidx_maxhi + pos + 1, g_pidx_maxhi + pos, (size_t)(n - pos) * sizeof *g_pidx_maxhi);
+    }
+    g_pidx[pos] = idx;
+    uintptr_t mx = pos > 0 ? g_pidx_maxhi[pos - 1] : 0;
+    for (int k = pos; k < g_npool; k++) {
+        uintptr_t h = g_pools[g_pidx[k]].hi;
+        if (h > mx) mx = h;
+        if (k > pos && g_pidx_maxhi[k] == mx) break;
+        g_pidx_maxhi[k] = mx;
+    }
+}
+// Incrementally update sorted g_pidx/g_pidx_maxhi right before swap-removing g_pools[rm] with g_pools[last] (caller holds g_mu).
+static void pidx_before_swap_remove_locked(int rm, int last) {
+    if (!g_pidx_ok) return;
+    int pos_rm = -1, pos_last = -1;
+    int lb = pidx_lower_bound(&g_pools[rm], g_npool);
+    for (int k = lb; k < g_npool && g_pools[g_pidx[k]].lo == g_pools[rm].lo; k++) {
+        if (g_pidx[k] == rm) { pos_rm = k; break; }
+    }
+    if (pos_rm < 0) { g_pidx_ok = 0; return; }
+    if (rm != last) {
+        int lb2 = pidx_lower_bound(&g_pools[last], g_npool);
+        for (int k = lb2; k < g_npool && g_pools[g_pidx[k]].lo == g_pools[last].lo; k++) {
+            if (g_pidx[k] == last) { pos_last = k; break; }
+        }
+        if (pos_last < 0) { g_pidx_ok = 0; return; }
+        g_pidx[pos_last] = rm;
+    }
+    int n_after = g_npool - 1;
+    if (pos_rm < n_after) {
+        memmove(g_pidx + pos_rm, g_pidx + pos_rm + 1, (size_t)(n_after - pos_rm) * sizeof *g_pidx);
+        memmove(g_pidx_maxhi + pos_rm, g_pidx_maxhi + pos_rm + 1, (size_t)(n_after - pos_rm) * sizeof *g_pidx_maxhi);
+    }
+    uintptr_t mx = pos_rm > 0 ? g_pidx_maxhi[pos_rm - 1] : 0;
+    for (int k = pos_rm; k < n_after; k++) {
+        int pid = g_pidx[k] == rm ? last : g_pidx[k];
+        uintptr_t h = g_pools[pid].hi;
+        if (h > mx) mx = h;
+        g_pidx_maxhi[k] = mx;
+    }
+}
 // First index in sorted g_pidx whose non-REACH_SPAN pool could overlap [lo, hi). Caller holds g_mu with pidx_sort() current.
 static int pidx_first_base_overlap(uintptr_t lo) {
     int a = 0, b = g_npool - 1, hit = -1;
@@ -2343,8 +2408,9 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     }
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
-    g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the address index and the per-thread caches are invalid (pool_find, pc_get)
+    g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the per-thread caches are invalid (pool_find, pc_get)
     g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0};   // buffer materialized on first residency (pool_res / gmem_map)
+    pidx_insert_locked(g_npool - 1);
     g_pool_adds++;
 }
 void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags) {
@@ -2415,7 +2481,8 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
                 [g_dead_pools addObject:b];
             }
-            g_pools[i] = g_pools[--g_npool]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
+            pidx_before_swap_remove_locked(i, g_npool - 1);
+            g_pools[i] = g_pools[--g_npool]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
             if (i < g_npool) big_moved(i);   // the entry moved into this place
             if (bg < 0) break;   // a large pool has an entry per chunk
             i--; }
@@ -2430,7 +2497,8 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 [g_dead_pools addObject:b];
             }
             g_nspan--;
-            g_pools[i] = g_pools[--g_npool]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
+            pidx_before_swap_remove_locked(i, g_npool - 1);
+            g_pools[i] = g_pools[--g_npool]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
             if (i < g_npool) big_moved(i);
             i--;
         }

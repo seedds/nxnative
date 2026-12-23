@@ -673,6 +673,92 @@ int main(void) { @autoreleasepool {
     selective_img_ubo_and_pool_take();
     pass_split_tail_lookahead();
     clear_only_barrier_transparency();
+    // Single-slice whole-level OP_CLEAR_TEX defers into g_lc and folds into the next pass's load action
+    // (1 encoder instead of 2), while a subsequent partial OP_CLEAR_TEX lands the deferred clear first.
+    if (lc_sel_on()) {
+        tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 99950,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        MTLTextureDescriptor *d = tex_desc(&t, 0); d.usage |= MTLTextureUsageRenderTarget;
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+        CHECK(mt != nil, "deferred clear_tex target allocates");
+        if (mt) {
+            res_add(mt); mtl_tex_init(&t); serial_put(t.serial, mt);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+            int enc0 = g_cm_enc;
+            p_clear_tex ct = {.tex = &t, .r = {0, 0, 0, 8, 8, 1}, .mask = 0xf, .c.f = {0.0f, 1.0f, 0.0f, 1.0f}};
+            clear_tex(&ct);
+            CHECK(g_nlc == 1 && g_cm_enc == enc0, "single whole-level OP_CLEAR_TEX defers into g_lc without opening an encoder");
+            R.rt = (p_set_rt){.n = 1, .color = {&t}}; R.has_rt = 1;
+            CHECK(rp_begin() != nil, "subsequent pass adopts deferred OP_CLEAR_TEX");
+            rp_end();
+            mtl_lc_stats(&t1, &l1);
+            CHECK(g_nlc == 0 && (t1 - t0) == 1 && (l1 - l0) == 0 && g_cm_enc == enc0 + 1,
+                  "deferred OP_CLEAR_TEX folds into 1 render encoder with 0 standalone clears landed");
+            // Whole OP_CLEAR_TEX followed by partial-rect OP_CLEAR_TEX must preserve chronological order.
+            nops = 0;
+            p_clear_tex *ct1 = op(OP_CLEAR_TEX, sizeof(p_clear_tex));
+            *ct1 = (p_clear_tex){.tex = &t, .r = {0, 0, 0, 8, 8, 1}, .mask = 0xf, .c.f = {0.0f, 0.0f, 1.0f, 1.0f}};
+            p_clear_tex *ct2 = op(OP_CLEAR_TEX, sizeof(p_clear_tex));
+            *ct2 = (p_clear_tex){.tex = &t, .r = {2, 2, 0, 4, 4, 1}, .mask = 0xf, .c.f = {1.0f, 0.0f, 0.0f, 1.0f}};
+            op(OP_END, 0);
+            mtl_exec(ops);
+            id<MTLBuffer> out = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+            res_add(out);
+            enc_b_copy_texture_buffer(blit(), mt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, 0, 256, 2048);
+            CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "deferred clear_tex + partial clear completes cleanly");
+            const uint8_t blue[4] = {0, 0, 255, 255}, red[4] = {255, 0, 0, 255};
+            int ok = 1;
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+                int inside = x >= 2 && x < 6 && y >= 2 && y < 6;
+                ok &= !memcmp((const uint8_t *)out.contents + y * 256 + x * 4, inside ? red : blue, 4);
+            }
+            CHECK(ok, "whole deferred OP_CLEAR_TEX lands before later partial OP_CLEAR_TEX");
+            res_remove(out);
+            mtl_tex_release(&t);
+        }
+    }
+    // rt_dims() must use pure NVN metadata without calling tex_mtl_replay(): a brand-new render target with R.has_sc == 1
+    // must stay unmaterialized during rt_dims() so rp_begin_ex_() materializes it with g_zp_open=1 and folds its initial
+    // zero into the pass clear instead of emitting a standalone tex_zero_main() pass.
+    {
+        void *zmem = mmap(NULL, 0x100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(zmem != MAP_FAILED, "rt_dims test pool allocates");
+        if (zmem != MAP_FAILED) {
+            pool_t zpool = {.magic = MAGIC('P','O','O','L'), .mem = zmem, .size = 0x100000,
+                .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE};
+            tex_t zt_mip = {.magic = MAGIC('T','E','X',0), .serial = 99959, .mem = zmem, .pool = &zpool, .off = 0,
+                .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE,
+                      .width = 64, .height = 32, .depth = 1, .levels = 3, .samples = 1}};
+            nvn_tex_layout(&zt_mip.d, &zt_mip.L);
+            mtl_tex_init(&zt_mip);
+            tex_t zt = {.magic = MAGIC('T','E','X',0), .serial = 99960, .mem = (uint8_t *)zmem + 0x40000, .pool = &zpool, .off = 0x40000,
+                .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE,
+                      .width = 64, .height = 32, .depth = 1, .levels = 1, .samples = 1}};
+            nvn_tex_layout(&zt.d, &zt.L);
+            mtl_tex_init(&zt);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &zt_mip;
+            R.rt.has_cview[0] = 1; R.rt.cview[0] = (view_t){.set_levels = 1, .base_level = 1, .nlevels = 1};
+            NSUInteger tw = 0, th = 0; rt_dims(&tw, &th);
+            CHECK(tw == 32 && th == 16, "rt_dims returns exact selected mip dimensions from NVN metadata");
+            CHECK(own_peek_ref(zt_mip.serial) == NULL, "rt_dims does not materialize the multi-mip render target");
+            R.rt.color[0] = &zt; R.rt.has_cview[0] = 0;
+            rt_dims(&tw, &th);
+            CHECK(tw == 64 && th == 32 && own_peek_ref(zt.serial) == NULL, "rt_dims leaves single-level render target unmaterialized before rp_begin_ex_");
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
+            uint64_t zm0 = g_zm_main, zp0 = g_zp_game + g_zp_cleared;
+            CHECK(rp_begin() != nil, "render pass opens and materializes target inside g_zp_open");
+            rp_end();
+            CHECK(g_zm_main == zm0 && (g_zp_game + g_zp_cleared) > zp0,
+                  "new render target folds its initial zero into the pass clear with 0 standalone tex_zero_main passes");
+            CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "rt_dims pass-clear folding submission completes cleanly");
+            mtl_tex_release(&zt_mip);
+            mtl_tex_release(&zt);
+            mtl_alias_drop_pool(&zpool);
+            munmap(zmem, 0x100000);
+        }
+    }
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

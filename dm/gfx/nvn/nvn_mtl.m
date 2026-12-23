@@ -4113,8 +4113,11 @@ static void draw_copy_flush(void) {
     }
     enc_b_end(g_blit); g_blit = nil;
 }
+static void lc_land_storage_range(uint64_t lo, uint64_t hi);
+static int g_nlc;
 static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
     if (!n) return;
+    if (__builtin_expect(g_nlc != 0, 0)) { lc_land_storage_range(src, src + n); lc_land_storage_range(dst, dst + n); }
     if (__builtin_expect(g_nrtmd != 0, 0) && (rtmd_hits_range(src, src + n) || rtmd_hits_range(dst, dst + n))) rt_mirror_drain();
     int forward = replay && enc_open() && draw_copy_defer(src, dst, n);
     if (!forward && replay && enc_open() && sub_copy_defer_ub(src, dst, n)) return;
@@ -5503,6 +5506,7 @@ static void sub_fill_buffer(uint64_t dst, uint64_t n, uint32_t value, void *db, 
 }
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     if (!n) return;
+    if (__builtin_expect(g_nlc != 0, 0)) lc_land_storage_range(dst, dst + n);
     void *db; uint64_t dof;
     if (!mtl_addr(dst, n, &db, &dof)) MDIE("buffer fill address is in no memory pool dst=%#llx n=%#llx", (unsigned long long)dst, (unsigned long long)n);
     sub_fill_buffer(dst, n, value, db, dof);
@@ -5833,7 +5837,7 @@ typedef struct cbs_list cbs_list;   // The game's shaders one command buffer enc
 static cbs_list *cbs_take(void);
 static void cbs_feedback(cbs_list *l, NSError *err, const char *where);
 static void cbs_fly_report(uint64_t fence); static void cbs_fly_put(uint64_t fence, const cbs_list *l); static void ind_fly_put(const char *key, uint64_t ind, uint64_t off, void *buf);
-static void lc_land(void); static void lc_take_rt(uint8_t cmask); static void lc_land_tex(const tex_t *t); static void lc_land_storage_backed(void); static int lc_overlaps_tex(const tex_t *t); static int lc_sel_on(void); static int g_nlc, g_lc_landing;   // lazy clears (lc_push): land / take the waiting ones, and how many wait
+static void lc_land(void); static void lc_take_rt(uint8_t cmask); static void lc_land_tex(const tex_t *t); static void lc_land_storage_backed(void); static void lc_land_storage_range(uint64_t lo, uint64_t hi); static int lc_overlaps_tex(const tex_t *t); static int lc_sel_on(void); static int g_nlc, g_lc_landing;   // lazy clears (lc_push): land / take the waiting ones, and how many wait
 // A submission's CPU-side writes at its end (events, samples-passed and counter reports): run once, by its feedback handler or, when a game's SyncWait wakes on the
 // GPU's own signal of the fence first, by that waiter (DM_NVN_FAST_WAKE, on by default): the feedback handler comes 0.26 ms after the GPU end on an M2 Max
 typedef struct { _Atomic uint64_t fence; _Atomic int claimed; size_t n; post_op *ops; const void *gml; seg_clk *sc; uint32_t seg_last; uint64_t t_commit, t_ready; } post_rec;   // gml: retained write logs; t_commit: guest ns when committed; t_ready: when ready to run (0 = not known)
@@ -11333,6 +11337,7 @@ static msl_img_slot_t g_msl_slots[MSL_MAX_LIBS] = {
 };
 static dispatch_data_t g_msl_slot_data[MSL_MAX_LIBS];
 #define g_msl_img_whole_state (g_msl_slots[0].whole_state)
+static uint64_t g_sd_ov_n, g_sd_ov_bytes;   // attachments whose store was dropped via bounded same-submission overwrite proof (sd_dead_store_scan)
 void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     static unsigned long long last_rss, last_gpu, last_frame, last_wired; static int lines; unsigned long long gpu = (unsigned long long)(g_dev.currentAllocatedSize >> 20);
     sys_mem_t sm = sys_mem();
@@ -11363,9 +11368,12 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
                              au.heaps, au.heap_entries, (unsigned long long)(au.heap_bytes >> 20),
                              au.sparse_entries, (unsigned long long)(au.sparse_bytes >> 20),
                              au.plain_entries, (unsigned long long)(au.plain_bytes >> 20), au.buf_entries);
-    char sh_detail[64] = "";
+    char sh_detail[128] = "";
     { void nvn_shadow_stats(uint64_t *, uint64_t *); uint64_t shb = 0, shs = 0; nvn_shadow_stats(&shb, &shs);
-      if (shb || shs) snprintf(sh_detail, sizeof sh_detail, ", sparse shadows %llu MB (snap %llu MB)", (unsigned long long)(shb >> 20), (unsigned long long)(shs >> 20)); }
+      size_t off = 0;
+      if (shb || shs) off += (size_t)snprintf(sh_detail + off, sizeof sh_detail - off, ", sparse shadows %llu MB (snap %llu MB)", (unsigned long long)(shb >> 20), (unsigned long long)(shs >> 20));
+      uint64_t ovn = g_sd_ov_n, ovb = g_sd_ov_bytes;
+      if (ovn && off < sizeof sh_detail) snprintf(sh_detail + off, sizeof sh_detail - off, ", overwrite stores elided %llu (%llu MB)", (unsigned long long)ovn, (unsigned long long)(ovb >> 20)); }
     MLOG("memory up to frame %llu: resident %llu MB, GPU allocated %llu MB, deferred-release queue %lu, residency set %lu, serial objects %u, memory pools %d (resident %d; peak %d / tracking table capacity %d; freed but alive %lu, %llu MB), shared textures %u (%u kept by the sharing table alone, %llu MB, %llu MB of it drawn into or shader-written%s, the oldest idle %llu submissions; evicted with pools %llu (serial entries that went with them %llu), on storage takeover %llu in total), texture re-uploads %llu in total, per-frame arena blocks created %llu in total (alive %llu, %llu MB; released when idle %llu, %llu MB in total), finalized textures still referenced %u (small table, %llu put in total), retired but held by a serial %u, recycled texture heaps made %llu, reused %llu, freed %llu, waiting %u (%llu MB), shader library data %llu (%llu MB %s; failed %llu / %llu KB)%s; headroom to the system memory limit %s", frame, rss_mb, gpu, nd, nr, ns, live, pres, peak, cap, dead_n, dead_mb, ashared, au.entries, (unsigned long long)(au.bytes >> 20), (unsigned long long)(au.writable_bytes >> 20), au_detail, (unsigned long long)au.oldest_idle, (unsigned long long)as.evicted, (unsigned long long)as.pool_entries, (unsigned long long)as.taken, (unsigned long long)g_pkg_reuploads, (unsigned long long)g_arena_made, (unsigned long long)g_arena_live, (unsigned long long)(g_arena_live_bytes >> 20), (unsigned long long)g_arena_freed, (unsigned long long)(g_arena_freed_bytes >> 20), nghost, (unsigned long long)ghost_puts, nwait,
          (unsigned long long)g_rh_made, (unsigned long long)g_rh_reused, (unsigned long long)g_rh_trimmed, rh_n, (unsigned long long)(rh_bytes >> 20),
          (unsigned long long)atomic_load_explicit(&g_lib_data_n, memory_order_relaxed), (unsigned long long)(atomic_load_explicit(&g_lib_data_bytes, memory_order_relaxed) >> 20),
@@ -11454,6 +11462,7 @@ static struct {
     p_set_rt rt; int has_rt;
     uint8_t clear_c[8]; MTLClearColor cc[8]; uint64_t clear_c_bar[8];   // clear_c_bar[i]: g_fb_bar + 1 when OP_CLEAR_COLOR ran (0 = unset -> current g_fb_bar)
     uint8_t clear_d, clear_s; double cd; uint32_t cs;
+    uint8_t discard_c[8], discard_d, discard_s;   // explicit NVN DiscardColor / DiscardDepthStencil pending for the next pass
     p_scissor sc; int has_sc;
     uint8_t dup_prefer;   // preferred attached slots when R.rt aliases one subresource at several colour slots (rt_dup_omit)
 } R;
@@ -11618,7 +11627,16 @@ static void pass_dims(MTL4RenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w
 void ts_after(void);
 // ---------- Attachment stores: at pass end, an attachment this pass did not change is not written back ----------
 // On TBDR every attachment is written back to memory in full when the pass ends; Switch (Maxwell immediate-mode rendering) has no such cost.
-typedef struct { uint64_t ser, bytes; uint32_t lv, sl; int idx; uint8_t depth, state, ridx, drawn, why, load, wrote, wwhy, img, rast, fam_san; const char *wkey; int wslot; void *fam_tex; } sd_att;   // depth: 0 color 1 depth 2 stencil (the two parts of a combined depth-stencil texture are decided separately)   // state 0 undecided 1 needed 2 redundant; idx: color attachment index, -1 for depth
+typedef struct { uint64_t ser, bytes; uint32_t lv, sl; int idx; uint8_t depth, state, ridx, drawn, why, load, wrote, wwhy, img, rast, fam_san, discarded, ov_ok; const char *wkey; int wslot; void *fam_tex; tex_t tex; } sd_att;   // depth: 0 color 1 depth 2 stencil (the two parts of a combined depth-stencil texture are decided separately)   // state 0 undecided 1 needed 2 redundant; idx: color attachment index, -1 for depth
+static uint64_t g_discard_ops, g_discard_load_bytes, g_discard_store_bytes;
+static uint64_t g_fdc_passes, g_fdc_load_bytes;
+static uint8_t g_fdc_col, g_fdc_dep;
+static NSUInteger g_fdc_pw, g_fdc_ph;
+void mtl_load_dc_stats(uint64_t *disc_ops, uint64_t *disc_ld, uint64_t *disc_st, uint64_t *fdc_passes, uint64_t *fdc_ld) {
+    *disc_ops = g_discard_ops; *disc_ld = g_discard_load_bytes; *disc_st = g_discard_store_bytes; *fdc_passes = g_fdc_passes; *fdc_ld = g_fdc_load_bytes;
+}
+static int discard_on(void);
+static int fdc_on(void);
 // Depth and stencil have independent store decisions, even in one combined texture.
 // Eight color targets therefore need ten records (XC2 uses the full set).
 enum { SD_ATT_MAX = 8 + 2 };
@@ -11651,6 +11669,8 @@ static int sw_mode(const char *name, int dflt) {
     return m;
 }
 static inline int sw_on(int m) { return sw_on_at(m, atomic_load_explicit(&g_ab_phase, memory_order_relaxed)); }
+static int discard_on(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_DISCARD", 1); return sw_on(m); }
+static int fdc_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_FULLSCREEN_DC", 1); if (!m) MLOG("DM_NVN_FULLSCREEN_DC=0: first-draw fullscreen load elision off"); } return sw_on(m); }
 // Each phase is reported once its frames' GPU times have arrived (8 frames late) as an [ab] line: the switches on in it, GPU time and whole frame time (p50 / p90 / mean over the phase
 // without its first quarter, while the GPU clock and the frame step settle), and attachment traffic and render passes per frame (the bandwidth ledger)
 enum { AB_MAXF = 4096 };
@@ -11689,6 +11709,7 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
     if (g_ab_nf < AB_MAXF) { g_ab_gpu[g_ab_nf] = (float)gpu_ms; g_ab_fr[g_ab_nf] = (float)frame_ms; g_ab_nf++; }
 }
 
+static uint32_t rt_view_layers(const tex_t *t, const view_t *v, int has_v, int lv, int sl);
 static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
 static void sd_finish(void);
 static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
@@ -12397,7 +12418,9 @@ static void *rp_begin_ex_(int clear_only) {
             else { R.clear_c[i] = 1; R.cc[i] = MTLClearColorMake(0, 0, 0, 0); R.clear_c_bar[i] = 0;
                 if (!g_zp_cleared++) MLOG("new render targets: zeroed by the clear of the pass that first attaches them (first: colour %d, %lux%lu, pass %llu)", i, (unsigned long)pd.colorAttachments[i].texture.width, (unsigned long)pd.colorAttachments[i].texture.height, g_stat_pass + 1); }
         }
-        pd.colorAttachments[i].loadAction = R.clear_c[i] ? MTLLoadActionClear : MTLLoadActionLoad;
+        int disc_c = !R.clear_c[i] && R.discard_c[i] && discard_on() && !bcrt_is(pd.colorAttachments[i].texture) && fam_is_valid(pd.colorAttachments[i].texture) && !g_sm_plan.on && !g_fsp_plan.on;
+        pd.colorAttachments[i].loadAction = R.clear_c[i] ? MTLLoadActionClear : disc_c ? MTLLoadActionDontCare : MTLLoadActionLoad;
+        if (disc_c) g_discard_load_bytes += att_bytes(pd.colorAttachments[i].texture, pd.colorAttachments[i].level);
         pd.colorAttachments[i].clearColor = R.cc[i];
         if (R.clear_c[i]) PD("C %llu c%d cleared to %g,%g,%g,%g", g_stat_pass + 1, i, R.cc[i].red, R.cc[i].green, R.cc[i].blue, R.cc[i].alpha);
         if (bcrt_is(pd.colorAttachments[i].texture)) {
@@ -12483,13 +12506,16 @@ static void *rp_begin_ex_(int clear_only) {
             }
         }
         if (t && depth) {
-            pd.depthAttachment.loadAction = R.clear_d ? MTLLoadActionClear : MTLLoadActionLoad;
+            int disc_d = !R.clear_d && R.discard_d && discard_on() && fam_is_valid(t);
+            pd.depthAttachment.loadAction = R.clear_d ? MTLLoadActionClear : disc_d ? MTLLoadActionDontCare : MTLLoadActionLoad;
+            if (disc_d) g_discard_load_bytes += att_bytes(t, pd.depthAttachment.level);
             pd.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(R.cd) : R.cd; pd.depthAttachment.storeAction = MTLStoreActionStore;
         } else pd.depthAttachment.texture = nil;
         if (t && stencil) {
             pd.stencilAttachment.texture = t; pd.stencilAttachment.level = pd.depthAttachment.level;
             pd.stencilAttachment.slice = pd.depthAttachment.slice; pd.stencilAttachment.depthPlane = pd.depthAttachment.depthPlane;
-            pd.stencilAttachment.loadAction = R.clear_s ? MTLLoadActionClear : MTLLoadActionLoad;
+            int disc_s = !R.clear_s && R.discard_s && discard_on() && fam_is_valid(t);
+            pd.stencilAttachment.loadAction = R.clear_s ? MTLLoadActionClear : disc_s ? MTLLoadActionDontCare : MTLLoadActionLoad;
             pd.stencilAttachment.clearStencil = R.cs; pd.stencilAttachment.storeAction = MTLStoreActionStore;
         }
         any |= t && (depth || stencil);
@@ -12541,7 +12567,8 @@ static void *rp_begin_ex_(int clear_only) {
     // The same holds for layers: NVN clears every layer of the target's view, a load action only the pass's layers (one, unless the pass is layered). Little Nightmares clears its point
     // lights' 6-face shadow cube in the pass that captures the one-pass geometry shader's vertices: only face 0 was cleared, faces 1-5 kept zero depth, every fragment failed the depth test
     // there and the light passed only through the +X face. A cleared attachment whose view has more layers than a pass that is not layered is cleared, every layer, in a pass of its own too
-    {   NSUInteger pw, ph; pass_dims(pd, (NSUInteger)R.rt.n, &pw, &ph);
+    NSUInteger pw = 0, ph = 0; pass_dims(pd, (NSUInteger)R.rt.n, &pw, &ph);
+    {
         for (NSUInteger i = 0; i < (NSUInteger)R.rt.n + 1; i++) {
             MTLRenderPassAttachmentDescriptor *a = i < (NSUInteger)R.rt.n ? pd.colorAttachments[i] : pd.depthAttachment.texture ? pd.depthAttachment : pd.stencilAttachment;
             int ds = i == (NSUInteger)R.rt.n, cd = ds && pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionClear, cs = ds && pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionClear;
@@ -12577,11 +12604,39 @@ static void *rp_begin_ex_(int clear_only) {
         if (!left) {
             if (pre_depth) R.rt = orig_rt;
             memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
+            memset(R.discard_c, 0, sizeof R.discard_c); R.discard_d = R.discard_s = 0;
+            g_fdc_col = g_fdc_dep = 0;
             if (g_nbcrt) bcrt_flush();
             if (g_nbcp) { bcp_flush(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } }
             if (g_nua_pend) { g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar; ua_flush(1); }
             return NULL;
         }
+    }
+    // First-draw fullscreen MTLLoadActionDontCare (first_draw_dontcare): apply only after exact pass_dims (pw, ph)
+    // and cross-size compressed-family sanitization are final.
+    uint8_t fdc_c = g_fdc_col, fdc_d = g_fdc_dep; NSUInteger fdc_pw = g_fdc_pw, fdc_ph = g_fdc_ph;
+    g_fdc_col = g_fdc_dep = 0;
+    if (!clear_only && !bare && !g_sm_pass && !g_fsp_pass && !g_rp_layered && !g_rp_aw && (fdc_c || fdc_d) && pw == fdc_pw && ph == fdc_ph) {
+        int fdc_hit = 0;
+        for (int i = 0; i < R.rt.n && i < 8; i++) {
+            if (!(fdc_c >> i & 1)) continue;
+            MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
+            id<MTLTexture> t = c.texture;
+            if (!t || c.loadAction != MTLLoadActionLoad || bcrt_is(t) || fam_san_c[i] || t.sampleCount > 1 || t.textureType == MTLTextureType3D) continue;
+            if (mip_extent(t.width, c.level) != pw || mip_extent(t.height, c.level) != ph) continue;
+            c.loadAction = MTLLoadActionDontCare;
+            g_fdc_load_bytes += att_bytes(t, c.level);
+            fdc_hit = 1;
+        }
+        id<MTLTexture> dt = pd.depthAttachment.texture;
+        if (fdc_d && dt && pd.depthAttachment.loadAction == MTLLoadActionLoad && !fam_san_d && dt.sampleCount <= 1 && dt.textureType != MTLTextureType3D
+            && mip_extent(dt.width, pd.depthAttachment.level) == pw && mip_extent(dt.height, pd.depthAttachment.level) == ph) {
+            pd.depthAttachment.loadAction = MTLLoadActionDontCare;
+            uint64_t whole = att_bytes(dt, pd.depthAttachment.level);
+            g_fdc_load_bytes += dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? whole / 5 * 4 : whole;
+            fdc_hit = 1;
+        }
+        if (fdc_hit) g_fdc_passes++;
     }
     // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
     int nload = 0, natt = 0;
@@ -12602,16 +12657,24 @@ static void *rp_begin_ex_(int clear_only) {
         if (dt) { natt++; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
         if (stt) { natt += !dt; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
         if (dt) PD("P %llu d ser=%llu fmt=%lu %lux%lu %s", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)dt.pixelFormat,
-                   (unsigned long)dt.width, (unsigned long)dt.height, pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : "load");
+                   (unsigned long)dt.width, (unsigned long)dt.height, pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.depthAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
         else if (stt) PD("P %llu s ser=%llu fmt=%lu %lux%lu %s (stencil only)", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)stt.pixelFormat,
-                   (unsigned long)stt.width, (unsigned long)stt.height, pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : "load");
+                   (unsigned long)stt.width, (unsigned long)stt.height, pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.stencilAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
     }
     if (natt && nload == natt) g_pass_full_rw++;
     g_nsd = 0; g_sd_pend = 0; g_sd_dup_mask = dup_omit;
     {
         // A standalone clear has already stored before this pass; only a clear load action here writes this pass's tiles.
+        int ov_pass_ok = !g_sm_pass && !g_fsp_pass && !g_rp_layered && !g_nrtm && !g_nbcp && !g_nbcrt;
         for (int i = 0; i < R.rt.n && i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; if (!c.texture || bcrt_is(c.texture)) continue;
-            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.color[i]->serial; g_sd[g_nsd].bytes = att_bytes(c.texture, c.level); g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = (uint32_t)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i]; g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture;
+            const tex_t *rt_t = R.rt.color[i];
+            uint32_t sl = (uint32_t)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice);
+            uint8_t ov_ok = (uint8_t)(ov_pass_ok && rt_t && rt_t->serial < (1ull << 62) && !c.texture.parentTexture && !fam_owner(c.texture, NULL)
+                && !tex_from_storage(rt_t) && !gsb_target(rt_t) && !(rt_t->pool && nvn_sparse_pool(rt_t->pool))
+                && !(rt_t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))
+                && rt_view_layers(rt_t, &R.rt.cview[i], R.rt.has_cview[i], (int)c.level, (int)sl) == 1);
+            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = rt_t->serial; g_sd[g_nsd].bytes = att_bytes(c.texture, c.level); g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = sl; g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i]; g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture; g_sd[g_nsd].ov_ok = ov_ok;
+            if (ov_ok) g_sd[g_nsd].tex = *rt_t;
             if (!g_sd[g_nsd].wrote || !g_sd[g_nsd].rast) g_sd_pend |= 1u << i;
             g_sd_pend |= 1u << 10;
             g_nsd++;
@@ -12619,20 +12682,37 @@ static void *rp_begin_ex_(int clear_only) {
         id<MTLTexture> dt = pd.depthAttachment.texture, stt = pd.stencilAttachment.texture;
         uint64_t db = att_bytes(dt, pd.depthAttachment.level), sb = 0;
         if (stt) { int comb = stt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8; sb = att_bytes(stt, pd.stencilAttachment.level) / (comb ? 5 : 1); if (stt == dt) db -= sb; }   // Combined format 5 bytes = depth 4 + stencil 1 (when only stencil is attached, only 1 is counted)
-        if (dt) { g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.depth->serial; g_sd[g_nsd].bytes = db; g_sd[g_nsd].lv = (uint32_t)pd.depthAttachment.level; g_sd[g_nsd].sl = (uint32_t)pd.depthAttachment.slice; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 1; g_sd[g_nsd].load = pd.depthAttachment.loadAction == MTLLoadActionLoad || fam_san_d; g_sd[g_nsd].wrote = R.clear_d != 0; g_sd[g_nsd].fam_san = fam_san_d; g_sd[g_nsd].fam_tex = (__bridge void *)dt;
-                  if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 8;
-                  g_sd_pend |= 1u << 10;
-                  g_nsd++;
-                  pd.depthAttachment.storeAction = MTLStoreActionUnknown; }
-        if (stt) { g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.depth->serial; g_sd[g_nsd].bytes = sb; g_sd[g_nsd].lv = (uint32_t)pd.stencilAttachment.level; g_sd[g_nsd].sl = (uint32_t)pd.stencilAttachment.slice; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 2; g_sd[g_nsd].load = pd.stencilAttachment.loadAction == MTLLoadActionLoad || fam_san_s; g_sd[g_nsd].wrote = R.clear_s != 0; g_sd[g_nsd].fam_san = fam_san_s; g_sd[g_nsd].fam_tex = (__bridge void *)stt;
-                   if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 9;
-                   g_sd_pend |= 1u << 10;
-                   g_nsd++;
-                   pd.stencilAttachment.storeAction = MTLStoreActionUnknown; }
+        if (dt) {
+            const tex_t *rt_t = R.rt.depth;
+            uint32_t sl = (uint32_t)pd.depthAttachment.slice;
+            uint8_t ov_ok = (uint8_t)(ov_pass_ok && rt_t && rt_t->serial < (1ull << 62) && !dt.parentTexture && !fam_owner(dt, NULL)
+                && !tex_from_storage(rt_t) && !gsb_target(rt_t) && !(rt_t->pool && nvn_sparse_pool(rt_t->pool))
+                && !(rt_t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))
+                && rt_view_layers(rt_t, &R.rt.dview, R.rt.has_dview, (int)pd.depthAttachment.level, (int)sl) == 1);
+            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = rt_t->serial; g_sd[g_nsd].bytes = db; g_sd[g_nsd].lv = (uint32_t)pd.depthAttachment.level; g_sd[g_nsd].sl = sl; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 1; g_sd[g_nsd].load = pd.depthAttachment.loadAction == MTLLoadActionLoad || fam_san_d; g_sd[g_nsd].wrote = R.clear_d != 0; g_sd[g_nsd].fam_san = fam_san_d; g_sd[g_nsd].fam_tex = (__bridge void *)dt; g_sd[g_nsd].ov_ok = ov_ok;
+            if (ov_ok) g_sd[g_nsd].tex = *rt_t;
+            if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 8;
+            g_sd_pend |= 1u << 10;
+            g_nsd++;
+            pd.depthAttachment.storeAction = MTLStoreActionUnknown; }
+        if (stt) {
+            const tex_t *rt_t = R.rt.depth;
+            uint32_t sl = (uint32_t)pd.stencilAttachment.slice;
+            uint8_t ov_ok = (uint8_t)(ov_pass_ok && rt_t && rt_t->serial < (1ull << 62) && !stt.parentTexture && !fam_owner(stt, NULL)
+                && !tex_from_storage(rt_t) && !gsb_target(rt_t) && !(rt_t->pool && nvn_sparse_pool(rt_t->pool))
+                && !(rt_t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))
+                && rt_view_layers(rt_t, &R.rt.dview, R.rt.has_dview, (int)pd.stencilAttachment.level, (int)sl) == 1);
+            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = rt_t->serial; g_sd[g_nsd].bytes = sb; g_sd[g_nsd].lv = (uint32_t)pd.stencilAttachment.level; g_sd[g_nsd].sl = sl; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 2; g_sd[g_nsd].load = pd.stencilAttachment.loadAction == MTLLoadActionLoad || fam_san_s; g_sd[g_nsd].wrote = R.clear_s != 0; g_sd[g_nsd].fam_san = fam_san_s; g_sd[g_nsd].fam_tex = (__bridge void *)stt; g_sd[g_nsd].ov_ok = ov_ok;
+            if (ov_ok) g_sd[g_nsd].tex = *rt_t;
+            if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 9;
+            g_sd_pend |= 1u << 10;
+            g_nsd++;
+            pd.stencilAttachment.storeAction = MTLStoreActionUnknown; }
     }
     uint32_t ds_clear = (R.clear_d && pd.depthAttachment.texture ? FB_DS_DEPTH : 0) |
                         (R.clear_s && pd.stencilAttachment.texture ? FB_DS_STENCIL : 0);
     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
+    memset(R.discard_c, 0, sizeof R.discard_c); R.discard_d = R.discard_s = 0;
     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
         uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
@@ -12699,14 +12779,16 @@ static void *rp_begin_ex_(int clear_only) {
     }
     return (__bridge void *)g_enc;
 }
-// Empty-scissor precheck before opening a pass: the size of the selected level of the first valid target is an upper bound on the minimum bounds of the actual pass.
+// Empty-scissor precheck before opening a pass: pure NVN metadata upper bound on the first valid target's selected level (never calls tex_mtl_replay, so new render targets materialize inside rp_begin_ex_ with g_zp_open=1 and fold their initial zero into the pass clear instead of emitting a standalone tex_zero_main pass).
 static void rt_dims(NSUInteger *tw, NSUInteger *th) {
-    id<MTLTexture> t0 = nil; NSUInteger level = 0;
+    const tex_t *t0 = NULL; NSUInteger level = 0;
     for (int i = 0; i < R.rt.n && i < 8 && !t0; i++) if (R.rt.color[i]) {
-        t0 = tex_mtl_replay(R.rt.color[i]); level = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
+        t0 = R.rt.color[i]; level = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
     }
-    if (!t0 && R.rt.depth) { t0 = tex_mtl_replay(R.rt.depth); level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
-    *tw = t0 ? mip_extent(t0.width, level) : 16384; *th = t0 ? mip_extent(t0.height, level) : 16384;   // no targets: an attachment-less pass can be up to 16384 (bare_dims)
+    if (!t0 && R.rt.depth) { t0 = R.rt.depth; level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
+    if (!t0) { *tw = 16384; *th = 16384; return; }   // no targets: an attachment-less pass can be up to 16384 (bare_dims)
+    uint32_t w = 0, h = 0; tex_lsize(t0, (unsigned)MIN(level, 32ul), &w, &h, NULL);
+    *tw = w ? (NSUInteger)w : 16384; *th = h ? (NSUInteger)h : 16384;
 }
 // There are pending clears but no draw in the pass: open a pass once to land the clears
 static void rp_flush_at(const char *fn, int line) {   // fn:line is the caller (the pass dump's E line names it)
@@ -13039,11 +13121,24 @@ static void shmap_read(void) {
     MLOG("shader route B (translated Switch originals): shader map %lu entries (%s), metallib directory %s", (unsigned long)g_shmap.count, path.UTF8String, g_msl_dir.UTF8String);
 }
 
+typedef struct {
+    uint8_t kind;     // 0 = none, 1 = fv (gl_VertexIndex fullscreen triangle), 2 = fa (affine attribute clip position)
+    int8_t  wind;     // kind == 1: +1 CCW, -1 CW in NDC
+    uint8_t zmode;    // kind == 1: 0 = z in [0,1] (safe in GL and D3D depth modes), 1 = z in [-1,1]
+    uint8_t attr;     // kind == 2: Metal [[attribute(attr)]] index (0..15)
+    uint8_t w1;       // kind == 2: 1 = w is 1.0, 0 = w is attr.w
+    uint8_t z_kind;   // kind == 2: 0 = const z_val, 1 = affine attr.z (z_val * attr.z + z_off), 2 = UBO float, 3 = min(max(UBO[0], UBO[1]), UBO[2])
+    uint8_t z_slot[3];   // kind == 2, z_kind == 2/3: vertex UBO slot 0..15
+    uint8_t z_comp[3];   // kind == 2, z_kind == 2/3: component 0..3
+    uint16_t z_vec[3];   // kind == 2, z_kind == 2/3: vec4 index 0..4095
+    float sx, ox, sy, oy, z_val, z_off;
+} nvn_fs_cov;
+
 @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn; NSString *u_name; id<MTLLibrary> ulib; NSMutableDictionary *ufn; int u_side, ulib_state, u_alpha, u_logic, u_dual, u_depth;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     int early_read_only;   // the early depth entry can discard and requires a read-only test
     int sb_live;   // an eligible c[0] bounded storage binding did not fit its direct Metal buffer (sb_note): its pipelines keep the length-table tests from then on
-    uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
+    uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_fs_cov fs_cov; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
     uint8_t mesh_kind, mesh_notask; uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader, a mesh shader with no task, its workgroup's threads, its payload's bytes (dmsh_meshstage.py)
@@ -13815,9 +13910,38 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     if (o->rf.has_c1) c1_store(o);
     NSDictionary<NSString *, NSString *> *cb_ext = sib ? sib->cb_ext : g_cb_ext;
     NSString *ext = cb_ext[[pc hasSuffix:@"_b"] ? [pc substringToIndex:pc.length - 2] : pc];   // bytes each uniform slot can read (cb_len), storage slots never written (sb_ro)
-    for (NSString *f in [ext componentsSeparatedByString:@" "]) { int r = 0, n = 0;
-        if (sscanf(f.UTF8String, "%d:%d", &r, &n) == 2 && r >= 0 && r < 16 && n > 0) o->cb_ext[r] = (uint32_t)n;
-        else if (sscanf(f.UTF8String, "s%d", &r) == 1 && r >= 0 && r < 32) o->sb_ro |= 1u << r; }
+    for (NSString *f in [ext componentsSeparatedByString:@" "]) {
+        const char *s = f.UTF8String; int r = 0, n = 0;
+        if (!s || !*s) continue;
+        if (s[0] == 'f' && stage == 0 && !layer) {
+            if (s[1] == 'v' && (s[2] == '+' || s[2] == '-') && (s[3] == '0' || s[3] == '1') && !s[4]) {
+                o->fs_cov = (nvn_fs_cov){.kind = 1, .wind = s[2] == '+' ? 1 : -1, .zmode = (uint8_t)(s[3] - '0')};
+            } else if (s[1] == 'a') {
+                unsigned a = 0, w1 = 0; float sx = 0, ox = 0, sy = 0, oy = 0; int pos = 0;
+                if (sscanf(s, "fa%u:%u:%f:%f:%f:%f:%n", &a, &w1, &sx, &ox, &sy, &oy, &pos) == 6 && pos > 0
+                    && a < 16 && w1 <= 1 && isfinite(sx) && isfinite(ox) && isfinite(sy) && isfinite(oy)) {
+                    const char *zs = s + pos;
+                    nvn_fs_cov fc = {.kind = 2, .attr = (uint8_t)a, .w1 = (uint8_t)w1, .sx = sx, .ox = ox, .sy = sy, .oy = oy};
+                    float zv = 0, zo = 0; unsigned sl = 0, vc = 0, cp = 0; char tail = 0;
+                    if (zs[0] == 'c' && sscanf(zs + 1, "%f%c", &zv, &tail) == 1 && isfinite(zv)) { fc.z_kind = 0; fc.z_val = zv; o->fs_cov = fc; }
+                    else if (zs[0] == 'a' && sscanf(zs + 1, "%f:%f%c", &zv, &zo, &tail) == 2 && isfinite(zv) && isfinite(zo)) { fc.z_kind = 1; fc.z_val = zv; fc.z_off = zo; o->fs_cov = fc; }
+                    else if (zs[0] == 'u' && zs[1] == 'c') {
+                        unsigned s0, v0, c0, s1, v1, c1, s2, v2, c2;
+                        if (sscanf(zs + 2, "%u:%u:%u:%u:%u:%u:%u:%u:%u%c", &s0, &v0, &c0, &s1, &v1, &c1, &s2, &v2, &c2, &tail) == 9
+                            && s0 < 16 && v0 < 4096 && c0 < 4 && s1 < 16 && v1 < 4096 && c1 < 4 && s2 < 16 && v2 < 4096 && c2 < 4) {
+                            fc.z_kind = 3;
+                            fc.z_slot[0] = (uint8_t)s0; fc.z_vec[0] = (uint16_t)v0; fc.z_comp[0] = (uint8_t)c0;
+                            fc.z_slot[1] = (uint8_t)s1; fc.z_vec[1] = (uint16_t)v1; fc.z_comp[1] = (uint8_t)c1;
+                            fc.z_slot[2] = (uint8_t)s2; fc.z_vec[2] = (uint16_t)v2; fc.z_comp[2] = (uint8_t)c2;
+                            o->fs_cov = fc;
+                        }
+                    }
+                    else if (zs[0] == 'u' && sscanf(zs + 1, "%u:%u:%u%c", &sl, &vc, &cp, &tail) == 3 && sl < 16 && vc < 4096 && cp < 4) { fc.z_kind = 2; fc.z_slot[0] = (uint8_t)sl; fc.z_vec[0] = (uint16_t)vc; fc.z_comp[0] = (uint8_t)cp; o->fs_cov = fc; }
+                }
+            }
+        } else if (sscanf(s, "%d:%d", &r, &n) == 2 && r >= 0 && r < 16 && n > 0) o->cb_ext[r] = (uint32_t)n;
+        else if (sscanf(s, "s%d", &r) == 1 && r >= 0 && r < 32) o->sb_ro |= 1u << r;
+    }
     return o;
 }
 // The part of uniform slot reg's binding the shader can read: its first cb_ext bytes when cb_extent.tsv bounds them, else the whole binding
@@ -16834,6 +16958,7 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
         for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
             // A writable image, atomic image pointer or storage pointer may alias an attachment. Do not infer its identity from bound texture slots (bindless shaders need not use them).
             for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+                if (b->kind == NVN_RB_SBUFP && b->reg < 32 && (sh->sb_ro >> b->reg & 1)) continue;
                 if (b->rw && (b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM)) { image_write = 1; break; } }
             if (image_write) break;
         }
@@ -16859,16 +16984,16 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
         int color_write = t->depth == 0 && t->idx >= 0 && (raster_mask >> t->idx & 1);
         if (image_write) t->img = 1;
         if (color_write) t->rast = 1;
-        if (image_write) { t->wrote = 1; t->wwhy = 1; }
-        else if (color_write) { t->wrote = 1; t->wwhy = 2; }
-        else if (t->depth == 1 && has_d && S.ds.dw) { t->wrote = 1; t->wwhy = 4; }
+        if (image_write) { t->wrote = 1; t->wwhy = 1; t->discarded = 0; }
+        else if (color_write) { t->wrote = 1; t->wwhy = 2; t->discarded = 0; }
+        else if (t->depth == 1 && has_d && S.ds.dw) { t->wrote = 1; t->wwhy = 4; t->discarded = 0; }
         else if (t->depth == 2 && has_d && S.ds.st && (S.st_wmask[0] || S.st_wmask[1])
                 && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP
-                    || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) { t->wrote = 1; t->wwhy = 5; }
-        if (t->depth == 0 && t->idx >= 0 && (!t->wrote || !t->rast)) pend |= 1u << t->idx;
-        else if (t->depth == 1 && !t->wrote) pend |= 1u << 8;
-        else if (t->depth == 2 && !t->wrote) pend |= 1u << 9;
-        if (!t->img || !t->wrote) pend |= 1u << 10;
+                    || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) { t->wrote = 1; t->wwhy = 5; t->discarded = 0; }
+        if (t->depth == 0 && t->idx >= 0 && (!t->wrote || !t->rast || t->discarded)) pend |= 1u << t->idx;
+        else if (t->depth == 1 && (!t->wrote || t->discarded)) pend |= 1u << 8;
+        else if (t->depth == 2 && (!t->wrote || t->discarded)) pend |= 1u << 9;
+        if (!t->img || !t->wrote || t->discarded) pend |= 1u << 10;
     }
     g_sd_pend = pend;
 }
@@ -28494,8 +28619,246 @@ static void vis_need_scan(const uint8_t *next) {   // at a samples-passed reset 
 }
 static void draw(const p_draw *dw, const p_draw_idx *di);
 static void sd_need(sd_att *t, int why) { if (!t->state) { t->state = 1; t->why = (uint8_t)why; } }   // why: 1 a draw reads it as a texture 2 as an attachment, drawn before cleared 3 copy 4 texture clear 5 scanned to the end undecided 6 no start point / index unavailable
+static int sd_sh_non_bindless(__unsafe_unretained NvShader *sh) {
+    if (sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !sh->rf.nb)) return 0;
+    for (int i = 0; i < sh->rf.nb; i++) {
+        switch (sh->rf.b[i].kind) {
+            case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_TEXP: case NVN_RB_TBUFU:
+            case NVN_RB_IMGP: case NVN_RB_TEXH: case NVN_RB_GMEM: case NVN_RB_IMGQ: case NVN_RB_SBUFQ:
+            case NVN_RB_IMGU: case NVN_RB_SBUFU: case NVN_RB_TEXU:
+                return 0;
+            default: break;
+        }
+    }
+    return 1;
+}
+static int sd_scissor_full(const tex_t *t, const view_t *v, int hv, int has_sc, p_scissor sc) {
+    if (!has_sc) return 1;
+    uint32_t lv = hv && v->set_levels ? (uint32_t)v->base_level : 0;
+    uint32_t w = 0, h = 0; tex_lsize(t, MIN(lv, 32u), &w, &h, NULL);
+    return sc.x <= 0 && sc.y <= 0 && (int64_t)sc.x + sc.w >= (int64_t)w && (int64_t)sc.y + sc.h >= (int64_t)h;
+}
+static int sd_sub_covers(const sd_att *sd, const tex_t *rt, const view_t *v, int hv) {
+    if (!rt || !sd->ov_ok || !rt->pool || rt->pool != sd->tex.pool || rt->off != sd->tex.off) return 0;
+    if (rt->d.format != sd->tex.d.format || rt->d.target != sd->tex.d.target
+        || rt->d.width != sd->tex.d.width || rt->d.height != sd->tex.d.height
+        || rt->d.depth != sd->tex.d.depth || rt->d.levels != sd->tex.d.levels
+        || rt->d.samples != sd->tex.d.samples) return 0;
+    uint32_t lv = hv && v->set_levels ? (uint32_t)v->base_level : 0;
+    if (lv != sd->lv) return 0;
+    uint32_t sl = hv && v->set_layers ? (uint32_t)v->min_layer : 0;
+    uint32_t nl = (uint32_t)rt_view_layers(rt, v, hv, (int)lv, (int)sl);
+    return sd->sl >= sl && sd->sl < sl + nl;
+}
+// Bounded same-submission lookahead (<= 256 ops from g_exec_cur): marks a written GPU-only non-sparse attachment redundant (state = 2 -> MTLStoreActionDontCare)
+// iff an unconditional full-subresource clear or discard overwrites it before any draw/copy/dispatch/bindless reader/sub-end/OP_CALL/event/fence could observe it.
+static void sd_dead_store_scan(void) {
+    if (!g_exec_cur || g_rc_skip) return;
+    uint32_t pend = 0;
+    for (int i = 0; i < g_nsd; i++) {
+        sd_att *t = &g_sd[i];
+        if (!t->ov_ok || t->state || !t->wrote || t->discarded || (t->load && !t->wrote) || (t->depth == 0 && t->load && t->img && !t->rast)) continue;
+        pend |= 1u << i;
+    }
+    if (!pend) return;
+    p_set_rt srt = g_unb ? g_unb_rt : R.rt;
+    p_scissor ssc = R.sc;
+    int shas_sc = R.has_sc;
+    const prog_t *sbst[5];
+    memcpy(sbst, S.bst, sizeof sbst);
+    uint64_t stex[5][NTEX];
+    uint64_t simg[5][32];
+    int sbound_copied = 0;
+    const uint8_t *p = g_exec_cur;
+    for (int step = 0; step < 256 && pend && p; step++) {
+        op_hdr h; memcpy(&h, p, sizeof h);
+        const void *a = p + 8;
+        switch (h.op) {
+            case OP_JUMP: { const uint8_t *dst; memcpy(&dst, a, 8); p = dst; continue; }
+            case OP_BEGIN: case OP_BARRIER: case OP_VIEWPORTS: case OP_DEPTH_RANGE:
+            case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
+            case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_SAMP:
+            case OP_STENCIL: case OP_POLY_OFFSET: case OP_COPY_STRIDE: case OP_BLEND_COLOR:
+            case OP_DEPTH_CLAMP: case OP_TF_BIND: case OP_TF_STATE: case OP_RAST_DISCARD:
+            case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_ALPHA_REF: case OP_PUSH_CONST:
+            case OP_PATCH_SIZE: case OP_LINE_WIDTH: case OP_DEPTH_BOUNDS:
+            case OP_UPDATE_UB: case OP_COPY_B2B: case OP_CLEAR_BUF:
+                break;
+            case OP_SCISSOR:
+                ssc = *(const p_scissor *)a; shas_sc = 1;
+                break;
+            case OP_SET_RT:
+                srt = *(const p_set_rt *)a;
+                break;
+            case OP_BIND_PROGRAM: {
+                const p_bind_program *bp = a;
+                for (int st = 0; st < 5; st++) if (bp->stages & (1u << st)) sbst[st] = bp->prog;
+                break;
+            }
+            case OP_BIND_TEX1: {
+                if (!sbound_copied) { memcpy(stex, S.tex, sizeof stex); memcpy(simg, S.img, sizeof simg); sbound_copied = 1; }
+                const p_bind_tex1 *bt = a;
+                if ((unsigned)bt->stage < 5 && (unsigned)bt->slot < NTEX) stex[bt->stage][bt->slot] = (uint32_t)bt->h;
+                break;
+            }
+            case OP_BIND_TEX: {
+                if (!sbound_copied) { memcpy(stex, S.tex, sizeof stex); memcpy(simg, S.img, sizeof simg); sbound_copied = 1; }
+                p_bind_handles t1; const p_bind_handles *b = bind_rec(h.op, a, &t1);
+                if (b->defer || b->n < 0 || b->n > 32) { pend = 0; break; }
+                if ((unsigned)b->stage < 5 && b->first >= 0 && b->first + b->n <= NTEX)
+                    memcpy(&stex[b->stage][b->first], b->h, (size_t)b->n * 8u);
+                break;
+            }
+            case OP_BIND_IMG: {
+                if (!sbound_copied) { memcpy(stex, S.tex, sizeof stex); memcpy(simg, S.img, sizeof simg); sbound_copied = 1; }
+                const p_bind_handles *b = a;
+                if (b->defer || b->n < 0 || b->n > 32) { pend = 0; break; }
+                if ((unsigned)b->stage < 5 && b->first >= 0 && b->first + b->n <= 32)
+                    memcpy(&simg[b->stage][b->first], b->h, (size_t)b->n * 8u);
+                break;
+            }
+            case OP_CLEAR_COLOR: {
+                const p_clear_color *c = a;
+                if (c->index >= 0 && c->index < srt.n && srt.color[c->index]) {
+                    const tex_t *ct = srt.color[c->index];
+                    int full = c->mask == 0xf && sd_scissor_full(ct, &srt.cview[c->index], srt.has_cview[c->index], shas_sc, ssc);
+                    for (unsigned m = pend; m; m &= m - 1) {
+                        int i = __builtin_ctz(m);
+                        if (g_sd[i].depth == 0 && full && sd_sub_covers(&g_sd[i], ct, &srt.cview[c->index], srt.has_cview[c->index])) {
+                            g_sd[i].state = 2; pend &= ~(1u << i);
+                        } else if (tex_storage_overlap(&g_sd[i].tex, ct)) {
+                            sd_need(&g_sd[i], 2); pend &= ~(1u << i);
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_CLEAR_DS: {
+                const p_clear_ds *c = a;
+                if (srt.depth) {
+                    const tex_t *dt = srt.depth;
+                    int full = sd_scissor_full(dt, &srt.dview, srt.has_dview, shas_sc, ssc);
+                    unsigned sm = (unsigned)c->stencil_mask & 0xffu;
+                    for (unsigned m = pend; m; m &= m - 1) {
+                        int i = __builtin_ctz(m);
+                        if (g_sd[i].depth && sd_sub_covers(&g_sd[i], dt, &srt.dview, srt.has_dview)) {
+                            if (g_sd[i].depth == 1 && c->depth_mask) {
+                                if (full) g_sd[i].state = 2; else sd_need(&g_sd[i], 2);
+                                pend &= ~(1u << i);
+                            } else if (g_sd[i].depth == 2 && sm) {
+                                if (full && sm == 0xffu) g_sd[i].state = 2; else sd_need(&g_sd[i], 2);
+                                pend &= ~(1u << i);
+                            }
+                        } else if (tex_storage_overlap(&g_sd[i].tex, dt)) {
+                            sd_need(&g_sd[i], 2); pend &= ~(1u << i);
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_DISCARD_COLOR: {
+                const p_discard_color *c = a;
+                if (discard_on() && c->index >= 0 && c->index < srt.n && srt.color[c->index]) {
+                    const tex_t *ct = srt.color[c->index];
+                    for (unsigned m = pend; m; m &= m - 1) {
+                        int i = __builtin_ctz(m);
+                        if (g_sd[i].depth == 0 && sd_sub_covers(&g_sd[i], ct, &srt.cview[c->index], srt.has_cview[c->index])) {
+                            g_sd[i].state = 2; pend &= ~(1u << i);
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_DISCARD_DS: {
+                if (discard_on() && srt.depth) {
+                    const tex_t *dt = srt.depth;
+                    for (unsigned m = pend; m; m &= m - 1) {
+                        int i = __builtin_ctz(m);
+                        if (g_sd[i].depth && sd_sub_covers(&g_sd[i], dt, &srt.dview, srt.has_dview)) {
+                            g_sd[i].state = 2; pend &= ~(1u << i);
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_CLEAR_TEX: {
+                const p_clear_tex *c = a;
+                if (!c->tex) { pend = 0; break; }
+                uint32_t clv = c->has_view && c->view.set_levels ? (uint32_t)c->view.base_level : 0;
+                uint32_t csl = (c->has_view && c->view.set_layers ? (uint32_t)c->view.min_layer : 0) + (uint32_t)MAX(c->r.zoffset, 0);
+                uint32_t cnz = c->r.depth > 0 ? (uint32_t)c->r.depth : 1u;
+                uint32_t lw = 0, lh = 0; tex_lsize(c->tex, MIN(clv, 32u), &lw, &lh, NULL);
+                int full = (c->mask & 0xf) == 0xf && c->r.xoffset <= 0 && c->r.yoffset <= 0
+                        && (int64_t)c->r.xoffset + c->r.width >= (int64_t)lw
+                        && (int64_t)c->r.yoffset + c->r.height >= (int64_t)lh;
+                for (unsigned m = pend; m; m &= m - 1) {
+                    int i = __builtin_ctz(m);
+                    if (g_sd[i].depth == 0 && full && c->tex->pool == g_sd[i].tex.pool && c->tex->off == g_sd[i].tex.off
+                        && c->tex->d.format == g_sd[i].tex.d.format && c->tex->d.target == g_sd[i].tex.d.target
+                        && c->tex->d.width == g_sd[i].tex.d.width && c->tex->d.height == g_sd[i].tex.d.height
+                        && c->tex->d.depth == g_sd[i].tex.d.depth && c->tex->d.levels == g_sd[i].tex.d.levels
+                        && c->tex->d.samples == g_sd[i].tex.d.samples
+                        && clv == g_sd[i].lv && g_sd[i].sl >= csl && g_sd[i].sl < csl + cnz) {
+                        g_sd[i].state = 2; pend &= ~(1u << i);
+                    } else if (tex_storage_overlap(&g_sd[i].tex, c->tex)) {
+                        sd_need(&g_sd[i], 4); pend &= ~(1u << i);
+                    }
+                }
+                break;
+            }
+            case OP_DRAW: case OP_DRAW_IDX: {
+                if (h.op == OP_DRAW) { p_draw dt_; const p_draw *dw = draw_rec(a, h.size, &dt_); if (DM_IS_MESH_TASKS(dw->prim)) { pend = 0; break; } }
+                // Any undecided attachment attached to srt is read/blended/depth-tested by this draw.
+                for (unsigned m = pend; m; m &= m - 1) {
+                    int i = __builtin_ctz(m);
+                    int hit = 0;
+                    for (int k = 0; k < srt.n && k < 8 && !hit; k++) if (srt.color[k] && tex_storage_overlap(&g_sd[i].tex, srt.color[k])) hit = 1;
+                    if (!hit && srt.depth && tex_storage_overlap(&g_sd[i].tex, srt.depth)) hit = 1;
+                    if (hit) { sd_need(&g_sd[i], 2); pend &= ~(1u << i); }
+                }
+                if (!pend) break;
+                // Only step past a draw whose active shaders are strictly non-bindless and whose explicit TEX/IMG/TBUF slots do not overlap any undecided attachment.
+                int safe_draw = 1;
+                const uint64_t (*tex_tab)[NTEX] = sbound_copied ? stex : S.tex;
+                const uint64_t (*img_tab)[32] = sbound_copied ? simg : S.img;
+                for (int st = 0; st < 5 && safe_draw && pend; st++) {
+                    if (!sbst[st]) { if (st == 0) safe_draw = 0; continue; }
+                    if (!sbst[st]->serial) { safe_draw = 0; break; }
+                    __unsafe_unretained NvProg *pr = (__bridge NvProg *)own_peek_ref(sbst[st]->serial);
+                    if (!pr) { safe_draw = 0; break; }
+                    __unsafe_unretained NvShader *sh = pr->sh[st];
+                    if (!sh) { if (st == 0) safe_draw = 0; continue; }
+                    if (!sd_sh_non_bindless(sh)) { safe_draw = 0; break; }
+                    for (int bi = 0; bi < sh->rf.nb && safe_draw && pend; bi++) {
+                        const nvn_rbind *b = &sh->rf.b[bi];
+                        if (b->kind != NVN_RB_TEX && b->kind != NVN_RB_IMG && b->kind != NVN_RB_TBUF) continue;
+                        uint64_t hnd = b->kind == NVN_RB_IMG ? (b->reg < 32 ? img_tab[st][b->reg] : 0) : (b->reg < NTEX ? tex_slot_h(tex_tab[st], img_tab[st], b->reg) : 0);
+                        int tid = bound_tex_id(bound_handle(hnd));
+                        if (tid < 0) continue;
+                        os_unfair_lock_lock(&g_rmu);
+                        int ok = tid < g_ntreg && g_treg[tid].ok;
+                        tex_t stt = ok ? g_treg[tid].t : (tex_t){0};
+                        os_unfair_lock_unlock(&g_rmu);
+                        if (!ok) { safe_draw = 0; break; }
+                        for (unsigned m = pend; m; m &= m - 1) {
+                            int i = __builtin_ctz(m);
+                            if (tex_storage_overlap(&g_sd[i].tex, &stt)) { sd_need(&g_sd[i], 1); g_sd[i].wkey = sh->key; g_sd[i].wslot = b->reg; pend &= ~(1u << i); }
+                        }
+                    }
+                }
+                if (!safe_draw) pend = 0;
+                break;
+            }
+            default:
+                pend = 0;   // OP_END, OP_CALL, OP_DISPATCH, OP_COPY_*, OP_MULTI_DRAW, OP_SET_TEX_POOL, OP_RENDER_COND, OP_SIGNAL_EVENT, OP_FENCE_SYNC, etc.
+                break;
+        }
+        p += h.size;
+    }
+}
 static void sd_finish(void) {
     if (!g_nsd) return;
+    sd_dead_store_scan();
     // Unchanged, loaded attachments already have their content in memory. Their proof depends only on writes in this pass, independently of future bindless readers or the optional lookahead.
     for (int i = 0; i < g_nsd; i++) sd_need(&g_sd[i], 6);   // Pass ended outside the list / index unavailable: always write back
     // If a combined depth-stencil compressed family attachment was cross-size sanitized on one plane and the other plane is stored, store both planes so both hold valid compressed blocks
@@ -28507,15 +28870,17 @@ static void sd_finish(void) {
         // A loaded color tile with no raster output or clear holds only the old memory contents. Storing it can overwrite image writes to the same texture
         // (Dark Souls' image-only AO pass). Mixed tile/image writers retain their store.
         int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
-        int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
+        int disc_dead = t->discarded != 0;
+        int ov_dead = t->state == 2;
+        int dead = (udc_dead || img_dead || disc_dead || ov_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
         MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
         if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
-        if (t->wrote) fb_snap_invalidate(t->ser);   // a closed pass that wrote this color or depth/stencil target makes any pre-pass snapshot stale (Mario Tennis Fever #4058, Kirby #4115)
+        if (t->wrote || disc_dead) fb_snap_invalidate(t->ser);   // a closed pass that wrote or discarded this target makes any pre-pass snapshot stale
         if (!dead && t->fam_tex) {
             fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
             if (t->depth) fb_pool_note_depth_write((__bridge id<MTLTexture>)t->fam_tex);
         }
-        g_sd_n_all++; if (dead) { g_sd_n_dead++; g_sd_dead_bytes += t->bytes; g_bw_store -= t->bytes; if (udc_dead) g_udc_saved_bytes += t->bytes; }
+        g_sd_n_all++; if (dead) { g_sd_n_dead++; g_sd_dead_bytes += t->bytes; g_bw_store -= t->bytes; if (udc_dead) g_udc_saved_bytes += t->bytes; if (disc_dead && !udc_dead && !img_dead) g_discard_store_bytes += t->bytes; if (ov_dead && !udc_dead && !img_dead && !disc_dead) { g_sd_ov_n++; g_sd_ov_bytes += t->bytes; } }
         if (!t->state) t->why = 5;
         PD("Z %llu %s ser=%llu lv%u sl%u %s why=%d by=%s slot=%d", g_stat_pass, t->depth == 1 ? "d" : t->depth == 2 ? "s" : "c", (unsigned long long)t->ser, t->lv, t->sl, dead ? "dontcare" : "store", dead ? 0 : t->why, t->why == 1 && t->wkey ? t->wkey : "-", t->wslot);
         PD("U %llu %s ser=%llu lv%u sl%u runtime=%s reason=%s state=%d load=%d", g_stat_pass, t->depth == 1 ? "d" : t->depth == 2 ? "s" : "c", (unsigned long long)t->ser, t->lv, t->sl, t->wrote ? "written" : "unwritten", t->wwhy == 1 ? "image_write" : t->wwhy == 2 ? "color_write_mask" : t->wwhy == 4 ? "depth_write" : t->wwhy == 5 ? "stencil_write" : "none", t->state, t->load);
@@ -28905,7 +29270,7 @@ static void pso_predict_rest_(void) {
             }
             continue;
         }
-        if (hq.op == OP_CLEAR_COLOR || hq.op == OP_CLEAR_DS) continue;
+        if (hq.op == OP_CLEAR_COLOR || hq.op == OP_CLEAR_DS || hq.op == OP_DISCARD_COLOR || hq.op == OP_DISCARD_DS) continue;
         state_op(hq.op, aq);
     }
     (void)df; (void)sf;
@@ -30413,6 +30778,10 @@ static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser
         }
         if (R.clear_d || R.clear_s || (g_nlc && (!lc_sel_on() || lc_overlaps_tex(R.rt.depth))) || g_fb_mode == 2) pfull = 1;   // waiting clears on this depth target or DM_NVN_FB_SNAP=all always take a whole copy
     }
+    if (!reuse_only && g_nlc && R.rt.depth && (!lc_sel_on() || lc_overlaps_tex(R.rt.depth))) {
+        if (lc_sel_on()) lc_land_tex(R.rt.depth); else lc_land();
+        pfull = 1;
+    }
     fb_cache_t *e;
     if (reuse_only) {
         fb_shape_t k = {base.pixelFormat, MTLTextureType2D, w, h, 1, 1};
@@ -30696,7 +31065,8 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
         root.pixelFormat != g_fb_pool_snapshot.pixelFormat;
     const int in_pass_dirty = g_enc && g_pass.dsrc == (__bridge const void *)root && g_fb_dwrote != 0;
     const int dirty = g_fb_pool_snap_dw_seq != g_fb_pool_dw_seq || in_pass_dirty;
-    const int fresh = target_changed || ((g_fb_pool_bar != g_fb_tex_bar || g_fb_pool_sub != sub) && dirty) || R.clear_d || R.clear_s;
+    const int lc_dirty = g_nlc && (!lc_sel_on() || lc_overlaps_tex(depth));
+    const int fresh = target_changed || ((g_fb_pool_bar != g_fb_tex_bar || g_fb_pool_sub != sub) && dirty) || R.clear_d || R.clear_s || lc_dirty;
     // A barrier, clear, or new submission changes the pixels copied into the snapshot, not the immutable resource IDs in the copied pool table.
     const int reset_tables = target_changed || snap_changed || g_fb_pool_reg < need_reg || g_fb_pool_storage != storage ||
         g_fb_pool_gen != g_tex_snap_gen || g_fb_pool_base != S.tex_base;
@@ -30745,6 +31115,7 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
     if ((!g_sub_reg_gen && reg != atomic_load(&g_reg_gen)) || storage != atomic_load(&g_ser_gen) || sub != g_sub_serial) return 0;
     g_fb_pool_reg = reg; g_fb_pool_storage = storage; g_fb_pool_gen = g_tex_snap_gen; g_fb_pool_base = S.tex_base;
     if (copies && !g_fb_pool_copied) {
+        if (g_nlc && (!lc_sel_on() || lc_overlaps_tex(depth))) { if (lc_sel_on()) lc_land_tex(depth); else lc_land(); }
         rp_flush();
         enc_b_copy_texture(blit(), root, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(root.width, root.height, 1),
             g_fb_pool_snapshot, 0, 0, MTLOriginMake(0, 0, 0));
@@ -30943,6 +31314,9 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             uint32_t need = (uint32_t)(((2ull << hi) - 1) & ~((1ull << lo) - 1));
             fb_shape_t shp = {base.pixelFormat, t.textureType, MAX(base.width >> tl, 1ul), MAX(base.height >> tl, 1ul), single ? 1 : t.arrayLength, (NSUInteger)n};
             NSUInteger w = shp.w, h = shp.h; int fresh;
+            if (g_nlc && R.rt.color[k] && (!lc_sel_on() || lc_overlaps_tex(R.rt.color[k]))) {
+                if (lc_sel_on()) lc_land_tex(R.rt.color[k]); else lc_land();
+            }
             fb_cache_t *e = fb_snap_shape(ser, (int)tl, (int)ts, &shp, g_fb_mode == 2, image, &fresh); if (!e) continue;
             id<MTLTexture> snap = e->snap;
             uint32_t miss = need & ~e->lvm;   // a snapshot taken since the last barrier lacks levels an earlier draw did not reach: copy those too
@@ -32565,6 +32939,25 @@ static int lc_tex_hits_range(const tex_t *t, uint64_t lo, uint64_t hi) {
     if (lo < thi && tlo < hi) return 1;
     return nvn_sparse_alias(lo, hi) && nvn_sparse_read_alias(tlo, thi);
 }
+// Land only waiting color clears that a bindless image pool (NVN_RB_IMGP) could observe: depth/stencil and compressed formats (and non-IMAGE targets outside NVN2)
+// are never placed in an image pool (img_pool_matches), so their waiting clears stay folded into later render passes.
+static void lc_land_img_observable(void) {
+    if (!g_nlc) return;
+    int implicit = dm_sdk_ounce();
+    int any = 0;
+    for (int gi = 0; gi < g_nlc; gi++) {
+        const lc_group *g = &g_lc[gi];
+        uint8_t cm = 0;
+        for (int i = 0; i < 8; i++) if (g->clear_c[i] && g->rt.color[i]) {
+            const tex_t *ct = g->rt.color[i];
+            if (fmt_compressed(ct->d.format) || fmt_depth(ct->d.format)) continue;
+            if (!implicit && !(ct->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) continue;
+            cm |= (uint8_t)(1u << i);
+        }
+        if (cm) { lc_land_sub(gi, cm, 0); any = 1; }
+    }
+    if (any) lc_compact();
+}
 static void lc_land_storage_range(uint64_t lo, uint64_t hi) {
     if (!g_nlc || hi <= lo) return;
     int any = 0;
@@ -32577,16 +32970,57 @@ static void lc_land_storage_range(uint64_t lo, uint64_t hi) {
     }
     if (any) lc_compact();
 }
-// SetRenderTargets with clears pending and no draw since: the clears wait instead of opening a pass
-static void lc_push(void) {
-    int any = R.clear_d || R.clear_s;
-    for (int i = 0; i < 8 && !any; i++) if (R.clear_c[i]) any = 1;
-    if (!any) return;
+// Insert a prepared clear group into g_lc, overwriting earlier identical clears and landing partial/aliased overlaps in chronological order.
+static void lc_enqueue(lc_group *ng) {
+    if (!lc_group_any(ng)) return;
     int cap = lc_sel_on() ? LC_MAX : LC_LEGACY_MAX;
     if (g_nlc >= cap) {
         if (lc_sel_on()) { lc_land_sub(0, 0xff, 1); lc_compact(); }
         else lc_land();
     }
+    int compacted = 0;
+    for (int gi = 0; gi < g_nlc; gi++) { lc_group *o = &g_lc[gi];   // older clears of the same subresources are overwritten; partial/aliased overlaps land first in order
+        uint8_t land_c = 0; int land_ds = 0;
+        for (int i = 0; i < 8; i++) if (o->clear_c[i]) {
+            int covered = 0, overlap = 0;
+            for (int j = 0; j < 8; j++) if (ng->clear_c[j]) {
+                uint64_t s1, s2; int l1, l2, x1, x2; rt_sub(&o->rt, i, &s1, &l1, &x1); rt_sub(&ng->rt, j, &s2, &l2, &x2);
+                if (s1 && s1 == s2 && l1 == l2 && x1 == x2 &&
+                    rt_view_layers(ng->rt.color[j], &ng->rt.cview[j], ng->rt.has_cview[j], l2, x2) >=
+                    rt_view_layers(o->rt.color[i], &o->rt.cview[i], o->rt.has_cview[i], l1, x1)) { covered = 1; break; }
+                if (lc_rt_overlap(&o->rt, i, &ng->rt, j)) overlap = 1;
+            }
+            if (!covered && (ng->clear_d || ng->clear_s) && lc_rt_overlap(&o->rt, i, &ng->rt, 8)) overlap = 1;
+            if (covered) { o->clear_c[i] = 0; compacted = 1; }
+            else if (overlap) land_c |= (uint8_t)(1u << i);
+        }
+        if (o->clear_d || o->clear_s) {
+            int cov_d = 0, cov_s = 0, overlap = 0;
+            if (ng->clear_d || ng->clear_s) {
+                uint64_t s1, s2; int l1, l2, x1, x2; rt_sub(&o->rt, 8, &s1, &l1, &x1); rt_sub(&ng->rt, 8, &s2, &l2, &x2);
+                if (s1 && s1 == s2 && l1 == l2 && x1 == x2 &&
+                    rt_view_layers(ng->rt.depth, &ng->rt.dview, ng->rt.has_dview, l2, x2) >=
+                    rt_view_layers(o->rt.depth, &o->rt.dview, o->rt.has_dview, l1, x1)) {
+                    cov_d = ng->clear_d != 0; cov_s = ng->clear_s != 0;
+                } else if (lc_rt_overlap(&o->rt, 8, &ng->rt, 8)) overlap = 1;
+            }
+            for (int j = 0; j < 8 && !overlap; j++) if (ng->clear_c[j] && lc_rt_overlap(&o->rt, 8, &ng->rt, j)) overlap = 1;
+            if (cov_d) { o->clear_d = 0; compacted = 1; }
+            if (cov_s) { o->clear_s = 0; compacted = 1; }
+            if (overlap && (o->clear_d || o->clear_s)) land_ds = 1;
+        }
+        if (land_c || land_ds) { lc_land_sub(gi, land_c, land_ds); compacted = 1; }
+    }
+    if (compacted) lc_compact();
+    g_lc[g_nlc] = *ng;
+    lc_fixup_ptrs(&g_lc[g_nlc]);
+    g_nlc++;
+}
+// SetRenderTargets with clears pending and no draw since: the clears wait instead of opening a pass
+static void lc_push(void) {
+    int any = R.clear_d || R.clear_s;
+    for (int i = 0; i < 8 && !any; i++) if (R.clear_c[i]) any = 1;
+    if (!any) return;
     lc_group ng = {0};
     ng.rt = R.rt;
     memcpy(ng.clear_c, R.clear_c, sizeof ng.clear_c); memcpy(ng.cc, R.cc, sizeof ng.cc);
@@ -32604,44 +33038,8 @@ static void lc_push(void) {
     }
     ng.bar = gbar;
     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
-    if (!lc_group_any(&ng)) return;
-    int compacted = 0;
-    for (int gi = 0; gi < g_nlc; gi++) { lc_group *o = &g_lc[gi];   // older clears of the same subresources are overwritten; partial/aliased overlaps land first in order
-        uint8_t land_c = 0; int land_ds = 0;
-        for (int i = 0; i < 8; i++) if (o->clear_c[i]) {
-            int covered = 0, overlap = 0;
-            for (int j = 0; j < 8; j++) if (ng.clear_c[j]) {
-                uint64_t s1, s2; int l1, l2, x1, x2; rt_sub(&o->rt, i, &s1, &l1, &x1); rt_sub(&ng.rt, j, &s2, &l2, &x2);
-                if (s1 && s1 == s2 && l1 == l2 && x1 == x2 &&
-                    rt_view_layers(ng.rt.color[j], &ng.rt.cview[j], ng.rt.has_cview[j], l2, x2) >=
-                    rt_view_layers(o->rt.color[i], &o->rt.cview[i], o->rt.has_cview[i], l1, x1)) { covered = 1; break; }
-                if (lc_rt_overlap(&o->rt, i, &ng.rt, j)) overlap = 1;
-            }
-            if (!covered && (ng.clear_d || ng.clear_s) && lc_rt_overlap(&o->rt, i, &ng.rt, 8)) overlap = 1;
-            if (covered) { o->clear_c[i] = 0; compacted = 1; }
-            else if (overlap) land_c |= (uint8_t)(1u << i);
-        }
-        if (o->clear_d || o->clear_s) {
-            int cov_d = 0, cov_s = 0, overlap = 0;
-            if (ng.clear_d || ng.clear_s) {
-                uint64_t s1, s2; int l1, l2, x1, x2; rt_sub(&o->rt, 8, &s1, &l1, &x1); rt_sub(&ng.rt, 8, &s2, &l2, &x2);
-                if (s1 && s1 == s2 && l1 == l2 && x1 == x2 &&
-                    rt_view_layers(ng.rt.depth, &ng.rt.dview, ng.rt.has_dview, l2, x2) >=
-                    rt_view_layers(o->rt.depth, &o->rt.dview, o->rt.has_dview, l1, x1)) {
-                    cov_d = ng.clear_d != 0; cov_s = ng.clear_s != 0;
-                } else if (lc_rt_overlap(&o->rt, 8, &ng.rt, 8)) overlap = 1;
-            }
-            for (int j = 0; j < 8 && !overlap; j++) if (ng.clear_c[j] && lc_rt_overlap(&o->rt, 8, &ng.rt, j)) overlap = 1;
-            if (cov_d) { o->clear_d = 0; compacted = 1; }
-            if (cov_s) { o->clear_s = 0; compacted = 1; }
-            if (overlap && (o->clear_d || o->clear_s)) land_ds = 1;
-        }
-        if (land_c || land_ds) { lc_land_sub(gi, land_c, land_ds); compacted = 1; }
-    }
-    if (compacted) lc_compact();
-    g_lc[g_nlc] = ng;
-    lc_fixup_ptrs(&g_lc[g_nlc]);
-    g_nlc++;
+    memset(R.discard_c, 0, sizeof R.discard_c); R.discard_d = R.discard_s = 0;
+    lc_enqueue(&ng);
 }
 // Read-only predicate (for cs_hoist_try): whether stage st of shader sh would conflict with any waiting clear
 static int lc_stage_conflicts(NvShader *sh, int st) {
@@ -32815,7 +33213,7 @@ static int lc_resolve_stage_ex(NvShader *sh, int st, int defer_unknown_tex) {
             default: break;
         }
     }
-    if (unknown_img) { lc_land(); return 0; }
+    if (unknown_img) { lc_land_img_observable(); if (sbuf_any && g_nlc) lc_land_storage_backed(); return 0; }
     if (unknown_tex && !defer_unknown_tex && g_nlc) lc_land_before_bar();
     if (sbuf_any && g_nlc) lc_land_storage_backed();
     return unknown_tex && defer_unknown_tex;
@@ -32889,7 +33287,8 @@ static int lc_keeps(uint32_t op) {
         case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_PATCH_SIZE: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE:
         case OP_TF_BIND: case OP_TF_STATE: case OP_RAST_DISCARD: case OP_PRIM_RESTART: case OP_BARRIER: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_RENDER_COND:
         case OP_UPDATE_UB: case OP_COPY_B2B: case OP_CLEAR_BUF: return 1;
-        case OP_RESET_COUNTER: case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_FENCE_SYNC: case OP_SIGNAL_EVENT: case OP_DISPATCH: case OP_COPY_T2T:
+        case OP_RESET_COUNTER: case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_FENCE_SYNC: case OP_SIGNAL_EVENT: case OP_DISPATCH: case OP_COPY_T2T: case OP_COPY_B2T: case OP_COPY_T2B: case OP_CLEAR_TEX:
+        case OP_DISCARD_COLOR: case OP_DISCARD_DS:
             return lc_sel_on();
         default: return 0;
     }
@@ -33331,6 +33730,273 @@ static void ad_draw(NvProg *pr) {
     if (lw) g_ad_all = 1;   // and its own writes stay in the set past that flush (ad_clear emptied it)
     if (lw || S.tf_on) g_rp_wrote_buf = 1;
 }
+static uint8_t mtl_fmt_chan_mask(MTLPixelFormat pf) {
+    switch (pf) {
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Snorm: case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint:
+        case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint:
+        case MTLPixelFormatR16Float: case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Float:
+            return 0x1u;
+        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
+        case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint:
+        case MTLPixelFormatRG16Float: case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
+            return 0x3u;
+        case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float: case MTLPixelFormatB5G6R5Unorm:
+            return 0x7u;
+        default:
+            return 0xfu;
+    }
+}
+static int fdc_cpu_read(uint64_t addr, size_t len, void *out) {
+    if (!addr || !len || len > 256 || addr > UINT64_MAX - len) return 0;
+    uint64_t plo = 0, phi = 0; uint32_t pf = 0;
+    if (!mtl_pool_span_flags(addr, &plo, &phi, &pf) || addr < plo || addr + len > phi || (pf & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return 0;
+    if (g_sbw_over || sbw_hits(addr, addr + len) || hw_sub_hits(addr, addr + len)) return 0;
+    if (!pend_hits(addr, len)) {
+        if (gw_live(addr, addr + len) || !nvn_host_readable(addr, len)) return 0;
+        memcpy(out, (const void *)(uintptr_t)addr, len);
+        return 1;
+    }
+    int kind = 0;
+    return pend_read(addr, len, out, &kind);
+}
+static inline int fdc_cull_pass(int wind_ccw_ndc, int yflip) {
+    if (S.poly.cull == NVN_FACE_NONE) return 1;
+    if (S.poly.cull == NVN_FACE_FRONT_AND_BACK) return 0;
+    int tri_ccw = (wind_ccw_ndc > 0) != (yflip != 0);
+    int wi_ccw = (S.poly.front == NVN_FRONT_FACE_CCW) != (g_queue_origin_ll != 0);
+    int is_front = (tri_ccw == wi_ccw);
+    return S.poly.cull == NVN_FACE_FRONT ? !is_front : is_front;
+}
+static int fdc_tri_covers_unit(const double p[3][2]) {
+    double a2 = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+    if (a2 == 0.0) return 0;
+    double s = a2 > 0.0 ? 1.0 : -1.0;
+    static const double C[4][2] = {{-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}};
+    for (int c = 0; c < 4; c++) {
+        double cx = C[c][0], cy = C[c][1];
+        for (int e = 0; e < 3; e++) {
+            int n = e == 2 ? 0 : e + 1;
+            double cr = (p[n][0] - p[e][0]) * (cy - p[e][1]) - (p[n][1] - p[e][1]) * (cx - p[e][0]);
+            if (s * cr < 0.0) return 0;
+        }
+    }
+    return 1;
+}
+static int fdc_quad_covers_unit(const double t0[3][2], const double t1[3][2]) {
+    if (fdc_tri_covers_unit(t0) || fdc_tri_covers_unit(t1)) return 1;
+    // Match two shared vertices (common diagonal P-Q) so T0 U T1 is watertight with zero slit.
+    int m0[2] = {-1, -1}, m1[2] = {-1, -1}, nm = 0;
+    for (int i = 0; i < 3 && nm < 2; i++) {
+        for (int j = 0; j < 3; j++) {
+            if (nm == 1 && j == m1[0]) continue;
+            if (t0[i][0] == t1[j][0] && t0[i][1] == t1[j][1]) { m0[nm] = i; m1[nm] = j; nm++; break; }
+        }
+    }
+    if (nm != 2) return 0;
+    const double *P = t0[m0[0]], *Q = t0[m0[1]], *R0 = t0[3 - m0[0] - m0[1]], *R1 = t1[3 - m1[0] - m1[1]];
+    double c0 = (Q[0] - P[0]) * (R0[1] - P[1]) - (Q[1] - P[1]) * (R0[0] - P[0]);
+    double c1 = (Q[0] - P[0]) * (R1[1] - P[1]) - (Q[1] - P[1]) * (R1[0] - P[0]);
+    if (!(c0 * c1 < 0.0)) return 0;   // R0 and R1 must lie strictly on opposite sides of diagonal PQ
+    const double *poly[4] = {P, R0, Q, R1};
+    double s = 0.0;
+    for (int e = 0; e < 4; e++) {
+        const double *a = poly[e], *b = poly[(e + 1) & 3], *c = poly[(e + 2) & 3];
+        double cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+        if (cr == 0.0) return 0;
+        if (e == 0) s = cr > 0.0 ? 1.0 : -1.0;
+        else if (s * cr <= 0.0) return 0;   // non-convex
+    }
+    static const double C[4][2] = {{-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}};
+    for (int c = 0; c < 4; c++) {
+        double cx = C[c][0], cy = C[c][1];
+        for (int e = 0; e < 4; e++) {
+            const double *a = poly[e], *b = poly[(e + 1) & 3];
+            double cr = (b[0] - a[0]) * (cy - a[1]) - (b[1] - a[1]) * (cx - a[0]);
+            if (s * cr < 0.0) return 0;
+        }
+    }
+    return 1;
+}
+static int fdc_decode_vert(int fmt, const uint8_t *src, float out[4], size_t *out_bytes) {
+    switch (fmt) {
+        case 0x16: *out_bytes = 8;  if (src) { memcpy(out, src, 8); out[2] = 0.0f; out[3] = 1.0f; } return 1;   // Float2
+        case 0x22: *out_bytes = 12; if (src) { memcpy(out, src, 12); out[3] = 1.0f; } return 1;               // Float3
+        case 0x2E: *out_bytes = 16; if (src) { memcpy(out, src, 16); } return 1;                              // Float4
+        case 0x11: *out_bytes = 4;  if (src) { __fp16 h[2]; memcpy(h, src, 4); out[0] = (float)h[0]; out[1] = (float)h[1]; out[2] = 0.0f; out[3] = 1.0f; } return 1;   // Half2
+        case 0x1D: *out_bytes = 6;  if (src) { __fp16 h[3]; memcpy(h, src, 6); out[0] = (float)h[0]; out[1] = (float)h[1]; out[2] = (float)h[2]; out[3] = 1.0f; } return 1;   // Half3
+        case 0x29: *out_bytes = 8;  if (src) { __fp16 h[4]; memcpy(h, src, 8); out[0] = (float)h[0]; out[1] = (float)h[1]; out[2] = (float)h[2]; out[3] = (float)h[3]; } return 1;   // Half4
+        default: return 0;
+    }
+}
+// Sound O(1) first-draw fullscreen MTLLoadActionDontCare check: populates g_fdc_col / g_fdc_dep / g_fdc_pw / g_fdc_ph
+// when the opening draw of a new render pass is guaranteed to overwrite every pixel of an attachment unconditionally.
+static void first_draw_dontcare(__unsafe_unretained NvProg *pr, const p_draw *dw, const p_draw_idx *di, int dual_c0) {
+    g_fdc_col = g_fdc_dep = 0;
+    if (!R.has_rt || !pr || !fdc_on()) return;
+    __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+    if (!vs || !fs || !vs->fs_cov.kind) return;
+    if (pr->sh[2] || pr->sh[3] || pr->sh[4] || (pr->stages & PROG_ST_MESH)) return;
+    if (vs->layer_out || vs->viewport_mask || fs->rf.may_discard || fs->rf.writes_smask) return;
+    if (g_geo_program || g_mtk.on || g_geo_mesh.on || g_pvm.on || g_wl.on || g_sm_plan.on || g_fsp_plan.on || g_rp_layered || dual_c0 || g_geo_omit_colors) return;
+    if (S.rast_discard || S.tf_on || S.poly.mode != NVN_POLYGON_MODE_FILL || S.poly.cull == NVN_FACE_FRONT_AND_BACK) return;
+    if (lop_on() || atest_on() || S.ms.a2c || S.ms.cov2color_en) return;
+    if (g_fb_tseq == g_draw_seq || g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) return;
+    if (R.rt.depth && (S.ds.st || S.dbnd.on || (S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS))) return;
+    uint32_t sw = 0; memcpy(&sw, S.vp_sw[0], 4);
+    uint32_t sw_yflip = 1u << 8;
+    if (sw != 0 && sw != sw_yflip) return;
+
+    // Exact pass dimensions (min over all active attachments) and per-slot eligibility before touching vertex memory.
+    uint8_t dup_omit = rt_dup_omit(&R.rt, R.dup_prefer);
+    NSUInteger pw = 0, ph = 0;
+    uint8_t cand_c = 0, cand_d = 0;
+    uint32_t om = fs->rf.omap_known ? fs->rf.omap : UINT32_MAX;
+    for (int i = 0; i < R.rt.n && i < 8; i++) {
+        const tex_t *t = R.rt.color[i];
+        if (!t || (dup_omit >> i & 1)) continue;
+        NSUInteger lv = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
+        NSUInteger aw = mip_extent(t->d.width, lv), ah = mip_extent(t->d.height, lv);
+        pw = pw ? MIN(pw, aw) : aw; ph = ph ? MIN(ph, ah) : ah;
+        if (R.clear_c[i] || R.discard_c[i] || nvn_fmt_bc(t->d.format) || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_3D) continue;
+        if (S.blend[i].adv) continue;
+        if ((S.color.blend_en >> i & 1) && !(S.blend[i].src_rgb == NVN_BLEND_FUNC_ONE && S.blend[i].dst_rgb == NVN_BLEND_FUNC_ZERO
+            && S.blend[i].src_a == NVN_BLEND_FUNC_ONE && S.blend[i].dst_a == NVN_BLEND_FUNC_ZERO
+            && S.blend[i].eq_rgb == NVN_BLEND_EQUATION_ADD && S.blend[i].eq_a == NVN_BLEND_EQUATION_ADD)) continue;
+        if (!fs->rf.color_known || !(fs->rf.color_mask >> i & 1)) continue;
+        int nf = R.rt.has_cview[i] && R.rt.cview[i].set_format ? R.rt.cview[i].format : t->d.format;
+        uint32_t pf = 0; uint8_t swz[4];
+        if (!nvn_fmt_to_mtl(nf, &pf, swz) || !pf) continue;
+        uint32_t req = mtl_fmt_chan_mask((MTLPixelFormat)pf);
+        if ((((S.chmask.mask & om) >> (4 * i)) & req) != req) continue;
+        cand_c |= (uint8_t)(1u << i);
+    }
+    if (R.rt.depth) {
+        const tex_t *dt = R.rt.depth;
+        NSUInteger lv = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0;
+        NSUInteger aw = mip_extent(dt->d.width, lv), ah = mip_extent(dt->d.height, lv);
+        pw = pw ? MIN(pw, aw) : aw; ph = ph ? MIN(ph, ah) : ah;
+        if (!R.clear_d && !R.discard_d && dt->d.samples <= 1 && dt->d.target != NVN_TEXTURE_TARGET_3D && S.ds.dw) cand_d = 1;
+    }
+    if ((!cand_c && !cand_d) || !pw || !ph) return;
+    if (R.has_sc && !(R.sc.x <= 0 && R.sc.y <= 0 && (long)R.sc.x + R.sc.w >= (long)pw && (long)R.sc.y + R.sc.h >= (long)ph)) return;
+    if (S.has_vp && !(S.vp[0][0] <= 0.0f && S.vp[0][1] <= 0.0f && S.vp[0][2] > 0.0f && S.vp[0][3] > 0.0f
+                      && S.vp[0][0] + S.vp[0][2] >= (float)pw && S.vp[0][1] + S.vp[0][3] >= (float)ph)) return;
+    // Skip self-feedback draws that sample a current render target.
+    if (draw_samples_rt(pr)) return;
+
+    int yflip = (vp_origin_ll() != 0) != (sw == sw_yflip);
+    const nvn_fs_cov *fc = &vs->fs_cov;
+    if (fc->kind == 1) {
+        // gl_VertexIndex-only fullscreen triangle: non-indexed TRIANGLES, first == 0, count == 3, instances >= 1.
+        if (di || !dw || dw->ind || dw->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || dw->first != 0 || dw->count != 3 || dw->instances < 1) return;
+        if (fc->zmode != 0 && vs->depth_zero && !S.depth_clamp) return;
+        if (!fdc_cull_pass(fc->wind, yflip)) return;
+        g_fdc_col = cand_c; g_fdc_dep = cand_d; g_fdc_pw = pw; g_fdc_ph = ph;
+        return;
+    }
+
+    // kind == 2: affine attribute-driven clip position (triangle or 2-triangle quad).
+    if (!dw && !di) return;
+    if ((dw && (dw->ind || dw->instances < 1)) || (di && (di->ind || di->instances < 1))) return;
+    int prim = dw ? dw->prim : di->prim;
+    int count = dw ? dw->count : di->count;
+    int ok_shape = (prim == NVN_DRAW_PRIMITIVE_TRIANGLES && (count == 3 || count == 6))
+                || ((prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP || prim == NVN_DRAW_PRIMITIVE_TRIANGLE_FAN || prim == NVN_DRAW_PRIMITIVE_QUADS) && count == 4);
+    if (!ok_shape) return;
+
+    // Map Metal [[attribute(fc->attr)]] to NVN vertex attribute slot via shader reflection.
+    int nvn_attr = -1;
+    for (int v = 0; v < vs->rf.nv; v++) {
+        if (vs->rf.v[v].loc == fc->attr) {
+            if (vs->rf.v[v].ct != NVN_CT_FLOAT) return;
+            nvn_attr = vs->rf.v[v].nvn;
+            break;
+        }
+    }
+    if (nvn_attr < 0 || nvn_attr >= S.nattr || nvn_attr >= 32) return;
+    va_st attr = S.attr[nvn_attr];
+    if (attr.stream >= 16 || attr.stream >= S.nstream) return;
+    vs_st strm = S.stream[attr.stream];
+    if (strm.divisor != 0) return;
+    size_t fbytes = 0;
+    if (!fdc_decode_vert(attr.fmt, NULL, NULL, &fbytes)) return;
+    NVNbufferRange vb = S.vbuf[attr.stream];
+    if (!vb.address) return;
+
+    // Optional UBO Z read (z_kind == 2: single float; z_kind == 3: min(max(u0, u1), u2)).
+    float ubo_z = 0.0f;
+    if (fc->z_kind == 2 || fc->z_kind == 3) {
+        int nu = fc->z_kind == 3 ? 3 : 1;
+        float uv[3] = {0, 0, 0};
+        for (int ui = 0; ui < nu; ui++) {
+            const p_bind_buf *ub = &S.ubo[0][fc->z_slot[ui]];
+            uint64_t uoff = (uint64_t)fc->z_vec[ui] * 16ull + (uint64_t)fc->z_comp[ui] * 4ull;
+            if (!ub->addr || (ub->size && (uoff > ub->size || ub->size - uoff < 4))) return;
+            if (!fdc_cpu_read(ub->addr + uoff, 4, &uv[ui]) || !isfinite(uv[ui])) return;
+        }
+        ubo_z = fc->z_kind == 3 ? fminf(fmaxf(uv[0], uv[1]), uv[2]) : uv[0];
+    }
+
+    // Fetch up to 6 vertices (supporting non-indexed and 8/16/32-bit indexed draws).
+    int64_t vids[6];
+    if (dw) {
+        if (dw->first < 0) return;
+        for (int k = 0; k < count; k++) vids[k] = (int64_t)dw->first + k;
+    } else {
+        size_t isz = di->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE ? 1 : di->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : di->itype == NVN_INDEX_TYPE_UNSIGNED_INT ? 4 : 0;
+        if (!isz || !di->ibuf) return;
+        uint8_t ibytes[24];
+        if (!fdc_cpu_read(di->ibuf, (size_t)count * isz, ibytes)) return;
+        for (int k = 0; k < count; k++) {
+            uint32_t idx = isz == 1 ? ibytes[k] : isz == 2 ? (uint32_t)((uint16_t *)ibytes)[k] : ((uint32_t *)ibytes)[k];
+            if (S.restart.on && idx == S.restart.index) return;
+            vids[k] = (int64_t)idx + (int64_t)di->base_vertex;
+            if (vids[k] < 0) return;
+        }
+    }
+
+    double ndc[6][2];
+    for (int k = 0; k < count; k++) {
+        uint64_t voff = (uint64_t)vids[k] * (uint64_t)strm.stride + (uint64_t)attr.offset;
+        if (vb.size && (voff > vb.size || vb.size - voff < fbytes)) return;
+        uint8_t raw[16]; float vf[4] = {0};
+        if (!fdc_cpu_read(vb.address + voff, fbytes, raw)) return;
+        if (!fdc_decode_vert(attr.fmt, raw, vf, &fbytes)) return;
+        float cx = vf[0] * fc->sx + fc->ox;
+        float cy = vf[1] * fc->sy + fc->oy;
+        float cz = fc->z_kind == 0 ? fc->z_val : fc->z_kind == 1 ? (vf[2] * fc->z_val + fc->z_off) : ubo_z;
+        float cw = fc->w1 ? 1.0f : vf[3];
+        if (!isfinite(cx) || !isfinite(cy) || !isfinite(cz) || !isfinite(cw) || cw <= 0.0f) return;
+        float zn = cz / cw;
+        if (!S.depth_clamp && !(vs->depth_zero ? (zn >= 0.0f && zn <= 1.0f) : (zn >= -1.0f && zn <= 1.0f))) return;
+        ndc[k][0] = (double)cx / (double)cw;
+        ndc[k][1] = (double)cy / (double)cw;
+    }
+
+    // Build 1 or 2 triangles in exact hardware winding order and verify culling + [-1,1]^2 coverage.
+    int nt = (prim == NVN_DRAW_PRIMITIVE_TRIANGLES && count == 3) ? 1 : 2;
+    int ti[2][3];
+    if (prim == NVN_DRAW_PRIMITIVE_TRIANGLES) {
+        ti[0][0] = 0; ti[0][1] = 1; ti[0][2] = 2;
+        ti[1][0] = 3; ti[1][1] = 4; ti[1][2] = 5;
+    } else if (prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP) {
+        ti[0][0] = 0; ti[0][1] = 1; ti[0][2] = 2;
+        ti[1][0] = 2; ti[1][1] = 1; ti[1][2] = 3;
+    } else {   // TRIANGLE_FAN / QUADS
+        ti[0][0] = 0; ti[0][1] = 1; ti[0][2] = 2;
+        ti[1][0] = 0; ti[1][1] = 2; ti[1][2] = 3;
+    }
+    double tris[2][3][2];
+    for (int t = 0; t < nt; t++) {
+        for (int j = 0; j < 3; j++) { tris[t][j][0] = ndc[ti[t][j]][0]; tris[t][j][1] = ndc[ti[t][j]][1]; }
+        double a2 = (tris[t][1][0] - tris[t][0][0]) * (tris[t][2][1] - tris[t][0][1])
+                  - (tris[t][1][1] - tris[t][0][1]) * (tris[t][2][0] - tris[t][0][0]);
+        if (a2 == 0.0 || !fdc_cull_pass(a2 > 0.0 ? 1 : -1, yflip)) return;
+    }
+    int covered = nt == 1 ? fdc_tri_covers_unit(tris[0]) : fdc_quad_covers_unit(tris[0], tris[1]);
+    if (!covered) return;
+    g_fdc_col = cand_c; g_fdc_dep = cand_d; g_fdc_pw = pw; g_fdc_ph = ph;
+}
 static void draw_(const p_draw *dw, const p_draw_idx *di) {
     draw_body(dw, di);
     if (__builtin_expect(g_ks_armed, 0)) ks_finish();
@@ -33705,10 +34371,15 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
     if (R.has_sc && !g_enc && !S.rast_discard) {
-        NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
-        long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
-        if (x1 > (long)tw0) x1 = tw0; if (y1 > (long)th0) y1 = th0;
-        if (x1 <= x0 || y1 <= y0) { PD("Z %llu draw skipped (before the pass begins): empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass + 1, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw0, (unsigned long)th0); return; }
+        if (__builtin_expect(R.sc.w <= 0 || R.sc.h <= 0 || (int64_t)R.sc.x + R.sc.w <= 0 || (int64_t)R.sc.y + R.sc.h <= 0, 0)) {
+            PD("Z %llu draw skipped (before the pass begins): empty scissor (%d,%d %dx%d)", g_stat_pass + 1, R.sc.x, R.sc.y, R.sc.w, R.sc.h); return;
+        }
+        if (__builtin_expect(R.sc.x > 0 || R.sc.y > 0, 0)) {
+            NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
+            if ((long)R.sc.x >= (long)tw0 || (long)R.sc.y >= (long)th0) {
+                PD("Z %llu draw skipped (before the pass begins): empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass + 1, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw0, (unsigned long)th0); return;
+            }
+        }
     }
     if (!g_enc && dual_c0) {
         if (g_nlc && !g_lc_landing) lc_take_rt(0xff);
@@ -33730,7 +34401,9 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     int allow_bias = !g_geo_program && !g_mtk.on && !g_pvm.on && !g_wl.on && !g_sm_pass && !g_sm_plan.on && !g_fsp_plan.on && !S.rast_discard && !S.tf_on;
     uint32_t vbuf_bias = (g_geo_mesh.on || (g_pvm.on && vertex && vertex->pvm_pull)) ? vbuf_prepare_slow(vertex, dw, di, 1, 0) : g_pvm.on ? 0 : vbuf_prepare_draw(vertex, dw, di, allow_bias);
     g_dual_c0 = dual_c0;
+    if (!g_enc && pr && pr->sh[0] && pr->sh[0]->fs_cov.kind) first_draw_dontcare(pr, dw, di, dual_c0);
     __unsafe_unretained id en = g_enc ? (id)g_enc : (id)rp_begin_ex(0);   // unretained: g_enc holds the strong reference for the pass
+    g_fdc_col = g_fdc_dep = 0;
     g_rp_layered = 0; g_dual_c0 = 0; g_sm_plan.on = 0; g_fsp_plan.on = 0;
     if (!en) { PD("Z %llu draw skipped: the render pass did not begin vs=%.16s fs=%.16s", g_stat_pass, pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-"); return; }   // Z lines: why a draw was dropped at these early returns
     if ((g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) && !fb_early_after()) {   // planned a tile read for another pass than the one that opened: its snapshot, then the pass again
@@ -34617,6 +35290,7 @@ static void copy_d24s8_to_buffer(id<MTLTexture> t, const NVNcopyRegion *r, unsig
 }
 
 static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
+    if (g_nlc) { if (lc_sel_on()) lc_land_tex(c->tex); else lc_land(); }
     rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
     g_wr_epoch++; g_mdx_epoch++;
     id<MTLTexture> t = tex_mtl_all(c->tex);
@@ -34630,6 +35304,7 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     size_t row = rs ? (size_t)rs : wb;
     size_t rows = (size_t)((c->r.height + bh - 1) / bh), img = is ? (size_t)is : row * rows;   // per layer: SetCopyImageStride, else tightly packed
     int is3d = c->tex->d.target == 2, nz = c->r.depth ? c->r.depth : 1;
+    if (__builtin_expect(g_nlc != 0, 0) && img * (size_t)nz) lc_land_storage_range(c->src, c->src + img * (size_t)nz);
     void *mb; uint64_t mo;
     if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(31, "texture→buffer copy destination is in no memory pool"); return; }
     if (__builtin_expect(g_nrtmd != 0, 0) && (rtmd_overlaps_alias(c->tex) || rtmd_hits_range(c->src, c->src + img * nz))) rt_mirror_drain();
@@ -34853,6 +35528,7 @@ static int b2tq_find_clean(const p_copy_b2t *c, size_t bytes, __strong id<MTLBuf
 }
 static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     if (!c->tex) return;
+    if (g_nlc) { if (lc_sel_on()) lc_land_tex(c->tex); else lc_land(); }
     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
     if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
@@ -34867,6 +35543,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     size_t row = rs ? (size_t)rs : wb;
     size_t rows = (size_t)((c->r.height + bh - 1) / bh), img = is ? (size_t)is : row * rows;   // per layer: SetCopyImageStride, else tightly packed
     int is3d = c->tex->d.target == 2, nz = c->r.depth ? c->r.depth : 1;
+    if (__builtin_expect(g_nlc != 0, 0) && img * (size_t)nz) lc_land_storage_range(c->src, c->src + img * (size_t)nz);
     PD("C ser=%llu target %d %ux%ux%u format %#x lv%u sl%u region %d,%d,%d %dx%dx%d from %#llx row %zu image %zu", c->tex->serial, c->tex->d.target, c->tex->d.width, c->tex->d.height, c->tex->d.depth,
        c->tex->d.format, level, layer0, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, (unsigned long long)c->src, row, img);
     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_hits_range(c->src, c->src + img * (size_t)nz)) rt_mirror_drain();
@@ -36948,6 +37625,9 @@ static void clear_tex(const p_clear_tex *c) {
     if (c->r.xoffset || c->r.yoffset || (NSUInteger)c->r.width != w || (NSUInteger)c->r.height != h || (c->mask & mtl_pf_chmask(pf)) != mtl_pf_chmask(pf)
         || !(t.usage & MTLTextureUsageRenderTarget)) {
         if (!depth && !stencil) {
+            int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
+            if (!g_enc && pend) { if (g_cb && lc_on()) lc_push(); else rp_flush(); }
+            if (g_nlc && c->tex) lc_land_tex(c->tex);
             if (clear_tex_rect_zero(t, whole, lv, l0, nz, c)) {
                 gsb_store(c->tex, whole, lv, (is3d ? 0 : l0) + (unsigned)c->r.zoffset, (unsigned)nz, &c->r);
                 if (paired) bcp_after_to(c->tex, &pair, lv, l0 + (unsigned)c->r.zoffset, &c->r);
@@ -36968,9 +37648,47 @@ static void clear_tex(const p_clear_tex *c) {
                  (unsigned long)w, (unsigned long)h, c->mask, !!(t.usage & MTLTextureUsageRenderTarget), c->tex->d.format, c->tex->d.flags);
         return;
     }
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     MTLTextureType tt = t.textureType;
     NSUInteger total_slices = is3d ? mip_extent(t.depth, lv) : t.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
+    // Defer single-slice whole-level render-target clears into g_lc so a subsequent render pass on the same subresource folds
+    // the clear into MTLLoadActionClear instead of opening a standalone draws=0 clear pass + subsequent load.
+    if (lc_sel_on() && g_cb && !paired && !is3d && nz == 1 && !bcrt_is(t)
+        && !nvn_fmt_bc(c->tex->d.format) && !tex_from_storage(c->tex) && !gsb_target(c->tex)
+        && !(c->tex->pool && nvn_sparse_pool(c->tex->pool))
+        && !(c->has_view && c->view.set_format && (depth || stencil))) {
+        int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
+        if (g_enc) rp_end();
+        else if (pend) lc_push();
+        lc_group ng = {0};
+        view_t v = c->has_view ? c->view : (view_t){0};
+        int has_v = c->has_view != 0;
+        if (total_slices > 1 || l0 || c->r.zoffset || (has_v && v.set_layers)) {
+            v.set_layers = 1; v.min_layer = l0 + (unsigned)c->r.zoffset; v.nlayers = 1; has_v = 1;
+        }
+        ng.bar = g_fb_bar;
+        if (depth || stencil) {
+            ng.dtex = *c->tex; ng.rt.depth = &ng.dtex;
+            ng.rt.has_dview = (uint8_t)has_v; ng.rt.dview = v;
+            if (depth) {
+                ng.clear_d = 1; ng.cd = c->c.f[0];
+                if (stencil) { ng.clear_s = 1; ng.cs = c->c.u[1]; }
+            } else {
+                ng.clear_s = 1; ng.cs = c->c.u[0];
+            }
+        } else {
+            ng.ctex[0] = *c->tex; ng.rt.n = 1; ng.rt.color[0] = &ng.ctex[0];
+            ng.rt.has_cview[0] = (uint8_t)has_v; ng.rt.cview[0] = v;
+            ng.clear_c[0] = 1; ng.clear_c_bar[0] = g_fb_bar + 1;
+            ng.cc[0] = c->is_uint ? MTLClearColorMake(c->c.u[0], c->c.u[1], c->c.u[2], c->c.u[3])
+                                  : MTLClearColorMake(c->c.f[0], c->c.f[1], c->c.f[2], c->c.f[3]);
+        }
+        lc_enqueue(&ng);
+        return;
+    }
+    { int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
+      if (!g_enc && pend) { if (g_cb && lc_on()) lc_push(); else rp_flush(); }
+      if (g_nlc && c->tex) lc_land_tex(c->tex); }
+    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     int layered = nz > 1 && c->r.zoffset >= 0
         && (is3d || tt == MTLTextureType2DArray || tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray || tt == MTLTextureType2DMultisampleArray)
         && (is3d ? 0 : (NSUInteger)l0) + (NSUInteger)c->r.zoffset + (NSUInteger)nz <= total_slices;
@@ -37042,6 +37760,9 @@ static const uint8_t *clear_tex_batch(const uint8_t *p) {
         next += h.size;
     }
     if (n < 2) return p;
+    { int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
+      if (!g_enc && pend) { if (g_cb && lc_on()) lc_push(); else rp_flush(); }
+      if (g_nlc) for (int i = 0; i < n; i++) lc_land_tex(clears[i]->tex); }
     rp_end();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
@@ -37290,7 +38011,7 @@ static void clear_tex_tri(id<MTLTexture> t, unsigned lv, unsigned l0, const p_cl
 }
 static void clr_note(int slot, int depth, int stencil) {   // as udc_note_draw for a draw: the attachment was written (unwritten-attachment store)
     for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i];
-        if ((t->depth == 0 && slot >= 0 && t->idx == slot) || (t->depth == 1 && depth) || (t->depth == 2 && stencil)) { t->wrote = t->rast = 1; t->wwhy = 2; } }
+        if ((t->depth == 0 && slot >= 0 && t->idx == slot) || (t->depth == 1 && depth) || (t->depth == 2 && stencil)) { t->wrote = t->rast = 1; t->wwhy = 2; t->discarded = 0; } }
 }
 static uint64_t g_clr_tri[2];   // clears drawn as a triangle: colour, depth / stencil
 static void clear_color_tri(const p_clear_color *c) {
@@ -37880,7 +38601,8 @@ void mtl_exec(const uint8_t *p) {
                               td_note_layer(tex_mtl_replay(r->color[k]), r->color[k]->serial, r->cview[k].set_levels ? r->cview[k].base_level : 0, (NSUInteger)sl); }
                         PD("M %llu slice-merged pass goes on in layer %d", g_stat_pass, sl); break; } }
                 if (pend && !g_enc && g_cb && lc_on()) lc_push(); else rp_flush();   // clears with no draw wait for the next pass that attaches their targets (lc_push)
-                g_fb_tiled_bar = 0; sub_cut(); R.rt = *r; R.has_rt = 1; R.dup_prefer = 0; break;
+                g_fb_tiled_bar = 0; sub_cut(); R.rt = *r; R.has_rt = 1; R.dup_prefer = 0;
+                memset(R.discard_c, 0, sizeof R.discard_c); R.discard_d = R.discard_s = 0; break;
             }
             case OP_CLEAR_COLOR: {
                 const p_clear_color *c = a;
@@ -37897,7 +38619,7 @@ void mtl_exec(const uint8_t *p) {
                         (unsigned long long)R.rt.color[c->index]->serial, R.rt.color[c->index]->d.width, R.rt.color[c->index]->d.height, g_enc != nil, c->mask, R.sc.x, R.sc.y, R.sc.w, R.sc.h, c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3]);
                     clear_color_tri(c); break; }
                 fb_snap_invalidate(R.rt.color[c->index]->serial);
-                R.clear_c[c->index] = 1; R.clear_c_bar[c->index] = g_fb_bar + 1; R.cc[c->index] = MTLClearColorMake(c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3]);
+                R.clear_c[c->index] = 1; R.clear_c_bar[c->index] = g_fb_bar + 1; R.cc[c->index] = MTLClearColorMake(c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3]); R.discard_c[c->index] = 0;
                 PD("c %llu color clear recorded slot%d ser=%llu mask=%#x scissor=%d:%d,%d,%d,%d", g_stat_pass, c->index, (unsigned long long)R.rt.color[c->index]->serial, c->mask, R.has_sc, R.sc.x, R.sc.y, R.sc.w, R.sc.h);
                 break;
             }
@@ -37923,9 +38645,34 @@ void mtl_exec(const uint8_t *p) {
                     rp_end();
                 }
                 if (R.rt.depth && (c->depth_mask || c->stencil_mask)) fb_snap_invalidate(R.rt.depth->serial);
-                if (c->depth_mask) { R.clear_d = 1; R.cd = c->depth; }
-                if (c->stencil_mask) { R.clear_s = 1; R.cs = (uint32_t)c->stencil; }
+                if (c->depth_mask) { R.clear_d = 1; R.cd = c->depth; R.discard_d = 0; }
+                if (c->stencil_mask) { R.clear_s = 1; R.cs = (uint32_t)c->stencil; R.discard_s = 0; }
                 PD("c %llu depth-stencil clear recorded ser=%llu depth=%g depth_mask=%d stencil=%d stencil_mask=%#x", g_stat_pass, R.rt.depth ? (unsigned long long)R.rt.depth->serial : 0ull, c->depth, c->depth_mask, c->stencil, c->stencil_mask);
+                break;
+            }
+            case OP_DISCARD_COLOR: {
+                const p_discard_color *c = a;
+                if (!discard_on() || c->index < 0 || c->index >= R.rt.n || !R.rt.color[c->index]) break;
+                g_discard_ops++;
+                if (g_enc) {
+                    if (!g_sm_pass && !g_fsp_pass && !(g_enc_dual_c0 && c->index >= 1))
+                        for (int k = 0; k < g_nsd; k++) if (g_sd[k].depth == 0 && g_sd[k].idx == c->index) { g_sd[k].discarded = 1; g_sd_pend |= (1u << c->index) | (1u << 10); }
+                } else {
+                    if (g_nlc) lc_land_tex(R.rt.color[c->index]);
+                    R.clear_c[c->index] = 0; R.clear_c_bar[c->index] = 0; R.discard_c[c->index] = 1;
+                }
+                break;
+            }
+            case OP_DISCARD_DS: {
+                if (!discard_on() || !R.rt.depth) break;
+                g_discard_ops++;
+                if (g_enc) {
+                    if (!g_sm_pass && !g_fsp_pass)
+                        for (int k = 0; k < g_nsd; k++) if (g_sd[k].depth == 1 || g_sd[k].depth == 2) { g_sd[k].discarded = 1; g_sd_pend |= (1u << 8) | (1u << 9) | (1u << 10); }
+                } else {
+                    if (g_nlc) lc_land_tex(R.rt.depth);
+                    R.clear_d = 0; R.clear_s = 0; R.discard_d = 1; R.discard_s = 1;
+                }
                 break;
             }
             case OP_MULTI_DRAW:

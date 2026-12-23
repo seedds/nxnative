@@ -291,9 +291,8 @@ static void alias_put(const alias_key *k, id o, uint64_t frame, uint64_t seen) {
 }
 id own_alias_get_locked(const alias_key *k) { return hm_get_id(&g_alias, k); }
 id own_alias_peek(const alias_key *k) { os_unfair_lock_lock(&g_smu); id o = hm_get_id(&g_alias, k); os_unfair_lock_unlock(&g_smu); return o; }
-int own_alias_has_any(const alias_key *k, const uint8_t *twins) {
+int own_alias_has_any_locked(const alias_key *k, const uint8_t *twins) {
     if (!k || !k->pool) return 0;
-    os_unfair_lock_lock(&g_smu);
     int ok = nvn_hm_get(&g_alias, k) != NULL;
     if (!ok && twins) {
         alias_key tk; memcpy(&tk, k, sizeof tk);
@@ -302,16 +301,21 @@ int own_alias_has_any(const alias_key *k, const uint8_t *twins) {
             ok = nvn_hm_get(&g_alias, &tk) != NULL;
         }
     }
+    return ok;
+}
+int own_alias_has_any(const alias_key *k, const uint8_t *twins) {
+    if (!k || !k->pool) return 0;
+    os_unfair_lock_lock(&g_smu);
+    int ok = own_alias_has_any_locked(k, twins);
     os_unfair_lock_unlock(&g_smu);
     return ok;
 }
-int own_alias_overlaps(const alias_key *nk) {
+int own_alias_overlaps_locked(const alias_key *nk) {
     if (!nk || !nk->pool || nk->off < 0) return 0;
     nvn_texlayout L; nvn_tex_layout(&nk->d, &L);
     if (!L.size) return 0;
     int64_t lo = nk->off, hi = nk->off + (int64_t)L.size;
     if (hi <= lo) return 0;
-    os_unfair_lock_lock(&g_smu);
     int hit = 0;
     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !hit; c++) {
         uint64_t ck[2] = {nk->pool, (uint64_t)c};
@@ -324,6 +328,12 @@ int own_alias_overlaps(const alias_key *nk) {
             if (nvn_hm_get(&g_alias, k)) { hit = 1; break; }
         }
     }
+    return hit;
+}
+int own_alias_overlaps(const alias_key *nk) {
+    if (!nk || !nk->pool || nk->off < 0) return 0;
+    os_unfair_lock_lock(&g_smu);
+    int hit = own_alias_overlaps_locked(nk);
     os_unfair_lock_unlock(&g_smu);
     return hit;
 }
@@ -552,10 +562,14 @@ const void *own_resolve_ref(uint64_t k) {
     if (!o) { tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) o = pin->object; }
     os_unfair_lock_unlock(&g_smu); return o;
 }
-const void *own_peek_ref(uint64_t k) {
-    os_unfair_lock_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k);
+const void *own_peek_ref_locked(uint64_t k) {
+    const void *o = nvn_hm_get(&g_by_serial, &k);
     if (!o && g_ghost.n) o = nvn_hm_get(&g_ghost, &k);
     if (!o) { tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) o = pin->object; }
+    return o;
+}
+const void *own_peek_ref(uint64_t k) {
+    os_unfair_lock_lock(&g_smu); const void *o = own_peek_ref_locked(k);
     os_unfair_lock_unlock(&g_smu); return o;
 }
 static void tex_put_locked(uint64_t k, id o) {   // serials from 2^62 up are external textures (mtl_ext_tex), never initialized by the game

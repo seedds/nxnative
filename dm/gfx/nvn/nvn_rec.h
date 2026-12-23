@@ -90,7 +90,7 @@ enum {
     RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
     RO_R_DRAW, RO_R_DRAW_INST, RO_R_DRAW_IND, RO_R_DRAW_IDX, RO_R_DRAW_IDX_IND, RO_R_MESH, RO_R_MESH_IND, RO_R_STORE_C, RO_R_STORE_D, RO_R_STORE_S,
     RO_C_TABLE, RO_C_PSO, RO_C_DISPATCH, RO_C_DISPATCH_IND, RO_C_COPY_BB, RO_C_COPY_BT, RO_C_COPY_BT_OPT, RO_C_COPY_TB, RO_C_COPY_TB_OPT, RO_C_COPY_TT, RO_C_FILL, RO_C_TGMEM,
-    RO_T_ADDR, RO_T_ADDR_STRIDE, RO_T_TEX, RO_T_SAMP, RO_T_RESOURCE,
+    RO_T_ADDR, RO_T_ADDR_STRIDE, RO_T_ADDR_STRIDE_N, RO_T_TEX, RO_T_SAMP, RO_T_RESOURCE,
     RO_C_AS_BUILD, RO_C_AS_REFIT, RO_C_AS_COPY, RO_C_AS_SIZE,
     RO_LABEL, RO_R_TS, RO_C_TS,   // diagnostics: DM_NVN_ENC_LABEL, DM_NVN_GPUPROF
     RO_NOTE,   // a[0] an _Atomic uint64_t, a[1] a value: the encode thread has made every call before this one (rec_note_wait)
@@ -353,6 +353,14 @@ static void rec_exec(const rec_t *r) {
     case RO_C_AS_SIZE: [(id<MTL4ComputeCommandEncoder>)e writeCompactedAccelerationStructureSize:rec_id(a[0]) toBuffer:(MTL4BufferRange){a[1],a[2]}]; break;
     case RO_T_ADDR: [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] atIndex:a[2]]; break;
     case RO_T_ADDR_STRIDE: [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] attributeStride:a[2] atIndex:a[3]]; break;
+    case RO_T_ADDR_STRIDE_N: {
+        __unsafe_unretained id<MTL4ArgumentTable> tbl = rec_id(a[0]);
+        uint32_t cnt = (uint32_t)a[1];
+        for (uint32_t j = 0; j < cnt; j++) {
+            uint64_t ss = a[3u + 2u * j];
+            [tbl setAddress:a[2u + 2u * j] attributeStride:(uint32_t)ss atIndex:(NSUInteger)(ss >> 32)];
+        }
+        break; }
     case RO_T_TEX: [(id<MTL4ArgumentTable>)rec_id(a[0]) setTexture:(MTLResourceID){a[1]} atIndex:a[2]]; break;
     case RO_T_SAMP: [(id<MTL4ArgumentTable>)rec_id(a[0]) setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]]; break;
     case RO_T_RESOURCE: [(id<MTL4ArgumentTable>)rec_id(a[0]) setResource:(MTLResourceID){a[1]} atBufferIndex:a[2]]; break;
@@ -483,6 +491,17 @@ static __attribute__((noreturn)) void rec_missing(id o, SEL s) { MDIE("deferred 
 @interface DmRecTable : NSObject { @public id real; } @end
 static inline void rec_table_op(uint32_t op, __unsafe_unretained id t, uint64_t v, NSUInteger i) { rec_t *r = rec_put(op, 0); r->a[0] = (uint64_t)(uintptr_t)(__bridge void *)((DmRecTable *)t)->real; r->a[1] = v; r->a[2] = i; }
 static inline void rec_table_addr_stride(__unsafe_unretained id t, uint64_t gpu, NSUInteger stride, NSUInteger i) { rec_t *r = rec_put(RO_T_ADDR_STRIDE, 0); r->a[0] = (uint64_t)(uintptr_t)(__bridge void *)((DmRecTable *)t)->real; r->a[1] = gpu; r->a[2] = stride; r->a[3] = i; }
+static inline void rec_table_addr_stride_n(__unsafe_unretained id t, const uint64_t *gpus, const uint64_t *ss, uint32_t n) {
+    uint64_t real = (uint64_t)(uintptr_t)(__bridge void *)((DmRecTable *)t)->real;
+    for (uint32_t off = 0; off < n; ) {
+        uint32_t chunk = n - off;
+        if (chunk > 6u) chunk = 6u;   // a[0]=real, a[1]=chunk, a[2..13]=6 pairs inside rec_t.a[15]
+        rec_t *r = rec_put(RO_T_ADDR_STRIDE_N, 0);
+        r->a[0] = real; r->a[1] = chunk;
+        for (uint32_t j = 0; j < chunk; j++) { r->a[2u + 2u * j] = gpus[off + j]; r->a[3u + 2u * j] = ss[off + j]; }
+        off += chunk;
+    }
+}
 @implementation DmRecTable
 - (void)setAddress:(uint64_t)gpu atIndex:(NSUInteger)i { rec_table_op(RO_T_ADDR, self, gpu, i); }
 - (void)setAddress:(uint64_t)gpu attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i { rec_table_addr_stride(self, gpu, stride, i); }

@@ -20,6 +20,7 @@ typedef struct nq_node {
     mtl_b2tq *b2tq;   // NQ_COMMANDS: submit-time buffer-to-texture upload snapshots in pooled GPU buffers (mtl_b2tq_take)
     mtl_sbq *sbq;     // NQ_COMMANDS: submit-time read-only compute storage snapshots in pooled GPU buffers (mtl_sbq_take)
     uint64_t submit_rg;   // NQ_COMMANDS: g_reg_gen at publish time so replay does not re-fork pool tables for future frames' concurrent registrations
+    size_t vis_last_off;  // NQ_COMMANDS: offset in bytes of last SAMPLES_PASSED reset/report for O(1) visibility pre-linking (SIZE_MAX when none)
     nq_receipt *wreceipt;   // NQ_COMMANDS with tracked GPU writes: published with this node's own fence when it is committed (nvn_queue_wait_range)
 } nq_node;
 // Compute program and storage bindings tracked per queue at submit for mtl_sbq_take and pending GPU write ranges.
@@ -493,6 +494,7 @@ static void nq_start(void) { pthread_t t; if(pthread_create(&t,NULL,nq_worker,NU
 static nq_node *nq_append(nq_job *j,unsigned kind) {
     nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed");
     n->kind=kind;
+    n->vis_last_off=SIZE_MAX;
     if(kind==NQ_COMMANDS) nq_buf_take(n);
     if(j->staged_last) j->staged_last->next=n; else j->staged_first=n;
     j->staged_last=n;
@@ -574,8 +576,21 @@ static const uint64_t NQ_WRITE_MASK =
     (1ull << OP_COPY_B2B) | (1ull << OP_CLEAR_BUF) | (1ull << OP_UPDATE_UB) |
     (1ull << OP_REPORT_COUNTER) | (1ull << OP_TF_BIND) |
     (1ull << OP_BIND_SSBO) | (1ull << OP_DISPATCH);
+static const uint64_t NQ_VIS_MASK = (1ull << OP_RESET_COUNTER) | (1ull << OP_REPORT_COUNTER);
 static inline int nq_is_write_op(uint32_t op) {
     return op < 64 ? (int)((NQ_WRITE_MASK >> op) & 1u) : (op == OP_REPORT_VALUE);
+}
+// Pre-link consecutive NVN_COUNTER_TYPE_SAMPLES_PASSED reset/report ops inside one flattened NQ_COMMANDS buffer using bits 62..63 of
+// the flattened copy's uint64_t type field: 1 = next in this node is RESET (g_vis_need = 0), 2 = next is REPORT (g_vis_need = 1),
+// 0 = last in node / unlinked (replay falls back to vis_need_scan across g_rest).
+static inline void nq_vis_link(nq_node *n, uint32_t op, size_t off) {
+    if (n->vis_last_off != SIZE_MAX) {
+        uint64_t prev_t;
+        memcpy(&prev_t, n->bytes + n->vis_last_off + 8, 8);
+        prev_t = (prev_t & ~(3ull << 62)) | ((uint64_t)(op == OP_REPORT_COUNTER ? 2u : 1u) << 62);
+        memcpy(n->bytes + n->vis_last_off + 8, &prev_t, 8);
+    }
+    n->vis_last_off = off;
 }
 // A write belongs to the node (Metal command buffer) that performs it, not to the whole submission: a reader waits for that node's commit and
 // its fence, not for the job's last node. Donkey Kong Bananza reads back a buffer its GPU wrote every frame (readSelectedCells, #4049): with
@@ -759,20 +774,38 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
             if(nq_is_plain_op(h.op)) {
                 if(!cur) cur = nq_append(j, NQ_COMMANDS);
                 const uint8_t *run = p;
+                size_t run_base = cur->length;
                 const int snap = ubq && !j->waits;
-                nq_note_op(cur, p, h);
-                if(snap && (h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_UBO)) nq_ubq_rec(cur, p, h);
-                else if((track_w || sbq) && nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq, track_w);
-                p += h.size;
-                have = nvn_piece_record(list,v,p,pe,&h);
-                while(have && nq_is_plain_op(h.op)) {
+                const uint64_t watch_mask = (snap ? ((1ull << OP_BIND_UBO_SMALL) | (1ull << OP_BIND_UBO)) : 0ull)
+                                          | ((track_w || sbq) ? NQ_WRITE_MASK : 0ull) | NQ_VIS_MASK;
+                struct { size_t off; uint32_t op; } vis_rec[64];
+                unsigned nvis = 0;
+                do {
                     nq_note_op(cur, p, h);
-                    if(snap && (h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_UBO)) nq_ubq_rec(cur, p, h);
-                    else if((track_w || sbq) && nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq, track_w);
+                    if(__builtin_expect(h.op < 64 ? ((watch_mask >> h.op) & 1u) : (track_w && h.op == OP_REPORT_VALUE), 0)) {
+                        if(snap && (h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_UBO)) nq_ubq_rec(cur, p, h);
+                        else {
+                            if((track_w || sbq) && nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq, track_w);
+                            if((h.op == OP_RESET_COUNTER || h.op == OP_REPORT_COUNTER) && h.size >= 16) {
+                                uint64_t ctype; memcpy(&ctype, p + 8, 8);
+                                if((ctype & ~(3ull << 62)) == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
+                                    if(nvis == 64) {
+                                        nq_bytes(cur, run, (size_t)(p - run));
+                                        for(unsigned vi = 0; vi < nvis; vi++) nq_vis_link(cur, vis_rec[vi].op, vis_rec[vi].off);
+                                        nvis = 0; run = p; run_base = cur->length;
+                                    }
+                                    vis_rec[nvis].off = run_base + (size_t)(p - run);
+                                    vis_rec[nvis].op = h.op;
+                                    nvis++;
+                                }
+                            }
+                        }
+                    }
                     p += h.size;
                     have = nvn_piece_record(list,v,p,pe,&h);
-                }
+                } while(have && nq_is_plain_op(h.op));
                 nq_bytes(cur, run, (size_t)(p - run));
+                for(unsigned vi = 0; vi < nvis; vi++) nq_vis_link(cur, vis_rec[vi].op, vis_rec[vi].off);
             } else if(rec_compact(h.op)) {
                 if(!cur) cur = nq_append(j, NQ_COMMANDS);
                 const int snap = ubq && !j->waits;

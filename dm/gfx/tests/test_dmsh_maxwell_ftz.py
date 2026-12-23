@@ -29,6 +29,7 @@ def fsetp(a, b, ftz=True, cmp_op=NEU): return op(0x5bb, 52, a=a, b=b) | cmp_op <
 def fset(rd, a, b, ftz=True, cmp_op=NEU): return op(0x58, 56, rd=rd, a=a, b=b) | int(ftz) << 55 | 1 << 52 | cmp_op << 48 | PT << 39   # FSET.BF.<cmp>.AND rd, a, b, PT
 def fcmp(rd, a, b, c, ftz=True): return op(0x5ba, 52, rd=rd, a=a, b=b) | NEU << 48 | int(ftz) << 47 | c << 39           # FCMP.NEU rd, a, b, c
 def sel(rd, a, b): return op(0x5ca, 52, rd=rd, a=a, b=b)                                                                 # SEL rd, a, b, P0: keeps the predicate
+def i2f_s32(rd, b): return op(0x5cb8, 48, rd=rd, b=b) | 2 << 8 | 2 << 10 | 1 << 13                                       # I2F.F32.S32 rd, b
 def sts(rd, offset): return op(0xef58, 48, rd=rd, a=RZ) | 4 << 48 | offset << 20                                         # STS.B32 [RZ + offset], rd: keeps the result
 
 
@@ -109,6 +110,16 @@ class MaxwellCompareFtz(unittest.TestCase):
         self.assertNotIn(FLUSH, msl)
         self.assertIn('isnan(', msl)
         self.assertNotIn('==', msl)
+
+    def test_ftz_cse_deduplicates_same_operand_across_comparisons(self):
+        # Two FSET.FTZ comparing R1 against R2 and R1 against R3: R1 is flushed once (CSE), R2 and R3 once each -> 3 flushes instead of 4.
+        msl = self.msl(fset(4, 1, 2, ftz=True), fset(5, 1, 3, ftz=True), sts(4, 16), mov_r(3, 5))
+        self.assertEqual(msl.count(FLUSH), 3, msl)
+
+    def test_provably_non_subnormal_i2f_skips_ftz(self):
+        # I2F.F32.S32 produces 0 or |n| >= 1.0 (never a subnormal) -> comparing it against 0.0 skips FTZ completely.
+        msl = self.msl(i2f_s32(4, 1), fsetp(4, RZ, ftz=True), sel(3, 1, 2))
+        self.assertNotIn(FLUSH, msl)
 
     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') and sys.platform == 'darwin' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1 on Mac')
     def test_self_compare_gpu_relaxed(self):

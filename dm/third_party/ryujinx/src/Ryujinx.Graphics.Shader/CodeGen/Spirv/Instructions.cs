@@ -338,6 +338,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 AstOperand local = (AstOperand)operand;
                 Debug.Assert(local.Type == OperandType.LocalVariable);
                 args[i] = context.GetLocalPointer(local);
+                context.InvalidateLocalTexCoordState(local);
             }
 
             AggregateType retType = function.ReturnType;
@@ -1383,6 +1384,124 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return new OperationResult(AggregateType.FP32, result);
         }
 
+        private static bool IsFiniteNonNanConstAst(IAstNode node, out float value)
+        {
+            if (node is AstOperand op && op.Type == OperandType.Constant)
+            {
+                value = BitConverter.Int32BitsToSingle(op.Value);
+                return float.IsFinite(value);
+            }
+
+            value = 0f;
+            return false;
+        }
+
+        public static bool IsProvablyNonNanAst(CodeGenContext context, IAstNode node, int depth = 0)
+        {
+            if (node == null || depth > 8)
+            {
+                return false;
+            }
+
+            if (node is AstOperand op)
+            {
+                if (op.Type == OperandType.Constant)
+                {
+                    return !float.IsNaN(BitConverter.Int32BitsToSingle(op.Value));
+                }
+
+                if (op.Type == OperandType.LocalVariable && op.VarType == AggregateType.FP32)
+                {
+                    return context.IsNonNanLocal(op);
+                }
+
+                return false;
+            }
+
+            if (node is AstOperation astOp)
+            {
+                switch (astOp.Inst)
+                {
+                    case Instruction.ConvertS32ToFP32:
+                    case Instruction.ConvertU32ToFP32:
+                        return true;
+
+                    case Instruction.FP32 | Instruction.Clamp:
+                        if (IsFiniteNonNanConstAst(astOp.GetSource(1), out float lo) &&
+                            IsFiniteNonNanConstAst(astOp.GetSource(2), out float hi) &&
+                            lo <= hi)
+                        {
+                            return true;
+                        }
+                        return IsProvablyNonNanAst(context, astOp.GetSource(0), depth + 1) &&
+                               IsProvablyNonNanAst(context, astOp.GetSource(1), depth + 1) &&
+                               IsProvablyNonNanAst(context, astOp.GetSource(2), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Floor:
+                    case Instruction.FP32 | Instruction.Ceiling:
+                    case Instruction.FP32 | Instruction.Truncate:
+                    case Instruction.FP32 | Instruction.Round:
+                    case Instruction.FP32 | Instruction.Absolute:
+                    case Instruction.FP32 | Instruction.Negate:
+                        return IsProvablyNonNanAst(context, astOp.GetSource(0), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Minimum:
+                    case Instruction.FP32 | Instruction.Maximum:
+                        return IsProvablyNonNanAst(context, astOp.GetSource(0), depth + 1) &&
+                               IsProvablyNonNanAst(context, astOp.GetSource(1), depth + 1);
+
+                    case Instruction.ConditionalSelect:
+                        return IsProvablyNonNanAst(context, astOp.GetSource(1), depth + 1) &&
+                               IsProvablyNonNanAst(context, astOp.GetSource(2), depth + 1);
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryMakeTexCoordKey(AstTextureOperation texOp, int coordStart, int pCount, bool isArray, out (int, object, object, object, object) key)
+        {
+            key = default;
+            if (pCount < 1 || pCount > 4)
+            {
+                return false;
+            }
+
+            object k0 = null, k1 = null, k2 = null, k3 = null;
+            for (int i = 0; i < pCount; i++)
+            {
+                if (texOp.GetSource(coordStart + i) is not AstOperand op)
+                {
+                    return false;
+                }
+
+                object elem;
+                if (op.Type == OperandType.LocalVariable)
+                {
+                    elem = op;
+                }
+                else if (op.Type == OperandType.Constant)
+                {
+                    elem = op.Value;
+                }
+                else
+                {
+                    return false;
+                }
+
+                switch (i)
+                {
+                    case 0: k0 = elem; break;
+                    case 1: k1 = elem; break;
+                    case 2: k2 = elem; break;
+                    case 3: k3 = elem; break;
+                }
+            }
+
+            key = (isArray ? (pCount | 0x10) : pCount, k0, k1, k2, k3);
+            return true;
+        }
+
         private static OperationResult GenerateTextureSample(CodeGenContext context, AstOperation operation)
         {
             AstTextureOperation texOp = (AstTextureOperation)operation;
@@ -1454,44 +1573,122 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 }
             }
 
-            SpvInstruction pCoords = AssemblePVector(pCount);
-
-            if (intCoords && texOp.Type == SamplerType.TextureBuffer)
-            {
-                pCoords = BiasBufferImageCoordinate(context, texOp, pCoords);   // nxnative: a buffer texture (see BiasBufferImageCoordinate)
-            }
-
-            if (intCoords && texOp.Flags.HasFlag(TextureFlags.RowWrap))
-            {
-                SpvInstruction u32 = context.TypeU32();
-                SpvInstruction x = context.CompositeExtract(context.TypeS32(), pCoords, 0);
-                SpvInstruction linear = context.Bitcast(u32, x);
-                SpvInstruction moved = context.Bitcast(u32, BiasBufferImageCoordinate(context, texOp, x));
-                if (BufferBias(context, texOp, true) is SpvInstruction width)
-                {
-                    SpvInstruction valid = context.LogicalOr(context.TypeBool(), context.IEqual(context.TypeBool(), width, context.Constant(u32, 0)), context.ULessThan(context.TypeBool(), linear, width));
-                    moved = context.Select(u32, valid, moved, context.Constant(u32, uint.MaxValue));
-                }
-                pCoords = context.CompositeConstruct(context.TypeVector(context.TypeS32(), 2),
-                    context.Bitcast(context.TypeS32(), context.BitwiseAnd(u32, moved, context.Constant(u32, 0x3fff))),
-                    context.Bitcast(context.TypeS32(), context.ShiftRightLogical(u32, moved, context.Constant(u32, 14))));
-            }
-
+            SpvInstruction pCoords;
             if (!intCoords)
             {
-                SpvInstruction nfFp32 = context.TypeFP32();
-                SpvInstruction nfType = pCount > 1 ? context.TypeVector(nfFp32, pCount) : nfFp32;
-                SpvInstruction nfZero = context.Constant(nfFp32, 0f);
-
-                if (pCount > 1)
+                int coordStart = srcIndex;
+                bool allNonNan = true;
+                for (int i = 0; i < pCount; i++)
                 {
-                    SpvInstruction[] nfElems = new SpvInstruction[pCount];
-                    for (int nfI = 0; nfI < pCount; nfI++) { nfElems[nfI] = nfZero; }
-                    nfZero = context.ConstantComposite(nfType, nfElems);
+                    if (i != arrayIndexElem && !IsProvablyNonNanAst(context, texOp.GetSource(coordStart + i)))
+                    {
+                        allNonNan = false;
+                        break;
+                    }
                 }
 
-                SpvInstruction nfBool = pCount > 1 ? context.TypeVector(context.TypeBool(), pCount) : context.TypeBool();
-                pCoords = context.Select(nfType, context.IsNan(nfBool, pCoords), nfZero, pCoords);
+                // Keep plain 2D fragment sample coordinates inline as select(_N, float2(0.0), isnan(_N)) for dmsh_fetch.py / dmsh_rewrite.border_emu.
+                bool isPlainFrag2D = context.Definitions.Stage == ShaderStage.Fragment &&
+                                     !isGather && !isShadow && !isArray && !hasLodLevel &&
+                                     !hasDerivatives && !hasLodBias && !hasOffset && !hasOffsets &&
+                                     coordsCount == 2;
+                (int, object, object, object, object) coordKey = default;
+                bool canDedup = !allNonNan && !isPlainFrag2D && TryMakeTexCoordKey(texOp, coordStart, pCount, isArray, out coordKey);
+
+                if (canDedup && context.TryGetSanitizedTexCoords(coordKey, out SpvInstruction cachedCoords))
+                {
+                    srcIndex += pCount;
+                    pCoords = cachedCoords;
+                }
+                else
+                {
+                    int epochBefore = context.SpvBlockEpoch;
+                    if (!allNonNan && isArray && coordsCount >= 1)
+                    {
+                        // Array layer is ConvertSToF(S32) and can never be NaN: sanitize only the float coordinates,
+                        // leaving the layer component free of redundant isnan/select/rint overhead.
+                        SpvInstruction[] elems = new SpvInstruction[pCount];
+                        SpvInstruction[] coordElems = new SpvInstruction[coordsCount];
+                        for (int index = 0; index < coordsCount; index++)
+                        {
+                            coordElems[index] = Src(AggregateType.FP32);
+                        }
+                        SpvInstruction layerF = context.ConvertSToF(context.TypeFP32(), Src(AggregateType.S32));
+                        SpvInstruction nfFp32 = context.TypeFP32();
+                        SpvInstruction nfType = coordsCount > 1 ? context.TypeVector(nfFp32, coordsCount) : nfFp32;
+                        SpvInstruction rawCoord = coordsCount > 1 ? context.CompositeConstruct(nfType, coordElems) : coordElems[0];
+                        SpvInstruction nfZero = context.Constant(nfFp32, 0f);
+                        if (coordsCount > 1)
+                        {
+                            SpvInstruction[] nfElems = new SpvInstruction[coordsCount];
+                            for (int nfI = 0; nfI < coordsCount; nfI++) { nfElems[nfI] = nfZero; }
+                            nfZero = context.ConstantComposite(nfType, nfElems);
+                        }
+                        SpvInstruction nfBool = coordsCount > 1 ? context.TypeVector(context.TypeBool(), coordsCount) : context.TypeBool();
+                        SpvInstruction cleanCoord = context.Select(nfType, context.IsNan(nfBool, rawCoord), nfZero, rawCoord);
+                        for (int index = 0; index < coordsCount; index++)
+                        {
+                            elems[index] = coordsCount > 1 ? context.CompositeExtract(nfFp32, cleanCoord, index) : cleanCoord;
+                        }
+                        elems[coordsCount] = layerF;
+                        pCoords = context.CompositeConstruct(context.TypeVector(nfFp32, pCount), elems);
+                        if (canDedup && context.SpvBlockEpoch == epochBefore)
+                        {
+                            context.SetSanitizedTexCoords(coordKey, pCoords);
+                        }
+                    }
+                    else
+                    {
+                        pCoords = AssemblePVector(pCount);
+
+                        if (!allNonNan)
+                        {
+                            SpvInstruction nfFp32 = context.TypeFP32();
+                            SpvInstruction nfType = pCount > 1 ? context.TypeVector(nfFp32, pCount) : nfFp32;
+                            SpvInstruction nfZero = context.Constant(nfFp32, 0f);
+
+                            if (pCount > 1)
+                            {
+                                SpvInstruction[] nfElems = new SpvInstruction[pCount];
+                                for (int nfI = 0; nfI < pCount; nfI++) { nfElems[nfI] = nfZero; }
+                                nfZero = context.ConstantComposite(nfType, nfElems);
+                            }
+
+                            SpvInstruction nfBool = pCount > 1 ? context.TypeVector(context.TypeBool(), pCount) : context.TypeBool();
+                            pCoords = context.Select(nfType, context.IsNan(nfBool, pCoords), nfZero, pCoords);
+
+                            if (canDedup && context.SpvBlockEpoch == epochBefore)
+                            {
+                                context.SetSanitizedTexCoords(coordKey, pCoords);
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                pCoords = AssemblePVector(pCount);
+
+                if (texOp.Type == SamplerType.TextureBuffer)
+                {
+                    pCoords = BiasBufferImageCoordinate(context, texOp, pCoords);   // nxnative: a buffer texture (see BiasBufferImageCoordinate)
+                }
+
+                if (texOp.Flags.HasFlag(TextureFlags.RowWrap))
+                {
+                    SpvInstruction u32 = context.TypeU32();
+                    SpvInstruction x = context.CompositeExtract(context.TypeS32(), pCoords, 0);
+                    SpvInstruction linear = context.Bitcast(u32, x);
+                    SpvInstruction moved = context.Bitcast(u32, BiasBufferImageCoordinate(context, texOp, x));
+                    if (BufferBias(context, texOp, true) is SpvInstruction width)
+                    {
+                        SpvInstruction valid = context.LogicalOr(context.TypeBool(), context.IEqual(context.TypeBool(), width, context.Constant(u32, 0)), context.ULessThan(context.TypeBool(), linear, width));
+                        moved = context.Select(u32, valid, moved, context.Constant(u32, uint.MaxValue));
+                    }
+                    pCoords = context.CompositeConstruct(context.TypeVector(context.TypeS32(), 2),
+                        context.Bitcast(context.TypeS32(), context.BitwiseAnd(u32, moved, context.Constant(u32, 0x3fff))),
+                        context.Bitcast(context.TypeS32(), context.ShiftRightLogical(u32, moved, context.Constant(u32, 14))));
+                }
             }
 
             SpvInstruction AssembleDerivativesVector(int count)

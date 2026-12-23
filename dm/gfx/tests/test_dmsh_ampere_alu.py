@@ -1100,5 +1100,29 @@ class DeferredWrites(Alu):
         self.assertRegex(msl, r'\w+\[int\(\w+\)\] = uint\(')   # and the one the store reads is copied to its register at the wait under that guard
 
 
+class FpMinMaxBothZeroElision(Alu):
+    """FPMinMax signed-zero tie-break (bothZero) is elided in SSA when neither operand can be -0.0
+    (e.g. |x| vs |y|, x*x vs +0.0), while preserved for unknown inputs and sqrt(-0.0) (IEEE sqrt(-0.0) == -0.0)."""
+    # FMNMX R6, R7, R8, PT (min); bit 73 = abs(Ra), bit 62 = abs(Rb)
+    FMNMX_MIN = (0x000fe20000000000 | (7 << 23), 0x0000000807067209)         # FMNMX R6, R7, R8, PT
+    FMNMX_ABS = (0x000fe20000000000 | (7 << 23) | (1 << 9), 0x0000000807067209 | (1 << 62))   # FMNMX R6, |R7|, |R8|, PT
+    FMUL_SQ = (0x000fe20000400000, 0x0000000707087220)                       # FMUL.RN R8, R7, R7 -> non-negative (>= +0.0)
+    FMNMX_R8_RZ = (0x000fe20000000000 | (7 << 23), 0x000000ff08067209)       # FMNMX R6, R8, RZ (+0.0), PT
+    MUFU_SQRT_R8 = (0x000fe20000002000, 0x0000000700087308)                  # MUFU.SQRT R8, R7 (sqrt(-0.0) == -0.0!)
+    BOTH_ZERO = re.compile(r'int (_\d+) = [^\n]+ << 1;\n\s*bool _\d+ = \1 == 0;')
+
+    def test_abs_and_square_elide_bothzero(self):
+        msl_abs = self.kept(self.FMNMX_ABS, srcs=(7, 8))
+        self.assertNotRegex(msl_abs, self.BOTH_ZERO)
+        msl_sq = self.kept(self.FMUL_SQ, self.FMNMX_R8_RZ, srcs=(7,))
+        self.assertNotRegex(msl_sq, self.BOTH_ZERO)
+
+    def test_unknown_and_sqrt_preserve_bothzero(self):
+        msl_unk = self.kept(self.FMNMX_MIN, srcs=(7, 8))
+        self.assertRegex(msl_unk, self.BOTH_ZERO)
+        msl_sqrt = self.kept(self.MUFU_SQRT_R8, self.FMNMX_R8_RZ, srcs=(7,))
+        self.assertRegex(msl_sqrt, self.BOTH_ZERO)
+
+
 if __name__ == '__main__':
     unittest.main()

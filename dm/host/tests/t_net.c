@@ -351,27 +351,39 @@ int main(int argc, char **argv) {
               "online mode sets real kernel IP_TTL");
     }
 
-    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config prefers wifi_ipconfig in lan mode
+    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config prefers wifi_ipconfig in lan mode.
+    // DM_NETWORK=lan requires SetLocalNetworkMode(true) for a submitted request to settle as available; DM_NETWORK=online accepts both internet and local-mode requests.
     h_nifm_Submit();
-    CHECK(!h_nifm_Available(), "unavailable while the request is on hold");
+    CHECK(!h_nifm_Available() && !h_nifm_HandleErr(), "unavailable while the request is on hold");
     CHECK(h_nifm_OnHold(), "the request is on hold at the first query");
     CHECK(!h_nifm_OnHold(), "and settled at the next");
     uint32_t ip = 0, mask = 0, gw = 1, dns0 = 2, dns1 = 3, want = 0, want_mask = 0; int have = !dm_net_ipconfig(&want, &want_mask);
     if (!online) CHECK(have && want == htonl(0xc0a8010au) && want_mask == htonl(0xffffff00u) && atomic_load(&g_lan_wifi_calls) > 0,
                        "lan mode nifm prefers the registered wifi_ipconfig hook");
     else CHECK(atomic_load(&g_lan_wifi_calls) == 0, "online mode skips lan discovery wifi_ipconfig hook");
-    CHECK(h_nifm_Available() == have, "available exactly when the host has an interface");
+    int want_internet = online ? have : 0;
+    CHECK(h_nifm_Available() == want_internet && h_nifm_HandleErr() == (unsigned)want_internet,
+          "default internet request settles available only in online mode, not lan");
     CHECK((h_nifm_GetIp(&ip) == RES_OK) == have && ip == want, "GetCurrentPrimaryIpAddress is that interface's address");
     CHECK((dm_nifm_config(&ip, &mask, &gw, &dns0, &dns1) == RES_OK) == have && ip == want && mask == want_mask && !gw && !dns0 && !dns1,
           "dm_nifm_config fills address and mask and clears gateway/DNS");
     h_nifm_Cancel();
     CHECK(!h_nifm_Available(), "a cancelled request is unavailable");
     dm_nifm_set_local_mode(1);
-    CHECK(h_nifm_Available() == have, "SetLocalNetworkMode(true) makes nifm available in network mode");
-    dm_nifm_set_local_mode(0);
-    CHECK(!h_nifm_Available(), "SetLocalNetworkMode(false) clears local network availability");
+    CHECK(!h_nifm_Available() && !h_nifm_HandleErr(), "SetLocalNetworkMode(true) alone does not submit a request");
+    h_nifm_Submit();
+    CHECK(!h_nifm_Available(), "local-mode SubmitNetworkRequest stays unavailable while on hold");
+    CHECK(h_nifm_OnHold() && !h_nifm_OnHold(), "local-mode request settles after one on-hold query");
+    CHECK(h_nifm_Available() == have && h_nifm_HandleErr() == (unsigned)have, "settled local-mode request is available when the host has an interface");
+    h_nifm_Cancel();
+    CHECK(!h_nifm_Available(), "cancelling clears availability while local mode stays configured");
     dm_nifm_submit_wait();
-    CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "SubmitNetworkRequestAndWait settles before returning");
+    CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "local-mode SubmitNetworkRequestAndWait settles before returning");
+    dm_nifm_set_local_mode(0);
+    CHECK(h_nifm_Available() == want_internet, "SetLocalNetworkMode(false) returns to internet-request rules");
+    h_nifm_Cancel();
+    dm_nifm_submit_wait();
+    CHECK(!h_nifm_OnHold() && h_nifm_Available() == want_internet, "internet SubmitNetworkRequestAndWait settles available only in online mode");
     h_nifm_Cancel();
 
     h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);

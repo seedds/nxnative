@@ -20,9 +20,9 @@ HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management 
 // queries, 2,000 IPCs on the Switch but 0.1 ms here, so it cancelled and submitted again forever (1.17 billion queries a minute, a host core). Its stamp, now_ns() | 1, also read
 // as settled at once whenever the next query came within the same 42 ns clock tick (30% of Hades' submissions)
 static _Atomic int g_nifm_hold;   // queries the pending request still answers "on hold" (0 = none, or settled)
-static _Atomic int g_nifm_submitted;   // a request is pending; in network mode it settles as accepted when the host has an interface
-static _Atomic int g_nifm_local_mode;   // SetLocalNetworkMode(true): local wireless / LAN local mode active in network mode
-HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, the interface's state in network mode", void, h_nifm_Submit, void) {
+static _Atomic int g_nifm_submitted;   // a request is pending; in online mode, or in lan mode with local network mode enabled, it settles as accepted when the host has an interface
+static _Atomic int g_nifm_local_mode;   // SetLocalNetworkMode(true): on Horizon sets ConnectionConfirmationOption=1 (local LAN without internet check), vs 4 (internet)
+HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, local-mode only in lan, full in online", void, h_nifm_Submit, void) {
     if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 1);
     atomic_store(&g_nifm_hold, 1);
 }
@@ -38,9 +38,13 @@ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the fir
 void dm_nifm_set_local_mode(int on) {
     if (dm_net_enabled()) atomic_store(&g_nifm_local_mode, !!on);
 }
-// Network mode answers from the host interface once a submitted request has settled or local network mode is active, so the on-hold sequence above stays the same in both modes
+// Horizon's SetLocalNetworkMode(true) sets ConnectionConfirmationOption=1 (no internet confirmation; Mario Kart 8 Deluxe LAN play, Animal Crossing local play), while false/default
+// sets 4 (internet required). DM_NETWORK=lan provides LAN without internet (DNS, TLS and off-subnet traffic are blocked), so only local-mode requests settle as available there;
+// DM_NETWORK=online accepts both, and offline rejects both. SetLocalNetworkMode configures the request and does not satisfy IsNetworkAvailable without a submitted request.
 static int nifm_ready(void) {
-    return dm_net_enabled() && ((atomic_load(&g_nifm_submitted) && !atomic_load(&g_nifm_hold)) || atomic_load(&g_nifm_local_mode));
+    if (!dm_net_enabled()) return 0;
+    if (!atomic_load(&g_nifm_submitted) || atomic_load(&g_nifm_hold)) return 0;
+    return dm_net_online_enabled() || atomic_load(&g_nifm_local_mode);
 }
 static int nifm_available(void) { return nifm_ready() && !dm_net_ipconfig(NULL, NULL); }
 void dm_nifm_submit_wait(void) {

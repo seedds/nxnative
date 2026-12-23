@@ -5,7 +5,7 @@
 # aoc/<index>/ (DLC), pso/ (an NVN game's pipeline archive made offline for this Mac's GPU, dm/gfx/tools/pso_offline.py: the launcher hands it to the host as DM_PSO_BUNDLE),
 # and dm/ (the rewritten modules and their rewriter tables, nro.tsv, the profile's shader_map.tsv / pso_manifest.tsv / c1_full.tsv / cb_extent.tsv / shader_pairs.tsv / pso_pairs.tsv, font/, env.txt,
 # launcher.json: the game's launcher settings, dm/games/settings.py, which the settings window and Mac front ends show),
-# plus AppIcon.icns from the game's icon (sips, iconutil) and the Info.plist keys the launcher reads (DMTitleID, DMRomfsMarker, DMLanguage).
+# plus AppIcon.icns from the game's icon (sips, iconutil) or an Icon Composer document (actool), and the Info.plist keys the launcher reads (DMTitleID, DMRomfsMarker, DMLanguage).
 # romfs.img, msl, aoc, pso and romfs_programs sit directly in signed data bundles under Contents/PlugIns (see Data bundles below), with no symlinks in Contents/Resources, so a pack that changes only the host signs in a second and apps stay intact on SMB shares.
 # The large folders are APFS clones (cp -c) when the app is on the same APFS volume as the build, so they take no space; plain copies otherwise.
 # Signing: the new data bundles, the inner host, then the bundle (codesign --force --sign <identity>; '-' = ad-hoc), without the hardened runtime: the host maps the game's code executable, which the hardened
@@ -147,6 +147,17 @@ def make_icns(jpg, out):   # the icon at every size an .icns holds: the game's o
             for k, suffix in ((1, ''), (2, '@2x')):
                 icon_png(jpg, s / f'icon_{n}x{n}{suffix}.png', '-z', n * k, n * k, src=src)
         run(['iconutil', '-c', 'icns', s, '-o', out])
+
+
+def compile_icon(doc, res, minos):
+    # actool takes the catalog name from the document name. Keep the same AppIcon name for the launcher and for Change Icon in the GUI.
+    with tempfile.TemporaryDirectory() as t:
+        src = Path(t) / 'AppIcon.icon'
+        shutil.copytree(doc, src, symlinks=True)
+        run(['xcrun', 'actool', src, '--compile', res, '--app-icon', 'AppIcon', '--platform', 'macosx',
+             '--minimum-deployment-target', minos, '--output-partial-info-plist', Path(t) / 'info.plist', '--output-format', 'human-readable-text'])
+        for name in ('Assets.car', 'AppIcon.icns'):
+            if not (res / name).is_file(): raise SystemExit(f'actool did not produce {name} for {doc}: use a macOS icon with Xcode 26 or later')
 
 
 def info_plist(a, minos, icon):
@@ -391,7 +402,15 @@ def selected_inputs(a):
     pairs = Path(a.pso_pairs) if a.pso_pairs and not any(p.name == 'pso_pairs.tsv' for p in tables) else None
     fonts = sorted(p for p in Path(a.font).glob('*.ttf') if not detritus(p.name))
     files = [Path(a.host)] + mods + msls + pso + tables + fonts + ([pairs] if pairs else [])
-    files += [Path(p) for p in (a.env_file, a.settings, a.icon, a.control_nacp) if p]
+    files += [Path(p) for p in (a.env_file, a.settings, a.control_nacp) if p]
+    if a.icon:
+        icon = Path(a.icon)
+        if icon.is_dir() and icon.suffix == '.icon':
+            if not (icon / 'icon.json').is_file(): raise SystemExit(f'no icon.json in {icon}')
+            for p in sorted(icon.rglob('*')):
+                if p.is_symlink(): raise SystemExit(f'expected a self-contained Icon Composer document, found a link: {p}')
+                if p.is_file(): files.append(p)
+        else: files.append(icon)
     for p in files:
         if not p.is_file(): raise SystemExit(f'no input file at {p}')
     return mods, msls, pso, tables, pairs, fonts, files
@@ -591,7 +610,10 @@ def pack(a):
         free = vol_space.free_bytes(res)
         if need + (1 << 30) > free: raise SystemExit(f'the app needs {need / 2**30:.1f} GB on the volume of {out.parent} (no APFS clones from the build there) and {free / 2**30:.1f} GB are free')
     icon = bool(a.icon)
-    if icon: step('icon'); make_icns(a.icon, res / 'AppIcon.icns')   # convert before compiling the launcher or copying multi-GB game files so an unreadable icon fails at once
+    if icon:   # convert before compiling the launcher or copying multi-GB game files so an unreadable icon fails at once
+        step('icon')
+        if Path(a.icon).is_dir(): compile_icon(a.icon, res, minos)
+        else: make_icns(a.icon, res / 'AppIcon.icns')
     step(f'launcher and host ({"clones" if clone["romfs"] else "copies"} of the game files)')
     build_launcher(mac / EXE, minos, clang, swiftc, sdk)
     shutil.copy(a.host, mac / 'dmhost')   # data and mode, not the build's extended attributes (copy2 would carry them into the app)
@@ -670,6 +692,7 @@ def pack(a):
                                   [f'DM_PROGRAM={n}']))
         (dm / 'programs.tsv').write_text('\n'.join(rows) + '\n')
     info = info_plist(a, minos, icon)
+    if (res / 'Assets.car').is_file(): info['CFBundleIconName'] = 'AppIcon'
     info['DMModuleFiles'] = [p.name for p in mods]
     if nso_syms.audio_input_capable(mods + [module for program in programs for module in program[4]]):
         info['NSMicrophoneUsageDescription'] = f'{a.name} uses the microphone for in-game audio input.'
@@ -724,7 +747,7 @@ def parse(argv):
     ap.add_argument('--prewarm-upload-url', default=os.environ.get('DM_PREWARM_UPLOAD_URL',
                     endpoint.read_text(encoding='utf-8').strip() if endpoint.is_file() else None))
     ap.add_argument('--version'); ap.add_argument('--bundle-id'); ap.add_argument('--category'); ap.add_argument('--lang'); ap.add_argument('--marker', help='the profile\'s romfs_marker')
-    ap.add_argument('--icon', help='the game icon (icon.jpg from the control data)')
+    ap.add_argument('--icon', help='an image or an Icon Composer .icon document for macOS')
     ap.add_argument('--sign', default='-', help='codesign identity (default: - = ad-hoc)')
     ap.add_argument('--key', help='the reuse record (default: <out.app>.key beside the app); one beside the app from an earlier pack moves here')
     return ap.parse_args(argv)

@@ -16,8 +16,11 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/graphics/IOGraphicsTypes.h>
 #import <GameController/GameController.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
 #include "dm.h"
 #include "front_role.h"
 #include "front_mac_present.h"
@@ -2417,6 +2420,278 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 }
 @end
 
+// Lightweight unprivileged power overlay (DM_POWER_HUD=1, or toggled from Window › Power HUD ⌃⌘P):
+// samples process CPU W (TASK_POWER_INFO_V2), Apple Silicon GPU W (libIOReport Energy Model), and MacBook
+// total system W (IOKit AppleSmartBattery PowerTelemetryData.SystemLoad) every 500 ms on a low-priority
+// background queue and displays them in a click-through borderless child window at the top-left of the game
+// window (leaving the CAMetalLayer itself free of subviews so Direct-to-Display scanout stays intact when off).
+typedef struct IOReportSubscriptionRef *dm_ior_sub;
+typedef CFDictionaryRef (*dm_ior_copy_ch)(CFStringRef, CFStringRef, uint64_t, uint64_t, uint64_t);
+typedef dm_ior_sub (*dm_ior_create_sub)(void *, CFMutableDictionaryRef, CFMutableDictionaryRef *, uint64_t, CFTypeRef);
+typedef CFDictionaryRef (*dm_ior_create_samples)(dm_ior_sub, CFMutableDictionaryRef, CFTypeRef);
+typedef CFDictionaryRef (*dm_ior_create_delta)(CFDictionaryRef, CFDictionaryRef, CFTypeRef);
+typedef CFStringRef (*dm_ior_get_str)(CFDictionaryRef);
+typedef int64_t (*dm_ior_get_int)(CFDictionaryRef, int32_t);
+typedef int (*dm_ior_iterate)(CFDictionaryRef, int (^)(CFDictionaryRef));
+
+@interface DmPowerHud : NSObject {
+    __weak NSWindow *_parent;
+    NSWindow *_win;
+    NSTextField *_label;
+    dispatch_queue_t _q;
+    dispatch_source_t _timer;
+    void *_ior_dl;
+    dm_ior_create_samples _ior_samples;
+    dm_ior_create_delta _ior_delta;
+    dm_ior_get_str _ior_name;
+    dm_ior_get_str _ior_unit;
+    dm_ior_get_int _ior_int;
+    dm_ior_iterate _ior_iter;
+    dm_ior_sub _ior_sub;
+    CFMutableDictionaryRef _ior_ch;
+    CFDictionaryRef _ior_prev;
+    io_service_t _batt;
+    uint64_t _prev_ns;
+    uint64_t _prev_cpu_nj;
+    int _has_prev;
+    BOOL _visible;
+}
+- (instancetype)initWithParent:(NSWindow *)parent;
+- (BOOL)isVisible;
+- (void)setVisible:(BOOL)on;
+- (void)toggle:(id)sender;
+- (void)reposition;
+@end
+
+@implementation DmPowerHud
+- (instancetype)initWithParent:(NSWindow *)parent {
+    if (!(self = [super init])) return nil;
+    _parent = parent;
+    _q = dispatch_queue_create("org.nxnative.powerhud", DISPATCH_QUEUE_SERIAL);
+    dispatch_set_target_queue(_q, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    return self;
+}
+
+- (void)setupSensors {
+    if (!_ior_dl) {
+        _ior_dl = dlopen("/usr/lib/libIOReport.dylib", RTLD_LAZY);
+        if (_ior_dl) {
+            dm_ior_copy_ch copy_ch = (dm_ior_copy_ch)dlsym(_ior_dl, "IOReportCopyChannelsInGroup");
+            dm_ior_create_sub create_sub = (dm_ior_create_sub)dlsym(_ior_dl, "IOReportCreateSubscription");
+            _ior_samples = (dm_ior_create_samples)dlsym(_ior_dl, "IOReportCreateSamples");
+            _ior_delta = (dm_ior_create_delta)dlsym(_ior_dl, "IOReportCreateSamplesDelta");
+            _ior_name = (dm_ior_get_str)dlsym(_ior_dl, "IOReportChannelGetChannelName");
+            _ior_unit = (dm_ior_get_str)dlsym(_ior_dl, "IOReportChannelGetUnitLabel");
+            _ior_int = (dm_ior_get_int)dlsym(_ior_dl, "IOReportSimpleGetIntegerValue");
+            _ior_iter = (dm_ior_iterate)dlsym(_ior_dl, "IOReportIterate");
+            if (copy_ch && create_sub && _ior_samples && _ior_delta && _ior_name && _ior_unit && _ior_int && _ior_iter) {
+                CFDictionaryRef ch = copy_ch(CFSTR("Energy Model"), NULL, 0, 0, 0);
+                if (ch) {
+                    CFMutableDictionaryRef mch = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, ch);
+                    CFRelease(ch);
+                    if (mch) {
+                        _ior_sub = create_sub(NULL, mch, &_ior_ch, 0, NULL);
+                        CFRelease(mch);
+                    }
+                }
+            }
+        }
+    }
+    if (!_batt) _batt = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+}
+
+- (void)ensureWindow {
+    if (_win) return;
+    NSRect frame = NSMakeRect(0, 0, 260, 24);
+    _win = [[NSWindow alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    _win.opaque = NO;
+    _win.backgroundColor = NSColor.clearColor;
+    _win.ignoresMouseEvents = YES;
+    _win.hasShadow = NO;
+    _win.releasedWhenClosed = NO;
+    _win.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorStationary;
+
+    NSView *pill = [[NSView alloc] initWithFrame:frame];
+    pill.wantsLayer = YES;
+    pill.layer.backgroundColor = [NSColor colorWithRed:0.05 green:0.05 blue:0.07 alpha:0.68].CGColor;
+    pill.layer.cornerRadius = 6.0;
+    pill.layer.borderWidth = 0.5;
+    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    pill.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    _label = [NSTextField labelWithString:@"CPU --.- W  |  GPU --.- W"];
+    _label.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    _label.textColor = [NSColor colorWithWhite:0.95 alpha:1.0];
+    _label.alignment = NSTextAlignmentCenter;
+    _label.translatesAutoresizingMaskIntoConstraints = YES;
+    _label.frame = NSMakeRect(8, 3, frame.size.width - 16, 18);
+    _label.autoresizingMask = NSViewWidthSizable;
+    [pill addSubview:_label];
+    _win.contentView = pill;
+
+    NSWindow *p = _parent;
+    if (p) {
+        for (NSNotificationName nm in @[NSWindowDidResizeNotification, NSWindowDidMoveNotification,
+                                        NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reposition) name:nm object:p];
+        }
+    }
+}
+
+- (void)reposition {
+    NSWindow *p = _parent;
+    if (!_win || !p || !_visible) return;
+    [_label sizeToFit];
+    CGFloat w = ceil(_label.frame.size.width) + 20.0;
+    CGFloat h = 24.0;
+    NSRect contentScreen = [p convertRectToScreen:p.contentLayoutRect];
+    CGFloat x = floor(contentScreen.origin.x + 10.0);
+    CGFloat y = floor(NSMaxY(contentScreen) - h - 10.0);
+    [_win setFrame:NSMakeRect(x, y, w, h) display:YES];
+    _label.frame = NSMakeRect(10.0, 3.5, w - 20.0, 17.0);
+}
+
+- (void)sampleOnce {
+    if (g_window_covered) { _has_prev = 0; return; }
+    [self setupSensors];
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+    uint64_t cpu_nj = 0;
+    int have_cpu = 0;
+#if defined(__arm64__)
+    task_power_info_v2_data_t pw;
+    mach_msg_type_number_t cnt = TASK_POWER_INFO_V2_COUNT;
+    if (task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&pw, &cnt) == KERN_SUCCESS) {
+        cpu_nj = pw.task_energy;
+        have_cpu = 1;
+    }
+#endif
+
+    CFDictionaryRef cur_ior = (_ior_sub && _ior_ch && _ior_samples) ? _ior_samples(_ior_sub, _ior_ch, NULL) : NULL;
+
+    double sys_w = -1.0;
+    if (_batt) {
+        CFTypeRef td = IORegistryEntryCreateCFProperty(_batt, CFSTR("PowerTelemetryData"), kCFAllocatorDefault, 0);
+        if (td && CFGetTypeID(td) == CFDictionaryGetTypeID()) {
+            CFTypeRef sl = CFDictionaryGetValue((CFDictionaryRef)td, CFSTR("SystemLoad"));
+            int64_t mw = 0;
+            if (sl && CFGetTypeID(sl) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)sl, kCFNumberSInt64Type, &mw) && mw > 0)
+                sys_w = (double)mw / 1000.0;
+        }
+        if (td) CFRelease(td);
+        if (sys_w < 0.0) {
+            CFTypeRef amp = IORegistryEntryCreateCFProperty(_batt, CFSTR("InstantAmperage"), kCFAllocatorDefault, 0);
+            CFTypeRef volt = IORegistryEntryCreateCFProperty(_batt, CFSTR("Voltage"), kCFAllocatorDefault, 0);
+            int64_t ma = 0, mv = 0;
+            if (amp && CFGetTypeID(amp) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)amp, kCFNumberSInt64Type, &ma)
+                && volt && CFGetTypeID(volt) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)volt, kCFNumberSInt64Type, &mv) && ma != 0 && mv > 0)
+                sys_w = fabs((double)ma * (double)mv) / 1e6;
+            if (amp) CFRelease(amp);
+            if (volt) CFRelease(volt);
+        }
+    }
+
+    if (!_has_prev || now <= _prev_ns) {
+        _prev_ns = now;
+        _prev_cpu_nj = cpu_nj;
+        if (_ior_prev) CFRelease(_ior_prev);
+        _ior_prev = cur_ior;
+        _has_prev = 1;
+        return;
+    }
+
+    double dt = (double)(now - _prev_ns) / 1e9;
+    double cpu_w = (have_cpu && cpu_nj >= _prev_cpu_nj) ? (double)(cpu_nj - _prev_cpu_nj) / 1e9 / dt : -1.0;
+
+    __block double gpu_w = -1.0;
+    if (cur_ior && _ior_prev && _ior_delta && _ior_iter && _ior_name && _ior_unit && _ior_int) {
+        CFDictionaryRef delta = _ior_delta(_ior_prev, cur_ior, NULL);
+        if (delta) {
+            __block double gpu_j = 0.0;
+            __block int gpu_seen = 0;
+            _ior_iter(delta, ^int(CFDictionaryRef item) {
+                CFStringRef nm = _ior_name(item);
+                if (!nm || CFStringCompare(nm, CFSTR("GPU Energy"), 0) != kCFCompareEqualTo) return 0;
+                CFStringRef un = _ior_unit(item);
+                int64_t val = _ior_int(item, 0);
+                if (val < 0 || !un) return 0;
+                char ub[24] = {0};
+                if (!CFStringGetCString(un, ub, sizeof ub, kCFStringEncodingUTF8)) return 0;
+                double sc = strstr(ub, "nJ") ? 1e-9 : strstr(ub, "uJ") ? 1e-6 : strstr(ub, "mJ") ? 1e-3 : 0.0;
+                if (sc > 0.0) { gpu_j += (double)val * sc; gpu_seen = 1; }
+                return 0;
+            });
+            CFRelease(delta);
+            if (gpu_seen) gpu_w = gpu_j / dt;
+        }
+    }
+
+    _prev_ns = now;
+    _prev_cpu_nj = cpu_nj;
+    if (_ior_prev) CFRelease(_ior_prev);
+    _ior_prev = cur_ior;
+
+    NSMutableString *s = [NSMutableString new];
+    if (cpu_w >= 0.0) [s appendFormat:@"CPU %4.1f W", cpu_w];
+    if (gpu_w >= 0.0) [s appendFormat:@"%@GPU %4.1f W", s.length ? @"  |  " : @"", gpu_w];
+    if (sys_w >= 0.0) [s appendFormat:@"%@Sys %4.1f W", s.length ? @"  |  " : @"", sys_w];
+    if (!s.length) return;
+    NSString *text = [s copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_visible || !self->_label) return;
+        if (![self->_label.stringValue isEqualToString:text]) {
+            BOOL resized = text.length != self->_label.stringValue.length;
+            self->_label.stringValue = text;
+            if (resized) [self reposition];
+        }
+    });
+}
+
+- (BOOL)isVisible { return _visible; }
+
+- (void)setVisible:(BOOL)on {
+    if (on == _visible) return;
+    _visible = on;
+    NSWindow *p = _parent;
+    if (on) {
+        [self ensureWindow];
+        if (p && _win && _win.parentWindow != p) [p addChildWindow:_win ordered:NSWindowAbove];
+        [self reposition];
+        [_win orderFront:nil];
+        if (!_timer) {
+            _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _q);
+            dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0), 500ull * NSEC_PER_MSEC, 50ull * NSEC_PER_MSEC);
+            __weak DmPowerHud *ws = self;
+            dispatch_source_set_event_handler(_timer, ^{ [ws sampleOnce]; });
+            dispatch_resume(_timer);
+        }
+    } else {
+        if (_timer) { dispatch_source_cancel(_timer); _timer = nil; }
+        if (p && _win && _win.parentWindow == p) [p removeChildWindow:_win];
+        [_win orderOut:nil];
+        dispatch_async(_q, ^{ self->_has_prev = 0; });
+    }
+}
+
+- (void)toggle:(id)sender {
+    [self setVisible:!_visible];
+    if ([sender isKindOfClass:[NSMenuItem class]])
+        ((NSMenuItem *)sender).state = _visible ? NSControlStateValueOn : NSControlStateValueOff;
+    LOG("front end: power HUD %s", _visible ? "on" : "off");
+}
+
+- (void)dealloc {
+    if (_timer) { dispatch_source_cancel(_timer); _timer = nil; }
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (_ior_prev) { CFRelease(_ior_prev); _ior_prev = NULL; }
+    if (_ior_ch) { CFRelease(_ior_ch); _ior_ch = NULL; }
+    if (_ior_sub) { CFRelease(_ior_sub); _ior_sub = NULL; }
+    if (_ior_dl) { dlclose(_ior_dl); _ior_dl = NULL; }
+    if (_batt) { IOObjectRelease(_batt); _batt = 0; }
+}
+@end
+static DmPowerHud *g_power_hud;
+
 static void mac_power_observe(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -2570,6 +2845,11 @@ void front_run(void (*guest)(void)) {
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
         g_win = win;
+        g_power_hud = [[DmPowerHud alloc] initWithParent:win];
+        if (getenv("DM_POWER_HUD") && atoi(getenv("DM_POWER_HUD"))) {
+            [g_power_hud setVisible:YES];
+            LOG("front end: power HUD on (DM_POWER_HUD=1)");
+        }
         [NSApp activateIgnoringOtherApps:YES];
         // DM_WINDOW_TOP orders the floating window in front without activation; the log still records every visibility change either way
         if (want_top) {
@@ -2625,6 +2905,10 @@ void front_run(void (*guest)(void)) {
         mute_item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         mute_item.target = v;
         mute_item.state = dm_audio_muted() ? NSControlStateValueOn : NSControlStateValueOff;
+        NSMenuItem *pwr_item = [wm addItemWithTitle:@"Power HUD" action:@selector(toggle:) keyEquivalent:@"p"];
+        pwr_item.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+        pwr_item.target = g_power_hud;
+        pwr_item.state = [g_power_hud isVisible] ? NSControlStateValueOn : NSControlStateValueOff;
         {   // HDR (DmHdrMenu above): ⌃⌘H is free (⌘H hides the app, ⌥⌘H the others, ⌃⌘F is full screen)
             static DmHdrMenu *hdrm; hdrm = [DmHdrMenu new];
             NSMenu *hm = [[NSMenu alloc] initWithTitle:@"HDR"]; hm.delegate = hdrm;

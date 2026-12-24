@@ -94,6 +94,30 @@ int main(void) { @autoreleasepool {
         mtl_reg_tex(2, NULL, NULL); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bpool);
         CHECK(!cached(root), "the pool's finalization drops them"); }
 
+    // An overhanging buffer texture's aliased rows (nvn_rows_alias) are drained immediately by big_drop_chunk_textures -> defer_drain_buffers, releasing the alias buffer and its pool retention
+    {   size_t pg = (size_t)getpagesize(), olen = (0x14000 + pg - 1) & ~(pg - 1);
+        uint8_t *om = mmap(NULL, olen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (om == MAP_FAILED) abort();
+        pool_t opool = {0}; pool_builder_t opb = {.mem=om, .size=olen, .flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&opool, (const NVNmemoryPoolBuilder *)&opb), "overhanging pool initialized");
+        NVNtextureBuilder ob; NVNtexture otex = {0}; h_nvnTextureBuilderSetDefaults(&ob);
+        h_nvnTextureBuilderSetTarget(&ob, NVN_TEXTURE_TARGET_BUFFER); h_nvnTextureBuilderSetWidth(&ob, (int)(olen / 4)); h_nvnTextureBuilderSetFormat(&ob, NVN_FORMAT_R32F);
+        h_nvnTextureBuilderSetStorage(&ob, (NVNmemoryPool *)&opool, 0);
+        CHECK(h_nvnTextureInitialize(&otex, &ob), "overhanging buffer texture initialized");
+        mtl_reg_tex(3, (const tex_t *)&otex, NULL);
+        mtl_sub_begin(); os_unfair_lock_lock(&g_rmu);
+        id<MTLTexture> ot = tex_by_id(3); uint64_t rid = 0;
+        id<MTLTexture> orows = ot ? tbuf_as_2d(3, ot, NVN_DPF_FLOAT, &rid, NULL) : nil;
+        os_unfair_lock_unlock(&g_rmu); mtl_wait(mtl_sub_commit(), 5000000000ull);
+        id<MTLBuffer> pbuf = ot.buffer; __weak id<MTLBuffer> weak_alias = orows.buffer;
+        CHECK(orows && pbuf && weak_alias && weak_alias != pbuf && atomic_load(&g_rows_alias_n) == 1, "overhanging buffer texture builds an aliased 2D-row view");
+        orows = nil; ot = nil;
+        big_drop_chunk_textures(@[pbuf], 1);
+        res_commit();
+        CHECK(weak_alias == nil && atomic_load(&g_rows_alias_n) == 0, "big_drop_chunk_textures immediately drains the aliased row view and alias buffer");
+        pbuf = nil;
+        mtl_reg_tex(3, NULL, NULL); h_nvnTextureFinalize(&otex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&opool);
+        munmap(om, olen); }
+
     // More objects released between two commits than the owner lists: the commit then checks every texture it keeps, dropping those no longer held and keeping the rest
     {   MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
         id<MTLTexture> x = [g_dev newTextureWithDescriptor:d], y = [g_dev newTextureWithDescriptor:d], noise = [g_dev newTextureWithDescriptor:d];

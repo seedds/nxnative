@@ -122,6 +122,38 @@ static void row_case(id<MTLLibrary> library) {
         CHECK(good, "live row addressing carries the offset across the 16384-texel boundary");
     }
     P(nvnTextureFinalize)(&texture);
+    // A tightly sized pool whose last 2D row overhangs the pool buffer (nvn_rows_alias): intra-submission GPU writes into the pool must be visible through the aliased row view
+    {   size_t page = (size_t)getpagesize(), tail_len = (0x14000 + page - 1) & ~(page - 1);
+        uint8_t *tail_mem = mmap(NULL, tail_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        require(tail_mem != MAP_FAILED, "overhanging row pool storage allocates");
+        NVNmemoryPool tail_pool; NVNmemoryPoolBuilder tpb = {0};
+        P(nvnMemoryPoolBuilderSetDefaults)(&tpb); P(nvnMemoryPoolBuilderSetDevice)(&tpb, &device);
+        P(nvnMemoryPoolBuilderSetStorage)(&tpb, tail_mem, tail_len);
+        P(nvnMemoryPoolBuilderSetFlags)(&tpb, 0x24);
+        require(P(nvnMemoryPoolInitialize)(&tail_pool, &tpb), "overhanging row pool initializes");
+        NVNbufferAddress tail_base = P(nvnMemoryPoolGetBufferAddress)(&tail_pool);
+        texture_init_n(&texture, &tail_pool, 0, (unsigned)(tail_len / 4));
+        memset(memory + OUTPUT, 0xcd, COUNT * 8);
+        P(nvnMemoryPoolFlushMappedRange)(&pool, OUTPUT, COUNT * 8);
+        P(nvnCommandBufferBeginRecording)(&command);
+        for (int v = 0; v < 2; v++) {
+            P(nvnCommandBufferCopyBufferToBuffer)(&command, base + (v ? SECOND : FIRST), tail_base + 4 * 16380, COUNT * 4, 0);
+            bind_reader(v * COUNT * 4);
+        }
+        gated_submit(P(nvnCommandBufferEndRecording)(&command));
+        CHECK(atomic_load(&g_rows_alias_n) > 0, "overhanging last row created a live row-alias buffer");
+        for (int v = 0; v < 2; v++) {
+            int good = 1; for (int i = 0; i < COUNT; i++) good &= ((uint32_t *)(memory + OUTPUT))[v * COUNT + i] == literal(v, i);
+            CHECK(good, v ? "aliased last row sees later intra-submission GPU writes" : "aliased last row reads initial intra-submission GPU writes");
+        }
+        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&tail_pool);
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferCopyBufferToBuffer)(&command, base + FIRST, base + OUTPUT, 4, 0);
+        gated_submit(P(nvnCommandBufferEndRecording)(&command));
+        defer_drain_wait(); res_commit();
+        CHECK(atomic_load(&g_rows_alias_n) == 0, "finalizing overhanging row pool releases its alias buffer");
+        munmap(tail_mem, tail_len);
+    }
     compiled->sh[5] = shader;
     NVNmemoryPool private_pool; NVNmemoryPoolBuilder pb = {0};
     P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetDevice)(&pb, &device);

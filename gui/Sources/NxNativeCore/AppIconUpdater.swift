@@ -112,10 +112,11 @@ public enum AppIconUpdater {
             try fm.copyItem(at: targetIconURL, to: existingIconBackupURL)
         }
 
-        let needsPlistUpdate = (plist["CFBundleIconFile"] as? String) != "AppIcon"
+        let needsPlistUpdate = (plist["CFBundleIconFile"] as? String) != "AppIcon" || plist["CFBundleIconName"] != nil
         let updatedPlistData: Data?
         if needsPlistUpdate {
             plist["CFBundleIconFile"] = "AppIcon"
+            plist.removeValue(forKey: "CFBundleIconName")
             updatedPlistData = try PropertyListSerialization.data(fromPropertyList: plist, format: plistFormat, options: 0)
         } else {
             updatedPlistData = nil

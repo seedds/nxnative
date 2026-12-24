@@ -633,6 +633,8 @@ What step 1 does not cover yet (GitHub issue #402): a replay that equals the liv
 
 `--platform mac-app` (`PLATFORM = 'mac-app'` in Spyder) builds everything `--platform mac` builds, then packs a Mac app of the game with `dm/mac/pack_app.py`. The app is `<NSP folder>/<game name>.app` (a `:` or `/` in the name becomes ` - `); `-o` names another path ending in `.app`. Open it from Finder, from any folder: it does not need the build folder or the drive it is on. Like the Mac host, it needs a Mac with Apple silicon. Its name, version and bundle ID are the IPA's: the game name and display version from the control data, and `org.nxnative.<title ID>`. Its icon is the game's icon as `AppIcon.icns` (`sips`, `iconutil`).
 
+For a layered Mac icon, pass `--platform mac-app --icon "My Game.icon"` with a macOS document saved by Icon Composer. Xcode 26 or later compiles the layers and appearances into `Assets.car` and supplies `AppIcon.icns` for older systems. Keep the document and its assets together. Pass it again on a rebuild to keep all appearances. `--fallback-icon` accepts the same format when the game has no icon. The JSON `game` event reports `icon: null` for a document because it has no single preview image.
+
 The bundle holds what the IPA holds, with the Mac's shader libraries:
 
 ```

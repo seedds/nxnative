@@ -597,6 +597,13 @@
 - **Fix:** `build_ipa.sh` also checks that the PNG was written and is not empty, and in every case stops with `the icon <file> is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG`. `dm/ios/tests/test_app_icon.py` runs the icon step alone: an image becomes a 1024x1024 icon, no file leaves the icon blank, an empty file or a text file named `.jpg` / `.png` stops naming the file.
 - **Found on:** reading the icon step; reproduced with a zero-byte `DM_ICON` (and `actool` run on the resulting catalog), no game files required. Applies to every game's iPhone build.
 
+### The Mac packer rejects an Icon Composer document
+
+- **Symptom:** `--platform mac-app --icon "My Game.icon"` stops with `no such icon file` for an existing document. Exporting a PNG loses its layers and appearances.
+- **Cause:** Icon Composer saves a directory containing `icon.json` and the layer artwork. The image check accepts only regular files.
+- **Fix:** Accept a self-contained macOS document for the Mac app, track its files in the reuse key and let Xcode's `actool` compile the catalog and fallback icon. When Change Icon replaces it with a bitmap, remove the catalog icon name so macOS reads the replacement.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) 1.1.1 on macOS.
+
 ## RomFS images
 
 ### RomFS image paths and shader groups fail on Windows

@@ -295,11 +295,13 @@ int main(void) { @autoreleasepool {
         uint64_t f_old = mtl_completed_fence();
         uint64_t f_live = f_old + 50;
         uint64_t old_all = g_ubwp_all;
-        for (int i = 0; i < UBWP_WIDE + 64; i++) {
+        for (int i = 0; i < 576; i++) {
             uint64_t lo = 0x100000000ull + (uint64_t)i * 0x2000000ull;
             ubwp_mark(lo, lo + ((uint64_t)(GW_PAGES + 1) << 12), f_old);
         }
-        CHECK(g_ubwp_all == old_all && g_ubwp_nwide > 0 && g_ubwp_nwide <= UBWP_WIDE, "ubwp_wide evicts completed entries instead of poisoning g_ubwp_all");
+        CHECK(g_ubwp_all == old_all && g_ubwp_wide.n >= 576, "576 wide writes do not poison g_ubwp_all");
+        ubwp_wide_prune();   // as each commit does
+        CHECK(g_ubwp_all == old_all && g_ubwp_wide.n == 0, "a commit evicts the completed ones");
         ubwp_mark(0x900000000ull, 0x900000000ull + ((uint64_t)(GW_PAGES + 1) << 12), f_live);
         CHECK(ubwp_since(0x900000000ull, 0x900001000ull, f_old) == 1, "ubwp_since still catches live wide GPU write after eviction");
         uint64_t cap0 = g_ubwp_cap ? g_ubwp_cap : (1ull << 14);

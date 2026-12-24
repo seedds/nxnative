@@ -1,0 +1,42 @@
+# DYNASTY WARRIORS: ORIGINS (Switch 2, base v0 / 1.0.6)
+# Koei Tecmo's Katana Engine / KTGL, SDK 20.5.14 built for the Switch 2 (Ounce), NVN2.
+# Modules main + subsdk0 (NintendoSDK_movie) + sdk; subsdk1 (CUDA) and subsdk2 (DLSS) are not loaded.
+# Packed from a NUP container (scripts/pack_nup.py). RomFS: KTGL RDB under File/ASSET/FDataPackage/Dev/ (root.rdb, system.rdb, .fdata, data/*.file), LinkData/*.BIN, and File/MOVIE/*.webm.
+
+# ---- Identity ----
+title_id	0400617024E42000
+program_id	0400617024E42000
+
+# ---- App ----
+name	DYNASTY WARRIORS: ORIGINS
+ipa	DynastyWarriorsOrigins.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.6	main=d411eb5d1f72afc403691bce8256ade8	subsdk0=03d74164c82e09504dcc218ae4493f62	sdk=dfb937c3d3e764f8393c5ce38dd276bf
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk1 (CUDA), subsdk2 (DLSS)
+modules	main subsdk0 sdk
+romfs_marker	File/ASSET/FDataPackage/Dev/root.rdb
+zip_store	.fdata:.file:.rdb:.rdx:.bin:.webm:.metallib
+
+# ---- Memory ----
+# Switch 2 9 GB pool (Ounce); NPDM declares 0 MB system resource (no virtual address memory).
+# 256 MB in front + 256 MB alias region + 256 MB stack region + 9 GB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0
+depth_mode	zero
+
+# ---- Shader split (shader_split.py) ----
+shader_groups	/File/ASSET/FDataPackage/Dev/=rdb /LinkData/=linkdata
+shader_note	DYNASTY WARRIORS: ORIGINS shaders

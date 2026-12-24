@@ -139,6 +139,102 @@ class JitCapture(unittest.TestCase):
         w = struct.unpack_from('<I', img, p3 + 32)[0]; disp = (((w & 0x3ffffff) ^ 0x2000000) - 0x2000000) * 4
         self.assertEqual(p3 + 32 + disp, p1)
 
+    def play(self, d, main_base, rx, reqs, spans=True):
+        # A session of the Mac host in the folder d (hle_jit.c jit_capture): each request's span, and the request itself only when no <key>.jit is there yet
+        d.mkdir(exist_ok=True); z = bytes(32).hex(); new = []
+        regs = [('main', main_base, MAIN), ('jit_rx', rx, RX), ('jit_ro', 0x7000000000, RO), ('jit_tmem', 0x7100000000, 0x4000)]
+        for key, off, words, out in reqs:
+            data = struct.pack('<II', int(key[3:], 16), 1); h = data.ljust(32, b'\0').hex()
+            if spans:
+                with open(d / f'spans_{rx:x}.tsv', 'a') as f: f.write(f'{rx:x}\t4\t8\t{h}\t{h}\t{z}\t{off:x}\t{4 * len(words):x}\n')
+            if not (d / f'{key}.jit').exists(): record(d, 4, off, words, out, regs, data=data, key=key); new.append(key)
+        return new
+
+    def image(self, dirs, name, **kw):   # (image, key → jit.tsv row, what was said)
+        out = self.tmp / name; err = io.StringIO()
+        with contextlib.redirect_stderr(err): self.assertEqual(jc.build([str(d) for d in dirs], str(out), **kw), 0)
+        return (out / 'jit.img').read_bytes(), {r.split('\t')[1]: r.split('\t') for r in (out / 'jit.tsv').read_text().splitlines() if r.startswith('req\t')}, err.getvalue()
+
+    @staticmethod
+    def key(pc):
+        d = struct.pack('<II', pc, 1).ljust(32, b'\0')
+        return jc.rekey({'cmd': 4, 'dsize': 8, 'data': d, 'raw': d, 'insha': bytes(32)}, {})
+
+    def test_request_of_left_out_session_is_captured_again(self):
+        boots = [self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000), self.session('b', 0x10_0400_0000, 0x20_0800_0000, 0x80002000)]
+        play = self.tmp / 'play'; out = struct.pack('<II', 3, 0)
+        def block(rx, first): return mov64(17, rx + first) + [RET]   # an address in the block the session met first
+        # Two sessions of a host that wrote no spans: the second one's block refers to the first one's, which it met too but did not write (already on disk)
+        s1, s2, s3, s4 = 0x20_1000_0000, 0x20_1800_0000, 0x20_2000_0000, 0x20_2800_0000
+        self.assertEqual(self.play(play, 0x10_0800_0000, s1, [('dyn80003000', 0x100, [RET] * 4, out)], spans=False), ['dyn80003000'])
+        self.assertEqual(self.play(play, 0x10_0c00_0000, s2, [('dyn80003000', 0x200, [RET] * 4, out), ('dyn80004000', 0x240, block(s2, 0x200), out)], spans=False), ['dyn80004000'])
+        held = {f.read_bytes() for f in play.iterdir()}
+        with contextlib.redirect_stderr(io.StringIO()): self.assertEqual(jc.build([str(d) for d in boots + [play]]), 0)
+        self.assertEqual(sorted(f.name for f in play.iterdir()), ['dyn80003000.jit', 'dyn80004000.jit'], 'a check changes no capture')
+        _, rows, said = self.image(boots + [play, boots[0] / '../play'], 'one')   # a folder named twice adds nothing
+        self.assertIn(f'capture session {s2:#x} left out', said); self.assertIn(', 1 of them captured in no other session: build for the Mac again', said)
+        self.assertIn(self.key(0x80003000), rows); self.assertNotIn(self.key(0x80004000), rows)
+        self.assertEqual({f.read_bytes() for f in play.iterdir()}, held, 'every capture is kept')
+        # The same places played again: only the request the image lacks is written, in this session's layout. Once more with the old host, left out too, then with the current one
+        self.assertEqual(self.play(play, 0x10_1000_0000, s3, [('dyn80003000', 0x300, [RET] * 4, out), ('dyn80004000', 0x380, block(s3, 0x300), out)], spans=False), ['dyn80004000'])
+        self.assertNotIn(self.key(0x80004000), self.image(boots + [play], 'again')[1])
+        self.assertEqual(self.play(play, 0x10_1400_0000, s4, [('dyn80003000', 0x180, [RET] * 4, out), ('dyn80004000', 0x1c0, block(s4, 0x180), out)]), ['dyn80004000'])
+        held |= {f.read_bytes() for f in play.iterdir()}; self.assertEqual(len(held), 5)   # four captures and the spans
+        img, rows, said = self.image(boots + [play], 'two')
+        self.assertNotIn('left out', said); self.assertIn(self.key(0x80004000), rows)
+        self.assertEqual(decode_adrp_add(img, int(rows[self.key(0x80004000)][3], 16)), int(rows[self.key(0x80003000)][3], 16))
+        self.assertEqual({f.read_bytes() for f in play.iterdir()}, held, 'every capture is kept')
+        # Once the image has every request, playing writes nothing more
+        s5 = 0x20_3000_0000
+        self.assertEqual(self.play(play, 0x10_1800_0000, s5, [('dyn80003000', 0x300, [RET] * 4, out), ('dyn80004000', 0x380, block(s5, 0x300), out)]), [])
+
+    def test_session_waits_for_a_request_that_is_recorded_again(self):
+        # A session with spans that refers to a request only a left-out session holds is left out too, but it can be placed as soon as that request is recorded again: its files keep their names
+        boots = [self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000), self.session('b', 0x10_0400_0000, 0x20_0800_0000, 0x80002000)]
+        play = self.tmp / 'play'; out = struct.pack('<II', 3, 0); k1, k2, k3 = 'dyn80003000', 'dyn80004000', 'dyn80005000'
+        s3, s4, s5, s6 = 0x20_1000_0000, 0x20_1800_0000, 0x20_2000_0000, 0x20_2800_0000
+        def to(rx, off): return mov64(17, rx + off) + [RET]
+        self.play(play, 0x10_0800_0000, s3, [(k1, 0x100, [RET] * 5, out)], spans=False)
+        self.play(play, 0x10_0c00_0000, s4, [(k1, 0x200, [RET] * 5, out), (k2, 0x240, to(s4, 0x200), out)], spans=False)
+        self.play(play, 0x10_1000_0000, s5, [(k1, 0x300, [RET] * 5, out), (k2, 0x340, to(s5, 0x300), out), (k3, 0x380, to(s5, 0x340), out)])
+        rows, said = self.image(boots + [play], 'one')[1:]; self.assertEqual(said.count('left out'), 2); self.assertIn(self.key(0x80003000), rows)
+        self.assertEqual(sorted(f.name for f in play.glob('*.jit')), [f'{k1}.jit', f'{k2}.1.jit', f'{k3}.jit'])
+        # The next session meets the blocks in another order, so its code for the third would differ: only the second is written
+        self.assertEqual(self.play(play, 0x10_1400_0000, s6, [(k1, 0x100, [RET] * 5, out), (k3, 0x140, to(s6, 0x100), out), (k2, 0x180, to(s6, 0x100), out)]), [k2])
+        img, rows, said = self.image(boots + [play], 'two'); self.assertNotIn('left out', said)
+        at = {k: int(rows[self.key(int(k[3:], 16))][3], 16) for k in (k1, k2, k3)}
+        self.assertEqual(decode_adrp_add(img, at[k2]), at[k1]); self.assertEqual(decode_adrp_add(img, at[k3]), at[k2])
+
+    def test_session_set_aside_counts_no_more_once_its_requests_are_recorded_again(self):
+        # The session that cannot be placed compiled a request of another folder to other code: while it is left out that does not matter, and it must not come back into the comparison either
+        boots = [self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000), self.session('b', 0x10_0400_0000, 0x20_0800_0000, 0x80002000)]
+        route, play = self.tmp / 'route', self.tmp / 'play'; out = struct.pack('<II', 3, 0); k1, k2, k4 = 'dyn80003000', 'dyn80004000', 'dyn80005000'
+        s2, s3, s4, s5 = 0x20_1000_0000, 0x20_1800_0000, 0x20_2000_0000, 0x20_2800_0000
+        def to(rx, off): return mov64(17, rx + off) + [RET]
+        self.play(route, 0x10_0800_0000, s2, [(k1, 0x100, [RET] * 5, out), (k2, 0x140, to(s2, 0x100), out)])
+        self.play(play, 0x10_0c00_0000, s3, [(k1, 0x100, [RET] * 5, out)], spans=False)
+        self.play(play, 0x10_1000_0000, s4, [(k2, 0x200, [RET] * 2, out), (k1, 0x240, [RET] * 5, out), (k4, 0x280, to(s4, 0x240), out)], spans=False)
+        dirs = boots + [route, play]; self.assertIn(f'capture session {s4:#x} left out', self.image(dirs, 'one')[2])
+        self.assertEqual(sorted(f.name for f in play.glob('*.jit')), [f'{k1}.jit', f'{k2}.jit', f'{k4}.1.jit'])
+        self.assertEqual(self.play(play, 0x10_1400_0000, s5, [(k1, 0x100, [RET] * 5, out), (k2, 0x140, to(s5, 0x100), out), (k4, 0x180, to(s5, 0x100), out)]), [k4])
+        rows, said = self.image(dirs, 'two')[1:]; self.assertNotIn('left out', said); self.assertIn(self.key(0x80005000), rows)
+
+    def test_new_capture_at_the_address_of_one_set_aside_counts(self):
+        boots = [self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000), self.session('b', 0x10_0400_0000, 0x20_0800_0000, 0x80002000)]
+        play = self.tmp / 'play'; out = struct.pack('<II', 3, 0); k1, k2, k5 = 'dyn80003000', 'dyn80004000', 'dyn80005000'; s3, s4 = 0x20_1000_0000, 0x20_1800_0000
+        def to(off): return mov64(17, s4 + off) + [RET]
+        self.play(play, 0x10_0800_0000, s3, [(k1, 0x100, [RET] * 5, out), (k5, 0x140, [RET] * 5, out)], spans=False)
+        self.play(play, 0x10_0c00_0000, s4, [(k1, 0x100, [RET] * 5, out), (k2, 0x140, to(0x100), out)], spans=False); self.image(boots + [play], 'one')
+        self.assertEqual(self.play(play, 0x10_1000_0000, s4, [(k5, 0x100, [RET] * 5, out), (k1, 0x140, [RET] * 5, out), (k2, 0x180, to(0x140), out)]), [k2])
+        img, rows, _ = self.image(boots + [play], 'two')
+        self.assertEqual(decode_adrp_add(img, int(rows[self.key(0x80004000)][3], 16)), int(rows[self.key(0x80003000)][3], 16))
+
+    def test_every_session_left_out_is_captured_again(self):
+        play = self.tmp / 'play'; rx = 0x20_1000_0000; req = [('dyn80003000', 0x100, mov64(17, rx + 0x200) + [RET], struct.pack('<II', 3, 0))]
+        self.play(play, 0x10_0800_0000, rx, req, spans=False)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): jc.build([str(play)], str(self.tmp / 'img'))
+        self.assertEqual(self.play(play, 0x10_0800_0000, rx, req), ['dyn80003000'])
+
     def test_outcode_command_does_not_displace_fixed_boot(self):
         # Even if a movable outcode command (4) is captured in more sessions than boot command 1, boot command 1 stays at offset 0
         a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000)

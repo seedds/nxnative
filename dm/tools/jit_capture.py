@@ -18,7 +18,8 @@ state, the precompiled NRO's blocks, other code in the code memory) as movz xN, 
   · output buffers are served as captured, with the words that are host addresses relocated (jit.tsv reloc lists). Which words those are comes from two captures of the same
     request in different layouts (the words that differ, each by one region's base difference); a request captured once must hold no word that could be one.
 jit.tsv: "layout <code size> <data size> <image size>", "mod <name> <offset> <size> <front patch>" and per request "req <key> <command> <code offset> <code size> <data offset>
-<data size> <return value> <out offset in jit.out> <out size> <relocations>" (relocations: comma-separated <out offset>=<region>+<offset>, '-' for none)."""
+<data size> <return value> <out offset in jit.out> <out size> <relocations>" (relocations: comma-separated <out offset>=<region>+<offset>, '-' for none).
+<key>.<n>.jit in a capture folder: a capture of a session that cannot be placed, set aside so that the host records its request again (set_aside)."""
 import os, struct, sys
 from collections import Counter, defaultdict
 
@@ -138,11 +139,27 @@ def rekey(r, masks):   # as hle_jit.c jit_key: SHA-256 of the command, the data 
 def load(dirs, masks):
     recs = defaultdict(list)
     for d in dirs:
-        for f in sorted(os.listdir(d)):
-            if f.endswith('.jit'): r = read(os.path.join(d, f)); r['key'] = rekey(r, masks); recs[r['key']].append(r)
-    for k in recs:   # one record per session (a capture folder used twice adds nothing)
-        seen = {}; recs[k] = [seen.setdefault(r['session'], r) for r in recs[k] if r['session'] not in seen]
+        for f in sorted(os.listdir(d), key=lambda f: ('.' in f[:-4], f)):   # captures set aside last: of two sessions at one address the newer one counts, which the spans describe
+            if f.endswith('.jit'): p = os.path.join(d, f); r = read(p); r.update(key=rekey(r, masks), path=p, files=[], aside='.' in f[:-4]); recs[r['key']].append(r)
+    for k, rl in recs.items():   # one record per session, with every file that holds it (a capture folder used twice adds nothing)
+        seen = {}
+        for r in rl: seen.setdefault(r['session'], r)['files'].append(r['path'])
+        recs[k] = list(seen.values())
     return recs
+
+
+def without(sessions, recs, spans):
+    return ({k: v for k, v in ((k, [r for r in rl if r['session'] not in sessions]) for k, rl in recs.items()) if v}, {s: v for s, v in spans.items() if s not in sessions})
+
+
+def set_aside(files):
+    """The host writes a request once per folder, as <key>.jit (hle_jit.c jit_capture), so the file of a capture that cannot be placed would keep its request out of the image for good.
+    Renamed to <key>.<n>.jit it is still read (load), and the next session writes the request again"""
+    for p in sorted({os.path.join(os.path.realpath(os.path.dirname(f)), os.path.basename(f)) for f in files}):
+        stem, n = p[:-len('.jit')], 1
+        if '.' in os.path.basename(stem) or not os.path.exists(p): continue   # set aside already
+        while os.path.exists(f'{stem}.{n}.jit'): n += 1
+        os.rename(p, f'{stem}.{n}.jit')
 
 
 def load_spans(dirs, masks):
@@ -167,24 +184,35 @@ def load_spans(dirs, masks):
     return out
 
 
-class Unplaced(AssertionError):   # a session's code refers to code memory that none of its own records holds
-    def __init__(self, session, off): super().__init__(f'code offset {off:#x} of session {session:#x} lies in no captured request'); self.session = session
+class Unplaced(AssertionError):   # a session's code refers to code memory that none of its own records holds; request: the key of what its spans say it placed there, or None
+    def __init__(self, session, off, request=None): super().__init__(f'code offset {off:#x} of session {session:#x} lies in no captured request'); self.session = session; self.request = request
 
 
 def build(dirs, out_dir=None, profile=None):
     masks = key_masks(profile); ocs = out_codes(profile)
     recs = load(dirs, masks); extra_spans = load_spans(dirs, masks)
+    # A session with a capture set aside could not be placed: it is tried again only as long as it holds a request that no session without one holds
+    old = {r['session'] for rl in recs.values() for r in rl if r['aside']}
+    need = {r['session'] for rl in recs.values() if all(r['session'] in old for r in rl) for r in rl}
+    recs, extra_spans = without(old - need, recs, extra_spans)
     # A legacy capture session without spans_*.tsv may hold only its later requests and reference non-fixed code memory that none of its own records holds:
-    # leave that session out and build from the rest
-    while True:
-        if not recs: sys.exit('[RED] no captures')
-        try: return build_from(recs, masks, ocs, out_dir, extra_spans)
-        except Unplaced as e:
-            n = sum(r['session'] == e.session for rl in recs.values() for r in rl)
-            only = sum(all(r['session'] == e.session for r in rl) for rl in recs.values())
-            print(f'[RED] capture session {e.session:#x} left out ({e}): its {n} requests, {only} of them captured in no other session', file=sys.stderr)
-            recs = {k: v for k, v in ((k, [r for r in rl if r['session'] != e.session]) for k, rl in recs.items()) if v}
-            extra_spans = {s: v for s, v in extra_spans.items() if s != e.session}
+    # leave that session out, build from the rest and let the host record again what only such sessions hold. A session that refers to one of those requests is left out too,
+    # but its spans name the request: its captures stay as they are, and it is back in the image once the request is
+    left = defaultdict(list)   # key → the files of the sessions that cannot be placed
+    try:
+        while recs:
+            try: return build_from(recs, masks, ocs, out_dir, extra_spans)
+            except Unplaced as e:
+                n = sum(r['session'] == e.session for rl in recs.values() for r in rl)
+                only = sum(all(r['session'] == e.session for r in rl) for rl in recs.values())
+                print(f'[RED] capture session {e.session:#x} left out ({e}): its {n} requests, {only} of them captured in no other session'
+                      + (': build for the Mac again and play those parts there' if only and out_dir else ''), file=sys.stderr)
+                if not e.request:
+                    for k, rl in recs.items(): left[k] += [f for r in rl if r['session'] == e.session for f in r['files']]
+                recs, extra_spans = without({e.session}, recs, extra_spans)
+        sys.exit('[RED] no captures')
+    finally:
+        if out_dir: set_aside(f for k, fs in left.items() if k not in recs for f in fs)
 
 
 def build_from(recs, masks, ocs, out_dir, extra_spans=None):
@@ -240,7 +268,7 @@ def build_from(recs, masks, ocs, out_dir, extra_spans=None):
         if session not in extra_spans:
             for c, n, i in fixed_spans:
                 if c <= off < c + n or (n == 0 and off == c): return i + off - c
-        raise Unplaced(session, off)
+        raise Unplaced(session, off, next((k for c, n, k in extra_spans.get(session, ()) if c <= off < c + n), None))
     def canon(r, v):   # canonical offset of a host address of record r, or None for a constant
         name, off = region_of(r['regs'], v)
         if name is None: return None

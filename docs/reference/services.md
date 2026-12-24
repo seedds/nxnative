@@ -2182,6 +2182,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Found on:** no game: a synthetic test found it, and no game has been seen to create a second environment. [Super Mario 3D All-Stars: Super Mario 64](../../dm/games/010049900F546001/README.md) is the one game that takes this path.
 - **Check:** `t_nro` loads a module alone, dirties its data, bss and relocation slots, and loads it alone again: the data and bss are as rewritten and the slots relocated against the module itself. Without the fix it fails at the first load (no snapshot).
 
+### A request of a left-out JIT capture was never recorded again
+
+- **Symptom:** `[RED] capture session <base> left out …` at every build of the iPhone's image (in `logs/jit_capture.log`), also after the same places were played on the Mac again; the iPhone still stops there with `request <key> … is not in the image`.
+- **Cause:** the Mac host writes a request once per folder, and skips it while `<key>.jit` is there (`hle_jit.c` `jit_capture`). `jit_capture.py` leaves a session out when its code refers to code memory that no capture describes (a session of a host that did not write `spans_*.tsv` yet), but its files kept their names: the requests only that session held were in no image, and no later session wrote them.
+- **Fix:** when a session cannot be placed, `jit_capture.py` renames its files of the requests no other session holds to `<key>.<n>.jit` (`set_aside`), and the `left out` line says to build for the Mac again and play those parts there. That session writes the requests anew, with the spans that place them. The renamed files are still read and none is lost, but their session counts only as long as it holds a request that no other session does. A session that is left out only because it refers to such a request keeps its files, and is in the image again once that request is. `--check` renames nothing.
+- **Found on:** no game: reading the capture code, which [Super Mario 3D All-Stars: Super Mario 64](../../dm/games/010049900F546001/README.md) and [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md) use.
+- **Check:** `test_jit_capture.py` (`test_request_of_left_out_session_is_captured_again`, `test_session_waits_for_a_request_that_is_recorded_again`, `test_session_set_aside_counts_no_more_once_its_requests_are_recorded_again`, `test_every_session_left_out_is_captured_again`).
+
 ### A JIT plugin loaded alone took bindings from the game's NROs
 
 - **Symptom:** none seen on a game. A JIT plugin's undefined weak import could end up pointing into a game NRO, though the plugin runs, on Horizon, in the jit service's own process and links with nothing of the game's; a second `CreateJitEnvironment` before the first was destroyed reset the live plugin's data under it; a plugin's deactivation skipped the loader's locks and its check of stacks borrowing NRO data.

@@ -195,6 +195,7 @@ static void jit_capture(jit_env *e, uint64_t cmd, const void *in, size_t in_size
     char key[33]; jit_key(key, cmd, c0_in, in, in_size, d32, data_size, ish);
     uint8_t md[32]; data_mask(md, c0_in, in, in_size, d32, data_size);
     jit_capture_span(e, cmd, data_size, md, d32, ish, o0);
+    // Once per folder. jit_capture.py renames the file of a capture it cannot place (set_aside), so that the request is written again
     char p[1024], t[1100]; snprintf(p, sizeof p, "%s/%s.jit", jit_capture_dir(), key);
     if (access(p, F_OK) == 0) return;
     jit_region r[g_nmod + 3]; uint32_t nr = 0;

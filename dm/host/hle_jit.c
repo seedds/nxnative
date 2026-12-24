@@ -30,6 +30,7 @@ typedef struct {
     uint64_t (*ctl)(int *ret, jit_config *cfg, uint64_t cmd, const void *in, size_t in_size, void *out, size_t out_size);
     pthread_mutex_t mu;   // one request at a time, as the service's session serves them
     uint64_t ncalls[8], nbytes[8], ns[8];   // GenerateCode per command (0-7)
+    uint64_t run;   // a random number: the capture session (the code memory's address comes back in another run)
 } jit_env;
 
 static int jit_log_all(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_JIT_LOG"); v = e && atoi(e); } return v; }
@@ -173,18 +174,18 @@ static void hex_enc(char *out, const uint8_t *in, size_t n) {
     for (size_t i = 0; i < n; i++) { out[2 * i] = h[in[i] >> 4]; out[2 * i + 1] = h[in[i] & 15]; }
     out[2 * n] = 0;
 }
-// Every GenerateCode call in a capture session appends its (offset, size) span to spans_<rx>.tsv, even when <key>.jit already exists on disk from an earlier session:
+// Every GenerateCode call in a capture session appends its (offset, size) span to spans_<run>.tsv, even when <key>.jit already exists on disk from an earlier session:
 // dm/tools/jit_capture.py needs every session's code-memory layout to relocate references from later requests into earlier ones (e.g. boot code skipped on play session 2+).
 static void jit_capture_span(jit_env *e, uint64_t cmd, size_t data_size, const uint8_t md[32], const uint8_t d32[32], const uint8_t ish[32], const jit_range *o0) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     char p[1100], mdh[65], rawh[65], ishh[65];
-    snprintf(p, sizeof p, "%s/spans_%llx.tsv", jit_capture_dir(), (unsigned long long)e->rx);
+    snprintf(p, sizeof p, "%s/spans_%llx.tsv", jit_capture_dir(), (unsigned long long)e->run);
     hex_enc(mdh, md, 32); hex_enc(rawh, d32, 32); hex_enc(ishh, ish, 32);
     pthread_mutex_lock(&mu);
     FILE *f = fopen(p, "a");
     if (f) {
         fprintf(f, "%llx\t%llu\t%zu\t%s\t%s\t%s\t%llx\t%llx\n",
-                (unsigned long long)e->rx, (unsigned long long)cmd, data_size, mdh, rawh, ishh, (unsigned long long)o0->offset, (unsigned long long)o0->size);
+                (unsigned long long)e->run, (unsigned long long)cmd, data_size, mdh, rawh, ishh, (unsigned long long)o0->offset, (unsigned long long)o0->size);
         fclose(f);
     }
     pthread_mutex_unlock(&mu);
@@ -197,11 +198,12 @@ static void jit_capture(jit_env *e, uint64_t cmd, const void *in, size_t in_size
     jit_capture_span(e, cmd, data_size, md, d32, ish, o0);
     char p[1024], t[1100]; snprintf(p, sizeof p, "%s/%s.jit", jit_capture_dir(), key);
     if (access(p, F_OK) == 0) return;
-    jit_region r[g_nmod + 3]; uint32_t nr = 0;
+    jit_region r[g_nmod + 4]; uint32_t nr = 0;
     for (int i = 0; i < g_nmod; i++) { strlcpy(r[nr].name, g_mod[i].name, 16); r[nr].base = (uint64_t)g_mod[i].base; r[nr].size = g_mod[i].size; r[nr].pre = g_mod[i].patch_off < 0 ? (uint64_t)-g_mod[i].patch_off : 0; nr++; }
     strlcpy(r[nr].name, "jit_rx", 16); r[nr].base = e->rx; r[nr].size = e->rx_size; r[nr].pre = 0; nr++;
     strlcpy(r[nr].name, "jit_ro", 16); r[nr].base = e->ro; r[nr].size = e->ro_size; r[nr].pre = 0; nr++;
     strlcpy(r[nr].name, "jit_tmem", 16); r[nr].base = e->cfg.tmem.offset; r[nr].size = e->cfg.tmem.size; r[nr].pre = 0; nr++;
+    strlcpy(r[nr].name, "jit_run", 16); r[nr].base = e->run; r[nr].size = 0; r[nr].pre = 0; nr++;   // no region: the session's number
     snprintf(t, sizeof t, "%s.%d.tmp", p, getpid());
     FILE *f = fopen(t, "wb"); if (!f) { static int red; if (!red++) LOG("[RED] jit capture cannot write to %s", jit_capture_dir()); return; }
     uint32_t c32 = (uint32_t)cmd; uint64_t hd[4] = {c0_in->offset, c0_in->size, in_size, data_size};
@@ -260,7 +262,7 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
     if (!m) die("jit::CreateJitEnvironment: no rewritten NRO with SHA-256 %s… (%u bytes): the plugin is not in the patched modules' nro.tsv", hx, n);
     jit_env *e = calloc(1, sizeof *e);
     pthread_mutex_init(&e->mu, NULL);
-    e->plugin = m;
+    e->plugin = m; arc4random_buf(&e->run, sizeof e->run);
     uint8_t *rx = NULL;
 #if TARGET_OS_IPHONE
     die("jit::CreateJitEnvironment: iOS runs no code generated at run time");

@@ -117,6 +117,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
 	$(B)/t_fs_archive
 	$(B)/t_nro
+	$(B)/t_jit_capture
 	$(B)/t_symbols
 	$(B)/t_gates
 	$(B)/t_server_environment
@@ -127,6 +128,7 @@ $(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
 $(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
 run: $(B)/t_nro
+run: $(B)/t_jit_capture
 run: $(B)/t_album
 $(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_album.c -framework CoreFoundation -framework CoreGraphics -framework ImageIO
@@ -177,6 +179,8 @@ system-event: $(B)/t_system_event
 	$(B)/t_system_event
 $(B)/t_nro: t_nro.c ../loader.c ../hle_ro.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_nro.c
+$(B)/t_jit_capture: t_jit_capture.c ../hle_jit.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_jit_capture.c
 .PHONY: nro
 nro: $(B)/t_nro
 	$(B)/t_nro

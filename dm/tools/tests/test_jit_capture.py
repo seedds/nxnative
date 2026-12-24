@@ -46,9 +46,10 @@ class JitCapture(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
 
-    def session(self, name, main_base, rx_base, dyn_pc):
+    def session(self, name, main_base, rx_base, dyn_pc, run=None):
         d = self.tmp / name; d.mkdir()
         regs = [('main', main_base, MAIN), ('jit_rx', rx_base, RX), ('jit_ro', 0x7000000000, RO), ('jit_tmem', 0x7100000000, 0x4000)]
+        if run is not None: regs.append(('jit_run', run, 0))
         # The boot request at 0: an address into main, then a jump; its output holds a pointer into its own code (+0x1c)
         boot = mov64(16, main_base + 0x1234) + [BR_X16] + [RET] * 3
         record(d, 1, 0, boot, struct.pack("<QQ", 7, rx_base + 0x1c), regs, key='boot')
@@ -165,6 +166,46 @@ class JitCapture(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err): self.assertEqual(jc.build([str(a), str(b_), str(c)], str(out)), 0)
         self.assertNotIn('main was at the same base', err.getvalue())
+
+    def test_two_runs_at_one_address_stay_apart(self):
+        # The code memory came to the same address in two runs, and each placed a block of its own at 0x100: the second run's next block refers to the second run's
+        play = self.tmp / 'play'; play.mkdir(); rx = 0x20_0000_0000; out = struct.pack('<II', 3, 0); keys = {}
+        for run, main, pc, off, words in ((0x11, 0x10_0000_0000, 0x80001000, 0x100, [RET] * 5), (0x22, 0x10_0400_0000, 0x80002000, 0x100, [RET] * 5),
+                                          (0x22, 0x10_0400_0000, 0x80003000, 0x180, mov64(17, rx + 0x100) + [RET])):
+            regs = [('main', main, MAIN), ('jit_rx', rx, RX), ('jit_ro', 0x7000000000, RO), ('jit_tmem', 0x7100000000, 0x4000), ('jit_run', run, 0)]
+            data = struct.pack('<II', pc, 1); d = data.ljust(32, b'\0'); z = bytes(32)
+            record(play, 4, off, words, out, regs, data=data, key=f'dyn{pc:x}')
+            with open(play / f'spans_{run:x}.tsv', 'a') as f: f.write(f'{run:x}\t4\t8\t{d.hex()}\t{d.hex()}\t{z.hex()}\t{off:x}\t{4 * len(words):x}\n')
+            keys[pc] = jc.rekey({'cmd': 4, 'dsize': 8, 'data': d, 'raw': d, 'insha': z}, {})
+        self.assertEqual(jc.build([str(play)], str(self.tmp / 'img')), 0)
+        img = (self.tmp / 'img/jit.img').read_bytes()
+        at = {r.split('\t')[1]: int(r.split('\t')[3], 16) for r in (self.tmp / 'img/jit.tsv').read_text().splitlines() if r.startswith('req\t')}
+        self.assertEqual(decode_adrp_add(img, at[keys[0x80003000]]), at[keys[0x80002000]])
+
+    def test_output_needs_capture_at_another_address(self):
+        # Two runs at one address cannot tell the boot output's pointer into the code memory from data, as one capture cannot; a run at another address does
+        a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000, run=0x11)
+        b_ = self.session('b', 0x10_0400_0000, 0x20_0000_0000, 0x80002000, run=0x22)
+        with self.assertRaisesRegex(AssertionError, 'capture it again'): jc.build([str(a), str(b_)], str(self.tmp / 'img'))
+        c = self.session('c', 0x10_0000_0000, 0x20_0800_0000, 0x80003000, run=0x33)
+        self.assertEqual(jc.build([str(a), str(b_), str(c)], str(self.tmp / 'img')), 0)
+        boot = next(r.split('\t') for r in (self.tmp / 'img/jit.tsv').read_text().splitlines() if r.startswith('req\t') and r.split('\t')[2] == '1')
+        self.assertEqual(boot[10], '8=jit_rx+1c')
+
+    def test_output_word_is_compared_where_its_region_moved(self):
+        # The output holds an address into sdk. The capture with most regions elsewhere has sdk at the same base, another one tells the address from data; so does one at the same code memory address
+        def cap(name, run, rx, main, ro, sdk):
+            d = self.tmp / name; d.mkdir()
+            record(d, 1, 0, [RET] * 4, struct.pack('<QQ', 7, sdk + 0x100), [('main', main, MAIN), ('sdk', sdk, MAIN), ('jit_rx', rx, RX), ('jit_ro', ro, RO), ('jit_tmem', 0x7100000000, 0x4000), ('jit_run', run, 0)], key='boot')
+            return str(d)
+        def reloc(*dirs):
+            self.assertEqual(jc.build(dirs, str(self.tmp / 'img')), 0)
+            return next(r for r in (self.tmp / 'img/jit.tsv').read_text().splitlines() if r.startswith('req\t')).split('\t')[10]
+        a = cap('a', 0x11, 0x20_0000_0000, 0x10_0000_0000, 0x70_0000_0000, 0x18_0000_0000)
+        b_ = cap('b', 0x22, 0x20_0800_0000, 0x10_0000_0000, 0x70_0000_0000, 0x18_0400_0000)
+        c = cap('c', 0x33, 0x20_0800_0000, 0x10_0400_0000, 0x70_0400_0000, 0x18_0000_0000)
+        d = cap('d', 0x44, 0x20_0000_0000, 0x10_0000_0000, 0x70_0000_0000, 0x18_0400_0000)
+        self.assertEqual(reloc(a, b_, c), '8=sdk+100'); self.assertEqual(reloc(a, d), '8=sdk+100')
 
     def test_output_needs_second_capture(self):
         a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000)

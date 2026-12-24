@@ -4425,6 +4425,32 @@ struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's chang
 enum { VLOG_N = 4096 };
 static struct vpool **g_vp; static int g_nvp, g_cvp, g_nvp_oversized;   // the pools with a range of their own, sorted by base, under g_vp_mu
 static _Atomic int g_nvp_count;   // mirror of g_nvp for lockless fast-path checks when no sparse virtual pools exist
+static _Atomic uint64_t g_vp_bbox_seq, g_vp_min_lo = UINT64_MAX, g_vp_max_hi = 0;   // seqlock-protected bounding box over all live g_vp reservations
+static void vpool_bbox_update_locked(void) {   // caller holds g_vp_mu
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < g_nvp; i++) {
+        uint64_t b = (uint64_t)(uintptr_t)g_vp[i]->base;
+        uint64_t span = g_vp[i]->size > g_vp[i]->len ? g_vp[i]->size : g_vp[i]->len;
+        uint64_t e = span > UINT64_MAX - b ? UINT64_MAX : b + span;
+        if (b < lo) lo = b;
+        if (e > hi) hi = e;
+    }
+    uint64_t s = atomic_load_explicit(&g_vp_bbox_seq, memory_order_relaxed);
+    atomic_store_explicit(&g_vp_bbox_seq, s + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&g_vp_min_lo, lo, memory_order_relaxed);
+    atomic_store_explicit(&g_vp_max_hi, hi, memory_order_relaxed);
+    atomic_store_explicit(&g_vp_bbox_seq, s + 2, memory_order_release);
+}
+static inline int vpool_outside_bbox(uint64_t lo, uint64_t hi) {
+    uint64_t s1 = atomic_load_explicit(&g_vp_bbox_seq, memory_order_acquire);
+    if (s1 & 1u) return 0;
+    uint64_t min_lo = atomic_load_explicit(&g_vp_min_lo, memory_order_relaxed);
+    uint64_t max_hi = atomic_load_explicit(&g_vp_max_hi, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    uint64_t s2 = atomic_load_explicit(&g_vp_bbox_seq, memory_order_relaxed);
+    return s1 == s2 && (hi <= min_lo || lo >= max_hi);
+}
 static os_unfair_lock g_vp_mu = OS_UNFAIR_LOCK_INIT;
 static int vpool_first_ending_after(uint64_t lo) {   // caller holds g_vp_mu: first pool with base + len > lo (g_vp reservations are disjoint and sorted by base)
     int l = 0, r = g_nvp;
@@ -4515,6 +4541,7 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     memmove(g_vp + ins + 1, g_vp + ins, (size_t)(g_nvp - ins) * sizeof *g_vp);
     g_vp[ins] = v; g_nvp++; o->vp = v;
     if (v->size > v->len) g_nvp_oversized++;
+    vpool_bbox_update_locked();
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     os_unfair_lock_unlock(&g_vp_mu);
@@ -4543,6 +4570,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
         for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { memmove(g_vp + i, g_vp + i + 1, (size_t)(g_nvp - 1 - i) * sizeof *g_vp); g_nvp--; break; }
     }
     if (v->size > v->len && g_nvp_oversized > 0) g_nvp_oversized--;
+    vpool_bbox_update_locked();
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     for (size_t k = 0; k < v->nsh; k++) { atomic_fetch_sub(&g_sh_bytes, v->sh[k].size); vshadow_free(&v->sh[k]); }
     if (v->nsh) atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
@@ -5818,6 +5846,9 @@ NVN(nvnCommandBufferMultiDrawArraysIndirectCount, void, NVNcommandBuffer *c, NVN
 // Whether the host can read n bytes at a guest address: outside a sparse virtual pool always; inside one only where pages are mapped (nvn_mtl.m reads multi-draw counts there)
 int nvn_host_readable(uint64_t a, uint64_t n) {
     if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 1;
+    uint64_t span = n ? n : 1u;
+    uint64_t end = span > UINT64_MAX - a ? UINT64_MAX : a + span;
+    if (vpool_outside_bbox(a, end)) return 1;
     int ok = 1; os_unfair_lock_lock(&g_vp_mu);
     const struct vpool *v = vpool_find_locked(a);
     if (v) {
@@ -5841,6 +5872,7 @@ static int vpool_virtual_overlap(uint64_t lo, uint64_t hi) {   // caller holds g
 }
 int nvn_sparse_alias(uint64_t lo, uint64_t hi) {
     if (hi <= lo || !atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    if (vpool_outside_bbox(lo, hi)) return 0;
     os_unfair_lock_lock(&g_vp_mu);
     int r = vpool_virtual_overlap(lo, hi);
     os_unfair_lock_unlock(&g_vp_mu); return r;

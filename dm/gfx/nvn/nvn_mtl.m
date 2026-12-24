@@ -2075,6 +2075,72 @@ static void pidx_sort(void) {
     }
     g_pidx_ok = 1;
 }
+static inline int pidx_less_ent(const pool_ent *a, const pool_ent *b) {
+    return a->lo != b->lo ? a->lo < b->lo : a->hi > b->hi;
+}
+static int pidx_lower_bound(const pool_ent *target, int n) {
+    int l = 0, r = n;
+    while (l < r) {
+        int m = l + (r - l) / 2;
+        if (pidx_less_ent(&g_pools[g_pidx[m]], target)) l = m + 1;
+        else r = m;
+    }
+    return l;
+}
+// Incrementally insert newly appended g_pools[idx] into sorted g_pidx/g_pidx_maxhi (caller holds g_mu).
+static void pidx_insert_locked(int idx) {
+    if (!g_pidx_ok) return;
+    if (g_pidx_cap < g_npool) {
+        g_pidx_cap = g_npool * 2;
+        g_pidx = realloc_or_die(g_pidx, (size_t)g_pidx_cap * sizeof *g_pidx, "the memory pool index");
+        g_pidx_maxhi = realloc_or_die(g_pidx_maxhi, (size_t)g_pidx_cap * sizeof *g_pidx_maxhi, "the memory pool index max hi");
+    }
+    int n = g_npool - 1;
+    int pos = pidx_lower_bound(&g_pools[idx], n);
+    if (pos < n) {
+        memmove(g_pidx + pos + 1, g_pidx + pos, (size_t)(n - pos) * sizeof *g_pidx);
+        memmove(g_pidx_maxhi + pos + 1, g_pidx_maxhi + pos, (size_t)(n - pos) * sizeof *g_pidx_maxhi);
+    }
+    g_pidx[pos] = idx;
+    uintptr_t mx = pos > 0 ? g_pidx_maxhi[pos - 1] : 0;
+    for (int k = pos; k < g_npool; k++) {
+        uintptr_t h = g_pools[g_pidx[k]].hi;
+        if (h > mx) mx = h;
+        if (k > pos && g_pidx_maxhi[k] == mx) break;
+        g_pidx_maxhi[k] = mx;
+    }
+}
+// Incrementally update sorted g_pidx/g_pidx_maxhi right before swap-removing g_pools[rm] with g_pools[last] (caller holds g_mu).
+static void pidx_before_swap_remove_locked(int rm, int last) {
+    if (!g_pidx_ok) return;
+    int pos_rm = -1, pos_last = -1;
+    int lb = pidx_lower_bound(&g_pools[rm], g_npool);
+    for (int k = lb; k < g_npool && g_pools[g_pidx[k]].lo == g_pools[rm].lo; k++) {
+        if (g_pidx[k] == rm) { pos_rm = k; break; }
+    }
+    if (pos_rm < 0) { g_pidx_ok = 0; return; }
+    if (rm != last) {
+        int lb2 = pidx_lower_bound(&g_pools[last], g_npool);
+        for (int k = lb2; k < g_npool && g_pools[g_pidx[k]].lo == g_pools[last].lo; k++) {
+            if (g_pidx[k] == last) { pos_last = k; break; }
+        }
+        if (pos_last < 0) { g_pidx_ok = 0; return; }
+        g_pidx[pos_last] = rm;
+    }
+    int n_after = g_npool - 1;
+    if (pos_rm < n_after) {
+        memmove(g_pidx + pos_rm, g_pidx + pos_rm + 1, (size_t)(n_after - pos_rm) * sizeof *g_pidx);
+        memmove(g_pidx_maxhi + pos_rm, g_pidx_maxhi + pos_rm + 1, (size_t)(n_after - pos_rm) * sizeof *g_pidx_maxhi);
+    }
+    uintptr_t mx = pos_rm > 0 ? g_pidx_maxhi[pos_rm - 1] : 0;
+    for (int k = pos_rm; k < n_after; k++) {
+        int pid = g_pidx[k] == rm ? last : g_pidx[k];
+        uintptr_t h = g_pools[pid].hi;
+        if (h > mx) mx = h;
+        if (g_pidx_maxhi[k] == mx) break;
+        g_pidx_maxhi[k] = mx;
+    }
+}
 // First index in sorted g_pidx whose non-REACH_SPAN pool could overlap [lo, hi). Caller holds g_mu with pidx_sort() current.
 static int pidx_first_base_overlap(uintptr_t lo) {
     int a = 0, b = g_npool - 1, hit = -1;
@@ -2369,8 +2435,9 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     }
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
-    g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the address index and the per-thread caches are invalid (pool_find, pc_get)
+    g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the per-thread caches are invalid (pool_find, pc_get)
     g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0};   // buffer materialized on first residency (pool_res / gmem_map)
+    pidx_insert_locked(g_npool - 1);
     g_pool_adds++;
 }
 void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags) {
@@ -2441,7 +2508,8 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
                 [g_dead_pools addObject:b];
             }
-            g_pools[i] = g_pools[--g_npool]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
+            pidx_before_swap_remove_locked(i, g_npool - 1);
+            g_pools[i] = g_pools[--g_npool]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
             if (i < g_npool) big_moved(i);   // the entry moved into this place
             if (bg < 0) break;   // a large pool has an entry per chunk
             i--; }
@@ -2456,7 +2524,8 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 [g_dead_pools addObject:b];
             }
             g_nspan--;
-            g_pools[i] = g_pools[--g_npool]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
+            pidx_before_swap_remove_locked(i, g_npool - 1);
+            g_pools[i] = g_pools[--g_npool]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
             if (i < g_npool) big_moved(i);
             i--;
         }
@@ -3083,7 +3152,9 @@ static int rc_value(uint64_t addr, uint64_t *v) {   // 0 = unknown at encode tim
 // Counter records need not share a page with the buffer write. Include the previous
 // seven bytes so even an unaligned eight-byte counter crossing a page is covered.
 static rc_report *rc_containing(uint64_t addr) {
+    if (!g_rc_page_n) return NULL;
     uint64_t first=(addr>7 ? addr-7 : 0)>>12, last=addr>>12;
+    if (last<g_rc_page_order[0] || first>g_rc_page_order[g_rc_page_n-1]) return NULL;
     for (uint64_t page=first;page<=last;page++)
         for (rc_report *r=nvn_hm_get(&g_rc_pages,&page);r;r=r->page_next)
             if (addr>=r->addr && addr-r->addr<8) return r;
@@ -3139,8 +3210,9 @@ static void rc_overwrite(rc_report *r, uint64_t dst, uint64_t n, const void *dat
 // This does not make CPU-landed query reports ordered GPU sources: arbitrary
 // shader-produced predicates and GPU reads of an unfinished report remain unsupported.
 static void rc_change(uint64_t dst, uint64_t n, const void *data, unsigned period, uint64_t src, int opaque) {
-    if (!g_rc_reports.n || !n) return;
+    if (!g_rc_page_n || !n) return;
     uint64_t first=(dst>7 ? dst-7 : 0)>>12, last=(dst+n-1)>>12;
+    if (last<g_rc_page_order[0] || first>g_rc_page_order[g_rc_page_n-1]) return;
     // Large writable bindings are common on every draw. Search the recorded page
     // addresses, then visit only intersecting pages; scanning every report made
     // unrelated storage buffers cost several milliseconds per frame.
@@ -4424,12 +4496,13 @@ static void gww_prune(uint64_t done) {
     }
     g_ngww = k;
 }
+static uint64_t g_gww_max_fence;
 static void gww_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
     for (int i = 0; i < g_ngww; i++) {
-        if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; return; }
+        if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; if (fence > g_gww_max_fence) g_gww_max_fence = fence; return; }
     }
     if (g_ngww == GWW_N) gww_prune(done);
-    if (g_ngww < GWW_N) { g_gww[g_ngww].lo = lo; g_gww[g_ngww].hi = hi; g_gww[g_ngww++].fence = fence; }
+    if (g_ngww < GWW_N) { g_gww[g_ngww].lo = lo; g_gww[g_ngww].hi = hi; g_gww[g_ngww++].fence = fence; if (fence > g_gww_max_fence) g_gww_max_fence = fence; }
     else if (fence > g_gw_all) g_gw_all = fence;
 }
 // ---------- Submit-time uniform snapshots (DM_NVN_UB_SNAP) ----------
@@ -5316,7 +5389,9 @@ static int gw_live_in(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi) 
     if (hi <= lo) return 0;
     uint64_t done = g_done;   // read without the lock as elsewhere: a stale value only refuses more
     if (g_gw_all > done) return 1;
-    for (int i = 0; i < g_ngww; i++) if (g_gww[i].fence > done && lo < g_gww[i].hi && g_gww[i].lo < hi) return 1;
+    if (g_gww_max_fence > done) {
+        for (int i = 0; i < g_ngww; i++) if (g_gww[i].fence > done && lo < g_gww[i].hi && g_gww[i].lo < hi) return 1;
+    }
     return gw_set_live(t, bits, lo, hi, done);
 }
 // The records the host writes into guest memory when a submission completes (post_run): counter reports and samples-passed results, 16 bytes each. Until then memory holds what was there
@@ -17104,8 +17179,12 @@ static inline int args_changed(int st) { return g_args_gen[st] > g_args_wrote[st
 // Only the uniform slots change, so it marks them as a binding change does (args_dirty_ubo): a block whose shader reads its uniforms only as uniforms is patched (encode_args_)
 static void ubd_dirty(uint64_t lo, uint64_t hi) {
     for (int st = 0; st < NVN_RESOURCE_STAGES; st++) {
+        uint16_t mask = S.ubo_set[st];
+        if (!mask) continue;
         uint64_t seq = 0;
-        for (int r = 0; r < 16; r++) {
+        while (mask) {
+            int r = __builtin_ctz(mask);
+            mask &= (uint16_t)(mask - 1);
             const p_bind_buf *u = &S.ubo[st][r];
             uint64_t sz = u->size > UINT64_MAX - 255ull ? UINT64_MAX : u->size ? (u->size + 255ull) & ~UINT64_C(255) : 1ull;
             if (u->addr && (sz > UINT64_MAX - u->addr || (lo < u->addr + sz && u->addr < hi))) {
@@ -36439,7 +36518,8 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
 }
 // The other side of t's pair as registered (*o): 1 when t has one. Takes g_bcp_lk only, so any thread may ask, holding g_rmu or not
 static int bcp_find(const tex_t *t, tex_t *o) {
-    int k = bcp_kind(t); if (!k || !g_bcp_idx.n || !bcp_on()) return 0;
+    if (!g_bcp_idx.n || !bcp_on()) return 0;
+    int k = bcp_kind(t); if (!k) return 0;
     int got = 0; const void *key = t->mem;
     os_unfair_lock_lock(&g_bcp_lk);
     const bcp_cell *c = nvn_hm_get(&g_bcp_idx, &key);
@@ -36605,7 +36685,7 @@ static void bcp_up_follow(const tex_t *t, id<MTLTexture> mt) {
 enum { BCP_PEND = 16 };
 static struct { tex_t written, other; uint32_t levels; } g_bcp_pend[BCP_PEND];   // pair found when noted: the flush runs in rp_end_at and may hold g_rmu
 static void bcp_wrote(const tex_t *t, id<MTLTexture> m, unsigned level) {
-    if (!bcp_kind(t) || !g_bcp_idx.n || level >= 32) return;
+    if (!g_bcp_idx.n || level >= 32 || !bcp_kind(t)) return;
     tex_t o; if (!bcp_before(t, m, &o)) return;
     uint32_t bit = 1u << level;
     for (int i = 0; i < g_nbcp; i++) if (g_bcp_pend[i].written.serial == t->serial && g_bcp_pend[i].written.mem == t->mem) { g_bcp_pend[i].levels |= bit; return; }
@@ -36652,7 +36732,7 @@ static int bc_alias_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
     int nz = c->sr.depth ? c->sr.depth : 1;
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || nz <= 0 || nz != (c->dr.depth ? c->dr.depth : 1) || c->sr.width <= 0 || c->sr.height <= 0
         || c->sr.xoffset < 0 || c->sr.yoffset < 0 || c->sr.zoffset < 0 || c->dr.xoffset < 0 || c->dr.yoffset < 0 || c->dr.zoffset < 0) return 0;
-    if (bcp_kind(dt) <= 0 || dl >= MAX(dt->d.levels, 1u) || !bcp_find(dt, &o)) return 0;
+    if (!g_bcp_idx.n || bcp_kind(dt) <= 0 || dl >= MAX(dt->d.levels, 1u) || !bcp_find(dt, &o)) return 0;
     id<MTLTexture> have = bcp_have(dt);
     if (have && dl < have.mipmapLevelCount) return 0;   // an already-backed alias that holds dl takes the copy, and its pair follows (bcp_after)
     id<MTLTexture> bc = tex_mtl_replay(&o); while (bc.parentTexture) bc = bc.parentTexture;

@@ -92,6 +92,75 @@ int main(void) { @autoreleasepool {
     CHECK("and makes it resident", pool_resident(cb));
     buf_fin(&cbuf); pool_fin(&cp); pool_fin(&dp); pool_fin(&up);
     munmap(code, n); munmap(data, n); munmap(unified, n);
+
+    // Incremental g_pidx / g_pidx_maxhi maintenance: verify order and prefix maxima stay identical to pidx_sort()
+    // across out-of-order inserts, equal-lo ties, and swap-removes (rm == last and rm != last).
+    {
+        uint8_t *slab = mmap(NULL, 64u << 20, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (slab == MAP_FAILED) abort();
+        const struct { size_t off, sz; } specs[6] = {
+            {32u << 20, 4u << 20}, {8u << 20, 12u << 20}, {8u << 20, 4u << 20},
+            {48u << 20, 2u << 20}, {0, 2u << 20}, {16u << 20, 6u << 20},
+        };
+        int (^check_pidx)(void) = ^int(void) {
+            os_unfair_lock_lock(&g_mu);
+            int ok = g_pidx_ok != 0;
+            int n_cur = g_npool;
+            int *inc_idx = malloc((size_t)(n_cur ? n_cur : 1) * sizeof *inc_idx);
+            uintptr_t *inc_mx = malloc((size_t)(n_cur ? n_cur : 1) * sizeof *inc_mx);
+            if (n_cur) {
+                memcpy(inc_idx, g_pidx, (size_t)n_cur * sizeof *inc_idx);
+                memcpy(inc_mx, g_pidx_maxhi, (size_t)n_cur * sizeof *inc_mx);
+            }
+            // Verify strictly ordered by pidx_cmp and prefix maxhi matches fresh pidx_sort()
+            for (int k = 0; k < n_cur && ok; k++) {
+                if (inc_idx[k] < 0 || inc_idx[k] >= n_cur) ok = 0;
+                if (k > 0 && pidx_less_ent(&g_pools[inc_idx[k]], &g_pools[inc_idx[k - 1]])) ok = 0;
+            }
+            g_pidx_ok = 0;
+            pidx_sort();
+            for (int k = 0; k < n_cur && ok; k++) {
+                if (inc_mx[k] != g_pidx_maxhi[k]) ok = 0;
+                if (g_pools[inc_idx[k]].lo != g_pools[g_pidx[k]].lo || g_pools[inc_idx[k]].hi != g_pools[g_pidx[k]].hi) ok = 0;
+            }
+            free(inc_idx); free(inc_mx);
+            os_unfair_lock_unlock(&g_mu);
+            return ok;
+        };
+        os_unfair_lock_lock(&g_mu); pidx_sort(); os_unfair_lock_unlock(&g_mu);
+        for (int i = 0; i < 6; i++) {
+            mtl_pool_add(slab + specs[i].off, specs[i].sz);
+            CHECK("incremental pidx insert matches pidx_sort", check_pidx());
+        }
+        // Remove in mixed order: middle (rm != last), equal-lo tie, last (rm == last), remaining
+        const int order[6] = {1, 4, 2, 5, 0, 3};
+        for (int i = 0; i < 6; i++) {
+            mtl_pool_del(slab + specs[order[i]].off);
+            CHECK("incremental pidx swap-remove matches pidx_sort", check_pidx());
+        }
+        munmap(slab, 64u << 20);
+    }
+
+    // Sparse virtual pool bounding box: non-sparse addresses fast-reject, sparse addresses are detected, and UINT64_MAX/n=0 does not overflow
+    {
+        NVNmemoryPool vp1, vp2;
+        pb_def(&pb); pb_sto(&pb, NULL, 16u << 20);
+        pb_flg(&pb, NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        CHECK("sparse virtual pool 1 initializes", pool_init(&vp1, &pb));
+        CHECK("sparse virtual pool 2 initializes", pool_init(&vp2, &pb));
+        uint64_t a1 = pool_addr(&vp1), a2 = pool_addr(&vp2);
+        CHECK("sparse pool 1 address is flagged as sparse alias", nvn_sparse_alias(a1, a1 + 4096));
+        CHECK("sparse pool 2 address is flagged as sparse alias", nvn_sparse_alias(a2, a2 + 4096));
+        CHECK("unmapped sparse pool 1 address is not host readable", !nvn_host_readable(a1, 4096));
+        CHECK("address below sparse bbox is not sparse alias", !nvn_sparse_alias(0x1000, 0x2000));
+        CHECK("address below sparse bbox is host readable", nvn_host_readable(0x1000, 4096));
+        CHECK("UINT64_MAX with n=0 does not overflow bbox check", nvn_host_readable(UINT64_MAX, 0));
+        pool_fin(&vp1);
+        CHECK("remaining sparse pool 2 still flagged after pool 1 drop", nvn_sparse_alias(a2, a2 + 4096));
+        pool_fin(&vp2);
+        CHECK("no sparse alias after all sparse pools drop", !nvn_sparse_alias(a2, a2 + 4096));
+    }
+
     printf("t_addr_known: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

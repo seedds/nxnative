@@ -94,7 +94,81 @@ static size_t g_gf_chunk;          // each g_as file's size; the last one holds 
 static size_t g_gf_chunk_pref;     // DM_GUEST_FILE_CHUNK (default 1G)
 static uint64_t g_gf_min_free;     // DM_GUEST_FILE_MIN_FREE in bytes: the free space on the files' disk, less what the dirty pages may still take, under which the game is stopped; 0 = never
 static int g_gf_punch = 1;         // DM_GUEST_FILE_PUNCH=0: what the game gives back keeps its disk blocks (only PROT_NONE), as before
+static _Atomic int g_gf_prefetch = 1;   // DM_GUEST_FILE_PREFETCH=0: disable async MADV_WILLNEED prefetch when guest files are active
 static _Atomic uint64_t g_gf_punched;   // bytes given back as holes (guest_file_punch)
+
+// Bounded coalescing async prefetch queue (QOS_CLASS_UTILITY) so newly device-shared
+// file-backed ranges fault-ahead asynchronously via madvise(MADV_WILLNEED) off the submit/main threads.
+#define GF_PF_CAP 128
+#define GF_PF_STEP (16u << 20)
+static struct { uintptr_t lo, hi; } g_gf_pf_ring[GF_PF_CAP];
+static int g_gf_pf_head, g_gf_pf_count, g_gf_pf_started;
+static pthread_mutex_t g_gf_pf_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_gf_pf_cv = PTHREAD_COND_INITIALIZER;
+
+static void *gf_prefetch_thread(void *arg) {
+    (void)arg;
+    pthread_setname_np("dm guest prefetch");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    for (;;) {
+        pthread_mutex_lock(&g_gf_pf_mu);
+        while (!g_gf_pf_count) pthread_cond_wait(&g_gf_pf_cv, &g_gf_pf_mu);
+        uintptr_t lo = g_gf_pf_ring[g_gf_pf_head].lo;
+        uintptr_t hi = g_gf_pf_ring[g_gf_pf_head].hi;
+        uintptr_t step = hi - lo > GF_PF_STEP ? GF_PF_STEP : hi - lo;
+        if (lo + step < hi) {
+            g_gf_pf_ring[g_gf_pf_head].lo = lo + step;
+        } else {
+            g_gf_pf_head = (g_gf_pf_head + 1) % GF_PF_CAP;
+            g_gf_pf_count--;
+        }
+        pthread_mutex_unlock(&g_gf_pf_mu);
+        (void)madvise((void *)lo, (size_t)step, MADV_WILLNEED);
+    }
+    return NULL;
+}
+
+void dm_guest_file_prefetch(const void *addr, size_t len) {
+    if (!addr || !len || !atomic_load_explicit(&g_gf_prefetch, memory_order_relaxed) || !dm_guest_file_active()) return;
+    uintptr_t pg = (uintptr_t)getpagesize();
+    uintptr_t raw_lo = (uintptr_t)addr;
+    if (len > UINTPTR_MAX - raw_lo) len = UINTPTR_MAX - raw_lo;
+    uintptr_t lo = raw_lo & ~(pg - 1);
+    uintptr_t raw_hi = raw_lo + len;
+    uintptr_t hi = (raw_hi <= UINTPTR_MAX - (pg - 1)) ? ((raw_hi + pg - 1) & ~(pg - 1)) : (UINTPTR_MAX & ~(pg - 1));
+    if (hi <= lo) return;
+    pthread_mutex_lock(&g_gf_pf_mu);
+    if (!g_gf_pf_started) {
+        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_t th;
+        if (!pthread_create(&th, &a, gf_prefetch_thread, NULL)) g_gf_pf_started = 1;
+        pthread_attr_destroy(&a);
+    }
+    if (g_gf_pf_started) {
+        int merged = 0;
+        for (int i = 0; i < g_gf_pf_count; i++) {
+            int idx = (g_gf_pf_head + i) % GF_PF_CAP;
+            if (lo <= g_gf_pf_ring[idx].hi && hi >= g_gf_pf_ring[idx].lo) {
+                if (lo < g_gf_pf_ring[idx].lo) g_gf_pf_ring[idx].lo = lo;
+                if (hi > g_gf_pf_ring[idx].hi) g_gf_pf_ring[idx].hi = hi;
+                merged = 1;
+                break;
+            }
+        }
+        if (!merged) {
+            if (g_gf_pf_count == GF_PF_CAP) {
+                g_gf_pf_head = (g_gf_pf_head + 1) % GF_PF_CAP;
+                g_gf_pf_count--;
+            }
+            int tail = (g_gf_pf_head + g_gf_pf_count) % GF_PF_CAP;
+            g_gf_pf_ring[tail].lo = lo;
+            g_gf_pf_ring[tail].hi = hi;
+            g_gf_pf_count++;
+        }
+        pthread_cond_signal(&g_gf_pf_cv);
+    }
+    pthread_mutex_unlock(&g_gf_pf_mu);
+}
 
 // Give the files' blocks under [lo, hi) (whole host pages, inside the block) back to the disk with F_PUNCHHOLE. Over a mapped range it also drops the pages, written out or still dirty, and they read 0
 // again (measured on the Mac: a 64 MB shared mapping, half written out: blocks 32 MB → 16 MB after punching a written and a dirty quarter, both read 0, and a later msync writes nothing for them). A
@@ -114,31 +188,74 @@ static void guest_file_punch(uintptr_t lo, uintptr_t hi) {
 // What the dirty pages of the files may still take on disk: the bytes of the block's resident pages that are modified (mincore), each counted whole, though one written out before and
 // dirtied again takes no new block (SEEK_DATA cannot tell them apart: once a file has dirty mapped pages, APFS reports all of it as data). On the Mac the kernel writes nothing back unless
 // it needs the room (0 GB allocated after 30 minutes of Zelda), so there this is what the files hold in effect; the iPad wrote 4 GB out within 10 s of the game touching them.
-// mincore costs about 20 ms a gigabyte of address space on an M4 Mac, touched or not (259 ms for 12.5 GB), so only what the game has opened is asked: the block up to the largest heap
-// so far, the stack region and the alias region up to its high-water mark, plus any file-backed giant module .bss spans. vec (when non-NULL): one byte per host page of g_as. -1 when mincore fails
-static double guest_file_dirty(char *vec, size_t pg) {
-    size_t all = 0;
-    if (g_gf_n && vec) {
+// Calling mincore() across 12-20 GB in one shot holds XNU's vm_map_lock_read for 250-723 ms, starving concurrent mprotect (dirty tracking), MapMemory/UnmapMemory, and Metal allocations.
+// We compute an O(1) upper bound via task_vm_info (phys_footprint + external + 1 GiB, clamped to opened guest spans; falling back to opened_bytes when hole-punching is disabled) to skip
+// mincore whenever free disk space comfortably clears min_free + upper + 2 GiB, and scan in 16 MiB slices yielding between slices whenever mincore is required.
+#define GF_MINCORE_SLICE_BYTES (16u << 20)
+static uint64_t guest_file_opened_bytes(size_t pg) {
+    uint64_t total = 0;
+    if (g_gf_n) {
         size_t np = g_reserve / pg;
         struct { uint8_t *a; size_t n; } r[3] = {{g_as, (size_t)(g_heap - g_as) + g_heap_seen}, {g_stack, g_stack_cap}, {g_alias, (size_t)atomic_load(&g_alias_hw)}};
-        memset(vec, 0, np);
         for (int i = 0; i < 3; i++) {
-            size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg; if (hi > np) hi = np;
-            if (hi > lo && mincore(g_as + lo * pg, (hi - lo) * pg, vec + lo)) return -1;
+            size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg;
+            if (hi > np) hi = np;
+            if (hi > lo) total += (uint64_t)(hi - lo) * pg;
         }
-        for (size_t i = 0; i < np; i++) all += (vec[i] & MINCORE_MODIFIED) != 0;
+    }
+    pthread_mutex_lock(&g_gf_bss_mu);
+    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+    for (int b = 0; b < nb; b++) total += g_gf_bss[b].size;
+    pthread_mutex_unlock(&g_gf_bss_mu);
+    return total;
+}
+// Conservative O(1) upper bound on dirty guest-file bytes in RAM: every dirty page of an unlinked MAP_SHARED file resides in either
+// task_vm_info.external (unwired file cache) or phys_footprint (wired/no-copy), plus a 1 GiB cushion, clamped to opened_bytes.
+static uint64_t guest_file_dirty_upper(uint64_t opened_bytes, uint64_t fp_bytes, uint64_t ext_bytes) {
+    if (!fp_bytes && !ext_bytes) return opened_bytes;
+    uint64_t sum = fp_bytes > UINT64_MAX - ext_bytes ? UINT64_MAX : fp_bytes + ext_bytes;
+    uint64_t cushion = UINT64_C(1) << 30;
+    uint64_t vm_bound = sum > UINT64_MAX - cushion ? UINT64_MAX : sum + cushion;
+    return opened_bytes < vm_bound ? opened_bytes : vm_bound;
+}
+// Whether a chunked mincore scan is required to guard g_gf_min_free: skipped when f_bavail already clears min_free + upper + 2 GiB.
+static int guest_file_need_mincore(double avail, uint64_t min_free, uint64_t upper, int force) {
+    if (force) return 1;
+    if (!min_free || avail < 0) return 0;
+    return avail < (double)min_free + (double)upper + (double)(UINT64_C(2) << 30);
+}
+static int guest_file_mincore_range(uint8_t *base, size_t len, size_t pg, size_t *dirty_pages) {
+    char slice[4096];
+    size_t max_pages = GF_MINCORE_SLICE_BYTES / pg;
+    if (!max_pages) max_pages = 1;
+    if (max_pages > sizeof slice) max_pages = sizeof slice;
+    for (size_t off = 0; off < len; ) {
+        size_t pages = (len - off + pg - 1) / pg;
+        if (pages > max_pages) pages = max_pages;
+        if (mincore(base + off, pages * pg, slice)) return -1;
+        size_t d = 0;
+        for (size_t i = 0; i < pages; i++) d += (slice[i] & MINCORE_MODIFIED) != 0;
+        *dirty_pages += d;
+        off += pages * pg;
+        if (off < len) sched_yield();
+    }
+    return 0;
+}
+static double guest_file_dirty(size_t pg) {
+    size_t all = 0;
+    if (g_gf_n) {
+        size_t np = g_reserve / pg;
+        struct { uint8_t *a; size_t n; } r[3] = {{g_as, (size_t)(g_heap - g_as) + g_heap_seen}, {g_stack, g_stack_cap}, {g_alias, (size_t)atomic_load(&g_alias_hw)}};
+        for (int i = 0; i < 3; i++) {
+            size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg;
+            if (hi > np) hi = np;
+            if (hi > lo && guest_file_mincore_range(g_as + lo * pg, (hi - lo) * pg, pg, &all)) return -1;
+        }
     }
     pthread_mutex_lock(&g_gf_bss_mu);
     int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
     for (int b = 0; b < nb; b++) {
-        char bvec[4096];
-        for (size_t off = 0; off < g_gf_bss[b].size; ) {
-            size_t pages = (g_gf_bss[b].size - off) / pg;
-            if (pages > sizeof bvec) pages = sizeof bvec;
-            if (mincore(g_gf_bss[b].base + off, pages * pg, bvec)) { pthread_mutex_unlock(&g_gf_bss_mu); return -1; }
-            for (size_t i = 0; i < pages; i++) all += (bvec[i] & MINCORE_MODIFIED) != 0;
-            off += pages * pg;
-        }
+        if (guest_file_mincore_range(g_gf_bss[b].base, g_gf_bss[b].size, pg, &all)) { pthread_mutex_unlock(&g_gf_bss_mu); return -1; }
     }
     pthread_mutex_unlock(&g_gf_bss_mu);
     return (double)all * pg;
@@ -166,20 +283,16 @@ static double guest_file_free_important(void) {
 // (guest_file_free_important, at most every 10 s), and goes on on that while f_bavail's own room stays above half the minimum, since the system purges only as the disk fills.
 // Every 10th second one line, [RED] with under a gigabyte to the minimum: what the disk cost so far and the footprint's parts
 static void *guest_file_thread(void *arg) {
-    (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize(); char *vec = g_gf_n ? malloc(g_reserve / pg + 1) : NULL;
-    int purge_told = 0;
+    (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize();
+    const char *mc_env = getenv("DM_GUEST_FILE_MINCORE");
+    int force_mincore = mc_env && *mc_env && atoi(mc_env) != 0;
+    int purge_told = 0, mincore_ran = 0;
     double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
         sleep(1);
         struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
         if (g_gf_n && sec % 10 == 0) guest_file_sweep();
-        if (sec % 10 == 1) {   // every 10 s, from the first second (a burst of new dirty pages between two counts is what the margin's other half is for)
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            dirty = (!g_gf_n || vec) ? guest_file_dirty(vec, pg) : -1;
-            clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-        }
-        double need = dirty > 0 ? dirty : 0, held = 0;
         int fs_ok = 0;
         if (g_gf_n) fs_ok = !fstatfs(g_gf_tab[0], &fs);
         else {
@@ -188,7 +301,33 @@ static void *guest_file_thread(void *arg) {
             if (nb > 0 && g_gf_bss[0].nfds > 0) fs_ok = !fstatfs(g_gf_bss[0].fds[0], &fs);
             pthread_mutex_unlock(&g_gf_bss_mu);
         }
-        double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1, room = avail - need;
+        double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1;
+        int vm_ok = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS;
+        if (!vm_ok) memset(&vi, 0, sizeof vi);
+        uint64_t opened = guest_file_opened_bytes(pg);
+        uint64_t upper = g_gf_punch ? guest_file_dirty_upper(opened, vm_ok ? vi.phys_footprint : 0, vm_ok ? vi.external : 0) : opened;
+        if (sec % 10 == 1) {   // every 10 s, from the first second: only run chunked mincore when disk space approaches min_free + upper + 2 GiB
+            if (guest_file_need_mincore(avail, g_gf_min_free, upper, force_mincore)) {
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                dirty = guest_file_dirty(pg);
+                clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+                mincore_ran = 1;
+            } else {
+                dirty = (double)upper;
+                count_ms = 0;
+                mincore_ran = 0;
+            }
+        }
+        double need = dirty > 0 ? dirty : (double)upper, held = 0;
+        double room = avail - need;
+        if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free && !mincore_ran) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            dirty = guest_file_dirty(pg);
+            clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+            mincore_ran = 1;
+            need = dirty > 0 ? dirty : 0;
+            room = avail - need;
+        }
         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
             if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
             if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
@@ -208,10 +347,12 @@ static void *guest_file_thread(void *arg) {
         for (int b = 0; b < nb; b++) for (int i = 0; i < g_gf_bss[b].nfds; i++) if (!fstat(g_gf_bss[b].fds[i], &st)) held += st.st_blocks * 512.0;
         pthread_mutex_unlock(&g_gf_bss_mu);
         int ru_ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) memset(&vi, 0, sizeof vi);
-        LOG("%s[mem] guest file: %.2f GB allocated on disk, %.2f GB dirty in memory (%.0f ms to count, every 10 s), %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
+        char dirty_note[96];
+        if (mincore_ran) snprintf(dirty_note, sizeof dirty_note, "%.2f GB dirty in memory (%.0f ms chunked, every 10 s)", dirty / G, count_ms);
+        else snprintf(dirty_note, sizeof dirty_note, "<=%.2f GB upper bound (mincore skipped)", need / G);
+        LOG("%s[mem] guest file: %.2f GB allocated on disk, %s, %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
             "footprint %.2f GB (internal %.2f, compressed %.2f, peak so far %.2f), file pages mapped (external) %.2f GB; %.1f GB free on its disk (%.1f with what the system can purge)",
-            g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, dirty / G, count_ms, atomic_load(&g_gf_punched) / G,
+            g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, dirty_note, atomic_load(&g_gf_punched) / G,
             ru_ok ? ru.ri_diskio_bytesread / G : -1, ru_ok ? (unsigned long long)ru.ri_pageins : 0ull,
             ru_ok ? ru.ri_logical_writes / G : -1, vi.phys_footprint / G, vi.internal / G, vi.compressed / G, ru_ok ? ru.ri_lifetime_max_phys_footprint / G : -1, vi.external / G, avail / G, imp / G);
     }
@@ -285,6 +426,7 @@ static int guest_file_decide(void) {
         g_gf_chunk_pref = env_size("DM_GUEST_FILE_CHUNK", (size_t)64 << 20, 0x100000);
         if (!g_gf_chunk_pref) g_gf_chunk_pref = (size_t)1 << 30;
         { const char *pu = getenv("DM_GUEST_FILE_PUNCH"); if (pu && *pu) g_gf_punch = atoi(pu) > 0; }
+        { const char *pf = getenv("DM_GUEST_FILE_PREFETCH"); atomic_store_explicit(&g_gf_prefetch, (pf && *pf) ? atoi(pf) > 0 : 1, memory_order_relaxed); }
         if (d && *d) snprintf(g_gf_dir, sizeof g_gf_dir, "%s", d);
         else if (!confstr(_CS_DARWIN_USER_TEMP_DIR, g_gf_dir, sizeof g_gf_dir)) {
             LOG("[RED] [mem] guest memory: anonymous (DM_GUEST_FILE: no temporary folder, errno %d)", errno);
@@ -1004,6 +1146,8 @@ void dm_device_share(const void *p, uint64_t size, int share) {
     } else if (i < g_ndshare) { if (!--g_dshare[i].n) g_dshare[i] = g_dshare[--g_ndshare]; }
     else { static int nred; if (nred++ < 8) LOG("[RED] device-shared memory %#llx+%#llx removed but never registered", (unsigned long long)lo, (unsigned long long)size); }
     pthread_mutex_unlock(&g_dshare_mu);
+    // Prefetch bounded GPU pools (<= 64 MiB) asynchronously; larger multi-GB pools stay lazy until mapped/accessed.
+    if (share && size <= (64u << 20)) dm_guest_file_prefetch(p, (size_t)size);
 }
 // Whether [addr, addr + size) holds a device-shared page; says which (and what refused it) the first few times
 static int device_shared(uint64_t addr, uint64_t size, const char *what) {

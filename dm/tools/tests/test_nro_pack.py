@@ -1,7 +1,12 @@
-"""NRO collection/rewrite cache lifecycle, using synthetic manifests and a fake rewriter."""
+"""NRO collection/rewrite cache lifecycle, using synthetic manifests and a fake rewriter; the JIT capture's stage."""
+import contextlib
 import importlib.util
+import io
+import json
+import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import types
@@ -11,6 +16,8 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games'))
 import game
+sys.path.insert(0, str(REPO / 'dm/tools/tests'))
+import test_jit_capture as jit
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 
@@ -263,6 +270,45 @@ class CaptureNro(unittest.TestCase):
               mock.patch.object(nsp, 'run', side_effect=fake_run)):
             nsp.capture_jit(sys.executable, self.tmp, game_dir, self.out, work, {}, self.logs, g)
         self.assertEqual(seen, [(shmap, True), (shmap, True)])
+
+    def jit_folder(self, name, run, words=None, play=None):
+        """One run's captures as jit_capture.py reads them, every region at a base of its own: the boot request, or (play) a request that points at that code offset"""
+        d = self.exe.parent / 'jit_capture' / name; d.mkdir(parents=True, exist_ok=True)
+        main, rx, ro, tmem = (b + (run << 26) for b in (0x10_0000_0000, 0x20_0000_0000, 0x70_0000_0000, 0x71_0000_0000))
+        regs = [('main', main, jit.MAIN), ('jit_rx', rx, jit.RX), ('jit_ro', ro, jit.RO), ('jit_tmem', tmem, 0x4000)]
+        if play is None: jit.record(d, 1, 0, jit.mov64(16, main + 0x1234) + (words or [jit.BR_X16, jit.RET, jit.RET, jit.RET]), struct.pack('<QQ', 7, rx + 0x1c), regs, key='boot')
+        else: jit.record(d, 4, 0x100, jit.mov64(17, rx + play) + [jit.RET], struct.pack('<II', 3, 0), regs, data=struct.pack('<II', 0x80003000, 1), key='dyn')
+        return rx
+
+    def jit_stage(self):
+        """capture_jit on the folders there (no boot), with the real jit_capture.py and run: (its error, the events of --progress json)"""
+        g = self.profile(); out, err = io.StringIO(), None; prog = nsp.Progress('json')
+        with contextlib.redirect_stdout(out), mock.patch.object(nsp, 'PROG', prog):
+            try: nsp.capture_jit(sys.executable, REPO, self.exe.parent, self.out, self.tmp / 'work', dict(os.environ, DM_GAMES_DIR=str(self.tmp / 'profile')), self.logs, g)
+            except nsp.BuildError as e: err = e
+            finally: prog.close()
+        return err, [json.loads(ln) for ln in out.getvalue().splitlines()]   # every line is one JSON object
+
+    def test_capture_jit_says_which_captures_the_image_lacks(self):
+        # jit_capture.py leaves out a session whose code points at code no request holds, with a [RED] line, and builds the image from the rest (exit 0): the stage must not look clean
+        nsp.prepare_jit_capture(self.exe.parent / 'jit_capture', self.out, self.profile())
+        for i, name in enumerate(('boot1', 'boot2')): self.jit_folder(name, i)
+        def said(events): return [e['msg'].split('] ', 1)[1] for e in events if e['ev'] == 'say' and '[RED]' in e['msg']]
+        self.jit_folder('play', 2, play=0x10)   # points into the boot code: placed
+        err, events = self.jit_stage()
+        self.assertIsNone(err); self.assertEqual(said(events), [])
+        self.assertIn('2 requests from 3 captures', events[-1]['summary'])
+        rx = self.jit_folder('play', 2, play=0x200)
+        err, events = self.jit_stage()
+        self.assertIsNone(err)
+        self.assertEqual(len(said(events)), 1, events); self.assertTrue(said(events)[0].startswith(f'[RED] capture session {rx:#x} left out'), events)
+        self.assertEqual((events[-1]['ev'], events[-1]['ok']), ('stage_end', True)); self.assertIn('1 requests from 2 captures', events[-1]['summary'])
+        # A failure prints the log's last lines, which hold the tool's [RED] lines: not said a second time
+        self.jit_folder('route', 3, words=[jit.BR_X16, jit.RET, jit.RET, jit.jc.NOP])   # other code for the boot request
+        err, events = self.jit_stage()
+        self.assertIn('jit_capture.py exit code 1', str(err))
+        text = '\n'.join(e.get('msg', '') for e in events)
+        for line in ('[RED] requests that differ between captures: ', f'[RED] capture session {rx:#x} left out'): self.assertEqual(text.count(line), 1, text)
 
     def test_prepare_jit_capture_preserves_play_across_mac_first_and_route_changes(self):
         class FakeProfile:

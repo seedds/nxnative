@@ -3067,8 +3067,11 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     PROG.set(step='image')
     tmp = d / 'jit.partial'; rmtree(tmp)
     run([py, repo / 'dm/tools/jit_capture.py', '--profile', g.id] + sorted(str(x) for x in caps.iterdir() if x.is_dir() and not x.name.endswith('.partial')) + [tmp], logs / 'jit_capture.log', env=env)
+    lines = (logs / 'jit_capture.log').read_text(errors='replace').strip().splitlines()
+    for ln in lines:   # captures it cannot place are left out of the image, which is built all the same (exit 0): only these lines say so. A failure's are in the log's last lines, which run prints
+        if ln.startswith('[RED] '): say(ln)
     swap_in(tmp, out)
-    PROG.end((logs / 'jit_capture.log').read_text(errors='replace').strip().splitlines()[-1][:120])
+    PROG.end(lines[-1][:120])
     return out
 
 

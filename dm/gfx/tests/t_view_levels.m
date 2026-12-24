@@ -89,7 +89,38 @@ static void desc_caps(void) {
     CHECK(d && d.arrayLength == 1 && [g_dev newTextureWithDescriptor:d], "array of no layers: one");
     CHECK(desc_of(NVN_TEXTURE_TARGET_1D_ARRAY, 8, 4096, 1, 1, 1) == nil, "1D array of 4096 layers: not made");
     d = desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 8);
-    CHECK([g_dev supportsTextureSampleCount:8] ? d && d.sampleCount == 8 && [g_dev newTextureWithDescriptor:d] : d == nil, "8 samples: made where the GPU has them, else not made");
+    uint32_t want8 = [g_dev supportsTextureSampleCount:8] ? 8 : 4;
+    CHECK(d && d.sampleCount == want8 && [g_dev newTextureWithDescriptor:d], "8 samples: made with 8 where the GPU has them, else with 4");
+    d = desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 16);
+    uint32_t want16 = [g_dev supportsTextureSampleCount:16] ? 16 : want8;
+    CHECK(d && d.sampleCount == want16 && [g_dev newTextureWithDescriptor:d], "16 samples: clamped to the most samples the GPU has");
+    CHECK(gpu_samples(1) == 1 && gpu_samples(2) == 2 && gpu_samples(4) == 4, "sample counts every GPU has are kept");
+    CHECK(desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 3) == nil, "multisample of 3 samples: not made");
+    // TXQ sample count matches the clamped Metal sample count.
+    treg_t tr = {.ok = 1, .t = {.d = {.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 1, .levels = 1, .samples = 16}}};
+    uint32_t qrow[DMSH_TEX_QUERY_WORDS] = {0};
+    tex_query_row(&tr, qrow);
+    CHECK(qrow[4] == want16, "tex_query_row reports the clamped GPU sample count");
+    // Prewarm parsing clamps sample counts for live runs and DM_PSO_PREBUILD=tool, and keeps raw counts only for DM_PSO_PREBUILD=export.
+    NSMutableDictionary *saved_shmap = g_shmap;
+    g_shmap = [@{@"aaaaaaaaaaaaaaaa": @"vertex", @"bbbbbbbbbbbbbbbb": @"pixel"} mutableCopy];
+    pso_skey sk = {0};
+    memcpy(sk.vs, "aaaaaaaaaaaaaaaa", 16); sk.vs_stage = 0;
+    memcpy(sk.fs, "bbbbbbbbbbbbbbbb", 16); sk.fs_stage = 1;
+    sk.k.cfmt[0] = (uint32_t)MTLPixelFormatRGBA8Unorm; sk.k.samples = 16;
+    char hex[sizeof sk * 2 + 1]; pso_skey_hex(&sk, hex);
+    NSData *row = [[NSString stringWithFormat:@"R\t%s\n", hex] dataUsingEncoding:NSUTF8StringEncoding];
+    int saved_tool = g_pre_tool, saved_export = g_pre_export;
+    const uint32_t want_modes[3] = {want16, want16, 16};
+    const int tool_modes[3] = {0, 1, 1}, export_modes[3] = {0, 0, 1};
+    for (int i = 0; i < 3; i++) {
+        g_pre_tool = tool_modes[i]; g_pre_export = export_modes[i];
+        NSArray<WarmTask *> *tasks = warm_parse_datas(@[row], nil, 0, NULL, NULL);
+        pso_skey got = {0};
+        if (tasks.count == 1 && tasks[0]->rs.count == 1) [tasks[0]->rs[0] getBytes:&got length:sizeof got];
+        CHECK(got.k.samples == want_modes[i], i == 0 ? "live prewarm clamps unsupported samples" : i == 1 ? "prebuild tool clamps unsupported samples" : "prebuild export preserves raw samples");
+    }
+    g_pre_tool = saved_tool; g_pre_export = saved_export; g_shmap = saved_shmap;
     d = desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 4);
     CHECK(d && d.sampleCount == 4 && d.mipmapLevelCount == 1 && [g_dev newTextureWithDescriptor:d], "4 samples: made");
     CHECK(desc_of(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, 1) == nil, "multisample of one sample: not made");

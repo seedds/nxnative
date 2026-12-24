@@ -1284,18 +1284,27 @@ class Registry(unittest.TestCase):
     def test_sword_cutscene_clock_matches_scheduler(self):
         # The scheduler and the .bseq clock must switch together, including the stock 30 fps path.
         from engine_patches import sword_shield_scheduler
-        rule, = MODS[REPO / 'dm/games/0100ABF008968000/patches.py'].MATCH_CUTS['main']
+        sword = MODS[REPO / 'dm/games/0100ABF008968000/patches.py']
+        rule, = sword.MATCH_CUTS['main']
         self.assertTrue(rule['fps_60'])
-        scheduler = sword_shield_scheduler['functions']
-        for function in scheduler:
-            self.assertIn(function, rule['functions'])
-        clocks = [function for function in rule['functions'] if function not in scheduler]
-        self.assertEqual(len(clocks), 1)
-        (_, original, replacement, _), = clocks[0]['cuts']
+        self.assertCountEqual(rule['functions'], [*sword_shield_scheduler['functions'], sword.cutscene_clock, sword.stadium_sampling])
+        (_, original, replacement, _), = sword.cutscene_clock['cuts']
         for fps, instruction in ((30, original), (60, replacement)):
             word = int.from_bytes(bytes.fromhex(instruction), 'little')
             self.assertEqual(word & ~0x3ffc00, 0x11000108)  # add w8, w8, #imm12
             self.assertEqual(fps * ((word >> 10) & 0xfff), 60)
+
+    def test_sword_stadium_sampling(self):
+        # Material and parameter IDs observed at the 1.3.2 float-track flag store.
+        import struct
+        sword = MODS[REPO / 'dm/games/0100ABF008968000/patches.py']
+        (_, original, replacement, _), = sword.stadium_sampling['cuts']
+        words = struct.unpack('<24I', bytes.fromhex(replacement))
+        loads = [index for index, word in enumerate(words) if word & 0xffe0001f == 0xd280000b]  # movz x11
+        hashes = [sum(((words[index + part] >> 5) & 0xffff) << (16 * part) for part in range(4)) for index in loads]
+        self.assertEqual(hashes, [0x013efde125f78ce1, 0x5d8ee11a117b3132, 0x28ceaabf203c52d1, 0x0ebf6074fc29f02b])
+        self.assertEqual(words[-2], 0x1a9f1508)  # csinc w8, w8, wzr, ne keeps the game's flag on a miss
+        self.assertEqual(words[-1], int.from_bytes(bytes.fromhex(original), 'little'))
 
     def test_ocarina_movie_player_takes_two_pictures_a_frame(self):
         # its movie player advances at most the pictures a frame its constructor sets (1 for the game's one caller), so a frame of two vsyncs left the picture behind the sound for

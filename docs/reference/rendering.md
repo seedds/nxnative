@@ -1798,6 +1798,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** non-indexed fans draw through a shared `(0, i, i+1)` index buffer with `first` as the base vertex; indexed fans and quads are expanded on the CPU into a 32-bit triangle list in the frame arena at replay (`nvn_mtl.m`, as for 8-bit indices).
 - **Found on:** [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md).
 
+### NVN quad strips
+
+- **Symptom:** `primitive type 8 not implemented` and missing ribbons at close zoom.
+- **Cause:** Metal has no quad strip topology. Treating the input as a triangle strip would choose the other diagonal and draw an extra triangle for an incomplete final pair.
+- **Fix:** For adjacent pairs `A B` and `C D`, emit `A B D` and `C A D`, then reuse `C D` as the next first pair. This follows the initial implementation in [NVIDIA's NV_geometry_shader4, issue 3](https://registry.khronos.org/OpenGL/extensions/NV/NV_geometry_shader4.txt). The exact NVN diagonal is unverified. Restart markers end the run before the base vertex is applied. Discard incomplete pairs and keep degenerate quads. Arrays, CPU-readable indices, geometry capture and the per-vertex mesh fallback use the same split. For pending index writes the regular draw path assembles on the GPU (`prim_restart.metal`). Indirect arguments use the geometry path's ordered CPU read, which can wait for GPU writes.
+- **Check:** `t_primitive_restart` checks the pixels with back-face culling and compares the GPU index order with the CPU output across 256-index chunks. `t_geometry` checks the triangle order against an explicit list.
+- **Found on:** [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](../../dm/games/04007EF00011E001/README.md).
+
 ### Restart markers in direct triangle lists
 
 - **Symptom:** bright cyan streaks across the ground and sky in MGS4’s Virtual Range, while normal distance markings and models render correctly.

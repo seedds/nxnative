@@ -29,6 +29,7 @@ uint64_t now_ns(void) { return 0; }
 uint64_t guest_ns(void) { return 0; }
 uint64_t guest_ticks(void) { return 0; }
 void guest_clock_read_wait(void) {}
+void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
 void guest_applet_wait(void) {}
 void hlecount_seal(void) {}
 int svc_nro_deactivate(module_t *m) { m->loaded = 0; return 1; }   // no memory mappings in this fixture

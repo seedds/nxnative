@@ -1,0 +1,9 @@
+# Fresh save through the intro and title into the opening Cloudbank scene where Red stands beside the Transistor until moved.
+save	new
+keys	16:A,20:A,24:A,28:A
+secs	45
+quick	40
+reach	1800@35
+window	32	10
+shots	35,40
+hang	20

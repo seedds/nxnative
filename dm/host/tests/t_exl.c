@@ -40,6 +40,7 @@ uint32_t hle_new_transfer_memory(hle_transfer_memory memory) { (void)memory; ret
 int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) { (void)handle; (void)memory; return 0; }
 void dm_backtrace(uint64_t fp) { (void)fp; }
 void guest_clock_read_wait(void) {}
+void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
 uint64_t guest_ns(void) { return 0; }
 uint64_t guest_ticks(void) { return g_fake_ticks; }
 uint64_t dm_entropy64(void) { return 0; }

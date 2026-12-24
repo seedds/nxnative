@@ -79,6 +79,7 @@ int dm_sdk_ounce(void) {
 #endif
 }
 void guest_clock_read_wait(void) {}
+void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
 uint64_t guest_ns(void) { return 0; }
 uint64_t guest_ticks(void) { return 0; }
 uint64_t dm_entropy64(void) { return 0; }

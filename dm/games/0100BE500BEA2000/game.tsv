@@ -1,0 +1,38 @@
+# Game profile of Transistor (Switch, update 1.0.2 = v131072). Plays on the Mac (intro logo, title, opening Cloudbank scene and first Process encounter at 60.0 fps with audio).
+# Format: see dm/games/README.md
+# Supergiant Games' C# engine on MonoGame (compiled into main) with FMOD audio (nn::audio::OpenAudioOut) and Bink 2 movies, SDK 4.5.0, NVN API 53.313.
+# The shaders are GLSL sources inside Switch/Effects/*.xnb (EffectReader) compiled at boot by subsdk0 (GLSLC): 39 programs (54 stage shaders: 37 pixel, 17 vertex), captured once on the Mac.
+
+# ---- Identity ----
+title_id	0100BE500BEA2000
+program_id	0100BE500BEA2000
+
+# ---- App ----
+name	Transistor
+ipa	Transistor.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=dbfa3893a046ee0db9e66cae8aa3cc27	subsdk0=d6fb65924348116bb5525ddd09f51aa9	sdk=d95547528dcd684e2813ec83d338a472
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is Nintendo's GLSLC compiler, used at boot to compile the game's GLSL effects.
+modules	main subsdk0 sdk
+romfs_marker	Audio/AudenFMOD/Build/Switch/AudenFMOD_Music.bank
+zip_store	.bank:.bk2:.fsb:.mp3:.pkg:.png:.thing_text:.xnb:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource, so virtual address memory is disabled.
+# main has 257.4 MB of bss; it takes a 2.89 GB heap within this 3.00 GB heap region.
+mem_reserve	0xf0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+# The split reads the 39 GLSLC outputs captured at boot (54 stage shaders).
+shader_groups	/glslc_capture/=runtime
+shader_note	Transistor shaders

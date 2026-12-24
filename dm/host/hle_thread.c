@@ -83,6 +83,8 @@ typedef struct thr {
     uint64_t nclkyield, nclkyield_seen;       // Yields of clock waits (thr_yield), and their count at the last power report
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
+    uint64_t clk_site, clk_svc, clk_sig, clk_t0, clk_ret;   // Current tight clock poll (dm_clock_poll): site, nsvc, x19-x29 signature, run start, last return
+    uint32_t clk_run;                         // Consecutive matching tight clock polls at clk_site
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
     uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sigs[4], yrun_tsigs[4], poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and MRU sets of up to 4 distinct step signatures (unmasked and with live clock-tick registers masked; no duplicate eviction); when the last yield or short timed-out wait returned (poll_wait_begin)
     uint8_t yrun_nsig, yrun_ntsig;
@@ -1198,6 +1200,39 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
     if (site != me->spin_site || !me->spin_mod) { const module_t *m = module_of((void *)gate); me->spin_mod = m ? m->name : "?"; me->spin_site = site; }
     if (g_spin_on && now - me->srun_t0 >= g_spin_poll_ns) { me->nyield++; yield_for(me, now - me->srun_t0, 0); }
     me->spin_ret = now_ns();
+}
+// Pure clock-polling spin loops (cntpct_el0 / svc GetSystemTick with no YieldThread or spin-wait gate):
+// a guest loop that polls the system counter without yielding burns a host core and, on fast Apple Silicon, can read
+// delta_ticks == 0 or 1 (~52 ns at 19.2 MHz) so integer conversions to coarser units (e.g. Transistor's MonoGame Game.Tick
+// at main+0x3cf138 converting delta_ticks to 10 MHz C# TimeSpan ticks via trunc(dt * 10 / 19.2) and unconditionally advancing
+// prev_ticks) discard almost every tick and stretch a 16.67 ms wait to ~833 ms.
+// Fast path: checking site, nsvc and gap <= CLK_POLL_GAP_NS keeps ordinary clock reads off any register hashing or sleep.
+// Once CLK_POLL_MIN consecutive polls at the same site keep identical x19-x29 (with live dm_clock_ticks masked), the thread
+// backs off with yield_for(..., clock=1), respecting DM_YIELD_CLOCK and DM_YIELD_BACKOFF, eliminating tick truncation and idle CPU burn.
+#define CLK_POLL_GAP_NS 10000
+#define CLK_POLL_MIN 16
+void dm_clock_poll(uint64_t site, const uint64_t *regs) {
+    if (!g_yield_clock || !g_bo_cap) return;
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (!me) return;
+    uint64_t now = now_ns();
+    if (site != me->clk_site || me->clk_svc != me->nsvc || now < me->clk_ret || now - me->clk_ret > CLK_POLL_GAP_NS) {
+        me->clk_site = site; me->clk_svc = me->nsvc; me->clk_run = 0; me->clk_ret = now;
+        return;
+    }
+    uint64_t sig = fnv_mix(yield_sig_ticks(regs, NULL), regs[29]);
+    if (!me->clk_run || sig != me->clk_sig) {
+        me->clk_sig = sig; me->clk_t0 = now; me->clk_run = 1; me->clk_ret = now;
+        return;
+    }
+    if (me->clk_run < CLK_POLL_MIN) me->clk_run++;
+    if (me->clk_run >= CLK_POLL_MIN && !dm_detclock_enabled()) {
+        me->nyield++; me->nclkyield++;
+        yield_for(me, now - me->clk_t0, 1);
+        me->clk_ret = now_ns();
+    } else {
+        me->clk_ret = now;
+    }
 }
 // Short timed waits as polls. A wait with a timeout under 20 µs (a condition variable, WaitSynchronization or WaitForAddress) that times out is a poll, as a SleepThread that short is
 // (case 0x0B): Hyrule Warriors: Definitive Edition (KTGL, SDK 3.5.1) waits out its frames in two such loops, its main thread with TimedWaitEvent(30 ns) and SleepThread(1 µs) in turn

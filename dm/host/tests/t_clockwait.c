@@ -101,5 +101,56 @@ int main(void) {
     }
     assert(self()->nbackoff == b0);
     puts("PASS: a clock-reading work loop with a changing non-tick register does not back off");
+
+    // Tight pure clock-polling spin loop (dm_clock_poll, no YieldThread): backs off once CLK_POLL_MIN consecutive
+    // same-site polls keep identical x19-x29 (with live dm_clock_ticks masked), while work loops and spaced reads do not.
+    other_svc(); b0 = self()->nbackoff;
+    uint64_t r[32] = {0};
+    for (int i = 19; i <= 29; i++) r[i] = 0x4000 + (uint64_t)i;
+    for (int k = 0; k < CLK_POLL_MIN; k++) {
+        uint64_t t1 = test_now_ns() / 52;
+        dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t1;
+        r[20] = t1;
+        dm_clock_poll(0x90708, r);
+        atomic_fetch_add(&clk, 60);
+    }
+    assert(self()->nbackoff == b0);   // first CLK_POLL_MIN reads (run 0..CLK_POLL_MIN-1) do not sleep yet
+    uint64_t t_before = test_now_ns();
+    uint64_t t1 = t_before / 52;
+    dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t1;
+    r[20] = t1;
+    dm_clock_poll(0x90708, r);
+    assert(self()->nbackoff == b0 + 1 && test_now_ns() - t_before >= 10000);
+    puts("PASS: a tight pure clock-polling loop backs off after CLK_POLL_MIN identical polls");
+
+    // Changing non-tick register in x19-x28 must never back off in dm_clock_poll.
+    other_svc(); b0 = self()->nbackoff;
+    for (int k = 0; k < CLK_POLL_MIN + 10; k++) {
+        r[21] = 0x5000 + (uint64_t)k;
+        dm_clock_poll(0x90708, r);
+        atomic_fetch_add(&clk, 60);
+    }
+    assert(self()->nbackoff == b0);
+    puts("PASS: a tight clock-reading work loop with a moving register does not back off in dm_clock_poll");
+
+    // Spaced-out clock reads (> CLK_POLL_GAP_NS apart) must never back off even with identical registers.
+    other_svc(); b0 = self()->nbackoff;
+    r[21] = 0x4015;
+    for (int k = 0; k < CLK_POLL_MIN + 10; k++) {
+        dm_clock_poll(0x90708, r);
+        atomic_fetch_add(&clk, CLK_POLL_GAP_NS + 5000);
+    }
+    assert(self()->nbackoff == b0);
+    puts("PASS: spaced clock reads do not back off in dm_clock_poll");
+
+    // DM_YIELD_CLOCK=0 disables dm_clock_poll back-off.
+    other_svc(); b0 = self()->nbackoff; g_yield_clock = 0;
+    for (int k = 0; k < CLK_POLL_MIN + 10; k++) {
+        dm_clock_poll(0x90708, r);
+        atomic_fetch_add(&clk, 60);
+    }
+    assert(self()->nbackoff == b0);
+    g_yield_clock = 2;
+    puts("PASS: DM_YIELD_CLOCK=0 disables dm_clock_poll back-off");
     return 0;
 }

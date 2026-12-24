@@ -454,6 +454,42 @@ class BuildStampTests(unittest.TestCase):
             self.assertNotIn('DMChain', stamped)
             self.assertNotIn('MetalCaptureEnabled', stamped)
 
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('plutil'), 'needs macOS plutil')
+    def test_dm_title_id_uses_profile_title_id_for_derived_alias(self):
+        script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
+        title_lines = script[script.index('TITLE_ID='):script.index('\nNACP=')]
+        stamp_line = next(ln for ln in script.splitlines() if 'plutil -replace DMTitleID ' in ln)
+        preamble = 'set -u\ndie() { echo "FAIL: $*" >&2; exit 1; }\n'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            games = root / 'games'
+            prof = games / '0100AAAA00000000'
+            prof.mkdir(parents=True)
+            work = root / 'work'
+            (work / 'Gen').mkdir(parents=True)
+            plist = work / 'Gen/Info.plist'
+
+            def run_title(tsv):
+                (prof / 'game.tsv').write_text(tsv)
+                plist.write_bytes(plistlib.dumps({}))
+                env = {k: v for k, v in os.environ.items() if not k.startswith('DM_')}
+                env.update(DM=str(REPO / 'dm'), GAME=prof.name, GD=str(prof),
+                           DM_GAMES_DIR=str(games), DM_GAMES_FIRST='1', DM_PYTHON=sys.executable)
+                return subprocess.run(['/bin/bash', '-c', f'{preamble}{title_lines}\n{stamp_line}\n'],
+                                      cwd=work, env=env, capture_output=True, text=True)
+
+            for raw, want in (('0100AAAA00FFF000', '0100AAAA00FFF000'),
+                              ('0100aaaa00fff000', '0100AAAA00FFF000'),
+                              ('0100AAAA00000000', '0100AAAA00000000')):
+                with self.subTest(title_id=raw):
+                    result = run_title(f'title_id\t{raw}\n')
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(plistlib.loads(plist.read_bytes())['DMTitleID'], want)
+
+            missing = run_title('name\tNo Title ID\n')
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('title_id', missing.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

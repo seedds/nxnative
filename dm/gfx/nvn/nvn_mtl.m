@@ -1143,6 +1143,7 @@ static void res_top_once(NSError *err) {
     if (atomic_fetch_add(&fails, 1) >= 32) MDIE("the GPU is out of memory: 32 command buffers failed within a minute (GPU allocated %llu MB, recommended working set %llu MB)", (unsigned long long)(g_dev.currentAllocatedSize >> 20), (unsigned long long)(g_dev.recommendedMaxWorkingSetSize >> 20));
 }
 // Since the last call: residency commits (count, time), additions by source line (count, MB; the four largest by bytes) and removals
+static _Atomic uint64_t g_up_src_copy_n, g_up_src_copy_bytes;
 void mtl_res_stats(char *out, size_t n) {
     os_unfair_lock_lock(&g_res_commit_mu);   // the set's counts, which a commit changes
     unsigned long set_n = g_res ? (unsigned long)g_res.allocationCount : 0ul; double set_mb = g_res ? g_res.allocatedSize / 1048576.0 : 0;
@@ -1159,6 +1160,8 @@ void mtl_res_stats(char *out, size_t n) {
     { uint64_t ffail = atomic_load(&g_fwire_fail);
       if (g_fwire_n + ffail) { o = strlen(out); if (o < n) snprintf(out + o, n - o, ", file-backed buffers wired before their commit %llu, %.0f MB, %.1f ms (refused %llu)", (unsigned long long)g_fwire_n, g_fwire_bytes / 1048576.0, g_fwire_ns / 1e6, (unsigned long long)ffail); }
       g_fwire_n = g_fwire_bytes = g_fwire_ns = 0; }
+    { uint64_t scn = atomic_exchange_explicit(&g_up_src_copy_n, 0, memory_order_relaxed), scb = atomic_exchange_explicit(&g_up_src_copy_bytes, 0, memory_order_relaxed);
+      if (scn) { o = strlen(out); if (o < n) snprintf(out + o, n - o, ", upload_src_copy %llu (%.1f MB)", (unsigned long long)scn, scb / 1048576.0); } }
     memset(g_rs_site, 0, sizeof g_rs_site); g_rs_rm = g_rs_commits = g_rs_commit_ns = 0;
     os_unfair_lock_unlock(&g_res_mu);
 }
@@ -1411,7 +1414,7 @@ static void shader_missing_note(const char *key) {
 // How far a pool entry's buffer reaches (BIG_MIN / sparse segmentation): REACH_WHOLE a large pool's whole-pool buffer; REACH_END to its pool's end (an ordinary pool, or a chunk that reaches the end);
 // REACH_SHORT a chunk or segmented sparse run that ends before its contiguous pool does (answers only lookups with a known length in pc_holds); REACH_SPAN a cross-segment zero-copy buffer over contiguous sparse segments
 enum { REACH_WHOLE, REACH_END, REACH_SHORT, REACH_SPAN };
-typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; const void *key; int res; uint64_t born; uintptr_t end; int reach; uint32_t n_tex_reads, n_other; uint64_t blen; uint32_t flags; int gmem_skip; } pool_ent;   // res: already in the residency set (on demand, see pool_res); born: when it was added (ns); end: where the buffer ends, reach: how far that is (a large pool's chunk or sparse segment); n_tex_reads / n_other: lookups by texture uploads / by anything else (mem_census); blen: buf.length cached when the buffer is created; flags: NVN memory pool flags (diagnostic); gmem_skip: 1 when gmem_map excluded this texture-only sparse segment
+typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; const void *key; int res; uint64_t born; uintptr_t end; int reach; uint32_t n_tex_reads, n_other; uint64_t blen; uint32_t flags; int gmem_skip; int file_backed; } pool_ent;   // res: already in the residency set (on demand, see pool_res); born: when it was added (ns); end: where the buffer ends, reach: how far that is (a large pool's chunk or sparse segment); n_tex_reads / n_other: lookups by texture uploads / by anything else (mem_census); blen: buf.length cached when the buffer is created; flags: NVN memory pool flags (diagnostic); gmem_skip: 1 when gmem_map excluded this texture-only sparse segment; file_backed: 1 when the pool's pages sit in DM_GUEST_FILE files (cached at registration)
 static pool_ent *g_pools; static int g_npool, g_cap;
 static int *g_pidx; static uintptr_t *g_pidx_maxhi; static int g_pidx_cap;
 static int g_pidx_ok, g_plast = -1, g_nspan;   // whether the address→pool index is valid, the last hit (pool_find), count of REACH_SPAN entries
@@ -2344,7 +2347,7 @@ static void vtex_del(uint64_t serial) {
 // targets live in virtual pools over one 305 MB physical pool, which the raw pool table no longer names (hle_nvn.c tex_bytes_elsewhere); one compute shader still binds a 200 KB
 // storage buffer at an address in it every frame, and that lookup wired all 305 MB on the iPhone 17 (docs/reference/memory.md)
 enum { BIG_MIN = MTL_BIG_POOL_MIN, BIG_S = 16u << 20, BIG_MAX = 32 };
-typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full, has_chunks; uint32_t flags; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; has_chunks: 1 while any stride chunk exists; flags: NVN memory pool flags (diagnostic)
+typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full, has_chunks; uint32_t flags; int file_backed; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; has_chunks: 1 while any stride chunk exists; flags: NVN memory pool flags (diagnostic); file_backed: 1 when backed by DM_GUEST_FILE
 static big_pool g_big[BIG_MAX]; static int g_nbig;
 static _Atomic unsigned g_big_chunked_n;   // number of entries in g_big with !full && has_chunks (guards pre-pass promotion checks)
 static os_unfair_lock g_big_retire_lk = OS_UNFAIR_LOCK_INIT;
@@ -2384,7 +2387,7 @@ static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n) {
 }
 // Every pool (ordinary, physical, and sparse virtual runs) publishes its range first and materializes its zero-copy MTLBuffer on first residency (pool_res / gmem_map -> pool_materialize).
 // Ordinary pools that never enter the residency set (e.g., SHADER_CODE, unused, or texture-only pools) otherwise inflate currentAllocatedSize past recommendedMaxWorkingSetSize on 8 GB devices (issue #4212).
-typedef struct { const void *mem; uint64_t size; uintptr_t lo, hi, a, b; int sparse_run; uint32_t flags; } pool_new;
+typedef struct { const void *mem; uint64_t size; uintptr_t lo, hi, a, b; int sparse_run; uint32_t flags; int file_backed; } pool_new;
 static int pool_chunks(void) { static int c = -1; if (c < 0) { const char *e = getenv("DM_NVN_POOL_CHUNKS"); c = !e || atoi(e); } return c; }
 static id<MTLBuffer> pool_buf_made(const void *mem, uint64_t size, uintptr_t a, uintptr_t b) {
     id<MTLBuffer> buf = pool_buf(a, b);
@@ -2423,12 +2426,14 @@ static void pool_res(int i) {
 }
 static void pool_new_prep(pool_new *n, const void *mem, uint64_t size, int sparse_run, uint32_t flags) {
     uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)mem, hi = lo + size;
-    *n = (pool_new){mem, size, lo, hi, lo & ~(pg - 1), (hi + pg - 1) & ~(pg - 1), sparse_run, flags};
+    uintptr_t a = lo & ~(pg - 1), b = (hi + pg - 1) & ~(pg - 1);
+    int fb = dm_guest_file_active() && b > a && range_file_backed((const void *)a, b - a);
+    *n = (pool_new){mem, size, lo, hi, a, b, sparse_run, flags, fb};
 }
 static void pool_new_put(pool_new *n) {   // caller holds g_mu
     if (!n->sparse_run && n->size >= BIG_MIN && pool_chunks() && g_nbig < BIG_MAX) {
         int *ch = calloc(((n->b - n->a) >> 24) + 1, sizeof *ch); if (!ch) MDIE("pool chunk table");
-        g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, 0, n->flags};
+        g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, 0, n->flags, n->file_backed};
         g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); g_pool_adds++; atomic_fetch_add(&g_big_n, 1);
         static int nl; if (nl++ < 8) MLOG("memory pool %p+%llu MB: in chunks, wired as far as lookups reach", n->mem, (unsigned long long)(n->size >> 20));
         return;
@@ -2436,7 +2441,7 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the per-thread caches are invalid (pool_find, pc_get)
-    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0};   // buffer materialized on first residency (pool_res / gmem_map)
+    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0, n->file_backed};   // buffer materialized on first residency (pool_res / gmem_map)
     pidx_insert_locked(g_npool - 1);
     g_pool_adds++;
 }
@@ -2596,7 +2601,7 @@ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end, int r
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
-    g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 0};
+    g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 0, b->file_backed};
     [g_keep addObject:buf];
     return g_npool - 1;
 }
@@ -2770,7 +2775,7 @@ static int vspan_get_locked(uintptr_t lo, uintptr_t hi) {
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
     g_nspan++;
-    g_pools[g_npool++] = (pool_ent){lo, hi, a, buf, buf.gpuAddress, NULL, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), hi, REACH_SPAN, 0, 0, buf.length, NVN_MEMORY_POOL_FLAGS_VIRTUAL, 0};
+    g_pools[g_npool++] = (pool_ent){lo, hi, a, buf, buf.gpuAddress, NULL, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), hi, REACH_SPAN, 0, 0, buf.length, NVN_MEMORY_POOL_FLAGS_VIRTUAL, 0, 0};
     [g_keep addObject:buf];
     return g_npool - 1;
 }
@@ -7834,13 +7839,36 @@ static unsigned g_up_seq;
 // a small first texture followed by a large one otherwise allocates and retires a fresh 32 MB overflow every frame. Keep one overflow as well, at most 64 MB per slot / 192 MB across all three.
 // Bursts beyond that budget and individual uploads larger than UP_BLOCK_SIZE still use temporary blocks, retired only after their GPU work. DM_NVN_UPLOAD_REUSE=0 keeps the original one-block policy.
 #define UP_SLOT_BLOCK (4u * 1024u * 1024u)
-static __strong id<MTLBuffer> g_up_slot_blk[3], g_up_slot_over[3]; static unsigned g_up_cur_slot;
+#define UP_SRC_SLOT_MIN (4u << 20)
+#define UP_SRC_SLOT_MIN_SMALL (1u << 20)
+#define UP_SRC_SLOT_CAP (16u << 20)
+#define UP_SRC_SLOT_CAP_SMALL (4u << 20)
+#define UP_SRC_COPY_MAX (8u << 20)
+#define UP_SRC_COPY_MAX_SMALL (2u << 20)
+static __strong id<MTLBuffer> g_up_slot_blk[3], g_up_slot_over[3], g_up_slot_src[3]; static unsigned g_up_cur_slot;
+static size_t g_up_src_off, g_up_src_batch_bytes, g_up_src_want[3];   // byte offset, open-batch demand and per-slot high-water for g_up_slot_src[]
 static _Atomic uint64_t g_up_slot_held_bytes;
 static void up_slot_held_sync(void) {
     uint64_t held = 0;
-    for (unsigned s = 0; s < 3; s++) held += g_up_slot_blk[s].length + g_up_slot_over[s].length;
+    for (unsigned s = 0; s < 3; s++) held += g_up_slot_blk[s].length + g_up_slot_over[s].length + g_up_slot_src[s].length;
     atomic_store_explicit(&g_up_slot_held_bytes, held, memory_order_relaxed);
 }
+static int g_up_src_copy_env = -2;
+// 0 = disabled, 1 = auto (file-backed pools only when DM_GUEST_FILE is active), 2 = forced on all eligible pools
+static int up_src_copy_mode(void) {
+    if (g_up_src_copy_env == -2) {
+        const char *e = getenv("DM_NVN_UPLOAD_SRC_COPY");
+        g_up_src_copy_env = (e && *e) ? (atoi(e) != 0 ? 2 : 0) : -1;
+    }
+    if (g_up_src_copy_env >= 0) return g_up_src_copy_env;
+    return dm_guest_file_active() ? 1 : 0;
+}
+static size_t up_src_slot_min_for(uint64_t ws) { return small_working_set(ws) ? UP_SRC_SLOT_MIN_SMALL : UP_SRC_SLOT_MIN; }
+static size_t up_src_slot_cap_for(uint64_t ws) { return small_working_set(ws) ? UP_SRC_SLOT_CAP_SMALL : UP_SRC_SLOT_CAP; }
+static size_t up_src_copy_max_for(uint64_t ws) { return small_working_set(ws) ? UP_SRC_COPY_MAX_SMALL : UP_SRC_COPY_MAX; }
+static size_t up_src_slot_min(void) { return up_src_slot_min_for(g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0); }
+static size_t up_src_slot_cap(void) { return up_src_slot_cap_for(g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0); }
+static size_t up_src_copy_max(void) { return up_src_copy_max_for(g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0); }
 static size_t g_up_slot_want[3], g_up_batch_bytes; static int g_up_over_used;
 static size_t g_up_src_bytes;   // page-rounded bytes of the open batch's zero-copy sources
 static size_t up_src_budget(void) {
@@ -7910,7 +7938,9 @@ static void up_idle_release(void) {
         if (now - age->used_ns >= idle) {
             up_idle_drop(&g_up_slot_blk[s]);
             up_idle_drop(&g_up_slot_over[s]);
+            up_idle_drop(&g_up_slot_src[s]);
             g_up_slot_want[s] = 0;
+            g_up_src_want[s] = 0;
             *age = (up_idle_slot){0};
             continue;
         }
@@ -7928,7 +7958,7 @@ static void up_idle_release(void) {
     if (!said_ns || now - said_ns >= 30000000000ull || (!before && g_up_idle_n)) {
         said_ns = now;
         size_t held = 0;
-        for (unsigned s = 0; s < 3; s++) held += g_up_slot_blk[s].length + g_up_slot_over[s].length;
+        for (unsigned s = 0; s < 3; s++) held += g_up_slot_blk[s].length + g_up_slot_over[s].length + g_up_slot_src[s].length;
         MLOG("upload staging: slots hold %zu MiB; %llu blocks allocated, %llu trimmed (%llu MiB total)", held >> 20,
              (unsigned long long)g_up_blocks_new, (unsigned long long)g_up_idle_n, (unsigned long long)(g_up_idle_bytes >> 20));
     }
@@ -8048,6 +8078,10 @@ static void up_flush(void) {
     // (nvnQueueFinish on any thread, up_begin on another) waited for that submission: hand it over now (from PR #141, which found the nvnQueueFinish half)
     if (!g_cb) rec_publish();
     if (up_reuse()) g_up_slot_want[slot] = MAX(g_up_slot_want[slot], g_up_batch_bytes);
+    if (g_up_src_batch_bytes) {
+        size_t scap = up_src_slot_cap();
+        g_up_src_want[slot] = MAX(g_up_src_want[slot], MIN(g_up_src_batch_bytes, scap));
+    }
     if (g_up_batch_bytes && up_idle_period()) {
         up_idle_slot *age = &g_up_idle_slot[slot];
         age->used_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -8058,6 +8092,7 @@ static void up_flush(void) {
     g_up_cb = nil;
     up_diag();
     g_nup_blits = 0;
+    g_up_src_off = g_up_src_batch_bytes = 0;
     [g_up_texs removeAllObjects];
 }
 
@@ -8071,7 +8106,7 @@ static void up_begin(void) {
     if (atomic_load(&g_up_alloc_busy[slot])) rec_publish();
     up_wait_zero(&g_up_alloc_busy[slot], WS_UPALLOC);
     atomic_store(&g_up_alloc_busy[slot], 1); g_up_cur_slot = slot;
-    g_up_batch_bytes = g_up_src_bytes = 0; g_up_over_used = 0;
+    g_up_batch_bytes = g_up_src_bytes = g_up_src_off = g_up_src_batch_bytes = 0; g_up_over_used = 0;
     [g_up_alloc4[slot] reset];
     g_up_cb = [g_dev newCommandBuffer];
     [g_up_cb beginCommandBufferWithAllocator:g_up_alloc4[slot]];
@@ -8214,10 +8249,10 @@ static void mem_trim(void) {
     unsigned un = 0; uint64_t ub = 0;
     for (unsigned s = 0; s < 3; s++) {
         if ((g_up_cb && s == g_up_cur_slot) || atomic_load(&g_up_alloc_busy[s])) continue;   // a batch open in this slot or still on the GPU
-        __strong id<MTLBuffer> *bs[2] = {&g_up_slot_blk[s], &g_up_slot_over[s]};
+        __strong id<MTLBuffer> *bs[3] = {&g_up_slot_blk[s], &g_up_slot_over[s], &g_up_slot_src[s]};
         int dropped = 0;
-        for (int k = 0; k < 2; k++) if (*bs[k] && *bs[k] != g_up_block) { un++; ub += (*bs[k]).length; defer_obj_release(*bs[k]); *bs[k] = nil; dropped = 1; }
-        if (dropped) { g_up_slot_want[s] = 0; g_up_idle_slot[s] = (up_idle_slot){0}; }
+        for (int k = 0; k < 3; k++) if (*bs[k] && *bs[k] != g_up_block) { un++; ub += (*bs[k]).length; defer_obj_release(*bs[k]); *bs[k] = nil; dropped = 1; }
+        if (dropped) { g_up_slot_want[s] = 0; g_up_src_want[s] = 0; g_up_idle_slot[s] = (up_idle_slot){0}; }
     }
     if (un) up_slot_held_sync();
     uint32_t pn = lv >= 2 ? pso_cache_pressure_trim(1) : 0; (void)pn;
@@ -8530,6 +8565,113 @@ static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int 
     res_add(buf); [g_up_keep addObject:buf]; *off = (uint64_t)addr - a;
     return buf;
 }
+static int tex_gpu_write_pending(const tex_t *t) {
+    uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
+    if (g_pend_over || hw_sub_hits(lo, hi) || gw_live(lo, hi) || nvn_sparse_alias(lo, hi) || !nvn_host_readable(lo, t->L.size)) return 1;
+    int pending = drw_valid() ? drw_hits(lo, t->L.size) || (nvn_sparse_gen() && g_ndrw) :
+        pend_hits(lo, t->L.size) || g_sbw_over || sbw_hits(lo, hi) || (nvn_sparse_gen() && (g_npend || g_nsbw || g_nsbw_w || g_fence > g_done));
+    return pending || b2b_texture_dep(t);
+}
+// Stage file-backed guest texture uploads in a pre-resident anonymous shared ring per upload slot (auto when DM_GUEST_FILE is active,
+// or forced/disabled via DM_NVN_UPLOAD_SRC_COPY=1/0). Wrapping each streamed texture in a disposable newBufferWithBytesNoCopy triggers
+// res_add -> vm_region_recurse_64 -> synchronous mlock() on NVN queue replay -> residency commit -> res_remove -> munlock().
+// Copying CPU-written textures (no pending GPU writes) into g_up_slot_src[] avoids all per-texture mlock stalls and residency churn.
+static id<MTLBuffer> up_src_ring_copy(const tex_t *t, uint64_t *off, int may_split) {
+    int mode = up_src_copy_mode();
+    if (!mode || !g_up_cb || !t || !t->mem || !t->L.size) return nil;
+    size_t len = (size_t)t->L.size, max_copy = up_src_copy_max(), cap = up_src_slot_cap();
+    if (len > max_copy || len > cap) return nil;
+    uint64_t addr = (uint64_t)(uintptr_t)t->mem;
+    os_unfair_lock_lock(&g_mu);
+    int k = big_of(addr), in = 0, fb = 0;
+    if (k >= 0) { in = !g_big[k].full; fb = g_big[k].file_backed; }
+    else { int i = pool_held(addr, len); if (i >= 0) { in = !g_pools[i].res && !pool_in_gmem(&g_pools[i]); fb = g_pools[i].file_backed; } }
+    os_unfair_lock_unlock(&g_mu);
+    if (!in || (mode == 1 && !fb)) return nil;
+    // Preserve exact GPU queue order whenever a GPU copy/write into this range is still pending or in-flight.
+    if (tex_gpu_write_pending(t)) return nil;
+    size_t need = (len + 63u) & ~((size_t)63u);
+    if (need > cap) return nil;
+    __strong id<MTLBuffer> *sb = &g_up_slot_src[g_up_cur_slot];
+    // At batch start, up_begin already confirmed this slot is idle: pre-size to its high-water demand.
+    if (g_up_src_off == 0) {
+        size_t demand = MAX(need, g_up_src_want[g_up_cur_slot]);
+        size_t want = up_src_slot_min();
+        while (want < demand && want < cap) want <<= 1;
+        if (want > cap) want = cap;
+        if (*sb && (*sb).length < want) {
+            defer_obj_release(*sb);
+            *sb = nil;
+            up_slot_held_sync();
+        }
+    }
+    // Mid-batch overflow: grow the slot ring in place up to cap (retiring the smaller predecessor with this batch)
+    // instead of flushing and cycling through the 3 upload slots mid-frame. Split onto the next slot only when the
+    // current slot is already at cap and that next slot is idle, so a texture burst never stalls on up_wait_zero.
+    if (*sb && g_up_src_off + need > (*sb).length) {
+        if ((*sb).length < cap) {
+            size_t want = (*sb).length << 1;
+            while (want < need && want < cap) want <<= 1;
+            if (want > cap) want = cap;
+            id<MTLBuffer> grown = [g_dev newBufferWithLength:want options:MTLResourceStorageModeShared];
+            if (!grown) return nil;
+            res_add(grown);
+            if (!g_up_keep) g_up_keep = [NSMutableArray array];
+            [g_up_keep addObject:*sb];
+            *sb = grown;
+            g_up_src_off = 0;
+            up_slot_held_sync();
+        } else if (may_split && !atomic_load(&g_up_alloc_busy[g_up_seq % 3])) {
+            up_flush();
+            up_begin();
+            sb = &g_up_slot_src[g_up_cur_slot];
+            size_t demand = MAX(need, g_up_src_want[g_up_cur_slot]);
+            size_t want = up_src_slot_min();
+            while (want < demand && want < cap) want <<= 1;
+            if (want > cap) want = cap;
+            if (*sb && (*sb).length < want) {
+                defer_obj_release(*sb);
+                *sb = nil;
+                up_slot_held_sync();
+            }
+        } else {
+            return nil;
+        }
+    }
+    if (!*sb) {
+        size_t demand = MAX(need, g_up_src_want[g_up_cur_slot]);
+        size_t want = up_src_slot_min();
+        while (want < demand && want < cap) want <<= 1;
+        if (want > cap) want = cap;
+        *sb = [g_dev newBufferWithLength:want options:MTLResourceStorageModeShared];
+        if (!*sb) return nil;
+        res_add(*sb);
+        up_slot_held_sync();
+    }
+    size_t dst_off = g_up_src_off;
+    // Evicted DM_GUEST_FILE pages fault serially one 16 KiB page at a time under raw memcpy (~3x slower than
+    // mlock's clustered read-ahead); MADV_WILLNEED issues a clustered APFS read-ahead for >= 128 KiB textures
+    // before memcpy (measured ~5.7x faster than raw memcpy and ~2.9x faster than mlock on cold pages, <2 us hot).
+    if (fb && len >= (128u << 10)) {
+        uintptr_t pg = (uintptr_t)getpagesize();
+        uintptr_t lo = (uintptr_t)t->mem & ~(pg - 1u), hi = ((uintptr_t)t->mem + len + pg - 1u) & ~(pg - 1u);
+        (void)madvise((void *)lo, hi - lo, MADV_WILLNEED);
+    }
+    memcpy((uint8_t *)(*sb).contents + dst_off, t->mem, len);
+    if (need > len) memset((uint8_t *)(*sb).contents + dst_off + len, 0, need - len);
+    g_up_src_off += need;
+    if (g_up_src_batch_bytes < cap) g_up_src_batch_bytes += MIN(need, cap - g_up_src_batch_bytes);
+    if (up_idle_period()) g_up_idle_slot[g_up_cur_slot].used_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    atomic_fetch_add_explicit(&g_up_src_copy_n, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_up_src_copy_bytes, len, memory_order_relaxed);
+    *off = dst_off;
+    return *sb;
+}
+static id<MTLBuffer> up_src_for_tex(const tex_t *t, uint64_t *off, int may_split) {
+    id<MTLBuffer> copied = up_src_ring_copy(t, off, may_split);
+    if (copied) return copied;
+    return up_big_src((uint64_t)(uintptr_t)t->mem, t->L.size, off, may_split);
+}
 // A re-upload read every layer and level of a texture from guest memory when one page of it was written. Ocarina of Time fills a 1800x1380x8 RGBA8 array (38.5 MB) layer by layer
 // from its CPU while it draws with it: 13 whole uploads in 6 frames, six of them in one frame, for 3 to 936 of its 2,466 pages each (docs/reference/frame-rate.md). A layer's level
 // (a 3D texture's level) lies in a byte range of its own (nvn_tex.c), so the images to read are those with a page written since the stamp; pages are 16 KB, so an image that shares
@@ -8614,7 +8756,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     void *mb; uint64_t mo;
     // A texture in a large pool (BIG_MIN) or one that holds only textures is read through a buffer of its own, held by the upload batch: a one-time read must not leave that memory wired for good
     id<MTLBuffer> upsrc = nil; unsigned src_batch = 0;   // the upload batch that holds upsrc (g_up_seq)
-    if (!linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 1); src_batch = g_up_seq; if (upsrc) mb = (__bridge void *)upsrc; }
+    if (!linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_src_for_tex(t, &mo, 1); src_batch = g_up_seq; if (upsrc) mb = (__bridge void *)upsrc; }
     // Deswizzle a sparse pool's texture directly through its GPU page table. DM_NVN_ZBLOCK takes the CPU path to count blocks there.
     uint64_t *spt = NULL, spn = 0;
     t_tex_upload_lookup = 1;
@@ -8663,7 +8805,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         // up_alloc may have flushed the batch that held the first source buffer: only then the new batch needs one of its own. Made for every texture, each staged upload from a large pool
         // put its storage twice into the residency set (Switch Sports Resort's first court frame: 855 textures, 1.8 GB of source buffers for 908 MB of storage; t_upload_src)
         if (upsrc && g_up_seq != src_batch) {
-            upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 0);
+            upsrc = up_src_for_tex(t, &mo, 0);
             mb = (__bridge void *)upsrc;   // if the new buffer was refused, fall back to the CPU instead of using the old batch's address
         }
         size_t off = 0; int enc_ok = g_up_ce != nil && mb != NULL, nb0 = g_nup_blits;

@@ -31,6 +31,24 @@ int main(void) { @autoreleasepool {
     uint64_t words, older, behind; mtl_gmem_words(&words, &older, &behind);
     CHECK("an unchanged table leaves the words alone", w0 == t0 && w1 == t0 && g_gmem_buf.gpuAddress == t0);
     CHECK("two words counted, none out of date", words - words0 == 2 && older == older0 && behind == behind0);
+    // Unrelated pool churn (adding and deleting an unaddressed pool) bumps g_pool_gen without changing addressed entries:
+    // gmem_map_ex must reuse the existing MTLBuffer with zero residency commit and zero word patching.
+    {
+        id<MTLBuffer> keep_buf = g_gmem_buf;
+        uint64_t built0 = atomic_load(&g_gmem_built), reused0 = atomic_load(&g_gmem_reused);
+        uint64_t gen0 = atomic_load(&g_pool_gen);
+        mtl_pool_add(mem + 44 * MB, 4 * MB);   // unaddressed: bumps g_pool_gen, omitted from gmem_map
+        CHECK("unaddressed pool bumps g_pool_gen", atomic_load(&g_pool_gen) != gen0);
+        uint64_t w_dedup = t0;
+        gmem_slot_note(&w_dedup, NULL);
+        gmem_commit_patch();
+        mtl_gmem_words(&words, &older, &behind);
+        CHECK("unrelated pool add reuses g_gmem_buf without rebuild", g_gmem_buf == keep_buf && w_dedup == t0 && atomic_load(&g_gmem_built) == built0 && atomic_load(&g_gmem_reused) == reused0 + 1);
+        CHECK("reused table leaves behind/older counts untouched", older == older0 && behind == behind0);
+        mtl_pool_del(mem + 44 * MB);           // unaddressed removal also bumps g_pool_gen without changing entries
+        id<MTLBuffer> after_del = gmem_map();
+        CHECK("unrelated pool del also reuses g_gmem_buf without rebuild", after_del == keep_buf && atomic_load(&g_gmem_built) == built0 && atomic_load(&g_gmem_reused) == reused0 + 2);
+    }
     mtl_pool_add(mem + 8 * MB, 4 * MB); mtl_pool_addressed(mem + 8 * MB, 4 * MB);              // a pool made after the blocks were encoded
     CHECK("the table the words hold lacks it", !table_has(t0, a + 8 * MB));
     gmem_slot_note(&w0, NULL); gmem_slot_note(&w1, NULL);

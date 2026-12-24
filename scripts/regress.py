@@ -465,7 +465,44 @@ def toolchain_fp():
     return hashlib.sha256('\0'.join(out).encode()).hexdigest()
 
 
-def gl_fixed_mode(g):
+_GL_FIXED_PY = (
+    "import json, os, sys; "
+    "sys.path.insert(0, os.path.abspath('dm/games')); "
+    "import profile_guess; "
+    "exefs, romfs = json.loads(sys.stdin.read()); "
+    "res = profile_guess.build_sources(exefs, romfs, ()) if hasattr(profile_guess, 'build_sources') else {}; "
+    "print(json.dumps(bool(res.get('gl_fixed', (False,))[0])))"
+)
+_GL_SOURCES_PY = (
+    "import hashlib, json, os, sys; "
+    "sys.path.insert(0, os.path.abspath('dm/gfx/tools')); "
+    "import gl_shaders; "
+    "roots = json.loads(sys.stdin.read()); "
+    "items = sorted({(hashlib.sha256(s).hexdigest(), st or '') for s, st, _ in gl_shaders.sources(roots)}); "
+    "print(hashlib.sha256(repr(items).encode()).hexdigest())"
+)
+_VK_SOURCES_PY = (
+    "import json, os, sys; "
+    "sys.path.insert(0, os.path.abspath('dm/gfx/tools')); "
+    "import vk_shaders; "
+    "roots = json.loads(sys.stdin.read()); "
+    "print(json.dumps([os.fspath(p) for root in roots for p in vk_shaders.spirv_files(root)]))"
+)
+
+
+def _tree_py(tree, what, code, stdin=None):
+    """Run a discovery snippet inside tree.path using its own modules (no PYTHONPATH leakage from REPO)."""
+    env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
+    tid = getattr(tree, 'id', str(tree.path))
+    if callable(getattr(tree, 'py', None)):
+        try: return tree.py(code, env, stdin)
+        except HarnessError as e: raise HarnessError(f'{what} ({e})') from e
+    r = sh([sys.executable, '-c', code], cwd=tree.path, env=env, input=stdin)
+    if r.returncode: raise HarnessError(f'{tid}: {what} failed: {(r.stderr or r.stdout).strip()[-400:]}')
+    return r.stdout.strip()
+
+
+def gl_fixed_mode(g, tree=None):
     """Whether a GL game uses the host's fixed-function pipeline (profile_guess.build_sources, matching build_ipa_from_nsp.py)."""
     if getattr(g, 'kind', None) != 'gl': return False
     if callable(getattr(g, 'gl_fixed', None)): return bool(g.gl_fixed())
@@ -473,8 +510,36 @@ def gl_fixed_mode(g):
     if not build or not ver: return False
     exefs = Path(build) / 'extract' / ver / 'ExeFS'
     if not (exefs / 'main').is_file(): return False
-    pg = load_module('regress_profile_guess', REPO / 'dm/games/profile_guess.py')
-    return bool(pg.build_sources(exefs, g.romfs(), ())['gl_fixed'][0])
+    if tree is None:
+        pg = load_module('regress_profile_guess', REPO / 'dm/games/profile_guess.py')
+        return bool(pg.build_sources(exefs, g.romfs(), ())['gl_fixed'][0])
+    out = _tree_py(tree, 'GL fixed-function discovery', _GL_FIXED_PY,
+                   stdin=json.dumps([os.fspath(exefs), os.fspath(g.romfs())]))
+    try: val = json.loads(out)
+    except ValueError as e:
+        raise HarnessError(f'{getattr(tree, "id", tree.path)}: GL fixed-function discovery returned invalid JSON: {out[-200:]!r}') from e
+    if not isinstance(val, bool):
+        raise HarnessError(f'{getattr(tree, "id", tree.path)}: GL fixed-function discovery returned unexpected payload')
+    return val
+
+
+def gl_sources_digest(tree, roots):
+    """Digest of GL shader sources discovered by tree's own dm/gfx/tools/gl_shaders.py."""
+    out = _tree_py(tree, 'GL shader discovery', _GL_SOURCES_PY, stdin=json.dumps([os.fspath(r) for r in roots]))
+    if not re.fullmatch(r'[0-9a-f]{64}', out):
+        raise HarnessError(f'{getattr(tree, "id", tree.path)}: GL shader discovery returned unexpected output: {out[-200:]!r}')
+    return out
+
+
+def vk_source_files(tree, roots):
+    """SPIR-V input file paths discovered by tree's own dm/gfx/tools/vk_shaders.py."""
+    out = _tree_py(tree, 'Vulkan shader discovery', _VK_SOURCES_PY, stdin=json.dumps([os.fspath(r) for r in roots]))
+    try: paths = json.loads(out)
+    except ValueError as e:
+        raise HarnessError(f'{getattr(tree, "id", tree.path)}: Vulkan shader discovery returned invalid JSON: {out[-200:]!r}') from e
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        raise HarnessError(f'{getattr(tree, "id", tree.path)}: Vulkan shader discovery returned unexpected payload')
+    return [Path(p) for p in paths]
 
 
 def gl_capture_wanted(g, tree):
@@ -504,8 +569,7 @@ def gl_chain_parts(tree, roots, fixed=False):
     else:
         compiler = shutil.which('glslangValidator')
         side += ':shader:' + (digest([Path(compiler)]) if compiler else 'glslangValidator missing')
-    gl = load_module('regress_gl_sources', REPO / 'dm/gfx/tools/gl_shaders.py')
-    sources = hashlib.sha256(repr(sorted({(hashlib.sha256(s).hexdigest(), st or '') for s, st, _ in gl.sources(roots)})).encode()).hexdigest()
+    sources = gl_sources_digest(tree, roots)
     return v, side, sources
 
 
@@ -527,10 +591,9 @@ def chain_key(tree, g, tools):
     elif g.kind == 'vk':
         v, inp = digest([tree.path / 'dm/gfx/tools/vk_shaders.py'])[:12], g.ver
         side = digest(tool_inputs.layer_tool_files(tree.path, 'vk'), root=tree.path)
-        vk = load_module('regress_vk_sources', REPO / 'dm/gfx/tools/vk_shaders.py')
-        sources = digest(sorted(Path(p) for root in g.shader_roots() for p in vk.spirv_files(root)), root=g.build)
+        sources = digest(sorted(vk_source_files(tree, g.shader_roots())), root=g.build)
     elif g.kind == 'gl':
-        v, side, sources = gl_chain_parts(tree, g.shader_roots(), fixed=gl_fixed_mode(g))
+        v, side, sources = gl_chain_parts(tree, g.shader_roots(), fixed=gl_fixed_mode(g, tree))
         inp = g.ver
     else: raise HarnessError(f'{g.id}: the chain check does not cover {g.kind} games yet')
     sc = tree.path / 'dm/gfx/tools/spirv_cross_bin/spirv-cross'
@@ -741,7 +804,7 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
         shaders = vk_manifest(msl, out / 'vk/vk_shaders.tsv', rc == 0, log)
     else:
         say(f'  {g.id}: gl_shaders.py {v} of {tree.id} → {out}')
-        shaders, gl_ok, paused = build_gl_chain(tree, g, a, g.shader_roots(), out, env, log, fixed=gl_fixed_mode(g))
+        shaders, gl_ok, paused = build_gl_chain(tree, g, a, g.shader_roots(), out, env, log, fixed=gl_fixed_mode(g, tree))
         t0 += paused
     st = collections.Counter(s['st'] for s in shaders.values())
     m = {'key': key, 'kind': g.kind, 'chain': v, 'inputs': inp, 'tree': tree.id, 'game': g.id, 'total': len(shaders), 'ok': st['ok'], 'failed': len(shaders) - st['ok'],

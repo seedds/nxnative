@@ -55,8 +55,7 @@ class Regress(unittest.TestCase):
             root = Path(d); compiler = root / 'glslangValidator'; compiler.write_bytes(b'compiler version one')
             tree = NS(path=root)
             g = NS(kind='gl', ver='v0', shader_roots=list)
-            gl = NS(sources=lambda roots: [(b'void main() {}', 'frag', 'synthetic')])
-            with patch.dict(os.environ, {}, clear=True), patch.object(regress, 'load_module', return_value=gl), \
+            with patch.dict(os.environ, {}, clear=True), patch.object(regress, 'gl_sources_digest', return_value='0' * 64), \
                  patch.object(regress.shutil, 'which', return_value=str(compiler)):
                 before = regress.chain_key(tree, g, 'other tools')
                 self.assertEqual(before, regress.chain_key(tree, g, 'other tools'))
@@ -74,8 +73,8 @@ class Regress(unittest.TestCase):
         with patch.object(regress, 'sh', toolchain('em8TI5')): first = regress.toolchain_fp()
         with patch.object(regress, 'sh', toolchain('Xq3ZpA')): self.assertEqual(first, regress.toolchain_fp())
         with patch.object(regress, 'sh', toolchain('em8TI5', '32023.950')): self.assertNotEqual(first, regress.toolchain_fp())
-        g = NS(kind='gl', ver='v0', shader_roots=list); gl = NS(sources=lambda roots: [])
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {}, clear=True), patch.object(regress, 'load_module', return_value=gl), \
+        g = NS(kind='gl', ver='v0', shader_roots=list)
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {}, clear=True), patch.object(regress, 'gl_sources_digest', return_value='0' * 64), \
              patch.object(regress.shutil, 'which', return_value=None):
             keys = []
             for suffix in ('em8TI5', 'Xq3ZpA'):
@@ -1056,6 +1055,7 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
     def test_vk_chain_key_tracks_selected_converter_content(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); tools = root / 'dm/gfx/tools'; tools.mkdir(parents=True)
+            (tools / 'vk_shaders.py').write_text('def spirv_files(root): return []\n')
             bundled = tools / 'spirv_cross_bin/spirv-cross'; bundled.parent.mkdir()
             bundled.write_bytes(b'bundled converter')
             selected = root / 'override'; selected.write_bytes(b'converter A'); selected.chmod(0o755)
@@ -1071,6 +1071,7 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
         spirv = lambda tail: (0x07230203).to_bytes(4, 'little') + tail   # SPIR-V's magic: what vk_shaders.spirv_files keeps
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); files = root / 'files' / 'shaders'; files.mkdir(parents=True)
+            (root / 'dm').symlink_to(REPO / 'dm')
             shader = files / 'a.spv'; (files / 'readme.txt').write_text('not a shader')
             g = NS(kind='vk', ver='v0', env=lambda tree: dict(regress.os.environ), build=root)
             tree = NS(path=root)
@@ -1098,7 +1099,6 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             tree = NS(path=root)
             vk_g = NS(kind='vk', ver='v0', env=lambda t: dict(regress.os.environ), shader_roots=list, build=root)
             gl_g = NS(kind='gl', ver='v0', shader_roots=list)
-            gl_mod = NS(sources=lambda roots: [(b'void main() {}', 'frag', 'synthetic')])
             with patch.dict(os.environ, {}, clear=True), patch.object(regress.shutil, 'which', return_value=None):
                 vk_base = regress.chain_key(tree, vk_g, 'tools')[2]
                 self.assertEqual(vk_base, regress.chain_key(tree, vk_g, 'tools')[2])
@@ -1110,15 +1110,14 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                     self.assertNotEqual(vk_base, regress.chain_key(tree, vk_g, 'tools')[2], rel)
                     p.write_bytes(old)
                     self.assertEqual(vk_base, regress.chain_key(tree, vk_g, 'tools')[2], rel)
-                with patch.object(regress, 'load_module', return_value=gl_mod):
-                    gl_base = regress.chain_key(tree, gl_g, 'tools')[2]
-                    self.assertEqual(gl_base, regress.chain_key(tree, gl_g, 'tools')[2])
-                    for rel in ('dm/gfx/tools/mvgl.py', 'dm/gfx/tools/dmsh_chain.py', 'dm/tools/romfs.py', 'dm/mac/min_os.mk'):
-                        p = root / rel; old = p.read_bytes()
-                        p.write_bytes(old + b'\n')
-                        self.assertNotEqual(gl_base, regress.chain_key(tree, gl_g, 'tools')[2], rel)
-                        p.write_bytes(old)
-                        self.assertEqual(gl_base, regress.chain_key(tree, gl_g, 'tools')[2], rel)
+                gl_base = regress.chain_key(tree, gl_g, 'tools')[2]
+                self.assertEqual(gl_base, regress.chain_key(tree, gl_g, 'tools')[2])
+                for rel in ('dm/gfx/tools/mvgl.py', 'dm/gfx/tools/dmsh_chain.py', 'dm/tools/romfs.py', 'dm/mac/min_os.mk'):
+                    p = root / rel; old = p.read_bytes()
+                    p.write_bytes(old + b'\n')
+                    self.assertNotEqual(gl_base, regress.chain_key(tree, gl_g, 'tools')[2], rel)
+                    p.write_bytes(old)
+                    self.assertEqual(gl_base, regress.chain_key(tree, gl_g, 'tools')[2], rel)
 
     def test_baseline_context_tracks_route_save_artifacts_and_settings(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1804,12 +1803,25 @@ class HostAndGL(unittest.TestCase):
             vert.write_text('#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n')
             prof = root / 'profile'; prof.mkdir()
             tools = root / 'tree/dm/gfx/tools'; tools.mkdir(parents=True)
-            gl_tool = tools / 'gl_shaders.py'; gl_tool.write_text('# v1\n')
+            gl_reader = textwrap.dedent('''\
+                import os
+                def sources(roots):
+                    for r in roots:
+                        for d, _, fs in os.walk(r):
+                            for fn in sorted(fs):
+                                if fn.endswith('.vert'):
+                                    yield open(os.path.join(d, fn), 'rb').read(), 'vert', '/' + fn
+            ''')
+            gl_tool = tools / 'gl_shaders.py'; gl_tool.write_text(gl_reader + '# v1\n')
             compiler = root / 'glslangValidator'; compiler.write_bytes(b'glslang-v1')
 
             g = regress.Game(root, build)
             g.id, g.kind, g.derived = '0100D2D0190A4000', 'nvn', False
-            tree = NS(path=root / 'tree', py=lambda *args: '["chain", "inputs"]')
+            tree_path = root / 'tree'
+            def tree_py(code, env=None, stdin=None):
+                if 'dmsh_chain' in code: return '["chain", "inputs"]'
+                return regress.Tree.py(NS(id='tree', path=tree_path), code, env, stdin)
+            tree = NS(id='tree', path=tree_path, py=tree_py)
             with patch.object(g, 'profile_dir', return_value=prof), \
                  patch.dict(os.environ, {}, clear=True), \
                  patch.object(regress.shutil, 'which', return_value=str(compiler)):
@@ -1829,7 +1841,7 @@ class HostAndGL(unittest.TestCase):
                 self.assertNotEqual(mixed_gl_edit, mixed_base)
 
                 # Translator and compiler changes invalidate the mixed key.
-                gl_tool.write_text('# v2\n')
+                gl_tool.write_text(gl_reader + '# v2\n')
                 mixed_tool_edit = regress.chain_key(tree, g, 'tools')[2]
                 self.assertNotEqual(mixed_tool_edit, mixed_gl_edit)
                 compiler.write_bytes(b'glslang-v2')
@@ -2067,6 +2079,201 @@ class HostAndGL(unittest.TestCase):
                 p = results[slot].path
                 self.assertEqual((p / 'sub/one.bin').read_bytes(), u1)
                 self.assertEqual((p / 'sub/two.bin').read_bytes(), u2)
+
+    def test_gl_chain_key_uses_selected_revision_discovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rom_a = root / 'rom_a'; rom_a.mkdir()
+            rom_b = root / 'rom_b'; rom_b.mkdir()
+            lib = rom_a / 'lib.glsl'; lib.write_text('float helper() { return 1.0; }\n')
+            vert = rom_b / 'main.vert'; vert.write_text('#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n')
+
+            def make_tree(name, include_helper):
+                troot = root / name
+                tools = troot / 'dm/gfx/tools'; tools.mkdir(parents=True)
+                (troot / 'dm/mac').mkdir(parents=True)
+                (troot / 'dm/mac/min_os.mk').write_text('MACOS_MIN := 15.0\n')
+                (tools / 'local_filter.py').write_text(f'INCLUDE_HELPER = {include_helper!r}\n')
+                (tools / 'gl_shaders.py').write_text(textwrap.dedent('''\
+                    import os, local_filter
+                    def sources(roots):
+                        for r in roots:
+                            for d, _, fs in os.walk(r):
+                                for fn in sorted(fs):
+                                    p = os.path.join(d, fn)
+                                    data = open(p, 'rb').read()
+                                    if fn.endswith('.vert'):
+                                        yield data, 'vert', '/' + fn
+                                    elif fn.endswith('.glsl') and (local_filter.INCLUDE_HELPER or b'void main' in data):
+                                        yield data, None, '/' + fn
+                '''))
+                return NS(id=name, path=troot)
+
+            tree_old = make_tree('rev_old', True)
+            tree_new = make_tree('rev_new', False)
+            g = NS(kind='gl', ver='v0', shader_roots=lambda: [rom_a, rom_b])
+
+            with patch.dict(os.environ, {}, clear=True), patch.object(regress.shutil, 'which', return_value=None):
+                k_old_1 = regress.chain_key(tree_old, g, 'tools')[2]
+                k_new_1 = regress.chain_key(tree_new, g, 'tools')[2]
+                self.assertEqual(k_old_1, regress.chain_key(tree_old, g, 'tools')[2])
+                self.assertEqual(k_new_1, regress.chain_key(tree_new, g, 'tools')[2])
+
+                # Order of roots does not change either revision's key.
+                g_rev = NS(kind='gl', ver='v0', shader_roots=lambda: [rom_b, rom_a])
+                self.assertEqual(k_old_1, regress.chain_key(tree_old, g_rev, 'tools')[2])
+                self.assertEqual(k_new_1, regress.chain_key(tree_new, g_rev, 'tools')[2])
+
+                # Editing helper-only lib.glsl invalidates only the revision whose reader includes it.
+                lib.write_text('float helper() { return 2.0; }\n')
+                k_old_2 = regress.chain_key(tree_old, g, 'tools')[2]
+                k_new_2 = regress.chain_key(tree_new, g, 'tools')[2]
+                self.assertNotEqual(k_old_2, k_old_1)
+                self.assertEqual(k_new_2, k_new_1)
+
+                # Reversing baseline and candidate order keeps per-revision isolation intact.
+                lib.write_text('float helper() { return 1.0; }\n')
+                self.assertEqual(regress.chain_key(tree_new, g, 'tools')[2], k_new_1)
+                self.assertEqual(regress.chain_key(tree_old, g, 'tools')[2], k_old_1)
+
+                # Editing a shared standalone shader invalidates both revisions.
+                vert.write_text('#version 300 es\nvoid main() { gl_Position = vec4(1.0); }\n')
+                self.assertNotEqual(regress.chain_key(tree_old, g, 'tools')[2], k_old_1)
+                self.assertNotEqual(regress.chain_key(tree_new, g, 'tools')[2], k_new_1)
+
+                # Supplemental NVN+GL capture discovery also uses the selected tree's reader.
+                lib.write_text('float helper() { return 1.0; }\n')
+                cap = root / 'nvn_build/extract/v0/gl_capture'; cap.mkdir(parents=True)
+                cap_lib = cap / 'lib.glsl'; cap_lib.write_text('float cap_helper() { return 1.0; }\n')
+                nvn_pkg = root / 'nvn_build/shader/pkg'; nvn_pkg.mkdir(parents=True)
+                (nvn_pkg / 'a.bin').write_bytes(b'nvn')
+                prof = root / 'prof'; prof.mkdir()
+                (prof / 'gl_capture.tsv').write_text('lib.glsl\n')
+                nvn_g = NS(id='0100D2D0190A4000', kind='nvn', build=root / 'nvn_build', ver='v0',
+                           profile_dir=lambda t: prof, env=lambda t: {})
+                def wrap_nvn(t):
+                    def py(code, env=None, stdin=None):
+                        if 'dmsh_chain' in code: return '["chain", "inputs"]'
+                        return regress.Tree.py(t, code, env, stdin)
+                    return NS(id=t.id, path=t.path, py=py)
+                nvn_old, nvn_new = wrap_nvn(tree_old), wrap_nvn(tree_new)
+                m_old_1 = regress.chain_key(nvn_old, nvn_g, 'tools')[2]
+                m_new_1 = regress.chain_key(nvn_new, nvn_g, 'tools')[2]
+                cap_lib.write_text('float cap_helper() { return 2.0; }\n')
+                self.assertNotEqual(regress.chain_key(nvn_old, nvn_g, 'tools')[2], m_old_1)
+                self.assertEqual(regress.chain_key(nvn_new, nvn_g, 'tools')[2], m_new_1)
+
+    def test_vk_chain_key_uses_selected_revision_discovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build = root / 'build'
+            dir_a = build / 'a'; dir_a.mkdir(parents=True)
+            dir_b = build / 'b'; dir_b.mkdir(parents=True)
+            spv = dir_a / 'base.spv'; spv.write_bytes(b'\x03\x02\x23\x07base-v1')
+            alt = dir_b / 'extra.alt'; alt.write_bytes(b'ALT-v1')
+
+            def make_tree(name, include_alt):
+                troot = root / name
+                tools = troot / 'dm/gfx/tools'; tools.mkdir(parents=True)
+                (troot / 'dm/mac').mkdir(parents=True)
+                (troot / 'dm/mac/min_os.mk').write_text('MACOS_MIN := 15.0\n')
+                (tools / 'vk_filter.py').write_text(f'INCLUDE_ALT = {include_alt!r}\n')
+                (tools / 'vk_shaders.py').write_text(textwrap.dedent('''\
+                    import os, vk_filter
+                    def spirv_files(root):
+                        for d, _, fs in os.walk(root):
+                            for fn in sorted(fs):
+                                if fn.endswith('.spv') or (vk_filter.INCLUDE_ALT and fn.endswith('.alt')):
+                                    yield os.path.join(d, fn)
+                '''))
+                return NS(id=name, path=troot)
+
+            tree_all = make_tree('vk_all', True)
+            tree_spv = make_tree('vk_spv', False)
+            g = NS(kind='vk', ver='v0', build=build, env=lambda t: {}, shader_roots=lambda: [dir_a, dir_b])
+
+            with patch.dict(os.environ, {}, clear=True):
+                k_all_1 = regress.chain_key(tree_all, g, 'tools')[2]
+                k_spv_1 = regress.chain_key(tree_spv, g, 'tools')[2]
+                self.assertEqual(k_all_1, regress.chain_key(tree_all, g, 'tools')[2])
+                self.assertEqual(k_spv_1, regress.chain_key(tree_spv, g, 'tools')[2])
+
+                # Root order does not affect the key.
+                g_rev = NS(kind='vk', ver='v0', build=build, env=lambda t: {}, shader_roots=lambda: [dir_b, dir_a])
+                self.assertEqual(k_all_1, regress.chain_key(tree_all, g_rev, 'tools')[2])
+                self.assertEqual(k_spv_1, regress.chain_key(tree_spv, g_rev, 'tools')[2])
+
+                # Editing extra.alt invalidates only the revision that selects .alt files.
+                alt.write_bytes(b'ALT-v2')
+                self.assertNotEqual(regress.chain_key(tree_all, g, 'tools')[2], k_all_1)
+                self.assertEqual(regress.chain_key(tree_spv, g, 'tools')[2], k_spv_1)
+
+                # Reversing tree order preserves identical keys.
+                alt.write_bytes(b'ALT-v1')
+                self.assertEqual(regress.chain_key(tree_spv, g, 'tools')[2], k_spv_1)
+                self.assertEqual(regress.chain_key(tree_all, g, 'tools')[2], k_all_1)
+
+                # Editing base.spv invalidates both revisions.
+                spv.write_bytes(b'\x03\x02\x23\x07base-v2')
+                self.assertNotEqual(regress.chain_key(tree_all, g, 'tools')[2], k_all_1)
+                self.assertNotEqual(regress.chain_key(tree_spv, g, 'tools')[2], k_spv_1)
+
+    def test_gl_fixed_mode_uses_selected_revision_profile_guess(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build = root / '0100000000000001_build'
+            (build / 'extract/v1/ExeFS').mkdir(parents=True)
+            (build / 'extract/v1/ExeFS/main').write_bytes(b'main')
+            (build / 'extract/v1/RomFS').mkdir(parents=True)
+            g = NS(id='0100000000000001', kind='gl', build=build, ver='v1',
+                   romfs=lambda: build / 'extract/v1/RomFS',
+                   shader_roots=lambda: [build / 'extract/v1/RomFS'])
+
+            def make_tree(name, pg_body):
+                troot = root / name
+                (troot / 'dm/games').mkdir(parents=True)
+                (troot / 'dm/gfx/tools').mkdir(parents=True)
+                (troot / 'dm/mac').mkdir(parents=True)
+                (troot / 'dm/mac/min_os.mk').write_text('MACOS_MIN := 15.0\n')
+                (troot / 'dm/games/profile_guess.py').write_text(pg_body)
+                (troot / 'dm/gfx/tools/gl_shaders.py').write_text('def sources(roots): return []\n')
+                return NS(id=name, path=troot)
+
+            t_fixed = make_tree('rev_fixed', "def build_sources(e, r, m): return {'gl_fixed': (True, 'fixed')}\n")
+            t_shader = make_tree('rev_shader', "def build_sources(e, r, m): return {'gl_fixed': (False, 'shader')}\n")
+            t_legacy = make_tree('rev_legacy', "def build_sources(e, r, m): return {}\n")
+
+            self.assertTrue(regress.gl_fixed_mode(g, t_fixed))
+            self.assertFalse(regress.gl_fixed_mode(g, t_shader))
+            self.assertFalse(regress.gl_fixed_mode(g, t_legacy))
+            with patch.dict(os.environ, {}, clear=True), patch.object(regress.shutil, 'which', return_value=None):
+                self.assertNotEqual(regress.chain_key(t_fixed, g, 'tools')[2], regress.chain_key(t_shader, g, 'tools')[2])
+
+    def test_selected_revision_discovery_errors_explicitly_and_uses_tree_py(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            broken = NS(id='rev_broken', path=root / 'empty')
+            broken.path.mkdir()
+            gl_g = NS(kind='gl', ver='v0', shader_roots=lambda: [root])
+            vk_g = NS(kind='vk', ver='v0', build=root, env=lambda t: {}, shader_roots=lambda: [root])
+
+            with patch.dict(os.environ, {}, clear=True), patch.object(regress.shutil, 'which', return_value=None):
+                with self.assertRaisesRegex(regress.HarnessError, 'rev_broken.*GL shader discovery'):
+                    regress.chain_key(broken, gl_g, 'tools')
+                with self.assertRaisesRegex(regress.HarnessError, 'rev_broken.*Vulkan shader discovery'):
+                    regress.chain_key(broken, vk_g, 'tools')
+
+            # Uses tree.py when provided and strips PYTHONPATH so REPO imports cannot leak.
+            seen = []
+            def fake_py(code, env=None, stdin=None):
+                seen.append((code, env, stdin))
+                return 'a' * 64
+            tree = NS(id='rev_py', path=root, py=fake_py)
+            with patch.dict(os.environ, {'PYTHONPATH': str(REPO / 'dm/gfx/tools')}, clear=False):
+                self.assertEqual(regress.gl_sources_digest(tree, [root]), 'a' * 64)
+            self.assertEqual(len(seen), 1)
+            self.assertNotIn('PYTHONPATH', seen[0][1])
+            self.assertEqual(json.loads(seen[0][2]), [str(root)])
 
 
 if __name__ == '__main__':

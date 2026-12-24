@@ -40314,6 +40314,17 @@ static int up_mfx_rect(const uint32_t v[4], NSUInteger w, NSUInteger h, NVNcopyR
     *r = (NVNcopyRegion){(int)v[0], (int)v[1], 0, (int)rw, (int)rh, 1}; return 1;
 }
 // The dispatch of upscaler cs as MetalFX's spatial scaler from its texture slot's rectangle to its image slot's (see above): 1 when drawn, 0 to run the shader
+static _Atomic int g_up_mfx_pend;
+static int g_fx_skip_double = -1;
+static int fx_skip_double_on(void) {
+    if (g_fx_skip_double < 0) {
+        const char *e = getenv("DM_FX_SKIP_DOUBLE");
+        g_fx_skip_double = !(e && !strcmp(e, "0"));
+        if (!g_fx_skip_double) MLOG("present upscaling: double MetalFX allowed (DM_FX_SKIP_DOUBLE=0)");
+    }
+    return g_fx_skip_double;
+}
+static int present_should_skip_fx(unsigned flags) { return (flags & PRESENT_SKIP_FX) != 0 && fx_skip_double_on(); }
 static int up_mfx_encode(NvShader *cs) {
     int ti = -1, oi = -1;
     if (!up_mfx_1tex_1img(cs, &ti, &oi)) return 0;
@@ -40384,6 +40395,7 @@ static int up_mfx_encode(NvShader *cs) {
     if (!g_up_mfx_n++) MLOG("upscaler: first dispatch of %s drawn by MetalFX, %dx%d at %d,%d of %lux%lu (format %lu, %s) → %dx%d at %d,%d of %lux%lu (format %lu, %s)%s", cs->key, ir.width, ir.height, ir.xoffset, ir.yoffset,
                             (unsigned long)in.width, (unsigned long)in.height, (unsigned long)in.pixelFormat, sin ? "straight" : "copied", orr.width, orr.height, orr.xoffset, orr.yoffset, (unsigned long)out.width,
                             (unsigned long)out.height, (unsigned long)out.pixelFormat, sout ? "straight" : "drawn back", srgb ? ", decoded from sRGB" : root ? ", squared from its square roots" : same ? ", same encoding" : "");
+    atomic_store_explicit(&g_up_mfx_pend, 1, memory_order_release);
     return 1;
 }
 // The present pass: src's valid rectangle drawn into dst (the drawable, or a screenshot's texture) as present_encode draws it, through MetalFX first where fx_encode takes it
@@ -40723,7 +40735,12 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     [q waitForDrawable:dr];
     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
-    int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present);
+    int skip_fx = present_should_skip_fx(flags);
+    if (skip_fx && fx_mode()) {
+        static _Atomic int once;
+        if (!atomic_exchange(&once, 1)) MLOG("present upscaling: bypassed for frames already upscaled by DM_UPSCALER=metalfx (DM_FX_SKIP_DOUBLE=1)");
+    }
+    int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], skip_fx ? NULL : &g_fx_present);
     id<MTLResidencySet> drs = ((CAMetalLayer *)dr.layer).residencySet;   // the drawable's
     id<MTL4CommandBuffer> buffers[] = {cb};
     if (!kind) {
@@ -41956,6 +41973,8 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
         src = tex_made(t);
     }
     if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
+    if (!ev_val && t->serial < EXT_SERIAL && atomic_exchange_explicit(&g_up_mfx_pend, 0, memory_order_acq_rel))
+        flags |= PRESENT_SKIP_FX;
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
     link_sync();
     {   // Test switch DM_TEST_LINK_STALL=start seconds,duration seconds: counting from the first present, pause the display link at that point (imitating the display link not calling back while in the foreground) and release it when the duration is up. For verifying the fallback; not set in the product

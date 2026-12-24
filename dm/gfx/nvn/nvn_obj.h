@@ -320,7 +320,7 @@ void mtl_exec(const uint8_t *handle);
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value);   // in-order buffer fill within the submission (OP_CLEAR_BUF)
 void mtl_exec_rest(const uint64_t *handles, int n);   // Tells which handles in this submission still follow the current handle (used by the pass lookahead across handles)
 // Present: draw the swapchain texture to the front-end CAMetalLayer (only counts when there is no window)
-enum { PRESENT_VI_HDR = 1, PRESENT_ORIGIN_LL = 2 };
+enum { PRESENT_VI_HDR = 1, PRESENT_ORIGIN_LL = 2, PRESENT_SKIP_FX = 4 };
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], unsigned flags, uint64_t *copy);   // Enqueue a present with its HDR answer and window origin. period_s: minimum time shown (0 = unlimited); *copy: its snapshot copy (0 = none), for mtl_present_wait_texture
 void mtl_present_wait(uint64_t ticket);                    // Wait until the present with this ticket has been processed (blit committed to the GPU queue)
 void mtl_present_wait_texture(uint64_t ticket, uint64_t copy);   // the next acquire of a presented texture, or a queue finish: with a snapshot (copy, from mtl_present) its copy has run on the GPU, else as mtl_present_wait

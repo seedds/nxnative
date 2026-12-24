@@ -877,6 +877,55 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("native capture reads the cropped landscape pixels, not outside",1,abs((int)box3.rgb[0]-180)<=2 && abs((int)box3.rgb[1]-90)<=2 && abs((int)box3.rgb[2]-45)<=2);
         res_remove(union_tex);
     }
+    {   // DM_FX_SKIP_DOUBLE: frames already upscaled in-game by up_mfx_encode (g_up_mfx_pend) carry PRESENT_SKIP_FX so present_now
+        // bypasses the second MetalFX spatial pass by default (DM_FX_SKIP_DOUBLE=1), while non-upscaled frames and DM_FX_SKIP_DOUBLE=0 still run MetalFX.
+        MTLTextureDescriptor *sd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:64 mipmapped:NO];
+        sd.storageMode=MTLStorageModeShared; sd.usage=MTLTextureUsageShaderRead;
+        id<MTLTexture> s1=[g_dev newTextureWithDescriptor:sd];
+        uint8_t sp[128*64*4]; for(int i=0;i<128*64;i++){sp[4*i+0]=120;sp[4*i+1]=180;sp[4*i+2]=60;sp[4*i+3]=255;}
+        [s1 replaceRegion:MTLRegionMake2D(0,0,128,64) mipmapLevel:0 withBytes:sp bytesPerRow:128*4];
+        MTLTextureDescriptor *od=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:256 height:128 mipmapped:NO];
+        od.storageMode=MTLStorageModePrivate; od.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+        id<MTLTexture> d1=[g_dev newTextureWithDescriptor:od];
+        res_add(s1); res_add(d1); res_commit();
+        int old_fx = g_fx_mode, old_skip = g_fx_skip_double;
+        uint64_t old_pn = g_present_n;
+        g_fx_mode = 1;
+        g_present_n = MAX(old_pn, g_fx_present.made_at) + FX_REMAKE_PRESENTS + 2;
+        g_fx_skip_double = 1;
+        EXPECT("present_should_skip_fx triggers when PRESENT_SKIP_FX set and DM_FX_SKIP_DOUBLE=1", 1, present_should_skip_fx(PRESENT_SKIP_FX));
+        EXPECT("present_should_skip_fx is false for normal frames without PRESENT_SKIP_FX", 0, present_should_skip_fx(0));
+        g_fx_skip_double = 0;
+        EXPECT("present_should_skip_fx respects DM_FX_SKIP_DOUBLE=0 opt-out", 0, present_should_skip_fx(PRESENT_SKIP_FX));
+        g_fx_skip_double = 1;
+        id<MTL4CommandAllocator> fx_al = [g_dev newCommandAllocator];
+        id<MTL4CommandBuffer> pcb=[g_dev newCommandBuffer];
+        [pcb beginCommandBufferWithAllocator:fx_al];
+        int k_bypass = present_encode_m4(pcb, s1, d1, NULL, g_present_uv[0], present_should_skip_fx(PRESENT_SKIP_FX) ? NULL : &g_fx_present);
+        int k_mfx = present_encode_m4(pcb, s1, d1, NULL, g_present_uv[0], present_should_skip_fx(0) ? NULL : &g_fx_present);
+        cb_end(pcb, nil);
+        id<MTL4CommandBuffer> cbs[1]={pcb};
+        os_unfair_lock_lock(&g_res_commit_mu); [g_q4 commit:cbs count:1]; os_unfair_lock_unlock(&g_res_commit_mu);
+        mtl_drain();
+        EXPECT("present_encode_m4 bypasses MetalFX when PRESENT_SKIP_FX is honored", PRESENT_STANDARD, k_bypass);
+        EXPECT("present_encode_m4 still runs MetalFX for frames without PRESENT_SKIP_FX", PRESENT_METALFX, k_mfx);
+        // Queue flag propagation: g_up_mfx_pend tags exactly one NVN present and clears; external presents do not consume it.
+        tex_t ft={.magic=MAGIC('T','E','X',0),.serial=10004}; ft.d.width=128; ft.d.height=64; ft.d.depth=ft.d.levels=1; ft.d.format=NVN_FORMAT_RGBA8; ft.d.target=NVN_TEXTURE_TARGET_2D;
+        serial_put(ft.serial, s1);
+        tex_t ext={.magic=MAGIC('T','E','X',0),.serial=EXT_SERIAL+1}; ext.d=ft.d; serial_put(ext.serial, s1);
+        atomic_store_explicit(&g_up_mfx_pend, 1, memory_order_release);
+        (void)present_enqueue(&ext, 1.0/60.0, NULL, 1, 0, NULL);
+        EXPECT("external present does not consume g_up_mfx_pend", 1, atomic_load(&g_up_mfx_pend));
+        uint64_t tk1 = present_enqueue(&ft, 1.0/60.0, NULL, 0, 0, NULL);
+        pthread_mutex_lock(&g_pq_mu); int tagged1 = tk1 && (g_pq[(tk1-1)%PQ].flags & PRESENT_SKIP_FX); pthread_mutex_unlock(&g_pq_mu);
+        EXPECT("first NVN present after up_mfx_encode carries PRESENT_SKIP_FX and clears g_up_mfx_pend", 1, tagged1 && !atomic_load(&g_up_mfx_pend));
+        uint64_t tk2 = present_enqueue(&ft, 1.0/60.0, NULL, 0, 0, NULL);
+        pthread_mutex_lock(&g_pq_mu); int tagged2 = tk2 && (g_pq[(tk2-1)%PQ].flags & PRESENT_SKIP_FX); pthread_mutex_unlock(&g_pq_mu);
+        EXPECT("subsequent NVN present without up_mfx_encode does not carry PRESENT_SKIP_FX", 0, tagged2);
+        mtl_drain();
+        g_fx_mode = old_fx; g_fx_skip_double = old_skip; g_present_n = old_pn;
+        res_remove(s1); res_remove(d1); res_commit();
+    }
 #endif
     h_nvnQueueFinalize(&queue);
     printf("== %d checks, %d failed ==\n",cases,failed);return failed!=0;

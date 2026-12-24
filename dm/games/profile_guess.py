@@ -85,6 +85,10 @@ OUNCE_POOL = 0x240000000            # a Switch 2 game's (9 GB of 12 GB, not meas
 MiB = 1 << 20
 SDK_VERSION = re.compile(rb'(?i)NintendoSDK_nnSdk-(?:[a-z]+_)?([0-9_]+)')   # SDK 12 spells it NintendoSdk_, SDK 16 NintendoSDK_; the Switch 2's SDKs name a variant (nnSdk-Generic_22_2_0, loader.c dm_sdk_major)
 UNITY_VERSION = re.compile(rb'(?<![0-9.])(?:5\.[56]|(?:20[12][0-9]|6000)\.[0-9]+)\.[0-9]+[abfp][0-9]+(?![0-9.])')   # 5.5.0p1, 2021.3.16f1, 2017.1.2p4 (a patch release), 6000.0.58f2 (Unity 6)
+# The Unity versions whose Shader objects dm/gfx/tools/unityfs.py has read: every registered game's (dm/tools/tests/test_docs.py compares the games table) and 2019.2 (Boomerang Fu 1.0,
+# docs/reference/shaders.md). For the survey's text only: the reader goes by the serialized format and the Shader type hash, so a stripped file of a listed version can still have a hash it lacks
+UNITY_READ = ('5.5', '5.6', '2017.1', '2017.2', '2017.4', '2018.1', '2018.2', '2018.3', '2018.4', '2019.1', '2019.2', '2019.3', '2019.4', '2020.1', '2020.2', '2020.3',
+              '2021.2', '2021.3', '2022.3', '2023.2', '6000.0', '6000.1', '6000.3', '6000.4')
 
 
 def glsl_sources(img):

@@ -3,6 +3,7 @@
 //   fgw_search / fgw_median coarse-to-fine block matching (vectors from cur to prev in level pixels) + top/base 3x3 median
 //   fgw_conf / fgw_pin      mean camera motion accumulation + still-overlay (HUD) pinning to zero motion
 //   fgw_pick                per 2x2 pixels of the picture: pick best motion among {0, global mean, 3x3 block neighbours}
+//   fgw_pick_motion         same score with a game-provided vector as an additional candidate
 //   fgw_interp              per pixel: pick best of 4 nearest 2x2 tiles (5-tap plus), Catmull-Rom bidirectional warp,
 //                           and newer-frame fine-detail preservation (so moving camera pans keep real-frame sharpness)
 #include <metal_stdlib>
@@ -12,6 +13,7 @@ struct FgwParams {
     int R, coarse, patch, sub;
     float lambda, zbias;
     int gx, gy;
+    float mw, mh, sx, sy;
 };
 
 kernel void fgw_luma0(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
@@ -161,8 +163,8 @@ static float4 fgw_cr(texture2d<float> t, float2 uv) {
     return max(r, 0.0f);
 }
 
-kernel void fgw_pick(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float> mv [[texture(2)]],
-                     texture2d<float, access::write> dst [[texture(3)]], constant FgwParams &q [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+static inline void fgw_select(texture2d<float> a, texture2d<float> b, texture2d<float> mv, texture2d<float, access::write> dst,
+                              constant FgwParams &q, uint2 g, texture2d<float> game, bool use_game) {
     if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     constexpr sampler sn(filter::nearest, address::clamp_to_edge, coord::normalized);
@@ -170,18 +172,42 @@ kernel void fgw_pick(texture2d<float> a [[texture(0)]], texture2d<float> b [[tex
     float2 px1 = 1.0f / float2(a.get_width(), a.get_height());
     float n = msz.x * msz.y;
     float2 best_v = 0; float best = 1e9f;
-    for (int i = 0; i < 11; i++) {
-        float2 v = i == 0 ? float2(0) : i == 1 ? float2(q.gx, q.gy) / 16.0f / n / msz
-                 : mv.sample(sn, uv + float2((i - 2) % 3 - 1, (i - 2) / 3 - 1) / msz).xy / msz;
+    for (int i = 0; i < (use_game ? 12 : 11); i++) {
+        float2 v;
+        if (i == 11) {
+            // Current to previous in UV units. Nearest lookup keeps edges
+            // discrete even when the render and display grids differ.
+            v = game.read(uint2(uv * float2(q.mw, q.mh))).xy * float2(q.sx, q.sy);
+            // Check exponent bits under fast math. Reject zero (already
+            // scored) and candidates whose endpoints leave the picture.
+            if (any((as_type<uint2>(v) & 0x7fffffffu) >= 0x7f800000u) || all(v == 0.0f) ||
+                any(0.5f * abs(v) >= min(uv, 1.0f - uv))) continue;
+        } else {
+            v = i == 0 ? float2(0) : i == 1 ? float2(q.gx, q.gy) / 16.0f / n / msz
+              : mv.sample(sn, uv + float2((i - 2) % 3 - 1, (i - 2) / 3 - 1) / msz).xy / msz;
+        }
         float2 h = 0.5f * v; float e = 0;
         for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
             float2 o = float2(x, y) * px1 * 1.5f;
             e += fabs(fgw_lum(a.sample(s, uv + h + o)) - fgw_lum(b.sample(s, uv - h + o)));
         }
-        e *= i == 0 ? 0.98f : i == 6 ? 0.95f : 1.0f;
+        // Give the game a small preference over the central block on
+        // near-ties. A strict comparison preserves a perfect still match.
+        e *= i == 0 ? 0.98f : i == 6 ? 0.95f : i == 11 ? 0.94f : 1.0f;
         if (e < best) { best = e; best_v = v; }
     }
     dst.write(float4(best_v, best / 9.0f, 0), g);
+}
+
+kernel void fgw_pick(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float> mv [[texture(2)]],
+                     texture2d<float, access::write> dst [[texture(3)]], constant FgwParams &q [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+    fgw_select(a, b, mv, dst, q, g, mv, false);
+}
+
+kernel void fgw_pick_motion(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float> mv [[texture(2)]],
+                            texture2d<float, access::write> dst [[texture(3)]], texture2d<float> game [[texture(4)]],
+                            constant FgwParams &q [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+    fgw_select(a, b, mv, dst, q, g, game, true);
 }
 
 kernel void fgw_interp(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float> ms [[texture(2)]],

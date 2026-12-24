@@ -573,6 +573,7 @@ t_framegen: $(OBJ_DIR)/t/t_framegen.m.o $(MTL_T_NOHLE_OBJ)
 check_t_framegen: t_framegen
 	MTL_DEBUG_LAYER=1 ./t_framegen
 	MTL_DEBUG_LAYER=1 ./t_framegen size
+	MTL_DEBUG_LAYER=1 ./t_framegen motion
 .PHONY: check_t_present_snap
 check_t_present_snap: t_present_snap
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap suspend
@@ -1089,6 +1090,8 @@ check_t_dlss_mfx: t_dlss_mfx
 	NSZombieEnabled=YES DM_NVN_ENC_THREAD=0 ./t_dlss_mfx
 	NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 ./t_dlss_mfx
 	NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 DM_NVN_BARRIER=game ./t_dlss_mfx
+	NSZombieEnabled=YES DM_FRAMEGEN=1 DM_FRAMEGEN_MOTION=1 DM_NVN_ENC_THREAD=0 ./t_dlss_mfx
+	NSZombieEnabled=YES DM_FRAMEGEN=1 DM_FRAMEGEN_MOTION=1 DM_NVN_ENC_THREAD=1 ./t_dlss_mfx
 t_pso_msaa: $(OBJ_DIR)/t/t_pso_msaa.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_pso_msaa

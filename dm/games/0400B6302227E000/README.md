@@ -29,3 +29,7 @@ Measured in the Mac development host on an Apple M6 Mac mini (16 GB, macOS 27.2.
 ## Driving it on the Mac
 
 Build the development host and Mac shaders with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`, then run the printed `dmhost` command (`DM_WINDOW=1 DM_AUDIO=1`). Dismiss the autosave notice (`A`), press any button on the title screen (`A`), select New Game (`A`) and difficulty (`A`), hold `+` to skip the opening movie, advance through the throne-room and outdoor prologue dialogue (`A`), and close the two-page tutorial card (`Right`, `B`) to reach player control in Eastern Hucarea.
+
+## Found on this game
+
+- [Corrupted textures after more than 64 texture stores in one command buffer](../../../docs/reference/nvn-objects.md#corrupted-textures-after-more-than-64-texture-stores-in-one-command-buffer): UE5.6 mip streaming writes up to 315–394 texture storages in one command buffer, overflowing `gsb_hold`'s old 64-slot limit and suppressing CPU re-uploads before texture copies ([#4394](https://github.com/seedds/nxnative/issues/4394)).

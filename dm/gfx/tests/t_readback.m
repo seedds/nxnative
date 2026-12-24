@@ -388,6 +388,30 @@ static void copy_stream(void) { @autoreleasepool {
     bad = 0; for (uint64_t i = lo[0][1]; i < hi[0][1]; i++) bad += m[OFF + i] != 0x55;
     EXPECT("the store is in the storage, every byte of the level", 0, bad);
     EXPECT("and the CPU write", 0x66, m[OFF + lo[2][0] + 3]);
+    // Stores into more storages than the initial capacity, none of them this texture's (The Adventures of Elliot: up to 394 in one command buffer): each is held, gaps and zero-size queries are not,
+    // adjacent/overlapping ranges coalesce, and a CPU write into another texture is still uploaded
+    {
+        enum { MANY = 200 };
+        mtl_sub_begin();
+        for (int i = MANY - 1; i >= 0; i--) gsb_hold(m + OUT + 256 * i, 128);
+        gsb_hold(m + OUT, 0);
+        int held = 0;
+        for (int i = 0; i < MANY; i++)
+            held += gsb_held(m + OUT + 256 * i, 128) && !gsb_held(m + OUT + 256 * i + 128, 128) && !gsb_held(m + OUT + 256 * i, 0);
+        EXPECT("many stores in one command buffer: each storage is held, and nothing between them", MANY, held);
+        EXPECT("many stores keep exact disjoint count", MANY, g_gsbh_n);
+        uint64_t r3 = g_pkg_reuploads; m[OFF + lo[2][0] + 3] = 0x67; tex_mtl(t);
+        EXPECT("... and a CPU write into another texture is uploaded", 1, (int)(g_pkg_reuploads - r3));
+        // Bridge adjacent ranges [0, 128) + [128, 256) + [256, 384) and an overlapping span covering two more entries
+        gsb_hold(m + OUT + 128, 128);
+        EXPECT("adjacent bridge coalesces two intervals into one", MANY - 1, g_gsbh_n);
+        EXPECT("bridged span is held, boundaries are not", 1, gsb_held(m + OUT, 384) && !gsb_held(m + OUT - 16, 16) && !gsb_held(m + OUT + 384, 16));
+        gsb_hold(m + OUT + 300, 600);
+        EXPECT("overlapping bridge coalesces covered intervals", MANY - 3, g_gsbh_n);
+        EXPECT("overlapped span is held through its merged end", 1, gsb_held(m + OUT + 899, 1) && !gsb_held(m + OUT + 900, 16) && gsb_held(m + OUT + 1024, 128) && !gsb_held(m + OUT + 1152, 16));
+        mtl_wait(mtl_sub_commit(), 5000000000ull); EXPECT("many stores GPU success", 0, mtl_last_commit_error());
+        EXPECT("many stores cleared after commit", 0, gsb_held(m + OUT, 384));
+    }
     mtl_finish_gpu();   // the re-upload's batch, before another queue reads its texture
     {   // the new host texture, read on the GPU: the stored level
         id<MTLBuffer> rb = [g_dev newBufferWithLength:(size_t)W * W * 4 options:MTLResourceStorageModeShared];

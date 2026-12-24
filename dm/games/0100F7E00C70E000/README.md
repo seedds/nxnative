@@ -1,6 +1,6 @@
 # Hogwarts Legacy (`0100F7E00C70E000`)
 
-Bring-up of the original Switch release with update 1.0.5 (`v327680`, in-game build 1396612). It uses Unreal Engine 4.27, Nintendo SDK 17.5.4, NVN API 55.15, Wwise audio and Bink movies. The host loads `main`, `subsdk0` (NintendoSDK_movie) and `sdk` and reports all five accompanying add-on packages.
+Bring-up of the original Switch release with update 1.0.5 (`v327680`, in-game build 1396612). Update 1.0.4 (`v262144`) runs from the same profile (see Mac verification). It uses Unreal Engine 4.27, Nintendo SDK 17.5.4, NVN API 55.15, Wwise audio and Bink movies. The host loads `main`, `subsdk0` (NintendoSDK_movie) and `sdk` and reports all five accompanying add-on packages.
 
 ## Memory and graphics
 
@@ -29,6 +29,8 @@ The player completed setup and reached the first controllable gameplay in the sa
 The reported language-screen stall coincided with the window losing focus. Presents resumed when focus returned, including after gaps of 14.5 and 8.9 seconds. On a fresh save, a scripted seven-second loss of guest focus on the display-language menu stopped presents for 7.09 seconds. The game resumed rendering and advanced to the audio-language menu on input. This is the game's focus pause.
 
 The host rebuilt with the buffer-texture fixes loaded the signed Mac bundle's resources and advanced from display language to audio language on a separate test save. After the storage and cube comparison fixes, the final Mac host loaded the signed bundle's resources and produced 882 frames without a red line on another test save.
+
+On an Apple M1 Pro, update 1.0.4 (`v262144`, `main` build `2980e59c32a0e147`) built from this profile with the NSP script (`--platform mac`) and its own decoded shaders: 81,153 shaders split to 65,128, all translated. The profile has no fixed-address fixes, so nothing a 1.0.5 build gates is missing on 1.0.4. A late-game save loaded and played for about six minutes with the host's cheat loader on, with no red line and no missing shader; GPU time was about 8–9 ms per frame.
 
 ## iOS build
 

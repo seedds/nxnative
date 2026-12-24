@@ -781,6 +781,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Xuan Yuan Sword: Mists Beyond the Mountains](010037C01B982000/README.md) | `010037C01B982000` | 4.0.5 (Mac opening verified) | 15.3.2 | SWD3engine, SDL | OpenGL ES 2.0 / NVN | — |
 | [Yakuza 0 Director's Cut](0400BBB020FF0000/README.md) | `0400BBB020FF0000` | 1.15 (Mac opening verified) | 20.5.14 (Ounce) | Ryu Ga Gotoku Studio's engine, CRIWARE | NVN2 | — |
 | [Yakuza Kiwami](0100C9801FEE6000/README.md) | `0100C9801FEE6000` | 1.01 (Mac opening verified) | 18.3.2 | Ryu Ga Gotoku Studio's engine, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps gameplay](0100C9801FEE6000/README.md#frame-rate) |
+| [Yakuza Kiwami (Switch 2)](0400F65024266000/README.md) | `0400F65024266000` | 2.12 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Ryu Ga Gotoku Studio's engine, CRIWARE | NVN2 | — |
 | [Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu](010051D010FC2000/README.md) | `010051D010FC2000` | 4.0.0 | 10.4.1 | Level-5's engine, CRIWARE | NVN | [60 fps target](010051D010FC2000/README.md#frame-rate) |
 | [Yo-kai Watch 4 PuraPura](010086C00AF7C000/README.md) | `010086C00AF7C000` | 2.2.0 (Mac opening verified) | 7.3.2 | Level-5's engine, CRIWARE | NVN | [60 fps target](010086C00AF7C000/README.md#frame-rate) |
 | [Yoku's Island Express](010002D00632E000/README.md) | `010002D00632E000` | 1.0.2 (Mac opening verified) | 4.4.0 | Villa Gorilla's engine, Wwise | OpenGL | — |

@@ -1,0 +1,39 @@
+# Yakuza Kiwami 2.12 (Switch 2, NUP v196608, SDK 20.5.14, NVN2, CRIWARE).
+
+# ---- Identity ----
+title_id	0400F65024266000
+program_id	0400F65024266000
+
+# ---- App ----
+name	Yakuza Kiwami
+ipa	YakuzaKiwamiSwitch2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# The supplied NUP (filename v196608) stores version 2.12 as its base package (v0).
+build	v0	2.12	main=d76818ad0e7bc04d545f4655b01e4242	subsdk0=03d74164c82e09504dcc218ae4493f62	sdk=dfb937c3d3e764f8393c5ce38dd276bf
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	data/chara.par
+zip_store	.awb:.cpk:.hca:.nro:.par:.par_a:.pb:.usm:.metallib
+
+# ---- Memory ----
+# The 32 GiB reservation and its neighbours reach alias +33.65 GiB at boot.
+# On iOS this layout requires a device with sufficient virtual address space.
+mem_reserve	0x928000000
+mem_alias	0x900000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x4000000
+
+# ---- Shader split ----
+shader_groups	/data/=data /.nrr/=nrr
+shader_note	Yakuza Kiwami shaders
+
+# ---- Graphics ----
+# Match the near-zero depth mode the game selects at boot.
+depth_mode	zero

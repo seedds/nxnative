@@ -159,7 +159,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 6 | 0 | 0 | `game` ×2 | `structural` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 0 | 0 | 2 | 1 | 0 | `game` ×2 | `structural` |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 0 | 0 | 1 | 1 | 0 | `game` ×2 | `structural` |
-| [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
+| [Yakuza Kiwami (0100C9801FEE6000)](#yakuza-kiwami-0100c9801fee6000) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
 | [ŌKAMI HD](#ōkami-hd) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 
 ## Games
@@ -1115,9 +1115,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **anchored cut** (`structural`, `main` of builds without CUTS): Monolith malloc region and first arena: its image-anchored locator
 - **anchored stub** (`structural`, `main` of builds without STUBS): camera angular integration uses elapsed time: clamped task step + elapsed getter + interval setter + orbit gain, on the reviewed builds `+0x1ec` in it
 
-### Yakuza Kiwami
+### Yakuza Kiwami (0100C9801FEE6000)
 
-[Yakuza Kiwami](../../dm/games/0100C9801FEE6000/README.md), `0100C9801FEE6000`, [patches.py](../../dm/games/0100C9801FEE6000/patches.py).
+[Yakuza Kiwami (0100C9801FEE6000)](../../dm/games/0100C9801FEE6000/README.md), `0100C9801FEE6000`, [patches.py](../../dm/games/0100C9801FEE6000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: 1.00 and 1.01 initializer, interval stack and callback traced: Yakuza Kiwami 60 fps gameplay default. The title owns the default. Its normal pacing and explicit scene requests reach the SDK and host through the same NVN call.
 

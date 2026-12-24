@@ -114,6 +114,73 @@ static const backoff_case_t backoff_cases[] = {
     {"whitespace",        "   ",                       250000,               250000, 250000},
 };
 
+static void test_qos_map_and_pin(void) {
+    unsetenv("DM_QOS_MAP");
+    unsetenv("DM_QOS_EDGES");
+    g_qos_e1 = 44; g_qos_e2 = 46;
+    qos_map_init();
+    assert(dm_qos_map_on() == 0);
+    assert(prio_qos(58) == QOS_CLASS_USER_INTERACTIVE);
+    assert(g_qos_e1 == 44 && g_qos_e2 == 46);
+
+    setenv("DM_QOS_MAP", "1", 1);
+    setenv("DM_QOS_EDGES", "50,40", 1);   // invalid e1 > e2 falls back to default 44,46
+    g_qos_e1 = 44; g_qos_e2 = 46;
+    qos_map_init();
+    assert(dm_qos_map_on() == 1 && g_qos_e1 == 44 && g_qos_e2 == 46);
+    assert(prio_qos(28) == QOS_CLASS_USER_INTERACTIVE);
+    assert(prio_qos(44) == QOS_CLASS_USER_INTERACTIVE);
+    assert(prio_qos(45) == QOS_CLASS_USER_INITIATED);
+    assert(prio_qos(46) == QOS_CLASS_USER_INITIATED);
+    assert(prio_qos(47) == QOS_CLASS_UTILITY);
+    assert(prio_qos(55) == QOS_CLASS_UTILITY);
+    assert(prio_qos(58) == QOS_CLASS_UTILITY);
+
+    setenv("DM_QOS_EDGES", "36,52", 1);
+    qos_map_init();
+    assert(dm_qos_map_on() == 1 && g_qos_e1 == 36 && g_qos_e2 == 52);
+    assert(prio_qos(36) == QOS_CLASS_USER_INTERACTIVE);
+    assert(prio_qos(44) == QOS_CLASS_USER_INITIATED);
+    assert(prio_qos(53) == QOS_CLASS_UTILITY);
+
+    // Pinning promotes a graphics critical-path thread (e.g. Horizon priority 46) to USER_INTERACTIVE
+    // and keeps it pinned across subsequent SetThreadPriority SVCs.
+    unsetenv("DM_QOS_EDGES");
+    g_qos_e1 = 44; g_qos_e2 = 46;
+    qos_map_init();
+    thr_t *me = pthread_getspecific(g_keythr);
+    assert(me);
+    uint64_t r_prio[32] = {me->handle, 46};
+    assert(svc_thread_impl(0x0D, r_prio, me) == 1 && r_prio[0] == 0);
+    assert(me->prio == 46 && me->qos == (uint32_t)QOS_CLASS_USER_INITIATED);
+    qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
+    assert(pthread_get_qos_class_np(pthread_self(), &qc, &rp) == 0 && qc == QOS_CLASS_USER_INITIATED);
+
+    dm_thread_pin_interactive();
+    assert(atomic_load(&me->qos_pin) == 1 && me->qos == (uint32_t)QOS_CLASS_USER_INTERACTIVE);
+    assert(pthread_get_qos_class_np(pthread_self(), &qc, &rp) == 0 && qc == QOS_CLASS_USER_INTERACTIVE);
+
+    r_prio[0] = me->handle; r_prio[1] = 55;
+    assert(svc_thread_impl(0x0D, r_prio, me) == 1 && r_prio[0] == 0);
+    assert(me->prio == 55 && me->qos == (uint32_t)QOS_CLASS_USER_INTERACTIVE);
+    assert(pthread_get_qos_class_np(pthread_self(), &qc, &rp) == 0 && qc == QOS_CLASS_USER_INTERACTIVE);
+
+    atomic_store(&me->qos_pin, 0);
+    r_prio[0] = me->handle; r_prio[1] = 53;
+    assert(svc_thread_impl(0x0D, r_prio, me) == 1 && r_prio[0] == 0);
+    assert(me->qos == (uint32_t)QOS_CLASS_UTILITY);
+
+    r_prio[0] = me->handle; r_prio[1] = 44;
+    assert(svc_thread_impl(0x0D, r_prio, me) == 1 && r_prio[0] == 0);
+    assert(me->qos == (uint32_t)QOS_CLASS_USER_INTERACTIVE);
+
+    setenv("DM_QOS_MAP", "0", 1);
+    qos_map_init();
+    assert(dm_qos_map_on() == 0);
+    unsetenv("DM_QOS_MAP");
+    unsetenv("DM_QOS_EDGES");
+}
+
 static int test_backoff_validation(void) {
     svc_thread_main_init();
     thr_t *me = pthread_getspecific(g_keythr);
@@ -158,7 +225,9 @@ static int test_backoff_validation(void) {
     svc_thread(0x0B, r);
     assert(me->nbackoff == b0);
 
-    printf("PASS: yield backoff validation (%zu cases) and long timespec normalization\n",
+    test_qos_map_and_pin();
+
+    printf("PASS: yield backoff validation (%zu cases) and QoS edges/pinning\n",
            sizeof backoff_cases / sizeof *backoff_cases);
     return 0;
 }

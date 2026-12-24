@@ -5428,9 +5428,11 @@ static void renderprogs_job(void) {
     fclose(f);
     GLOG("render programs: the game converted %d vertex and %d fragment programs (DM_GL_RENDERPROGS, manager %p)", nv, nf, mgr);
 }
+__attribute__((weak)) void dm_thread_pin_interactive(void) {}   // hle_thread.c; graphics unit tests have no thread table
 static uint64_t g_next_swap;   // pacing without the display link: the earliest time of the next swap
 EGL(eglSwapBuffers, EGLBoolean, EGLDisplay d, EGLSurface s) {
     (void)d; (void)s;
+    { static _Thread_local int pinned; if (__builtin_expect(!pinned, 0)) { pinned = 1; dm_thread_pin_interactive(); } }
     dm_gfx_enter();
     @autoreleasepool {
         if (!g_win.made) { int w, h; dm_vi_layer_size(&w, &h); win_make(w > 0 ? w : 1280, h > 0 ? h : 720); }

@@ -91,6 +91,7 @@ typedef struct thr {
     int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run, yields after it, waits in a row that ended at the first poll after it
     mach_port_t mport;         // Host thread port (to get CPU time)
     _Atomic int qos_pending;   // SetThreadPriority from another thread changed prio: the thread applies the new class at its next SVC (only a thread can set its own QoS)
+    _Atomic uint8_t qos_pin;   // Pinned to QOS_CLASS_USER_INTERACTIVE by a graphics critical-path entry (submit/acquire/present) so DM_QOS_MAP never demotes render threads
     uint32_t qos;
     // Pausing (SetThreadActivity, used by IL2CPP's garbage collector to stop the world): pause_req = requested, paused = stopped for the current request;
     // act_busy / act_waiters serialize SetThreadActivity and GetThreadContext3 on this thread (Horizon's KThread::m_activity_pause_lock) while a pause wait releases G;
@@ -405,12 +406,19 @@ void guest_thread_init(void);   // thread.c: the single place that sets the per-
 void guest_thread_set_handle(uint32_t handle);   // thread.c: CurrentThreadHandle at TLR[0x110] (Horizon/SDK 22+)
 void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and the stack its SVCs run on
 // Switch priority → QoS class (DM_QOS_MAP=1; off by default until a phone A/B shows it saves power without dropping frames). Otherwise every guest thread runs at user-interactive
-// whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated,
-// above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,59). Read once in svc_thread_main_init, before any other guest thread exists
-static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59;
+// whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Horizon user priorities map to kernel 28..59 (DefaultThreadPriority = 44,
+// LowestThreadPriority = 59), so default edges 44,46 route background workers (47..59, e.g. loading/compaction) to QOS_CLASS_UTILITY while keeping <= 44 at QOS_CLASS_USER_INTERACTIVE
+// and 45..46 at QOS_CLASS_USER_INITIATED (with graphics submit/acquire/present threads pinned to interactive via dm_thread_pin_interactive). DM_QOS_EDGES=e1,e2 moves the edges.
+// Read once in svc_thread_main_init, before any other guest thread exists.
+static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 46;
 static void qos_map_init(void) {
-    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"); g_qos_map = e && atoi(e);
-    if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
+    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES");
+    g_qos_map = e && atoi(e);
+    if (d && *d) {
+        int e1 = 0, e2 = 0;
+        if (sscanf(d, "%d,%d", &e1, &e2) == 2 && e1 <= e2) { g_qos_e1 = e1; g_qos_e2 = e2; }
+        else LOG("DM_QOS_EDGES=%s: invalid value; using default %d,%d", d, g_qos_e1, g_qos_e2);
+    }
     if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (≤%d interactive, ≤%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
 }
 int dm_qos_map_on(void) { return g_qos_map; }
@@ -419,8 +427,20 @@ static qos_class_t prio_qos(int prio) {
     return prio <= g_qos_e1 ? QOS_CLASS_USER_INTERACTIVE : prio <= g_qos_e2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
 static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio and qos are shared with scheduler readers)
-    qos_class_t q = prio_qos(t->prio);
+    qos_class_t q = atomic_load_explicit(&t->qos_pin, memory_order_relaxed) ? QOS_CLASS_USER_INTERACTIVE : prio_qos(t->prio);
     if ((uint32_t)q != t->qos && !pthread_set_qos_class_self_np(q, 0)) t->qos = (uint32_t)q;
+}
+// Promote the calling guest thread to QOS_CLASS_USER_INTERACTIVE and keep it pinned across future SetThreadPriority SVCs.
+// Graphics critical-path entries (submit/acquire/present) call this once per thread so a game's dedicated render or
+// presentation thread (often Horizon priority 45-46) is never demoted under DM_QOS_MAP while background workers stay on E-cores.
+void dm_thread_pin_interactive(void) {
+    if (!g_qos_map) return;
+    thr_t *t = pthread_getspecific(g_keythr);
+    if (!t || atomic_load_explicit(&t->qos_pin, memory_order_relaxed)) return;
+    g_lock();
+    atomic_store_explicit(&t->qos_pin, 1, memory_order_relaxed);
+    qos_apply(t);
+    g_unlock();
 }
 // A host helper thread (audio notify / silent sink, vsync, movie decode) created from a guest thread inherits that thread's class; under DM_QOS_MAP it sets its own instead
 void dm_host_helper_qos(qos_class_t q) { if (g_qos_map) pthread_set_qos_class_self_np(q, 0); }
@@ -442,7 +462,13 @@ static void *thread_main(void *p) {
     // CloseHandle before StartThread ends the thread here (closed_unstarted): as on Horizon, closing the last handle of a thread that never ran destroys it.
     // Without this the pthread and its 1 MB stack waited for ever, and the object kept a slot of the thread limit (thr_limit_used counts it as not exited)
     g_lock(); while (!t->started && !t->closed) g_cond_wait(&t->cv, NULL);
-    int run = t->started; if (run) t->entered = 1; g_unlock();
+    int run = t->started;
+    if (run) {
+        t->entered = 1;
+        if (g_qos_map && atomic_load_explicit(&t->qos_pending, memory_order_relaxed) && atomic_exchange(&t->qos_pending, 0))
+            qos_apply(t);
+    }
+    g_unlock();
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
 #if defined(__aarch64__)

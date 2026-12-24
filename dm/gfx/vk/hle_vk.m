@@ -4530,7 +4530,14 @@ static int try_host_submit(uint32_t n, const VkSubmitInfo *si, VkFence f) {
     return 1;
 }
 
+__attribute__((weak)) void dm_thread_pin_interactive(void) {}   // hle_thread.c; graphics unit tests have no thread table
+static inline void vk_pin_interactive(void) {
+    static _Thread_local int pinned;
+    if (__builtin_expect(!pinned, 0)) { pinned = 1; dm_thread_pin_interactive(); }
+}
+
 VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
+    vk_pin_interactive();
     (void)q; dm_gfx_enter();   // blocks while the app is in the background (iOS allows no GPU work there)
     @autoreleasepool {
         conv_sync();
@@ -4821,6 +4828,7 @@ static void frame_end(void) {
     dm_guest_frame_tick();
 }
 VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
+    vk_pin_interactive();
     (void)q; dm_gfx_enter();
     pthread_mutex_lock(&g_qmu); uint64_t v = g_ev_val; pthread_mutex_unlock(&g_qmu);
     int crop[4]; dm_vi_layer_crop(crop);   // the vi layer crop (hle_vi.c): Super Mario Galaxy shows the top-left 1280x720 of its 1920x1080 swapchain in handheld mode

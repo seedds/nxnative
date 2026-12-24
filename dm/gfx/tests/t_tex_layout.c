@@ -38,6 +38,29 @@ static const shape_t driver[] = {
     {"sparse DXT1 384x384, narrower than a tile",   1, 0x45, 0x20, 384, 384, 1, 1, 0, 0,     0x20000, 0x20000, 0, 0x10000, 4, 0},
     {"sparse DXT5 384x384, a tile wide",            1, 0x48, 0x20, 384, 384, 1, 1, 0, 0,     0x40000, 0x40000, 0, 0x10000, 3, 0},
     {"sparse BGRA8 1350x270",                       1, 0x9c, 0x20, 1350, 270, 1, 1, 0, 0,    0x210000, 0x210000, 0, 0x10000, 4, 0},
+    // COMPRESSIBLE (0x8). The first is a game's own arithmetic (STEINS;GATE ELITE asserts it, GitHub issue #4406); the others follow deko3d's rule (dk_image.cpp, pickImageMemoryKind), not a driver run:
+    // a compressible memory kind pads the whole storage, not each layer, to 64 KB; 8- and 16-bit colour has no such kind, linear storage none at all
+    {"compressible RGBA8 960x540 (STEINS;GATE)",    1, 0x25, 0xc, 960, 540, 1, 1, 0, 0,      0x260000, 0x258000, 0, 0x10000, 4, 0},
+    {"the same, not compressible",                  1, 0x25, 0x4, 960, 540, 1, 1, 0, 0,      0x258000, 0x258000, 0, 512, 4, 0},
+    {"compressible RGBA8 4x4",                      1, 0x25, 0x8, 4, 4, 1, 1, 0, 0,          0x10000, 512, 0, 0x10000, 0, 0},
+    {"compressible RGBA8 128x128, already whole",   1, 0x25, 0x8, 128, 128, 1, 1, 0, 0,      0x10000, 0x10000, 0, 0x10000, 4, 0},
+    {"compressible RGBA8 64x64, 7 levels",          1, 0x25, 0x8, 64, 64, 1, 7, 0, 0,        0x10000, 0x5c00, 0x4000, 0x10000, 3, 0},
+    {"compressible RGBA8 array 64x64x12, 7 levels", 4, 0x25, 0x8, 64, 64, 12, 7, 0, 0,       0x50000, 0x6000, 0x4000, 0x10000, 3, 0},
+    {"compressible RGBA8 cube 64x64",               8, 0x25, 0x8, 64, 64, 1, 1, 0, 0,        0x20000, 0x4000, 0, 0x10000, 3, 0},
+    {"compressible RGBA8 3D 32^3",                  2, 0x25, 0x8, 32, 32, 32, 1, 0, 0,       0x20000, 0x20000, 0, 0x10000, 0, 4},
+    {"compressible R32F 1D 64",                     0, 0x0a, 0x8, 64, 1, 1, 1, 0, 0,         0x10000, 0x800, 0, 0x10000, 0, 0},
+    {"compressible RGBA16F 64x64",                  1, 0x29, 0x8, 64, 64, 1, 1, 0, 0,    0x10000, 0x8000, 0, 0x10000, 3, 0},
+    {"compressible BC3 64x64",                      1, 0x44, 0x8, 64, 64, 1, 1, 0, 0,        0x10000, 0x1000, 0, 0x10000, 1, 0},
+    {"compressible R8 64x64",                       1, 0x01, 0x8, 64, 64, 1, 1, 0, 0,        0x1000, 0x1000, 0, 512, 3, 0},
+    {"compressible RG8 64x64",                      1, 0x0d, 0x8, 64, 64, 1, 1, 0, 0,        0x2000, 0x2000, 0, 512, 3, 0},
+    {"compressible stencil S8 64x64",               1, 0x31, 0x8, 64, 64, 1, 1, 0, 0,        0x10000, 0x1000, 0, 0x10000, 3, 0},
+    {"compressible depth D16 64x64",                1, 0x32, 0x8, 64, 64, 1, 1, 0, 0,        0x10000, 0x2000, 0, 0x10000, 3, 0},
+    {"compressible depth D32F 64x64",               1, 0x34, 0x8, 64, 64, 1, 1, 0, 0,        0x10000, 0x4000, 0, 0x10000, 3, 0},
+    {"compressible depth D32FS8 64x64",             1, 0x36, 0x8, 64, 64, 1, 1, 0, 0,        0x10000, 0x8000, 0, 0x10000, 3, 0},
+    {"compressible linear RT RGBA8 16x16",          1, 0x25, 0x48, 16, 16, 1, 1, 128, 0,     2048, 2048, 0, 128, 0, 0},
+    {"compressible linear RGBA8 16x16",             1, 0x25, 0x18, 16, 16, 1, 1, 64, 0,      1024, 1024, 0, 32, 0, 0},
+    {"compressible texture buffer RGBA8",           10, 0x25, 0x8, 1000, 1, 1, 1, 0, 0,      4000, 4000, 0, 4, 0, 0},
+    {"compressible sparse RGBA8 512x512",           1, 0x25, 0x28, 512, 512, 1, 1, 0, 0,     0x100000, 0x100000, 0, 0x10000, 4, 0},
 };
 
 int main(void) {
@@ -52,6 +75,11 @@ int main(void) {
             printf("FAIL %s: size %llu layer %llu level 1 at %llu align %u block %u/%u; driver %llu %llu %llu %u %u/%u\n", c->what, (unsigned long long)l.size, (unsigned long long)l.layer_size,
                    (unsigned long long)off1, l.align, l.tileH, l.tileD, (unsigned long long)c->size, (unsigned long long)c->layer, (unsigned long long)c->off1, c->align, c->th, c->td);
         }
+    }
+    {   // the samples count: 480x270 4-sample RGBA8 is stored as 960x540, and pads as it does
+        nvn_texdesc ms = {.target = 5, .format = 0x25, .flags = 0x8, .samples = 4, .width = 480, .height = 270, .depth = 1, .levels = 1};
+        nvn_texlayout l; nvn_tex_layout(&ms, &l);
+        if (l.size != 0x260000 || l.layer_size != 0x258000 || l.align != 0x10000) { fail++; printf("FAIL compressible 4-sample RGBA8 480x270: size %#llx layer %#llx align %#x\n", (unsigned long long)l.size, (unsigned long long)l.layer_size, l.align); }
     }
     nvn_texdesc icon = {.target = 1, .format = 0x48, .flags = 0x20, .width = 192, .height = 160, .depth = 1, .levels = 1};
     uint32_t tw, th, td; int tiled = nvn_tex_sparse_tiles(&icon, &tw, &th, &td);
@@ -70,6 +98,6 @@ int main(void) {
                 c_rgba2 == 0x100 && c_bc7_2 == 0x100 &&
                 c_crt != 0x100 && c_crt != c_rgba && c_crt == c_crt_srgb && c_drt != 0x100 && c_drt != c_rgba && c_drt != c_crt && c_ms4 != c_crt;
     if (!sc_ok) { fail++; printf("FAIL storage classes: buf=%#x lin=%#x lrt=%#x rgba=%#x bc7=%#x rgba2=%#x bc7_2=%#x crt=%#x srgb=%#x drt=%#x ms4=%#x\n", c_buf, c_lin, c_lrt, c_rgba, c_bc7, c_rgba2, c_bc7_2, c_crt, c_crt_srgb, c_drt, c_ms4); }
-    printf("t_tex_layout: %d of %d shapes match\n", n + 2 - fail, n + 2);
+    printf("t_tex_layout: %d of %d shapes match\n", n + 3 - fail, n + 3);
     return fail != 0;
 }

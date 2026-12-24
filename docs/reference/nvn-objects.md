@@ -1499,6 +1499,15 @@ Games read this count as a position in their own command memory and size their h
 - **Check:** `make -C dm/gfx/tests GAME=0400F5802371E000 t_tex_layout && ./dm/gfx/tests/t_tex_layout`.
 - **Found on:** [ELDEN RING Tarnished Edition](../../dm/games/0400F5802371E000/README.md#found-on-this-game) (1.0.1, SDK 19.3.9, NVN2).
 
+### Compressible textures take whole 64 KB pages
+
+- **Symptom:** a game ends itself during boot with `svcExitProcess: the guest ended the process` and no `[RED]` line, right after its render targets' sizes are read: a release assertion that its own surface size equals `nvnTextureBuilderGetStorageSize` (STEINS;GATE ELITE: `m_BuffSize == size` in `mgsGLSurface_SWI.cpp`).
+- **Cause:** a block-linear texture with `NVN_TEXTURE_FLAGS_COMPRESSIBLE` (0x8) takes a compressible page kind, which is mapped in 64 KB big pages, so NVN rounds its storage size and alignment up to 0x10000. `nvn_tex_layout` rounded only `SPARSE` textures: a 960×540 RGBA8 target (flags 0xc) came to 0x258000 bytes where the game computes 0x260000.
+- **Fix:** general, in `nvn_tex.c` (`big_page_kind`). The rounding applies to the whole storage after the last layer; the level offsets, the layer stride and the block height do not change. It covers every depth and stencil format and colour of 32 bits per block or more, block-compressed formats included. 8- and 16-bit colour, `LINEAR` and `LINEAR_RENDER_TARGET` textures and texture buffers keep their sizes. The padding holds no texels, so the host leaves it out (`nvn_tex_data_size`) where it copies packaged data into the storage, where it reads only the written images of a texture again, and where a non-virtual pool ends before it.
+- **Open:** only the 960×540 RGBA8 size is confirmed by a game. The list of formats is deko3d's (`dk_image.cpp`, `pickImageMemoryKind`), not read from the NVN driver, and describes the Tegra X1; that NVN2 rounds the same formats is assumed. deko3d also gives depth and stencil textures *without* the flag a 64 KB page kind; the host leaves those at 512 bytes, as no game has shown the driver's size for one.
+- **Check:** `t_tex_layout` (the formats, layers, levels, 3D, 4 samples, linear, sparse), `t_nvn` (the builder's size and alignment, the packaged copy, a texture at a pool's end), `t_partial_upload` (a compressible array is still read image by image).
+- **Found on:** STEINS;GATE ELITE (`0100F160092D2000`, 1.0.3, SDK 5.4.0), [issue #4406](https://github.com/seedds/nxnative/issues/4406).
+
 ### `Map` of a pool without CPU access returns NULL
 
 - **Symptom:** `[nvn-mtl] FATAL buffer copy address is in no memory pool src=0x70d08a8b00 dst=0 n=0x29a00` as a match loads: a recorded `CopyBufferToBuffer` whose destination is 0.

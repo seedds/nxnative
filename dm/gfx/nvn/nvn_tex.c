@@ -97,7 +97,7 @@ static void samples_xy(int s, uint32_t *sx, uint32_t *sy) {
 // decodes as its error colour (magenta clothes)
 // Yoshi's Crafted World ships its streamed textures pre-swizzled in the 64 KB tile shapes below (sparse_tile_h): a 384×384 DXT5 level is 32 GOBs × two 8-GOB block rows (0x40000 bytes, 16-GOB blocks
 // gave 0x30000), a 1350×270 BGRA8 one 88 GOBs × three 16-GOB block rows. UE sizes its upload buffer from the host's layout, and the larger level data overran it into the heap
-enum { SPARSE_TILE = 0x10000 };
+enum { SPARSE_TILE = 0x10000, BIG_PAGE = 0x10000 };
 static int sparse_of(const nvn_texdesc *d) { return (d->flags & 0x20) && !(d->flags & 0x50) && d->target != 10; }
 // A sparse 2D texture without a packaged layout whose level 0 is at least one tile wide and high takes the block height of its 64 KB tile instead of the automatic one: the tile's shape in blocks is the standard one,
 // 256×256 / 256×128 / 128×128 / 128×64 / 64×64 blocks for 1 / 2 / 4 / 8 / 16 bytes per block, so its rows make a block height of 32 / 16 / 16 / 8 / 8 GOBs
@@ -158,6 +158,16 @@ static uint64_t layer_bytes(const nvn_texdesc *d, unsigned dpl, int layered, uin
     return ls;
 }
 
+// Whether a block-linear texture's memory takes a compressible page kind, which NVN maps in whole 64 KB big pages: its storage size and alignment are rounded up to them, after the layers
+// are laid out (the levels, the layer stride and the block height stay as they are). STEINS;GATE ELITE computes the same size for its 960x540 RGBA8 target (flags 0xc, 0x258000 bytes of
+// texels) and asserts that GetStorageSize agrees, 0x260000 (GitHub issue #4406). Which formats have such a kind is deko3d's rule (dk_image.cpp, maxwell/image_formats.cpp pickImageMemoryKind):
+// every depth and stencil format, and colour of 32, 64, 96 or 128 bits per block, block-compressed formats included; 8- and 16-bit colour keeps the generic kind. The kinds are Maxwell's: that
+// NVN2 rounds the same formats is assumed, not checked
+static int big_page_kind(const nvn_texdesc *d, unsigned bpb) {
+    if (!(d->flags & 0x8)) return 0;
+    return (d->format >= 0x31 && d->format <= 0x36) || bpb == 4 || bpb == 8 || bpb == 12 || bpb == 16;
+}
+
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;
@@ -203,6 +213,15 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     o->layer_size = ls;
     o->size = layered ? ls * z : ls;
     o->align = sparse_of(d) ? SPARSE_TILE : 512;
+    if (big_page_kind(d, t.bpb)) {
+        o->size = (o->size + BIG_PAGE - 1) & ~(uint64_t)(BIG_PAGE - 1);
+        o->align = BIG_PAGE;
+    }
+}
+
+uint64_t nvn_tex_data_size(const nvn_texlayout *l) {
+    uint64_t n = l->layer_size * l->layers;
+    return n < l->size ? n : l->size;
 }
 
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {

@@ -1166,10 +1166,12 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     nvn_tex_layout(&o->d, &o->L);
     // Grand Bazaar puts complete sparse mip chains in non-virtual pools sized without the final 64 KiB tile padding.
     // Limit the backed span to the chain's end if it fits. The sparse flag and every mip's layout still describe the guest bytes.
-    if ((o->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && o->L.layers == 1 && s->pool && s->pool->mem &&
+    // A compressible texture's padding after its last layer (nvn_tex.c big_page_kind) holds no texels either: without room for it the span ends with the layers.
+    if (s->pool && s->pool->mem &&
         !(s->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && s->off >= 0 && (uint64_t)s->off < s->pool->size) {
         uint64_t available = s->pool->size - (uint64_t)s->off;
-        if (o->L.size > available) {
+        if (o->L.size > available && nvn_tex_data_size(&o->L) <= available) o->L.size = nvn_tex_data_size(&o->L);
+        if (o->L.size > available && (o->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && o->L.layers == 1) {
             unsigned levels = o->d.levels ? o->d.levels : 1;
             uint64_t mip_end = nvn_tex_level_offset(&o->d, levels);
             if (mip_end && mip_end <= available) o->L.size = o->L.layer_size = mip_end;
@@ -1187,7 +1189,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     }
     // See SetPackagedTextureData. Linear textures are not re-uploaded as packaged: they are created on the pool buffer (tex_linear), whatever the pool's CPU access, and read what was copied in
     if (s->pkg_data && o->mem) {
-        memcpy(o->mem, s->pkg_data, o->L.size);
+        memcpy(o->mem, s->pkg_data, nvn_tex_data_size(&o->L));   // the packaged bytes end with the last layer
         mtl_tex_storage_cpu_written(o);
         if (!(o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) mtl_tex_cpu_written(o);
     }

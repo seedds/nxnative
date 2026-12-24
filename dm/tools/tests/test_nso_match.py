@@ -589,7 +589,9 @@ class Matching(unittest.TestCase):
                   drop_spr=False, bad_spr_layout=False, drop_spr_tbl=False, bad_spr_tbl_base=False,
                   drop_spr_deref=False, drop_spr_f0=False, bad_spr_add=False, bad_spr_tbnz=False,
                   bad_spr_align_vcall=False, bad_spr_stride_math=False, bad_spr_stride_src=False, bad_spr_ub=False,
-                  drop_reg=False, bad_reg_cap=False, bad_spu_layout=False,
+                  drop_reg=False, bad_reg_cap=False, reg_late_mov=False, reg_branch_mov=False,
+                  reg_merge_mov=False, reg_xzr_sp=False, reg_post_clobber=False, reg_saved_callee=False,
+                  reg_ind_br_merge=False, spr_late_mov=False, bad_spu_layout=False, bad_spu_clobber=False,
                   bad_spm_off=False, bad_gmc_skip=False, bad_gmc_prefix=False, bad_gmc_mgr=False,
                   drop_fw=False, dup_mc=False, mc_split=None):
             mc_at, mu_at, gmc_at, im_at, spr_at = 0x100, 0x300, 0x500, 0x700, 0x900
@@ -669,7 +671,8 @@ class Matching(unittest.TestCase):
                 rb_reg, view_reg, st_reg = 19, 20, 25
                 ins = [
                     0xb9400000 | ((vcnt_off // 4) << 10) | (0 << 5) | 8,               # ldr w8, [x0, #vcnt_off]
-                    LDRX(10, 0, views_off // 8),                                       # ldr x10, [x0, #views_off]
+                    LDRX(10, 12 if spr_late_mov else 0, (0x48 if spr_late_mov else views_off) // 8),  # ldr x10, [xSp, #views_off]
+                    *( [MOVX(12, 0)] if spr_late_mov else [] ),                        # late mov x12, x0 after views load
                     0x52800000 | (view_stride << 5) | 9,                               # mov w9, #view_stride
                     0x9b200000 | (9 << 16) | (10 << 10) | (8 << 5) | view_reg,         # smaddl xView, w8, w9, x10
                 ]
@@ -756,13 +759,55 @@ class Matching(unittest.TestCase):
 
             def make_reg(at):
                 if drop_reg: return [NOP, RET]
-                cap_base = 12 if bad_reg_cap else 0
-                return [
+                cap_base = 12 if (bad_reg_cap or reg_late_mov or reg_branch_mov or reg_merge_mov or reg_ind_br_merge) else (
+                    31 if reg_xzr_sp else (19 if reg_saved_callee else 0))
+                cap_off = 0x48 if (reg_late_mov or reg_branch_mov or reg_merge_mov or reg_xzr_sp or reg_ind_br_merge) else slot_cap_off
+                prefix = []
+                if reg_branch_mov:
+                    # Sibling returning branch assigns mov x12, x0 without flowing to the load.
+                    prefix = [
+                        0xb4000041,                                                    # cbz x1, +8 (sibling)
+                        B(at + 4, at + 16),                                            # b body
+                        MOVX(12, 0),                                                   # mov x12, x0 (returning branch)
+                        RET,
+                    ]
+                elif reg_merge_mov:
+                    # Only one of two incoming paths assigns mov x12, x0 before merging at the load.
+                    prefix = [
+                        0xb4000041,                                                    # cbz x1, +8 (assign)
+                        B(at + 4, at + 12),                                            # b body
+                        MOVX(12, 0),                                                   # mov x12, x0 (one path only)
+                    ]
+                elif reg_ind_br_merge:
+                    # Unvisited switch case after br x8 merges into body without mov x12, x0.
+                    prefix = [
+                        0xb4000061,                                                    # cbz x1, +12 (default)
+                        0xd61f0100,                                                    # br x8 (jump table)
+                        B(at + 8, at + 16),                                            # case0 (unreachable directly) -> body
+                        MOVX(12, 0),                                                   # default: mov x12, x0 -> body
+                    ]
+                elif reg_xzr_sp:
+                    prefix = [0xaa0003ff]                                              # mov xzr, x0
+                elif reg_saved_callee:
+                    # Realistic prologue: save x0 in x19, call lock_fn (clobbering x0..x18), skip an early-return block.
+                    prefix = [
+                        MOVX(19, 0),                                                   # mov x19, x0
+                        BL(at + 4, lock_at),                                           # bl lock_fn
+                        0xb5000041,                                                    # cbnz x1, +8 (body)
+                        RET,
+                    ]
+                body = [
                     0x3900d400 | (reg_c << 5) | 9,                                     # strb w9, [xC, #0x35] (slot[0])
-                    0xb9400000 | ((slot_cap_off // 4) << 10) | (cap_base << 5) | 10,   # ldr w10, [x0, #slot_cap_off]
+                    0xb9400000 | ((cap_off // 4) << 10) | (cap_base << 5) | 10,        # ldr w10, [xBase, #cap_off]
                     0x1ac00800 | (10 << 16) | (9 << 5) | 11,                           # udiv w11, w9, w10
                     0x1b008000 | (10 << 16) | (9 << 10) | (11 << 5) | reg_r,           # msub wR, w11, w10, w9
                     0x3900d800 | (reg_c << 5) | reg_r,                                 # strb wR, [xC, #0x36] (slot[1])
+                ]
+                if reg_late_mov:
+                    body.append(MOVX(12, 0))                                           # late mov x12, x0 after capacity load
+                elif reg_post_clobber:
+                    body.append(MOVX(0, 1))                                            # clobber x0 after capacity load (still valid)
+                return prefix + body + [
                     0x52800040 | reg_r,                                                # mov wR, #2
                     0x3900dc00 | (reg_c << 5) | reg_r,                                 # strb wR, [xC, #0x37] (skip_frames)
                     RET,
@@ -784,14 +829,15 @@ class Matching(unittest.TestCase):
                 ]
 
             def make_spu(at):
+                sp_saved = 7 if bad_spu_clobber else 21
                 return [
                     ADDI(19, 0, mutex_off),                                            # add x19, x0, #mutex_off
-                    MOVX(21, 0),                                                       # mov x21, x0 (sp)
+                    MOVX(sp_saved, 0),                                                 # mov xSp, x0 (sp)
                     MOVX(0, 19),                                                       # mov x0, x19
-                    BL(at + 12, lock_at),                                              # bl lock_fn
-                    0xb9400000 | ((vcnt_off // 4) << 10) | (21 << 5) | 9,              # ldr w9, [x21, #vcnt_off]
+                    BL(at + 12, lock_at),                                              # bl lock_fn (clobbers x0..x18)
+                    0xb9400000 | ((vcnt_off // 4) << 10) | (sp_saved << 5) | 9,        # ldr w9, [xSp, #vcnt_off]
                     0x52800000 | (spu_view_stride << 5) | 10,                          # mov w10, #view_stride
-                    LDRX(8, 21, views_off // 8),                                       # ldr x8, [x21, #views_off]
+                    LDRX(8, sp_saved, views_off // 8),                                 # ldr x8, [xSp, #views_off]
                     0x9b200000 | (10 << 16) | (8 << 10) | (9 << 5) | 10,               # smaddl x10, w9, w10, x8
                     LDRX(12, 10, head_off // 8),                                       # ldr x12, [x10, #head_off]
                     ADDI(11, 10, list_off),                                            # add x11, x10, #list_off
@@ -849,13 +895,13 @@ class Matching(unittest.TestCase):
             struct.pack_into('<Q', out, mgr_got, mgr_global)
             return out
 
-        for img, want_words, want_reg_word in (
+        for img, want_words, want_reg_word, want_reg_off in (
             (build(),
              (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08, 0x1a9f27f5, STRX(31, 21, 2),
               LDRX(12, 12, (0x2880 & 0xfff) // 8), LDRX(12, 12, 0x128 // 8), LDRX(12, 12, 0xb00 // 8),
               LDRX(23, 26, 0x98 // 8), ADDI(25, 26, 0x80), LDRX(8, 8, 0x28 // 8), LDRX(11, 25, 0x10 // 8),
               STRX(31, 23, 2), LDRX(11, 0, 4), ADDI(0, 20, 0x40), BLR(8)),
-             0x52800068),
+             0x52800068, 20),
             (build(mc_m=13, mc_f=14, mu_m=15, mu_f=16, im_m=10, im_f=11, im_r=22, im_use_got=False,
                    spr_s=23, reg_r=12, reg_c=2, gmc_s=19, gmc_d=20, gmc_mgr=24, gmc_use_got=False,
                    ren_off=0x130, spm_off=0xb10, fw_h=21, fw_w=22,
@@ -867,8 +913,10 @@ class Matching(unittest.TestCase):
               ADDI(0, 21, 0x30), LDRX(23, 26, 0xa8 // 8), ADDI(25, 26, 0x88), LDRX(8, 8, 0x30 // 8),
               LDRX(11, 25, 0x18 // 8), 0xb9400800 | (11 << 5) | 11, ADDI(26, 26, 0x160),
               STRX(31, 23, 2), LDRX(11, 19, 4), ADDI(0, 22, 0x40), BLR(8)),
-             0x5280006c),
-            (build(mc_split=0x54000060), (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08), 0x52800068),   # b.eq +12, to the frame-counter load
+             0x5280006c, 20),
+            (build(mc_split=0x54000060), (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08), 0x52800068, 20),   # b.eq +12, to the frame-counter load
+            (build(reg_post_clobber=True), (0xb94026b6,), 0x52800068, 24),   # x0 clobbered after valid [x0, #0x24] load
+            (build(reg_saved_callee=True), (0xb94026b6,), 0x52800068, 36),   # callee-saved x19 survives bl + branch to [x19, #0x24]
         ):
             matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
             self.assertEqual(len(matches), 1)
@@ -888,7 +936,7 @@ class Matching(unittest.TestCase):
             totk.stub_screen_pick_finalization(ctx)
             self.assertEqual(len(puts), 7)
             for w in want_words: self.assertIn(w, emitted)
-            self.assertIn((0xa80 + 20, [want_reg_word]), puts)
+            self.assertIn((0xa80 + want_reg_off, [want_reg_word]), puts)
 
         for bad_img, why in (
             (build(mu_global=0x3840), 'gsys frame counter global mismatch'),
@@ -911,7 +959,14 @@ class Matching(unittest.TestCase):
             (build(bad_spr_ub=True), 'ScreenPicker::read'),
             (build(drop_reg=True), 'ScreenPicker::registerCallback'),
             (build(bad_reg_cap=True), 'ScreenPicker::registerCallback'),
+            (build(reg_late_mov=True), 'ScreenPicker::registerCallback'),
+            (build(reg_branch_mov=True), 'ScreenPicker::registerCallback'),
+            (build(reg_merge_mov=True), 'ScreenPicker::registerCallback'),
+            (build(reg_ind_br_merge=True), 'ScreenPicker::registerCallback'),
+            (build(reg_xzr_sp=True), 'ScreenPicker::registerCallback'),
+            (build(spr_late_mov=True), 'ScreenPicker::read'),
             (build(bad_spu_layout=True), 'ScreenPicker::update'),
+            (build(bad_spu_clobber=True), 'ScreenPicker::update'),
             (build(spu_view_stride=0x160), 'view layout mismatch'),
             (build(bad_spm_off=True), 'ScreenPickerMgr'),
             (build(bad_gmc_skip=True), 'GameModelController::tryFinalize'),

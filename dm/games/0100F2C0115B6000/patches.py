@@ -535,7 +535,7 @@ def _dec_add_x_imm(w):
 
 
 def _dec_mov_x(w):
-    if w & 0xffe0ffe0 == 0xaa0003e0: return w & 31, (w >> 16) & 31
+    if w & 0xffe0ffe0 == 0xaa0003e0 and (w & 31) != 31: return w & 31, (w >> 16) & 31
     return None
 
 
@@ -566,7 +566,61 @@ def _is_branch_or_call(w):
             or w & 0x7e000000 == 0x36000000        # tbz / tbnz
             or w & 0xfffffc1f == 0xd63f0000        # blr
             or w & 0xfffffc1f == 0xd61f0000        # br
-            or w == 0xd65f03c0)                    # ret
+            or w & 0xfffffc1f == 0xd65f0000)       # ret
+
+
+def _entry_x0_regs(words, written):
+    """Return per-instruction sets of GP registers guaranteed to hold entry x0 before each instruction executes."""
+    n = len(words)
+    if n == 0: return []
+    in_sets = [None] * n
+    in_sets[0] = frozenset((0,))
+    work = [0]
+    has_ind_br = False
+
+    def run():
+        nonlocal has_ind_br
+        while work:
+            k = work.pop()
+            cur = in_sets[k]
+            w = words[k]
+            mv = _dec_mov_x(w)
+            if mv is not None and mv[0] != 31 and mv[1] in cur:
+                out = cur | {mv[0]}
+            else:
+                out = cur - written[k]
+            if w & 0xfc000000 == 0x14000000:                         # b target
+                tgt = k + _signed(w & 0x3ffffff, 26)
+                succs = (tgt,) if 0 <= tgt < n else ()
+            elif w & 0xfffffc1f == 0xd61f0000:                       # br xN (jump table or tail call)
+                has_ind_br = True
+                succs = ()
+            elif w & 0xfffffc1f == 0xd65f0000 or w & 0xffe0001f == 0xd4200000:   # ret / brk
+                succs = ()
+            elif w & 0xff000010 == 0x54000000 or w & 0x7e000000 == 0x34000000:   # b.cond / cbz / cbnz
+                tgt = k + _signed((w >> 5) & 0x7ffff, 19)
+                succs = tuple(s for s in (k + 1, tgt) if 0 <= s < n)
+            elif w & 0x7e000000 == 0x36000000:                       # tbz / tbnz
+                tgt = k + _signed((w >> 5) & 0x3fff, 14)
+                succs = tuple(s for s in (k + 1, tgt) if 0 <= s < n)
+            else:
+                succs = (k + 1,) if k + 1 < n else ()
+            for s in succs:
+                prev = in_sets[s]
+                nxt = out if prev is None else (prev & out)
+                if nxt != prev:
+                    in_sets[s] = nxt
+                    work.append(s)
+
+    run()
+    if has_ind_br:
+        # Any otherwise-unreachable block could be a jump-table target; propagate empty entry state from it.
+        for k in range(n):
+            if in_sets[k] is None:
+                in_sets[k] = frozenset()
+                work.append(k)
+        run()
+    return [s if s is not None else frozenset() for s in in_sets]
 
 
 def _verify_screen_picker_read(module, spr_start, spr_end, cb_abs_i, s_reg, c_reg):
@@ -800,28 +854,20 @@ def _verify_screen_picker_read(module, spr_start, spr_end, cb_abs_i, s_reg, c_re
     view_sm_i, view_stride, views_reg = entry_sm
 
     # Verify views_reg and view_count come from x0 (ScreenPicker*) at entry.
-    sp_regs = {0}
-    for k in range(view_sm_i):
-        mv = _dec_mov_x(words[k])
-        if mv is not None and mv[1] in sp_regs: sp_regs.add(mv[0])
-        else: sp_regs -= written[k]
+    sp_at = _entry_x0_regs(words, written)
     views_i = last_write(view_sm_i, views_reg, stop_branch=True)
     dec_views = _dec_ldr_x_imm(words[views_i]) if views_i is not None else None
-    if dec_views is None or dec_views[0] != views_reg or dec_views[1] not in sp_regs:
+    if dec_views is None or dec_views[0] != views_reg or dec_views[1] not in sp_at[views_i]:
         raise MatchError(f'ScreenPicker::read at {spr_start:#x}: views array not loaded from ScreenPicker*')
     views_off = dec_views[2]
     if not (0 < views_off < 0x1000 and views_off % 8 == 0):
         raise MatchError(f'ScreenPicker::read at {spr_start:#x}: invalid views offset {views_off:#x}')
 
     cnt_offs = set()
-    sp_now = {0}
     for k in range(view_sm_i):
         dec_cnt = _dec_ldr_w_imm(words[k])
-        if dec_cnt is not None and dec_cnt[1] in sp_now and 0 < dec_cnt[2] < 0x1000 and dec_cnt[2] != views_off:
+        if dec_cnt is not None and dec_cnt[1] in sp_at[k] and 0 < dec_cnt[2] < 0x1000 and dec_cnt[2] != views_off:
             cnt_offs.add(dec_cnt[2])
-        mv = _dec_mov_x(words[k])
-        if mv is not None and mv[1] in sp_now: sp_now.add(mv[0])
-        else: sp_now -= written[k]
     if len(cnt_offs) != 1:
         raise MatchError(f'ScreenPicker::read at {spr_start:#x}: expected 1 view_count load from ScreenPicker*, got {len(cnt_offs)}')
     view_cnt_off, = cnt_offs
@@ -884,6 +930,7 @@ def _verify_screen_picker_read(module, spr_start, spr_end, cb_abs_i, s_reg, c_re
 def _verify_screen_picker_update(module, spu_start, spu_end):
     """Verify ScreenPicker::update's connected mutex, view-array, and intrusive-list layout."""
     words, written = _fn_written_regs(module, spu_start, spu_end)
+    sp_at = _entry_x0_regs(words, written)
     n = len(words)
 
     def preserved(lo, hi, reg):
@@ -895,12 +942,11 @@ def _verify_screen_picker_update(module, spu_start, spu_end):
             if stop_branch and _is_branch_or_call(words[k]): return None
         return None
 
-    # 1. Mutex add xM, x0, #mutex_off feeding bl lock_fn and tail-call b unlock_fn.
+    # 1. Mutex add xM, xSp, #mutex_off feeding bl lock_fn and tail-call b unlock_fn.
     lock_fn = unlock_fn = mutex_off = mutex_reg = lock_i = None
-    sp_reg = None
     for k, w in enumerate(words):
         if lock_fn is None and w & 0xfc000000 == 0x94000000:
-            # Find add xM, x0, #mutex_off before bl lock_fn feeding x0.
+            # Find add xM, xSp, #mutex_off before bl lock_fn feeding x0.
             arg0_i = last_write(k, 0, stop_branch=True)
             cand_m = None
             if arg0_i is not None:
@@ -909,19 +955,14 @@ def _verify_screen_picker_update(module, spu_start, spu_end):
                 if mv is not None and mv[0] == 0 and mv[1] != 31:
                     m_def = last_write(arg0_i, mv[1], stop_branch=True)
                     addm = _dec_add_x_imm(words[m_def]) if m_def is not None else None
-                    if addm is not None and addm[0] == mv[1] and addm[1] == 0 and 0 < addm[2] < 0x1000:
+                    if addm is not None and addm[0] == mv[1] and addm[1] in sp_at[m_def] and 0 < addm[2] < 0x1000:
                         cand_m = (mv[1], addm[2], m_def)
-                elif add0 is not None and add0[0] == 0 and add0[1] == 0 and 0 < add0[2] < 0x1000:
+                elif add0 is not None and add0[0] == 0 and add0[1] in sp_at[arg0_i] and 0 < add0[2] < 0x1000:
                     cand_m = (0, add0[2], arg0_i)
             if cand_m is not None:
                 mutex_reg, mutex_off, _ = cand_m
                 lock_fn = spu_start + k * 4 + _signed(w & 0x3ffffff, 26) * 4
                 lock_i = k
-                # Locate saved sp_reg (mov xSp, x0 before x0 is overwritten).
-                for j in range(k):
-                    mv = _dec_mov_x(words[j])
-                    if mv is not None and mv[1] == 0 and mv[0] not in (0, 31):
-                        if preserved(0, j, 0): sp_reg = mv[0]
         elif lock_fn is not None and unlock_fn is None and w & 0xfc000000 == 0x14000000:
             tgt = spu_start + k * 4 + _signed(w & 0x3ffffff, 26) * 4
             if not spu_start <= tgt < spu_end:
@@ -933,14 +974,14 @@ def _verify_screen_picker_update(module, spu_start, spu_end):
                     addu = _dec_add_x_imm(words[u0_i])
                     if mv == (0, mutex_reg) and mutex_reg != 0 and preserved(lock_i + 1, u0_i, mutex_reg):
                         ok_unlock = True
-                    elif addu is not None and addu[0] == 0 and sp_reg is not None and addu[1] == sp_reg and addu[2] == mutex_off:
+                    elif addu is not None and addu[0] == 0 and addu[1] in sp_at[u0_i] and addu[2] == mutex_off:
                         ok_unlock = True
                 if ok_unlock:
                     unlock_fn = tgt
-    if not (lock_fn and unlock_fn and mutex_off and sp_reg is not None):
+    if not (lock_fn and unlock_fn and mutex_off):
         raise MatchError(f'ScreenPicker::update at {spu_start:#x}: missing mutex lock/unlock chain')
 
-    # 2. Connected view lookup on sp_reg -> smaddl xView -> intrusive list (list_off, head_off, noff_off, node->next).
+    # 2. Connected view lookup on ScreenPicker* -> smaddl xView -> intrusive list (list_off, head_off, noff_off, node->next).
     sm_hits = []
     for k in range(lock_i + 1, n):
         dec = _dec_smaddl(words[k])
@@ -948,7 +989,7 @@ def _verify_screen_picker_update(module, spu_start, spu_end):
         v_reg, sm_rn, sm_rm, views_reg = dec
         views_i = last_write(k, views_reg, stop_branch=True)
         dec_views = _dec_ldr_x_imm(words[views_i]) if views_i is not None else None
-        if dec_views is None or dec_views[0] != views_reg or dec_views[1] != sp_reg: continue
+        if dec_views is None or dec_views[0] != views_reg or dec_views[1] not in sp_at[views_i]: continue
         views_off = dec_views[2]
         if not (0 < views_off < 0x1000 and views_off % 8 == 0): continue
         vs = None
@@ -960,11 +1001,11 @@ def _verify_screen_picker_update(module, spu_start, spu_end):
                 if vs is not None: vs = None; break
                 vs = mz[1]
         if vs is None: continue
-        # Find view_count load from sp_reg before smaddl.
+        # Find view_count load from ScreenPicker* before smaddl.
         cnt_offs = set()
         for j in range(lock_i + 1, k):
             dc = _dec_ldr_w_imm(words[j])
-            if dc is not None and dc[1] == sp_reg and 0 < dc[2] < 0x1000 and dc[2] != views_off:
+            if dc is not None and dc[1] in sp_at[j] and 0 < dc[2] < 0x1000 and dc[2] != views_off:
                 cnt_offs.add(dc[2])
         if len(cnt_offs) != 1: continue
         view_cnt_off, = cnt_offs
@@ -1265,32 +1306,33 @@ def _locate_screen_pick_finalization(module):
         if not (has_s0 and s1_pos): continue
         # Verify slot[1] comes from `ldr wCap, [xSp, #slot_cap_off]; udiv wQ, wN, wCap; msub wS1, wQ, wCap, wN; strb wS1, [xC, #0x36]`.
         reg_words, reg_written = _fn_written_regs(module, fn_start, fn_end)
-        sp_regs = {0}
-        for k in range(i - fn_start // 4):
-            mv = _dec_mov_x(reg_words[k])
-            if mv is not None and mv[1] in sp_regs: sp_regs.add(mv[0])
-            else: sp_regs -= reg_written[k]
+        sp_at = _entry_x0_regs(reg_words, reg_written)
+        reg_targets = Function(module, fn_start, []).branch_targets()
         s1_idx = win_lo - fn_start // 4 + s1_pos[-1]
         s1_reg = reg_words[s1_idx] & 31
         slot_cap_off = None
-        for mi in range(s1_idx - 1, max(-1, s1_idx - 6), -1):
-            wm = reg_words[mi]
-            if wm & 0xffe08000 != 0x1b008000 or (wm & 31) != s1_reg: continue   # msub wS1, wQ, wCap, wN
-            if any(s1_reg in reg_written[k] for k in range(mi + 1, s1_idx)): continue
-            q_reg, cap_reg, n_reg = (wm >> 5) & 31, (wm >> 16) & 31, (wm >> 10) & 31
-            for ui in range(mi - 1, max(-1, mi - 4), -1):
-                wu = reg_words[ui]
-                if wu & 0xffe0fc00 != 0x1ac00800: continue                      # udiv wQ, wN, wCap
-                if (wu & 31) != q_reg or ((wu >> 5) & 31) != n_reg or ((wu >> 16) & 31) != cap_reg: continue
-                if any(reg_written[k] & {q_reg, cap_reg, n_reg} for k in range(ui + 1, mi)): continue
-                for ci in range(ui - 1, max(-1, ui - 6), -1):
-                    dc = _dec_ldr_w_imm(reg_words[ci])
-                    if dc is not None and dc[0] == cap_reg and dc[1] in sp_regs and 0 < dc[2] < 0x1000:
-                        if not any(cap_reg in reg_written[k] for k in range(ci + 1, ui)):
-                            slot_cap_off = dc[2]
+        if s1_reg != 31:
+            for mi in range(s1_idx - 1, max(-1, s1_idx - 6), -1):
+                wm = reg_words[mi]
+                if wm & 0xffe08000 != 0x1b008000 or (wm & 31) != s1_reg: continue   # msub wS1, wQ, wCap, wN
+                if any(s1_reg in reg_written[k] or _is_branch_or_call(reg_words[k]) for k in range(mi + 1, s1_idx)): continue
+                q_reg, cap_reg, n_reg = (wm >> 5) & 31, (wm >> 16) & 31, (wm >> 10) & 31
+                if cap_reg == 31: continue
+                for ui in range(mi - 1, max(-1, mi - 4), -1):
+                    wu = reg_words[ui]
+                    if wu & 0xffe0fc00 != 0x1ac00800: continue                      # udiv wQ, wN, wCap
+                    if (wu & 31) != q_reg or ((wu >> 5) & 31) != n_reg or ((wu >> 16) & 31) != cap_reg: continue
+                    if any(reg_written[k] & {q_reg, cap_reg, n_reg} or _is_branch_or_call(reg_words[k]) for k in range(ui + 1, mi)): continue
+                    for ci in range(ui - 1, max(-1, ui - 6), -1):
+                        if _is_branch_or_call(reg_words[ci]): break
+                        dc = _dec_ldr_w_imm(reg_words[ci])
+                        if dc is not None and dc[0] == cap_reg and dc[1] in sp_at[ci] and 0 < dc[2] < 0x1000:
+                            if not any(fn_start + k * 4 in reg_targets for k in range(ci + 1, s1_idx + 1)):
+                                slot_cap_off = dc[2]
                             break
+                        if cap_reg in reg_written[ci]: break
+                    if slot_cap_off is not None: break
                 if slot_cap_off is not None: break
-            if slot_cap_off is not None: break
         if slot_cap_off is None: continue
         reg_hits.append((fn_start, (i * 4 - fn_start, r, int(w)), slot_cap_off))
     if len(reg_hits) != 1:

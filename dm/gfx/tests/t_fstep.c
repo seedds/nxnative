@@ -1,6 +1,7 @@
 // Frame step controller unit tests (nvn_fstep.h): frames are simulated in vsyncs. A frame whose work w fits its hold k stays on screen k vsyncs; a longer one takes w
 // (the next frame starts at once, as the display-link wait does when behind). Game time is the sum of the steps, real time the sum of the frame times.
 #include "../nvn/nvn_fstep.h"
+#include "../nvn/nvn_rt.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -1095,6 +1096,108 @@ int main(void) {
         run(&c, FSTEP_GRACE + 3, 5.0, 2, 6, 0);   // fails at 5.0 ticks: must land on even 4, not odd 3 or 6
         snprintf(b, sizeof b, "failed probe pk clamp in t120 ticks: 4→2→%d and 40→60 cap_probe 3→2→%d (even, never 3 or 6)", m.s.k, c.s.k);
         check(p4 && ret4 && pc && c.s.k == 4, b);
+    }
+    {   // allow_odd_hold (ProMotion 120 Hz 60 -> 40 -> 30 fallback in 1/120 s ticks, 4 -> 3 -> 2 recovery, nvn_fgpu_between -> 3, and clamp when disabled)
+        sim m = {0}; m.s.t120 = 1; m.s.per_vsync = 2; m.s.allow_odd_hold = 1;
+        run(&m, 120, 1.0, 2, 6, 0);
+        check(m.s.k == 2 && m.s.ups == 0, "allow_odd_hold: steady 60 fps holds 2 ticks");
+        run(&m, 30, 2.6, 2, 6, 0);   // 21.7 ms fits 3 ticks (25.0 ms)
+        snprintf(b, sizeof b, "  21.7 ms frames step 2 -> 3 (40 fps, k %d, ups %llu)", m.s.k, (unsigned long long)m.s.ups);
+        check(m.s.k == 3 && m.s.ups == 1, b);
+        run(&m, 30, 3.6, 2, 6, 0);   // 30.0 ms exceeds 3 ticks -> steps 3 -> 4 (30 fps)
+        snprintf(b, sizeof b, "  30.0 ms frames step 3 -> 4 (30 fps, k %d, ups %llu)", m.s.k, (unsigned long long)m.s.ups);
+        check(m.s.k == 4 && m.s.ups == 2, b);
+        run(&m, 240, 2.0, 2, 6, 0);   // 16.7 ms fits 3 ticks (<= 2.55) but not 2 ticks (> 1.70) -> recovers 4 -> 3
+        snprintf(b, sizeof b, "  16.7 ms frames recover 4 -> 3 (40 fps, k %d, downs %llu)", m.s.k, (unsigned long long)m.s.downs);
+        check(m.s.k == 3 && m.s.downs >= 1, b);
+        run(&m, 360, 1.0, 2, 6, 0);   // 8.3 ms fits 2 ticks -> recovers 3 -> 2
+        snprintf(b, sizeof b, "  8.3 ms frames recover 3 -> 2 (60 fps, k %d, downs %llu)", m.s.k, (unsigned long long)m.s.downs);
+        check(m.s.k == 2 && m.s.downs >= 2, b);
+
+        // nvn_fgpu_between: with ratio=1.0, cur=2.4 at k=4 (kmin=2) > 2.0 and fits 3 ticks (<= 2.55) -> returns 3 iff allow_odd_hold=1
+        nvn_fgpu g = {0}; g.kmin = 2; g.k = 4; g.n = FSTEP_GPU_N; g.cur = 2.4; g.ratio_n[2][4] = FSTEP_GPU_FAILS; g.ratio_at[2][4] = 1.0;
+        nvn_fstep fs_odd = {.t120 = 1, .per_vsync = 2, .allow_odd_hold = 1, .k = 4};
+        int bet_on = nvn_fgpu_between(&g, &fs_odd);
+        fs_odd.allow_odd_hold = 0;
+        int bet_off = nvn_fgpu_between(&g, &fs_odd);
+        check(bet_on == 3 && bet_off == 0, "  nvn_fgpu_between probes hold 3 when allow_odd_hold=1 and skips odd hold when 0");
+
+        // Clamp when allow_odd_hold is disabled mid-run while at hold 3: rounds 3 -> 4 cleanly
+        sim cl = {0}; cl.s.t120 = 1; cl.s.per_vsync = 2; cl.s.allow_odd_hold = 1;
+        run(&cl, 120, 1.0, 2, 6, 0); run(&cl, 30, 2.6, 2, 6, 0);
+        int was3 = cl.s.k == 3;
+        cl.s.allow_odd_hold = 0;
+        run(&cl, 1, 2.6, 2, 6, 0);
+        check(was3 && cl.s.k == 4, "  disabling allow_odd_hold while at hold 3 clamps cleanly to even hold 4");
+
+        // Never land on invalid hold 5 (24 fps): 4.5-tick frames step straight to 6, recovery steps 6 -> 4 -> 3 -> 2,
+        // and nvn_fgpu_between skips j == 5.
+        sim n5 = {0}; n5.s.t120 = 1; n5.s.per_vsync = 2; n5.s.allow_odd_hold = 1;
+        int hit5 = 0, saw4 = 0, saw3 = 0;
+        run(&n5, 120, 1.0, 2, 6, 0);
+        for (int i = 0; i < 30; i++) { run(&n5, 1, 4.5, 2, 6, 0); if (n5.s.k == 5) hit5++; }
+        int at6 = n5.s.k == 6;
+        for (int i = 0; i < 240; i++) { run(&n5, 1, 3.0, 2, 6, 0); if (n5.s.k == 5) hit5++; if (n5.s.k == 4) saw4++; }
+        for (int i = 0; i < 240; i++) { run(&n5, 1, 2.0, 2, 6, 0); if (n5.s.k == 5) hit5++; if (n5.s.k == 3) saw3++; }
+        for (int i = 0; i < 360; i++) { run(&n5, 1, 1.0, 2, 6, 0); if (n5.s.k == 5) hit5++; }
+        nvn_fgpu g5 = {0}; g5.kmin = 2; g5.k = 6; g5.n = FSTEP_GPU_N; g5.cur = 4.2; g5.ratio_n[2][6] = FSTEP_GPU_FAILS; g5.ratio_at[2][6] = 1.0;
+        nvn_fstep fs5 = {.t120 = 1, .per_vsync = 2, .allow_odd_hold = 1, .k = 6};
+        check(at6 && saw4 > 0 && saw3 > 0 && n5.s.k == 2 && !hit5 && nvn_fgpu_between(&g5, &fs5) == 0,
+              "  allow_odd_hold skips invalid hold 5 (24 fps) on step-up, recovery (6->4->3->2), and nvn_fgpu_between");
+
+        // Transient CPU spike (4.75 ticks) at hold 3 while GPU fits 30 fps (1.80 ticks = 15 ms):
+        // step 3 -> 4 (30 fps) first instead of cliff-diving straight to 6 (20 fps), then recover smoothly to 60 fps.
+        sim cpu_hitch = {0}; cpu_hitch.s.t120 = 1; cpu_hitch.s.per_vsync = 2; cpu_hitch.s.allow_odd_hold = 1;
+        run(&cpu_hitch, 120, 1.0, 2, 6, 0);
+        run(&cpu_hitch, 30, 2.6, 2, 6, 0);   // settle at hold 3 (40 fps)
+        int at3_before = cpu_hitch.s.k == 3;
+        for (int i = 0; i < 6 && cpu_hitch.s.k == 3; i++) { cpu_hitch.s.gpu_on = 1; cpu_hitch.s.gpu = 1.80; run(&cpu_hitch, 1, 4.75, 2, 6, 0); }
+        int landed_4 = cpu_hitch.s.k == 4;
+        // Heavy GPU (> 4.2 ticks) at hold 3 still jumps straight to hold 6 (20 fps)
+        sim gpu_heavy = {0}; gpu_heavy.s.t120 = 1; gpu_heavy.s.per_vsync = 2; gpu_heavy.s.allow_odd_hold = 1;
+        run(&gpu_heavy, 120, 1.0, 2, 6, 0);
+        run(&gpu_heavy, 30, 2.6, 2, 6, 0);
+        for (int i = 0; i < 6 && gpu_heavy.s.k == 3; i++) { gpu_heavy.s.gpu_on = 1; gpu_heavy.s.gpu = 4.60; run(&gpu_heavy, 1, 4.75, 2, 6, 0); }
+        check(at3_before && landed_4 && gpu_heavy.s.k == 6,
+              "  t120 want==5 steps 3->4 on transient CPU spike (GPU 15 ms), but 3->6 when GPU itself >33 ms");
+    }
+    {   // Apple Silicon CLPC per-RT-thread clock-collapse detection (nvn_rt_clk_sample)
+        nvn_rt_clk c = {0};
+        // Sub-50 ms chunks accumulate until RT_CLK_WIN_NS (50 ms), learning 3.80 GHz P-core peak without triggering collapse
+        int trig = 0;
+        for (int i = 0; i < 5; i++) trig |= nvn_rt_clk_sample(&c, 10000000ull, 38000000ull);
+        check(!trig && c.peak_mhz == 3800 && c.cur_mhz == 3800 && c.low_run == 0,
+              "nvn_rt_clk_sample: learns 3.80 GHz P-core peak across sub-50 ms chunks");
+
+        // Single collapsed window ignored; 2 consecutive <65% windows flag collapse
+        int low1_seen = 0, trig_at_low1 = 0, collapsed = 0;
+        for (int i = 0; i < 12; i++) {
+            int s = nvn_rt_clk_sample(&c, RT_CLK_WIN_NS, RT_CLK_WIN_NS / 1000ull * 1800ull);
+            if (c.low_run == 1) { low1_seen = 1; trig_at_low1 |= s; }
+            if (s) { collapsed = 1; break; }
+        }
+        check(low1_seen && !trig_at_low1 && collapsed && c.low_run == 2,
+              "  hysteresis ignores 1st low window and flags collapse on 2nd consecutive <65% window");
+
+        // Sustained collapse saturates low_run cleanly at 8
+        int still_on = 1;
+        for (int i = 0; i < 20; i++) still_on &= nvn_rt_clk_sample(&c, RT_CLK_WIN_NS, RT_CLK_WIN_NS / 1000ull * 1800ull);
+        check(still_on && c.low_run == 8, "  sustained 1.80 GHz collapse holds active and saturates low_run at 8");
+
+        // Clock recovery back to 3.60 GHz clears collapse as soon as EMA crosses >= 65% of peak (2470 MHz)
+        int recovered = 0;
+        for (int i = 0; i < 8; i++) {
+            if (!nvn_rt_clk_sample(&c, RT_CLK_WIN_NS, RT_CLK_WIN_NS / 1000ull * 3600ull)) { recovered = 1; break; }
+        }
+        check(recovered && c.low_run == 0, "  recovery to 3.60 GHz immediately clears collapse and resets low_run");
+
+        // Zero and out-of-range (<0.2 or >10 GHz) counter samples are safely ignored
+        uint32_t saved_cur = c.cur_mhz, saved_peak = c.peak_mhz;
+        check(!nvn_rt_clk_sample(&c, 0, 1000000ull) && !nvn_rt_clk_sample(&c, RT_CLK_WIN_NS, 0) &&
+              !nvn_rt_clk_sample(&c, RT_CLK_WIN_NS, RT_CLK_WIN_NS / 1000ull * 50ull) &&
+              !nvn_rt_clk_sample(&c, RT_CLK_WIN_NS, RT_CLK_WIN_NS / 1000ull * 25000ull) &&
+              c.cur_mhz == saved_cur && c.peak_mhz == saved_peak && c.low_run == 0,
+              "  zero and out-of-range (<0.2 or >10 GHz) counter samples are safely ignored");
     }
     printf("== %d checks, %d failed ==\n", checks, fail);
     return fail != 0;

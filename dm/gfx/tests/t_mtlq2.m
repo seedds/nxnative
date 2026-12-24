@@ -1,7 +1,8 @@
 // Unit tests for DM_NVN_MTLQ2 cross-queue correctness, qf[2] tracking,
 // out-of-order rc_gpu_fence completion, g_rp_wrote_buf save/restore,
 // SUB_MERGE=1 preservation on Q0 + deferred RO_NOTE, compact op classification,
-// Q1->Q0 full-barrier enforcement, and rec_publish() in mtl_q2_wait_q0.
+// Q1->Q0 full-barrier enforcement, rec_publish() in mtl_q2_wait_q0,
+// and the CPU side of the other queue's work a completed fence waited for.
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
@@ -34,6 +35,13 @@ static void synth_reset(uint64_t top, uint64_t done_all, uint64_t q0_done, uint6
 }
 static void synth_set_mq(uint64_t f, uint8_t mq) {
     atomic_store_explicit(&g_fmq[f % POST_RING], mq, memory_order_release);
+}
+
+// A shared event's value never goes down (Metal ignores a lower one), so an event raised to a synthetic fence would pass every later wait for the real fences below it, and the
+// feedback of the work behind such a wait would race the test's own bookkeeping: go on with new events
+static void synth_events(uint64_t f) {
+    static NSMutableArray *old; if (!old) old = [NSMutableArray array];
+    for (int q = 0; q < 2; q++) { [old addObject:g_evq[q]]; g_evq[q] = [g_dev newSharedEvent]; g_evq[q].signaledValue = f; }
 }
 
 static void *delayed_q0_complete(void *arg) {
@@ -168,6 +176,7 @@ static void test_qf2_and_sync(void) {
     nq_writes_prune_locked(f_p1);
     pthread_mutex_unlock(&nq_mu);
     synth_reset(saved_f, saved_f, saved_f, saved_f);
+    synth_events(saved_f);
 }
 
 static void test_rc_gpu_fence_ooo(void) {
@@ -325,10 +334,10 @@ static void test_q1_state_and_sub_merge_and_wait_publish(void) {
     atomic_store(&g_fence, fake_q1);
     uint64_t seq0 = g_q2_wait_seq;
     mtl_q2_wait_q0(fake_q1);
-    CHECK(g_q2_wait_seq == seq0 + 1, "mtl_q2_wait_q0 incremented g_q2_wait_seq on first call");
+    if (rec_on()) CHECK(g_q2_wait_seq == seq0 + 1, "mtl_q2_wait_q0 incremented g_q2_wait_seq on first call");
     // Second call with same fence is deduplicated by q2_wait_claim but MUST still emit RO_NOTE + rec_publish()
     mtl_q2_wait_q0(fake_q1);
-    CHECK(g_q2_wait_seq == seq0 + 2, "mtl_q2_wait_q0 still emits RO_NOTE when wait is deduplicated");
+    if (rec_on()) CHECK(g_q2_wait_seq == seq0 + 2, "mtl_q2_wait_q0 still emits RO_NOTE when wait is deduplicated");
     if (rec_on() && g_rb_started) {
         rec_note_wait(&g_q2_wait_cmt, g_q2_wait_seq);
         CHECK(atomic_load(&g_q2_wait_cmt) >= g_q2_wait_seq, "mtl_q2_wait_q0 called rec_publish() and encode thread reached RO_NOTE");
@@ -1227,11 +1236,189 @@ static void test_waitsync_intervening_q0_and_barrier(void) {
     free(mem);
 }
 
+// Completing a fence of one Metal queue publishes the CPU side (events, reports) of the submissions of the other queue it waited for on the GPU, in fence order, and of no others.
+// The feedback queue is held as t_res_commit.m holds it, so a SyncWait completes its fence on the GPU's signal and nothing else runs a record: the checks do not depend on timing.
+// With DM_NVN_MTLQ2=0 the same calls run on the one queue and must give the same results.
+static NVNdevice xq_dev; static NVNmemoryPool xq_pool; static NVNbuffer xq_buf; static NVNcommandBuffer xq_cb; static uint8_t *xq_mem; static NVNbufferAddress xq_base;
+static NVNqueue xq_gfx, xq_as1, xq_as2;   // xq_gfx's work stays on Q0; the warmed xq_as1 and xq_as2 run copies on Q1
+static NVNevent xq_e1, xq_e2;
+enum { XQ_SRC = 0, XQ_DST = 4, XQ_SCR = 8, XQ_OTHER = 12, XQ_CNT = 32 };   // offsets in xq_buf; XQ_CNT: an NVNcounterData
+static volatile uint32_t *xq_word(int off) { return (volatile uint32_t *)(xq_mem + 65536 + off); }
+static void xq_rec(void) {
+    P(nvnCommandBufferAddCommandMemory)(&xq_cb, &xq_pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&xq_cb, xq_mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&xq_cb);
+}
+static void xq_copy(int src, int dst) { P(nvnCommandBufferCopyBufferToBuffer)(&xq_cb, xq_base + (unsigned)src, xq_base + (unsigned)dst, 4, 0); }
+static void xq_signal(NVNevent *e, uint32_t v) { P(nvnCommandBufferSignalEvent)(&xq_cb, e, NVN_EVENT_SIGNAL_MODE_WRITE, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, v); }
+static void xq_wait(NVNevent *e, uint32_t v) { P(nvnCommandBufferWaitEvent)(&xq_cb, e, NVN_EVENT_WAIT_MODE_EQUAL, v); }
+static void xq_set(NVNevent *e, uint32_t v) { P(nvnEventSignal)(e, NVN_EVENT_SIGNAL_MODE_WRITE, v); }
+static uint32_t xq_get(NVNevent *e) { return P(nvnEventGetValue)(e); }
+static void xq_submit(NVNqueue *q, NVNsync *s) {
+    if (s) { P(nvnSyncInitialize)(s, &xq_dev); P(nvnCommandBufferFenceSync)(&xq_cb, s, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0); }
+    NVNcommandHandle h = P(nvnCommandBufferEndRecording)(&xq_cb);
+    P(nvnQueueSubmitCommands)(q, 1, &h);
+}
+static uint64_t xq_fence(NVNsync *s) { uint64_t f = 0; int nvn = 0; return nvn_sync_gpu_point((const sync_t *)s, &f, &nvn) ? f : 0; }   // once its submission is committed
+static int xq_on(uint64_t f, int mq) { return f && mtl_fence_mq(f) == (q2_active() ? mq : 0); }
+static dispatch_semaphore_t xq_hold(void) {   // no feedback handler of either queue runs until the returned semaphore is signalled (the second queue's feedback queue targets this one)
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0), in = dispatch_semaphore_create(0);
+    dispatch_async(g_feedback_q, ^{ dispatch_semaphore_signal(in); dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER); });
+    dispatch_semaphore_wait(in, DISPATCH_TIME_FOREVER);
+    return gate;
+}
+static void xq_reset(void) {
+    mtl_finish_gpu(); xq_set(&xq_e1, 0); xq_set(&xq_e2, 0);
+    *xq_word(XQ_SRC) = 0xa1b2c3d4u; *xq_word(XQ_DST) = *xq_word(XQ_SCR) = *xq_word(XQ_OTHER) = 0x13579bdfu;
+    memset((void *)xq_word(XQ_CNT), 0x5a, 8); memset((void *)xq_word(XQ_CNT + 8), 0, 8);
+}
+static uint64_t xq_counter(int half) { return *(volatile uint64_t *)(void *)xq_word(XQ_CNT + 8 * half); }
+#define XQ_LONG 5000000000ull
+
+static void xq_event_after_syncwait(void) {
+    xq_reset(); dispatch_semaphore_t gate = xq_hold(); NVNsync p = {0}, c = {0}, n = {0};
+    xq_rec(); xq_copy(XQ_SRC, XQ_SCR); xq_signal(&xq_e1, 1); xq_submit(&xq_as1, &p);
+    xq_rec(); xq_wait(&xq_e1, 1); xq_copy(XQ_SCR, XQ_DST); xq_submit(&xq_gfx, &c);
+    uint64_t fp = xq_fence(&p), fc = xq_fence(&c);
+    CHECK(xq_on(fp, 1) && xq_on(fc, 0) && fp < fc, "Q1 producer, then the Q0 work that waits for its event");
+    int in = sync_landed(&c, XQ_LONG);
+    CHECK(in && *xq_word(XQ_DST) == 0xa1b2c3d4u && xq_get(&xq_e1) == 1, "SyncWait on the Q0 consumer: the Q1 producer's event value is in guest memory");
+    CHECK(mtl_fence_done(fp) && g_done >= fc, "and every submission up to the consumer is complete");
+    // The game takes the event back for its next use
+    xq_set(&xq_e1, 0); *xq_word(XQ_DST) = 0x13579bdfu;
+    xq_rec(); xq_wait(&xq_e1, 1); xq_copy(XQ_SCR, XQ_DST); xq_submit(&xq_gfx, &n);
+    CHECK(!sync_landed(&n, 50000000ull) && *xq_word(XQ_DST) == 0x13579bdfu, "a wait submitted after the CPU's reset does not pass on the finished signal");
+    dispatch_semaphore_signal(gate); mtl_finish_gpu();
+    CHECK(xq_get(&xq_e1) == 0, "the producer's feedback does not write the old value over the CPU's reset");
+    xq_set(&xq_e1, 1); in = sync_landed(&n, XQ_LONG);
+    CHECK(in && *xq_word(XQ_DST) == 0xa1b2c3d4u, "that wait passes on the next signal");
+    P(nvnSyncFinalize)(&p); P(nvnSyncFinalize)(&c); P(nvnSyncFinalize)(&n);
+}
+static void xq_report_after_syncwait(void) {
+    xq_reset(); dispatch_semaphore_t gate = xq_hold(); NVNsync p = {0}, c = {0};
+    xq_rec(); P(nvnCommandBufferReportCounter)(&xq_cb, NVN_COUNTER_TYPE_SAMPLES_PASSED, xq_base + XQ_CNT); xq_copy(XQ_SRC, XQ_SCR); xq_signal(&xq_e1, 1); xq_submit(&xq_gfx, &p);
+    xq_rec(); xq_wait(&xq_e1, 1); xq_copy(XQ_SCR, XQ_DST); xq_submit(&xq_as1, &c);
+    uint64_t fp = xq_fence(&p), fc = xq_fence(&c);
+    CHECK(xq_on(fp, 0) && xq_on(fc, 1) && fp < fc, "Q0 producer with a counter report, then the Q1 work that waits for its event");
+    int in = sync_landed(&c, XQ_LONG);
+    CHECK(in && *xq_word(XQ_DST) == 0xa1b2c3d4u && xq_get(&xq_e1) == 1 && xq_counter(0) != 0x5a5a5a5a5a5a5a5aull && xq_counter(1) != 0,
+          "SyncWait on the Q1 consumer: the Q0 producer's report and event value are in guest memory");
+    dispatch_semaphore_signal(gate); mtl_finish_gpu();
+    P(nvnSyncFinalize)(&p); P(nvnSyncFinalize)(&c);
+}
+static void xq_parked_waiter(void) {
+    xq_reset(); NVNsync p0 = {0}, p1 = {0}, c = {0};
+    xq_rec(); xq_wait(&xq_e1, 1); xq_copy(XQ_SCR, XQ_DST); xq_submit(&xq_gfx, &c);
+    CHECK(!sync_landed(&c, 50000000ull), "a consumer parks on EQUAL 1");
+    dispatch_semaphore_t gate = xq_hold();
+    xq_rec(); P(nvnCommandBufferReportCounter)(&xq_cb, NVN_COUNTER_TYPE_SAMPLES_PASSED, xq_base + XQ_CNT); xq_copy(XQ_SRC, XQ_SCR); xq_submit(&xq_as1, &p0);
+    xq_rec(); xq_copy(XQ_SRC, XQ_OTHER); xq_signal(&xq_e1, 1); xq_signal(&xq_e1, 7); xq_submit(&xq_as1, &p1);
+    CHECK(xq_on(xq_fence(&p0), 0) && xq_on(xq_fence(&p1), 1), "one NVN queue: a piece on Q0, then a piece on Q1 that signals 1 and 7");
+    int in = sync_landed(&p1, XQ_LONG);
+    dispatch_semaphore_signal(gate);
+    int released = sync_landed(&c, 2000000000ull);
+    CHECK(in && released && *xq_word(XQ_DST) == 0xa1b2c3d4u && xq_get(&xq_e1) == 7, "the signal of 1 releases the parked consumer before 7 replaces it, its Q0 predecessor published with it");
+    if (!released) { xq_set(&xq_e1, 1); sync_landed(&c, XQ_LONG); }
+    P(nvnSyncFinalize)(&p0); P(nvnSyncFinalize)(&p1); P(nvnSyncFinalize)(&c);
+}
+static void xq_chain(void) {
+    xq_reset(); dispatch_semaphore_t gate = xq_hold(); NVNsync a = {0}, b = {0}, c = {0};
+    xq_rec(); xq_copy(XQ_SRC, XQ_SCR); xq_signal(&xq_e1, 1); xq_submit(&xq_as1, &a);
+    xq_rec(); xq_wait(&xq_e1, 1); P(nvnCommandBufferReportCounter)(&xq_cb, NVN_COUNTER_TYPE_SAMPLES_PASSED, xq_base + XQ_CNT); xq_copy(XQ_SCR, XQ_OTHER); xq_signal(&xq_e2, 1); xq_submit(&xq_gfx, &b);
+    xq_rec(); xq_wait(&xq_e2, 1); xq_copy(XQ_OTHER, XQ_DST); xq_submit(&xq_as2, &c);
+    uint64_t fa = xq_fence(&a), fb = xq_fence(&b), fc = xq_fence(&c);
+    CHECK(xq_on(fa, 1) && xq_on(fb, 0) && xq_on(fc, 1) && fa < fb && fb < fc, "a chain of event waits Q1 -> Q0 -> Q1");
+    int in = sync_landed(&c, XQ_LONG);
+    CHECK(in && *xq_word(XQ_DST) == 0xa1b2c3d4u && xq_get(&xq_e1) == 1 && xq_get(&xq_e2) == 1 && xq_counter(1) != 0 && g_done >= fc, "SyncWait on its end publishes every link");
+    dispatch_semaphore_signal(gate); mtl_finish_gpu();
+    P(nvnSyncFinalize)(&a); P(nvnSyncFinalize)(&b); P(nvnSyncFinalize)(&c);
+}
+// Submitted between the producer and its consumer, on the producer's Metal queue, held on the GPU: no wait names it
+static void xq_independent_unfinished(void) {
+    xq_reset(); dispatch_semaphore_t gate = xq_hold(); NVNsync p = {0}, i = {0}, c = {0}, d = {0};
+    id<MTLSharedEvent> hold = [g_dev newSharedEvent]; if (!hold) abort();
+    xq_rec(); xq_copy(XQ_SRC, XQ_SCR); xq_signal(&xq_e1, 1); xq_submit(&xq_as1, &p);
+    uint64_t fp = xq_fence(&p);
+    pthread_mutex_lock(&g_sub_mu); rec_drain(); [g_q4b waitForEvent:hold value:1]; pthread_mutex_unlock(&g_sub_mu);
+    xq_rec(); xq_copy(XQ_SRC, XQ_OTHER); xq_signal(&xq_e2, 1); xq_submit(&xq_as2, &i);
+    uint64_t fi = xq_fence(&i);
+    xq_rec(); xq_wait(&xq_e1, 1); xq_copy(XQ_SCR, XQ_DST); xq_submit(&xq_gfx, &c);
+    uint64_t fc = xq_fence(&c);
+    CHECK(xq_on(fp, 1) && xq_on(fi, 1) && xq_on(fc, 0) && fp < fi && fi < fc, "unfinished independent Q1 work between a Q1 producer and its Q0 consumer");
+    int in = sync_landed(&c, XQ_LONG);
+    CHECK(in && *xq_word(XQ_DST) == 0xa1b2c3d4u && xq_get(&xq_e1) == 1 && g_done == fi - 1, "SyncWait on the consumer publishes the producer and completes the fences up to the independent work");
+    CHECK(xq_get(&xq_e2) == 0 && *xq_word(XQ_OTHER) == 0x13579bdfu && !mtl_fence_done(fi) && !sync_landed(&i, 0), "and does not publish the independent work");
+    xq_rec(); xq_copy(XQ_SRC, XQ_SCR); xq_submit(&xq_gfx, &d);
+    uint64_t fd = xq_fence(&d); in = sync_landed(&d, XQ_LONG);
+    CHECK(in && xq_on(fd, 0) && mtl_fence_done(fd) && xq_get(&xq_e2) == 0 && !mtl_fence_done(fi) && g_done == fi - 1, "nor does later Q0 work that waited for nothing new");
+    hold.signaledValue = 1; in = sync_landed(&i, XQ_LONG);
+    CHECK(in && xq_get(&xq_e2) == 1 && *xq_word(XQ_OTHER) == 0xa1b2c3d4u && g_done >= fd, "it is published once the GPU has run it, and the fences behind it complete");
+    dispatch_semaphore_signal(gate); mtl_finish_gpu();
+    P(nvnSyncFinalize)(&p); P(nvnSyncFinalize)(&i); P(nvnSyncFinalize)(&c); P(nvnSyncFinalize)(&d);
+}
+// Two waiters and the feedback handlers complete the same records at once
+enum { XQ_ROUNDS = 200 };
+static NVNsync xq_race_s[2]; static _Atomic int xq_race_bad;
+static void *xq_race_wait(void *arg) {
+    int k = (int)(uintptr_t)arg; uint32_t v = (uint32_t)atomic_load(&xq_race_bad) >> 16;
+    if (!sync_landed(&xq_race_s[k], XQ_LONG) || xq_get(&xq_e1) != v || (k && xq_get(&xq_e2) != v)) atomic_fetch_add(&xq_race_bad, 1);
+    return NULL;
+}
+static void xq_race(void) {
+    xq_reset(); int bad = 0;
+    for (uint32_t v = 1; v <= XQ_ROUNDS; v++) {
+        xq_rec(); xq_copy(XQ_SRC, XQ_SCR); xq_signal(&xq_e1, v); xq_submit(&xq_as1, NULL);
+        xq_rec(); xq_wait(&xq_e1, v); P(nvnCommandBufferReportCounter)(&xq_cb, NVN_COUNTER_TYPE_SAMPLES_PASSED, xq_base + XQ_CNT); xq_copy(XQ_SCR, XQ_OTHER); xq_signal(&xq_e2, v); xq_submit(&xq_gfx, &xq_race_s[0]);
+        xq_rec(); xq_wait(&xq_e2, v); xq_copy(XQ_OTHER, XQ_DST); xq_submit(&xq_as2, &xq_race_s[1]);
+        atomic_store(&xq_race_bad, (int)(v << 16)); pthread_t t[2];
+        for (int k = 0; k < 2; k++) if (pthread_create(&t[k], NULL, xq_race_wait, (void *)(uintptr_t)k)) abort();
+        for (int k = 0; k < 2; k++) pthread_join(t[k], NULL);
+        bad += atomic_load(&xq_race_bad) & 0xffff;
+        for (int k = 0; k < 2; k++) P(nvnSyncFinalize)(&xq_race_s[k]);
+    }
+    mtl_finish_gpu();
+    CHECK(!bad && g_done == atomic_load(&g_fence) && xq_get(&xq_e1) == XQ_ROUNDS && xq_get(&xq_e2) == XQ_ROUNDS, "200 rounds of two waiters racing the feedback handlers: each sees what its fence waited for");
+    if (bad) printf("  %d of %d waits returned before a value they depend on\n", bad, 2 * XQ_ROUNDS);
+}
+static void test_cross_queue_completion(void) {
+    printf("=== test_cross_queue_completion (%s, %s) ===\n", q2_active() ? "two Metal queues" : "DM_NVN_MTLQ2=0", rec_on() ? "encode thread" : "direct encoding");
+    NVNdeviceBuilder db = {0}; P(nvnDeviceBuilderSetDefaults)(&db); P(nvnDeviceInitialize)(&xq_dev, &db);
+    NVNqueueBuilder qb = {0}; P(nvnQueueBuilderSetDefaults)(&qb); P(nvnQueueBuilderSetDevice)(&qb, &xq_dev);
+    CHECK(P(nvnQueueInitialize)(&xq_gfx, &qb) && P(nvnQueueInitialize)(&xq_as1, &qb) && P(nvnQueueInitialize)(&xq_as2, &qb), "graphics and two async-compute NVN queues initialize");
+    void *mem = NULL; if (posix_memalign(&mem, 4096, 131072) != 0 || !mem) abort();
+    memset(mem, 0, 131072); xq_mem = mem;
+    NVNmemoryPoolBuilder pb = {0}; P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetDevice)(&pb, &xq_dev);
+    P(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb, xq_mem, 131072); P(nvnMemoryPoolInitialize)(&xq_pool, &pb);
+    NVNbufferBuilder bb = {0}; P(nvnBufferBuilderSetDefaults)(&bb); P(nvnBufferBuilderSetDevice)(&bb, &xq_dev);
+    P(nvnBufferBuilderSetStorage)(&bb, &xq_pool, 65536, 128); P(nvnBufferInitialize)(&xq_buf, &bb); xq_base = P(nvnBufferGetAddress)(&xq_buf);
+    NVNeventBuilder eb = {0}; P(nvnEventBuilderSetDefaults)(&eb);
+    P(nvnEventBuilderSetStorage)(&eb, &xq_pool, 69632); int ev = P(nvnEventInitialize)(&xq_e1, &eb) != 0;
+    P(nvnEventBuilderSetStorage)(&eb, &xq_pool, 69696); ev &= P(nvnEventInitialize)(&xq_e2, &eb) != 0;
+    CHECK(ev, "two events initialize");
+    P(nvnCommandBufferInitialize)(&xq_cb, &xq_dev);
+    for (int i = 0; i < 33; i++) {   // compute-only queues: nq_q2_async() routes their copies to Q1 from here on
+        xq_rec(); xq_copy(XQ_SCR, XQ_OTHER); xq_submit(&xq_as1, NULL); P(nvnQueueFinish)(&xq_as1);
+        xq_rec(); xq_copy(XQ_SCR, XQ_OTHER); xq_submit(&xq_as2, NULL); P(nvnQueueFinish)(&xq_as2);
+    }
+    xq_event_after_syncwait();
+    xq_report_after_syncwait();
+    xq_parked_waiter();
+    xq_chain();
+    if (q2_active()) xq_independent_unfinished();
+    xq_race();
+    mtl_finish_gpu();
+    P(nvnCommandBufferFinalize)(&xq_cb); P(nvnEventFinalize)(&xq_e1); P(nvnEventFinalize)(&xq_e2); P(nvnBufferFinalize)(&xq_buf);
+    P(nvnQueueFinalize)(&xq_gfx); P(nvnQueueFinalize)(&xq_as1); P(nvnQueueFinalize)(&xq_as2);
+    P(nvnMemoryPoolFinalize)(&xq_pool); P(nvnDeviceFinalize)(&xq_dev); free(xq_mem);
+}
+
 int main(void) {
-    setenv("DM_NVN_ENC_THREAD", "1", 1);
+    setenv("DM_NVN_ENC_THREAD", "1", 0);   // the Makefile also runs it with 0 (direct encoding) and with DM_NVN_MTLQ2=0
     setenv("DM_NVN_SUB_MERGE", "1", 1);
     setenv("DM_NVN_INVALIDATE_WAIT", "1", 1);
     mtl_init();
+    if (!g_q2_mode) { test_cross_queue_completion(); printf("t_mtlq2: %d/%d checks passed\n", checks - fails, checks); return fails ? 1 : 0; }
     CHECK(g_q2_mode == 1 && !q2_active() && g_q4b == nil,
           "DM_NVN_MTLQ2 defaults on (g_q2_mode==1) but keeps g_q4b lazy/inactive until activation");
     // Run one real Q0 submission before activation so lazy activation exercises draining in-flight Q0 work
@@ -1247,6 +1434,7 @@ int main(void) {
     CHECK(q2_active() && g_q4b != nil && g_evq[0].signaledValue >= f_pre && g_evq[1].signaledValue >= f_pre && atomic_load(&g_qdone[0]) >= f_pre && atomic_load(&g_qdone[1]) >= f_pre,
           "mtl_q2_activate drains prior Q0 work and initializes g_evq/g_qdone to pre-activation fence");
     test_waitsync_intervening_q0_and_barrier();
+    test_cross_queue_completion();
     test_qf2_and_sync();
     test_rc_gpu_fence_ooo();
     test_compact_ops_and_chain();

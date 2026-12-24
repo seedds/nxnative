@@ -246,7 +246,8 @@ void nvn_queue_gpu_progress(void) {
     pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
 }
 // During post_run(gpu_fence), post_complete has already run every earlier fence on the same Metal queue
-// and has not raised g_done/g_qdone yet, so treat <= gpu_fence on the publishing queue as landed.
+// and has not raised g_done yet, so treat <= gpu_fence on the publishing queue as landed. Those of the other
+// Metal queue it waited for ran before it too, and mtl_fence_done knows them (post_run marks each record).
 static inline int nq_fence_done_at(uint64_t f, uint64_t gpu_fence) {
     return !f || mtl_fence_done(f) || (f <= gpu_fence && mtl_fence_mq(f) == mtl_fence_mq(gpu_fence));
 }

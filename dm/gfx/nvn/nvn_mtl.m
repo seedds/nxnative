@@ -6077,6 +6077,7 @@ static int g_q2_want, g_q2_mq, g_q2_upl_dirty, g_up_gpu_read, g_up_reuse;
 static uint64_t g_q2_need[2], g_q2_pre[2], g_q2_up_fence0;
 static _Atomic uint8_t g_fmq[POST_RING];
 static _Atomic uint64_t g_fdone[POST_RING];
+static _Atomic uint64_t g_q2_dep[POST_RING];   // by fence: the highest fence of the other Metal queue that its own queue waits for on the GPU before it (q2_dep_note), 0 with none
 static _Atomic uint64_t g_q2_stat[Q2S_N], g_q2_sig[2], g_q2_wait_cmt;
 static uint64_t g_q2_wait_seq;
 static unsigned g_q2_chk;
@@ -6471,8 +6472,8 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
     // Forwarded counter values expire once their CPU-visible reports have landed.
     // This precedes event publication so a released CPU writer is never hidden by stale knowledge.
     // With DM_NVN_MTLQ2, advance the per-queue watermark here (under g_post_mu, before event publication) while post_complete advances g_rc_complete to the both-queues-done watermark (through).
-    if (q2_active()) {
-        int q = mtl_fence_mq(r->fence);
+    int q2 = q2_active(), q = q2 ? mtl_fence_mq(r->fence) : 0;
+    if (q2) {
         uint64_t cur = atomic_load_explicit(&g_rc_qcomplete[q], memory_order_relaxed);
         if (r->fence > cur) atomic_store_explicit(&g_rc_qcomplete[q], r->fence, memory_order_release);
     } else {
@@ -6483,6 +6484,9 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
     // preceding GPU writes, and must be CPU-visible before this prefix releases its event.
     for (size_t i = 0; i < n; i++) if (ops[i].kind == 1) { nvn_event_publish_gpu(ops[i].val,ops[i].mode,ops[i].v,r->fence); nvn_shadow_writeback((uint64_t)(uintptr_t)ops[i].val, 4); }
     free(ops); seg_clk_put(sc); r->ops = NULL; r->sc = NULL;
+    // The record's own completion, under g_post_mu with it: a later record's event sees it as landed whichever queue it ran on (nq_gpu_landed), and a thread that finds it
+    // claimed or marked finds it whole. Records of one queue run in fence order, so everything up to this fence on its queue is done
+    if (q2) { q2_qdone_raise(q, r->fence); atomic_store_explicit(&g_fdone[r->fence % POST_RING], r->fence, memory_order_release); }
     atomic_store(&r->claimed, 1);
     pthread_mutex_unlock(&g_post_mu);
     }
@@ -6511,13 +6515,15 @@ static void post_one(uint64_t f, uint64_t fence, uint64_t now, uint64_t c0, uint
 static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
     uint64_t now = guest_ns();
     if (q2_active()) {
+        // The queue ran this fence after the fences of the other queue it waited for, so their records are due too, and before its own: the waiter released here may read or reset
+        // what they write (an event the consumer waited for). Nothing newer on the other queue is known to have run. One dependency is enough for a chain across both queues: what
+        // that fence waited for in turn is an earlier fence of this queue. A late callback may find the slot taken over by a later submission: every record up to this fence has
+        // run by then (mtl_sub_commit stops at one that has not), and post_claim refuses a slot's new fence, so nothing is published for it
         int q = mtl_fence_mq(fence);
-        for (uint64_t f = atomic_load_explicit(&g_done, memory_order_acquire) + 1; f <= fence; f++) {
-            if (mtl_fence_mq(f) != q || atomic_load_explicit(&g_fdone[f % POST_RING], memory_order_acquire) == f) continue;
-            post_one(f, fence, now, c0, c1);
-            atomic_store_explicit(&g_fdone[f % POST_RING], f, memory_order_release);
-        }
-        q2_qdone_raise(q, fence);
+        uint64_t upto[2] = {fence, fence};
+        upto[!q] = atomic_load_explicit(&g_q2_dep[fence % POST_RING], memory_order_acquire);
+        for (uint64_t f = atomic_load_explicit(&g_done, memory_order_acquire) + 1; f <= fence; f++)
+            if (f <= upto[mtl_fence_mq(f)] && atomic_load_explicit(&g_fdone[f % POST_RING], memory_order_acquire) != f) post_one(f, fence, now, c0, c1);
         q2_ev_raise(q, fence);
         pthread_mutex_lock(&g_done_mu);
         uint64_t through = q2_done_through(g_done);
@@ -6569,6 +6575,10 @@ static void cb_commit(DmCommitFB *o, int end) {   // end: the submission ends wi
     rec_commit(g_cb, o, end); g_cbgen++;
     if (!end) g_sub_segs++;
 }
+// What completing this fence proves about the other queue: g_q2_waited holds only waits that went on the queue (a wait for a fence already done, whose record has run, claims nothing),
+// all of them ahead of this commit: its own, and those of its segments, upload batches, sparse updates and presents. Stored on the submit thread before the commit, so before
+// anything can complete the fence
+static void q2_dep_note(int mq, uint64_t fence) { atomic_store_explicit(&g_q2_dep[fence % POST_RING], g_q2_waited[mq], memory_order_release); }
 static void q2_commit(DmCommitFB *o, uint64_t fence, int lost_test) {
     int mq = g_q2_mq, other = 1 - mq;
     uint64_t wait_v = g_q2_need[other];
@@ -6583,6 +6593,7 @@ static void q2_commit(DmCommitFB *o, uint64_t fence, int lost_test) {
         // via post_complete() -> fence_ev_raise(done) so g_ev waiters (gp_periodic_finish, GL/NVN interop)
         // never wake on a Q0 fence before an earlier unfinished Q1 fence finishes.
         if (wait_v && rec_q2_wait(0, 1, wait_v)) atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
+        q2_dep_note(0, fence);
         cb_commit(o, 1);
         if (!lost_test) {
             rec_signal(g_evq[0], fence);
@@ -6598,6 +6609,7 @@ static void q2_commit(DmCommitFB *o, uint64_t fence, int lost_test) {
         if (!q2_wait_claim(1, wait_v)) wait_v = 0;
         else atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q1], 1);
     }
+    q2_dep_note(1, fence);
     if ([g_cb isKindOfClass:[DmRecCB class]]) {
         atomic_fetch_add_explicit(&g_rx_queued, 1, memory_order_release);
         rec_t *r = rec_put(RO_Q2_COMMIT, 1);
@@ -6674,6 +6686,7 @@ uint64_t mtl_sub_commit(void) {
         if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = gpu_err_only_victim(cb.error, 0, 0); if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: frame %llu; since the last submission: passes +%llu, first texture uploads +%llu, re-uploads +%llu, serial table changes +%llu; deferred-release queue %lu", (unsigned long long)fence, (unsigned long long)cctx.frame, (unsigned long long)cctx.dpass, (unsigned long long)cctx.dup, (unsigned long long)cctx.dreup, (unsigned long long)cctx.dser, cctx.nd); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
         char where[64]; snprintf(where, sizeof where, "fence %llu, its last command buffer", (unsigned long long)fence); cbs_feedback(cbs, cb.error, where);
         gpu_lost_check(lost_test ? gpu_lost_test_error() : cb.error, "submission");
+        if (cb.error) atomic_store_explicit(&g_q2_dep[fence % POST_RING], 0, memory_order_release);   // a failed submission publishes only its own queue's records; the other queue's stay with their own feedback, or with the next fence that waited for them
         post_complete(fence, c0, c1);
         defer_drain(); defer_idle_commit();
     }];
@@ -6842,6 +6855,7 @@ void mtl_q2_activate(void) {
     atomic_store_explicit(&g_q2_sig[1], f, memory_order_release);
     memset((void *)g_fmq, 0, sizeof g_fmq);
     memset((void *)g_fdone, 0, sizeof g_fdone);
+    memset((void *)g_q2_dep, 0, sizeof g_q2_dep);
     g_q2_waited[0] = g_q2_waited[1] = 0;
     q2_haz_reset_all();
     g_q2_pp = 0; g_q2_up_fence0 = 0; g_q2_upl_dirty = 0; g_q2_force_full = 1;

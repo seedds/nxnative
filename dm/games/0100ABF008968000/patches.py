@@ -2,7 +2,7 @@
 import struct
 
 from engine_patches import sword_shield_scheduler, sword_shield_scheduler_binding
-from nso_asm import ADRP, B, BEQ, BL, CBNZW, CMPR, LDRX
+from nso_asm import ADRP, B, BEQ, BL, CBNZW, CMPR, LDRX, STRX
 from nso_match import MatchError
 
 # The input repeat timer counts updates. Double the initial delay, repeat
@@ -90,9 +90,16 @@ def _timing_sites(module):
     writer = module.locate(0x1c8, ['a1744e1e8352454275cdb983ee66b771fa832860ee528a352f992cca66ba8f08'])
     # The synchronous printer sets +0xbc around its update loop.
     module.locate(0x5c, ['dd7aabdc776c637bbecc022848e5089e4e422f57bd14dcb55319dabb985e18c8'])
+    # A message window also polls synchronously without setting +0xbc.
+    # Only the first call is inside the loop. The second handles normal input.
+    window = module.locate(0x84, ['01067a60f25a4c64494bbdac51071074681b76024484fc5afea8e01a21119493'])
+    poll = module.locate(0x13c, ['4a9469e9eab3b88dac6df4bf90f377c98bdf4a5d0e08dc387a131dda0854a142'])
+    if any(module.text[site // 4] != BL(site, poll) for site in (window + 0x2c, window + 0x64)):
+        raise MatchError('message window poll calls changed')
     cuts = [(module.locate_rule(rule), rule['cuts']) for rule in (menu_repeat, *battle_motion, send_out, send_out_update)]
     module.match_patch(sword_shield_scheduler)
-    return cuts, (update, _scheduler_getter(module), {'reader': reader, 'tick': tick, 'writer': writer})
+    return cuts, (update, _scheduler_getter(module), {'reader': reader, 'tick': tick, 'writer': writer,
+                                                     'window': window, 'poll': poll})
 
 
 def _timing_cuts(module):
@@ -161,9 +168,31 @@ def _timing_update(ctx):
     # to that loop prevents the scheduler from ever reaching the next frame.
     ctx.emit(0xb940bc10)  # ldr w16, [x0, #0xbc]
     ctx.emit(CBNZW(16, ctx.here(), run))
+    # The sign window drains its own writer in one frame. Other windows
+    # still use the timed path, even while this one is being drained.
+    scratch = getattr(ctx, 'scratch', 0x9000100)  # Only the documentation pass lacks an allocated slot.
+    slot = (scratch & 0xfff) // 8
+    ctx.emit(ADRP(16, ctx.here(), scratch))
+    ctx.emit(LDRX(16, 16, slot))
+    ctx.emit(CMPR(16, 0))
+    ctx.emit(BEQ(ctx.here(), run))
     ctx.emit(0x52800020)  # mov w0, #1 (still printing)
     ctx.emit(0xb9000020)  # str w0, [x1] (end this update's character loop)
     ctx.emit(0xd65f03c0)  # ret
+
+    # Mark the writer only around the loop's poll. The window has saved LR.
+    # Preserve the poll's w0 for the original loop check.
+    site = ctx.others['window'] + 0x2c
+    poll = ctx.others['poll']
+    ctx.site(site, BL(site, poll).to_bytes(4, 'little').hex())
+    ctx.put(site, [B(site, ctx.here())], 'finish synchronous message window text within the frame')
+    ctx.emit(LDRX(16, 0, 0xa0 // 8))
+    ctx.emit(ADRP(17, ctx.here(), scratch))
+    ctx.emit(STRX(16, 17, slot))
+    ctx.emit(BL(ctx.here(), poll))
+    ctx.emit(ADRP(17, ctx.here(), scratch))
+    ctx.emit(STRX(31, 17, slot))
+    ctx.emit(B(ctx.here(), site + 4))
 
 
 # Keep the shared scheduler available on builds without these additional matches.
@@ -174,7 +203,8 @@ MATCH_CUTS = {'main': [sword_shield_scheduler, {
 MATCH_STUBS = {'main': [{
     'name': 'Pokémon Sword battle and message clocks',
     'locate': _timing_stubs, 'anchor': 'the battle update, sequence reader and message writer',
-    'others': ('reader', 'tick', 'writer'), 'reviewed': [0x5d38b0], 'stub': _timing_update,
+    'others': ('reader', 'tick', 'writer', 'window', 'poll'), 'scratch': 8,
+    'reviewed': [0x5d38b0], 'stub': _timing_update,
 }]}
 BINDING = [*sword_shield_scheduler_binding, {
     'what': MATCH_CUTS['main'][1]['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',

@@ -1463,13 +1463,16 @@ class Registry(unittest.TestCase):
             self.assertEqual((effect >> 10 & 0xfff) * 30, 30 * fps)
 
     def test_sword_battle_and_message_clocks(self):
-        from nso_asm import B, BEQ, BL, CBNZW
+        from nso_asm import ADRP, B, BEQ, BL, CBNZW, CMPR, LDRX, STRX
         sword = MODS[REPO / 'dm/games/0100ABF008968000/patches.py']
         rule, = sword.MATCH_STUBS['main']
         entry, base = 0x800000, 0x100000
         reader, tick, writer = 0x210000, 0x350000, 0x420000
+        window, poll, scratch = 0x500000, 0x500090, 0x910110
+        self.assertEqual(rule['scratch'], 8)
         words = []
-        ctx = types.SimpleNamespace(base=base, others={'reader': reader, 'tick': tick, 'writer': writer},
+        ctx = types.SimpleNamespace(base=base, scratch=scratch,
+                                    others={'reader': reader, 'tick': tick, 'writer': writer, 'window': window, 'poll': poll},
                                     found=rule['reviewed'][0], address=lambda offset: 0x123450,
                                     here=lambda: entry + 4 * len(words), emit=words.append, site=mock.Mock(), put=mock.Mock())
         rule['stub'](ctx)
@@ -1477,6 +1480,7 @@ class Registry(unittest.TestCase):
             mock.call(reader + 0xb8, [BL(reader + 0xb8, entry)], mock.ANY),
             mock.call(base + 0x7c, [B(base + 0x7c, entry + 48)], mock.ANY),
             mock.call(writer, [B(writer, entry + 112)], mock.ANY),
+            mock.call(window + 0x2c, [B(window + 0x2c, entry + 204)], mock.ANY),
         ])
         # Only the first of the two sequence ticks is conditional.
         self.assertEqual(words[9:12], [BEQ(entry + 36, entry + 44), B(entry + 40, tick), 0xd65f03c0])
@@ -1485,9 +1489,20 @@ class Registry(unittest.TestCase):
         for offset in (12, 28):
             self.assertEqual(words[offset + 5], 0x37000011 | (7 << 5))  # odd frame
             self.assertEqual(words[offset + 11], BEQ(44, 56))  # even frame at 60 Hz
-        # An immediate message must make progress on either frame.
+        # Both immediate printers must reach the original writer on an even frame.
         self.assertEqual(words[42:44], [0xb940bc10, CBNZW(16, entry + 172, entry + 160)])
-        self.assertEqual(words[44:], [0x52800020, 0xb9000020, 0xd65f03c0])
+        slot = (scratch & 0xfff) // 8
+        self.assertEqual(words[44:48], [ADRP(16, entry + 176, scratch), LDRX(16, 16, slot),
+                                        CMPR(16, 0), BEQ(entry + 188, entry + 160)])
+        self.assertEqual(words[48:51], [0x52800020, 0xb9000020, 0xd65f03c0])
+        # Only the synchronous poll inside the sign's while loop marks its writer.
+        # Clear it before the ordinary poll, even when both run in the same frame.
+        ctx.site.assert_any_call(window + 0x2c, BL(window + 0x2c, poll).to_bytes(4, 'little').hex())
+        self.assertEqual(words[51:], [
+            LDRX(16, 0, 0xa0 // 8), ADRP(17, entry + 208, scratch), STRX(16, 17, slot),
+            BL(entry + 216, poll), ADRP(17, entry + 220, scratch), STRX(31, 17, slot),
+            B(entry + 228, window + 0x30),
+        ])
 
     def test_ocarina_movie_player_takes_two_pictures_a_frame(self):
         # its movie player advances at most the pictures a frame its constructor sets (1 for the game's one caller), so a frame of two vsyncs left the picture behind the sound for

@@ -30,6 +30,10 @@ The list now runs every frame. At 60 fps `main+0x96d50c` passes alternating step
 
 With copies of a Motostoke save on the M2 Pro (headless, fixed clock), Hop's throw (`ee400.bseq`) took 128 updates at 30 fps and 255 at 60 fps. Over ticks 178–249 of the 60 fps sequence the camera position changed on 71 of 71 transitions, up from 35. Checked both send-outs, moving the cursor, confirming and cancelling move selection, and the first Tackle with scripted input. The command menu (`main+0xa8bae0`) ran on both odd and even frames. Foreground controller input and display pacing remain unchecked.
 
+**Message windows (Sword 1.3.2, resolved on Mac).** At 60 fps the timed writer (`main+0x67f740`) yields on alternate updates while the window still polls input. Two callers need to finish text within a single frame. The battle printer (`main+0x67f310`) sets the writer's +0xbc flag. The Route 3 camping sign uses a window (`main+0x1579940`) that leaves this flag clear and calls `main+0x15799d0` until the result differs from 1. Deferring the writer on every pass left the sign stuck after six characters on its second page. The frame could never advance.
+
+The call at `main+0x157996c` now marks the window's writer (+0xa0) for the duration of that call. The regular poll at `main+0x15799a4` runs with the marker cleared. With a copy of a save facing the sign, all four pages displayed at 30 and 60 fps, including with the button presses shifted by one frame at 60 fps. At 60 fps, the per-update character counts matched the previous build for trainer dialogue, held-button acceleration and move confirmation. Physical controller and iPhone testing remain open.
+
 The additional timing patches require the shared scheduler and all the battle, input and message matches. Other builds retain the shared scheduler. These extra matches are only checked on Sword 1.3.2.
 
 ## Performance and memory

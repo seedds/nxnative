@@ -60,8 +60,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
-| `fingerprint + find` | 13 | 1 | Pokémon Sword battle and message clocks | [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) |
-| `fingerprint + find` | 13 | 1 | Pokémon Sword battle motion and menu repeat | [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) |
+| `fingerprint + find` | 15 | 1 | Pokémon Sword battle and message clocks | [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) |
+| `fingerprint + find` | 15 | 1 | Pokémon Sword battle motion and menu repeat | [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) |
 
 ## Summary
 
@@ -119,7 +119,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Pokémon Scarlet](#pokémon-scarlet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
 | [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
-| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 3 | 2 | 0 | `game` ×3 | `structural`, `fingerprint + find` (13 fns) |
+| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 4 | 2 | 0 | `game` ×3 | `structural`, `fingerprint + find` (15 fns) |
 | [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
@@ -763,7 +763,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **anchored cut** (`structural`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler and cutscenes: its image-anchored locator
 - **anchored cut** (`fingerprint + find`, `main` of builds without CUTS): Pokémon Sword battle motion and menu repeat: its image-anchored locator
-- **anchored stub** (`fingerprint + find`, `main` of builds without STUBS): Pokémon Sword battle and message clocks: the battle update, sequence reader and message writer, on the reviewed builds `+0x7c` in it (reader: `+0xb8`; writer: `+0x0`)
+- **anchored stub** (`fingerprint + find`, `main` of builds without STUBS): Pokémon Sword battle and message clocks: the battle update, sequence reader and message writer, on the reviewed builds `+0x7c` in it (reader: `+0xb8`; writer: `+0x0`; window: `+0x2c`)
 
 ### Pokémon Violet
 

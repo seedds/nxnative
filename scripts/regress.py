@@ -93,6 +93,7 @@ proc_group = load_module('proc_group', REPO / 'dm/tools/proc_group.py')   # a jo
 tree_tar = load_module('tree_tar', REPO / 'dm/tools/tree_tar.py')   # a work folder's quiet folders as one file each, and an old revision's compile cache
 shader_cache = load_module('shader_cache', REPO / 'dm/tools/shader_cache.py')   # the per-game regression compile cache, with read-only reuse of the player's
 shader_lib = load_module('shader_lib', REPO / 'dm/tools/shader_lib.py')   # a chain build's libraries as one file, read in place
+romfs_image = load_module('romfs_image', REPO / 'dm/tools/romfs_image.py')   # file_identity for packed RomFS / AOC images
 tool_inputs = load_module('tool_inputs', REPO / 'dm/tools/tool_inputs.py')
 dmsh_mtlcache = load_module('dmsh_mtlcache', REPO / 'dm/gfx/tools/dmsh_mtlcache.py')   # drop_host_lines: the Metal compiler's version text without the build Mac's lines (toolchain_fp)
 rfs = shader_lib.romfs
@@ -1417,13 +1418,70 @@ def save_digest(d):
     return digest(sorted(p for p in Path(d).rglob('*') if p.is_file()), root=d)[:16] if d else 'new'
 
 
+AOC_NAME = re.compile(r'(0|[1-9]\d*)(?:\.img)?')
+
+
+def effective_aoc_dir(g, a, environ=None):
+    """The DM_AOC_DIR a smoke run sees, with the same precedence as run_env():
+    inherited DM_AOC_DIR < <build>/aoc (when a directory) < explicit --env DM_AOC_DIR=... (empty disables)."""
+    src = os.environ if environ is None else environ
+    aoc = src.get('DM_AOC_DIR', '')
+    if (g.build / 'aoc').is_dir(): aoc = str(g.build / 'aoc')
+    for kv in a.env:
+        k, _, v = kv.partition('=')
+        if k == 'DM_AOC_DIR': aoc = v
+    return aoc or None
+
+
+def _aoc_dir_digest(d):
+    h = hashlib.sha256()
+    for root, dirs, files in os.walk(d, followlinks=True):
+        dirs.sort(); files.sort()
+        rel = os.path.relpath(root, d)
+        for name in dirs: h.update(f'd\0{rel}/{name}\0'.encode())
+        for name in files:
+            p = os.path.join(root, name)
+            try: fid = romfs_image.file_identity(p)
+            except OSError: fid = None
+            h.update(f'f\0{rel}/{name}\0{fid}\0'.encode())
+    return h.hexdigest()[:16]
+
+
+def aoc_identity(aoc_dir):
+    """Identity of the effective DM_AOC_DIR's add-on content, matching hle_fs.c aoc_dir() / hle_misc.c aoc_load() semantics:
+    packed <index>.img regular files win over legacy <index>/ directories for the same index."""
+    if not aoc_dir: return None
+    base = Path(aoc_dir)
+    if not base.is_dir(): return None
+    indices = set()
+    try:
+        with os.scandir(base) as it:
+            for e in it:
+                m = AOC_NAME.fullmatch(e.name)
+                if m: indices.add(int(m.group(1)))
+    except OSError:
+        return None
+    out = []
+    for idx in sorted(indices):
+        img, sub = base / f'{idx}.img', base / str(idx)
+        if img.is_file():
+            try: fid = romfs_image.file_identity(img)
+            except OSError: fid = None
+            out.append([idx, 'img', fid])
+        elif sub.is_dir():
+            out.append([idx, 'dir', _aoc_dir_digest(sub)])
+        elif 1 <= idx <= 2000:
+            out.append([idx, 'listed'])
+    return out
+
+
 def smoke_context(g, art, route, a, hardware):
     """Reuse a baseline only for the same route, save bytes, build artifacts, machine and run settings. Old records without this context are recorded again."""
     env = {k: v for k, v in os.environ.items() if k.startswith(('DM_', 'DMSH_', 'XLATE_')) and not k.startswith('DM_SAVE_SYNC')}   # cloud saves are off in every run (run_env)
     # Version 2 also records pipeline_status; version 3 counts route seconds (shots, reach, window, limit) from the first presented frame (#3513).
     return json.loads(json.dumps({'checks': 3, 'route': route, 'save': save_digest(save_source(g, route)), 'host': art['host_key'], 'modules': art['modules_key'], 'chain': art['manifest']['key'],
                                  'profile': digest(sorted([*art['profile'].glob('*.tsv'), *art['profile'].glob('pso_manifest.tsv.gz')])), 'machine': hardware, 'tools': a.tools_fp, 'env': env, 'overrides': a.env,
-                                 'no_hud': a.no_hud, 'runs': a.runs, 'prebuild_limit': a.prebuild_limit, 'prebuild_hang': a.prebuild_hang}))
+                                 'no_hud': a.no_hud, 'runs': a.runs, 'prebuild_limit': a.prebuild_limit, 'prebuild_hang': a.prebuild_hang, 'aoc': aoc_identity(effective_aoc_dir(g, a))}))
 
 
 def run_env(g, art, route, outdir, a):
@@ -1441,8 +1499,10 @@ def run_env(g, art, route, outdir, a):
     if g.kind == 'nvn':
         env.update(DM_NVN_SHMAP=str(prof / 'shader_map.tsv'), DM_NVN_TSV=str(outdir / 'frames.tsv'), DM_NVN_TSV_CALLS='0')
         if not (prof / 'pso_pairs.tsv').is_file() and (g.build / 'shader/pso_pairs.tsv').is_file(): env['DM_PSO_PAIRS'] = str(g.build / 'shader/pso_pairs.tsv')
-    if (g.build / 'aoc').is_dir(): env['DM_AOC_DIR'] = str(g.build / 'aoc')
     for kv in a.env: k, _, v = kv.partition('='); env[k] = v
+    aoc = effective_aoc_dir(g, a)
+    if aoc: env['DM_AOC_DIR'] = aoc
+    else: env.pop('DM_AOC_DIR', None)
     try: run_saves.cloud_off(env, run_saves.asked(a.env))   # last, after every override: cloud saves off (dm/tools/run_saves.py)
     except run_saves.CloudSync as e: raise HarnessError(f'--env {e}') from None
     return env, src_save

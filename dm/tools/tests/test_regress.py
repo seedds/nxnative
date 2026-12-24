@@ -1124,18 +1124,99 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             root = Path(td); save = root / 'save'; save.mkdir()
             (save / 'data').write_bytes(b'original')
             prof = root / 'profile'; prof.mkdir(); (prof / 'game.tsv').write_text('depth_mode\tgl\n')
+            g = NS(build=root / 'build')
             art = {'host_key': 'host', 'modules_key': 'modules', 'manifest': {'key': 'chain'}, 'profile': prof}
             a = NS(env=[], tools_fp='tools', no_hud=False, runs=1, prebuild_limit=100, prebuild_hang=10)
             route = {'save': 'run', 'keys': '', 'secs': 90, 'quick': 60, 'shots': [40]}
             with patch.object(regress, 'save_source', return_value=save):
-                original = regress.smoke_context(NS(), art, route, a, {})
+                original = regress.smoke_context(g, art, route, a, {})
                 self.assertEqual(original['checks'], 3)
-                self.assertNotEqual(original, regress.smoke_context(NS(), art, dict(route, shots=[45]), a, {}))
-                self.assertNotEqual(original, regress.smoke_context(NS(), dict(art, host_key='other'), route, a, {}))
+                self.assertNotEqual(original, regress.smoke_context(g, art, dict(route, shots=[45]), a, {}))
+                self.assertNotEqual(original, regress.smoke_context(g, dict(art, host_key='other'), route, a, {}))
                 a.env = ['DM_RENDER_SCALE=0.5']
-                self.assertNotEqual(original, regress.smoke_context(NS(), art, route, a, {}))
+                self.assertNotEqual(original, regress.smoke_context(g, art, route, a, {}))
                 a.env = []; (save / 'data').write_bytes(b'changed')
-                self.assertNotEqual(original, regress.smoke_context(NS(), art, route, a, {}))
+                self.assertNotEqual(original, regress.smoke_context(g, art, route, a, {}))
+
+    def test_baseline_context_tracks_effective_dlc_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); save = root / 'save'; save.mkdir()
+            prof = root / 'profile'; prof.mkdir(); (prof / 'game.tsv').write_text('depth_mode\tgl\n')
+            build = root / 'build'; build.mkdir()
+            g = NS(id='0' * 16, folder=root, build=build, kind='gl', romfs=lambda: build / 'romfs')
+            art = {'host_key': 'host', 'modules_key': 'modules', 'manifest': {'key': 'chain'}, 'profile': prof, 'lib': build / 'lib'}
+            route = {'save': 'run', 'keys': '', 'secs': 90, 'quick': 60, 'shots': [40]}
+
+            def ctx(env_overrides=(), inherited=None):
+                base = {k: v for k, v in os.environ.items() if k != 'DM_AOC_DIR'}
+                if inherited is not None: base['DM_AOC_DIR'] = str(inherited)
+                a = NS(env=list(env_overrides), tools_fp='tools', no_hud=False, runs=1, prebuild_limit=100, prebuild_hang=10)
+                with patch.dict(os.environ, base, clear=True), patch.object(regress, 'save_source', return_value=save):
+                    return regress.smoke_context(g, art, route, a, {}), regress.effective_aoc_dir(g, a)
+
+            # 1. No DLC or override -> None
+            c_none, eff = ctx()
+            self.assertIsNone(eff)
+            self.assertIsNone(c_none['aoc'])
+
+            # 2. Inherited DM_AOC_DIR used when build/aoc is absent
+            inh = root / 'inh-aoc'; (inh / '1').mkdir(parents=True)
+            (inh / '1/marker.bin').write_bytes(b'v1')
+            c_inh, eff = ctx(inherited=inh)
+            self.assertEqual(eff, str(inh))
+            self.assertNotEqual(c_inh, c_none)
+
+            # 3. Build aoc overrides inherited; changing unused inherited dir preserves reuse
+            build_aoc = build / 'aoc'; build_aoc.mkdir()
+            img1 = build_aoc / '1.img'; img1.write_bytes(b'AAAABBBB')
+            c_build, eff = ctx(inherited=inh)
+            self.assertEqual(eff, str(build_aoc))
+            self.assertNotEqual(c_build, c_inh)
+            (inh / '1/marker.bin').write_bytes(b'modified-unused')
+            c_build_after_inh_edit, _ = ctx(inherited=inh)
+            self.assertEqual(c_build, c_build_after_inh_edit)
+
+            # 4. Replacing packed .img with another of identical size invalidates baseline
+            repl = build_aoc / '1.img.new'; repl.write_bytes(b'CCCCDDDD')
+            os.replace(repl, img1)
+            c_replaced, _ = ctx(inherited=inh)
+            self.assertNotEqual(c_build, c_replaced)
+
+            # 5. hle_fs.c aoc_dir() precedence: packed <index>.img wins over legacy <index>/
+            (build_aoc / '1').mkdir()
+            (build_aoc / '1/legacy.bin').write_bytes(b'unused-while-img-exists')
+            self.assertEqual(c_replaced, ctx(inherited=inh)[0])
+            # Removing 1.img exposes legacy 1/ directory; editing 1/ invalidates baseline
+            img1.unlink()
+            c_legacy, _ = ctx(inherited=inh)
+            self.assertNotEqual(c_replaced, c_legacy)
+            (build_aoc / '1/legacy.bin').write_bytes(b'changed-legacy')
+            self.assertNotEqual(c_legacy, ctx(inherited=inh)[0])
+
+            # 6. Explicit --env DM_AOC_DIR=... overrides build/aoc; changing unused build/aoc preserves reuse
+            exp = root / 'exp-aoc'; exp.mkdir()
+            (exp / '2.img').write_bytes(b'DLC2')
+            c_exp, eff = ctx(env_overrides=[f'DM_AOC_DIR={exp}'], inherited=inh)
+            self.assertEqual(eff, str(exp))
+            (build_aoc / '1/legacy.bin').write_bytes(b'edited-unused-build-aoc')
+            self.assertEqual(c_exp, ctx(env_overrides=[f'DM_AOC_DIR={exp}'], inherited=inh)[0])
+
+            # 7. Explicit empty override disables DLC; changing unused build/aoc preserves reuse
+            c_off, eff = ctx(env_overrides=['DM_AOC_DIR='], inherited=inh)
+            self.assertIsNone(eff)
+            self.assertIsNone(c_off['aoc'])
+            (build_aoc / '1/legacy.bin').write_bytes(b'edited-again')
+            self.assertEqual(c_off, ctx(env_overrides=['DM_AOC_DIR='], inherited=inh)[0])
+
+            # 8. run_env() agrees with effective_aoc_dir() across empty override & explicit override
+            with patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != 'DM_AOC_DIR'}, clear=True), \
+                 patch.object(regress, 'save_source', return_value=save):
+                env_build, _ = regress.run_env(g, art, route, root / 'r1', NS(env=[], no_hud=True))
+                self.assertEqual(env_build.get('DM_AOC_DIR'), str(build_aoc))
+                env_exp, _ = regress.run_env(g, art, route, root / 'r2', NS(env=[f'DM_AOC_DIR={exp}'], no_hud=True))
+                self.assertEqual(env_exp.get('DM_AOC_DIR'), str(exp))
+                env_off, _ = regress.run_env(g, art, route, root / 'r3', NS(env=['DM_AOC_DIR='], no_hud=True))
+                self.assertNotIn('DM_AOC_DIR', env_off)
 
     def test_stored_baseline_is_reused_only_with_matching_context(self):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:

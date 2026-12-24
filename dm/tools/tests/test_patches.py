@@ -5422,9 +5422,17 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             orr_3c_with_mov_x0=False,
             drop_init_str=False,
             drop_done_store=False,
+            done_store_base=19,
+            done_store_reg=8,
+            done_store_val_zero=False,
+            done_skip_save_this=False,
+            done_bl_before_store=False,
             bad_is_done=False,
             drop_start_after_create=False,
             drop_scene_store=False,
+            scene_store_reg=20,
+            scene_store_val_zero=False,
+            clear_scene_after=False,
         ):
             scene_off = seq_off + 8
             is_first_fn = 0x800
@@ -5452,23 +5460,35 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                     0xd65f03c0,
                 ]
             )
+            done_val_insn = 0x52800008 if done_store_val_zero else 0x52800028  # mov w8, #0 / #1
+            done_store_insn = (
+                0xd503201f
+                if drop_done_store
+                else (0x39000000 | (done_off << 10) | (done_store_base << 5) | done_store_reg)
+            )
             if shrink_wrapped_init:
                 init_sys_w = [
                     0x39400008 | (done_off << 10),        # ldrb w8, [x0, #done_off]
                     0x34000048,                           # cbz w8, +8 (init_sys_fn + 12)
                     0xd65f03c0,                           # ret
-                    0x52800028,                           # mov w8, #1
-                    (0xd503201f if drop_done_store else (0x39000268 | (done_off << 10))),
-                    0xd65f03c0,
                 ]
+                if not done_skip_save_this:
+                    init_sys_w.append(nso_asm.MOVX(19, 0))
+                if done_bl_before_store:
+                    init_sys_w.append(nso_asm.BL(init_sys_fn + len(init_sys_w) * 4, is_first_fn))
+                init_sys_w.extend([
+                    done_val_insn,
+                    done_store_insn,
+                    0xd65f03c0,
+                ])
             else:
                 init_sys_w = [
                     0xd503201f,                           # prologue nop
                     nso_asm.MOVX(19, 0),                  # mov x19, x0
                     0x39400268 | (done_off << 10),        # ldrb w8, [x19, #done_off]
                     0x35000068,                           # cbnz w8, +12 (epilogue at +24)
-                    0x52800028,                           # mov w8, #1
-                    (0xd503201f if drop_done_store else (0x39000268 | (done_off << 10))),
+                    done_val_insn,
+                    done_store_insn,
                     0xd503201f,                           # epilogue nop
                     0xd65f03c0,                           # ret
                 ]
@@ -5488,8 +5508,13 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 nso_asm.MOVX(this_reg, 0),
                 nso_asm.BL(exe_start_fn + 4, is_first_fn),
                 0,  # +8: tbz w0, #0, check_60f
-                0xd503201f,  # +12: body
-                (0xd503201f if drop_scene_store else nso_asm.STRX(20, this_reg, scene_off // 8)),
+                (0xd2800000 | scene_store_reg) if scene_store_val_zero else 0xd503201f,  # +12: body
+                (0xd503201f if drop_scene_store else nso_asm.STRX(scene_store_reg, this_reg, scene_off // 8)),
+                *(
+                    [nso_asm.STRX(31, this_reg, scene_off // 8)]
+                    if clear_scene_after
+                    else []
+                ),
                 0xa9400408 | (((seq_off // 8) & 0x7f) << 15) | (this_reg << 5),  # ldp x8, x1, [xThis, #seq_off]
             ]
             if interleave_seq_adrp:
@@ -5601,14 +5626,28 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
         self.assertEqual(emitted[12], nso_asm.BL(0x10030, is_done2))
         self.assertEqual(emitted[15], 0xd5033bbf)  # dmb ish
 
+        # Positive 3: shrink-wrapped leaf body storing done byte directly through x0 before any call.
+        mod3, exe3, _, _, _, _ = build(done_skip_save_this=True, done_store_base=0)
+        self.assertEqual(locate(mod3)[0], exe3)
+
         # Fail-closed cases.
         for label, bad_mod in (
             ('missing_init_str', build(drop_init_str=True)[0]),
             ('missing_done_store', build(drop_done_store=True)[0]),
             ('missing_done_store_non_shrink', build(shrink_wrapped_init=False, drop_done_store=True)[0]),
+            ('done_store_wrong_object', build(done_store_base=20)[0]),
+            ('done_store_wrong_object_non_shrink', build(shrink_wrapped_init=False, done_store_base=20)[0]),
+            ('done_store_cleared_wzr', build(done_store_reg=31)[0]),
+            ('done_store_cleared_wzr_wrong_object', build(done_store_base=20, done_store_reg=31)[0]),
+            ('done_store_cleared_wzr_non_shrink', build(shrink_wrapped_init=False, done_store_base=20, done_store_reg=31)[0]),
+            ('done_store_cleared_mov_zero', build(done_store_val_zero=True)[0]),
+            ('done_store_x0_after_call', build(done_skip_save_this=True, done_bl_before_store=True, done_store_base=0)[0]),
             ('mismatched_is_done', build(bad_is_done=True)[0]),
             ('missing_start_call', build(drop_start_after_create=True)[0]),
             ('missing_scene_store', build(drop_scene_store=True)[0]),
+            ('null_scene_store_xzr', build(scene_store_reg=31)[0]),
+            ('null_scene_store_mov_zero', build(scene_store_val_zero=True)[0]),
+            ('scene_store_cleared_after', build(clear_scene_after=True)[0]),
         ):
             with self.subTest(label=label):
                 with self.assertRaises(MatchError):

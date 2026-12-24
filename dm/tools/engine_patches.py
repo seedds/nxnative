@@ -1270,6 +1270,16 @@ def _smo_find_string_refs(module, str_addr):
     return hits
 
 
+def _smo_writes_zero(words, idx, rt):
+    if rt == 31:
+        return True
+    if idx > 0:
+        prev = words[idx - 1]
+        if prev in (0x52800000 | rt, 0xd2800000 | rt, 0x2a1f03e0 | rt, 0xaa1f03e0 | rt):
+            return True
+    return False
+
+
 def _smo_extract_init_system_done_off(module, tgt):
     """If `tgt` is HakoniwaSequence::initSystem guarded by a done byte, return its offset, else None."""
     if tgt not in module.functions:
@@ -1280,9 +1290,10 @@ def _smo_extract_init_system_done_off(module, tgt):
     words = module.text
     done_off = None
     body_start = None
+    this_reg = 0
     # Form A (shrink-wrapped, e.g. 1.4.1): `ldrb wR, [x0, #done_off]; cbz wR, tgt+12; ret`.
     w0, w1, w2 = words[tgt // 4:tgt // 4 + 3]
-    if (w0 & 0xffc003e0) == 0x39400000 and w2 == 0xd65f03c0:
+    if (w0 & 0xffc003e0) == 0x39400000 and (w0 & 31) not in (0, 31) and w2 == 0xd65f03c0:
         r = w0 & 31
         cand = (w0 >> 10) & 0xfff
         if (w1 & 0xff00001f) == (0x34000000 | r) and (tgt + 4 + _signed((w1 >> 5) & 0x7ffff, 19) * 4) == tgt + 12:
@@ -1290,14 +1301,13 @@ def _smo_extract_init_system_done_off(module, tgt):
             body_start = tgt + 12
     # Form B (non-shrink-wrapped prologue, e.g. 1.0.0): `mov xThis, x0; ldrb wR, [xThis, #done_off]; cbnz wR, epilogue`.
     if done_off is None:
-        this_reg = 0
         scan_hi = min(end - 4, tgt + 0x30)
         for a in range(tgt, scan_hi, 4):
             w = words[a // 4]
             if (w & 0xffffffe0) == 0xaa0003e0 and 19 <= (w & 31) <= 28:
                 this_reg = w & 31
                 continue
-            if (w & 0xffc003e0) == (0x39400000 | (this_reg << 5)):
+            if (w & 0xffc003e0) == (0x39400000 | (this_reg << 5)) and (w & 31) not in (this_reg, 31):
                 r = w & 31
                 cand = (w >> 10) & 0xfff
                 wn = words[a // 4 + 1]
@@ -1309,13 +1319,35 @@ def _smo_extract_init_system_done_off(module, tgt):
                         done_off = cand
                         body_start = a + 8
                         break
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                break
     if done_off is None or body_start is None:
         return None
-    stores_done = any(
-        (words[k] & 0xffc00000) == 0x39000000 and ((words[k] >> 10) & 0xfff) == done_off
-        for k in range(body_start // 4, end // 4)
-    )
-    return done_off if stores_done else None
+    # In shrink-wrapped bodies (or if `ldrb` preceded `mov xThis, x0`), `this` is saved in the body prologue.
+    if this_reg == 0:
+        for a in range(body_start, min(end, body_start + 0x80), 4):
+            w = words[a // 4]
+            if (w & 0xffffffe0) == 0xaa0003e0 and 19 <= (w & 31) <= 28:
+                this_reg = w & 31
+                break
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                break
+    store_end = end
+    if this_reg == 0:
+        for a in range(body_start, end, 4):
+            w = words[a // 4]
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                store_end = a
+                break
+    done_stores = [
+        (k, words[k] & 31)
+        for k in range(body_start // 4, store_end // 4)
+        if (words[k] & 0xffc003e0) == (0x39000000 | (this_reg << 5))
+        and ((words[k] >> 10) & 0xfff) == done_off
+    ]
+    if not done_stores or any(_smo_writes_zero(words, k, rt) for k, rt in done_stores):
+        return None
+    return done_off
 
 
 def _smo_locate_init_system_done_off(module):
@@ -1464,23 +1496,31 @@ def _locate_smo_opening_init_order(module):
             continue
 
         # Extract mSequence and mFirstScene offsets from `ldp xRt1, x1, [xThis, #seq_off]` before str_pc
-        # and confirm `str x*, [xThis, #scene_off]` stores the newly constructed scene.
-        seq_off = scene_off = None
+        # and confirm `str x*, [xThis, #scene_off]` stores a non-null newly constructed scene.
+        seq_off = scene_off = ldp_pc = None
         for a in range(str_pc - 4, tbz_addr, -4):
             w = words[a // 4]
             if (w & 0xffc07fe0) == (0xa9400400 | (this_reg << 5)) and (w & 31) != 31:
                 imm = _signed((w >> 15) & 0x7f, 7) * 8
                 if 0 <= imm < 0x200:
-                    seq_off, scene_off = imm, imm + 8
+                    seq_off, scene_off, ldp_pc = imm, imm + 8, a
                     break
         if seq_off is None:
             continue
-        stores_scene = any(
-            (words[a // 4] & 0xffc003e0) == (0xf9000000 | (this_reg << 5))
-            and ((words[a // 4] >> 10) & 0xfff) * 8 == scene_off
-            for a in range(tbz_addr + 4, str_pc, 4)
-        )
-        if not stores_scene:
+        scene_stores = []
+        for a in range(tbz_addr + 4, create_call, 4):
+            w = words[a // 4]
+            if (w & 0xffc003e0) == (0xf9000000 | (this_reg << 5)) and ((w >> 10) & 0xfff) * 8 == scene_off:
+                scene_stores.append((a, w & 31))
+            elif (w & 0xffc003e0) == (0xa9000000 | (this_reg << 5)):
+                imm = _signed((w >> 15) & 0x7f, 7) * 8
+                if imm == scene_off:
+                    scene_stores.append((a, w & 31))
+                elif imm + 8 == scene_off:
+                    scene_stores.append((a, (w >> 10) & 31))
+        if not any(a < ldp_pc for a, _ in scene_stores) or any(
+            _smo_writes_zero(words, a // 4, rt) for a, rt in scene_stores
+        ):
             continue
 
         # Verify `mov w1, #0x3c; [mov x0, xThis;] bl isGreaterEqualStep; tbz w0, #0, epilogue` at check_60f.

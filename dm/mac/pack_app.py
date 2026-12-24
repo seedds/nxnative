@@ -36,6 +36,7 @@ PSO_FILES = ('*.mtl4a', '*.keys', 'prebuilt.tsv', 'rest_pairs.tsv', 'archive.tsv
 EXE = 'nxnative'   # the launcher's file name (Contents/MacOS/nxnative)
 ICON_SIZES = (16, 32, 128, 256, 512)
 DETRITUS = ('.DS_Store',)   # Finder leftovers beside the AppleDouble "._name" files, see detritus() and strip_detritus()
+LSREGISTER = Path('/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister')
 
 
 def step(msg): print(f'step: {msg}', flush=True)
@@ -397,6 +398,12 @@ def selected_inputs(a):
     return mods, msls, pso, tables, pairs, fonts, files
 
 
+def register_app(app):   # after replacing <name>.app from <name>.app.partial via RENAME_SWAP, re-register the bundle with LaunchServices so Finder and the Dock's Applications stack treat it as an app rather than a folder
+    if not LSREGISTER.is_file(): return
+    try: subprocess.run([str(LSREGISTER), '-f', str(app)], capture_output=True, check=False)
+    except OSError: pass
+
+
 def replace_app(tmp, out):
     if out.exists():
         # RENAME_SWAP exchanges complete directories atomically; a failed swap leaves the old app at out.
@@ -696,6 +703,7 @@ def pack(a):
         raise
     set_aside.unlink(missing_ok=True)
     shutil.rmtree(tmp, ignore_errors=True)   # the old app after a successful swap
+    register_app(out)
     print(f'app: {out}', flush=True)
 
 

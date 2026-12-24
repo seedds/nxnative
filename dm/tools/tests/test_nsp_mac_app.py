@@ -2207,5 +2207,53 @@ class RuntimeCompilerBundleTest(unittest.TestCase):
             self.assertGreater((out_dir / f'{key}_b.json').stat().st_size, 0)
 
 
+class RegisterAppTests(unittest.TestCase):
+    def test_register_app_runs_lsregister_when_present(self):
+        app = Path('/tmp/TestGame.app')
+        with mock.patch.object(pack_app, 'LSREGISTER', Path(__file__)), \
+             mock.patch.object(pack_app.subprocess, 'run') as run:
+            pack_app.register_app(app)
+        run.assert_called_once_with([__file__, '-f', str(app)], capture_output=True, check=False)
+
+    def test_register_app_ignores_missing_lsregister_and_oserror(self):
+        app = Path('/tmp/TestGame.app')
+        with mock.patch.object(pack_app, 'LSREGISTER', Path('/nonexistent/lsregister')), \
+             mock.patch.object(pack_app.subprocess, 'run') as run:
+            pack_app.register_app(app)
+        run.assert_not_called()
+
+        with mock.patch.object(pack_app, 'LSREGISTER', Path(__file__)), \
+             mock.patch.object(pack_app.subprocess, 'run', side_effect=OSError('boom')):
+            pack_app.register_app(app)
+
+    def test_pack_calls_register_app_after_swap(self):
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as d:
+            root = Path(d)
+            host = root / 'dmhost'; host.write_bytes(b'host')
+            patched = root / 'patched'; patched.mkdir(); (patched / 'main.patched.bin').write_bytes(b'm')
+            for ext in ('fixups.tsv', 'gates.tsv', 'cuts.tsv', 'obs.tsv', 'changed.tsv'): (patched / f'main.{ext}').write_text('')
+            romfs = root / 'romfs'; romfs.mkdir(); (romfs / 'f').write_bytes(b'r')
+            msl = root / 'msl'; msl.mkdir(); (msl / 'a.metallib').write_bytes(b's')
+            tables = root / 'tables'; tables.mkdir(); (tables / 'shader_map.tsv').write_text('a\tb\n')
+            font = root / 'font'; font.mkdir(); (font / 'f.ttf').write_bytes(b't')
+            out = root / 'Out.app'
+            args = types.SimpleNamespace(
+                out=str(out), host=str(host), patched=str(patched), romfs=str(romfs), msl=str(msl),
+                msl_name=None, tables=str(tables), font=str(font), pso=None, pso_pairs=None, aoc=None, html=None,
+                romfs_overlay=[], env_file=None, settings=None, control_nacp=None, icon=None,
+                title_id='0400486024DEC000', name='Test Game', bundle_id=None, category=None,
+                marker='', lang='en-US', version='1.0', sign='-', min_os='15.0', key=None,
+                runtime_compiler=False, runtime_python=None, program=None, prewarm_upload_url=None,
+            )
+            with mock.patch.object(pack_app, 'build_launcher', lambda dst, *_: dst.write_bytes(b'l')), \
+                 mock.patch.object(pack_app, 'sign', lambda *_: None), \
+                 mock.patch.object(pack_app, 'register_app') as reg, \
+                 mock.patch('sys.stdout'):
+                pack_app.pack(args)
+            reg.assert_called_once_with(out.resolve())
+            self.assertTrue(out.is_dir())
+            self.assertFalse(out.with_name(out.name + '.partial').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

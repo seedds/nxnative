@@ -143,23 +143,23 @@ int main(void){@autoreleasepool{
     for(int i=0;i<=SBW_WN;i++) sbw_note(base+(uint64_t)i*0x100000,0x80000,SBW_GPU);
     CHECK("overflowed wide list set g_sbw_over at SBW_WN",g_sbw_over&&g_nsbw_w==SBW_WN);
     rc_note((uint64_t)rec,2);
-    S.ubo[1][2]=(p_bind_buf){.addr=ub,.size=256};
+    state_bind_ubo(&(p_bind_buf){.stage=1,.index=2,.addr=ub,.size=256});
     uint64_t ug0=g_ubo_sgen[1][2];
     sbw_note((uint64_t)rec,64,SBW_GPU);
     sbw_note(ub,256,SBW_GPU);
     CHECK("SBW_GPU after g_sbw_over skips page/wide insertion but still invalidates UBO and rc",g_nsbw_w==SBW_WN&&g_nsbw==0&&g_ubo_sgen[1][2]>ug0&&!rc_value((uint64_t)rec,&x));
-    S.ubo[1][2]=(p_bind_buf){0}; rc_forget();}
+    state_bind_ubo(&(p_bind_buf){.stage=1,.index=2}); S.ubo_set[1]&=~(uint16_t)(1u<<2); rc_forget();}
     // Sorted disjoint range helpers (rc_gpu_write_ranges / ubd_dirty_ranges): hit boundaries, skip gaps, and catch cross-page 8-byte reports.
     {const uint64_t los[3]={0x7500000000ull,0x7500200000ull,0x7500400000ull};
     const uint64_t his[3]={0x7500010000ull,0x7500210000ull,0x7500410000ull};
-    S.ubo[0][0]=(p_bind_buf){.addr=los[0]-256,.size=256};      // just before range 0 -> miss
-    S.ubo[0][1]=(p_bind_buf){.addr=los[1]+0x2000,.size=256};   // inside range 1 -> hit
-    S.ubo[0][2]=(p_bind_buf){.addr=his[1],.size=256};          // gap after range 1 -> miss
-    S.ubo[0][3]=(p_bind_buf){.addr=his[2]-16,.size=256};       // tail of range 2 -> hit
+    state_bind_ubo(&(p_bind_buf){.stage=0,.index=0,.addr=los[0]-256,.size=256});      // just before range 0 -> miss
+    state_bind_ubo(&(p_bind_buf){.stage=0,.index=1,.addr=los[1]+0x2000,.size=256});   // inside range 1 -> hit
+    state_bind_ubo(&(p_bind_buf){.stage=0,.index=2,.addr=his[1],.size=256});          // gap after range 1 -> miss
+    state_bind_ubo(&(p_bind_buf){.stage=0,.index=3,.addr=his[2]-16,.size=256});       // tail of range 2 -> hit
     uint64_t g0=g_ubo_sgen[0][0],g1=g_ubo_sgen[0][1],g2=g_ubo_sgen[0][2],g3=g_ubo_sgen[0][3];
     ubd_dirty_ranges(los,his,3);
     CHECK("ubd_dirty_ranges hits only overlapping UBO slots",g_ubo_sgen[0][0]==g0&&g_ubo_sgen[0][1]>g1&&g_ubo_sgen[0][2]==g2&&g_ubo_sgen[0][3]>g3);
-    for(int r=0;r<4;r++) S.ubo[0][r]=(p_bind_buf){0};
+    for(int r=0;r<4;r++) state_bind_ubo(&(p_bind_buf){.stage=0,.index=r}); S.ubo_set[0]&=~(uint16_t)0xfu;
     // Cross-page report starting 3 bytes before los[1] (on page (los[1]>>12)-1) overlaps [los[1], his[1])!
     uint64_t x=0;
     rc_note(los[1]-3,1);

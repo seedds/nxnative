@@ -251,7 +251,9 @@ static void test_sparse_3d(uint8_t *phys) {
 static void test_sparse_dirty_index(uint8_t *phys) {
     const uint64_t TILE = 0x10000;
     const uint64_t voA = 7ull << 30, voB = (7ull << 30) + (256ull << 20);
-    const uint64_t po0 = 46 * TILE, po1 = 47 * TILE, po2 = 48 * TILE, po3 = 49 * TILE, po_ovf = 50 * TILE;
+    // Space tiles by 2 * TILE so each lives in disjoint 64 KiB physical-block buckets (>> 16)
+    // even when mmap returns a 16 KiB-aligned phys that straddles 64 KiB boundaries.
+    const uint64_t po0 = 46 * TILE, po1 = 48 * TILE, po2 = 50 * TILE, po3 = 52 * TILE, po_ovf = 54 * TILE;
     NVNtextureBuilder tb; NVNtexture txA, txB;
     h_nvnTextureBuilderSetDefaults(&tb);
     h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
@@ -270,7 +272,8 @@ static void test_sparse_dirty_index(uint8_t *phys) {
     uint32_t *c1 = malloc(TILE), *c2 = malloc(TILE), *c3 = malloc(TILE), *c4 = malloc(TILE);
     for (unsigned i = 0; i < TILE / 4; i++) { c1[i] = 0xff112233u; c2[i] = 0xff445566u; c3[i] = 0xff778899u; c4[i] = 0xffaabbccu; }
 
-    dm_guest_write_prepare(phys + po0, 4 * TILE);
+    dm_guest_write_prepare(phys + po0, TILE); dm_guest_write_prepare(phys + po1, TILE);
+    dm_guest_write_prepare(phys + po2, TILE); dm_guest_write_prepare(phys + po3, TILE);
     memcpy(phys + po0, c1, TILE); memcpy(phys + po1, c1, TILE); memcpy(phys + po2, c1, TILE); memcpy(phys + po3, c1, TILE);
     map_at(voA, TILE, po0, 1);
     map_at(voA + tail, tail_n, po1, 1);
@@ -285,8 +288,9 @@ static void test_sparse_dirty_index(uint8_t *phys) {
     uint64_t cur0 = nvn_dirty_sparse_log_now(), stampA0 = psA->stamp, up0 = g_bp_up_bytes;
     dm_guest_write_prepare(phys + po2, TILE); memcpy(phys + po2, c2, TILE);
     CHECK("sparse dirty log advances on WATCH_SPARSE write", nvn_dirty_sparse_log_now() != cur0);
-    uint64_t blkB = (uint64_t)(uintptr_t)(phys + po2) >> 16;
-    CHECK("unrelated block absent from A's index and present in B's", !sp_pidx_has_any(psA, &blkB, 1) && sp_pidx_has_any(psB, &blkB, 1));
+    uint64_t blkB[2] = {(uint64_t)(uintptr_t)(phys + po2) >> 16, (uint64_t)(uintptr_t)(phys + po2 + TILE - 1) >> 16};
+    CHECK("unrelated block absent from A's index and present in B's",
+          !sp_pidx_has_any(psA, blkB, 2) && sp_pidx_has_any(psB, &blkB[0], 1) && sp_pidx_has_any(psB, &blkB[1], 1));
     (void)resolve(&txA);
     CHECK("unrelated write skips full scan and upload on A", psA->stamp == stampA0 && g_bp_up_bytes == up0 && psA->sp_dlog_cur == nvn_dirty_sparse_log_now());
     (void)resolve(&txB);
@@ -303,8 +307,10 @@ static void test_sparse_dirty_index(uint8_t *phys) {
     // 3. Remapping tile 0 from po0 to po3 updates the physical-block index
     map_at(voA, TILE, po3, 1);
     (void)resolve(&txA);
-    uint64_t blk0 = (uint64_t)(uintptr_t)(phys + po0) >> 16, blk3 = (uint64_t)(uintptr_t)(phys + po3) >> 16;
-    CHECK("remap removes old block and indexes new block", !sp_pidx_has_any(psA, &blk0, 1) && sp_pidx_has_any(psA, &blk3, 1));
+    uint64_t blk0[2] = {(uint64_t)(uintptr_t)(phys + po0) >> 16, (uint64_t)(uintptr_t)(phys + po0 + TILE - 1) >> 16};
+    uint64_t blk3[2] = {(uint64_t)(uintptr_t)(phys + po3) >> 16, (uint64_t)(uintptr_t)(phys + po3 + TILE - 1) >> 16};
+    CHECK("remap removes old block and indexes new block",
+          !sp_pidx_has_any(psA, blk0, 2) && sp_pidx_has_any(psA, &blk3[0], 1) && sp_pidx_has_any(psA, &blk3[1], 1));
     dm_guest_write_prepare(phys + po3, TILE); memcpy(phys + po3, c3, TILE);
     (void)resolve(&txA);
     CHECK("write to remapped physical block updates tile", psA->stamp == stampA0 && same_tile(mA, 0, 0, 128, 128, c3));

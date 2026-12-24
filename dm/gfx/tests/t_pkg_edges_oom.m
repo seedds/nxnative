@@ -161,6 +161,52 @@ int main(void) { @autoreleasepool {
             spk = nil;
         }
 
+        // 1c. More than 256 GPU writes of 256 KB or more elsewhere, in the submission and then running (Cyberpunk 2077's learned raw global memory ranges, issue #4382):
+        //     a write beside the texture still uploads nothing, and one of them over the texture still does.
+        {
+            tex_t sm;
+            memset(&sm, 0, sizeof sm);
+            sm.serial = 1916925;
+            sm.mem = pool + 512;
+            sm.L.size = 512;
+            sm.d.width = 4; sm.d.height = 4; sm.d.depth = 1; sm.d.levels = 1; sm.d.format = 0x87;
+            NvPkg *spk = [NvPkg new];
+            spk->span = nvn_dirty_span(sm.mem, sm.L.size);
+            spk->stamp = nvn_dirty_now();
+            nvn_dirty_protect(sm.mem, sm.L.size);
+            pkg_edges_take(spk, &sm);
+            uint64_t base = (uint64_t)(uintptr_t)pool, far = 0xa000000000ull, step = 0x100000, wide = 0x80000, f = atomic_load(&g_done) + 5;
+            pend_reset();
+            for (int i = 0; i < 300; i++) sbw_note(far + (uint64_t)i * step, wide, SBW_GPU);
+            pool[0] ^= 0x33;
+            EXPECT("300 wide writes elsewhere in the submission: a write beside the texture is clean", 1, pkg_edges_clean(spk, &sm));
+            gw_commit(f); atomic_store(&g_fence, f); pend_reset();
+            pool[2048] ^= 0x33;
+            EXPECT("300 running wide writes elsewhere: a write beside the texture is clean", 1, pkg_edges_clean(spk, &sm));
+            EXPECT("no fence to wait for at the texture", 0, mtl_gpu_write_fence_since(base + 512, 512, f - 5));
+            EXPECT("a running one's own fence", f, mtl_gpu_write_fence_since(far + 299 * step, 16, f - 5));
+            // One of 301 ends 64 bytes into the texture
+            for (int i = 0; i < 300; i++) sbw_note(far + (uint64_t)i * step, wide, SBW_GPU);
+            sbw_note(base + 576 - wide, wide, SBW_GPU);
+            pool[0] ^= 0x33;
+            EXPECT("one of 301 in the submission covers the texture: not clean", 0, pkg_edges_clean(spk, &sm));
+            gw_commit(f + 1); atomic_store(&g_fence, f + 1); pend_reset();
+            EXPECT("one of 301 running covers the texture: not clean", 0, pkg_edges_clean(spk, &sm));
+            EXPECT("the fence to wait for is that write's", f + 1, mtl_gpu_write_fence_since(base + 512, 512, f - 5));
+            atomic_store(&g_done, f + 1);
+            EXPECT("once it has run, the texture's bytes are compared again: clean", 1, pkg_edges_clean(spk, &sm));
+            pool[520] ^= 0x33;
+            EXPECT("a write into the texture is not clean", 0, pkg_edges_clean(spk, &sm));
+            sbw_note(far, 0, SBW_GPU);
+            pool[520] ^= 0x33;
+            EXPECT("a write of no known size in the submission: not clean", 0, pkg_edges_clean(spk, &sm));
+            gw_commit(f + 2); atomic_store(&g_fence, f + 2); pend_reset();
+            EXPECT("a running write of no known size: not clean", 0, pkg_edges_clean(spk, &sm));
+            atomic_store(&g_done, f + 2);
+            EXPECT("once it has run: clean", 1, pkg_edges_clean(spk, &sm));
+            spk = nil;
+        }
+
         // 2. Exact #3240 crash shape: edge0 succeeds, edge1 malloc returns NULL.
         pk->stamp = nvn_dirty_now();
         nvn_dirty_protect(t.mem, t.L.size);

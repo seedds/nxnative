@@ -153,7 +153,7 @@ static void test_cbsize_and_arg_patch(uint8_t *pool) {
     args_dirty_all();
     CHECK(encode_args((id<MTLCommandEncoder>)ce2, gsh, 2, 0), "geo shader full encode");
     // Simulate a new submission clearing sbw state; a subsequent g_args_geo_only patch MUST still note the writable SSBO.
-    g_pend_gen++; g_nsbw = 0; g_nsbw_w = 0; g_sbw_over = 0;
+    g_pend_gen++; g_nsbw = 0; gwi_clear(&g_sbw_w); g_sbw_over = 0;
     CHECK(!sbw_hits((uint64_t)(uintptr_t)out, (uint64_t)(uintptr_t)out + 64), "sbw cleared before geo patch");
     uint64_t patch_g0 = g_stat_args_patch;
     g_geo_bind[3] = g_cur_arena->gpu + 256;

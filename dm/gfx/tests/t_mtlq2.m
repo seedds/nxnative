@@ -238,6 +238,33 @@ static void test_compact_ops_and_chain(void) {
     CHECK(n && n->bar_any == 1 && n->bar_tail == 1,
           "compact OPC_BARRIER sets bar_any=1 and trailing bar_tail=1");
     CHECK(nq_op_class(OP_DLSS) == NQC_RENDER, "OP_DLSS is classified as NQC_RENDER (never routes to Q1)");
+    CHECK(nq_op_class(OP_TF_STATE) == NQC_RENDER, "OP_TF_STATE is classified as NQC_RENDER (never routes to Q1)");
+    CHECK(nq_op_class(OP_COPY_STRIDE) == NQC_NONE && !nq_op_works(OP_COPY_STRIDE),
+          "legacy state-only OP_COPY_STRIDE is NQC_NONE and not GPU-producing");
+    CHECK(nq_op_class(OP_UPDATE_UB) == NQC_NONE && nq_op_works(OP_UPDATE_UB),
+          "OP_UPDATE_UB is tracked as GPU-producing without changing queue-routing class");
+
+    // Verify OP_UPDATE_UB + OP_BARRIER sets worked=1 and bar_tail=1 while keeping cls_any=0
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, (uint8_t *)mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    uint32_t ub_val = 0x12345678u;
+    P(nvnCommandBufferUpdateUniformBuffer)(&cb, (NVNbufferAddress)(uintptr_t)mem, 4, 0, 4, &ub_val);
+    P(nvnCommandBufferBarrier)(&cb, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+    NVNcommandHandle h_ub = P(nvnCommandBufferEndRecording)(&cb);
+    nq_job *j_ub = calloc(1, sizeof *j_ub);
+    j_ub->receipt = nq_new();
+    nq_flatten(j_ub, (const uint8_t *)(uintptr_t)h_ub);
+    nq_node *n_ub = j_ub->staged_first;
+    CHECK(n_ub && n_ub->cls_any == 0 && n_ub->worked == 1 && n_ub->bar_any == 1 && n_ub->bar_tail == 1,
+          "OP_UPDATE_UB + OP_BARRIER sets worked=1 and bar_tail=1 while leaving cls_any=0");
+    if (n_ub) {
+        if (n_ub->wreceipt) { nq_publish(n_ub->wreceipt, 0); nq_put(n_ub->wreceipt); }
+        free(n_ub->bytes); free(n_ub);
+    }
+    for (unsigned wi = 0; wi < j_ub->nwrites; wi++) nq_put(j_ub->writes[wi].r);
+    free(j_ub->writes);
+    nq_put(j_ub->receipt); free(j_ub);
 
     // Verify Q2S_CHAIN increments when chaining from Q1 -> Q0
     uint64_t chain_before = atomic_load(&g_q2_stat[Q2S_CHAIN]);
@@ -1069,6 +1096,92 @@ static void test_waitsync_intervening_q0_and_barrier(void) {
     CHECK(!early2 && early_val2 == sentinel && all2 && *w_dst == expected,
           "Q0 Copy + Barrier -> SetScissors -> FenceSync -> Q1 Copy preserves Q0 barrier dependency");
     P(nvnSyncFinalize)(&b1); P(nvnSyncFinalize)(&b2); P(nvnSyncFinalize)(&b3);
+
+    // 3b. OP_UPDATE_UB + Barrier (Q0) -> FenceSync -> Q1 Copy preserves Q0 uniform-update fence
+    *w_src = stale; *w_dst = sentinel;
+    id<MTLSharedEvent> gate3 = [g_dev newSharedEvent];
+    if (!gate3) abort();
+    pthread_mutex_lock(&g_sub_mu); rec_drain(); [g_q4 waitForEvent:gate3 value:1]; pthread_mutex_unlock(&g_sub_mu);
+
+    uint64_t q1_u_before = atomic_load(&g_q2_stat[Q2S_Q1]);
+    NVNsync u1 = {0}, u2 = {0};
+    P(nvnSyncInitialize)(&u1, &dev); P(nvnSyncInitialize)(&u2, &dev);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    uint32_t ub_payload = expected;
+    P(nvnCommandBufferUpdateUniformBuffer)(&cb, a_src, 4, 0, 4, &ub_payload);
+    P(nvnCommandBufferBarrier)(&cb, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+    P(nvnCommandBufferFenceSync)(&cb, &u1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hu1 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hu1);
+
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_src, a_dst, 4, 0);
+    P(nvnCommandBufferFenceSync)(&cb, &u2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hu2 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hu2);
+
+    int early3 = sync_landed(&u2, 100000000ull);
+    uint32_t early_val3 = *w_dst;
+    gate3.signaledValue = 1;
+    int all3 = sync_landed(&u1, 5000000000ull) && sync_landed(&u2, 5000000000ull);
+    CHECK(atomic_load(&g_q2_stat[Q2S_Q1]) == q1_u_before + 1 && !early3 && early_val3 == sentinel && all3 && *w_dst == expected,
+          "Q0 UpdateUniformBuffer + Barrier -> FenceSync -> Q1 Copy preserves Q0 fence and reads 0xa1b2c3d4");
+    P(nvnSyncFinalize)(&u1); P(nvnSyncFinalize)(&u2);
+
+    // 3c. Coalesced OP_UPDATE_UB (node 1) + Barrier (node 2) on Q0 -> FenceSync -> Q1 Copy preserves Q0 fence
+    *w_src = stale; *w_dst = sentinel;
+    id<MTLSharedEvent> gate4 = [g_dev newSharedEvent];
+    if (!gate4) abort();
+    pthread_mutex_lock(&g_sub_mu); rec_drain(); [g_q4 waitForEvent:gate4 value:1]; pthread_mutex_unlock(&g_sub_mu);
+
+    uint64_t q1_coal_before = atomic_load(&g_q2_stat[Q2S_Q1]);
+    uint64_t q0_coal_before = atomic_load(&g_q2_stat[Q2S_ALL]) - q1_coal_before;
+    NVNsync c1 = {0}, c2 = {0};
+    P(nvnSyncInitialize)(&c1, &dev); P(nvnSyncInitialize)(&c2, &dev);
+    nvn_queue_test_hold(1);
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferUpdateUniformBuffer)(&cb, a_src, 4, 0, 4, &ub_payload);
+    NVNcommandHandle hc1 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hc1);
+    // Clear invalidate_wait's wreceipt so the deferred OP_UPDATE_UB node coalesces as on default invalidate_wait=0 games.
+    pthread_mutex_lock(&nq_mu);
+    nq_queue *qa_coal = nq_get((queue_t *)&q_async);
+    nq_node *upd_n = qa_coal->last ? qa_coal->last->first : NULL;
+    if (upd_n && upd_n->wreceipt) { nq_publish(upd_n->wreceipt, 0); nq_put(upd_n->wreceipt); upd_n->wreceipt = NULL; }
+    pthread_mutex_unlock(&nq_mu);
+
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferBarrier)(&cb, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+    P(nvnCommandBufferFenceSync)(&cb, &c1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hc2 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hc2);
+    nvn_queue_test_hold(0);
+
+    P(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0, 32768);
+    P(nvnCommandBufferAddControlMemory)(&cb, mem + 32768, 16384);
+    P(nvnCommandBufferBeginRecording)(&cb);
+    P(nvnCommandBufferCopyBufferToBuffer)(&cb, a_src, a_dst, 4, 0);
+    P(nvnCommandBufferFenceSync)(&cb, &c2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle hc3 = P(nvnCommandBufferEndRecording)(&cb);
+    P(nvnQueueSubmitCommands)(&q_async, 1, &hc3);
+
+    int early4 = sync_landed(&c2, 100000000ull);
+    uint32_t early_val4 = *w_dst;
+    gate4.signaledValue = 1;
+    int all4 = sync_landed(&c1, 5000000000ull) && sync_landed(&c2, 5000000000ull);
+    uint64_t q1_coal_after = atomic_load(&g_q2_stat[Q2S_Q1]);
+    uint64_t q0_coal_after = atomic_load(&g_q2_stat[Q2S_ALL]) - q1_coal_after;
+    CHECK(q0_coal_after == q0_coal_before + 1 && q1_coal_after == q1_coal_before + 1 && !early4 && early_val4 == sentinel && all4 && *w_dst == expected,
+          "Coalesced Q0 UpdateUniformBuffer + Barrier -> FenceSync -> Q1 Copy preserves Q0 fence and reads 0xa1b2c3d4");
+    P(nvnSyncFinalize)(&c1); P(nvnSyncFinalize)(&c2);
 
     // 4. Active Q2 (Q1 producer): double GPU SignalEvent (1 then 7) latches parked EQUAL 1 waiter
     NVNevent ev = {0}; NVNeventBuilder eb = {0};

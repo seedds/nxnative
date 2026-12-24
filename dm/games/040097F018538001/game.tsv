@@ -1,0 +1,39 @@
+# Game profile of DAVE THE DIVER – Nintendo Switch 2 Edition (Switch 2, v1.0.5.1111 = v0). Plays on the Mac: see README.md
+# Unity 6000.0.52f1 IL2CPP with FMOD and statically linked NintendoSDK_movie, Nintendo SDK 20.5.14 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	040097F018538001
+program_id	040097F018538001
+
+# ---- App ----
+name	DAVE THE DIVER – Nintendo Switch 2 Edition
+ipa	DaveTheDiverNintendoSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	v1.0.5.1111	main=be539c50722b6944de77d50840ff623a	sdk=dfb937c3d3e764f8393c5ce38dd276bf
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/resources.assets
+zip_store	.assets:.bundle:.dat:.json:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Opening gameplay through the boat and first dive peaked at
+# alias +3.50 GB (2.26 GB mapped at once), within the default 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Unity calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	DAVE THE DIVER – Nintendo Switch 2 Edition shaders

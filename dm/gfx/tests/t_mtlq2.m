@@ -919,6 +919,126 @@ static void test_symmetric_hazard_tracker(void) {
     res_remove(sib_b); res_remove(sib_a); res_remove(pheap); res_commit();
 }
 
+static void test_treg_hazard_key_cache(void) {
+    printf("=== test_treg_hazard_key_cache ===\n");
+    mtl_finish_gpu();
+    q2_haz_reset_all();
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> base = [g_dev newTextureWithDescriptor:td];
+    id<MTLTexture> view = [base newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+    id<MTLTexture> alt_v = [base newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2DArray levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+    id<MTLTexture> im_v = [base newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
+    id<MTLTexture> snap = [g_dev newTextureWithDescriptor:td];
+    MTLSizeAndAlign psz = [g_dev heapTextureSizeAndAlignWithDescriptor:td];
+    MTLHeapDescriptor *phd = [MTLHeapDescriptor new];
+    phd.type = MTLHeapTypePlacement; phd.storageMode = MTLStorageModePrivate; phd.size = psz.size;
+    id<MTLHeap> pheap = [g_dev newHeapWithDescriptor:phd];
+    id<MTLTexture> placed = [pheap newTextureWithDescriptor:td offset:0];
+    // Synthetic buffer-backed textures to verify tbuf_format_view im exclusion
+    id<MTLBuffer> tbuf_mem = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *tbd = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Float width:64 resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
+    id<MTLTexture> tb_base = [tbuf_mem newTextureWithDescriptor:tbd offset:0 bytesPerRow:256];
+    MTLTextureDescriptor *tbd_u = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:64 resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+    id<MTLTexture> tb_sib = [tbuf_mem newTextureWithDescriptor:tbd_u offset:0 bytesPerRow:256];
+
+    tex_t dummy_t = {0};
+    enum { TID_VIEW = 1, TID_PLACED = 2, TID_TBUF = 3 };
+    mtl_reg_tex(TID_VIEW, &dummy_t, NULL);
+    mtl_reg_tex(TID_PLACED, &dummy_t, NULL);
+    mtl_reg_tex(TID_TBUF, &dummy_t, NULL);
+    os_unfair_lock_lock(&g_rmu);
+    treg_t *rv = &g_treg[TID_VIEW];
+    rv->view = (void *)CFBridgingRetain(view); rv->view_tt = (uint8_t)view.textureType;
+    rv->alt = (void *)CFBridgingRetain(alt_v); rv->alt_of = rv->view;
+    rv->im = (void *)CFBridgingRetain(im_v); rv->im_of = rv->view;
+    treg_t *rp = &g_treg[TID_PLACED];
+    rp->view = (void *)CFBridgingRetain(placed); rp->view_tt = (uint8_t)placed.textureType;
+    treg_t *rtb = &g_treg[TID_TBUF];
+    rtb->view = (void *)CFBridgingRetain(tb_base); rtb->view_tt = (uint8_t)MTLTextureTypeTextureBuffer;
+    rtb->im = (void *)CFBridgingRetain(tb_sib); rtb->im_of = rtb->view;
+    os_unfair_lock_unlock(&g_rmu);
+
+    uint64_t zero_need[2] = {0, 0};
+    uintptr_t base_key = (uintptr_t)(__bridge void *)base;
+    uintptr_t heap_key = (uintptr_t)(__bridge void *)pheap;
+    uintptr_t snap_key = (uintptr_t)(__bridge void *)snap;
+    uintptr_t tb_sib_key = (uintptr_t)(__bridge void *)tb_sib;
+
+    // 1. Lazy key population, per-submission read dedup across view/alt/im, and fallback for non-matching texture
+    mtl_sub_begin();
+    os_unfair_lock_lock(&g_rmu);
+    int lazy_zero = (rv->view_haz_key == 0 && rp->view_haz_key == 0);
+    q2_haz_note_treg_read(TID_VIEW, view);
+    int first_ok = (rv->view_haz_key == base_key && rv->view_haz_rgen == g_q2_sub_gen && g_q2_nhr == 1);
+    // Repeat reads via view, alt, and non-buffer im skip q2_haz_note_read_key (verified by clearing hr table check via nhr)
+    q2_haz_note_treg_read(TID_VIEW, view);
+    q2_haz_note_treg_read(TID_VIEW, alt_v);
+    q2_haz_note_treg_read(TID_VIEW, im_v);
+    int dedup_ok = (g_q2_nhr == 1);
+    // Non-matching texture (e.g. feedback snapshot) falls back to q2_haz_root(snap) without disturbing treg cache
+    q2_haz_note_treg_read(TID_VIEW, snap);
+    int fb_ok = (g_q2_nhr == 2 && rv->view_haz_key == base_key);
+    // Placement-heap texture caches its MTLHeap pointer
+    q2_haz_note_treg_read(TID_PLACED, placed);
+    int placed_ok = (rp->view_haz_key == heap_key && g_q2_nhr == 3);
+    // Buffer-texture im (tbuf_format_view sibling) is NOT matched to view_haz_key; it records tb_sib's own key
+    q2_haz_note_treg_read(TID_TBUF, tb_base);
+    int tbuf_base_ok = (rtb->view_haz_key == (uintptr_t)(__bridge void *)tb_base && g_q2_nhr == 4);
+    q2_haz_note_treg_read(TID_TBUF, tb_sib);
+    int tbuf_sib_ok = (g_q2_nhr == 5 && rtb->view_haz_key == (uintptr_t)(__bridge void *)tb_base);
+    // q2_haz_note_treg_rw records write using cached key while keeping read dedup
+    q2_haz_note_treg_rw(TID_VIEW, im_v, 1);
+    int rw_ok = (g_q2_nhr == 5 && g_q2_nhw == 1 && g_q2_hw[0] == base_key);
+    os_unfair_lock_unlock(&g_rmu);
+    mtl_sub_route(0, zero_need);
+    uint64_t f1 = mtl_sub_commit();
+    CHECK(lazy_zero && first_ok && dedup_ok && fb_ok && placed_ok && tbuf_base_ok && tbuf_sib_ok && rw_ok,
+          "treg_t lazily caches Q2 hazard keys, dedups repeat reads across view/alt/im, excludes tbuf im siblings, and falls back on mismatch");
+    CHECK(q2_haz_get_r(base_key, 0) == f1 && q2_haz_get_w(base_key, 0) == f1 && q2_haz_get_r(heap_key, 0) == f1 && q2_haz_get_r(snap_key, 0) == f1 && q2_haz_get_r(tb_sib_key, 0) == f1,
+          "All cached and fallback keys are stamped into g_q2_haz at commit");
+
+    // 2. Next submission records again using the cached key; treg_drop_views clears key and rgen
+    mtl_sub_begin();
+    os_unfair_lock_lock(&g_rmu);
+    q2_haz_note_treg_read(TID_VIEW, view);
+    int next_gen_ok = (g_q2_nhr == 1 && rv->view_haz_rgen == g_q2_sub_gen);
+    treg_drop_views(rv);
+    int cleared_ok = (rv->view_haz_key == 0 && rv->view_haz_rgen == 0);
+    // Re-attach a different texture to TID_VIEW within the same submission: must compute new key and record fresh
+    rv->view = (void *)CFBridgingRetain(snap); rv->view_tt = (uint8_t)snap.textureType;
+    q2_haz_note_treg_read(TID_VIEW, snap);
+    int replaced_ok = (rv->view_haz_key == snap_key && rv->view_haz_rgen == g_q2_sub_gen && g_q2_nhr == 2);
+    os_unfair_lock_unlock(&g_rmu);
+    mtl_sub_route(0, zero_need);
+    mtl_sub_commit();
+    CHECK(next_gen_ok && cleared_ok && replaced_ok,
+          "Next generation records again; treg_drop_views clears cached key and generation for replacement views");
+
+    // 3. 32-bit g_q2_sub_gen wraparound clears treg view_haz_rgen so the next submission still records
+    mtl_sub_begin();
+    os_unfair_lock_lock(&g_rmu);
+    q2_haz_note_treg_read(TID_PLACED, placed);
+    os_unfair_lock_unlock(&g_rmu);
+    g_q2_sub_gen = UINT32_MAX;
+    q2_haz_sub_reset();
+    os_unfair_lock_lock(&g_rmu);
+    int wrap_cleared = (g_q2_sub_gen == 1 && rp->view_haz_rgen == 0);
+    q2_haz_note_treg_read(TID_PLACED, placed);
+    int wrap_re_rec = (g_q2_nhr == 1 && rp->view_haz_rgen == 1);
+    treg_drop_views(rv); treg_drop_views(rp); treg_drop_views(rtb);
+    os_unfair_lock_unlock(&g_rmu);
+    mtl_sub_route(0, zero_need);
+    mtl_sub_commit();
+    mtl_reg_tex(TID_VIEW, NULL, NULL);
+    mtl_reg_tex(TID_PLACED, NULL, NULL);
+    mtl_reg_tex(TID_TBUF, NULL, NULL);
+    CHECK(wrap_cleared && wrap_re_rec,
+          "g_q2_sub_gen 32-bit wraparound clears treg view_haz_rgen so subsequent reads record");
+    mtl_finish_gpu();
+}
+
 static void test_gpu_lost_release_events(void) {
     printf("=== test_gpu_lost_release_events ===\n");
     mtl_finish_gpu();
@@ -1443,6 +1563,7 @@ int main(void) {
     test_guard1b_fast_freed_event_write();
     test_guard2_ub_snap_um_overlay();
     test_symmetric_hazard_tracker();
+    test_treg_hazard_key_cache();
     test_gpu_lost_release_events();
     printf("t_mtlq2: %d/%d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;

@@ -1484,6 +1484,141 @@ class LayerShaders(Base):
         shader.write_bytes(b'@FSL' + bytes(63) + b'\x01')
         self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
 
+    @staticmethod
+    def _min_frag_spv(float_bits):
+        import struct
+        words = [
+            0x07230203, 0x00010000, 0, 11, 0,
+            (2 << 16) | 17, 1,
+            (3 << 16) | 14, 0, 1,
+            (6 << 16) | 15, 4, 1, 0x6E69616D, 0, 9,
+            (3 << 16) | 16, 1, 7,
+            (4 << 16) | 71, 9, 30, 0,
+            (2 << 16) | 19, 2,
+            (3 << 16) | 33, 3, 2,
+            (3 << 16) | 22, 4, 32,
+            (4 << 16) | 23, 5, 4, 4,
+            (4 << 16) | 43, 4, 6, float_bits,
+            (7 << 16) | 44, 5, 7, 6, 6, 6, 6,
+            (4 << 16) | 32, 8, 3, 5,
+            (4 << 16) | 59, 8, 9, 3,
+            (5 << 16) | 54, 2, 1, 0, 3,
+            (2 << 16) | 248, 10,
+            (3 << 16) | 62, 9, 7,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ]
+        return struct.pack(f'<{len(words)}I', *words)
+
+    @staticmethod
+    def _pack_crab(entries):
+        import struct
+        body = bytearray(b'CRAB' + struct.pack('<I', 1))
+        toc = bytearray(struct.pack('<I', len(entries)))
+        for name, payload, flags in entries:
+            off = len(body)
+            body += payload
+            raw_name = name.encode('utf-8') + b'\x00'
+            toc += struct.pack('<IIBH', off, len(payload), flags, len(raw_name))
+            toc += raw_name + struct.pack('<I', 0)
+        return bytes(body + toc + struct.pack('<I4s', len(body), b'CAOE'))
+
+    def test_loose_vulkan_crab_digest_and_incremental_rebuild(self):
+        import vk_shaders as vs
+        spv1, spv2 = self._min_frag_spv(0x3E800000), self._min_frag_spv(0x3F400000)
+        self.assertEqual(len(spv1), len(spv2))
+        key1 = hashlib.sha256(spv1).hexdigest()[:16]
+        key2 = hashlib.sha256(spv2).hexdigest()[:16]
+
+        root = self.tmp / 'crab_romfs'; root.mkdir()
+        shader_bar = root / 'shaders_glsl.bar'
+        asset_bar = root / 'data.bar'
+        shader_bar.write_bytes(self._pack_crab([
+            ('shaders_glsl/a.frag.spv', spv1, 0),
+            ('shaders_glsl/note.txt', b'note-1', 0),
+            ('shaders_glsl/comp.spv', spv1, 1),
+        ]))
+        asset_bar.write_bytes(self._pack_crab([('data/tex.pvr', b'PVR1' * 8, 0)]))
+        initial = nsp.layer_shader_content(root, 'vk')
+
+        # Non-shader CRAB archives and non-shader members inside a shader archive do not alter the digest.
+        asset_bar.write_bytes(self._pack_crab([('data/tex.pvr', b'PVR2' * 8, 0)]))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+        shader_bar.write_bytes(self._pack_crab([
+            ('shaders_glsl/a.frag.spv', spv1, 0),
+            ('shaders_glsl/note.txt', b'note-2', 0),
+            ('shaders_glsl/comp.spv', spv2, 1),
+        ]))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
+        # End-to-end incremental build: an equal-length .spv replacement (even with preserved mtime) rebuilds once, then reuses.
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir()
+        sh = self.tmp / 'crab_vk_sh'
+        env = dict(os.environ, WORK=str(self.tmp))
+        calls = []
+        def run_vk(cmd, log, **kw):
+            calls.append(cmd)
+            def fake_metallib(msls, out_dir, sdk, extra):
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                lib = Path(out_dir) / 'vk_shaders.metallib'
+                lib.write_bytes(b'MTLB')
+                return str(lib)
+            argv = [str(x) for x in cmd[1:]]
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(vs, 'metallib', side_effect=fake_metallib):
+                vs.main()
+            Path(log).write_text('macosx: 1\n')
+        with mock.patch.object(nsp, 'run', side_effect=run_vk), mock.patch.object(nsp, 'toolchain', return_value=()):
+            nsp.build_vk_shaders(sys.executable, REPO, [root], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 1)
+            tsv = (sh / 'vk/vk_shaders.tsv').read_text()
+            self.assertIn(key1, tsv); self.assertNotIn(key2, tsv)
+
+            st = shader_bar.stat()
+            shader_bar.write_bytes(self._pack_crab([
+                ('shaders_glsl/a.frag.spv', spv2, 0),
+                ('shaders_glsl/note.txt', b'note-2', 0),
+                ('shaders_glsl/comp.spv', spv2, 1),
+            ]))
+            os.utime(shader_bar, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
+            nsp.build_vk_shaders(sys.executable, REPO, [root], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 2)
+            tsv = (sh / 'vk/vk_shaders.tsv').read_text()
+            self.assertIn(key2, tsv); self.assertNotIn(key1, tsv)
+
+            nsp.build_vk_shaders(sys.executable, REPO, [root], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 2)
+
+    def test_loose_vulkan_ucfb_and_dtz_digest_track_shader_content(self):
+        import struct, zlib
+        spv1, spv2 = self._min_frag_spv(0x3E800000), self._min_frag_spv(0x3F400000)
+
+        def chunk(tag, payload):
+            pad = (-len(payload)) & 3
+            return struct.pack('<4sI', tag, len(payload)) + payload + bytes(pad)
+
+        def ucfb_file(tex_bytes, spv):
+            ps = chunk(b'PS__', struct.pack('<I', len(spv)) + spv)
+            return chunk(b'ucfb', chunk(b'tex_', tex_bytes) + chunk(b'SHDR', chunk(b'PIPE', chunk(b'PSP_', ps))))
+
+        ucfb_root = self.tmp / 'ucfb'; ucfb_root.mkdir()
+        lvl = ucfb_root / 'level.lvl'
+        lvl.write_bytes(ucfb_file(b'TEX1' * 8, spv1))
+        initial_ucfb = nsp.layer_shader_content(ucfb_root, 'vk')
+        lvl.write_bytes(ucfb_file(b'TEX2' * 8, spv1))
+        self.assertEqual(nsp.layer_shader_content(ucfb_root, 'vk'), initial_ucfb)
+        lvl.write_bytes(ucfb_file(b'TEX2' * 8, spv2))
+        self.assertNotEqual(nsp.layer_shader_content(ucfb_root, 'vk'), initial_ucfb)
+
+        dtz_root = self.tmp / 'dtz'; dtz_root.mkdir()
+        archive = dtz_root / 'title.dtz'
+        archive.write_bytes(zlib.compress(b'shader-v1'))
+        initial_dtz = nsp.layer_shader_content(dtz_root, 'vk')
+        archive.write_bytes(zlib.compress(b'shader-v2'))
+        self.assertNotEqual(nsp.layer_shader_content(dtz_root, 'vk'), initial_dtz)
+
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
         cap = self.ex / 'capture'; cap.mkdir(); (cap / 'shader.bin').write_bytes(b'shader')
         self.derive(); g = game.Game(self.pdir)

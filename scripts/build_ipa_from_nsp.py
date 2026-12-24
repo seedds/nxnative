@@ -58,7 +58,6 @@ import shader_cache   # the compile cache as one file, read in place
 import vol_space   # the space a build may write, with what APFS frees on demand
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/gfx/tools"))
 import dmsh_mtlcache   # drop_host_lines: the Metal tool version text without the build Mac's lines
-import vk_gro
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pack_dump   # a folder of a game's files instead of NSPs
 import pack_nup   # a game in a NUP container instead of NSPs
@@ -3916,9 +3915,6 @@ def shader_regressions(py, repo, lib_dir, chain, logs):
                      'ALLOW_SHADER_REGRESSIONS = True (--allow-shader-regressions) packs the app without those shaders')
 
 
-SPIRV_MAGIC = b'\x03\x02\x23\x07'
-FSL_MAGIC = b'@FSL'
-BGFX_MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 GL_SHADER_EXTS = ('.vert', '.frag', '.glsl', '.vs', '.fs')
 
 
@@ -3936,22 +3932,16 @@ def layer_shader_content(root, api, repo=None):
     """Content-sensitive digest of shader inputs inside a loose directory (relative path + bytes),
     scoped to the inputs vk_shaders.py or gl_shaders.py read so non-shader assets and audio archives are not hashed."""
     h = hashlib.sha256()
+    if api == 'vk':
+        import vk_shaders
+        for rel, _ in files_under(root):
+            vk_shaders.update_content_digest(h, rel, os.path.join(os.fspath(root), rel))
+        return h.hexdigest()
     mvgl_mod = None
     for rel, _ in files_under(root):
         p = os.path.join(os.fspath(root), rel)
         low = rel.lower()
-        if api == 'vk':
-            try:
-                with open(p, 'rb') as f:
-                    head = f.read(8)
-                    if not (head.startswith((SPIRV_MAGIC, FSL_MAGIC)) or head == BGFX_MATERIAL_MAGIC or vk_gro.is_shader_archive(p, head)): continue
-                    fh = hashlib.sha256(head)
-                    while chunk := f.read(1 << 20): fh.update(chunk)
-            except OSError:
-                h.update(f'err\0{rel}\0'.encode())
-            else:
-                h.update(f'vk\0{rel}\0'.encode()); h.update(fh.digest())
-        elif api == 'gl':
+        if api == 'gl':
             if low.endswith(GL_SHADER_EXTS):
                 try:
                     fh = hashlib.sha256()

@@ -158,6 +158,43 @@ def crab_modules(f):
         if whole_module(data, 0, len(data)): yield name, data
 
 
+def shader_kind(path, head):
+    """Classify a loose RomFS file by the Vulkan shader container vk_shaders reads, or None."""
+    if head.startswith(SPIRV_MAGIC): return 'spirv'
+    if head.startswith(FSL_MAGIC): return 'fsl'
+    if head == crab.HEADER: return 'crab'
+    if head == MATERIAL_MAGIC: return 'material'
+    if head.startswith(b'ucfb'): return 'ucfb'
+    if os.path.basename(os.fspath(path)).lower().endswith('.dtz'): return 'dtz'
+    if vk_gro.is_shader_archive(path, head): return 'gro'
+    return None
+
+
+def update_content_digest(h, rel, path):
+    """Update SHA-256 hash h with the Vulkan shader content of path (relative path rel), skipping non-shader assets."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(8)
+            kind = shader_kind(path, head)
+            if kind is None: return
+            if kind == 'crab':
+                for name, data in crab_modules(f):
+                    h.update(f'crab\0{rel}\0{name}\0'.encode())
+                    h.update(hashlib.sha256(data).digest())
+                return
+            if kind == 'ucfb':
+                for offset, data in ucfb_modules(f):
+                    h.update(f'ucfb\0{rel}\0{offset}\0'.encode())
+                    h.update(hashlib.sha256(data).digest())
+                return
+            fh = hashlib.sha256(head)
+            while chunk := f.read(1 << 20): fh.update(chunk)
+    except OSError:
+        h.update(f'err\0{rel}\0'.encode())
+    else:
+        h.update(f'vk\0{rel}\0'.encode()); h.update(fh.digest())
+
+
 def shader_inputs(root):
     if os.path.isfile(root):   # explicit ExeFS input for built-in shaders
         with open(root, 'rb') as f:
@@ -167,13 +204,7 @@ def shader_inputs(root):
         for f in sorted(fs):
             p = os.path.join(d, f)
             with open(p, 'rb') as fh: head = fh.read(8)
-            if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
-            elif head.startswith(FSL_MAGIC): yield p, 'fsl'
-            elif head == CRAB_MAGIC + struct.pack('<I', 1): yield p, 'crab'
-            elif head == MATERIAL_MAGIC: yield p, 'material'
-            elif head.startswith(b'ucfb'): yield p, 'ucfb'
-            elif f.lower().endswith('.dtz'): yield p, 'dtz'
-            elif vk_gro.is_shader_archive(p, head): yield p, 'gro'
+            if kind := shader_kind(p, head): yield p, kind
 
 
 def embedded_modules(path, kind):

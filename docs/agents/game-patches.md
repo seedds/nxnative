@@ -60,6 +60,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
+| `fingerprint` | 4 | 1 | Pokémon Sword 60 Hz scheduler and cutscene clock | [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) |
 
 ## Summary
 
@@ -117,7 +118,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Pokémon Scarlet](#pokémon-scarlet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
 | [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
-| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
+| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (4 fns) |
 | [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
@@ -755,9 +756,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Pokémon Sword](../../dm/games/0100ABF008968000/README.md), `0100ABF008968000`, [patches.py](../../dm/games/0100ABF008968000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine: Pokémon Sword and Shield 60 Hz scheduler. The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.
+- **`game`**, frame rate, at goal, checked: Sword 1.3.2 matches all four functions and both scheduler periods: Pokémon Sword 60 Hz scheduler and cutscene clock. The cutscene clock adds two ticks per update independently of the scheduler period. At 60 fps it needs one tick per update.
 
-- **function-matched** (`fingerprint`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Pokémon Sword 60 Hz scheduler and cutscene clock: 4 functions, 4 cuts
 
 ### Pokémon Violet
 

@@ -1281,6 +1281,22 @@ class Registry(unittest.TestCase):
         self.assertIn(0x52800048, words)   # mov w8,#2: the cap
         self.assertEqual(ctx.step_max, 2)
 
+    def test_sword_cutscene_clock_matches_scheduler(self):
+        # The scheduler and the .bseq clock must switch together, including the stock 30 fps path.
+        from engine_patches import sword_shield_scheduler
+        rule, = MODS[REPO / 'dm/games/0100ABF008968000/patches.py'].MATCH_CUTS['main']
+        self.assertTrue(rule['fps_60'])
+        scheduler = sword_shield_scheduler['functions']
+        for function in scheduler:
+            self.assertIn(function, rule['functions'])
+        clocks = [function for function in rule['functions'] if function not in scheduler]
+        self.assertEqual(len(clocks), 1)
+        (_, original, replacement, _), = clocks[0]['cuts']
+        for fps, instruction in ((30, original), (60, replacement)):
+            word = int.from_bytes(bytes.fromhex(instruction), 'little')
+            self.assertEqual(word & ~0x3ffc00, 0x11000108)  # add w8, w8, #imm12
+            self.assertEqual(fps * ((word >> 10) & 0xfff), 60)
+
     def test_ocarina_movie_player_takes_two_pictures_a_frame(self):
         # its movie player advances at most the pictures a frame its constructor sets (1 for the game's one caller), so a frame of two vsyncs left the picture behind the sound for
         # good. One cut of one word in the constructor: cinc wD, wOne, ge (1, or 2 for an argument of 2 or more) → mov wD, #2, into the register both stores take (the limit, and

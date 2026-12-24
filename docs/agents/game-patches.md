@@ -56,10 +56,12 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 87 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 48 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 87 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
+| `fingerprint + find` | 13 | 1 | Pokémon Sword battle and message clocks | [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) |
+| `fingerprint + find` | 13 | 1 | Pokémon Sword battle motion and menu repeat | [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) |
 
 ## Summary
 
@@ -117,7 +119,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Pokémon Scarlet](#pokémon-scarlet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
 | [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
-| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
+| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 3 | 2 | 0 | `game` ×3 | `structural`, `fingerprint + find` (13 fns) |
 | [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
@@ -756,8 +758,12 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 [Pokémon Sword](../../dm/games/0100ABF008968000/README.md), `0100ABF008968000`, [patches.py](../../dm/games/0100ABF008968000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code: Pokémon Sword and Shield 60 Hz scheduler and cutscenes. Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.
+- **`game`**, frame rate, at goal, checked: Sword 1.3.2 battle against Hop in Motostoke: Pokémon Sword battle motion and menu repeat. The battle camera and model curves need half ticks at 60 fps. Held input and send-out counters need twice as many updates.
+- **`game`**, frame rate, at goal, checked: Sword 1.3.2 dialogue, send-outs and move selection: Pokémon Sword battle and message clocks. The sequence needs one tick per 60 Hz update. Model lifetimes and timed text count 30 Hz ticks. Synchronous text must finish within the same frame.
 
 - **anchored cut** (`structural`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler and cutscenes: its image-anchored locator
+- **anchored cut** (`fingerprint + find`, `main` of builds without CUTS): Pokémon Sword battle motion and menu repeat: its image-anchored locator
+- **anchored stub** (`fingerprint + find`, `main` of builds without STUBS): Pokémon Sword battle and message clocks: the battle update, sequence reader and message writer, on the reviewed builds `+0x7c` in it (reader: `+0xb8`; writer: `+0x0`)
 
 ### Pokémon Violet
 

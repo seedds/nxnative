@@ -1289,9 +1289,12 @@ class Registry(unittest.TestCase):
         from nso_asm import ADRP, LDRX
         from nso_match import resolve
 
-        for gid in ('0100ABF008968000', '01008DB008C2C000'):
-            mod = MODS[REPO / f'dm/games/{gid}/patches.py']
-            self.assertEqual(mod.MATCH_CUTS['main'], [sword_shield_scheduler])
+        sword = MODS[REPO / 'dm/games/0100ABF008968000/patches.py']
+        shield = MODS[REPO / 'dm/games/01008DB008C2C000/patches.py']
+        self.assertEqual(shield.MATCH_CUTS['main'], [sword_shield_scheduler])
+        self.assertIs(sword.MATCH_CUTS['main'][0], sword_shield_scheduler)
+        self.assertTrue(sword.MATCH_CUTS['main'][1]['fps_60'])
+        self.assertFalse(any(rule.get('fps_required') for rule in sword.MATCH_STUBS['main']))
         self.assertTrue(sword_shield_scheduler['fps_60'])
         self.assertTrue(callable(sword_shield_scheduler.get('locate')))
 
@@ -1411,7 +1414,8 @@ class Registry(unittest.TestCase):
         for cnt_off in (0x7a0, 0x7a4):
             img, te = make_img(cnt_off=cnt_off)
             fps_offs = set()
-            cuts = resolve(img, te, [sword_shield_scheduler], report=lambda *_: None, fps_60=fps_offs)
+            # These images lack the battle functions. Sword must still get all five shared sites.
+            cuts = resolve(img, te, sword.MATCH_CUTS['main'], report=lambda *_: None, fps_60=fps_offs)
             self.assertEqual(len(cuts), 5)
             self.assertEqual(len(fps_offs), 5)
             by_off = {off: (ob, nb) for off, ob, nb, _ in cuts}
@@ -1424,6 +1428,66 @@ class Registry(unittest.TestCase):
         for kwargs in ({'bad_periods': True}, {'bad_clock_step': True}, {'bad_eval_save': True}, {'split_vtable': True}):
             img, te = make_img(**kwargs)
             self.assertEqual(resolve(img, te, [sword_shield_scheduler], report=lambda *_: None), [])
+
+    def test_sword_menu_repeat_keeps_the_same_delay_and_interval(self):
+        import struct
+        sword = MODS[REPO / 'dm/games/0100ABF008968000/patches.py']
+        settings, countdown = sword.menu_repeat['cuts']
+        for fps, column in ((30, 1), (60, 2)):
+            delay, interval = struct.unpack('<II', bytes.fromhex(settings[column]))
+            initial, = struct.unpack('<I', bytes.fromhex(countdown[column]))
+            self.assertEqual([word & ~0x1fffe0 for word in (delay, interval, initial)], [0xd2800009, 0xf2c00009, 0x52800008])
+            self.assertEqual([((word >> 5) & 0xffff) * 30 for word in (delay, interval, initial)], [10 * fps, 3 * fps, 10 * fps])
+
+    def test_sword_battle_motion_samples_between_whole_ticks(self):
+        import struct
+        sword = MODS[REPO / 'dm/games/0100ABF008968000/patches.py']
+        self.assertEqual(len(sword.battle_motion), 3)
+        for rule in sword.battle_motion:
+            (_, original, replacement, _), = rule['cuts']
+            self.assertEqual(original, '2001221e')  # scvtf s0, w9
+            # Double the elapsed count, add one only for a zero step, then convert with one fractional bit.
+            self.assertEqual(struct.unpack('<4I', bytes.fromhex(replacement)), (0x0b090129, 0x7100003f, 0x1a891529, 0x1e02fd20))
+
+        # The two release curves, landing, delay and effect lifetime are in updates.
+        # The timeout counts from 100, the delay comparison uses the pre-increment value.
+        def timings(rule, column):
+            return [int.from_bytes(bytes.fromhex(cut[column]), 'little') for cut in rule['cuts']]
+        for fps, column in ((30, 1), (60, 2)):
+            timeout, first, second = timings(sword.send_out, column)
+            landing, delay, effect = timings(sword.send_out_update, column)
+            self.assertEqual(((timeout >> 5 & 0xffff) - 100) * 30, 180 * fps)
+            self.assertEqual((first, second), (0x32000be8, 0xb2600be8) if fps == 30 else (0x528001c8, 0xd2c001c8))
+            self.assertEqual((landing >> 5 & 0xffff) * 30, 5 * fps)
+            self.assertEqual(((delay >> 10 & 0xfff) + 1) * 30, 5 * fps)
+            self.assertEqual((effect >> 10 & 0xfff) * 30, 30 * fps)
+
+    def test_sword_battle_and_message_clocks(self):
+        from nso_asm import B, BEQ, BL, CBNZW
+        sword = MODS[REPO / 'dm/games/0100ABF008968000/patches.py']
+        rule, = sword.MATCH_STUBS['main']
+        entry, base = 0x800000, 0x100000
+        reader, tick, writer = 0x210000, 0x350000, 0x420000
+        words = []
+        ctx = types.SimpleNamespace(base=base, others={'reader': reader, 'tick': tick, 'writer': writer},
+                                    found=rule['reviewed'][0], address=lambda offset: 0x123450,
+                                    here=lambda: entry + 4 * len(words), emit=words.append, site=mock.Mock(), put=mock.Mock())
+        rule['stub'](ctx)
+        self.assertEqual(ctx.put.call_args_list, [
+            mock.call(reader + 0xb8, [BL(reader + 0xb8, entry)], mock.ANY),
+            mock.call(base + 0x7c, [B(base + 0x7c, entry + 48)], mock.ANY),
+            mock.call(writer, [B(writer, entry + 112)], mock.ANY),
+        ])
+        # Only the first of the two sequence ticks is conditional.
+        self.assertEqual(words[9:12], [BEQ(entry + 36, entry + 44), B(entry + 40, tick), 0xd65f03c0])
+        # Both paths dispatch the tasks. Only the step differs.
+        self.assertEqual(words[24:28], [0x320003e1, B(entry + 100, base + 0x80), 0x52800001, B(entry + 108, base + 0x80)])
+        for offset in (12, 28):
+            self.assertEqual(words[offset + 5], 0x37000011 | (7 << 5))  # odd frame
+            self.assertEqual(words[offset + 11], BEQ(44, 56))  # even frame at 60 Hz
+        # An immediate message must make progress on either frame.
+        self.assertEqual(words[42:44], [0xb940bc10, CBNZW(16, entry + 172, entry + 160)])
+        self.assertEqual(words[44:], [0x52800020, 0xb9000020, 0xd65f03c0])
 
     def test_ocarina_movie_player_takes_two_pictures_a_frame(self):
         # its movie player advances at most the pictures a frame its constructor sets (1 for the game's one caller), so a frame of two vsyncs left the picture behind the sound for

@@ -348,7 +348,7 @@ class PackReuse(unittest.TestCase):
 
     def test_unchanged_reuses_before_partial_clone_compile_and_sign(self):
         self.pack()
-        partial = Path(self.args.out + '.partial'); partial.mkdir(); (partial / 'leave').write_text('untouched')
+        partial = pack_app.staging_path(Path(self.args.out)); partial.mkdir(); (partial / 'leave').write_text('untouched')
         self.assert_reused()
         self.assertEqual((partial / 'leave').read_text(), 'untouched')
 
@@ -392,7 +392,7 @@ class PackReuse(unittest.TestCase):
                 with self.subTest(identity=identity):
                     commit.return_value = identity; commit.reset_mock()
                     self.assert_repacked(); commit.assert_called_once_with()
-                    if i: self.assertEqual({Path(c[-1]).name for c in self.commands if '--sign' in c}, {'dmhost', Path(self.args.out).name + '.partial'})
+                    if i: self.assertEqual({Path(c[-1]).name for c in self.commands if '--sign' in c}, {'dmhost', pack_app.staging_path(Path(self.args.out)).name})
                     self.assertEqual(plistlib.loads(info.read_bytes()).get('DMCommit'), identity)
                     commit.reset_mock(); self.assert_reused(); commit.assert_called_once_with()
 
@@ -460,7 +460,7 @@ class PackReuse(unittest.TestCase):
         c = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c)
         s = next(c for c in self.commands if Path(c[0]).name == 'swiftc' and '-o' in c)
         self.assertIn('-c', c); self.assertIn('-parse-as-library', s)
-        self.assertEqual(s[s.index('-o') + 1], str(Path(self.args.out).resolve().with_name('Game.app.partial') / 'Contents/MacOS/nxnative'))
+        self.assertEqual(s[s.index('-o') + 1], str(pack_app.staging_path(Path(self.args.out).resolve()) / 'Contents/MacOS/nxnative'))
         self.assertIn(c[c.index('-o') + 1], s)   # launcher.c's object, with its main
         sync = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('save_sync.c'))
         self.assertIn(sync[sync.index('-o') + 1], s)   # save_sync.c's object: the launcher sends the save once the host has exited
@@ -537,7 +537,7 @@ class PackReuse(unittest.TestCase):
         (self.tmp / 'dmhost').write_bytes(b'other host')
         out = self.pack()
         for label in ('game files', 'shader libraries', 'pipeline archive', 'add-on content'): self.assertIn(f'step: {label} (reused, signed)\n', out)
-        self.assertEqual(signed(), {'dmhost', app.name + '.partial'})
+        self.assertEqual(signed(), {'dmhost', pack_app.staging_path(app).name})
         changes = (('GameData.bundle/Contents/Resources/romfs/marker', lambda p: p.write_bytes(b'gamf')),   # the same size
                    ('ShaderLibraries.bundle/Contents/Resources/msl/msl/added.metallib', lambda p: p.write_bytes(b'x')),
                    ('PipelineArchive.bundle/Contents/Resources/pso/gpu.mtl4a', Path.unlink),
@@ -576,7 +576,7 @@ class PackReuse(unittest.TestCase):
         with mock.patch.object(pack_app, 'digest', lambda p: (read.append(Path(p)), real(p))[1]): self.assert_reused()
         self.assertFalse([p for p in read if app in p.parents])
         moved(files()); (self.tmp / 'dmhost').write_bytes(b'other host'); out = self.pack()   # the bundles, in a pack that changes the host
-        self.assertEqual(out.count('(reused, signed)'), 4); self.assertEqual(signed(), {'dmhost', app.name + '.partial'})
+        self.assertEqual(out.count('(reused, signed)'), 4); self.assertEqual(signed(), {'dmhost', pack_app.staging_path(app).name})
         same_stat(marker, b'gamf'); (self.tmp / 'dmhost').write_bytes(b'third host'); out = self.pack()
         self.assertEqual(out.count('(reused, signed)'), 3); self.assertIn('GameData.bundle', signed())
         self.assertEqual(marker.read_bytes(), b'game')
@@ -616,7 +616,7 @@ class PackReuse(unittest.TestCase):
             with self.subTest(input=p.name):
                 moved(p); self.assertEqual(reads(), {p}); self.assertEqual(reads(), set())   # read once; the time it has now is in the record
         moved(image, library, archive); (self.tmp / 'dmhost').write_bytes(b'other host'); out = self.pack()   # and in a pack that changes the host: every bundle cloned
-        self.assertEqual(out.count('(reused, signed)'), 4); self.assertEqual(signed(), {'dmhost', Path(self.args.out).name + '.partial'})
+        self.assertEqual(out.count('(reused, signed)'), 4); self.assertEqual(signed(), {'dmhost', pack_app.staging_path(Path(self.args.out)).name})
         self.assertEqual(reads(), set())
         st = archive.stat(); archive.write_bytes(b'archivf'); os.utime(archive, ns=(st.st_atime_ns, st.st_mtime_ns))   # other bytes behind the same size and time
         out = self.pack(); self.assertEqual(out.count('(reused, signed)'), 3); self.assertIn('PipelineArchive.bundle', signed())
@@ -725,7 +725,7 @@ class PackReuse(unittest.TestCase):
         (self.tmp / 'dmhost').write_bytes(b'host'); self.failed_tool = None   # the inputs of the pack that finished: still a pack, never "reused" from a record set aside
         out = self.pack()
         self.assertNotIn('reused (inputs unchanged)', out); self.assertEqual(out.count('(reused, signed)'), 4)
-        self.assertEqual(signed(), {'dmhost', app.name + '.partial'})
+        self.assertEqual(signed(), {'dmhost', pack_app.staging_path(app).name})
         self.assertTrue(self.key.is_file()); self.assertFalse(aside.exists())
         self.assert_reused()
         self.failed_tool = 'codesign'; self.args.name = 'Renamed'   # a bundle changed in the app since: made again, as from the key
@@ -831,11 +831,11 @@ class PackReuse(unittest.TestCase):
                 try:
                     with self.assertRaises((SystemExit, OSError)): self.pack()
                     self.assertFalse(self.key.exists())
-                    self.assertFalse(Path(self.args.out + '.partial').exists())
+                    self.assertFalse(pack_app.staging_path(Path(self.args.out)).exists())
                 finally: hidden.rename(p)
                 self.pack()
 
-    def test_failed_repack_drops_key_and_keeps_old_app(self):
+    def test_failed_repack_drops_key_cleans_staging_and_keeps_old_app(self):
         self.pack()
         before = (Path(self.args.out) / 'Contents/Info.plist').read_bytes()
         for tool in ('clang', 'swiftc', 'codesign'):
@@ -843,9 +843,34 @@ class PackReuse(unittest.TestCase):
                 self.args.name += ' changed'; self.failed_tool = tool
                 with self.assertRaisesRegex(SystemExit, 'fixture'): self.pack()
                 self.assertFalse(self.key.exists())
+                self.assertFalse(pack_app.staging_path(Path(self.args.out)).exists())
                 self.assertEqual((Path(self.args.out) / 'Contents/Info.plist').read_bytes(), before)
                 self.failed_tool = None
         self.assert_repacked()
+
+    def test_staging_and_build_temp_entries_in_output_dir_stay_hidden(self):
+        # macOS Dock folder stacks (ECDirectory) skip dotfiles via NSDirectoryEnumerationSkipsHiddenFiles.
+        # Keep in-progress staging and compiler scratch directories hidden (and never AppleDouble '._*') so Dock
+        # never caches the staging inode as a plain folder before replace_app renames/swaps it to <name>.app.
+        out = self.tmp / '_Underscore.app'
+        self.args.out = str(out)
+        stage = pack_app.staging_path(out)
+        self.assertTrue(stage.name.startswith('.'))
+        self.assertFalse(stage.name.startswith('._'))
+        self.assertFalse(stage.name.endswith('.app'))
+        seen_visible = []
+        orig_run = pack_app.run
+        def record_entries(cmd):
+            if out.parent.is_dir():
+                seen_visible.extend(p.name for p in out.parent.iterdir() if p.is_dir() and not p.name.startswith('.') and p.name != out.name and p.name.startswith(('_Underscore', 'tmp')))
+            return orig_run(cmd)
+        with mock.patch.object(pack_app, 'run', side_effect=record_entries):
+            self.pack()
+            self.args.name = 'Rebuilt'
+            self.pack()
+        self.assertEqual(seen_visible, [])
+        self.assertFalse(stage.exists())
+        self.assertTrue(out.is_dir())
 
     def test_failed_icon_stops_before_build_and_copies(self):
         self.failed_tool = 'sips'
@@ -871,14 +896,14 @@ class PackReuse(unittest.TestCase):
         library.renamex_np.assert_called()
         self.assertNotEqual((Path(self.args.out) / 'Contents/Info.plist').read_bytes(), before)
         self.assertTrue(self.key.exists())
-        self.assertFalse(Path(self.args.out + '.old').exists())   # nothing left of the old app beside the new one
+        self.assertFalse(pack_app.staging_path(Path(self.args.out), '.old').exists())   # nothing left of the old app beside the new one
         self.assertIn('reused (inputs unchanged)', self.pack())   # the key matches the app that is in place
 
     def test_fallback_restores_the_old_app_when_a_move_fails(self):
-        out, tmp = self.tmp / 'Game.app', self.tmp / 'Game.app.partial'
+        out = self.tmp / 'Game.app'; tmp = pack_app.staging_path(out); aside = pack_app.staging_path(out, '.old')
         for n, tree in ((out, 'old'), (tmp, 'new')): (n / 'Contents').mkdir(parents=True); (n / 'Contents/id').write_text(tree)
         real = Path.rename
-        for failing in (tmp, Path(f'{out}.old')):   # the new app cannot move in, then the old one cannot move to tmp's place
+        for failing in (tmp, aside):   # the new app cannot move in, then the old one cannot move to tmp's place
             with self.subTest(failing=failing.name):
                 def rename(path, target, failing=failing):
                     if path == failing and (failing == tmp or target == tmp): raise OSError(errno.EIO, 'fixture')
@@ -891,7 +916,7 @@ class PackReuse(unittest.TestCase):
         self.assertEqual((tmp / 'Contents/id').read_text(), 'old')
 
     def test_fallback_clears_an_old_app_a_killed_build_left_aside(self):
-        out, tmp, aside = self.tmp / 'Game.app', self.tmp / 'Game.app.partial', self.tmp / 'Game.app.old'
+        out = self.tmp / 'Game.app'; tmp = pack_app.staging_path(out); aside = pack_app.staging_path(out, '.old')
         for n, tree in ((out, 'old'), (tmp, 'new'), (aside, 'killed')): (n / 'Contents').mkdir(parents=True); (n / 'Contents/id').write_text(tree)
         pack_app.swap_by_moves(tmp, out)
         self.assertEqual((out / 'Contents/id').read_text(), 'new')
@@ -905,10 +930,11 @@ class PackReuse(unittest.TestCase):
         def fail_key(path, target):
             if str(target).endswith('.app.key'): raise OSError('fixture key write failed')
             return real_replace(path, target)
-        with mock.patch.object(Path, 'replace', fail_key):
+        with mock.patch.object(pack_app.Path, 'replace', fail_key):
             with self.assertRaisesRegex(OSError, 'fixture key write'): self.pack()
         self.assertFalse(self.key.exists())
         self.assertFalse(Path(str(self.key) + '.partial').exists())
+        self.assertFalse(pack_app.staging_path(Path(self.args.out)).exists())
         self.assertEqual((Path(self.args.out) / 'Contents/Info.plist').read_bytes(), before)
         self.assert_repacked()
 
@@ -1016,7 +1042,7 @@ class App(unittest.TestCase):
 
     def test_layout(self):
         c = self.app / 'Contents'
-        self.assertFalse(self.app.with_name(self.app.name + '.partial').exists())
+        self.assertFalse(pack_app.staging_path(self.app).exists())
         self.assertEqual(sorted(p.name for p in (c / 'MacOS').iterdir()), ['dmhost', 'nxnative'])
         self.assertEqual(sorted(p.name for p in (c / 'Resources/dm').iterdir()),
                          ['c1_full.tsv', 'env.txt', 'font', 'launcher.json', 'main.changed.tsv', 'main.cuts.tsv', 'main.fixups.tsv', 'main.gates.tsv', 'main.obs.tsv', 'main.patched.bin', 'pso_manifest.tsv', 'pso_pairs.tsv',

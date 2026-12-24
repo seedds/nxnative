@@ -8,7 +8,7 @@ The same keys as Sword's profile, for the same reasons ([Sword, What it needs](.
 
 ## Frame rate
 
-[Shield's profile](patches.py) opts in to [the structurally matched 60 Hz scheduler and cutscene patch it shares with Sword](../0100ABF008968000/README.md#frame-rate) (`fps_target 60`, switchable to 30 fps in the launcher via `DM_FPS_TARGET`). At 60 fps it selects the native 60 Hz periods for presentation and updates, steps the `.bseq` sequence clock by one 60 Hz tick per update instead of two, and samples material float tracks on whole 30 Hz frames; at 30 fps every site runs its original 30 Hz instruction. Shield 1.0.0 and 1.3.2 both match all five sites and the relocated period table offline.
+[Shield's profile](patches.py) opts in to [the structurally matched 60 Hz scheduler, cutscene, battle, text and input timing rules it shares with Sword](../0100ABF008968000/README.md#frame-rate) (`fps_target 60`, switchable to 30 fps in the launcher via `DM_FPS_TARGET`). At 60 fps it selects the native 60 Hz periods for presentation and updates, steps the `.bseq` cutscene and battle sequence clocks by one 60 Hz tick per update, samples material float tracks on whole 30 Hz frames, activates the game's built-in 60 fps text-speed tables and wait timer, doubles auto-wait and held-input repeat counts, interpolates all 22 `Task` curve evaluators at clamped half-ticks on alternating 0/1 battle task steps, and paces the 5 `w1`-ignoring frame-counted battle tasks to 30 Hz after their initial spawn tick; at 30 fps every site restores stock Switch timing. Shield 1.0.0 and 1.3.2 both match all 31 `fps_60` cuts and 11 battle stub sites structurally offline.
 
 ## Files and shaders
 

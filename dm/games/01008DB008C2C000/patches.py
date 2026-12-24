@@ -1,5 +1,11 @@
-"""Select the native 60 Hz scheduler period in Pokémon Shield."""
-from engine_patches import sword_shield_scheduler, sword_shield_scheduler_binding
+"""Select native 60 Hz scheduler, battle, text and input timing in Pokémon Shield."""
+from engine_patches import (
+    sword_shield_battle_timing,
+    sword_shield_scheduler,
+    sword_shield_timing_binding,
+    sword_shield_ui_and_curves,
+)
 
-MATCH_CUTS = {'main': [sword_shield_scheduler]}
-BINDING = sword_shield_scheduler_binding
+MATCH_CUTS = {'main': [sword_shield_scheduler, sword_shield_ui_and_curves]}
+MATCH_STUBS = {'main': [sword_shield_battle_timing]}
+BINDING = sword_shield_timing_binding

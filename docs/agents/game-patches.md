@@ -56,7 +56,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 87 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 91 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -116,8 +116,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Pokémon Scarlet](#pokémon-scarlet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
-| [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
-| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
+| [Pokémon Shield](#pokémon-shield) | 0 | 0 | 11 | 2 | 0 | `game` ×3 | `structural` |
+| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 11 | 2 | 0 | `game` ×3 | `structural` |
 | [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
@@ -748,16 +748,24 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 [Pokémon Shield](../../dm/games/01008DB008C2C000/README.md), `01008DB008C2C000`, [patches.py](../../dm/games/01008DB008C2C000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code: Pokémon Sword and Shield 60 Hz scheduler and cutscenes. Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.
+- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match SetTextSpeed (verifying all 6 native 30/60 fps tables), SetAutoWait, input repeat and all 22 Task curve evaluators structurally with zero false positives across unrelated titles: Pokémon Sword and Shield 60 Hz text speed, input repeat and task curves. Sword and Shield hardcode the 30 fps flag in SetTextSpeed callers (despite shipping native 60 fps text tables and wait-timer mode), count auto-wait and input repeat in 30 Hz updates, and convert integer Task ticks to float curves.
+- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match the battle .bseq reader, battle update (all 3 UpdateTaskList sites), Task constructor and all 5 w1-ignoring frame-counted battle tasks structurally: Pokémon Sword and Shield 60 Hz battle sequence and task pacing. The battle .bseq reader calls tick twice per update, all three battle task lists pass a hardcoded step of 1, and 5 battle tasks ignore w1 and count calls directly; gating via TIMING_PAGE keeps 30 fps unchanged.
 
 - **anchored cut** (`structural`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler and cutscenes: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz text speed, input repeat and task curves: its image-anchored locator
+- **anchored stub** (`structural`, `main` of builds without STUBS): Pokémon Sword and Shield 60 Hz battle sequence and task pacing: the battle .bseq reader, battle update task lists and Task hierarchy, on the reviewed builds `+0x14`, `+0x7c`, `+0xd4`, `+0x1d4` in it (reader: `+0xb8`; task_ctor: `+0x20`; counted_0: `+0x0`; counted_1: `+0x0`; counted_2: `+0x0`; counted_3: `+0x0`; counted_4: `+0x0`)
 
 ### Pokémon Sword
 
 [Pokémon Sword](../../dm/games/0100ABF008968000/README.md), `0100ABF008968000`, [patches.py](../../dm/games/0100ABF008968000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code: Pokémon Sword and Shield 60 Hz scheduler and cutscenes. Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.
+- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match SetTextSpeed (verifying all 6 native 30/60 fps tables), SetAutoWait, input repeat and all 22 Task curve evaluators structurally with zero false positives across unrelated titles: Pokémon Sword and Shield 60 Hz text speed, input repeat and task curves. Sword and Shield hardcode the 30 fps flag in SetTextSpeed callers (despite shipping native 60 fps text tables and wait-timer mode), count auto-wait and input repeat in 30 Hz updates, and convert integer Task ticks to float curves.
+- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match the battle .bseq reader, battle update (all 3 UpdateTaskList sites), Task constructor and all 5 w1-ignoring frame-counted battle tasks structurally: Pokémon Sword and Shield 60 Hz battle sequence and task pacing. The battle .bseq reader calls tick twice per update, all three battle task lists pass a hardcoded step of 1, and 5 battle tasks ignore w1 and count calls directly; gating via TIMING_PAGE keeps 30 fps unchanged.
 
 - **anchored cut** (`structural`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler and cutscenes: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz text speed, input repeat and task curves: its image-anchored locator
+- **anchored stub** (`structural`, `main` of builds without STUBS): Pokémon Sword and Shield 60 Hz battle sequence and task pacing: the battle .bseq reader, battle update task lists and Task hierarchy, on the reviewed builds `+0x14`, `+0x7c`, `+0xd4`, `+0x1d4` in it (reader: `+0xb8`; task_ctor: `+0x20`; counted_0: `+0x0`; counted_1: `+0x0`; counted_2: `+0x0`; counted_3: `+0x0`; counted_4: `+0x0`)
 
 ### Pokémon Violet
 
@@ -1166,7 +1174,7 @@ Applied automatically across every game's `main` module ([engine_patches.py](../
 | id Tech immediate adaptive tick scale | `structural` | no | in-place stub | 1 | 1 | `in_place`, `no_fde` |
 | gsys ModelResource command pool request rounded to backing pool size | `structural` | no | trampoline stub | 3 | 1 | `no_fde`, `trampoline` |
 | KTGL compressed stream parallel inflate batching | `structural` | no | trampoline stub | 1 | 1 | `no_fde`, `trampoline` |
-| HAL Basil BaseSystem initialization precedes Info setup | `structural` | no | in-place stub | 5 | 1 | `in_place`, `no_fde` |
+| HAL Basil BaseSystem initialization precedes Info setup | `structural` | no | trampoline stub | 5 | 1 | `no_fde`, `trampoline` |
 | Unity renderer cleanup after culling | `structural` | no | trampoline stub | 7 | 1 | `no_fde`, `trampoline` |
 | Anvil indirect culling count barrier | `structural` | no | trampoline stub | 3 | 1 | `no_fde`, `trampoline` |
 | REDengine 3 luminance histogram clear barrier | `structural` | no | in-place stub, trampoline stub | 2 | 2 | `in_place`, `no_fde`, `trampoline` |

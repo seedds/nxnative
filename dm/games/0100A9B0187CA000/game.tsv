@@ -1,0 +1,33 @@
+# ANONYMOUS;CODE 1.2.0 (Switch v131072). M2 ADV engine (advengine / m2lib / E-mote), Nintendo SDK 13.3.2, NintendoSDK_movie, NVN.
+
+# ---- Identity ----
+title_id	0100A9B0187CA000
+program_id	0100A9B0187CA000
+
+# ---- App ----
+name	ANONYMOUS;CODE
+ipa	AnonymousCode.ipa
+app_category	public.app-category.adventure-games
+
+# ---- Versions ----
+build	v131072	1.2.0	main=6bdaa9c9d94171f77951f23d823cad1a	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie (movie::Extractor runs in it; the host replaces movie::Decoder).
+modules	main subsdk0 sdk
+romfs_marker	image_body.bin
+zip_store	.bin:.mp4:.png:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false and the game uses SetHeapSize (3.05 GB) in the 4 GB layout.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/movie/=movie
+shader_note	ANONYMOUS;CODE shaders

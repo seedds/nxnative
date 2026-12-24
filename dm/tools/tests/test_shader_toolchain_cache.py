@@ -878,6 +878,67 @@ class MetalPrefill(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.root.glob('a.metallib*')), [])
         self.assertFalse(b.exists()); self.assertEqual(self.cache.stats['mac', 'compiled'], 0)
 
+    def _damaged_older_split_cache(self, name, corrupt_index, compile_fn):
+        msl = self.root / f'{name}.metal'; msl.write_bytes(b'UNIT')
+        old_db = self.root / f'cas-{name}-old.db'
+        old_store = shader_cache.Store(old_db)
+        with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
+            seed = dmsh_mtlcache.Cache(old_store, {'mac': ('macosx', 'flags', lambda m, air, lib: Path(lib).write_bytes(b'TESTED ' + Path(m).read_bytes()))}, str(self.root))
+        p0 = seed.path('mac', b'UNIT')
+        p1 = f'{p0[:-len(".metallib")]}_x.metallib'
+        old_store.put(p0, b'TESTED')
+        old_store.put(p1, b' UNIT')
+        corrupt_name = (p0, p1)[corrupt_index]
+        old_store.db.execute('UPDATE blob SET codec=?, payload=? WHERE id=(SELECT blob FROM entry WHERE name=?)', (shader_cache.ZSTD, b'not-valid-zstd', corrupt_name))
+        old_store.db.commit()
+        old_store.close()
+        cur_store = shader_cache.Store(self.root / f'cas-{name}-cur.db', older=[old_db], say=lambda *_a, **_kw: None)
+        self.addCleanup(cur_store.close)
+        with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
+            cache = dmsh_mtlcache.Cache(cur_store, {'mac': ('macosx', 'flags', compile_fn)}, str(self.root))
+        return cache, msl, (p0, p1)
+
+    def test_compile_split_damaged_older_generation_recompiles_and_replaces_stale(self):
+        split = lambda lib: (lib[:6], lib[6:])
+        compile_ok = lambda m, air, lib: Path(lib).write_bytes(b'TESTED ' + Path(m).read_bytes())
+        for corrupt_index, stale in ((0, False), (1, False), (1, True)):
+            with self.subTest(corrupt_index=corrupt_index, stale=stale):
+                tag = f'dmg-{corrupt_index}-{int(stale)}'
+                cache, msl, (p0, _p1) = self._damaged_older_split_cache(tag, corrupt_index, compile_ok)
+                a, b = self.root / f'{tag}-a.metallib', self.root / f'{tag}-b.metallib'
+                if stale:
+                    a.write_bytes(b'STALE A'); b.write_bytes(b'STALE B')
+                got_keys = []
+                orig_get = cache.store.get
+                def spy_get(key, _orig=orig_get, _seen=got_keys):
+                    _seen.append(key)
+                    return _orig(key)
+                with mock.patch.object(cache.store, 'get', side_effect=spy_get):
+                    cache.compile_split('mac', str(msl), [str(a), str(b)], split)
+                self.assertEqual((a.read_bytes(), b.read_bytes()), (b'TESTED', b' UNIT'))
+                self.assertEqual(cache.stats['mac', 'compiled'], 1)
+                self.assertEqual(cache.stats['mac', 'reused'], 0)
+                if corrupt_index == 0:
+                    self.assertEqual(got_keys, [p0])   # stops on first miss without fetching later pieces
+                a.unlink(); b.unlink()
+                cache.compile_split('mac', str(msl), [str(a), str(b)], lambda lib: self.fail('should reuse repaired cache'))
+                self.assertEqual((a.read_bytes(), b.read_bytes()), (b'TESTED', b' UNIT'))
+                self.assertEqual(cache.stats['mac', 'reused'], 1)
+
+    def test_compile_split_damaged_older_generation_failed_fallback_preserves_destinations(self):
+        def fail_compile(m, air, lib):
+            Path(lib).write_bytes(b'PARTIAL')
+            raise subprocess.CalledProcessError(1, ['metal'])
+        cache, msl, _ = self._damaged_older_split_cache('fail-fallback', 1, fail_compile)
+        a, b = self.root / 'ff-a.metallib', self.root / 'ff-b.metallib'
+        a.write_bytes(b'EXISTING A'); b.write_bytes(b'EXISTING B')
+        with self.assertRaises(subprocess.CalledProcessError):
+            cache.compile_split('mac', str(msl), [str(a), str(b)], lambda lib: (lib[:6], lib[6:]))
+        self.assertEqual((a.read_bytes(), b.read_bytes()), (b'EXISTING A', b'EXISTING B'))
+        self.assertEqual(sorted(p.name for p in self.root.glob('ff-a.metallib.tmp-*')), [])
+        self.assertEqual(cache.stats['mac', 'compiled'], 0)
+        self.assertEqual(cache.stats['mac', 'reused'], 0)
+
 
 class BuildProgress(unittest.TestCase):
     """dmsh_build.py's DMSH_PROGRESS reporting through ShaderWatch: throttling, final flush, mesh pairs, single/dual library images, and table steps."""

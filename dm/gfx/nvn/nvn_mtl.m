@@ -16345,6 +16345,17 @@ static void treg_pkg_rgen_latch(treg_t *rp, const void *sp0, uint64_t rg0) {
 static inline __attribute__((always_inline)) int treg_view_fresh(const treg_t *r) {
     return !r->view_pkg || (r->view_span ? r->view_rgen == nvn_dirty_span_gen(r->view_span) : r->view_dirty == nvn_dirty_now());
 }
+// Sync g_ser_synced past serial notes emitted by tex_by_id_ref's own resolution/upgrade (so the next treg_ep()
+// does not immediately wipe rp->view_ser back to 0, while still clearing any other ID sharing the serial).
+// If another thread bumped g_ser_gen concurrently (self1 == self0 or g_ser_synced advanced by more than our own
+// notes), return 0 so the next lookup takes the slow path; skip treg_ep() while a retired rp still holds rp->view.
+static uint64_t treg_view_ser_latch(const treg_t *rp, uint64_t sg, uint64_t g0, uint64_t self0) {
+    if (atomic_load_explicit(&g_ser_gen, memory_order_acquire) == g0) return sg;
+    uint64_t self1 = own_self_notes();
+    if (self1 == self0 || (rp->view && rp->retired)) return 0;
+    uint64_t ep = treg_ep();
+    return (g_ser_synced - g0 == self1 - self0) ? ep : 0;
+}
 // Caller holds g_rmu through the handoff. The registration owns every non-null result in rp->view.
 #define tex_by_id(tid) ((__bridge id<MTLTexture>)tex_by_id_ref(tid))
 static void *tex_by_id_ref(int tid) {
@@ -16360,6 +16371,7 @@ static void *tex_by_id_ref(int tid) {
     }
     const void *sp0 = rp->view_span;
     uint64_t sg = treg_ep(), dg = nvn_dirty_now(), rg0 = nvn_dirty_span_gen(sp0);   // Take the generations first and then look up: if a change happens in between, the next time must take the slow path
+    uint64_t g0 = g_ser_synced, self0 = own_self_notes();
     if (rp->view && rp->view_ser == sg && (!rp->view_pkg || (sp0 ? rp->view_rgen == rg0 : rp->view_dirty == dg))) return rp->view;
     // A packaged texture whose pages nobody wrote since its upload stamp is what tex_mtl_ would find clean (the same test): keep the view without the serial table lookup
     if (rp->view && rp->view_ser == sg && sp0 && !nvn_dirty_since_span(sp0, rp->t.mem, rp->t.L.size, rp->view_stamp)) { rp->view_dirty = dg; rp->view_rgen = rg0; return rp->view; }
@@ -16374,7 +16386,7 @@ static void *tex_by_id_ref(int tid) {
         // base is nil when the ID has no texture now (a gone texture not made again, a texture that could not be made): a cached base texture has no parent either, so nil == nil
         // used to keep the cached texture and mark it valid again, and the fast paths (tex_fast_rid) gave the pool tables its resource ID after the host had released it and dropped
         // its residency: GPU page faults in the shaders that sample it (docs/reference/rendering.md, "A texture ID with no texture kept its cached view")
-        if (base && (base == v || v.parentTexture == base)) { rp->view_ser = sg; rp->view_dirty = dg; treg_pkg_stamp(rp, base); treg_pkg_rgen_latch(rp, sp0, rg0); return rp->view; }
+        if (base && (base == v || v.parentTexture == base)) { rp->view_pkg = !rp->gone && tex_from_storage(&rp->t); rp->view_ser = treg_view_ser_latch(rp, sg, g0, self0); rp->view_dirty = dg; treg_pkg_stamp(rp, base); treg_pkg_rgen_latch(rp, sp0, rg0); return rp->view; }
         if (rp->view_tbuf_root) { own_treg_hold(rp->view_tbuf_root, -1); rp->view_tbuf_root = NULL; }
         defer_obj_unref(v); CFRelease(rp->view); rp->view = NULL; rp->view_fam = NULL; rp->view_span = NULL; rp->view_rid = rp->view_fam_wh = rp->view_rgen = 0; rp->view_pf = 0; rp->view_tt = 0; rp->view_nl = 0; v = nil;
     } else base = treg_tex(rp);
@@ -16410,10 +16422,8 @@ static void *tex_by_id_ref(int tid) {
             RED_ONCE(86, "Metal cannot create the raw-block view of a compressed texture (NVN format %#x → view %#x): treated as an empty slot", rp->t.d.format, r.v.format);
             return NULL;
         }
-        if (r.v.set_format && tex_need_pfv(base.pixelFormat, (MTLPixelFormat)pf) && !(base.usage & MTLTextureUsagePixelFormatView)) {
+        if (r.v.set_format && tex_need_pfv(base.pixelFormat, (MTLPixelFormat)pf) && !(base.usage & MTLTextureUsagePixelFormatView))
             base = tex_upgrade_pfv(&rp->t, base, (MTLPixelFormat)pf);
-            sg = treg_ep();
-        }
         // The view's levels count from the texture's level 0, which a sparse texture's host texture may start past (tex_level_shift): Resident Evil 4's streamed 512x512 and 1024x1024
         // textures, with only their two or three smallest levels mapped, are sampled through views of levels 1 + 0 and 2 + 0, which read past the host texture's one level and were left out
         NSUInteger lb = tex_level_shift(&rp->t, base), n = base.mipmapLevelCount + lb;
@@ -16453,6 +16463,7 @@ static void *tex_by_id_ref(int tid) {
             else vc_put_registered(base, rp->t.pool, &k, v, pkg);
         }
     }
+    uint64_t view_ser = treg_view_ser_latch(rp, sg, g0, self0);
     if (rp->retired) {
         if (!rp->in_transient) {
             if (g_ntreg_transient == g_treg_transient_cap) {
@@ -16472,7 +16483,7 @@ static void *tex_by_id_ref(int tid) {
         own_treg_hold(rp->view_tbuf_root, 1);
     }
     { uint64_t fwh = 0; NvImageHeap *fo = fam_owner(v, &fwh); rp->view_fam = (fo && fo->compressed) ? (__bridge void *)fo : NULL; rp->view_fam_wh = rp->view_fam ? fwh : 0; }
-    rp->view_ser = sg; rp->view_dirty = dg; treg_pkg_stamp(rp, base); treg_pkg_rgen_latch(rp, sp0, rg0);
+    rp->view_ser = view_ser; rp->view_dirty = dg; treg_pkg_stamp(rp, base); treg_pkg_rgen_latch(rp, sp0, rg0);
     if (!g_pool_walk) rp->evicted = 0;
     if (rp->stand) { treg_drop_stand(rp); g_stand_done++; }   // the tables take the ID again (own_note), or are updated by pool_seen_scan
     return rp->view;

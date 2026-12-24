@@ -21,13 +21,16 @@ _Atomic uint64_t g_prog_ser_gen = 1;
 static os_unfair_lock g_snote_lk = OS_UNFAIR_LOCK_INIT;
 typedef struct { uint64_t gen, serial; uint8_t flags; } ser_lnote;
 static ser_lnote g_ser_log[SER_LOG];
+static _Thread_local uint64_t t_own_notes;
+uint64_t own_self_notes(void) { return t_own_notes; }
 static void own_note_flags(uint64_t serial, uint8_t flags) {
     os_unfair_lock_lock(&g_snote_lk);
+    t_own_notes++;
     uint64_t g = atomic_fetch_add(&g_ser_gen, 1) + 1; g_ser_log[g % SER_LOG] = (ser_lnote){g, serial, flags};
     os_unfair_lock_unlock(&g_snote_lk);
 }
 void own_note(uint64_t serial) { own_note_flags(serial, 0); }
-void own_epoch(void) { atomic_fetch_add(&g_ser_gen, 1); }
+void own_epoch(void) { t_own_notes++; atomic_fetch_add(&g_ser_gen, 1); }
 int own_note_info_at(uint64_t gen, uint64_t *serial, uint8_t *flags) {
     os_unfair_lock_lock(&g_snote_lk); const ser_lnote *sn = &g_ser_log[gen % SER_LOG]; int known = sn->gen == gen;
     if (known) { *serial = sn->serial; if (flags) *flags = sn->flags; }

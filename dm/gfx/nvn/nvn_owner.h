@@ -175,6 +175,7 @@ extern _Atomic uint64_t g_ser_gen;
 extern _Atomic uint64_t g_prog_ser_gen;
 void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1
 void own_epoch(void);                                            // a change no one serial names (an upload lost); +1
+uint64_t own_self_notes(void);                                   // how many g_ser_gen bumps (own_note / own_epoch) the calling thread has emitted
 int own_note_at(uint64_t gen, uint64_t *serial);                 // the serial noted at generation gen (0 for a change that touches no one serial's texture, a takeover): 1; 0 when that
                                                                  // change made no note (own_epoch) or the log has been overwritten since: the reader rebuilds whole
 int own_note_info_at(uint64_t gen, uint64_t *serial, uint8_t *flags);   // own_note_at plus note flags (OWN_NOTE_GHOST_EVICT when ghost_trim evicted an idle ghost entry)

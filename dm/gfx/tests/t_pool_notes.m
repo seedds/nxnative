@@ -22,6 +22,8 @@ static int checks, failed;
 enum { LEN = 1 << 20, IDS = 10 };
 static uint64_t alias_taken(void) { os_unfair_lock_lock(&g_smu); uint64_t n = own_alias_stats_locked().taken; os_unfair_lock_unlock(&g_smu); return n; }   // shared textures a takeover evicted, in total
 static uint8_t *pages(void) { uint8_t *m = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (m == MAP_FAILED) abort(); return m; }
+static void *other_thread_note_fn(void *arg) { own_note(*(const uint64_t *)arg); return NULL; }
+static void note_from_other_thread(uint64_t serial) { pthread_t th; pthread_create(&th, NULL, other_thread_note_fn, &serial); pthread_join(th, NULL); }
 // The 2D float texture table at base 0, as a draw that reads it would ask for it
 static id<MTLBuffer> table_current(void) {
     __unsafe_unretained id<MTLBuffer> b = nil;
@@ -711,6 +713,57 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&tc_rt); h_nvnTextureFinalize(&tc_seen);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool);
         munmap(cm, LEN);
+    }
+
+    // tex_by_id_ref syncs g_ser_synced past its own publication notes (keeping view_ser valid across the next
+    // treg_ep() while invalidating any other ID sharing the serial), and refuses to latch if another thread
+    // concurrently bumped g_ser_gen.
+    {
+        pool_t spool = {0};
+        pool_builder_t spb = {.mem = me, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&spool, (const NVNmemoryPoolBuilder *)&spb), "self-note pool initialized");
+        NVNtexture tself = {0};
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&tb, 8); h_nvnTextureBuilderSetHeight(&tb, 8);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&spool, 0x40000);
+        CHECK(h_nvnTextureInitialize(&tself, &tb), "self-note test texture initialized");
+        const tex_t *ts = (const tex_t *)&tself;
+        mtl_reg_tex(14, ts, NULL);
+        mtl_reg_tex(15, ts, NULL);
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        void *v14 = tex_fast(14);
+        uint64_t ep1 = treg_ep();
+        int keep14 = v14 != NULL && g_treg[14].view_ser == ep1;
+        void *v15 = tex_fast(15);
+        int keep15 = v15 != NULL && g_treg[15].view_ser == ep1;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(keep14 && keep15, "first tex_by_id_ref publication leaves view_ser latched past treg_ep()");
+        // Register a PFV-requiring view on ID 14 (R32UI over RGBA8) so ID 14 upgrades the shared texture:
+        // ID 14 must latch to the new epoch while sibling ID 15 is invalidated.
+        NVNtextureView tv_pfv = {0};
+        h_nvnTextureViewSetDefaults(&tv_pfv);
+        h_nvnTextureViewSetFormat(&tv_pfv, NVN_FORMAT_R32UI);
+        mtl_reg_tex(14, ts, (const view_t *)&tv_pfv);
+        os_unfair_lock_lock(&g_rmu);
+        void *v14_pfv = tex_fast(14);
+        uint64_t ep2 = treg_ep();
+        int pfv14 = v14_pfv != NULL && g_treg[14].view_ser == ep2;
+        int inv15 = g_treg[15].view_ser != ep2;
+        // Concurrent note from another thread: treg_view_ser_latch must return 0 instead of swallowing it.
+        uint64_t g0 = g_ser_synced, self0 = own_self_notes();
+        own_note(ts->serial);
+        note_from_other_thread(ts->serial);
+        uint64_t latch_race = treg_view_ser_latch(&g_treg[14], ep2, g0, self0);
+        (void)treg_ep();
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(pfv14 && inv15, "upgrade via ID 14 latches ID 14 and invalidates sibling ID 15");
+        CHECK(latch_race == 0, "treg_view_ser_latch refuses to latch when another thread bumped g_ser_gen");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "self-note test submission completed");
+        mtl_reg_tex(14, NULL, NULL); mtl_reg_tex(15, NULL, NULL);
+        h_nvnTextureFinalize(&tself);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&spool);
     }
 
     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);

@@ -56,7 +56,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 48 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 85 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 87 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -116,8 +116,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Pokémon Scarlet](#pokémon-scarlet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
-| [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
-| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
+| [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
+| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
@@ -747,17 +747,17 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Pokémon Shield](../../dm/games/01008DB008C2C000/README.md), `01008DB008C2C000`, [patches.py](../../dm/games/01008DB008C2C000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine: Pokémon Sword and Shield 60 Hz scheduler. The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.
+- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code: Pokémon Sword and Shield 60 Hz scheduler and cutscenes. Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.
 
-- **function-matched** (`fingerprint`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
+- **anchored cut** (`structural`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler and cutscenes: its image-anchored locator
 
 ### Pokémon Sword
 
 [Pokémon Sword](../../dm/games/0100ABF008968000/README.md), `0100ABF008968000`, [patches.py](../../dm/games/0100ABF008968000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine: Pokémon Sword and Shield 60 Hz scheduler. The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.
+- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code: Pokémon Sword and Shield 60 Hz scheduler and cutscenes. Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.
 
-- **function-matched** (`fingerprint`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
+- **anchored cut** (`structural`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler and cutscenes: its image-anchored locator
 
 ### Pokémon Violet
 

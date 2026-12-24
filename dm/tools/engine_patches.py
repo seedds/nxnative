@@ -154,11 +154,15 @@ lets_go_frame_period_binding = [{
 }]
 
 
-def check_sword_shield_period_table(module, start):
+def _locate_sword_shield_scheduler(module):
+    """Locate Pokémon Sword/Shield's 60 Hz scheduler, .bseq sequence clock and material float evaluator structurally."""
     image = module.image
+    words = module.text
     pointers = got_values(image)
 
     def relocated_load(pc, register):
+        if pc + 8 > module.text_end:
+            return 0
         page_word, load_word = struct.unpack_from('<II', image, pc)
         page = adrp(page_word, pc)
         load = ldr64(load_word)
@@ -166,58 +170,224 @@ def check_sword_shield_period_table(module, start):
             return 0
         return pointers.get(page[1] + load[2], 0)
 
-    # The constructor installs the scheduler vtable at +0x118, and both app
-    # selectors dispatch through its second entry. Code fingerprints alone
-    # cannot check indirect callees or the relocated table they read.
-    vtable = relocated_load(start + 0x140, 9)
-    setter = pointers.get(vtable + 0x18, 0)
-    store = pointers.get(vtable + 0x20, 0)
-    # The setter indexes the table by w2 and dispatches to the store, which
-    # writes x2 into the slot selected by w1 (16-byte stride).
-    if (not module.text_end <= vtable <= len(image) - 0x28
-            or not 0 < setter <= module.text_end - 24
-            or not 0 < store <= module.text_end - 12
-            or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
-            or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
-        raise MatchError('the scheduler period setter or its store does not match')
-    table = relocated_load(setter, 8)
-    periods = struct.pack('<QQ', 16_666_667, 33_333_334)
-    if table < module.text_end or image[table:table + len(periods)] != periods:
-        raise MatchError('the first two scheduler periods are not 16,666,667 and 33,333,334 ns')
+    # 1. Scheduler constructor: initializes both period slots to 33,333,334 ns
+    # (0x01fca056), installs the scheduler pointer at [xB, #sched_off], and
+    # writes the scheduler vtable whose setter reads (16,666,667, 33,333,334) ns.
+    ctor_hits = []
+    for start, end in module.functions.items():
+        if end - start < 0x160:
+            continue
+        lo, hi = start // 4, end // 4
+        for idx in range(lo, hi - 16):
+            w0 = words[idx]
+            if (w0 & 0xffffffe0) != 0x52940ac0:  # movz wR, #0xa056
+                continue
+            r = w0 & 31
+            if r == 31 or words[idx + 1] != (0x72a03f80 | r):  # movk wR, #0x1fc, lsl #16
+                continue
+            # Find two consecutive `stp xzr, xR, [xB, #slot0]` / `#slot0+0x10`,
+            # followed by `add xR, xB, #(slot0-8)` and `str xR, [xB, #sched_off]`.
+            sched_off = None
+            vtable_scan = None
+            for j in range(idx + 2, min(idx + 20, hi - 4)):
+                wj = words[j]
+                if (wj & 0xffc07c1f) != (0xa900001f | (r << 10)):
+                    continue
+                b = (wj >> 5) & 31
+                imm7 = (wj >> 15) & 0x7f
+                if b == 31 or imm7 < 2 or words[j + 1] != (0xa900001f | ((imm7 + 2) << 15) | (r << 10) | (b << 5)):
+                    continue
+                slot0 = imm7 * 8
+                if words[j + 2] != (0x91000000 | ((slot0 - 8) << 10) | (b << 5) | r):
+                    continue
+                ws = words[j + 3]
+                if (ws & 0xffc003ff) != (0xf9000000 | (b << 5) | r):
+                    continue
+                sched_off = ((ws >> 10) & 0xfff) * 8
+                vtable_scan = j + 4
+                break
+            if sched_off is None or vtable_scan is None:
+                continue
+            vtable = 0
+            for k in range(vtable_scan, min(vtable_scan + 8, hi - 2)):
+                add_w = words[k + 2]
+                vreg = add_w & 31
+                if vreg < 31 and add_w == (0x91004000 | (vreg << 5) | vreg):  # add xV, xV, #0x10
+                    vt = relocated_load(k * 4, vreg)
+                    if vt:
+                        vtable = vt
+                        break
+            setter = pointers.get(vtable + 0x18, 0)
+            store = pointers.get(vtable + 0x20, 0)
+            if (not module.text_end <= vtable <= len(image) - 0x28
+                    or not 0 < setter <= module.text_end - 24
+                    or not 0 < store <= module.text_end - 12
+                    or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
+                    or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
+                continue
+            table = relocated_load(setter, 8)
+            periods = struct.pack('<QQ', 16_666_667, 33_333_334)
+            if table < module.text_end or image[table:table + len(periods)] != periods:
+                continue
+            orig = struct.pack('<II', w0, words[idx + 1]).hex()
+            patched = struct.pack('<II', 0x528a0560 | r, 0x72a01fc0 | r).hex()
+            ctor_hits.append((start, (idx * 4 - start, orig, patched,
+                                      'initialize both scheduler periods to 16,666,667 ns'), sched_off))
+            break
+    if len(ctor_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield scheduler constructor, found {len(ctor_hits)}')
+    ctor_fn, ctor_cut, sched_off = ctor_hits[0]
+
+    # 2. Both app period setters: 0x18-byte thunks in adjacent vtable slots
+    # reading [x0, #sched_off] and tail-calling vtable[1] (the period setter).
+    slots_by_target = {}
+    for slot, target in pointers.items():
+        if 0 < target < module.text_end:
+            slots_by_target.setdefault(target, []).append(slot)
+    ldr_sched = 0xf9400000 | ((sched_off // 8) << 10)
+    pres_hits, upd_hits = [], []
+    for start, end in module.functions.items():
+        if end - start != 0x18 or start not in slots_by_target:
+            continue
+        fws = words[start // 4:end // 4]
+        if fws[0] != ldr_sched or fws[1] != 0xf9400008 or fws[2] != 0xf9400503 or fws[5] != 0xd61f0060:
+            continue
+        pair = (fws[3], fws[4])
+        if set(pair) == {0x320003e2, 0x2a1f03e1}:  # mov w2, #1; mov w1, wzr (slot 0: presentation)
+            delta = 0xc if pair[0] == 0x320003e2 else 0x10
+            pres_hits.append((start, (delta, 'e2030032', '02008052', 'select the 60 Hz period for presentation')))
+        elif set(pair) == {0x320003e1, 0x320003e2}:  # mov w1, #1; mov w2, #1 (slot 1: updates)
+            delta = 0xc if pair[0] == 0x320003e2 else 0x10
+            upd_hits.append((start, (delta, 'e2030032', '02008052', 'select the 60 Hz period for updates')))
+    if len(pres_hits) != 1 or len(upd_hits) != 1:
+        raise MatchError(f'expected 1 presentation and 1 update period setter, found {len(pres_hits)} and {len(upd_hits)}')
+    pres_fn, pres_cut = pres_hits[0]
+    upd_fn, upd_cut = upd_hits[0]
+    if not any(abs(a - b) == 8 for a in slots_by_target[pres_fn] for b in slots_by_target[upd_fn]):
+        raise MatchError('presentation and update period setters are not adjacent vtable entries')
+
+    # 3. .bseq sequence clock: checks 5 pause slots against FNV-1a offset basis
+    # 0xcbf29ce484222645, resets a negative tick counter to 0, otherwise adds 2.
+    # Counter offset moved from +0x7a0 (1.0.0) to +0x7a4 (1.3.2).
+    clock_hits = []
+    for start, end in module.functions.items():
+        if not (0x58 <= end - start <= 0x80):
+            continue
+        fws = words[start // 4:end // 4]
+        hreg = None
+        for i in range(len(fws) - 3):
+            if (fws[i] & 0xffffffe0) == 0xd284c8a0:  # movz xH, #0x2645
+                h = fws[i] & 31
+                if (h < 31 and fws[i + 1] == (0xf2b08440 | h)
+                        and fws[i + 2] == (0xf2d39c80 | h)
+                        and fws[i + 3] == (0xf2f97e40 | h)):
+                    hreg = h
+                    break
+        if hreg is None:
+            continue
+        # Verify 5 consecutive 8-byte pause slot checks comparing against xH.
+        pause_offs = []
+        for i in range(len(fws) - 2):
+            wi = fws[i]
+            if (wi & 0xffc003e0) == 0xf9400000:  # ldr xR, [x0, #p]
+                pr = wi & 31
+                if pr < 31 and pr != hreg:
+                    # cmp xR, xH follows immediately (or after the 4-word FNV load on slot 0)
+                    for k in (i + 1, i + 5):
+                        if (k + 1 < len(fws)
+                                and fws[k] == (0xeb00001f | (hreg << 16) | (pr << 5))
+                                and (fws[k + 1] & 0xff00001f) == 0x54000001):  # b.ne
+                            pause_offs.append(((wi >> 10) & 0xfff) * 8)
+                            break
+        if len(pause_offs) != 5 or pause_offs != [pause_offs[0] + 8 * k for k in range(5)]:
+            continue
+        # Tail: ldr wC, [x0, #cnt]; tbnz wC, #31, reset; add wC, wC, #2; str wC, [x0, #cnt]; ret
+        for i in range(len(fws) - 6):
+            wl = fws[i]
+            if (wl & 0xffc003e0) != 0xb9400000:
+                continue
+            c = wl & 31
+            cnt_imm = (wl >> 10) & 0xfff
+            cnt_off = cnt_imm * 4
+            if c == 31 or cnt_off >= pause_offs[0]:
+                continue
+            wt = fws[i + 1]
+            if (wt & 0xfff8001f) != (0x37f80000 | c):  # tbnz wC, #31, reset
+                continue
+            reset_idx = i + 1 + _signed((wt >> 5) & 0x3fff, 14)
+            add_orig = 0x11000800 | (c << 5) | c
+            add_new = 0x11000400 | (c << 5) | c
+            if (fws[i + 2] == add_orig
+                    and fws[i + 3] == (0xb9000000 | (cnt_imm << 10) | c)
+                    and fws[i + 4] == 0xd65f03c0
+                    and 0 <= reset_idx < len(fws) - 1
+                    and fws[reset_idx] == (0xb900001f | (cnt_imm << 10))
+                    and fws[reset_idx + 1] == 0xd65f03c0):
+                clock_hits.append((start, ((i + 2) * 4, struct.pack('<I', add_orig).hex(),
+                                           struct.pack('<I', add_new).hex(),
+                                           'advance .bseq cutscenes by one 60 Hz tick per update at 60 fps')))
+                break
+    if len(clock_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield .bseq sequence clock, found {len(clock_hits)}')
+    clock_fn, clock_cut = clock_hits[0]
+
+    # 4. Material animation evaluator: computes frintz s9, s8 once, then selects
+    # fractional vs whole frame via fcsel s0, s8, s9, eq for float and vector tracks.
+    # At 60 fps, forcing whole-frame evaluation on float tracks keeps 30 Hz atlas
+    # flipbooks (TranslateV0/TranslateU0) from sampling between texture rows.
+    eval_hits = []
+    for start, end in module.functions.items():
+        if not (0x140 <= end - start <= 0x280):
+            continue
+        fws = words[start // 4:end // 4]
+        if 0x1e25c109 not in fws:  # frintz s9, s8
+            continue
+        if not any((w & 0xff007fff) == 0x6d0023e9 for w in fws[:8]):  # stp d9, d8, [sp, ...] (s9 callee-saved)
+            continue
+        frint_idx = fws.index(0x1e25c109)
+        fcsels = [
+            i for i in range(frint_idx + 1, len(fws))
+            if fws[i] == 0x1e290d00  # fcsel s0, s8, s9, eq
+            and 0x39414288 in fws[max(frint_idx, i - 4):i]  # ldrb w8, [x20, #0x50]
+            and 0x7100011f in fws[max(frint_idx, i - 4):i]  # cmp w8, #0
+        ]
+        if len(fcsels) != 2:
+            continue
+        flt_idx, vec_idx = fcsels
+        flt_tail = fws[flt_idx + 1:min(flt_idx + 25, len(fws))]
+        vec_tail = fws[vec_idx + 1:min(vec_idx + 25, len(fws))]
+        if (0xd63f0100 in flt_tail and 0xbd005680 in flt_tail        # blr x8; str s0, [x20, #0x54]
+                and 0xd63f0100 in vec_tail and 0x3d801a80 in vec_tail):  # blr x8; str q0, [x20, #0x60]
+            eval_hits.append((start, (flt_idx * 4, '000d291e', '2041201e',
+                                      'sample material float tracks on whole 30 Hz frames at 60 fps')))
+    if len(eval_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield material evaluator, found {len(eval_hits)}')
+    eval_fn, eval_cut = eval_hits[0]
+
+    return [
+        (ctor_fn, [ctor_cut]),
+        (pres_fn, [pres_cut]),
+        (upd_fn, [upd_cut]),
+        (clock_fn, [clock_cut]),
+        (eval_fn, [eval_cut]),
+    ]
 
 
-# Both profiles opt in. Initialize both periods before the app can select
-# them again, then select the existing 60 Hz entry for each slot when
-# DM_FPS_TARGET=60 (the profile default); 30 or 0 runs the original 30 Hz code.
+# Both profiles opt in. At DM_FPS_TARGET=60 (the profile default), select the
+# native 60 Hz scheduler periods, step the .bseq cutscene clock by 1 tick per
+# update instead of 2, and evaluate material float tracks on whole 30 Hz frames
+# so texture-atlas flipbooks do not sample between rows. At 30 or 0, every site
+# runs its original 30 Hz instruction unchanged.
 sword_shield_scheduler = {
-    'name': 'Pokémon Sword and Shield 60 Hz scheduler',
+    'name': 'Pokémon Sword and Shield 60 Hz scheduler and cutscenes',
     'fps_60': True,
-    'functions': [
-        {
-            'size': 0x3d8,
-            'fingerprints': ['bba2a1a33bbf5132b3399a5af36ff789bae05dc21b802bb57fb4320c06235460'],
-            'check': check_sword_shield_period_table,
-            'cuts': [(0x104, 'c90a9452893fa072', '69058a52c91fa072', 'initialize both scheduler periods to 16,666,667 ns')],
-        },
-        {
-            # Slot 0 determines the requested NVN present interval.
-            'size': 0x18,
-            'fingerprints': ['17049856cc31953040a4ccaa7b9b1748f10c1bc2ad398056b5e876c873b7a23d'],
-            'cuts': [(0xc, 'e2030032', '02008052', 'select the 60 Hz period for presentation')],
-        },
-        {
-            # Slot 1 supplies the update period in the existing 30 Hz animation units.
-            'size': 0x18,
-            'fingerprints': ['d7d4852003ea66eec39133cff3488bc94c596299dea9741185c9ad59d9b57515'],
-            'cuts': [(0x10, 'e2030032', '02008052', 'select the 60 Hz period for updates')],
-        },
-    ],
+    'locate': _locate_sword_shield_scheduler,
 }
 
 sword_shield_scheduler_binding = [{
     'what': sword_shield_scheduler['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'checked': 'Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine',
-    'why': 'The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.',
+    'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code',
+    'why': 'Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.',
 }]
 
 

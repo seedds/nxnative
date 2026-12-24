@@ -8,7 +8,7 @@ The same keys as Sword's profile, for the same reasons ([Sword, What it needs](.
 
 ## Frame rate
 
-[Shield's profile](patches.py) opts in to [the scheduler patch it shares with Sword](../0100ABF008968000/README.md#frame-rate) (`fps_target 60`, switchable to 30 fps in the launcher via `DM_FPS_TARGET`). At 60 fps it selects the native 60 Hz periods for presentation and updates together; at 30 fps it executes the original 30 Hz instructions. Shield 1.0.0 and 1.3.2 both match the constructor, the two app selectors and the period table.
+[Shield's profile](patches.py) opts in to [the structurally matched 60 Hz scheduler and cutscene patch it shares with Sword](../0100ABF008968000/README.md#frame-rate) (`fps_target 60`, switchable to 30 fps in the launcher via `DM_FPS_TARGET`). At 60 fps it selects the native 60 Hz periods for presentation and updates, steps the `.bseq` sequence clock by one 60 Hz tick per update instead of two, and samples material float tracks on whole 30 Hz frames; at 30 fps every site runs its original 30 Hz instruction. Shield 1.0.0 and 1.3.2 both match all five sites and the relocated period table offline.
 
 ## Files and shaders
 

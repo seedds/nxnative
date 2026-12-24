@@ -1281,6 +1281,150 @@ class Registry(unittest.TestCase):
         self.assertIn(0x52800048, words)   # mov w8,#2: the cap
         self.assertEqual(ctx.step_max, 2)
 
+    def test_sword_shield_scheduler_structural_locator(self):
+        # Sword and Shield share one structural fps_60 rule covering the scheduler constructor, both app period setters, the .bseq clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2)
+        # and the material float-track evaluator (whole-frame fmov s0, s9 at 60 fps). Every site must fail closed if its anchor or verification check breaks.
+        import struct
+        from engine_patches import sword_shield_scheduler
+        from nso_asm import ADRP, LDRX
+        from nso_match import resolve
+
+        for gid in ('0100ABF008968000', '01008DB008C2C000'):
+            mod = MODS[REPO / f'dm/games/{gid}/patches.py']
+            self.assertEqual(mod.MATCH_CUTS['main'], [sword_shield_scheduler])
+        self.assertTrue(sword_shield_scheduler['fps_60'])
+        self.assertTrue(callable(sword_shield_scheduler.get('locate')))
+
+        def make_img(*, cnt_off=0x7a4, bad_periods=False, bad_clock_step=False, bad_eval_save=False, split_vtable=False):
+            img = bytearray(0x6000)
+            te = 0x3000
+            struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'
+            # Relocated data in [0x3000..0x6000): GOT slots, scheduler vtable, period table, app vtable, ELF dynamic + RELA
+            vtable_va = 0x3200
+            table_va = 0x3280
+            app_vtable_va = 0x3300
+            got_vtable = 0x3100
+            got_table = 0x3108
+            setter_va = 0x200
+            store_va = 0x240
+            pres_va = 0x280
+            upd_va = 0x2a0
+            ctor_va = 0x300
+            clock_va = 0x600
+            eval_va = 0x700
+
+            # Period table
+            p0, p1 = (16_666_667, 33_333_334) if not bad_periods else (16_666_667, 16_666_667)
+            struct.pack_into('<QQ', img, table_va, p0, p1)
+
+            # Scheduler setter & store
+            setter_ws = [ADRP(8, setter_va, got_table), LDRX(8, 8, (got_table & 0xfff) // 8)]
+            img[setter_va:setter_va + 8] = struct.pack('<2I', *setter_ws)
+            img[setter_va + 8:setter_va + 24] = bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
+            img[store_va:store_va + 12] = bytes.fromhex('08d0218b 020900f9 c0035fd6')
+
+            # Presentation and update setters (0x18 bytes each)
+            img[pres_va:pres_va + 0x18] = struct.pack('<6I', 0xf940a000, 0xf9400008, 0xf9400503, 0x320003e2, 0x2a1f03e1, 0xd61f0060)
+            img[upd_va:upd_va + 0x18] = struct.pack('<6I', 0xf940a000, 0xf9400008, 0xf9400503, 0x320003e1, 0x320003e2, 0xd61f0060)
+
+            # Scheduler constructor (0x200 bytes)
+            ctor_ws = [0xd503201f] * (0x200 // 4)
+            ctor_ws[0x40] = 0x52940ac9   # movz w9, #0xa056
+            ctor_ws[0x41] = 0x72a03f89   # movk w9, #0x1fc, lsl #16
+            ctor_ws[0x44] = 0xa912267f   # stp xzr, x9, [x19, #0x120]
+            ctor_ws[0x45] = 0xa913267f   # stp xzr, x9, [x19, #0x130]
+            ctor_ws[0x46] = 0x91046269   # add x9, x19, #0x118
+            ctor_ws[0x47] = 0xf900a269   # str x9, [x19, #0x140]
+            ctor_ws[0x48] = ADRP(9, ctor_va + 0x48 * 4, got_vtable)
+            ctor_ws[0x49] = LDRX(9, 9, (got_vtable & 0xfff) // 8)
+            ctor_ws[0x4a] = 0x91004129   # add x9, x9, #0x10
+            ctor_ws[-1] = 0xd65f03c0
+            img[ctor_va:ctor_va + 0x200] = struct.pack(f'<{len(ctor_ws)}I', *ctor_ws)
+
+            # .bseq sequence clock (0x68 bytes)
+            cnt_imm = cnt_off // 4
+            clock_ws = [
+                0xf943d409, 0xd284c8a8, 0xf2b08448, 0xf2d39c88, 0xf2f97e48, 0xeb08013f, 0x54000221,
+                0xf943d809, 0xeb08013f, 0x540001c1,
+                0xf943dc09, 0xeb08013f, 0x54000161,
+                0xf943e009, 0xeb08013f, 0x54000101,
+                0xf943e409, 0xeb08013f, 0x540000a1,
+                0xb9400008 | (cnt_imm << 10),
+                0x37f80088,                                              # tbnz w8, #31, +0x10 (reset)
+                0x11000408 if bad_clock_step else 0x11000908,            # add w8, w8, #2 (or #1)
+                0xb9000008 | (cnt_imm << 10),
+                0xd65f03c0,
+                0xb900001f | (cnt_imm << 10),
+                0xd65f03c0,
+            ]
+            img[clock_va:clock_va + 0x68] = struct.pack(f'<{len(clock_ws)}I', *clock_ws)
+
+            # Material evaluator (0x1e4 bytes)
+            eval_ws = [0xd503201f] * (0x1e4 // 4)
+            eval_ws[0] = 0xd503201f if bad_eval_save else 0x6dbc23e9       # stp d9, d8, [sp, #-0x40]!
+            eval_ws[0x31] = 0x1e25c109                                   # frintz s9, s8
+            eval_ws[0x37] = 0x39414288                                   # ldrb w8, [x20, #0x50]
+            eval_ws[0x39] = 0x7100011f                                   # cmp w8, #0
+            eval_ws[0x3b] = 0x1e290d00                                   # fcsel s0, s8, s9, eq
+            eval_ws[0x4e] = 0xd63f0100                                   # blr x8
+            eval_ws[0x4f] = 0xbd005680                                   # str s0, [x20, #0x54]
+            eval_ws[0x58] = 0x39414288
+            eval_ws[0x5a] = 0x7100011f
+            eval_ws[0x5c] = 0x1e290d00
+            eval_ws[0x6f] = 0xd63f0100
+            eval_ws[0x70] = 0x3d801a80                                   # str q0, [x20, #0x60]
+            eval_ws[-1] = 0xd65f03c0
+            img[eval_va:eval_va + 0x1e4] = struct.pack(f'<{len(eval_ws)}I', *eval_ws)
+
+            # R_AARCH64_RELATIVE (1027) entries for GOT and vtables
+            relas = [
+                (got_vtable, vtable_va),
+                (got_table, table_va),
+                (vtable_va + 0x18, setter_va),
+                (vtable_va + 0x20, store_va),
+                (app_vtable_va, upd_va),
+                (app_vtable_va + (0x18 if split_vtable else 8), pres_va),
+            ]
+            rela_va = 0x3500
+            for i, (off, addend) in enumerate(relas):
+                struct.pack_into('<QQq', img, rela_va + i * 24, off, 1027, addend)
+            dyn_va = 0x3400
+            dyn_entries = [(7, rela_va), (8, len(relas) * 24), (9, 24), (0, 0)]
+            for i, (tag, val) in enumerate(dyn_entries):
+                struct.pack_into('<QQ', img, dyn_va + i * 16, tag, val)
+
+            # Minimal .eh_frame_hdr + CIE + FDEs for all 5 functions + setter/store
+            fns = [(setter_va, 0x20), (store_va, 0x10), (pres_va, 0x18), (upd_va, 0x18),
+                   (ctor_va, 0x200), (clock_va, 0x68), (eval_va, 0x1e4)]
+            eh_hdr, cie_va = 0x3800, 0x3900
+            img[eh_hdr:eh_hdr + 4] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, eh_hdr + 4, cie_va - (eh_hdr + 4), len(fns))
+            struct.pack_into('<II', img, cie_va, 16, 0)
+            img[cie_va + 8:cie_va + 17] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for i, (start, size) in enumerate(fns):
+                fde = cie_va + 0x40 + i * 0x20
+                struct.pack_into('<IIiI', img, fde, 16, (fde + 4) - cie_va, start - (fde + 8), size)
+                struct.pack_into('<ii', img, eh_hdr + 12 + i * 8, start - eh_hdr, fde - eh_hdr)
+            struct.pack_into('<iiiii', img, 0x24, dyn_va - 0x20, 0, 0, eh_hdr - 0x20, eh_hdr + 12 + len(fns) * 8 - 0x20)
+            return img, te
+
+        for cnt_off in (0x7a0, 0x7a4):
+            img, te = make_img(cnt_off=cnt_off)
+            fps_offs = set()
+            cuts = resolve(img, te, [sword_shield_scheduler], report=lambda *_: None, fps_60=fps_offs)
+            self.assertEqual(len(cuts), 5)
+            self.assertEqual(len(fps_offs), 5)
+            by_off = {off: (ob, nb) for off, ob, nb, _ in cuts}
+            self.assertEqual(by_off[0x400], ('c90a9452893fa072', '69058a52c91fa072'))
+            self.assertEqual(by_off[0x28c], ('e2030032', '02008052'))
+            self.assertEqual(by_off[0x2b0], ('e2030032', '02008052'))
+            self.assertEqual(by_off[0x654], ('08090011', '08050011'))
+            self.assertEqual(by_off[0x700 + 0x3b * 4], ('000d291e', '2041201e'))
+
+        for kwargs in ({'bad_periods': True}, {'bad_clock_step': True}, {'bad_eval_save': True}, {'split_vtable': True}):
+            img, te = make_img(**kwargs)
+            self.assertEqual(resolve(img, te, [sword_shield_scheduler], report=lambda *_: None), [])
+
     def test_ocarina_movie_player_takes_two_pictures_a_frame(self):
         # its movie player advances at most the pictures a frame its constructor sets (1 for the game's one caller), so a frame of two vsyncs left the picture behind the sound for
         # good. One cut of one word in the constructor: cinc wD, wOne, ge (1, or 2 for an argument of 2 or more) → mov wD, #2, into the register both stores take (the limit, and

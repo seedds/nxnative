@@ -788,8 +788,45 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
             continue;
         }
         if(k!=CTL_CHUNK) die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
-        const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v); op_hdr h;
+        size_t chunk_len = ctl_chunk_bytes(v);
+        const uint8_t *p0=ctl_addr(v),*p=p0,*pe=p+chunk_len; op_hdr h;
         nq_node *cur = (j->staged_last && j->staged_last->kind == NQ_COMMANDS && !j->staged_last->closed) ? j->staged_last : NULL;
+        int oc_try = oc_cache_on() && chunk_len > 0 && chunk_len <= 4096;
+        if (oc_try) {
+            uint32_t oc_tpl_id = 0;
+            if (oc_flat_lookup(p0, chunk_len, &oc_tpl_id)) {
+                const oc_tpl_t *t = oc_tpl_get(oc_tpl_id);
+                if (t) {
+                    if (!cur) cur = nq_append(j, NQ_COMMANDS);
+                    if (t->has_draw) { cur->cls_any |= 1u << nq_op_class(OP_DRAW_IDX); cur->worked = 1; cur->bar_tail = 0; }
+                    if (ubq && !j->waits && t->ubq_n) {
+                        const oc_ubq_t *us = (const oc_ubq_t *)(g_oc_arena + t->ubq_off);
+                        if (!cur->ubq) cur->ubq = mtl_ubq_begin();
+                        if (cur->ubq) for (uint32_t ui = 0; ui < t->ubq_n; ui++) mtl_ubq_take(cur->ubq, us[ui].addr, us[ui].size);
+                    }
+                    if ((track_w || sbq) && j->cs && t->css_n) {
+                        const p_bind_buf *cs = (const p_bind_buf *)(g_oc_arena + t->css_off);
+                        for (uint32_t ci = 0; ci < t->css_n; ci++) {
+                            j->cs->ssbo[cs[ci].index] = cs[ci];
+                            if (cs[ci].addr) j->cs->ssbo_bound |= (uint16_t)(1u << cs[ci].index);
+                            else j->cs->ssbo_bound &= (uint16_t)~(1u << cs[ci].index);
+                        }
+                    }
+                    uint8_t rec[16];
+                    op_hdr rh = { OP_BEGIN, 16 };
+                    oc_ref_t rf = { oc_tpl_id, OC_REF_MAGIC };
+                    memcpy(rec, &rh, 8); memcpy(rec + 8, &rf, 8);
+                    nq_bytes(cur, rec, 16);
+                    atomic_fetch_add_explicit(&g_oc_hits, 1, memory_order_relaxed);
+                    if (v & CTL_LAST) return;
+                    continue;
+                }
+            }
+            atomic_fetch_add_explicit(&g_oc_misses, 1, memory_order_relaxed);
+        }
+        nq_node *oc_start_cur = cur;
+        size_t oc_start_len = cur ? cur->length : 0;
+        int oc_had_special = 0;
         for(int have = nvn_piece_record(list,v,p,pe,&h); have; ) {
             if(nq_is_plain_op(h.op)) {
                 if(!cur) cur = nq_append(j, NQ_COMMANDS);
@@ -852,10 +889,18 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
                 } while(have && rec_compact(h.op));
                 cur->length = (size_t)(dst - base);
             } else {
+                oc_had_special = 1;
                 nq_record_one(j,p,h);
                 p += h.size;
                 cur = (j->staged_last && j->staged_last->kind == NQ_COMMANDS && !j->staged_last->closed) ? j->staged_last : NULL;
                 have = nvn_piece_record(list,v,p,pe,&h);
+            }
+        }
+        if (oc_try && !oc_had_special && cur) {
+            if (cur == oc_start_cur && cur->length > oc_start_len) {
+                oc_tpl_compile(p0, chunk_len, cur->bytes + oc_start_len, cur->length - oc_start_len);
+            } else if (!oc_start_cur && cur->length > 0) {
+                oc_tpl_compile(p0, chunk_len, cur->bytes, cur->length);
             }
         }
         if(v&CTL_LAST) return;

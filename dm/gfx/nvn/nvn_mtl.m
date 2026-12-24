@@ -34,6 +34,10 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_queue.h"
 #include <mach/mach.h>
 #include "nvn_obj.h"
+#ifndef OC_CACHE_IMPL
+#define OC_CACHE_MTL_WEAK
+#endif
+#include "nvn_oc_cache.h"
 #include "../tex/nvn_fmt_mtl.h"
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/nvn_deswizzle_gpu.h"
@@ -17894,10 +17898,14 @@ static void prog_resolve(void) {
     S.prog = np; PSO_DIRTY_PROG();
     static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("combined program taken again after a state restore: its ring slot had been reused (%u times so far)", n);
 }
+static uint64_t g_oc_vattr_gen = ~0ull, g_oc_vattr_hash = 0;
+static uint64_t g_oc_vstream_gen = ~0ull, g_oc_vstream_hash = 0;
+
 static inline void state_restore_caches(void) {
     args_dirty_all(); cbsize_dirty_all(); fbc_gen_bump();
     g_ed_dirty = ED_ALL_DYN;
     g_vattr_gen++; g_vstream_gen++;
+    g_oc_vattr_gen = ~0ull; g_oc_vstream_gen = ~0ull;
     g_vbuf_unaligned_mask = 0x10000u; g_vbuf_dirty = 0xffffu; g_vbuf_ubd_clean = 0;
     g_pso_st_sgen++; g_mpso_sgen++;
 }
@@ -28999,6 +29007,359 @@ static inline int ab_mtk_c0_ok(__unsafe_unretained NvShader *sh, int nvn_stage) 
     if (sh->mesh_kind == 2 && g_mtk_c0_cpu) return sh->ab_mtk_c0_gpu == g_mtk_c0_gpu && g_mtk_c0_gpu != 0;
     return !sh->ab_mtk_c0_gpu && memcmp(sh->ab_mtk_dim, g_mtk_dim, sizeof sh->ab_mtk_dim) == 0;
 }
+// --- CallCommands template Tier-2: per-template cached arg-buffer slice + dynamic UBO patching ---
+#define OC_T2_ARENA_SZ (24u * 1024u * 1024u)
+#define OC_T2_MAX_TEX  16
+#define OC_T2_MAX_SAMP 8
+#define OC_T2_MAX_SSBO 8
+#define OC_T2_MAX_ARG  1024u
+typedef struct {
+    void     *sh_ptr;
+    uint32_t  arg_len, ab_off;
+    uint64_t  reg_gen, ser_gen, pool_gen, vbuf_gen, psnap_gen, sbuf_epoch;
+    uint64_t  cbs_gen, cbs_epoch, sblen_sparse_gen;
+    uint32_t  binst, tex_base, samp_base, q2_sub_gen;
+    uint16_t  cb_mask;
+    uint8_t   n_tex, n_samp, n_ssbo, n_q2_tex, has_sblen, has_unsized_ssbo, valid, ineligible;
+    uint8_t   tex_slot[OC_T2_MAX_TEX];
+    int32_t   tex_tid[OC_T2_MAX_TEX];
+    uint64_t  tex_val[OC_T2_MAX_TEX];
+    void     *tex_view[OC_T2_MAX_TEX];
+    uint64_t  tex_ser[OC_T2_MAX_TEX];
+    uint8_t   samp_slot[OC_T2_MAX_SAMP];
+    uint64_t  samp_val[OC_T2_MAX_SAMP];
+    uint8_t   ssbo_reg[OC_T2_MAX_SSBO];
+    uint64_t  ssbo_addr[OC_T2_MAX_SSBO];
+    uint64_t  ssbo_size[OC_T2_MAX_SSBO];
+    uintptr_t q2_tex_keys[OC_T2_MAX_TEX];
+    uint64_t  ubo_addr[16];
+    uint64_t  ubo_size[16];
+    uint8_t   sblen_bytes[DMSH_SBLEN_BYTES];
+} oc_t2_stage_t;
+
+#define OC_T2_WAYS      4
+#define OC_T2_POOL_CAP  24576u
+typedef struct {
+    void     *sh_ptr;
+    uint16_t  snap_idx;   // 1-based into g_oc_t2_pool (0 = none)
+    uint8_t   ineligible;
+    uint8_t   _pad[5];
+} oc_t2_way_t;
+
+static oc_t2_way_t   (*g_oc_t2_ways)[2][OC_T2_WAYS] = NULL;
+static oc_t2_stage_t  *g_oc_t2_pool = NULL;
+static uint32_t        g_oc_t2_pool_next = 0;
+static uint8_t        *g_oc_t2_arena = NULL;
+static uint32_t        g_oc_t2_arena_next = 0;
+static int             g_oc_t2_inited = 0;
+static uint32_t        g_oc_cur_tpl_id = ~0u;
+
+static void oc_t2_ensure_init(void) {
+    if (__builtin_expect(g_oc_t2_inited != 0, 1)) return;
+    oc_t2_way_t (*ways)[2][OC_T2_WAYS] = calloc(OC_TPL_CAP, sizeof *ways);
+    oc_t2_stage_t *pool = calloc(OC_T2_POOL_CAP, sizeof *pool);
+    uint8_t *arena = calloc(OC_T2_ARENA_SZ, 1);
+    if (ways && pool && arena) {
+        g_oc_t2_ways = ways;
+        g_oc_t2_pool = pool;
+        g_oc_t2_arena = arena;
+        g_oc_t2_inited = 1;
+    } else {
+        free(ways); free(pool); free(arena);
+        g_oc_t2_inited = -1;
+    }
+}
+
+static inline oc_t2_way_t *oc_t2_find_way(uint32_t tpl_id, int st, void *sh_ptr) {
+    oc_t2_way_t *ways = g_oc_t2_ways[tpl_id][st];
+    for (int i = 0; i < OC_T2_WAYS; i++) {
+        if (ways[i].sh_ptr == sh_ptr) return &ways[i];
+    }
+    return NULL;
+}
+
+static inline oc_t2_way_t *oc_t2_alloc_way(uint32_t tpl_id, int st, void *sh_ptr) {
+    oc_t2_way_t *ways = g_oc_t2_ways[tpl_id][st];
+    for (int i = 0; i < OC_T2_WAYS; i++) {
+        if (ways[i].sh_ptr == sh_ptr || ways[i].sh_ptr == NULL) {
+            ways[i].sh_ptr = sh_ptr;
+            return &ways[i];
+        }
+    }
+    // Evict last way if all 4 full
+    ways[OC_T2_WAYS - 1].sh_ptr = sh_ptr;
+    ways[OC_T2_WAYS - 1].ineligible = 0;
+    return &ways[OC_T2_WAYS - 1];
+}
+
+static __attribute__((noinline)) int oc_t2_try_encode(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
+    if (__builtin_expect(g_oc_t2_inited <= 0, 0)) return 0;
+    oc_t2_way_t *w = oc_t2_find_way(g_oc_cur_tpl_id, nvn_stage, (__bridge void *)sh);
+    if (!w || w->ineligible || !w->snap_idx) return 0;
+    oc_t2_stage_t *sn = &g_oc_t2_pool[w->snap_idx - 1u];
+    if (!sn->valid || sn->sh_ptr != (__bridge void *)sh) return 0;
+    if (g_args_geo_only || (nvn_stage == 1 && g_fb_pool_seq == g_draw_seq) || g_res_check_on || sh->ab_hu_mask || !args_cbuf_only(sh)) return 0;
+    uint64_t pgen = pool_gen_cur();
+    if (sn->pool_gen != pgen) { atomic_fetch_add_explicit(&g_oc_t2_mgen, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_mg_pool, 1, memory_order_relaxed); return 0; }
+    if (sn->has_unsized_ssbo && sn->vbuf_gen != atomic_load_explicit(&g_vbuf_gen, memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&g_oc_t2_mgen, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_mg_vbuf, 1, memory_order_relaxed); return 0;
+    }
+    if ((sh->rf.pool || sh->rf.htab) && sn->psnap_gen != g_psnap_gen) {
+        atomic_fetch_add_explicit(&g_oc_t2_mgen, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_mg_psnap, 1, memory_order_relaxed); return 0;
+    }
+    if ((sn->sbuf_epoch && sn->sbuf_epoch != g_sbuf_epoch) ||
+        (sn->has_sblen && sn->sblen_sparse_gen != g_args_sparse_seen) ||
+        (sh->rf.drv_read[0] && sn->binst != g_draw_binst) ||
+        !ab_mtk_c0_ok(sh, nvn_stage) ||
+        sn->tex_base != S.tex_base || sn->samp_base != S.samp_base) {
+        atomic_fetch_add_explicit(&g_oc_t2_mgen, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_mg_oth, 1, memory_order_relaxed); return 0;
+    }
+    if (sn->n_tex || sn->n_samp) {
+        uint64_t rg = atomic_load_explicit(&g_reg_gen, memory_order_relaxed);
+        uint64_t sg = atomic_load_explicit(&g_ser_gen, memory_order_relaxed);
+        if (sn->reg_gen != rg || sn->ser_gen != sg) {
+            if (sn->n_samp && sn->reg_gen != rg) {
+                atomic_fetch_add_explicit(&g_oc_t2_mgen, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_mg_reg, 1, memory_order_relaxed); return 0;
+            }
+            for (uint8_t i = 0; i < sn->n_tex; i++) {
+                int tid = sn->tex_tid[i];
+                if (tid >= 0) {
+                    if (tid >= g_ntreg || !g_treg[tid].ok || g_treg[tid].view != sn->tex_view[i] || g_treg[tid].t.serial != sn->tex_ser[i]) {
+                        atomic_fetch_add_explicit(&g_oc_t2_mgen, 1, memory_order_relaxed);
+                        if (sn->reg_gen != rg) atomic_fetch_add_explicit(&g_oc_t2_mg_reg, 1, memory_order_relaxed);
+                        else atomic_fetch_add_explicit(&g_oc_t2_mg_ser, 1, memory_order_relaxed);
+                        return 0;
+                    }
+                }
+            }
+            sn->reg_gen = rg;
+            sn->ser_gen = sg;
+        }
+    }
+    for (uint8_t i = 0; i < sn->n_tex; i++) {
+        if (S.tex[nvn_stage][sn->tex_slot[i]] != sn->tex_val[i]) {
+            atomic_fetch_add_explicit(&g_oc_t2_mbind, 1, memory_order_relaxed);
+            return 0;
+        }
+    }
+    for (uint8_t i = 0; i < sn->n_samp; i++) {
+        if (S.samp[nvn_stage][sn->samp_slot[i]] != sn->samp_val[i]) {
+            atomic_fetch_add_explicit(&g_oc_t2_mbind, 1, memory_order_relaxed);
+            return 0;
+        }
+    }
+    for (uint8_t i = 0; i < sn->n_ssbo; i++) {
+        const p_bind_buf *u = &S.ssbo[nvn_stage][sn->ssbo_reg[i]];
+        if (u->addr != sn->ssbo_addr[i] || u->size != sn->ssbo_size[i]) {
+            atomic_fetch_add_explicit(&g_oc_t2_mbind, 1, memory_order_relaxed);
+            return 0;
+        }
+    }
+    int q2_on = q2_active_sub();
+    int q2_need = q2_on && sn->q2_sub_gen != g_q2_sub_gen;
+    if (q2_need) {
+        for (uint8_t i = 0; i < sn->n_q2_tex; i++) q2_haz_note_read_key(sn->q2_tex_keys[i]);
+        for (uint8_t i = 0; i < sn->n_ssbo; i++) {
+            if (sn->ssbo_addr[i] && sn->ssbo_size[i]) q2_haz_note_read_pages(sn->ssbo_addr[i], sn->ssbo_size[i]);
+        }
+        sn->q2_sub_gen = g_q2_sub_gen;
+    }
+    unsigned dirty_cb = 0;
+    int force_cb = (g_nubd > 0) || (g_ubq_cur_tab != NULL);
+    for (unsigned m = sn->cb_mask; m; m &= m - 1) {
+        int r = __builtin_ctz(m);
+        const p_bind_buf *u = &S.ubo[nvn_stage][r];
+        if (force_cb || u->addr != sn->ubo_addr[r] || u->size != sn->ubo_size[r]) {
+            dirty_cb |= 1u << r;
+        } else if (q2_need && u->addr && u->size) {
+            q2_haz_note_read_pages(u->addr, u->size);
+        }
+    }
+    int cbs_dirty = sh->ab_has_cbsize && (sn->cbs_gen != g_cbsize_gen[nvn_stage] || sn->cbs_epoch != g_arena_epoch);
+    __unsafe_unretained id<MTLBuffer> ab;
+    arena_at at = arena_take_u(sn->arg_len, &ab);
+    uint64_t *p = (uint64_t *)(void *)at.cpu;
+    memcpy(p, g_oc_t2_arena + sn->ab_off, sn->arg_len);
+    uint8_t *sblen_cpu = NULL;
+    if (sn->has_sblen) {
+        __unsafe_unretained id<MTLBuffer> sb;
+        arena_at sat = arena_take_u(DMSH_SBLEN_BYTES, &sb); (void)sb;
+        memcpy(sat.cpu, sn->sblen_bytes, DMSH_SBLEN_BYTES);
+        sblen_cpu = sat.cpu;
+        p[sh->ab_sblen_aid] = sat.gpu;
+        za_check(sat.gpu, "argument block address slot", sh->ab_sblen_aid);
+    }
+    if (dirty_cb || cbs_dirty || sh->ab_gmem_aid != 0xff) {
+        encode_args_patch_cb_slots(p, sh, nvn_stage, 0, dirty_cb, cbs_dirty, 1);
+    }
+    bind_args(en, nvn_stage, metal_vertex, ab, at.gpu, at.off, sh->rf.abi);
+    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = at.gpu; sh->ab_off = at.off;
+    sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen;
+    sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage];
+    sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
+    sh->ab_mtk_c0_gpu = (sh->rf.drv_read[0] && sh->mesh_kind == 2 && g_mtk_c0_cpu && dm_sdk_ounce()) ? g_mtk_c0_gpu : 0;
+    memcpy(sh->ab_mtk_dim, g_mtk_dim, sizeof sh->ab_mtk_dim);
+    sh->ab_sblen_cpu = sblen_cpu; sh->ab_sblen_epoch = sblen_cpu ? g_arena_epoch : 0;
+    sh->ab_sbuf_epoch = sn->sbuf_epoch;
+    sh->ab_sbuf_gen = g_args_sparse_seen;
+    sh->ab_hu_dgen = g_hu_gen;
+    sh->ab_hu_pgen = pgen;
+    g_args_wrote[nvn_stage] = g_args_seq;
+    atomic_fetch_add_explicit(&g_oc_t2_hits, 1, memory_order_relaxed);
+    return 1;
+}
+
+static __attribute__((noinline)) void oc_t2_capture(__unsafe_unretained NvShader *sh, int nvn_stage) {
+    if (__builtin_expect(g_oc_t2_inited <= 0, 0)) return;
+    void *sh_ptr = (__bridge void *)sh;
+    oc_t2_way_t *w = oc_t2_find_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr);
+    if (w && w->ineligible) return;
+    if (!sh->ab_cpu || g_args_geo_only || (nvn_stage == 1 && g_fb_pool_seq == g_draw_seq) || g_res_check_on || sh->rf.ngptr) {
+        atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_oth, 1, memory_order_relaxed);
+        return;
+    }
+    if (!args_cbuf_only(sh)) {
+        oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr);
+        nw->ineligible = 1;
+        atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_cbonly, 1, memory_order_relaxed);
+        return;
+    }
+    if (sh->ab_hu_mask) {
+        oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr);
+        nw->ineligible = 1;
+        atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_hu, 1, memory_order_relaxed);
+        return;
+    }
+    if (sh->rf.sblen && (!sh->ab_sblen_cpu || sh->ab_sblen_epoch != g_arena_epoch || sh->ab_sbuf_epoch)) {
+        atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_sblen, 1, memory_order_relaxed);
+        return;
+    }
+    if (!sh->ab_np) ab_ix_build(sh);
+    if (sh->ab_np == 0xff || sh->ab_cb_other) {
+        oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr);
+        nw->ineligible = 1;
+        atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_oth, 1, memory_order_relaxed);
+        return;
+    }
+    NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
+    if (!arg_len || arg_len > OC_T2_MAX_ARG) {
+        oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr);
+        nw->ineligible = 1;
+        atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_oth, 1, memory_order_relaxed);
+        return;
+    }
+    oc_t2_stage_t tmp; memset(&tmp, 0, sizeof tmp);
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        switch (b->kind) {
+            case NVN_RB_CBUF: case NVN_RB_CBSIZE: case NVN_RB_GMEM: case NVN_RB_SBLEN:
+            case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_DRV0: case NVN_RB_DRV2:
+            case NVN_RB_C1: case NVN_RB_TBIAS: case NVN_RB_SUPPORT:
+                break;
+            case NVN_RB_TEX:
+            case NVN_RB_SAMPT: {
+                if (b->reg >= NTEX) { oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr); nw->ineligible = 1; atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_kind, 1, memory_order_relaxed); return; }
+                int dup = 0;
+                for (uint8_t k = 0; k < tmp.n_tex; k++) if (tmp.tex_slot[k] == (uint8_t)b->reg) { dup = 1; break; }
+                if (!dup) {
+                    if (tmp.n_tex >= OC_T2_MAX_TEX) { oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr); nw->ineligible = 1; atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_kind, 1, memory_order_relaxed); return; }
+                    uint64_t hv = S.tex[nvn_stage][b->reg];
+                    int tid = bound_tex_id(bound_handle(hv));
+                    tmp.tex_slot[tmp.n_tex] = (uint8_t)b->reg;
+                    tmp.tex_tid[tmp.n_tex] = tid;
+                    tmp.tex_val[tmp.n_tex] = hv;
+                    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view) {
+                        tmp.tex_view[tmp.n_tex] = g_treg[tid].view;
+                        tmp.tex_ser[tmp.n_tex] = g_treg[tid].t.serial;
+                        id<MTLTexture> t = (__bridge id<MTLTexture>)g_treg[tid].view;
+                        if (tmp.n_q2_tex < OC_T2_MAX_TEX) tmp.q2_tex_keys[tmp.n_q2_tex++] = q2_haz_root(t);
+                    }
+                    tmp.n_tex++;
+                }
+                break;
+            }
+            case NVN_RB_SAMP: {
+                if (b->reg >= 128) { oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr); nw->ineligible = 1; atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_kind, 1, memory_order_relaxed); return; }
+                int dup = 0;
+                for (uint8_t k = 0; k < tmp.n_samp; k++) if (tmp.samp_slot[k] == (uint8_t)b->reg) { dup = 1; break; }
+                if (!dup) {
+                    if (tmp.n_samp >= OC_T2_MAX_SAMP) { oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr); nw->ineligible = 1; atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_kind, 1, memory_order_relaxed); return; }
+                    tmp.samp_slot[tmp.n_samp] = (uint8_t)b->reg;
+                    tmp.samp_val[tmp.n_samp] = S.samp[nvn_stage][b->reg];
+                    tmp.n_samp++;
+                }
+                break;
+            }
+            case NVN_RB_SBUFP: {
+                if (b->reg >= 16 || (b->rw && !(b->reg < 32 && (sh->sb_ro >> b->reg & 1)))) {
+                    oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr); nw->ineligible = 1;
+                    atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_kind, 1, memory_order_relaxed);
+                    return;
+                }
+                int dup = 0;
+                for (uint8_t k = 0; k < tmp.n_ssbo; k++) if (tmp.ssbo_reg[k] == (uint8_t)b->reg) { dup = 1; break; }
+                if (!dup) {
+                    if (tmp.n_ssbo >= OC_T2_MAX_SSBO) { oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr); nw->ineligible = 1; atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_kind, 1, memory_order_relaxed); return; }
+                    tmp.ssbo_reg[tmp.n_ssbo] = (uint8_t)b->reg;
+                    tmp.ssbo_addr[tmp.n_ssbo] = S.ssbo[nvn_stage][b->reg].addr;
+                    tmp.ssbo_size[tmp.n_ssbo] = S.ssbo[nvn_stage][b->reg].size;
+                    if (tmp.ssbo_addr[tmp.n_ssbo] && !tmp.ssbo_size[tmp.n_ssbo]) tmp.has_unsized_ssbo = 1;
+                    tmp.n_ssbo++;
+                }
+                break;
+            }
+            default: {
+                oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr); nw->ineligible = 1;
+                atomic_fetch_add_explicit(&g_oc_t2_munsup, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_oc_t2_u_kind, 1, memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    oc_t2_way_t *nw = w ? w : oc_t2_alloc_way(g_oc_cur_tpl_id, nvn_stage, sh_ptr);
+    if (!nw->snap_idx) {
+        if (g_oc_t2_pool_next >= OC_T2_POOL_CAP) return;
+        nw->snap_idx = (uint16_t)(++g_oc_t2_pool_next);
+    }
+    oc_t2_stage_t *sn = &g_oc_t2_pool[nw->snap_idx - 1u];
+    uint32_t ab_off = sn->valid && sn->arg_len >= (uint32_t)arg_len ? sn->ab_off : ~0u;
+    if (ab_off == ~0u) {
+        uint32_t need = ((uint32_t)arg_len + 7u) & ~7u;
+        if (g_oc_t2_arena_next + need > OC_T2_ARENA_SZ) return;
+        ab_off = g_oc_t2_arena_next;
+        g_oc_t2_arena_next += need;
+    }
+    memcpy(g_oc_t2_arena + ab_off, sh->ab_cpu, arg_len);
+    tmp.sh_ptr = (__bridge void *)sh;
+    tmp.arg_len = (uint32_t)arg_len;
+    tmp.ab_off = ab_off;
+    tmp.reg_gen = atomic_load_explicit(&g_reg_gen, memory_order_relaxed);
+    tmp.ser_gen = atomic_load_explicit(&g_ser_gen, memory_order_relaxed);
+    tmp.pool_gen = pool_gen_cur();
+    tmp.vbuf_gen = atomic_load_explicit(&g_vbuf_gen, memory_order_relaxed);
+    tmp.psnap_gen = g_psnap_gen;
+    tmp.sbuf_epoch = sh->ab_sbuf_epoch;
+    tmp.cbs_gen = g_cbsize_gen[nvn_stage];
+    tmp.cbs_epoch = g_arena_epoch;
+    tmp.has_sblen = sh->rf.sblen ? 1 : 0;
+    if (tmp.has_sblen) {
+        tmp.sblen_sparse_gen = g_args_sparse_seen;
+        memcpy(tmp.sblen_bytes, sh->ab_sblen_cpu, DMSH_SBLEN_BYTES);
+    }
+    tmp.binst = g_draw_binst;
+    tmp.tex_base = S.tex_base;
+    tmp.samp_base = S.samp_base;
+    tmp.q2_sub_gen = g_q2_sub_gen;
+    tmp.cb_mask = (uint16_t)sh->ab_cb_mask;
+    for (unsigned m = tmp.cb_mask; m; m &= m - 1) {
+        int r = __builtin_ctz(m);
+        tmp.ubo_addr[r] = S.ubo[nvn_stage][r].addr;
+        tmp.ubo_size[r] = S.ubo[nvn_stage][r].size;
+    }
+    tmp.valid = 1;
+    *sn = tmp;
+    atomic_fetch_add_explicit(&g_oc_t2_cap, 1, memory_order_relaxed);
+}
+
 static inline __attribute__((always_inline)) int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
     cbs_note(sh); za_shader((__bridge const void *)sh, sh->key[0] ? sh->key : sh->builtin ? sh->builtin : "?"); AP_B;
     int r;
@@ -29018,20 +29379,32 @@ static inline __attribute__((always_inline)) int encode_args(__unsafe_unretained
                 }
                 if (__builtin_expect(!g_args_geo_only && args_cbuf_only(sh), 1)) {
                     if (encode_args_patch_cb(en, sh, nvn_stage, metal_vertex)) { r = 1; goto out; }
+                    if (__builtin_expect(g_oc_cur_tpl_id != ~0u && (nvn_stage == 0 || nvn_stage == 1), 0)) {
+                        if (oc_t2_try_encode(en, sh, nvn_stage, metal_vertex)) { r = 1; goto out; }
+                    }
                     NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
                     r = encode_args_slow(en, sh, nvn_stage, metal_vertex, NULL, arg_len, en && (id)g_enc == en);
+                    if (__builtin_expect(r && g_oc_cur_tpl_id != ~0u && (nvn_stage == 0 || nvn_stage == 1), 0)) oc_t2_capture(sh, nvn_stage);
                     goto out;
                 }
             } else if (!g_args_geo_only && args_cbuf_only(sh) && args_pool_patchable(sh)) {
                 int pr = encode_args_patch_pool(en, sh, nvn_stage, metal_vertex, en && (id)g_enc == en);
                 if (pr != 0) { r = pr > 0 ? 1 : 0; goto out; }
+                if (__builtin_expect(g_oc_cur_tpl_id != ~0u && (nvn_stage == 0 || nvn_stage == 1), 0)) {
+                    if (oc_t2_try_encode(en, sh, nvn_stage, metal_vertex)) { r = 1; goto out; }
+                }
                 NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
                 r = encode_args_slow(en, sh, nvn_stage, metal_vertex, NULL, arg_len, en && (id)g_enc == en);
+                if (__builtin_expect(r && g_oc_cur_tpl_id != ~0u && (nvn_stage == 0 || nvn_stage == 1), 0)) oc_t2_capture(sh, nvn_stage);
                 goto out;
             }
         }
+        if (__builtin_expect(g_oc_cur_tpl_id != ~0u && (nvn_stage == 0 || nvn_stage == 1), 0)) {
+            if (oc_t2_try_encode(en, sh, nvn_stage, metal_vertex)) { r = 1; goto out; }
+        }
     }
     r = encode_args_full(en, sh, nvn_stage, metal_vertex, NULL);
+    if (__builtin_expect(r && g_oc_cur_tpl_id != ~0u && (nvn_stage == 0 || nvn_stage == 1), 0)) oc_t2_capture(sh, nvn_stage);
 out:
     AP_E(3);
     return r;
@@ -30146,6 +30519,30 @@ static void pso_predict_rest_(void) {
             continue;
         }
         if (hq.op == OP_CLEAR_COLOR || hq.op == OP_CLEAR_DS) continue;
+        if (hq.op == OP_BEGIN && hq.size == 16) {
+            oc_ref_t rf; memcpy(&rf, aq, sizeof rf);
+            if (rf.magic == OC_REF_MAGIC) {
+                const oc_tpl_t *t = oc_tpl_get(rf.tpl_id);
+                if (t) {
+                    const oc_op_t *ops = (const oc_op_t *)(g_oc_arena + t->ops_off);
+                    for (uint32_t oi = 0; oi < t->ops_n; oi++) {
+                        const oc_op_t *op = &ops[oi];
+                        switch (op->kind) {
+                            case OC_OP_VATTR: state_bind_vattr(g_oc_arena + op->u32a); break;
+                            case OC_OP_VSTREAM: state_bind_vstream(g_oc_arena + op->u32a); break;
+                            case OC_OP_STATE: state_bind_state(g_oc_arena + op->u32a); break;
+                            case OC_OP_VBUF1: state_vbuf_range(op->u8a, (NVNbufferRange){op->u64a, (uint64_t)op->u32a}); break;
+                            case OC_OP_RAW_STATE:
+                                if (op->u8a == OP_SCISSOR) state_scissor(g_oc_arena + op->u32a);
+                                else state_op(op->u8a, g_oc_arena + op->u32a);
+                                break;
+                            default: break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         state_op(hq.op, aq);
     }
     (void)df; (void)sf;
@@ -39049,7 +39446,8 @@ matched:
     for (int guard = 0; guard < 128; guard++) {
         if (!op_next(&op, NULL, &hq, &aq)) break;
         if (hq.op == OP_BIND_PROGRAM) { bst_apply_bind(bst, aq); continue; }
-        if (hq.op == OP_DRAW || hq.op == OP_DRAW_IDX || hq.op == OP_MULTI_DRAW) {
+        if (hq.op == OP_DRAW || hq.op == OP_DRAW_IDX || hq.op == OP_MULTI_DRAW ||
+            (hq.op == OP_BEGIN && oc_tpl_has_draw_ref(aq, hq.size))) {
             if (bst_splits_sub_rt(bst)) return 0;
             saw_draw = 1; break;
         }
@@ -39085,6 +39483,171 @@ static void b2b_flush(void) {
     g_b2b_n = 0; g_b2b_over = 0;
     g_b2b_notes_pend = 1;   // notify bindless pool tables outside g_rmu at the next command boundary in mtl_exec
 }
+static uint64_t g_oc_last_log_f = 0;
+
+static void oc_exec_tpl(const uint8_t *p, const void *a) {
+    oc_ref_t rf; memcpy(&rf, a, sizeof rf);
+    if (__builtin_expect(rf.magic != OC_REF_MAGIC, 0)) return;
+    const oc_tpl_t *t = oc_tpl_get(rf.tpl_id);
+    if (__builtin_expect(!t, 0)) return;
+    oc_t2_ensure_init();
+    atomic_fetch_add_explicit(&g_oc_execs, 1, memory_order_relaxed);
+    uint64_t curf = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (__builtin_expect(curf >= g_oc_last_log_f + 200, 0)) {
+        g_oc_last_log_f = curf;
+        uint64_t h = atomic_load_explicit(&g_oc_hits, memory_order_relaxed);
+        uint64_t m = atomic_load_explicit(&g_oc_misses, memory_order_relaxed);
+        uint64_t tot = h + m;
+        MLOG("[oc_cache] F%llu hits=%llu misses=%llu hit_rate=%.1f%% compiled=%llu execs=%llu vattr_skip=%llu vstream_skip=%llu | t2_hits=%llu t2_cap=%llu t2_mgen=%llu(reg=%llu,ser=%llu,pool=%llu,vbuf=%llu,psnap=%llu,oth=%llu) t2_mbind=%llu t2_munsup=%llu(cbo=%llu,hu=%llu,sbl=%llu,knd=%llu,oth=%llu)",
+             (unsigned long long)curf, (unsigned long long)h, (unsigned long long)m,
+             tot ? 100.0 * (double)h / (double)tot : 0.0,
+             (unsigned long long)atomic_load_explicit(&g_oc_compiled, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_execs, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_vattr_skip, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_vstream_skip, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_hits, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_cap, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_mgen, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_mg_reg, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_mg_ser, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_mg_pool, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_mg_vbuf, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_mg_psnap, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_mg_oth, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_mbind, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_munsup, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_u_cbonly, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_u_hu, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_u_sblen, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_u_kind, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_oc_t2_u_oth, memory_order_relaxed));
+    }
+    const oc_op_t *ops = (const oc_op_t *)(g_oc_arena + t->ops_off);
+    uint32_t n = t->ops_n;
+    uint32_t dirty_tex = 0;
+    int draw_seen = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const oc_op_t *op = &ops[i];
+        switch (op->kind) {
+            case OC_OP_UBO_SMALL: {
+                unsigned st = op->u8a, idx = op->u8b;
+                uint64_t addr = op->u64a, sz = (uint64_t)op->u32a;
+                S.ubo_set[st] |= (uint16_t)(1u << idx);
+                p_bind_buf *d = &S.ubo[st][idx];
+                if (d->addr != addr || d->size != sz || d->stage != (int32_t)st || d->index != (int32_t)idx) {
+                    if (d->size != sz || (d->addr != 0) != (addr != 0)) g_cbsize_gen[st]++;
+                    d->stage = (int32_t)st; d->index = (int32_t)idx; d->addr = addr; d->size = sz;
+                    args_dirty_ubo_reg((int)st, (int)idx);
+                    uint64_t esz = sz ? sz : 1ull;
+                    if (__builtin_expect(g_nubd > 0 && addr && (esz > UINT64_MAX - addr || (addr + esz > g_ubd_env_lo && addr < g_ubd_env_hi)), 0))
+                        g_args_ubd_ugen[st] = g_args_seq;
+                }
+                break;
+            }
+            case OC_OP_UBO: {
+                unsigned st = op->u8a, idx = op->u8b;
+                uint64_t addr = op->u64a, sz = op->u64b;
+                S.ubo_set[st] |= (uint16_t)(1u << idx);
+                p_bind_buf *d = &S.ubo[st][idx];
+                if (d->addr != addr || d->size != sz || d->stage != (int32_t)st || d->index != (int32_t)idx) {
+                    if (d->size != sz || (d->addr != 0) != (addr != 0)) g_cbsize_gen[st]++;
+                    d->stage = (int32_t)st; d->index = (int32_t)idx; d->addr = addr; d->size = sz;
+                    args_dirty_ubo_reg((int)st, (int)idx);
+                    uint64_t esz = sz ? sz : 1ull;
+                    if (__builtin_expect(g_nubd > 0 && addr && (esz > UINT64_MAX - addr || (addr + esz > g_ubd_env_lo && addr < g_ubd_env_hi)), 0))
+                        g_args_ubd_ugen[st] = g_args_seq;
+                }
+                break;
+            }
+            case OC_OP_SSBO: {
+                unsigned st = op->u8a, idx = op->u8b;
+                p_bind_buf *d = &S.ssbo[st][idx];
+                if (d->addr != op->u64a || d->size != op->u64b || d->stage != (int32_t)st || d->index != (int32_t)idx) {
+                    d->stage = (int32_t)st; d->index = (int32_t)idx; d->addr = op->u64a; d->size = op->u64b;
+                    args_dirty_ssbo_reg((int)st, (int)idx);
+                }
+                break;
+            }
+            case OC_OP_TEX1: {
+                unsigned st = op->u8a, slot = op->u8b;
+                if (S.tex[st][slot] != op->u64a) {
+                    S.tex[st][slot] = op->u64a;
+                    dirty_tex |= 1u << st;
+                }
+                break;
+            }
+            case OC_OP_VBUF1:
+                state_vbuf_range(op->u8a, (NVNbufferRange){op->u64a, (uint64_t)op->u32a});
+                break;
+            case OC_OP_VATTR: {
+                const p_bind_vattr *b = (const p_bind_vattr *)(g_oc_arena + op->u32a);
+                if (g_oc_vattr_gen == g_vattr_gen && g_oc_vattr_hash == op->u64a && S.nattr == b->n) {
+                    atomic_fetch_add_explicit(&g_oc_vattr_skip, 1, memory_order_relaxed);
+                } else {
+                    state_bind_vattr(b);
+                    g_oc_vattr_gen = g_vattr_gen; g_oc_vattr_hash = op->u64a;
+                }
+                break;
+            }
+            case OC_OP_VSTREAM: {
+                const p_bind_vstream *b = (const p_bind_vstream *)(g_oc_arena + op->u32a);
+                if (g_oc_vstream_gen == g_vstream_gen && g_oc_vstream_hash == op->u64a && S.nstream == b->n) {
+                    atomic_fetch_add_explicit(&g_oc_vstream_skip, 1, memory_order_relaxed);
+                } else {
+                    state_bind_vstream(b);
+                    g_oc_vstream_gen = g_vstream_gen; g_oc_vstream_hash = op->u64a;
+                }
+                break;
+            }
+            case OC_OP_STATE:
+                state_bind_state(g_oc_arena + op->u32a);
+                break;
+            case OC_OP_DRAW_IDX: {
+                while (dirty_tex) { int st = __builtin_ctz(dirty_tex); dirty_tex &= dirty_tex - 1; args_dirty(st); }
+                if (g_rc_skip) break;
+                if (g_fsm_ntaken && fsm_take(p)) break;
+                p_draw_idx tmp; g_exec_cur = p; g_exec_next = p + 16; cp_stamp cs = cp_begin();
+                const p_draw_idx *di = draw_idx_rec(g_oc_arena + op->u32a, (uint32_t)op->u64a, &tmp);
+                if (!draw_seen) g_oc_cur_tpl_id = rf.tpl_id;
+                draw_seen++;
+                if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
+                g_oc_cur_tpl_id = ~0u;
+                g_draw_copy_ib = g_enc ? di->ibuf : 0;
+                cp_end(5, cs); g_exec_next = NULL;
+                break;
+            }
+            case OC_OP_DRAW: {
+                while (dirty_tex) { int st = __builtin_ctz(dirty_tex); dirty_tex &= dirty_tex - 1; args_dirty(st); }
+                if (g_rc_skip) break;
+                if (g_fsm_ntaken && fsm_take(p)) break;
+                p_draw tmp; g_exec_cur = p; g_exec_next = p + 16; cp_stamp cs = cp_begin();
+                const p_draw *dw = draw_rec(g_oc_arena + op->u32a, (uint32_t)op->u64a, &tmp);
+                if (__builtin_expect(DM_IS_MESH_TASKS(dw->prim), 0)) mesh_tasks_draw(dw); else draw_(dw, NULL);
+                cp_end(5, cs); g_exec_next = NULL;
+                break;
+            }
+            case OC_OP_MULTI_DRAW: {
+                while (dirty_tex) { int st = __builtin_ctz(dirty_tex); dirty_tex &= dirty_tex - 1; args_dirty(st); }
+                if (__builtin_expect(g_nlc != 0, 0)) lc_land();
+                g_exec_cur = p; g_exec_next = p + 16;
+                if (!g_rc_skip) draw_multi((const p_multi_draw *)(g_oc_arena + op->u32a));
+                g_exec_next = NULL;
+                break;
+            }
+            case OC_OP_RAW_STATE: {
+                while (dirty_tex) { int st = __builtin_ctz(dirty_tex); dirty_tex &= dirty_tex - 1; args_dirty(st); }
+                if (op->u8a == OP_SCISSOR) state_scissor(g_oc_arena + op->u32a);
+                else {
+                    if (op->u8a == OP_DEPTH_BOUNDS) g_dbnd_ops++;
+                    state_op(op->u8a, g_oc_arena + op->u32a);
+                }
+                break;
+            }
+        }
+    }
+    while (dirty_tex) { int st = __builtin_ctz(dirty_tex); dirty_tex &= dirty_tex - 1; args_dirty(st); }
+}
+
 void mtl_exec(const uint8_t *p) {
     g_tess_nrun = 0;
     if (!g_state_inited) state_reset();
@@ -39117,7 +39680,7 @@ void mtl_exec(const uint8_t *p) {
         switch (h.op) {
             case OP_END: g_exec_cur = NULL;
                 return;   // An end-of-pass triggered outside a list (present / CPU readback etc.) must not scan expired command memory: a null start point means store everything
-            case OP_BEGIN: break;
+            case OP_BEGIN: if (__builtin_expect(h.size == 16, 0)) oc_exec_tpl(p, a); break;
             case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }
             case OP_CALL: { uint64_t t; memcpy(&t, a, 8);
                 if (g_ret_n < 16) g_ret[g_ret_n] = p + h.size; g_ret_n++;   // Return stack for lookahead: after a sub-list ends, continue looking at the caller

@@ -9,13 +9,13 @@ Update 1.0.3 (`v196608`, patch title `01001A5014220800`) over the base game, SDK
 | 4 GB layout: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `sys_resource 0x0` | [`game.tsv`](game.tsv) | the NPDM declares no system resource: no virtual address memory; `nninitStartup` sets a heap of 3.14 GB in the 3.25 GB heap region |
 | `pad_layout full` | `game.tsv` | a 3D game: right stick turns the camera, left stick moves; `main` does not import `GetTouchScreenState` |
 | `present_interval display`, `fps_target 60` | `game.tsv` | 3D cutscenes and the field request NVN present interval 2 while updating from elapsed time; display pacing runs cleanly at 60 fps (and supports 30 fps) |
-| Boot system-load banner deadlock cut | [`patches.py`](patches.py) (`MATCH_CUTS`, structural locator: `main+0x1329b0` on 1.0.3, `main+0x132620` on 1.0.0) | race in the game's boot scene when an existing `save:/SYSTEM_DATA` loads in under one 60 Hz frame on fast storage (below) |
+| Boot system-load banner deadlock cut | [shared engine patch](../../tools/engine_patches.py) (`MATCH_CUTS`, structural locator: `main+0x1329b0` on 1.0.3, `main+0x132620` on 1.0.0) | race in the game's boot scene when an existing `save:/SYSTEM_DATA` loads in under one 60 Hz frame on fast storage (below) |
 
 ### Boot system-load banner deadlock (resolved)
 
 - **Symptom:** boots cleanly on a fresh save (creating `save:/SYSTEM_DATA`), then hangs indefinitely on a black screen on subsequent boots (5 of 5 unpatched boots), with `m_pLoadingThread` spinning in its 1 ms `SleepThread` wait (`main+0xfadc8`) for the boot scene state `[x19, #0x30]` to advance past `2`.
 - **Cause:** in the boot scene (`main+0x1327b0..0x132ec0`), `SaveLoadNX_ExecuteSystemLoad` (`main+0x40b00`) runs on a worker thread, sets the in-flight status byte (`0x40200`) to `3`, reads the 1,088-byte `save:/SYSTEM_DATA`, sets the system-data-loaded flag (`GOT 0x1006598`), clears the busy flag, and resets the status byte to `-1`. On Switch eMMC the load spans multiple frames, so the main thread observes `0x40200() == 3` and opens the "Loading System Data" banner (`[x19, #0x40]->Open()` at `main+0x132e40`), which lets `main+0x1327e4` tick the 1.0 s minimum-display timer `[x19, #0x34]`. On fast Mac storage the load finishes in under one 60 Hz frame: the banner never opens (`0x2de90` stays `0`), its timer stays `0.0` forever, and `main+0x132994..0x1329b0` (`if (timer < 1.0 && system_data_loaded) return`) deadlocks state `2`. (A fresh save avoids it because `system_data_loaded` stays `0`.)
-- **Fix:** [`patches.py`](patches.py) structurally locates `main+0x1329b0` (`cbnz w8, <return>`) and replaces it with `nop`, so state `2` calls `dialog->Close()` (`main+0x2fe50`, which marks an unopened dialog closed immediately without touching animations) and advances to state `3` as soon as `SaveLoadNX_ExecuteSystemLoad` finishes. Structural matching verified on both 1.0.3 (`main+0x1329b0`) and base 1.0.0 (`main+0x132620`), and 5 of 5 consecutive boots with existing `SYSTEM_DATA` reached the opening movie and title with 0 `[RED]` lines.
+- **Fix:** [shared engine patch](../../tools/engine_patches.py) structurally locates `main+0x1329b0` (`cbnz w8, <return>`) and replaces it with `nop`, so state `2` calls `dialog->Close()` (`main+0x2fe50`, which marks an unopened dialog closed immediately without touching animations) and advances to state `3` as soon as `SaveLoadNX_ExecuteSystemLoad` finishes. Structural matching verified on both 1.0.3 (`main+0x1329b0`) and base 1.0.0 (`main+0x132620`), and 5 of 5 consecutive boots with existing `SYSTEM_DATA` reached the opening movie and title with 0 `[RED]` lines.
 
 ## Files and shaders
 
@@ -57,4 +57,4 @@ Update 1.0.3 (`v196608`, patch title `01001A5014220800`) over the base game, SDK
 
 - Final Mac app bundle (`--platform mac-app`) and iOS IPA (`--platform ios`) were skipped as requested; iOS is untested.
 - Not reached: battle, synthesis, saving in the atelier, later paintings; audio output on speakers was not listened to.
-- Only update 1.0.3 is registered in `game.tsv` (base 1.0.0 builds from a derived profile and matches the structural cut in `patches.py`).
+- Only update 1.0.3 is registered in `game.tsv` (base 1.0.0 builds from a derived profile and matches the [shared engine patch](../../tools/engine_patches.py)).

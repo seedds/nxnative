@@ -528,6 +528,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Professor Layton and the New World of Steam](01007E301AA90000/README.md) | `01007E301AA90000` | 1.0.1 (Mac opening verified) | 21.4.2 | Unreal Engine 5, CRIWARE | NVN | [60 fps target](01007E301AA90000/README.md#frame-rate) |
 | [Quake](0100BA5012E54000/README.md) | `0100BA5012E54000` | 1.9 (Mac opening verified) | 20.5.28 | KEX Engine | NVN | — |
 | [R-Type Tactics I • II Cosmos](01003A8019D74000/README.md) | `01003A8019D74000` | 1.0.11 (Mac opening verified) | 20.5.17 | Unreal Engine 5.6.1 | NVN | — |
+| [RAIDOU Remastered: The Mystery of the Soulless Army](04003FB022F4E000/README.md) | `04003FB022F4E000` | 1.11 (Switch 2, Mac opening verified) | 19.3.7 (Ounce) | Unity 6000.0.28f1 IL2CPP, CRIWARE, FMOD | NVN2 | — |
 | [Raging Loop](010020400E1C2000/README.md) | `010020400E1C2000` | 1.0.0 (base) | 7.3.2 | Unity 2018.3.10f1 IL2CPP | NVN | — |
 | [Rayman Legends: Definitive Edition](01005FF002E2A000/README.md) | `01005FF002E2A000` | 1.2 | 1.3.1 | Ubisoft's UbiArt Framework | NVN | — |
 | [Re:ZERO -Starting Life in Another World- The Prophecy of the Throne](01000B20117B8000/README.md) | `01000B20117B8000` | 1.0.0 (base) | 9.5.0 | The Forge renderer | Vulkan | — |

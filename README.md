@@ -61,6 +61,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
 - [Pokémon Scarlet – Nintendo Switch 2 Edition](dm/games/0400A3D008C5C000/README.md)
 - [PRAGMATA](dm/games/0400C76024710000/README.md)
+- [RAIDOU Remastered: The Mystery of the Soulless Army](dm/games/04003FB022F4E000/README.md) — opening sequence and Kuzunoha Training Hall tested with the Mac development build
 - [Red Dead Redemption: Nintendo Switch 2 Edition](dm/games/040000B0196AA000/README.md)
 - [Resident Evil 4](dm/games/0400569027BF4000/README.md)
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md)

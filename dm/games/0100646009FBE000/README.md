@@ -37,3 +37,4 @@ The work folder is `<NSP folder>/0100646009FBE000-work`, with its own `venv`. Th
 ## Found on this game
 
 - [GLSLC outputs in base64 in Heaps' shader cache](../../../docs/reference/shaders.md#glslc-outputs-in-base64-in-heaps-shader-cache).
+- [Applet alerts open on another display than the game](../../../docs/reference/frame-rate.md#applet-alerts-open-on-another-display-than-the-game): a player's report of the user selector; not run on the game with two displays.

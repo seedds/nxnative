@@ -411,6 +411,69 @@ def replace_app(tmp, out):
         tmp.rename(out)
 
 
+def app_seal(app):
+    try:
+        entries = plistlib.loads((app / 'Contents/_CodeSignature/CodeResources').read_bytes())['files2']
+        return entries if isinstance(entries, dict) else {}
+    except (OSError, KeyError, ValueError, TypeError):
+        return {}
+
+
+def preserve_update(stage, out, codesign, reused):
+    """Keep matching sealed files in an installed app; return the undo log and backup, or None for an atomic swap."""
+    new, old = app_seal(stage), app_seal(out)
+    eligible = {f'PlugIns/{name}.bundle' for name in reused}
+    # Only bundles validated by data_reused are safe to keep: outer codesign verification does not read their files.
+    if not any(new.get(path) == old.get(path) and isinstance(new.get(path), dict) for path in eligible):
+        return None
+    backup = Path(tempfile.mkdtemp(prefix=out.name + '.replaced-', dir=out.parent))
+    moves = []
+    def move(src, dst):
+        moves.append((src, dst))
+        os.rename(src, dst)
+    def undo():
+        for src, dst in reversed(moves):
+            if os.path.lexists(dst): os.rename(dst, src)
+        moves.clear()
+    def merge(src, dst, parts):
+        for name in sorted(set(os.listdir(src)) | set(os.listdir(dst))):
+            n, o = src / name, dst / name
+            rel = (*parts, name)
+            ns = n.lstat() if os.path.lexists(n) else None
+            os_ = o.lstat() if os.path.lexists(o) else None
+            seal = '/'.join(rel[1:]) if rel[0] == 'Contents' else None
+            entry = new.get(seal) if seal else None
+            nested = isinstance(entry, dict) and 'cdhash' in entry
+            if (ns and os_ and stat.S_IFMT(ns.st_mode) == stat.S_IFMT(os_.st_mode)
+                    and entry is not None and entry == old.get(seal)
+                    and (not nested or seal in eligible)
+                    and stat.S_IMODE(ns.st_mode) == stat.S_IMODE(os_.st_mode)):
+                continue
+            if (ns and os_ and stat.S_ISDIR(ns.st_mode) and stat.S_ISDIR(os_.st_mode)
+                    and not nested):
+                merge(n, o, rel)
+                continue
+            if os_:
+                saved = backup.joinpath(*rel)
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                move(o, saved)
+            if ns: move(n, o)
+    def rollback():
+        try: undo()
+        except OSError as error:
+            raise RuntimeError(f'could not restore {out}; original files remain in {backup}') from error
+        shutil.rmtree(backup)
+    try: merge(stage, out, ())
+    except BaseException:
+        rollback()
+        raise
+    try: run([codesign, '--verify', '--strict', out])
+    except SystemExit:
+        rollback()   # the kept files may have changed since their bundle was signed; use the staged app instead
+        return None
+    return rollback, backup
+
+
 def swap_by_moves(tmp, out):
     """The state RENAME_SWAP leaves, made with plain renames in out's folder: the new app at out and the old one at tmp. The old app moves aside, the new one moves in, and the old one
     takes tmp's place. A step that fails undoes the ones before it, so out is the old app again (or still) and tmp the new one. Unlike the swap this is not atomic: a process killed between
@@ -609,11 +672,12 @@ def pack(a):
     old_app = out if out.is_dir() else None
     took = {f[0]: f[1:] for f in inputs['files']}   # what the app's key took of each selected file
     common = [DATA_FORMAT, a.sign, str(codesign), digest(codesign), a.bundle_id or a.title_id]
-    data, fresh = {}, []   # each data bundle's key, for <out.app>.key; the bundles filled in this pack, signed below
+    data, fresh, reused = {}, [], set()   # each data bundle's key, new bundles to sign, and ones validated and cloned from the installed app
     def place(name, top, label, inputs, fill):   # one item's files: into its data bundle (made, or cloned from the old app)
         b = data_bundle(c, name)
         data[name] = hashlib.sha256(json.dumps(common + [name, top, inputs], sort_keys=True).encode()).hexdigest()
-        if data_reused(old_app, previous, name, data[name], b): step(f'{label} (reused, signed)')
+        if data_reused(old_app, previous, name, data[name], b):
+            reused.add(name); step(f'{label} (reused, signed)')
         else:
             step(label); data_shell(b, name, a.bundle_id or f'org.nxnative.{a.title_id.lower()}'); (b / 'Contents/Resources' / top).parent.mkdir(parents=True, exist_ok=True)
             fill(b / 'Contents/Resources' / top); fresh.append(b)
@@ -679,23 +743,27 @@ def pack(a):
     (c / 'PkgInfo').write_text('APPL????')
     step(f'signing ({"ad-hoc" if a.sign == "-" else a.sign})'); sign(tmp, a.sign, codesign, fresh)   # a new data bundle is read whole once; the app's signature then takes its hash
     had_old = out.exists()
-    replace_app(tmp, out)
+    update = preserve_update(tmp, out, codesign, reused) if had_old else None
+    if update is None: replace_app(tmp, out)
     # The large inputs as the keys took them, each with the SHA-256 of its bytes where one is known (as_packed): the app's copy's for a clone (the RomFS image, the pipeline
     # archive's files), the library image's read above, or kept from the last record when its bundle was cloned
-    sealed, sources = seals(out), {}
-    def note(path, row, sha):
-        if sha: sources[str(path)] = {'row': row, 'ctime': moved.get(str(path), row[4]), 'sha256': sha}
-    bundled = lambda name, rel: sealed.get(str(data_bundle(Path('Contents'), name) / 'Contents/Resources' / rel))
-    if romfs.is_file(): note(romfs, [str(romfs), *romfs_rows[0][1:]], bundled('GameData', rtop))
-    for f in pso: note(f, [str(f), *took[str(f)]], bundled('PipelineArchive', f'pso/{f.name}'))
-    if image: note(image, [str(image), *took[str(image)]], read.get(str(image)) or (last.get(str(image)) or {}).get('sha256'))
-    try: write_key(key_file, {'inputs': key, 'data': data, 'app': inventory(out), 'seals': sealed, 'sources': sources})
+    try:
+        sealed, sources = seals(out), {}
+        def note(path, row, sha):
+            if sha: sources[str(path)] = {'row': row, 'ctime': moved.get(str(path), row[4]), 'sha256': sha}
+        bundled = lambda name, rel: sealed.get(str(data_bundle(Path('Contents'), name) / 'Contents/Resources' / rel))
+        if romfs.is_file(): note(romfs, [str(romfs), *romfs_rows[0][1:]], bundled('GameData', rtop))
+        for f in pso: note(f, [str(f), *took[str(f)]], bundled('PipelineArchive', f'pso/{f.name}'))
+        if image: note(image, [str(image), *took[str(image)]], read.get(str(image)) or (last.get(str(image)) or {}).get('sha256'))
+        write_key(key_file, {'inputs': key, 'data': data, 'app': inventory(out), 'seals': sealed, 'sources': sources})
     except BaseException:
-        if had_old: replace_app(tmp, out)
+        if update is not None: update[0]()
+        elif had_old: replace_app(tmp, out)
         else: out.rename(tmp)
         raise
     set_aside.unlink(missing_ok=True)
-    shutil.rmtree(tmp, ignore_errors=True)   # the old app after a successful swap
+    if update is not None: shutil.rmtree(update[1], ignore_errors=True)
+    shutil.rmtree(tmp, ignore_errors=True)   # the old app after a swap, or unused staged copies after an in-place update
     print(f'app: {out}', flush=True)
 
 

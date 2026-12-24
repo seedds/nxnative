@@ -358,9 +358,11 @@ static int oe_plan(int index, const void *param, size_t n, int relaunch, prog_pl
     else LOG("%s: this program ends, %s starts", call, P->exe);
     return 1;
 }
+__attribute__((weak)) void save_store_release_all(void) {}   // save_sync.c; t_oe and t_notify_sched link this file without it
 static void prog_exec(void *p) {
     const prog_plan *P = p;
     if (P->cwd && chdir(P->cwd)) LOG("[RED] oe: cannot enter %s", P->cwd);
+    save_store_release_all();
     execve(P->exe, P->argv, P->env);
     LOG("[RED] oe: cannot start %s (errno %d)", P->exe, errno);
 }

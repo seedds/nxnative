@@ -1133,6 +1133,7 @@ int save_store_acquire_temp(const char *base, uint64_t *token_out) {
 }
 
 void save_store_release(uint64_t token) { (void)token; }
+void save_store_release_all(void) {}
 #else
 typedef struct {
     dev_t dev;
@@ -1147,6 +1148,10 @@ static pthread_once_t g_store_lock_once = PTHREAD_ONCE_INIT;
 static store_lock_t *g_store_locks;
 static size_t g_store_lock_n, g_store_lock_cap;
 static uint64_t g_store_lock_next_id;
+
+// A child being spawned holds a copy of every descriptor until its exec, O_CLOEXEC or not, and close() alone leaves the lock with that copy: unlock first. Under
+// g_store_lock_mu, so a fork() sees the descriptor in the table or not at all. Never in the atfork child: the unlock would take the parent's lock away.
+static void store_lock_drop(int fd) { flock(fd, LOCK_UN); close(fd); }
 
 static void store_lock_atfork_prepare(void) { pthread_mutex_lock(&g_store_lock_mu); }
 static void store_lock_atfork_parent(void) { pthread_mutex_unlock(&g_store_lock_mu); }
@@ -1198,8 +1203,8 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
         size_t ncap = g_store_lock_cap ? g_store_lock_cap * 2 : 16;
         store_lock_t *grown = realloc(g_store_locks, ncap * sizeof *grown);
         if (!grown) {
+            store_lock_drop(fd);
             pthread_mutex_unlock(&g_store_lock_mu);
-            close(fd);
             errno = ENOMEM;
             return SS_LOCK_ERR;
         }
@@ -1220,6 +1225,13 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
     return SS_LOCK_OK;
 }
 
+void save_store_release_all(void) {
+    pthread_mutex_lock(&g_store_lock_mu);
+    for (size_t i = 0; i < g_store_lock_n; i++) store_lock_drop(g_store_locks[i].fd);
+    g_store_lock_n = 0;
+    pthread_mutex_unlock(&g_store_lock_mu);
+}
+
 int save_store_acquire(const char *base) { return store_lock_acquire_impl(base, 1, NULL); }
 
 int save_store_acquire_temp(const char *base, uint64_t *token_out) {
@@ -1229,19 +1241,17 @@ int save_store_acquire_temp(const char *base, uint64_t *token_out) {
 
 void save_store_release(uint64_t token) {
     if (!token) return;
-    int close_fd = -1;
     pthread_mutex_lock(&g_store_lock_mu);
     for (size_t i = 0; i < g_store_lock_n; i++) {
         if (g_store_locks[i].id != token) continue;
         if (g_store_locks[i].temp_refs > 0) g_store_locks[i].temp_refs--;
         if (!g_store_locks[i].persistent && g_store_locks[i].temp_refs == 0) {
-            close_fd = g_store_locks[i].fd;
+            store_lock_drop(g_store_locks[i].fd);
             g_store_locks[i] = g_store_locks[--g_store_lock_n];
         }
         break;
     }
     pthread_mutex_unlock(&g_store_lock_mu);
-    if (close_fd >= 0) close(close_fd);
 }
 #endif
 
@@ -1637,7 +1647,7 @@ int ss_store_conditional(const char *local, const char *cloud, const ss_cloud_id
     if (close(out) && !r) { r = -1; err = errno; }
     if (r) { unlink(part); errno = err; return SS_STORE_ERR; }
 #if !TARGET_OS_IPHONE
-    int dirfd = open(dir, O_RDONLY | O_DIRECTORY);
+    int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) { err = errno; unlink(part); errno = err; return SS_STORE_ERR; }
     while (flock(dirfd, LOCK_EX) < 0) {
         if (errno == EINTR) continue;
@@ -1663,6 +1673,7 @@ int ss_store_conditional(const char *local, const char *cloud, const ss_cloud_id
         else err = errno;
     }
 #if !TARGET_OS_IPHONE
+    flock(dirfd, LOCK_UN);
     close(dirfd);
 #endif
     if (res != SS_STORE_OK) unlink(part);

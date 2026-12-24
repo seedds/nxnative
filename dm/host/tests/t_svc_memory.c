@@ -678,6 +678,51 @@ static void file_rule(void) {
     setenv("DM_GUEST_FILE_HOST", "1G", 1); assert(guest_host_margin(pool9) == G);
     setenv("DM_GUEST_FILE_HOST", "0", 1); assert(!guest_host_margin(pool9));
     unsetenv("DM_GUEST_FILE_HOST");
+
+    // Sound O(1) dirty upper bound: min(opened, hw.memsize), falling back to opened when memsize is 0.
+    assert(guest_file_dirty_upper(15 * G, 8 * G) == 8 * G);
+    assert(guest_file_dirty_upper(5 * G, 8 * G) == 5 * G);
+    assert(guest_file_dirty_upper(15 * G, 0) == 15 * G);
+
+    // mincore trigger: skip when avail >= min_free + upper + 2 GiB (or min_free == 0 / avail < 0); run when tight.
+    const uint64_t min_free = 2 * G, upper8 = 8 * G;
+    assert(!guest_file_need_mincore((double)(12 * G), min_free, upper8));
+    assert(guest_file_need_mincore((double)(12 * G - 4096), min_free, upper8));
+    assert(!guest_file_need_mincore(1.0 * (double)G, 0, upper8));
+    assert(!guest_file_need_mincore(-1.0, min_free, upper8));
+
+    // Reserve calculation: when mincore ran, a 0 dirty count stays 0 (never falls back to upper and triggers exit 87);
+    // when mincore failed (< 0), it falls back to 0; when mincore was skipped, it uses the live upper bound.
+    assert(guest_file_need_bytes(1, 0.0, upper8) == 0.0);
+    assert(guest_file_need_bytes(1, 512.0 * (double)M, upper8) == 512.0 * (double)M);
+    assert(guest_file_need_bytes(1, -1.0, upper8) == 0.0);
+    assert(guest_file_need_bytes(0, 0.0, upper8) == (double)upper8);
+    assert(guest_file_need_bytes(0, 128.0 * (double)M, upper8) == (double)upper8);
+
+    // Chunked multi-slice (> 16 MiB) guest_file_mincore_range: exact dirty-page count across slice boundaries + msync reset.
+    {
+        size_t pg = (size_t)getpagesize();
+        size_t span = (size_t)GF_MINCORE_SLICE_BYTES + 4 * M;   // 20 MiB -> forces >= 2 slices with sched_yield()
+        char tmpl[] = "/tmp/t_svc_mincore.XXXXXX";
+        int mfd = mkstemp(tmpl);
+        assert(mfd >= 0 && !unlink(tmpl) && !ftruncate(mfd, (off_t)span));
+        uint8_t *fm = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        assert(fm != MAP_FAILED);
+
+        size_t dirty0 = 0;
+        assert(!guest_file_mincore_range(fm, span, pg, &dirty0) && dirty0 == 0);
+        fm[0] = 0x11;
+        fm[GF_MINCORE_SLICE_BYTES - pg] = 0x22;
+        fm[GF_MINCORE_SLICE_BYTES] = 0x33;
+        fm[span - pg] = 0x44;
+        size_t dirty1 = 0;
+        assert(!guest_file_mincore_range(fm, span, pg, &dirty1) && dirty1 == 4);
+        assert(!msync(fm, span, MS_SYNC));
+        size_t dirty2 = 0;
+        assert(!guest_file_mincore_range(fm, span, pg, &dirty2) && dirty2 == 0);
+        assert(!munmap(fm, span));
+        close(mfd);
+    }
 }
 // With the guest in files, what the game gives back in the alias region is punched out by the sweep once it has stayed given back over a whole sweep interval: a page mapped again in between keeps
 // its blocks, the rest give theirs back and read 0 when mapped again
@@ -765,11 +810,11 @@ static void file_bss(void) {
     assert(bss[0] == 0 && bss[bss_len - 1] == 0);
 
     // Touch pages in the first and last chunks: guest_file_dirty counts them and msync allocates file blocks.
-    double d0 = guest_file_dirty(NULL, pg);
+    double d0 = guest_file_dirty(pg);
     assert(d0 >= 0);
     memset(bss, 0x5a, pg);
     memset(bss + bss_len - pg, 0xa5, pg);
-    double d1 = guest_file_dirty(NULL, pg);
+    double d1 = guest_file_dirty(pg);
     assert(d1 >= d0 + 2.0 * pg);
     assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
     double bss_blocks = 0;

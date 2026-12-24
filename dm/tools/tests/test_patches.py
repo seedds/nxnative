@@ -2254,6 +2254,52 @@ class Registry(unittest.TestCase):
         for bad_kw in ({'drop_spin': True}, {'drop_tail': True}, {'dup_sleep': True}, {'drop_ws': True}):
             self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [rule], lambda _: None, red=False), [])
 
+        # Unity 2018.1.2f1 (Katamari Damacy REROLL 1.2): other registers, the two stack slots swapped, a spin limit of 1,000 checked further from the store.
+        def img_2018_1(**changed):
+            fns = {
+                0x200: [NOP, 0x710fa33f] + [NOP] * 22 + [0x91046288, 0x889ffd17, 0x91020288, 0xb9400108, 0xd65f03c0],
+                0x300: [
+                    NOP,
+                    0x91010269, 0x889ffd28, 0x91036268, 0xb9400108, NOP,
+                    0x91010269, 0x889ffd28, 0x91036268, 0xb9400108, NOP,
+                    0x91010269, 0x889ffd28, 0x7100069f, 0x54000080, 0xf9400be8, 0xb9400108, 0x34000048,
+                    0xd65f03c0,
+                ],
+                0x500: [
+                    NOP,
+                    0x91020269, 0x889ffd28, 0x91046268, 0xb9400108, NOP,
+                    0x91020269, 0x889ffd28, 0x91046268, 0xb9400108, NOP,
+                    0x91020269, 0x889ffd28, 0x7100069f, 0x54000080, 0xf9400fe8, 0xb9400108, 0x34000048,
+                    0xd65f03c0,
+                ],
+                0x700: [NOP, 0x710fa13f] + [NOP] * 22 + [0x91036269, 0x889ffd37, 0x91010269, 0xb9400129, 0xd65f03c0],
+            }
+            for at, word in changed.items():
+                start = int(at[1:4], 16)
+                fns[start][int(at[5:])] = word
+            return self._make_fde_image(fns)
+
+        cuts = resolve(img_2018_1(), 0x2000, [rule], lambda _: None, red=False)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x26c, '080140b9', '08fddf88'),
+            (0x310, '080140b9', '08fddf88'),
+            (0x324, '080140b9', '08fddf88'),
+            (0x340, '080140b9', '08fddf88'),
+            (0x510, '080140b9', '08fddf88'),
+            (0x524, '080140b9', '08fddf88'),
+            (0x540, '080140b9', '08fddf88'),
+            (0x76c, '290140b9', '29fddf88'),
+        ])
+        for name, bad in (
+            ('the store goes to another address', {'f200_25': 0x889ffd37}),
+            ('the second address is off another register', {'f200_26': 0x91020268}),
+            ('the load reads another address', {'f700_27': 0xb9400109}),
+            ('no spin limit', {'f700_1': NOP}),
+            ('the tail tests another register', {'f300_17': 0x34000049}),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(resolve(img_2018_1(**bad), 0x2000, [rule], lambda _: None, red=False), [])
+
     def test_bf2_camera_step_locator(self):
         import struct
         import engine_patches

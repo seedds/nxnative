@@ -2280,89 +2280,73 @@ def locate_monolith_region_lock_s2(module):
 
 
 def locate_unity_2018_threaded_stream_buffer(module):
-    """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.3/2018.4 variants."""
+    """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.1/2018.3/2018.4 variants, whatever registers and stack slots the compiler chose."""
     img = module.image
-    fn_of, scan_words = locator_searches(module)
+    fn_of, _ = locator_searches(module)
 
-    # 1. reader going to sleep: spin 999 iterations, then stlr "reader sleeping" (+0x118) + ldr write_pos (+0x80).
-    fn1_hits = scan_words((0x91046268, 0x889ffd19, 0x91020268, 0xb9400108))
-    fn1_fn = fn_of(fn1_hits[0]) if len(fn1_hits) == 1 else None
-    if fn1_fn is None:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer reader sleep site, found {len(fn1_hits)}')
-    fn1_s, _ = fn1_fn
-    fn1_at = fn1_hits[0] + 12
-    if not any((struct.unpack_from('<I', img, q)[0] & 0xfffffc1f) == 0x710f9c1f
-               for q in range(max(fn1_s, fn1_hits[0] - 0x40), fn1_hits[0], 4)):
-        raise MatchError('ThreadedStreamBuffer reader sleep missing spin limit check')
+    def words(at, n):
+        return struct.unpack_from(f'<{n}I', img, at) if at + 4 * n <= module.text_end else (0,) * n
 
-    # 2. reader: two inline (+0xd8) checks + one tail (stack slot [sp, #0x18]) check after stlr read_pos (+0x40).
-    fn2_by_fn = {}
-    for p in scan_words((0x91010269, 0x889ffd28, 0x91036268, 0xb9400108)):
-        fn = fn_of(p)
-        if fn is not None:
-            fn2_by_fn.setdefault(fn, []).append(p + 12)
-    fn2_cands = []
-    for (s2, e2), pair_sites in fn2_by_fn.items():
-        if len(pair_sites) != 2:
+    def store_release(at):
+        """add xA, xB, #off; stlr wV, [xA] at `at` → (xB, off)"""
+        add, stlr = words(at, 2)
+        if add & 0xffc00000 == 0x91000000 and stlr & 0xfffffc00 == 0x889ffc00 and stlr >> 5 & 31 == add & 31:
+            return add >> 5 & 31, add >> 10 & 0xfff
+        return None
+
+    # Each site by (word stored, word loaded): "add; stlr" followed at once by "add xC, xB, #off; ldr wD, [xC]" (direct), or by "cmp wN, #1; b.eq; ldr xC, [sp, #slot]; ldr wD, [xC]; cbz wD"
+    # (tail: the flag's address comes from the stack).
+    direct, tail = {}, {}
+    pos = img.find(b'\x9f\x88', 0, module.text_end)
+    while pos >= 0:
+        p = pos - 6
+        pos = img.find(b'\x9f\x88', pos + 1, module.text_end)
+        if p < 0 or p % 4 or (stored := store_release(p)) is None or stored[1] not in (0x40, 0x80, 0xd8, 0x118):
             continue
-        tail_sites = [
-            q + 20 for q in range(s2, e2 - 24, 4)
-            if struct.unpack_from('<3I', img, q) == (0x91010269, 0x889ffd28, 0x7100069f)
-            and (struct.unpack_from('<I', img, q + 12)[0] & 0xff00001f) == 0x54000000
-            and struct.unpack_from('<2I', img, q + 16) == (0xf9400fe8, 0xb9400108)
-            and (struct.unpack_from('<I', img, q + 24)[0] & 0xff00001f) == 0x34000008
-        ]
-        if len(tail_sites) == 1:
-            fn2_cands.append((s2, pair_sites + tail_sites))
-    if len(fn2_cands) != 1:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer reader, found {len(fn2_cands)}')
-    fn2_s, fn2_sites = fn2_cands[0]
+        base, off = stored
+        w2, w3, w4, w5, w6 = words(p + 8, 5)
+        if w2 & 0xffc003e0 == 0x91000000 | base << 5 and w3 & 0xfffffc00 == 0xb9400000 and w3 >> 5 & 31 == w2 & 31:
+            direct.setdefault((off, w2 >> 10 & 0xfff), []).append(p + 12)
+        elif (w2 & 0xfffffc1f == 0x7100041f and w3 & 0xff00001f == 0x54000000 and w4 & 0xffc003e0 == 0xf94003e0
+              and w5 & 0xfffffc00 == 0xb9400000 and w5 >> 5 & 31 == w4 & 31 and w6 & 0xff00001f == 0x34000000 | w5 & 31):
+            tail.setdefault(off, []).append(p + 20)
 
-    # 3. writer: two inline (+0x118) checks + one tail (stack slot [sp, #0x10]) check after stlr write_pos (+0x80).
-    fn3_by_fn = {}
-    for p in scan_words((0x91020269, 0x889ffd28, 0x91046268, 0xb9400108)):
-        fn = fn_of(p)
-        if fn is not None:
-            fn3_by_fn.setdefault(fn, []).append(p + 12)
-    fn3_cands = []
-    for (s3, e3), pair_sites in fn3_by_fn.items():
-        if len(pair_sites) != 2:
-            continue
-        tail_sites = [
-            q + 20 for q in range(s3, e3 - 24, 4)
-            if struct.unpack_from('<3I', img, q) == (0x91020269, 0x889ffd28, 0x7100069f)
-            and (struct.unpack_from('<I', img, q + 12)[0] & 0xff00001f) == 0x54000000
-            and struct.unpack_from('<2I', img, q + 16) == (0xf9400be8, 0xb9400108)
-            and (struct.unpack_from('<I', img, q + 24)[0] & 0xff00001f) == 0x34000008
-        ]
-        if len(tail_sites) == 1:
-            fn3_cands.append((s3, pair_sites + tail_sites))
-    if len(fn3_cands) != 1:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer writer, found {len(fn3_cands)}')
-    fn3_s, fn3_sites = fn3_cands[0]
+    def sleep(name, stored, loaded):
+        # A side going to sleep spins about 1,000 times first (cmp #999 or #1000), then sets its flag and loads the other side's position again.
+        hits = direct.get((stored, loaded), [])
+        fn = fn_of(hits[0]) if len(hits) == 1 else None
+        if fn is None:
+            raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer {name} sleep site, found {len(hits)}')
+        if not any(words(q, 1)[0] & 0xfffffc1f in (0x710f9c1f, 0x710fa01f) for q in range(fn[0], hits[0], 4)):
+            raise MatchError(f'ThreadedStreamBuffer {name} sleep missing spin limit check')
+        return fn[0], hits
 
-    # 4. writer going to sleep: spin 999 iterations, then stlr "writer sleeping" (+0xd8) + ldr read_pos (+0x40).
-    fn4_hits = scan_words((0x91036289, 0x889ffd39, 0x91010289, 0xb9400129))
-    fn4_fn = fn_of(fn4_hits[0]) if len(fn4_hits) == 1 else None
-    if fn4_fn is None:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer writer sleep site, found {len(fn4_hits)}')
-    fn4_s, _ = fn4_fn
-    fn4_at = fn4_hits[0] + 12
-    if not any((struct.unpack_from('<I', img, q)[0] & 0xfffffc1f) == 0x710f9c1f
-               for q in range(max(fn4_s, fn4_hits[0] - 0x40), fn4_hits[0], 4)):
-        raise MatchError('ThreadedStreamBuffer writer sleep missing spin limit check')
+    def wake(name, stored, loaded):
+        # A side that moved its position checks the other side's flag: two inline checks and one tail check in one function.
+        by_fn = {}
+        for at in direct.get((stored, loaded), []):
+            if (fn := fn_of(at)) is not None:
+                by_fn.setdefault(fn, []).append(at)
+        cands = [(fn[0], sorted(sites + tails)) for fn, sites in by_fn.items()
+                 for tails in [[at for at in tail.get(stored, []) if fn[0] <= at < fn[1]]] if len(sites) == 2 and len(tails) == 1]
+        if len(cands) != 1:
+            raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer {name}, found {len(cands)}')
+        return cands[0]
+
+    def cuts(found, why):
+        start, sites = found
+        out = []
+        for at in sites:
+            ldr = words(at, 1)[0]
+            ldar = 0x88dffc00 | ldr & 0x3ff
+            out.append((at - start, struct.pack('<I', ldr).hex(), struct.pack('<I', ldar).hex(), f'{why[0]}: ldr w{ldr & 31},[x{ldr >> 5 & 31}] → ldar ({why[1]})'))
+        return start, out
 
     return [
-        (fn1_s, [(fn1_at - fn1_s, '080140b9', '08fddf88',
-                  'stream reader going to sleep: ldr w8,[x8] → ldar (write position after the store-release of "reader sleeping")')]),
-        (fn2_s, [(at - fn2_s, '080140b9', '08fddf88',
-                  'stream reader: ldr w8,[x8] → ldar ("writer sleeping" after the store-release of the read position)')
-                 for at in sorted(fn2_sites)]),
-        (fn3_s, [(at - fn3_s, '080140b9', '08fddf88',
-                  'stream writer: ldr w8,[x8] → ldar ("reader sleeping" after the store-release of the write position)')
-                 for at in sorted(fn3_sites)]),
-        (fn4_s, [(fn4_at - fn4_s, '290140b9', '29fddf88',
-                  'stream writer going to sleep: ldr w9,[x9] → ldar (read position after the store-release of "writer sleeping")')]),
+        cuts(sleep('reader', 0x118, 0x80), ('stream reader going to sleep', 'write position after the store-release of "reader sleeping"')),
+        cuts(wake('reader', 0x40, 0xd8), ('stream reader', '"writer sleeping" after the store-release of the read position')),
+        cuts(wake('writer', 0x80, 0x118), ('stream writer', '"reader sleeping" after the store-release of the write position')),
+        cuts(sleep('writer', 0xd8, 0x40), ('stream writer going to sleep', 'read position after the store-release of "writer sleeping"')),
     ]
 
 
@@ -2493,6 +2477,9 @@ MATCH_CUTS = {'main': [
     # the store: 14 of 14 runs booted and kept presenting (the game's note). The cause is in the engine's code, which the rewriter changes deliberately.
     # Checked 2026-11-09: FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition 1.0.3 (Unity 2018.4.2f1) and 1.0.0, and Raging Loop 1.0.0 (Unity 2018.3.10f1).
     # Checked 2026-11-20: Untitled Goose Game 1.1.2 (Unity 2018.4.1f1) and Thronebreaker 1.0.2 (Unity 2018.4.2f1).
+    # Checked 2026-12-23: Katamari Damacy REROLL 1.2 (Unity 2018.1.2f1): the same four functions with other registers, the two stack slots swapped and a spin limit of 1,000; without
+    # the load-acquires it stopped before its first frame in 3 of 6 starts on an M2 Max, with them it started 4 of 4 times. The same rule finds all eight loads in R-Type Dimensions EX 1.2.0
+    # (Unity 2018.1.9f1) and Bad North 2.00 (Unity 2018.4.0f1), which the earlier instruction words missed too; those two were not seen to stop.
     # Unity 2017.4 (Cuphead, AI: THE SOMNIUM FILES, RS3) and Ori 1.2.1 have other code there, cleanly skipped (MatchError).
     {'name': 'Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases',
      'locate': locate_unity_2018_threaded_stream_buffer},

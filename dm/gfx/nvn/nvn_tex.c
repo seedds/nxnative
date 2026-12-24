@@ -97,8 +97,17 @@ static void samples_xy(int s, uint32_t *sx, uint32_t *sy) {
 // decodes as its error colour (magenta clothes)
 // Yoshi's Crafted World ships its streamed textures pre-swizzled in the 64 KB tile shapes below (sparse_tile_h): a 384×384 DXT5 level is 32 GOBs × two 8-GOB block rows (0x40000 bytes, 16-GOB blocks
 // gave 0x30000), a 1350×270 BGRA8 one 88 GOBs × three 16-GOB block rows. UE sizes its upload buffer from the host's layout, and the larger level data overran it into the heap
-enum { SPARSE_TILE = 0x10000 };
+enum { SPARSE_TILE = 0x10000, BIG_PAGE = 0x10000 };
 static int sparse_of(const nvn_texdesc *d) { return (d->flags & 0x20) && !(d->flags & 0x50) && d->target != 10; }
+static int is_depth_stencil_fmt(int f) { return f >= 0x31 && f <= 0x36; }   // STENCIL8 .. DEPTH32F_STENCIL8
+// Block-linear textures with NVN_TEXTURE_FLAGS_COMPRESSIBLE (0x8) whose format takes a hardware compression kind
+// (Tegra Maxwell NvKind: depth/stencil 0x31..0x36, or uncompressed 4/8/16-byte color C32/C64/C128; 1- and 2-byte
+// color formats such as R8, R16, RG8, RGB565 and block-compressed formats BC/ASTC stay on Generic_16BX2).
+static int compressible_of(const nvn_texdesc *d, fmt_t t) {
+    if (!(d->flags & 0x8) || (d->flags & 0x50) || d->target == 10 || !t.bpb) return 0;
+    if (is_depth_stencil_fmt(d->format)) return 1;
+    return t.bw == 1 && t.bh == 1 && (t.bpb == 4 || t.bpb == 8 || t.bpb == 16);
+}
 // A sparse 2D texture without a packaged layout whose level 0 is at least one tile wide and high takes the block height of its 64 KB tile instead of the automatic one: the tile's shape in blocks is the standard one,
 // 256×256 / 256×128 / 128×128 / 128×64 / 64×64 blocks for 1 / 2 / 4 / 8 / 16 bytes per block, so its rows make a block height of 32 / 16 / 16 / 8 / 8 GOBs
 // (log2 5 / 4 / 4 / 3 / 3); -1 for other block sizes. OCTOPATH TRAVELER's world map (4096×2048 BC1, 512 block rows) is laid out in 8 GOBs where the automatic rule gives 16:
@@ -203,6 +212,14 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     o->layer_size = ls;
     o->size = layered ? ls * z : ls;
     o->align = sparse_of(d) ? SPARSE_TILE : 512;
+    // Compressible memory kinds align total storage size and offset to the 64 KiB big-page boundary
+    // (deko3d source/dk_image.cpp:472-479). Layer stride (layer_size) stays unpadded for array views.
+    // STEINS;GATE ELITE (0100F160092D2000, SDK 5.4.0) asserts m_BuffSize == size on a 960x540 RGBA8
+    // COMPRESSIBLE render target (0x258000 rounded up to 0x260000; GitHub issue #4406).
+    if (compressible_of(d, t)) {
+        o->size = (o->size + BIG_PAGE - 1) & ~(uint64_t)(BIG_PAGE - 1);
+        o->align = BIG_PAGE;
+    }
 }
 
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
@@ -274,9 +291,9 @@ int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_
 // Compressible textures (NVN_TEXTURE_FLAGS_COMPRESSIBLE) take distinct classes by depth/stencil format or color bytes-per-block and sample count.
 int nvn_tex_storage_class(const nvn_texdesc *d, int nvn2) {
     if (d->target == 0xA || (d->flags & 0x50)) return 0x100;   // NVN_STORAGE_CLASS_BUFFER (BUFFER target, LINEAR, LINEAR_RENDER_TARGET)
-    if (!(d->flags & 0x8)) return nvn2 ? 0x100 : 0x1FE;        // Ampere NVN2 unifies non-compressible with 0x100; Maxwell NVN1 uses GENERIC_16BX2 (0x1FE)
+    fmt_t t = fmt_of(d->format);
+    if (!compressible_of(d, t)) return nvn2 ? 0x100 : 0x1FE;   // Ampere NVN2 unifies non-compressible with 0x100; Maxwell NVN1 uses GENERIC_16BX2 (0x1FE)
     int ms = d->samples >= 8 ? 3 : d->samples >= 4 ? 2 : d->samples >= 2 ? 1 : 0;
-    if (d->format >= 0x31 && d->format <= 0x36) return 0x120 + (d->format - 0x31) * 4 + ms;
-    int bpb = fmt_of(d->format).bpb;
-    return 0x140 + (bpb & 0x1F) * 4 + ms;
+    if (is_depth_stencil_fmt(d->format)) return 0x120 + (d->format - 0x31) * 4 + ms;
+    return 0x140 + (t.bpb & 0x1F) * 4 + ms;
 }

@@ -1186,6 +1186,85 @@ static live_motion g_hid_motion[DM_PLAYERS] = {[0 ... DM_PLAYERS - 1] = {.mu = P
 static live_motion g_joy_motion[DM_PLAYERS][2] = {[0 ... DM_PLAYERS - 1] = {[0 ... 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}}};   // each Joy-Con's own sensor (dm_motion_set_joy)
 static live_motion g_phone_motion = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static live_motion g_stick_motion = {.mu = PTHREAD_MUTEX_INITIALIZER};
+// Cross-source arbitration when GameController (g_motion) and paired passive HID (g_hid_motion) both stream for the same player (#4372):
+// if HID shows sustained movement (rotation or tilt) for MOTION_HID_OVERRIDE_NS while GC stays static, prefer HID until GC moves or either stream clears.
+#define MOTION_HID_OVERRIDE_NS 200000000ull
+#define MOTION_HID_MOVE_GYRO 0.04f   // rev/s (~14.4 deg/s)
+#define MOTION_HID_MOVE_ACC 0.15f    // G (~8.6 deg tilt)
+#define MOTION_GC_STILL_GYRO 0.005f  // rev/s (~1.8 deg/s)
+#define MOTION_GC_STILL_ACC 0.05f    // G
+#define MOTION_GC_WAKE_GYRO 0.02f    // rev/s (~7.2 deg/s)
+#define MOTION_GC_WAKE_ACC 0.10f     // G
+typedef struct {
+    pthread_mutex_t mu;
+    _Atomic int gc_static;
+    int gc_seen, hid_seen;
+    uint64_t gc_ns, hid_ns, disagree_since;
+    float gc_acc[3], gc_gyro[3], gc_ref_acc[3];
+    float hid_acc[3], hid_ref_acc[3];
+} motion_gc_arb;
+static motion_gc_arb g_motion_arb[DM_PLAYERS] = {[0 ... DM_PLAYERS - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
+static float motion_vec_norm(const float v[3]) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+static float motion_vec_dist(const float a[3], const float b[3]) { float d[3] = {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; return motion_vec_norm(d); }
+static void motion_arb_reset(int p) {
+    if (p < 0 || p >= DM_PLAYERS) return;
+    motion_gc_arb *a = &g_motion_arb[p];
+    pthread_mutex_lock(&a->mu);
+    a->gc_seen = a->hid_seen = 0; a->gc_ns = a->hid_ns = a->disagree_since = 0;
+    atomic_store_explicit(&a->gc_static, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&a->mu);
+}
+static void motion_arb_sample(int p, int is_hid, const float acc[3], const float gyro[3], uint64_t now) {
+    motion_gc_arb *a = &g_motion_arb[p];
+    pthread_mutex_lock(&a->mu);
+    if (!is_hid) {
+        int stale = !a->gc_seen || now < a->gc_ns || now - a->gc_ns > MOTION_STALE_NS;
+        a->gc_seen = 1; a->gc_ns = now;
+        memcpy(a->gc_acc, acc, sizeof a->gc_acc); memcpy(a->gc_gyro, gyro, sizeof a->gc_gyro);
+        if (stale) {
+            memcpy(a->gc_ref_acc, acc, sizeof a->gc_ref_acc);
+            if (a->hid_seen) memcpy(a->hid_ref_acc, a->hid_acc, sizeof a->hid_ref_acc);
+            a->disagree_since = 0;
+            atomic_store_explicit(&a->gc_static, 0, memory_order_relaxed);
+        } else {
+            float gn = motion_vec_norm(gyro), ad = motion_vec_dist(acc, a->gc_ref_acc);
+            if (atomic_load_explicit(&a->gc_static, memory_order_relaxed)) {
+                if (gn >= MOTION_GC_WAKE_GYRO || ad >= MOTION_GC_WAKE_ACC) {
+                    memcpy(a->gc_ref_acc, acc, sizeof a->gc_ref_acc);
+                    if (a->hid_seen) memcpy(a->hid_ref_acc, a->hid_acc, sizeof a->hid_ref_acc);
+                    a->disagree_since = 0;
+                    atomic_store_explicit(&a->gc_static, 0, memory_order_relaxed);
+                    LOG("[hid] motion player %d: GameController motion active again; returning to GameController", p + 1);
+                }
+            } else if (gn >= MOTION_GC_STILL_GYRO || ad >= MOTION_GC_STILL_ACC) {
+                memcpy(a->gc_ref_acc, acc, sizeof a->gc_ref_acc);
+                if (a->hid_seen) memcpy(a->hid_ref_acc, a->hid_acc, sizeof a->hid_ref_acc);
+                a->disagree_since = 0;
+            }
+        }
+    } else {
+        int stale = !a->hid_seen || now < a->hid_ns || now - a->hid_ns > MOTION_STALE_NS;
+        a->hid_seen = 1; a->hid_ns = now;
+        memcpy(a->hid_acc, acc, sizeof a->hid_acc);
+        if (stale) {
+            memcpy(a->hid_ref_acc, acc, sizeof a->hid_ref_acc);
+            a->disagree_since = 0;
+            atomic_store_explicit(&a->gc_static, 0, memory_order_relaxed);
+        } else if (a->gc_seen && now >= a->gc_ns && now - a->gc_ns <= MOTION_STALE_NS && !atomic_load_explicit(&a->gc_static, memory_order_relaxed)) {
+            int hid_moving = motion_vec_norm(gyro) >= MOTION_HID_MOVE_GYRO || motion_vec_dist(acc, a->hid_ref_acc) >= MOTION_HID_MOVE_ACC;
+            int gc_still = motion_vec_norm(a->gc_gyro) < MOTION_GC_STILL_GYRO && motion_vec_dist(a->gc_acc, a->gc_ref_acc) < MOTION_GC_STILL_ACC;
+            if (hid_moving && gc_still) {
+                if (!a->disagree_since) a->disagree_since = now;
+                else if (now >= a->disagree_since && now - a->disagree_since >= MOTION_HID_OVERRIDE_NS) {
+                    a->disagree_since = 0;
+                    atomic_store_explicit(&a->gc_static, 1, memory_order_relaxed);
+                    LOG("[hid] motion player %d: GameController motion stays static while controller HID moves; using controller HID", p + 1);
+                }
+            } else a->disagree_since = 0;
+        }
+    }
+    pthread_mutex_unlock(&a->mu);
+}
 int dm_stick_motion_enabled(void) { return atomic_load(&g_stick_motion_on); }
 void dm_stick_motion_set(int enabled) {
     live_motion *m = &g_stick_motion;
@@ -1295,7 +1374,10 @@ static void motion_set_to(live_motion *m, int p, const float acc[3], const float
             source == 1 ? "phone" : source == 2 ? "controller HID" : "controller", m->st.acc[0], m->st.acc[1], m->st.acc[2], m->st.gyro[0], m->st.gyro[1], m->st.gyro[2]);
     }
     motion_store(m, t, now);
+    float acc_cur[3], gyro_cur[3];
+    memcpy(acc_cur, m->st.acc, sizeof acc_cur); memcpy(gyro_cur, m->st.gyro, sizeof gyro_cur);
     pthread_mutex_unlock(&m->mu);
+    if (!source || m == &g_hid_motion[p]) motion_arb_sample(p, source == 2, acc_cur, gyro_cur, now);
 }
 void dm_motion_set(int p, const float acc[3], const float rot[3]) { motion_set(p, acc, rot, 0, 0); }
 void dm_motion_set_switch(int p, const float acc[3], const float rot[3]) { motion_set(p, acc, rot, 1, 0); }
@@ -1310,10 +1392,12 @@ void dm_motion_clear_joy(int p, int side) {
 void dm_motion_clear(int p) {
     if (p < 0 || p >= DM_PLAYERS) return;
     pthread_mutex_lock(&g_motion[p].mu); g_motion[p].last_ns = 0; motion_rest_reset(&g_motion[p].rest); pthread_mutex_unlock(&g_motion[p].mu);   // another controller may take the player
+    motion_arb_reset(p);
 }
 void dm_motion_clear_hid(int p) {
     if (p < 0 || p >= DM_PLAYERS) return;
     pthread_mutex_lock(&g_hid_motion[p].mu); g_hid_motion[p].last_ns = 0; pthread_mutex_unlock(&g_hid_motion[p].mu);
+    motion_arb_reset(p);
 }
 static uint64_t motion_copy(live_motion *m, motion_state *out) {   // a source's timestamp while it is fresh (0 when not), and a copy of its state when out is given
     uint64_t t;
@@ -1336,8 +1420,9 @@ static live_motion *motion_pick(int p, motion_state *out) {
     // Match the button path: in a one-player game, a controller in another slot also drives player 1.
     uint32_t src = p ? 1u << p : 1u | merged_players(); uint64_t newest = 0; live_motion *best = NULL;
     for (int i = 0; i < DM_PLAYERS; i++) if (src >> i & 1) {
-        live_motion *m = &g_motion[i]; uint64_t t = motion_copy(m, NULL);
-        if (!t) { m = &g_hid_motion[i]; t = motion_copy(m, NULL); }
+        int hid_first = atomic_load_explicit(&g_motion_arb[i].gc_static, memory_order_relaxed);
+        live_motion *m = hid_first ? &g_hid_motion[i] : &g_motion[i]; uint64_t t = motion_copy(m, NULL);
+        if (!t) { m = hid_first ? &g_motion[i] : &g_hid_motion[i]; t = motion_copy(m, NULL); }
         if (t > newest) { newest = t; best = m; }
     }
     if (!best && !p && g_phone_mode < 0 && motion_copy(&g_phone_motion, NULL)) best = &g_phone_motion;

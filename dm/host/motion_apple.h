@@ -4,6 +4,7 @@
 // DM_MOTION=0 leaves the sensors off. GCMotion's acceleration / hasRotationRate / manual activation need macOS 11.3 / iOS 14.5, below both platforms' targets.
 #pragma once
 #import <GameController/GameController.h>
+#include <math.h>
 #include <stdlib.h>
 #include "dm_input.h"
 
@@ -24,6 +25,7 @@ static inline void dm_motion_attach(GCController *c, int player) {
         // exactly from the first report; acceleration alone does not qualify. Motion or noise is expected to vary a working gyro, but constant output does not prove a
         // missing sensor, nor varying output a real one. Once qualified, pass stationary/zero samples until detach; each attach starts again. GameSir iPhone retest pending.
         if (!live) {
+            if (!isfinite(rot[0]) || !isfinite(rot[1]) || !isfinite(rot[2])) return;
             if (!primed) { primed = 1; first = m.rotationRate; return; }
             if (m.rotationRate.x == first.x && m.rotationRate.y == first.y && m.rotationRate.z == first.z) return;
             live = 1;

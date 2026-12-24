@@ -1044,6 +1044,67 @@ static void t_motion_hid(void) {
     dm_motion_set_hid(0, flat, turn, motion_now); dm_motion_set_switch(0, (float[]){0, -1, 0}, (float[]){0, 0, 0}); g_phone_mode = 1;
     h_hid_SixStates(&st, 1, &h); CHECK(st.acc[1] == -1, "HID: forced phone selection still wins");
     dm_motion_clear_hid(0); dm_motion_clear_hid(1); dm_motion_clear(0); g_phone_motion.last_ns = 0;
+    // Cross-source static-GC vs live-HID arbitration (#4372):
+    // 1) Static GC (exact zero or sub-milli-rev/s noise) stays in charge while HID is stationary or moves briefly (< 200 ms).
+    g_phone_mode = 0;
+    float zero[3] = {0, 0, 0}, tiny[3] = {0, 0, 0.005f};   // 0.005 rad/s (~0.0008 rev/s) < MOTION_GC_STILL_GYRO
+    motion_now += 1000000000;
+    dm_motion_set(0, flat, zero); dm_motion_set_hid(0, flat, zero, motion_now);
+    for (int i = 0; i < 20; i++) {   // stationary for 300 ms: GC stays in charge
+        motion_now += 15000000;
+        dm_motion_set(0, flat, i & 1 ? tiny : zero); dm_motion_set_hid(0, flat, zero, motion_now);
+    }
+    h_hid_SixStates(&st, 1, &h);
+    CHECK(st.acc[0] == 0 && fabsf(st.gyro[2]) < 0.002f, "HID arb: stationary HID keeps GC");
+    for (int i = 0; i < 10; i++) {   // 150 ms (< 200 ms) of HID tilt/turn: not long enough to override GC
+        motion_now += 15000000;
+        dm_motion_set(0, flat, zero); dm_motion_set_hid(0, tilted, turn, motion_now);
+    }
+    h_hid_SixStates(&st, 1, &h);
+    CHECK(st.acc[0] == 0, "HID arb: brief HID motion (< 200 ms) keeps GC");
+    // 2) Sustained HID movement (>= 200 ms) while GC stays static (including tiny noise) switches to HID,
+    //    and remains on HID even when the controller later holds that tilted pose stationary.
+    for (int i = 0; i < 6; i++) {   // reaches >= 200 ms continuous disagreement
+        motion_now += 15000000;
+        dm_motion_set(0, flat, i & 1 ? tiny : zero); dm_motion_set_hid(0, tilted, turn, motion_now);
+    }
+    h_hid_SixStates(&st, 1, &h);
+    CHECK(fabsf(st.acc[0] - 0.5f) < 1e-4f && st.gyro[2] > 0.99f, "HID arb: static GC yields to sustained moving HID");
+    for (int i = 0; i < 10; i++) {   // user holds tilted pose still: HID stays selected while GC remains static
+        motion_now += 15000000;
+        dm_motion_set(0, flat, zero); dm_motion_set_hid(0, tilted, zero, motion_now);
+    }
+    h_hid_SixStates(&st, 1, &h);
+    CHECK(fabsf(st.acc[0] - 0.5f) < 1e-4f, "HID arb: holding tilted pose still keeps HID while GC stays static");
+    // 3) Real GC motion returns control to GameController.
+    motion_now += 15000000;
+    float gc_tilted[3] = {0, 0.5f, -0.8660254f};
+    dm_motion_set(0, gc_tilted, turn); dm_motion_set_hid(0, tilted, zero, motion_now);
+    h_hid_SixStates(&st, 1, &h);
+    CHECK(fabsf(st.acc[1] - 0.5f) < 1e-4f, "HID arb: real GC motion returns control to GC");
+    // 4) Working GC moving alongside HID stays on GC even across long sustained turns.
+    for (int i = 0; i < 25; i++) {
+        motion_now += 15000000;
+        dm_motion_set(0, gc_tilted, turn); dm_motion_set_hid(0, tilted, turn, motion_now);
+    }
+    h_hid_SixStates(&st, 1, &h);
+    CHECK(fabsf(st.acc[1] - 0.5f) < 1e-4f, "HID arb: moving GC alongside moving HID stays on GC");
+    // 5) Tilt-only HID change (zero gyro, >= 0.15 G tilt) against static GC also switches after 200 ms, and clear resets it.
+    dm_motion_clear(0); dm_motion_clear_hid(0);
+    motion_now += 15000000;
+    dm_motion_set(0, flat, zero); dm_motion_set_hid(0, flat, zero, motion_now);
+    for (int i = 0; i < 16; i++) {
+        motion_now += 15000000;
+        dm_motion_set(0, flat, zero); dm_motion_set_hid(0, tilted, zero, motion_now);
+    }
+    h_hid_SixStates(&st, 1, &h);
+    CHECK(fabsf(st.acc[0] - 0.5f) < 1e-4f, "HID arb: sustained HID tilt alone overrides static GC");
+    dm_motion_clear(0); dm_motion_clear_hid(0);
+    motion_now += 15000000;
+    dm_motion_set(0, flat, zero); dm_motion_set_hid(0, tilted, zero, motion_now);
+    h_hid_SixStates(&st, 1, &h);
+    CHECK(st.acc[0] == 0, "HID arb: clear resets static override");
+    dm_motion_clear_hid(0); dm_motion_clear(0);
     dm_pad_players(1); g_phone_mode = -1;
 }
 // Touch screen reads across docked <-> handheld: every state comes from a hle_touch.c sample, which numbers the states of both modes from one count (t_touch checks the numbers), with

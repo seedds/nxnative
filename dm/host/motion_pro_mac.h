@@ -39,11 +39,12 @@ static int pro_model_of_controller(const char *category, const char *vendor_name
 
 typedef struct pro_device {
     IOHIDDeviceRef hid; uint8_t report[512]; pro_motion motion; uint64_t heard; int model, short_logged;
-    // Automatic per-stick fallback for Pro Controllers whose GameController stick stays zero (#2655):
-    // stick_live: GameController owns the current deflection until pad_read sees zero or the window loses focus;
-    // stick_hid: latched onto report 0x30; stick_since: when continuous raw deflection >= PRO_STICK_TRIG began while GC stayed zero;
+    // Automatic per-stick fallback for Pro Controllers whose GameController stick stays zero (#2655, #4303, #4372):
+    // axis_live[a]: GameController owns axis a (0=LX,1=LY,2=RX,3=RY) until pad_read sees zero on axis a or the window loses focus;
+    // stick_hid[s]: 0=GC, 1=latched onto report 0x30 (may return to GC once), 2=pinned onto report 0x30 until rebind (partial or repeat failure);
+    // stick_reclaimed[s]: stick s returned to GC once already; axis_since[a]: when continuous |d->stick[a]| >= PRO_STICK_TRIG began while GC axis a stayed zero;
     // stick_sent / stick_sent_mask: last values pushed through g_pro_stick_changed (so idle packets never trigger publishes)
-    pad_pro sticks; int32_t stick[4]; int stick_live[2], stick_hid[2]; uint64_t stick_since[2];
+    pad_pro sticks; int32_t stick[4]; int axis_live[4], stick_hid[2], stick_reclaimed[2]; uint64_t axis_since[4];
     int32_t stick_sent[4]; int stick_sent_mask;
     struct pro_device *next;
 } pro_device;   // heard: its last complete report (pro_live)
@@ -54,14 +55,23 @@ static pro_device *g_pro_devices;
 static pro_pairing g_pro_pair[PRO_MODELS] = {[0 ... PRO_MODELS - 1] = {NULL, -1, 0, -1, -1, -1}};
 static int g_pro_active = 1, g_pro_gyro = 1, g_pro_sticks = 1, g_pro_stick_timer;
 static void (*g_pro_changed)(void);
-static int (*g_pro_gc_sticks)(int player, int nonzero[2]);   // front_mac.m: 1 if a paired Pro GCController exists; nonzero[0/1]: left/right stick non-zero in unmappedInput or extendedGamepad
+static int (*g_pro_gc_sticks)(int player, int nonzero[4]);   // front_mac.m: 1 if a paired Pro GCController exists; nonzero[0..3]: LX, LY, RX, RY non-zero in unmappedInput or extendedGamepad
 static void (*g_pro_stick_changed)(int player);              // front_mac.m: reread the paired Pro controller (called only when a latched stick's output changes or clears)
 
 static int pro_sticks_fresh(const pro_device *d, uint64_t now) { return d && d->sticks.seen && now >= d->heard && now - d->heard < PRO_MOTION_STALE_NS; }
 static void pro_stick_reset(pro_device *d) {
     memset(d->stick, 0, sizeof d->stick);
-    memset(d->stick_live, 0, sizeof d->stick_live); memset(d->stick_hid, 0, sizeof d->stick_hid); memset(d->stick_since, 0, sizeof d->stick_since);
+    memset(d->axis_live, 0, sizeof d->axis_live); memset(d->stick_hid, 0, sizeof d->stick_hid);
+    memset(d->stick_reclaimed, 0, sizeof d->stick_reclaimed); memset(d->axis_since, 0, sizeof d->axis_since);
     memset(d->stick_sent, 0, sizeof d->stick_sent); d->stick_sent_mask = 0;
+}
+static int pro_stick_gc_disagrees(const pro_device *d, int s, const int nz[4]) {
+    if (!d->sticks.seen) return 0;
+    for (int i = 0; i < 2; i++) {
+        int a = 2 * s + i;
+        if (!nz[a] && abs(d->stick[a]) >= PRO_STICK_TRIG) return 1;
+    }
+    return 0;
 }
 static int pro_stick_nonzero_sent(const pro_device *d) {
     return d && d->stick_sent_mask && (d->stick_sent[0] || d->stick_sent[1] || d->stick_sent[2] || d->stick_sent[3]);
@@ -84,19 +94,25 @@ static void pro_stick_arm_expire(uint64_t delay_ns) {
         pro_stick_expire();
     });
 }
-// Called from front_mac.m's pad_read before publishing a Switch Pro Controller's state: any non-zero GC stick marks GC live (and returns a latched stick to GC),
-// while any latched stick overrides GC's zero so button presses cannot wipe out a moving HID stick. Returns the substituted stick mask (bit 0 left, bit 1 right).
-static int dm_pro_sticks(int player, const int gc_nonzero[2], int32_t st[4]) {
+// Called from front_mac.m's pad_read before publishing a Switch Pro Controller's state: any non-zero GC axis marks that axis live (and returns a non-pinned latched stick to GC
+// when GC agrees on both axes), while any latched stick overrides GC so button presses or partial GC axes cannot wipe out a moving HID stick. Returns the substituted stick mask (bit 0 left, bit 1 right).
+static int dm_pro_sticks(int player, const int gc_nonzero[4], int32_t st[4]) {
     pro_pairing *g = &g_pro_pair[PRO_MODEL_PRO]; pro_device *d = g->bound;
     if (!g_pro_sticks || !g_pro_active || player != g->player || !d) return 0;
-    if (gc_nonzero) for (int s = 0; s < 2; s++) {
-        // A working stick can go silent later. Re-arm the sustained HID check on release.
-        // Repeated zeroes (e.g. the other stick moving) must leave an in-progress hold alone.
-        if (!gc_nonzero[s]) { d->stick_live[s] = 0; continue; }
-        d->stick_live[s] = 1; d->stick_since[s] = 0;
-        if (d->stick_hid[s]) {
-            d->stick_hid[s] = 0; d->stick_sent_mask &= ~(1 << s); d->stick_sent[2 * s] = d->stick_sent[2 * s + 1] = 0;
-            LOG("[hid] Pro Controller %s stick: GameController active again; returning to GameController", s ? "right" : "left");
+    if (gc_nonzero) {
+        for (int a = 0; a < 4; a++) {
+            // A working axis can go silent later. Re-arm the sustained HID check on release.
+            // Repeated zeroes (e.g. another axis moving) must leave an in-progress hold alone.
+            if (!gc_nonzero[a]) { d->axis_live[a] = 0; continue; }
+            d->axis_live[a] = 1; d->axis_since[a] = 0;
+        }
+        for (int s = 0; s < 2; s++) {
+            if (d->stick_hid[s] != 1) continue;   // 2 = pinned until rebind (partial or repeat failure, #4372)
+            if ((gc_nonzero[2 * s] || gc_nonzero[2 * s + 1]) && !pro_stick_gc_disagrees(d, s, gc_nonzero)) {
+                d->stick_hid[s] = 0; d->stick_reclaimed[s] = 1;
+                d->stick_sent_mask &= ~(1 << s); d->stick_sent[2 * s] = d->stick_sent[2 * s + 1] = 0;
+                LOG("[hid] Pro Controller %s stick: GameController active again; returning to GameController", s ? "right" : "left");
+            }
         }
     }
     if (!pro_sticks_fresh(d, now_ns())) return 0;
@@ -105,33 +121,38 @@ static int dm_pro_sticks(int player, const int gc_nonzero[2], int32_t st[4]) {
     for (int a = 0; a < 4; a++) if (mask & (1 << (a / 2))) st[a] = d->stick[a];
     return mask;
 }
-// Evaluate per-stick fallback on each Pro report 0x30: track raw deflection until a stick stays >= PRO_STICK_TRIG for PRO_STICK_HOLD_NS, and query GameController
-// (including unmappedInput) only right before latching or while already latched—never on idle packets or while both sticks are live (#2655, #3364).
+// Evaluate per-stick fallback on each Pro report 0x30: track raw deflection per axis until an axis stays >= PRO_STICK_TRIG for PRO_STICK_HOLD_NS, and query GameController
+// (including unmappedInput) only right before latching or while non-pinned latched—never on idle packets, while all axes are live, or once both sticks are pinned (#2655, #3364, #4372).
 // Notify front_mac.m only when a latched stick's value or mask changes.
 static void pro_stick_update(pro_device *d, int player, uint64_t now) {
     if (!g_pro_gc_sticks) return;
-    int check_gc = d->stick_hid[0] || d->stick_hid[1];
-    int ready[2] = {0, 0};
-    for (int s = 0; s < 2; s++) {
-        if (d->stick_live[s] || d->stick_hid[s]) continue;
-        int moved = abs(d->stick[2 * s]) >= PRO_STICK_TRIG || abs(d->stick[2 * s + 1]) >= PRO_STICK_TRIG;
-        if (!moved) d->stick_since[s] = 0;
-        else if (!d->stick_since[s]) d->stick_since[s] = now;
-        else if (now >= d->stick_since[s] && now - d->stick_since[s] >= PRO_STICK_HOLD_NS) { ready[s] = 1; check_gc = 1; }
+    int check_gc = d->stick_hid[0] == 1 || d->stick_hid[1] == 1;
+    int ready[4] = {0, 0, 0, 0};
+    for (int a = 0; a < 4; a++) {
+        int s = a / 2;
+        if (d->axis_live[a] || d->stick_hid[s]) continue;
+        if (abs(d->stick[a]) < PRO_STICK_TRIG) d->axis_since[a] = 0;
+        else if (!d->axis_since[a]) d->axis_since[a] = now;
+        else if (now >= d->axis_since[a] && now - d->axis_since[a] >= PRO_STICK_HOLD_NS) { ready[a] = 1; check_gc = 1; }
     }
     if (check_gc) {
-        int nz[2] = {0, 0};
+        int nz[4] = {0, 0, 0, 0};
         if (!g_pro_gc_sticks(player, nz)) return;
+        for (int a = 0; a < 4; a++) if (nz[a]) { d->axis_live[a] = 1; d->axis_since[a] = 0; }
         for (int s = 0; s < 2; s++) {
-            if (nz[s]) {
-                d->stick_live[s] = 1; d->stick_since[s] = 0;
-                if (d->stick_hid[s]) {
-                    d->stick_hid[s] = 0;
+            int x = 2 * s, y = 2 * s + 1;
+            if (d->stick_hid[s] == 1) {
+                if ((nz[x] || nz[y]) && !pro_stick_gc_disagrees(d, s, nz)) {
+                    d->stick_hid[s] = 0; d->stick_reclaimed[s] = 1;
                     LOG("[hid] Pro Controller %s stick: GameController active again; returning to GameController", s ? "right" : "left");
                 }
-            } else if (ready[s] && !d->stick_live[s] && !d->stick_hid[s]) {
-                d->stick_hid[s] = 1;
-                LOG("[hid] Pro Controller %s stick: GameController reads zero while HID moves; reading from report 0x30 (DM_PRO_STICKS=0 keeps GameController)", s ? "right" : "left");
+            } else if (!d->stick_hid[s] && ((ready[x] && !nz[x]) || (ready[y] && !nz[y]))) {
+                // If GC already returned once on this stick, or is non-zero on the other axis right now, GC is partial/flaky: pin to report 0x30 until rebind.
+                int pin = d->stick_reclaimed[s] || nz[x] || nz[y];
+                d->stick_hid[s] = pin ? 2 : 1;
+                d->axis_since[x] = d->axis_since[y] = 0;
+                LOG("[hid] Pro Controller %s stick: GameController reads zero while HID moves; %s (DM_PRO_STICKS=0 keeps GameController)",
+                    s ? "right" : "left", pin ? "keeping report 0x30 for this connection" : "reading from report 0x30");
             }
         }
     }
@@ -186,8 +207,8 @@ static void dm_motion_pro_active(int active) {
             g->bound->motion = (pro_motion){0};
             if (m == PRO_MODEL_PRO) {
                 // pad_read can miss a release in the background. Keep any HID latch.
-                if (!active) memset(g->bound->stick_live, 0, sizeof g->bound->stick_live);
-                memset(g->bound->stick_since, 0, sizeof g->bound->stick_since);
+                if (!active) memset(g->bound->axis_live, 0, sizeof g->bound->axis_live);
+                memset(g->bound->axis_since, 0, sizeof g->bound->axis_since);
                 memset(g->bound->stick_sent, 0, sizeof g->bound->stick_sent);
                 g->bound->stick_sent_mask = 0;
             }
@@ -207,7 +228,8 @@ static void pro_report(void *ctx, IOReturn result, void *sender, IOHIDReportType
         return;
     }
     uint64_t now = now_ns(); int was = pro_live(d->heard, now);
-    int want_sticks = d->model == PRO_MODEL_PRO && g_pro_sticks && !(d->stick_live[0] && d->stick_live[1]);
+    int all_gc_live = !d->stick_hid[0] && !d->stick_hid[1] && d->axis_live[0] && d->axis_live[1] && d->axis_live[2] && d->axis_live[3];
+    int want_sticks = d->model == PRO_MODEL_PRO && g_pro_sticks && !all_gc_live;
     if (want_sticks) {
         if (!was) d->sticks = (pad_pro){0};
         uint64_t buttons;
@@ -217,7 +239,8 @@ static void pro_report(void *ctx, IOReturn result, void *sender, IOHIDReportType
     // A continuous stream must also release another device that fell silent, including a preferred model holding the same merged player.
     if (!was && g_pro_changed) g_pro_changed(); else pro_route();
     if (!g_pro_active || d != g->bound) return;
-    if (want_sticks && !(d->stick_live[0] && d->stick_live[1])) pro_stick_update(d, g->player, now);
+    if (want_sticks && !(!d->stick_hid[0] && !d->stick_hid[1] && d->axis_live[0] && d->axis_live[1] && d->axis_live[2] && d->axis_live[3]))
+        pro_stick_update(d, g->player, now);
     if (!g_pro_gyro) return;
     pro_motion_sample samples[3];
     int n = m->decode(&d->motion, r, (size_t)len, now, samples);
@@ -254,7 +277,7 @@ static void pro_removed(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef
     if (g_pro_changed) g_pro_changed(); else pro_route();
     CFRelease(d->hid); free(d);
 }
-static void dm_motion_pro_start(void (*changed)(void), int (*gc_sticks)(int, int[2]), void (*stick_changed)(int)) {
+static void dm_motion_pro_start(void (*changed)(void), int (*gc_sticks)(int, int[4]), void (*stick_changed)(int)) {
     const char *e = getenv("DM_MOTION"), *h = getenv("DM_MOTION_HID"), *s = getenv("DM_PRO_STICKS");
     g_pro_gyro = !(e && !atoi(e)) && !(h && !atoi(h));
     g_pro_sticks = !(s && !atoi(s));

@@ -492,14 +492,14 @@ static void pad_lights(GCController *c, int p);
 static void pads_motion_changed(GCController *gone);
 // GameController's controllers that the host reads from their HID reports instead, so they stay unread here: identical pads (pad_hid_mac.h) and original Joy-Cons (pad_jc1_mac.h)
 static int pad_gc_unread(GCController *c) { return hidpad_gc_unread(c) || jc1_gc_unread(c); }
-// Passive Switch Pro HID stick fallback (motion_pro_mac.h): check both mapped and unmapped GameController sticks so a system-remapped axis still counts as live
+// Passive Switch Pro HID stick fallback (motion_pro_mac.h): check both mapped and unmapped GameController axes so a system-remapped axis still counts as live
 static GCController *g_pro_gc, *g_pro_gc_prev, *g_pro_gc_gone;
-static int pro_gc_stick_nonzero(GCController *c, int right) {
+static void pro_gc_stick_axes_nonzero(GCController *c, int right, int nz[2]) {
     GCExtendedGamepad *g = c.extendedGamepad;
     GCControllerDirectionPad *d = right ? g.rightThumbstick : g.leftThumbstick;
-    if (d.xAxis.value != 0.f || d.yAxis.value != 0.f) return 1;
     id<GCDirectionPadElement> u = c.input.unmappedInput.dpads[right ? GCInputRightThumbstick : GCInputLeftThumbstick];
-    return u && (u.xAxis.value != 0.f || u.yAxis.value != 0.f);
+    nz[0] = d.xAxis.value != 0.f || (u && u.xAxis.value != 0.f);
+    nz[1] = d.yAxis.value != 0.f || (u && u.yAxis.value != 0.f);
 }
 static uint64_t pad_gc_buttons(GCExtendedGamepad *g) {
     uint64_t m = dm_pad_face(g);   // by position, a Nintendo pad by its labels
@@ -530,8 +530,8 @@ static void pad_read(GCExtendedGamepad *g) {
     stick_deadzone_stick_f(g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
     stick_deadzone_stick_f(g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value, stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
     if (g_pro_sticks && [g.controller.productCategory isEqualToString:@"Switch Pro Controller"] && !pad_gc_unread(g.controller)) {
-        int nz[2] = {g.leftThumbstick.xAxis.value != 0.f || g.leftThumbstick.yAxis.value != 0.f,
-                     g.rightThumbstick.xAxis.value != 0.f || g.rightThumbstick.yAxis.value != 0.f};
+        int nz[4] = {g.leftThumbstick.xAxis.value != 0.f, g.leftThumbstick.yAxis.value != 0.f,
+                     g.rightThumbstick.xAxis.value != 0.f, g.rightThumbstick.yAxis.value != 0.f};
         dm_pro_sticks(p, nz, st);
     }
     pad_set(p, m, st[0], st[1], st[2], st[3]);
@@ -564,10 +564,10 @@ static void pad_lights(GCController *c, int p) {
 static void npad_name(int p, char *out, size_t cap) { uint32_t id = dm_player_npad(p); if (id == 0x20) snprintf(out, cap, "handheld"); else snprintf(out, cap, "%u", id); }
 // The players' raw HID motion and Pro stick fallback follow the controllers (gone: one just removed, still listed): each model in motion_pro_mac.h counted on its own
 static int pro_gc_player(GCController *c) { return g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c); }
-static int pro_gc_sticks(int player, int nz[2]) {
+static int pro_gc_sticks(int player, int nz[4]) {
     GCController *c = g_pro_gc;
     if (!c || !c.extendedGamepad || pad_gc_unread(c) || pro_gc_player(c) != player) return 0;
-    nz[0] = pro_gc_stick_nonzero(c, 0); nz[1] = pro_gc_stick_nonzero(c, 1);
+    pro_gc_stick_axes_nonzero(c, 0, &nz[0]); pro_gc_stick_axes_nonzero(c, 1, &nz[2]);
     return 1;
 }
 static void pro_stick_changed(int player) {

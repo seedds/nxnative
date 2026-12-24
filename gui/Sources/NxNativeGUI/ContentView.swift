@@ -551,6 +551,14 @@ struct ContentView: View {
                 Button("Choose…") { pickFolderInto($state.buildConfig.aocDir) }
             }
             HStack(spacing: 8) {
+                Text("RomFS Mods")
+                    .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
+                TextField("Optional mod romfs folders, separated by : (--romfs-overlay)", text: $state.buildConfig.romfsOverlayDir)
+                    .textFieldStyle(.roundedBorder)
+                    .help("Each mod's romfs folder, packed into the app over the game's own files. Where two mods replace the same file, the first folder wins.")
+                Button("Add…") { pickRomFSOverlays() }
+            }
+            HStack(spacing: 8) {
                 Text("Custom Icon")
                     .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
                 TextField("Optional PNG/JPEG (--icon)", text: $state.buildConfig.iconPath)
@@ -949,6 +957,19 @@ struct ContentView: View {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         if panel.runModal() == .OK, let url = panel.url { binding.wrappedValue = url.path }
+    }
+
+    private func pickRomFSOverlays() {
+        let panel = NSOpenPanel()
+        panel.title = "Add RomFS Mod Folders"
+        panel.message = "Select each mod's romfs folder. Folders are added after those already listed; the first one wins where two replace the same file."
+        panel.prompt = "Add"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            state.buildConfig.addRomFSOverlays(panel.urls.map(\.path))
+        }
     }
 
     private func pickFileInto(_ binding: Binding<String>) {

@@ -203,6 +203,79 @@ class Icon(unittest.TestCase):
         self.assertEqual(self.out.read_bytes()[:4], b'icns')
 
 
+class PreserveAppUpdate(unittest.TestCase):
+    def setUp(self):
+        TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        self.tmp = Path(tempfile.mkdtemp(prefix='preserve-app-', dir=TEST_ROOT))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.out, self.stage = self.tmp / 'Game.app', self.tmp / 'Game.app.partial'
+        for app, host in ((self.out, b'old'), (self.stage, b'new')):
+            bundle = app / 'Contents/PlugIns/GameData.bundle/Contents/Resources'
+            bundle.mkdir(parents=True)
+            (bundle / 'large.img').write_bytes(b'game data')
+            (app / 'Contents/MacOS').mkdir()
+            (app / 'Contents/MacOS/dmhost').write_bytes(host)
+            seal = app / 'Contents/_CodeSignature/CodeResources'
+            seal.parent.mkdir()
+            seal.write_bytes(plistlib.dumps({'files2': {'PlugIns/GameData.bundle': {'cdhash': b'unchanged'}}}))
+
+    def test_keeps_app_and_bundle_inodes_and_undoes_the_update(self):
+        image = 'Contents/PlugIns/GameData.bundle/Contents/Resources/large.img'
+        app_ino, file_ino = self.out.stat().st_ino, (self.out / image).stat().st_ino
+        with mock.patch.object(pack_app, 'run') as run:
+            undo, backup = pack_app.preserve_update(self.stage, self.out, Path('/usr/bin/codesign'), {'GameData'})
+        run.assert_called_once_with([Path('/usr/bin/codesign'), '--verify', '--strict', self.out])
+        self.assertEqual(self.out.stat().st_ino, app_ino)
+        self.assertEqual((self.out / image).stat().st_ino, file_ino)
+        self.assertEqual((self.out / 'Contents/MacOS/dmhost').read_bytes(), b'new')
+        undo()
+        self.assertEqual((self.out / 'Contents/MacOS/dmhost').read_bytes(), b'old')
+        self.assertEqual((self.stage / 'Contents/MacOS/dmhost').read_bytes(), b'new')
+        self.assertFalse(backup.exists())
+
+    def test_unvalidated_nested_bundle_is_replaced_despite_matching_code_hash(self):
+        for app in (self.out, self.stage):
+            shader = app / 'Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/lib'
+            shader.parent.mkdir(parents=True)
+            shader.write_bytes(b'same')
+            seal = app / 'Contents/_CodeSignature/CodeResources'
+            entries = plistlib.loads(seal.read_bytes())
+            entries['files2']['PlugIns/ShaderLibraries.bundle'] = {'cdhash': b'same-shader'}
+            seal.write_bytes(plistlib.dumps(entries))
+        shader = self.out / 'Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/lib'
+        old_inode = shader.stat().st_ino
+        with mock.patch.object(pack_app, 'run'):
+            undo, backup = pack_app.preserve_update(self.stage, self.out, Path('/usr/bin/codesign'), {'GameData'})
+        self.assertNotEqual(shader.stat().st_ino, old_inode)
+        undo()
+        self.assertEqual(shader.stat().st_ino, old_inode)
+        self.assertFalse(backup.exists())
+
+    def test_signature_failure_uses_atomic_swap_after_restoring_both_apps(self):
+        with mock.patch.object(pack_app, 'run', side_effect=SystemExit('invalid signature')):
+            self.assertIsNone(pack_app.preserve_update(self.stage, self.out, Path('/usr/bin/codesign'), {'GameData'}))
+        self.assertEqual((self.out / 'Contents/MacOS/dmhost').read_bytes(), b'old')
+        self.assertEqual((self.stage / 'Contents/MacOS/dmhost').read_bytes(), b'new')
+
+    def test_failed_rename_restores_the_installed_app(self):
+        original = os.rename
+        failed = self.stage / 'Contents/MacOS/dmhost'
+        def rename(src, dst):
+            if Path(src) == failed: raise OSError(errno.EIO, 'move failed')
+            return original(src, dst)
+        with mock.patch.object(os, 'rename', rename):
+            with self.assertRaisesRegex(OSError, 'move failed'):
+                pack_app.preserve_update(self.stage, self.out, Path('/usr/bin/codesign'), {'GameData'})
+        self.assertEqual((self.out / 'Contents/MacOS/dmhost').read_bytes(), b'old')
+        self.assertEqual((self.stage / 'Contents/MacOS/dmhost').read_bytes(), b'new')
+
+    def test_without_matching_nested_seal_uses_atomic_swap(self):
+        (self.out / 'Contents/_CodeSignature/CodeResources').unlink()
+        with mock.patch.object(pack_app, 'run') as run:
+            self.assertIsNone(pack_app.preserve_update(self.stage, self.out, Path('/usr/bin/codesign'), {'GameData'}))
+        run.assert_not_called()
+
+
 class PackReuse(unittest.TestCase):
     """Call the real pack entry point; only external compiler, icon and signing tools are faked. No host is run."""
     def setUp(self):
@@ -851,6 +924,40 @@ class PackReuse(unittest.TestCase):
         self.failed_tool = 'sips'
         with self.assertRaisesRegex(SystemExit, 'fixture sips failed'): self.pack()
         self.assertFalse(any('-o' in c or '--sign' in c or c[0] == '/bin/cp' for c in self.commands))
+
+    def test_host_update_keeps_installed_app_and_data_bundle_inodes(self):
+        def signed(app, *_):
+            path = app / 'Contents/_CodeSignature/CodeResources'
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(plistlib.dumps({'files2': {'PlugIns/GameData.bundle': {'cdhash': b'same-data'}}}))
+        def copied(srcs, dst, _):
+            dst = Path(dst)
+            for src in srcs:
+                src = Path(src)
+                target = dst / src.name if dst.is_dir() else dst
+                if src.is_dir(): shutil.copytree(src, target, symlinks=True)
+                elif src.is_symlink(): target.symlink_to(os.readlink(src))
+                else: shutil.copy2(src, target)
+        with mock.patch.object(pack_app, 'sign', signed), mock.patch.object(pack_app, 'copy', copied):
+            self.pack()
+            app = Path(self.args.out)
+            game = app / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs/marker'
+            before = app.stat().st_ino, game.stat().st_ino
+            (self.tmp / 'dmhost').write_bytes(b'new host')
+            self.pack()
+            self.assertEqual((app.stat().st_ino, game.stat().st_ino), before)
+            self.assertEqual((app / 'Contents/MacOS/dmhost').read_bytes(), b'new host')
+            self.assertTrue(any('--verify' in c and '--strict' in c for c in self.commands))
+            self.assert_reused()
+            (self.tmp / 'dmhost').write_bytes(b'third host')
+            with mock.patch.object(pack_app, 'write_key', side_effect=OSError('key failed')):
+                with self.assertRaisesRegex(OSError, 'key failed'): self.pack()
+            self.assertEqual((app.stat().st_ino, game.stat().st_ino), before)
+            self.assertEqual((app / 'Contents/MacOS/dmhost').read_bytes(), b'new host')
+            self.assertFalse(self.key.exists())
+            self.pack()
+            self.assertEqual((app.stat().st_ino, game.stat().st_ino), before)
+            self.assertEqual((app / 'Contents/MacOS/dmhost').read_bytes(), b'third host')
 
     def test_failed_atomic_replacement_drops_key_and_keeps_old_app(self):
         self.pack(); before = (Path(self.args.out) / 'Contents/Info.plist').read_bytes()

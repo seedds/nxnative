@@ -13806,6 +13806,15 @@ static const img_ent *msl_image_file_slot(NSString *path, romfs_img **img, int *
 static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
     return msl_image_file_slot(path, img, NULL);
 }
+static int msl_has_packaged(NSString *key) {
+    uint8_t idx = msl_lib_index(key);
+    NSString *dir = msl_dir_at(idx);
+    if (!dir.length) return 0;
+    NSString *jp = [NSString stringWithFormat:@"%@/%@_b.json", dir, key];
+    if (!access(jp.fileSystemRepresentation, F_OK)) return 1;
+    romfs_img *m;
+    return msl_image_file(jp, &m) != NULL;
+}
 // Map the packed shader image (b-<chain>.img) once when the task map has room for it plus the 2 GiB runtime reserve (as arch_admit uses), so every library in the image is handed
 // to Metal as a zero-copy dispatch_data subrange: one VM mapping and reclaimable clean file pages on both macOS and iOS, instead of thousands of per-library mappings (#2965) or
 // copying ~1.3-1.5 GB of libraries into dirty malloc on iOS. Deferred to the first library load (after pso4_init admits pipeline archives); falls back cleanly to per-entry mapping
@@ -13888,7 +13897,8 @@ static void warm_start(void);
 static void shmap_read_once(void) { static dispatch_once_t once; dispatch_once(&once, ^{ shmap_read(); }); }
 // That, then the prewarm (warm_start) once: the submit thread and the tools only. The flag is set before warm_start runs, so a call from inside it (pso_prebuild) returns at
 // once; inside the dispatch_once that call re-entered it and libdispatch aborted (Tears of the Kingdom and Pokémon Scarlet at boot, chain d0e99bd4b2fe)
-static void shmap_load(void) { shmap_read_once(); static int warmed; if (!warmed) { warmed = 1; warm_start(); } }
+static _Atomic int g_pso_prefetch_ready;
+static void shmap_load(void) { shmap_read_once(); static int warmed; if (!warmed) { warmed = 1; warm_start(); atomic_store_explicit(&g_pso_prefetch_ready, 1, memory_order_release); } }
 // c1_full.tsv / cb_extent.tsv header match: exact "# chain b-<V> inputs <digest>", or followed by a space (older tables with a clock stamp)
 static BOOL table_head_ok(NSString *head, NSString *want) {
     if (!head) return NO;
@@ -22367,6 +22377,32 @@ static int hybrid_on(void) {
     if (v < 0) { const char *e = getenv("DM_PSO_HYBRID"); pso4_init(); v = g_comp4 && !(e && !strcmp(e, "0")); if (!v) MLOG("hybrid pipelines off: a draw whose pipeline is not built yet waits for it"); }
     return v;
 }
+// Async non-blocking PSO fallback: when a gameplay draw misses both the archive and its pulling stand-in (or native task/mesh archive),
+// queue its compile on pp_bg_queue() and skip that draw for ~2-3 frames instead of blocking the submit thread 30-300 ms.
+// Enabled by default for live interactive windowed runs (DM_WINDOW!=0, no DM_NVN_CAPTURE) after frame 10 (never skips boot LUT/init passes,
+// transform feedback, or storage-writing draws). DM_PSO_ASYNC_SKIP=0 disables; DM_PSO_ASYNC_SKIP=1 enables; DM_PSO_ASYNC_SKIP=force enables from frame 0 (tests).
+static _Atomic uint64_t g_pso_async_skips;
+static int g_pso_async_mode = -1;
+static int pso_async_skip_mode(void) {
+    if (g_pso_async_mode < 0) {
+        const char *e = getenv("DM_PSO_ASYNC_SKIP");
+        if (e && *e) {
+            g_pso_async_mode = !strcmp(e, "0") ? 0 : !strcmp(e, "force") ? 2 : 1;
+        } else {
+            const char *win = getenv("DM_WINDOW");
+            int windowed = win && strcmp(win, "0") != 0;
+            g_pso_async_mode = (windowed && !getenv("DM_NVN_CAPTURE") && hybrid_on()) ? 1 : 0;
+        }
+        if (g_pso_async_mode) MLOG("async non-blocking PSO compile: on (DM_PSO_ASYNC_SKIP=0 turns it off)");
+    }
+    return g_pso_async_mode;
+}
+static int pso_async_skip_ready(NvProg *pr) {
+    int m = pso_async_skip_mode();
+    if (!m || !hybrid_on() || S.rast_discard || S.tf_on || g_pso_lmap) return 0;
+    if (pr && prog_swrites(pr)) return 0;
+    return m == 2 || atomic_load_explicit(&g_cur_frame, memory_order_relaxed) >= 10;
+}
 static nvn_hmap g_pso_hy = {.klen = sizeof(pso_key)};   // pulling pipelines by the key they stand in for (submit thread)
 static nvn_hmap g_pso_hy_evict = {.klen = sizeof(pso_key)}, g_pso_hy_warm = {.klen = sizeof(pso_key)};
 static int g_pso_pull;   // the pipeline pso_get_ returned reads its vertex streams through the layout block
@@ -22460,6 +22496,12 @@ void mtl_pso_line(char *o, size_t n) {
         snprintf(o + o3, n > o3 ? n - o3 : 0, "; bias-clamp draws %llu (skipped active-FS %llu, vs libs %llu)",
                  (unsigned long long)g_bc_draws, (unsigned long long)g_bc_skipped_fs, (unsigned long long)g_bc_loaded);
     }
+    static uint64_t pas; uint64_t as = atomic_load_explicit(&g_pso_async_skips, memory_order_relaxed);
+    if (as > pas) {
+        size_t o4 = strlen(o);
+        snprintf(o + o4, n > o4 ? n - o4 : 0, "; async PSO skips %llu", (unsigned long long)(as - pas));
+    }
+    pas = as;
     pca = ca; pcr = cr; pcb = cb; pcl = cl; pcn = cn;
 }
 
@@ -22934,6 +22976,15 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
                     g_pso_pull = 1; g_hy_ns += bp_now() - bt;
                     if (pso_predict_due(st == 0)) { uint64_t t0 = bp_now(); pso_predict_rest(); g_bp_pso_ns += bp_now() - t0; }
                     return (__bridge void *)h;
+                }
+                if (pso_async_skip_ready(pr)) {
+                    int kicked = (st == 0) ? pso_pend_demand(&k, vs, fs) : 1;
+                    if (kicked || st == 1) {
+                        demand_record(&k, vs, fs);
+                        atomic_fetch_add_explicit(&g_pso_async_skips, 1, memory_order_relaxed);
+                        if (pso_predict_due(st == 0)) { uint64_t t0 = bp_now(); pso_predict_rest(); g_bp_pso_ns += bp_now() - t0; }
+                        return NULL;
+                    }
                 }
             }
         }
@@ -30160,6 +30211,7 @@ static void shader_prefetch_rest(void) {
             if (st < 0) continue;
             NSString *lk = [k stringByAppendingString:@"_b"], *ck = shcache_key(lk, st, zero);
             if (g_shcache[ck] || [seen containsObject:ck]) continue;
+            if (!msl_has_packaged(k) && !live_lookup(k)) continue;   // skip unseen shaders on partial (--seen-shaders) builds
             [seen addObject:ck]; [keys addObject:lk]; [ckeys addObject:ck]; [stages addObject:@(st)]; [depths addObject:@(zero)];
         }
     }
@@ -35608,6 +35660,133 @@ static int prefetch_on(void) {
     }
     return v;
 }
+// Low-priority background pipeline prefetch at nvnProgramSetShaders: pre-compiles unarchived compute pipelines
+// and (VS, PS) pulling bases during area loads so first dispatches and draws avoid synchronous compile stutters.
+// Runs on dedicated QOS_CLASS_BACKGROUND queues (separate from pp_bg_queue) and caps in-flight work so demanded draws never wait behind it.
+enum { PROGPF_PSO_INFLIGHT_MAX = 32, PROGPF_PAIR_SEEN_MAX = 8192 };
+static _Atomic int g_progpf_pso_on = -1, g_progpf_pso_inflight;
+static os_unfair_lock g_progpf_pso_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableSet<NSString *> *g_progpf_cps_seen, *g_progpf_pair_seen;
+
+static int progpf_pso_on(void) {
+    int v = atomic_load_explicit(&g_progpf_pso_on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("DM_PSO_PREFETCH");
+        if (e && *e) {
+            v = strcmp(e, "0") != 0;
+        } else {
+            const char *win = getenv("DM_WINDOW");
+            int windowed = win && strcmp(win, "0") != 0;
+            uint64_t ws = g_dev ? g_dev.recommendedMaxWorkingSetSize : 0;
+            v = windowed && !getenv("DM_NVN_CAPTURE") && !small_working_set(ws);
+        }
+        int expected = -1;
+        if (!atomic_compare_exchange_strong_explicit(&g_progpf_pso_on, &expected, v, memory_order_relaxed, memory_order_relaxed))
+            v = expected;
+    }
+    return v;
+}
+
+static dispatch_queue_t progpf_pso_queue(void) {
+    static dispatch_queue_t q[2]; static _Atomic unsigned rr; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (int i = 0; i < 2; i++)
+            q[i] = dispatch_queue_create("dm.nvn.progpf-pso", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0));
+    });
+    return q[atomic_fetch_add(&rr, 1) & 1u];
+}
+
+static void progpf_precompile_compute(NvShader *cs, NSString *ck, int skip_if_archived) {
+    if (!cs || !cs->fn || !g_comp4 || atomic_load_explicit(&g_warm_stop, memory_order_relaxed)) return;
+    int offs[2];
+    int noff = warm_compute_offs(cs, pool_mark_skip_mode() != 0, offs);
+    for (int vi = 0; vi < noff; vi++) {
+        if (skip_if_archived) {
+            MTL4FunctionDescriptor *fd = fn4_of_b(cs->fn, offs[vi]);
+            if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
+                MTL4ComputePipelineDescriptor *cd = [MTL4ComputePipelineDescriptor new];
+                cd.computeFunctionDescriptor = fd;
+                if (arch_index_has_sparse_ex(cd, 1, NULL, NULL, NULL, NULL)) continue;
+            }
+        }
+        NSError *e = nil; int arch = 0;
+        id<MTLComputePipelineState> ps = cps_new_b_a(cs->fn, offs[vi], &e, &arch);
+        if (!ps) continue;
+        NSUInteger want = (NSUInteger)MAX(cs->rf.tg[0], 1) * MAX(cs->rf.tg[1], 1) * MAX(cs->rf.tg[2], 1);
+        if (!cs->builtin && cs->rf.tg[0] && want > ps.maxTotalThreadsPerThreadgroup) continue;
+        WarmItem *item = [WarmItem new];
+        item->kind = 2; item->off = offs[vi]; item->archived = arch; item->key = ck; item->shader = cs; item->object = ps;
+        warm_enqueue(item);
+    }
+}
+
+static void progpf_kick_compute(NvShader *cs, NSString *ck) {
+    if (!cs || !cs->fn || !progpf_pso_on() || !atomic_load_explicit(&g_pso_prefetch_ready, memory_order_acquire)) return;
+    if (atomic_load_explicit(&g_warm_running, memory_order_acquire) || atomic_load_explicit(&g_warm_stop, memory_order_relaxed)) return;
+    if (!g_comp4 || warm_budget_exceeded()) return;
+    if (atomic_load_explicit(&g_progpf_pso_inflight, memory_order_relaxed) >= PROGPF_PSO_INFLIGHT_MAX) return;
+    os_unfair_lock_lock(&g_progpf_pso_lock);
+    if (!g_progpf_cps_seen) g_progpf_cps_seen = [NSMutableSet set];
+    int fresh = ![g_progpf_cps_seen containsObject:ck];
+    if (fresh) [g_progpf_cps_seen addObject:ck];
+    os_unfair_lock_unlock(&g_progpf_pso_lock);
+    if (!fresh) return;
+    atomic_fetch_add_explicit(&g_progpf_pso_inflight, 1, memory_order_relaxed);
+    dispatch_async(progpf_pso_queue(), ^{ @autoreleasepool {
+        if (!atomic_load_explicit(&g_warm_stop, memory_order_relaxed) && !warm_budget_exceeded())
+            progpf_precompile_compute(cs, ck, 1);
+        atomic_fetch_sub_explicit(&g_progpf_pso_inflight, 1, memory_order_relaxed);
+    } });
+}
+
+static void progpf_kick_pull_pair(NSString *vs_k, NSString *ps_k, int zero, uint32_t gen) {
+    if (!vs_k.length || !ps_k.length || !progpf_pso_on() || !atomic_load_explicit(&g_pso_prefetch_ready, memory_order_acquire)) return;
+    if (atomic_load_explicit(&g_warm_running, memory_order_acquire) || atomic_load_explicit(&g_warm_stop, memory_order_relaxed)) return;
+    if (!g_comp4 || !hybrid_on() || warm_budget_exceeded()) return;
+    if (atomic_load_explicit(&g_progpf_pso_inflight, memory_order_relaxed) >= PROGPF_PSO_INFLIGHT_MAX) return;
+    NSString *pk = [NSString stringWithFormat:@"%@:%@:%d", vs_k, ps_k, zero ? 1 : 0];
+    os_unfair_lock_lock(&g_progpf_pso_lock);
+    if (!g_progpf_pair_seen) g_progpf_pair_seen = [NSMutableSet set];
+    int fresh = g_progpf_pair_seen.count < PROGPF_PAIR_SEEN_MAX && ![g_progpf_pair_seen containsObject:pk];
+    if (fresh) [g_progpf_pair_seen addObject:pk];
+    os_unfair_lock_unlock(&g_progpf_pso_lock);
+    if (!fresh) return;
+    atomic_fetch_add_explicit(&g_progpf_pso_inflight, 1, memory_order_relaxed);
+    dispatch_async(progpf_pso_queue(), ^{ @autoreleasepool {
+        if (!atomic_load_explicit(&g_warm_stop, memory_order_relaxed) && !warm_budget_exceeded()) {
+            NSString *vpc = [vs_k stringByAppendingString:@"_b"], *ppc = [ps_k stringByAppendingString:@"_b"];
+            NvShader *vs = shader_load_z(vpc, 0, 0, zero, gen);
+            if (vs && vs->has_pull && !vs->layer_out) {
+                id<MTLFunction> pf = pull_fn(vs);
+                NvShader *ps = pf ? shader_load_z(ppc, 1, 0, zero, gen) : nil;
+                if (pf && ps && ps->fn && !ps->rf.reads_prim_id) {
+                    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+                    d.vertexFunction = pf; d.fragmentFunction = ps->fn;
+                    d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+                    d.rasterSampleCount = 1; d.alphaToCoverageEnabled = NO; d.rasterizationEnabled = YES;
+                    d.maxVertexAmplificationCount = 1;
+                    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                    d.label = PSO_PULL;
+                    uint64_t off = FN_OFF_BORDER | FN_OFF_SPARSE | (sb_checked_need(vs, ps) ? 0u : FN_OFF_SB);
+                    // Index-only probe first (0 GPU RAM allocated for already-archived pairs); only compile when missing from archives
+                    pbase_key bk; pbase_key_of(d, off, &bk);
+                    os_unfair_lock_lock(&g_pbase_lock);
+                    int in_mem = pso_gen_peek(&g_pbase, &g_pbase_warm, &bk) != NULL;
+                    os_unfair_lock_unlock(&g_pbase_lock);
+                    if (!in_mem) {
+                        MTL4RenderPipelineDescriptor *b = pso_desc4(d, 1, off);
+                        if (!b || !arch_index_has_sparse_ex(b, 0, NULL, NULL, NULL, NULL)) {
+                            NSError *e = nil;
+                            (void)pso_build(d, off, &e);
+                        }
+                    }
+                }
+            }
+        }
+        atomic_fetch_sub_explicit(&g_progpf_pso_inflight, 1, memory_order_relaxed);
+    } });
+}
+
 void mtl_prog_prefetch(const prog_t *cp) {
     prog_t *p = (prog_t *)cp;
     if (!g_dev) return;
@@ -35620,6 +35799,8 @@ void mtl_prog_prefetch(const prog_t *cp) {
 #endif
     shmap_read_once();   // the map only: the prewarm starts on the submit thread (shmap_load)
     int zero = program_depth_zero(p);
+    uint32_t gen = atomic_load(&g_depth_dev_gen);
+    NSString *vs_ready_k = nil, *ps_ready_k = nil;
     for (unsigned i = 0; i < p->nstage; i++) {
         uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
         NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
@@ -35632,8 +35813,10 @@ void mtl_prog_prefetch(const prog_t *cp) {
 #endif
         if (!prefetch) continue;
         int st = stage ? stage_of(stage) : -1;
-        if (st < 0) continue;   // not in the package: a built-in kernel (prog_get)
-        uint32_t gen = atomic_load(&g_depth_dev_gen);
+        if (st < 0 || st >= 6) continue;   // not in the package: a built-in kernel or RT (prog_get)
+        if (!msl_has_packaged(k) && !live_lookup(k)) continue;   // not built yet: avoid logging spurious load errors during scene preload
+        if (st == 0) vs_ready_k = k;
+        else if (st == 1) ps_ready_k = k;
         NSString *pc = [k stringByAppendingString:@"_b"], *ck = shcache_key(pc, st, zero);
         if (!progpf_first(ck)) continue;
         dispatch_async(progpf_queue(), ^{ @autoreleasepool {
@@ -35641,9 +35824,12 @@ void mtl_prog_prefetch(const prog_t *cp) {
             if (sh && st == 0 && sh->has_pull && !sh->layer_out && hybrid_on()) pull_load(sh);   // its pulling entry too, as the prewarm does (warm_shader)
             if (!sh) return;
             WarmItem *item = [WarmItem new]; item->kind = 0; item->key = ck; item->shader = sh; warm_enqueue(item);
+            if (st == 5) progpf_kick_compute(sh, ck);
             if (!g_progpf_loaded++) MLOG("shader prefetch at program creation: first library %s loaded in the background (DM_NVN_PREFETCH=0 turns it off)", pc.UTF8String);
         } });
     }
+    if (vs_ready_k && ps_ready_k)
+        progpf_kick_pull_pair(vs_ready_k, ps_ready_k, zero, gen);
 }
 // Dispatches share the open copy encoder (a Metal 4 compute encoder) with the copies and dispatches around them, each ordered after everything the encoder already holds by a barrier inside it,
 // as a texture copy is (blit). An encoder of their own, with full queue barriers on both sides, cost the GPU a drain per dispatch: Hyrule Warriors: Age of Calamity's battles after the first cutscene

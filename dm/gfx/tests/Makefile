@@ -781,6 +781,12 @@ check_t_pso_demand_record: t_pso_demand_record
 	MTL_DEBUG_LAYER=1 ./t_pso_demand_record
 	MTL_DEBUG_LAYER=1 ./t_pso_demand_record --off
 	MTL_DEBUG_LAYER=1 ./t_pso_demand_record --cap
+t_pso_async_skip: $(OBJ_DIR)/t/t_pso_async_skip.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_pso_async_skip
+check_t_pso_async_skip: t_pso_async_skip
+	MTL_DEBUG_LAYER=1 ./t_pso_async_skip
+	MTL_DEBUG_LAYER=1 ./t_pso_async_skip --default-headless
 t_shmap_warm: $(OBJ_DIR)/t/t_shmap_warm.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_pso_bg_look: $(OBJ_DIR)/t/t_pso_bg_look.m.o $(MTL_T_OBJ)

@@ -614,6 +614,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Star Wars Outlaws](0400FED0215A4000/README.md) | `0400FED0215A4000` | 1.0.6 (Switch 2, Mac opening) | 20.5.15 (Ounce) | Ubisoft Massive Snowdrop, Havok, Wwise, Oodle | NVN2 | — |
 | [Stardew Valley](0100E65002BB8000/README.md) | `0100E65002BB8000` | 1.6.15.13 | 20.5.27 | MonoGame (C# → C++ by BRUTE) | NVN | — |
 | [Starlink: Battle for Atlas](01002CC003FE6000/README.md) | `01002CC003FE6000` | 1.0.6 (Mac, flight tutorial) | 6.4.0 | Ubisoft Snowdrop, Havok, Wwise | NVN | [60 fps target](01002CC003FE6000/README.md#frame-rate) |
+| [Starsand Island](0400C3F0272EE000/README.md) | `0400C3F0272EE000` | 1.0.0.15234.219951 (Switch 2, Mac opening verified) | 20.5.15 (Ounce) | Unity 6000.0.46f1 IL2CPP, Wwise, DLSS | NVN2 | [60 fps target](0400C3F0272EE000/README.md#frame-rate) |
 | [StarVaders](0100F57028F40000/README.md) | `0100F57028F40000` | 1.0.3 (Mac, opening tutorial) | 21.4.0 | Unity 6000.0.74f1 IL2CPP, FMOD | NVN | [60 fps target](0100F57028F40000/README.md#frame-rate) |
 | [SteamWorld Dig](01009320084A4000/README.md) | `01009320084A4000` | 1.12.0 | 3.4.0 | Image & Form's own engine (SteamWorld) | NVN | — |
 | [SteamWorld Dig 2](0100CA9002322000/README.md) | `0100CA9002322000` | 4.1.1 | 3.4.0 | Image & Form's own engine (SteamWorld) | NVN | — |

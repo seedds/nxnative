@@ -1,0 +1,43 @@
+# Starsand Island (Switch 2, update v524288 / 1.0.0.15234.219951). Plays on the Mac: see README.md
+# Unity 6000.0.46f1 IL2CPP with Wwise, Nintendo SDK 20.5.15 built for Switch 2 (Ounce), NVN2, DLSS.
+
+# ---- Identity ----
+title_id	0400C3F0272EE000
+program_id	0400C3F0272EE000
+
+# ---- App ----
+name	Starsand Island
+ipa	StarsandIsland.ipa
+app_category	public.app-category.simulation-games
+
+# ---- Versions ----
+build	v524288	1.0.0.15234.219951	main=ba9a63f25ac2b090c3b2f732a4bfc8d7	sdk=820cd7d096aac448693f504400cc2375
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+# The host supplies the C and C++ imports provided by subsdk0 and subsdk1.
+modules	main sdk
+romfs_marker	Data/globalgamemanagers
+zip_store	.ab:.assets:.bnk:.bytes:.dat:.json:.low:.mp4:.ress:.wem:.xml:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Opening island gameplay reached alias +7.75 GiB (5.26 GiB
+# mapped at once), so size the alias region to 12 GiB for headroom.
+mem_reserve	0x328000000
+mem_alias	0x300000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	Starsand Island shaders
+# Unity sets the NVN near plane to zero during startup.
+depth_mode	zero
+
+# ---- Frame rate ----
+# Native Switch 2 default is 30 fps (Application.targetFrameRate 30, QualitySettings.vSyncCount 2);
+# unity_fps.py finds both structurally in main and DM_FPS_TARGET=60 unlocks steady 60 fps.
+fps_target	60

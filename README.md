@@ -69,6 +69,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Star Wars Outlaws](dm/games/0400FED0215A4000/README.md)
+- [Starsand Island](dm/games/0400C3F0272EE000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md)
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
 - [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](dm/games/0400FD8022DAA000/README.md)

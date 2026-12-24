@@ -146,6 +146,26 @@ int main(void) { @autoreleasepool {
     dlss_scaler *esub_back = dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1024, 576);
     check(esub_back == esub && esub_back->fresh, "returning from a downscale reuses the sub-output scaler with reset history");
 
+    // Device flags getter (NVN2, queried by Unity's Switch 2 DLSS plugin for bit 10) and DLSS raster state resetters
+    void (*db_def)(NVNdeviceBuilder *) = (void (*)(NVNdeviceBuilder *))nvn_entry("nvnDeviceBuilderSetDefaults");
+    void (*db_set_f)(NVNdeviceBuilder *, int) = (void (*)(NVNdeviceBuilder *, int))nvn_entry("nvnDeviceBuilderSetFlags");
+    int (*dev_init)(NVNdevice *, const NVNdeviceBuilder *) = (int (*)(NVNdevice *, const NVNdeviceBuilder *))nvn_entry("nvnDeviceInitialize");
+    int (*dev_get_f)(const NVNdevice *) = (int (*)(const NVNdevice *))nvn_entry("nvnDeviceGetFlags");
+    void (*dev_fin)(NVNdevice *) = (void (*)(NVNdevice *))nvn_entry("nvnDeviceFinalize");
+    void (*cb_dilate)(NVNcommandBuffer *, float) = (void (*)(NVNcommandBuffer *, float))nvn_entry("nvnCommandBufferSetConservativeRasterDilate");
+    void (*cb_subpix)(NVNcommandBuffer *, int, int) = (void (*)(NVNcommandBuffer *, int, int))nvn_entry("nvnCommandBufferSetSubpixelPrecisionBias");
+    check(db_def && db_set_f && dev_init && dev_get_f && dev_fin && cb_dilate && cb_subpix, "nvnDeviceGetFlags and DLSS raster state resetters exist");
+    if (db_def && db_set_f && dev_init && dev_get_f && dev_fin) {
+        NVNdeviceBuilder db; NVNdevice dev;
+        db_def(&db); db_set_f(&db, 0x400); dev_init(&dev, &db);
+        check(dev_get_f(&dev) == 0x400, "nvnDeviceGetFlags returns the flags set on the device builder");
+        dev_fin(&dev);
+    }
+    if (cb_dilate && cb_subpix) {
+        cb_dilate(NULL, 0.0f);
+        cb_subpix(NULL, 0, 0);
+    }
+
     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
     return fails != 0;
 } }

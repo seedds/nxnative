@@ -37335,12 +37335,14 @@ static void id_pos_set(id_pos_tab *tab, int id_, const void *mem, uint32_t idx) 
     }
     tab->p[id_] = (id_pos){mem, idx};
 }
-// Storage address → the registrations there that can be a side (bcp_kind): each one's ID and a copy of its texture, kept by mtl_reg_tex as an ID changes texture, and by treg_gone
-// and a registration made again as its pool's storage goes and comes back. It replaced a walk of every registration for each copy into a candidate, which image stores would have
+// Storage address and side → the registrations there that can be that side (bcp_kind): each one's ID and a copy of its texture, kept by mtl_reg_tex as an ID changes texture, and by treg_gone
+// and a registration made again as its pool's storage goes and comes back. The sides are apart so that a registration or a lookup walks only the other side's: thousands of IDs of a
+// ring (id_pos above) are all of one side. It replaced a walk of every registration for each copy into a candidate, which image stores would have
 // taken after every dispatch writing an 8- or 16-byte image. Under its own leaf lock, so that a lookup needs no g_rmu: tex_mtl_ (a side made, bcp_up_fill) runs under g_rmu as often as not
 typedef struct { int id; tex_t t; } bcp_ent;
 typedef struct { uint32_t n, cap; bcp_ent e[]; } bcp_cell;
-static nvn_hmap g_bcp_idx = {.klen = sizeof(void *)};
+typedef struct { const void *mem; uint64_t bc; } bcp_side;   // bc: 1 the compressed side, 0 the uncompressed one
+static nvn_hmap g_bcp_idx = {.klen = sizeof(bcp_side)};
 static id_pos_tab g_bcp_pos;   // under g_bcp_lk
 static os_unfair_lock g_bcp_lk = OS_UNFAIR_LOCK_INIT;
 static bcp_ent *g_bcp_uncomp; static uint32_t g_nbcp_uncomp, g_cap_bcp_uncomp;   // flat list of registered uncompressed bcp-paired sides, under g_bcp_lk, for O(pairs) g_img_seen_buf checks
@@ -37362,10 +37364,10 @@ static void bcp_uncomp_set(int id_, const tex_t *t, int add) {   // caller holds
 static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu (the registration's lock), and takes g_bcp_lk here
     int kt = bcp_kind(t);
     if (!kt) return;
-    const void *k = t->mem;
+    const bcp_side k = {t->mem, kt < 0}, ko = {t->mem, kt > 0};
     os_unfair_lock_lock(&g_bcp_lk);
     bcp_cell *c = nvn_hm_get(&g_bcp_idx, &k);
-    uint32_t i = 0; if (c) { i = id_pos_get(&g_bcp_pos, id_, k); if (i >= c->n || c->e[i].id != id_) i = c->n; }
+    uint32_t i = 0; if (c) { i = id_pos_get(&g_bcp_pos, id_, k.mem); if (i >= c->n || c->e[i].id != id_) i = c->n; }
     if (add) {
         if (!c || i == c->n) {
             if (!c || c->n == c->cap) {
@@ -37376,19 +37378,20 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
             i = c->n++;
         }
         c->e[i] = (bcp_ent){id_, *t};
-        id_pos_set(&g_bcp_pos, id_, k, i);
+        id_pos_set(&g_bcp_pos, id_, k.mem, i);
+        const bcp_cell *o = nvn_hm_get(&g_bcp_idx, &ko);
         int paired = 0;
-        for (uint32_t j = 0; j < c->n; j++) if (j != i && bcp_match(t, kt, &c->e[j].t, bcp_kind(&c->e[j].t))) {
+        for (uint32_t j = 0; o && j < o->n; j++) if (bcp_match(t, kt, &o->e[j].t, bcp_kind(&o->e[j].t))) {
             paired = 1;
             if (kt > 0) { bcp_uncomp_set(id_, t, 1); break; }
-            bcp_uncomp_set(c->e[j].id, &c->e[j].t, 1);
+            bcp_uncomp_set(o->e[j].id, &o->e[j].t, 1);
         }
         if (paired) atomic_fetch_add_explicit(&g_bcp_pair_gen, 1, memory_order_release);
     } else if (c && i < c->n) {
         if (kt > 0) bcp_uncomp_set(id_, t, 0);
         id_pos_set(&g_bcp_pos, id_, NULL, 0);
         c->e[i] = c->e[--c->n];
-        if (i < c->n) id_pos_set(&g_bcp_pos, c->e[i].id, k, i);   // the last entry moved into the hole
+        if (i < c->n) id_pos_set(&g_bcp_pos, c->e[i].id, k.mem, i);   // the last entry moved into the hole
         if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); }
     }
     os_unfair_lock_unlock(&g_bcp_lk);
@@ -37397,7 +37400,7 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
 static int bcp_find(const tex_t *t, tex_t *o) {
     if (!g_bcp_idx.n || !bcp_on()) return 0;
     int k = bcp_kind(t); if (!k) return 0;
-    int got = 0; const void *key = t->mem;
+    int got = 0; const bcp_side key = {t->mem, k > 0};   // the other side
     os_unfair_lock_lock(&g_bcp_lk);
     const bcp_cell *c = nvn_hm_get(&g_bcp_idx, &key);
     for (uint32_t i = 0; c && i < c->n && !got; i++) if (bcp_match(t, k, &c->e[i].t, bcp_kind(&c->e[i].t))) { *o = c->e[i].t; got = 1; }

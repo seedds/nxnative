@@ -1744,7 +1744,39 @@ static void test_allocator_fb_gate_and_q1_pool(void) {
     }
 }
 
+static int feed_queue_window(q2_tuner *s, unsigned waits, unsigned draws, double median, double tail) {
+    int action = Q2_STAY;
+    for (unsigned i = 0; i < Q2_SETTLE + Q2_SAMPLES; i++)
+        action = q2_tune_step(s, 11, waits, waits, draws, 100, i % 5 == 0 ? tail : median);
+    return action;
+}
+
+static void test_queue_tuning(void) {
+    q2_tuner s = {0};
+    CHECK(feed_queue_window(&s, 0, 2000, 14, 17) == Q2_STAY && !s.single, "independent compute stays asynchronous");
+    CHECK(feed_queue_window(&s, 4, 2000, -1, -1) == Q2_STAY && !s.single, "no trial without GPU timestamps");
+    CHECK(feed_queue_window(&s, 4, 2000, 3, 5) == Q2_STAY && !s.single, "light GPU workloads stay asynchronous");
+    CHECK(feed_queue_window(&s, 4, 2000, 14, 17) == Q2_TRY_SINGLE && s.single, "test one queue after repeated two-way waits");
+    q2_tuner start = s;
+    CHECK(feed_queue_window(&s, 0, 2000, 13.8, 14.5) == Q2_KEEP_SINGLE && s.selected, "keep a measured p90 improvement");
+    for (int i = 0; i < 180; i++) q2_tune_step(&s, 11, 0, 0, 400, 20, -1);
+    CHECK(s.selected && s.single, "camera motion alone does not restart the trial");
+    for (int i = 0; i < 59; i++) q2_tune_step(&s, 1, 0, 0, 2000, 100, -1);
+    CHECK(s.single && q2_tune_step(&s, 1, 0, 0, 2000, 100, -1) == Q2_NEW_STREAM && !s.single,
+          "a different compute workload restores the second queue");
+    s = start;
+    CHECK(feed_queue_window(&s, 0, 2000, 14.2, 14.5) == Q2_RETURN_MULTI && !s.single, "reject a median regression");
+    CHECK(feed_queue_window(&s, 4, 2000, 14, 17) == Q2_STAY && s.cool, "a failed trial does not oscillate");
+    s = start;
+    CHECK(feed_queue_window(&s, 0, 2000, 13.8, 16.9) == Q2_RETURN_MULTI, "reject noise in slow frames");
+    s = start;
+    CHECK(feed_queue_window(&s, 0, 1000, 8, 12) == Q2_RETURN_MULTI, "reject an easier scene");
+    s = start;
+    CHECK(feed_queue_window(&s, 0, 2000, -1, -1) == Q2_RETURN_MULTI, "missing probe samples cannot win");
+}
+
 int main(void) {
+    test_queue_tuning();
     setenv("DM_NVN_ENC_THREAD", "1", 0);   // the Makefile also runs it with 0 (direct encoding) and with DM_NVN_MTLQ2=0
     setenv("DM_NVN_SUB_MERGE", "1", 1);
     setenv("DM_NVN_INVALIDATE_WAIT", "1", 1);

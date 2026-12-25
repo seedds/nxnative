@@ -175,7 +175,7 @@ static _Atomic int g_q2_active;
 static _Atomic uint64_t g_qdone[2];
 static inline int q2_active(void) { return atomic_load_explicit(&g_q2_active, memory_order_acquire) != 0; }
 static inline int q2_active_sub(void) { return atomic_load_explicit(&g_q2_active, memory_order_relaxed) != 0; }
-static int g_q2_mode, g_q2_wa_m, g_q2_wa_v[2] = {0, 0};
+static int g_q2_mode, g_q2_auto, g_q2_wa_m, g_q2_wa_v[2] = {0, 0};
 static int q2_wa_val(const char *s) { return !s || !*s ? 0 : !strcmp(s, "q0all") ? 5 : !strcmp(s, "q0") ? 1 : !strcmp(s, "q1") ? 2 : atoi(s) == 1 ? 3 : 0; }
 static const char *q2_wa_str(int v) { return v == 5 ? "q0all" : v == 1 ? "q0" : v == 2 ? "q1" : v == 3 ? "1" : "0"; }
 static uint32_t g_sub_segs;
@@ -1583,6 +1583,7 @@ static void mtl_init_once(void) {
     // (GitHub issue #704: an iPhone 15, A16). The iOS front end refuses such a device before the launcher (main.m); this stops every other route at the device, with the reason
     if (!g_dev.supportsBCTextureCompression) { dm_session_events_end_boot_failed(); MDIE("the Metal device %s has no BC texture formats, which the games' textures use and the host does not decompress: an iPhone needs an A17 Pro or later, an iPad an M1 or later", g_dev.name.UTF8String); }
     g_q2_mode = sw_mode("DM_NVN_MTLQ2", 1);
+    g_q2_auto = !getenv("DM_NVN_MTLQ2") && !getenv("DM_NVN_MTLQ2_WAITALL") && !getenv("DM_AB") && !getenv("DM_NVN_UB");
     if (g_q2_mode) {
         const char *wae = getenv("DM_NVN_MTLQ2_WAITALL");
         if (wae && !strncmp(wae, "ab", 2)) {
@@ -6436,7 +6437,10 @@ static _Atomic uint64_t g_q2_stat[Q2S_N], g_q2_sig[2], g_q2_wait_cmt;
 static uint64_t g_q2_wait_seq;
 static unsigned g_q2_chk;
 static void fence_ev_raise(uint64_t f);
-static int q2_on(void) { return q2_active() && sw_on(g_q2_mode); }
+#include "nvn_q2_tune.h"
+static q2_tuner g_q2_tuner;
+static uint64_t g_q2_wants;
+static int q2_on(void) { return q2_active() && !g_q2_tuner.single && sw_on(g_q2_mode); }
 void mtl_sub_route(int want_b, const uint64_t need[2]) { g_q2_want = want_b; g_q2_need[0] = need[0]; g_q2_need[1] = need[1]; }
 void mtl_sub_preneed(const uint64_t n[2]) { if (n[0] > g_q2_pre[0]) g_q2_pre[0] = n[0]; if (n[1] > g_q2_pre[1]) g_q2_pre[1] = n[1]; }
 int mtl_sub_mq(void) { return g_q2_mq; }
@@ -6508,10 +6512,6 @@ static void q2_log_line(const char *tag, uint64_t f) {
               (unsigned long long)kept_up, (unsigned long long)kept_seg, (unsigned long long)kept_rep, (unsigned long long)kept_rnd,
               (unsigned long long)q1w, (unsigned long long)q0w, (unsigned long long)pw, (unsigned long long)segw, (unsigned long long)ooo);
 }
-static void q2_frame_log(uint64_t f) {
-    static uint64_t last_f;
-    if (f && f / 300 != last_f / 300 && f > last_f) { last_f = f; q2_log_line("frame", f); }
-}
 static void q2_exit_log(void) { if (q2_active()) q2_log_line("exit", 0); }
 int mtl_fence_done(uint64_t fence) {
     if (!fence || fence <= atomic_load_explicit(&g_done, memory_order_acquire)) return 1;
@@ -6527,6 +6527,38 @@ void mtl_q2_wait_q0(uint64_t fence) {
         q[0] = (uint64_t)(uintptr_t)&g_q2_wait_cmt;
         q[1] = seq;
         rec_publish();
+    }
+}
+// Once at the start of a frame on the replay thread. Both physical queues stay alive:
+// fence ownership, hazard tracking, and outstanding events survive routing changes.
+static void q2_frame_log(uint64_t f) {
+    static uint64_t last_f, prev, wants, draws, passes, w0, w1;
+    if (f && f / 300 != last_f / 300 && f > last_f) { last_f = f; q2_log_line("frame", f); }
+    if (!g_q2_auto || f <= prev) return;
+    uint64_t now0 = atomic_load_explicit(&g_q2_stat[Q2S_WAIT_Q0], memory_order_relaxed);
+    uint64_t now1 = atomic_load_explicit(&g_q2_stat[Q2S_WAIT_Q1], memory_order_relaxed);
+    q2_tuner *s = &g_q2_tuner;
+    double ms = f >= 8 && s->age >= Q2_SETTLE && !s->selected ? mtl_gpu_ms(f - 8) : -1;
+    int action = Q2_STAY;
+    if (prev && f == prev + 1)
+        action = q2_tune_step(s, g_q2_wants - wants, now0 - w0, now1 - w1,
+                              g_stat_draw - draws, g_stat_pass - passes, ms);
+    prev = f; wants = g_q2_wants; draws = g_stat_draw; passes = g_stat_pass; w0 = now0; w1 = now1;
+    if (action == Q2_TRY_SINGLE) {
+        // Order even a split first segment after the previous compute queue's last signal.
+        mtl_q2_wait_q0(mtl_q2_last(1));
+        mtl_q2_force_full_barrier();
+        MLOG("[mtlq2] F%llu repeated cross-queue waits, testing one queue (GPU p50 %.2f / p90 %.2f ms on two)",
+             (unsigned long long)f, s->multi.p50, s->multi.p90);
+    } else if (action == Q2_KEEP_SINGLE) {
+        MLOG("[mtlq2] F%llu keeping one queue (GPU p50 %.2f / p90 %.2f ms, two queues %.2f / %.2f ms)",
+             (unsigned long long)f, s->trial.p50, s->trial.p90, s->multi.p50, s->multi.p90);
+    } else if (action == Q2_RETURN_MULTI || action == Q2_NEW_STREAM) {
+        // The next compute packet must follow work routed to Q0 during the trial.
+        g_q2_up_fence0 = mtl_q2_last(0);
+        mtl_q2_force_full_barrier();
+        MLOG("[mtlq2] F%llu returning to two queues (%s)", (unsigned long long)f,
+             action == Q2_NEW_STREAM ? "compute workload changed" : "no confirmed reduction in GPU time");
     }
 }
 // T-211: an early segment commits to queue 0 before q2_commit; wait for pre-known Q1 hand-offs and any post-present Q1 boundary now
@@ -6761,6 +6793,7 @@ static void q2_haz_commit(int mq, uint64_t fence) {
 static int q2_route(void) {
     g_q2_mq = 0;
     if (!q2_active_sub()) return 0;
+    if (g_q2_want) g_q2_wants++;
     int mq = 0;
     if (g_q2_want && q2_on()) {
         int hostpost = g_nvs != 0;

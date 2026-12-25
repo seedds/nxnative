@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dmsh_ampere_mem import EXIT, GuardedWrites, PixelCovered, Translated, inst
 
-STORE = (0x000fe8000000c800, 0x0000080609008388)   # STS.U32 [R9 * 16 + 8], R6 (Mario Kart World f94552a2a2bff505): the sink, R9 the thread index
+STORE = (0x000fe8000000c800, 0x0000080609007388)   # STS.U32 [R9 * 16 + 8], R6 (unpredicated PT): the sink, R9 the thread index
 
 
 # The 64-bit address of storage buffer 0 in R8:R9, as agl's analysis shaders and Bananza's muck normal pass take theirs
@@ -512,7 +512,7 @@ class Vote(Alu):
         self.assertIn('simd_any', msl)
         self.assertNotIn('if (false)', msl)   # an unwritten predicate reads false, so the uniform guard never held
 
-    def test_voteu_leaves_the_lane_predicate(self):   # nothing reads UP0: the guards (the store's !P0 too) read the comparison, not the vote
+    def test_voteu_leaves_the_lane_predicate(self):   # nothing reads UP0: MOV_P0 reads the comparison, not the vote
         self.assertNotIn('simd_any', self.kept(self.FSETP, self.VOTEU, self.MOV_P0, srcs=(6, 19, 20)))
 
     def test_vote_writes_the_lane_predicate(self):
@@ -1186,6 +1186,59 @@ class DeferredWrites(Alu):
         msl = self.translate(inst(*GuardedWrites.MOV_R5) + inst(*GuardedWrites.P0) + b''.join(inst(*self.guarded_s2r(r)) for r in regs) + inst(*waiting(STORE)) + inst(*EXIT), shared=0x1000)
         self.assertEqual(msl.count('? 1065353216 : 0;'), 150)   # every deferred register keeps its guard as it was at issue
         self.assertRegex(msl, r'\w+\[int\(\w+\)\] = uint\(')   # and the one the store reads is copied to its register at the wait under that guard
+
+
+class ConstantBranchFold(Alu):
+    """Constant-condition branch folding and unreachable-block pruning (Optimizer.FoldConstantBranches):
+    - Ampere's guard-band cull 0x80d (AGuardCull) sets Pd = false before @Pd EXIT. Previously that leaked an unreachable `if (false) { return out; }` into SPIR-V/MSL,
+      blocking dmsh_fetch.screen_varyings (BOTW Switch 2 decals, Back to the Dawn) and dmsh_reflect.far_plane / raster_facts across thousands of Switch 2 vertex shaders.
+    - Constant-folded taken/untaken conditional branches also prune dead paths and dead PhiNode sources."""
+    SPH_VS = struct.pack('<32I', *([0x000c0481] + [0] * 31))   # SPH v4, VertexB
+    CULL_PT = (0x000fc80003fe0000, 0xc43211110000780d)         # 0x80d PT, 0xc4321111
+    CULL_P0 = (0x000fe20003f06000, 0x800000000000780d)         # 0x80d P0, 0x80000000 (AGuardCull -> P0 = false)
+    EXIT_P0 = (0x000fea0003800000, 0x000000000000094d)         # @P0 EXIT
+    ALD_A0 = (0x001e280000000c00, 0x000080ffff007321)          # ALD.128 R0, [0x80] (in.m_0.xyzw)
+    MOV_R2_R3 = (0x000fe20000000f00, 0x0000000300027202)       # MOV R2, R3 (z = w -> far_plane)
+    FADD_X_W = (0x000fe20000000000, 0x0000000300047221)        # FADD R4, R0, R3
+    FADD_W_NY = (0x000fe20000000000, 0x8000000103057221)       # FADD R5, R3, -R1
+    FMUL_R4_HALF = (0x000fe20000400000, 0x3f00000004047820)    # FMUL R4, R4, 0.5
+    FMUL_R5_HALF = (0x000fe20000400000, 0x3f00000005057820)    # FMUL R5, R5, 0.5
+    MOV_R7_R3 = (0x000fe20000000f00, 0x0000000300077202)       # MOV R7, R3 (screen.w = gl_Position.w)
+    AST_POS = (0x000fe80000000cff, 0x00007000ff007322)         # AST.128 [0x70], R0 (gl_Position)
+    AST_LOC4 = (0x000fe80000000cff, 0x0000c004ff007322)        # AST.128 [0xc0], R4 (user(locn4))
+
+    def test_guard_cull_dead_exit_is_pruned(self):
+        import dmsh_entry, dmsh_fetch, dmsh_reflect
+        ops = (self.ALD_A0, self.CULL_PT, self.CULL_P0, self.EXIT_P0,
+               self.MOV_R2_R3, self.FADD_X_W, self.FADD_W_NY, self.FMUL_R4_HALF, self.FMUL_R5_HALF,
+               self.MOV_R7_R3, self.AST_POS, self.AST_LOC4, EXIT)
+        msl = self.translate(self.SPH_VS + b''.join(inst(*waiting(o)) for o in ops), stage='vs', reduced=True)
+        single, full = dmsh_entry.vs_depth(msl)
+        self.assertNotIn('if (false)', full)
+        self.assertEqual(single.count('return out;'), 1)
+        self.assertEqual(dmsh_fetch.screen_varyings(full), [4])
+        self.assertEqual(dmsh_reflect.raster_facts('vs', single).get('far'), 1)
+
+    @staticmethod
+    def bra(pred, skip_insts):
+        return (0x000fea0003800000, ((skip_insts * 4) << 34) | (pred << 12) | 0x947)
+
+    @staticmethod
+    def mov_r6(imm):
+        return (0x000fe20000000f00, (imm << 32) | 0x00000000ff067802)
+
+    def test_constant_taken_and_untaken_branches_prune_dead_paths_and_phis(self):
+        # ISETP.EQ.U32.AND P0, PT, RZ, RZ, PT (true) and ISETP.NE.U32.AND P0, PT, RZ, RZ, PT (false):
+        # diamond CFG writing 111 vs 222 into R6, then storing R6 to shared memory.
+        p0_true = (0x000fc20003f02070, 0x000000ffff00720c)
+        p0_false = (0x000fc20003f05070, 0x000000ffff00720c)
+        for pred_op, live, dead in ((p0_true, '222u', '111u'), (p0_false, '111u', '222u')):
+            with self.subTest(live=live):
+                msl = self.kept(pred_op, self.bra(0, 2), self.mov_r6(111), self.bra(7, 1), self.mov_r6(222))
+                self.assertNotIn('if (false)', msl)
+                self.assertNotIn('if (true)', msl)
+                self.assertIn(f'] = {live};', msl)
+                self.assertNotIn(dead, msl)
 
 
 if __name__ == '__main__':

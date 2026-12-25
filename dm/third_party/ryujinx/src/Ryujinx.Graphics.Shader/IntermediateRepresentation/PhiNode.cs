@@ -103,5 +103,59 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
 
             _sources[index].Operand = source;
         }
+
+        // nxnative: constant-branch pruning removes unreachable predecessors from PhiNodes
+        public bool ContainsBlock(BasicBlock block)
+        {
+            return _blocks.Contains(block);
+        }
+
+        public bool RetainBlocks(HashSet<BasicBlock> liveBlocks)
+        {
+            bool removed = false;
+            List<Operand> removedOps = null;
+
+            for (int index = _sources.Count - 1; index >= 0; index--)
+            {
+                if (!liveBlocks.Contains(_sources[index].Block))
+                {
+                    Operand oldSrc = _sources[index].Operand;
+                    _blocks.Remove(_sources[index].Block);
+                    _sources.RemoveAt(index);
+
+                    if (oldSrc != null && oldSrc.Type == OperandType.LocalVariable)
+                    {
+                        removedOps ??= [];
+                        removedOps.Add(oldSrc);
+                    }
+
+                    removed = true;
+                }
+            }
+
+            if (removedOps != null)
+            {
+                foreach (Operand oldSrc in removedOps)
+                {
+                    bool stillUsed = false;
+
+                    for (int index = 0; index < _sources.Count; index++)
+                    {
+                        if (_sources[index].Operand == oldSrc)
+                        {
+                            stillUsed = true;
+                            break;
+                        }
+                    }
+
+                    if (!stillUsed)
+                    {
+                        oldSrc.UseOps.Remove(this);
+                    }
+                }
+            }
+
+            return removed;
+        }
     }
 }

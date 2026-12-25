@@ -35,6 +35,7 @@ The work folder is `<NSP folder>/01002DA013484000-work`, with `boot.sh`, `ctl.sh
 
 General host changes first needed here; each applies to every game:
 
+- **Pipeline archives without their shader bitcode, on the Mac** (`nvn_arch_trim.c`, `pso_offline.py` `trim_archive`): [Pipeline archives are mostly shader bitcode](../../../docs/reference/shaders.md#pipeline-archives-are-mostly-shader-bitcode). Checked here in play: a save in the Lanayru Mining Facility loaded and walked, a second start and a compaction.
 - **Direct linear staging for native-texture movies** (`hle_nvn.c`, `nvn_mtl.m` `mtl_tex_movie_write`): [A native-texture movie's upload mixes two frames](../../../docs/reference/movies.md#a-native-texture-movies-upload-mixes-two-frames) (issue #497; opening-movie retest on the game still open).
 - **The compile cache as one file, read in place** (`shader_cache.py`): [The compile cache was unpacked for each build](../../../docs/reference/packing.md#the-compile-cache-was-unpacked-for-each-build).
 - **The shader libraries as one file, read in place** (`shader_lib.py`, `msl_image.h`): [Shader libraries take a file per shader variant](../../../docs/reference/packing.md#shader-libraries-take-a-file-per-shader-variant). Measured here: the route from `save_ref` to the file list, 6,600 frames from the folder and from the image, with no `[RED]` line in either and pictures alike.

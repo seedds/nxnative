@@ -99,6 +99,61 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
 public enum AppUpdater {
     public static let defaultReleasesURL = URL(string: "https://api.github.com/repos/seedds/nxnative/releases?per_page=10")!
     public static let expectedBundleID = "org.nxnative.gui"
+    public static let allowedDownloadHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com"
+    ]
+
+    /// Returns true only for HTTPS URLs without embedded credentials on trusted GitHub release asset hosts.
+    public static func isAllowedDownloadURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return allowedDownloadHosts.contains(host)
+    }
+
+    /// Returns true only for HTTPS URLs without embedded credentials on `github.com`.
+    public static func isAllowedReleasePageURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              components.host?.lowercased() == "github.com" else {
+            return false
+        }
+        return true
+    }
+
+    /// Returns true only for a single safe filename component with no path separators, traversal segments, or NUL bytes.
+    public static func isSafeSinglePathComponent(_ name: String) -> Bool {
+        guard !name.isEmpty,
+              name != ".",
+              name != "..",
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains("\0") else {
+            return false
+        }
+        return (name as NSString).lastPathComponent == name
+    }
+
+    /// Builds a sanitized redirect request if and only if the target URL is on an allowed HTTPS GitHub host.
+    internal static func validatedRedirectRequest(for request: URLRequest) -> URLRequest? {
+        guard let url = request.url, isAllowedDownloadURL(url) else {
+            return nil
+        }
+        var next = URLRequest(url: url)
+        next.timeoutInterval = 300
+        next.setValue("NxNativeGUI", forHTTPHeaderField: "User-Agent")
+        return next
+    }
 
     /// Reads the running app's version and numeric build number from `Info.plist`.
     /// Returns `buildNumber == nil` for unbundled `swift run` dev binaries.
@@ -177,10 +232,11 @@ public enum AppUpdater {
             let assets = (obj["assets"] as? [[String: Any]]) ?? []
             guard let dmgAsset = assets.first(where: { asset in
                 guard let name = asset["name"] as? String,
+                      isSafeSinglePathComponent(name),
                       name.lowercased().hasSuffix(".dmg"),
                       let urlStr = asset["browser_download_url"] as? String,
                       let url = URL(string: urlStr),
-                      url.scheme?.lowercased() == "https" else { return false }
+                      isAllowedDownloadURL(url) else { return false }
                 return true
             }) else { continue }
 
@@ -188,9 +244,11 @@ public enum AppUpdater {
                   let dlStr = dmgAsset["browser_download_url"] as? String,
                   let downloadURL = URL(string: dlStr) else { continue }
 
-            let htmlURL = (obj["html_url"] as? String).flatMap(URL.init(string:))
-                ?? URL(string: "https://github.com/seedds/nxnative/releases/tag/\(tag)")!
-            let sha = extractSHA256(digest: dmgAsset["digest"] as? String, body: body)
+            guard let sha = extractSHA256(digest: dmgAsset["digest"] as? String, body: body) else { continue }
+
+            let fallbackHTMLURL = URL(string: "https://github.com/seedds/nxnative/releases/tag/\(tag)")!
+            let parsedHTMLURL = (obj["html_url"] as? String).flatMap(URL.init(string:))
+            let htmlURL = parsedHTMLURL.flatMap { isAllowedReleasePageURL($0) ? $0 : nil } ?? fallbackHTMLURL
             let sizeBytes = (dmgAsset["size"] as? NSNumber)?.int64Value
             let publishedAt = obj["published_at"] as? String
 
@@ -280,18 +338,28 @@ public enum AppUpdater {
         destinationDirectory: URL,
         onProgress: @escaping @Sendable (Double?, Int64, Int64) -> Void
     ) async throws -> URL {
-        guard release.downloadURL.scheme?.lowercased() == "https" else {
-            throw AppUpdateError.invalidResponse("Download URL must use HTTPS.")
+        guard isAllowedDownloadURL(release.downloadURL) else {
+            throw AppUpdateError.invalidResponse("Download URL must use HTTPS on an allowed GitHub host.")
         }
-        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-        let destURL = destinationDirectory.appendingPathComponent(release.assetName)
+        guard isSafeSinglePathComponent(release.assetName) else {
+            throw AppUpdateError.invalidResponse("Invalid release asset filename.")
+        }
+        guard let expected = release.expectedSHA256?.lowercased(), isHexSHA256(expected) else {
+            throw AppUpdateError.invalidResponse("Release is missing a valid SHA-256 checksum.")
+        }
+        let stdDir = destinationDirectory.standardizedFileURL
+        try FileManager.default.createDirectory(at: stdDir, withIntermediateDirectories: true)
+        let destURL = stdDir.appendingPathComponent(release.assetName).standardizedFileURL
+        guard destURL.deletingLastPathComponent() == stdDir else {
+            throw AppUpdateError.invalidResponse("Invalid release asset path.")
+        }
         try? FileManager.default.removeItem(at: destURL)
 
         let downloader = DMGDownloader(destinationURL: destURL, expectedTotalBytes: release.sizeBytes ?? 0, onProgress: onProgress)
         let downloadedURL = try await downloader.download(from: release.downloadURL)
 
         let actualSHA = try sha256Hex(ofFileAt: downloadedURL)
-        if let expected = release.expectedSHA256?.lowercased(), actualSHA != expected {
+        if actualSHA != expected {
             try? FileManager.default.removeItem(at: downloadedURL)
             throw AppUpdateError.checksumMismatch(expected: expected, actual: actualSHA)
         }
@@ -341,8 +409,13 @@ public enum AppUpdater {
             throw AppUpdateError.invalidAppBundle("Unexpected bundle identifier '\(foundID)'.")
         }
         let execName = (plist["CFBundleExecutable"] as? String) ?? ""
-        let execURL = appURL.appendingPathComponent("Contents/MacOS/\(execName)")
-        guard !execName.isEmpty, FileManager.default.isExecutableFile(atPath: execURL.path) else {
+        guard isSafeSinglePathComponent(execName) else {
+            throw AppUpdateError.invalidAppBundle("Invalid executable '\(execName)'.")
+        }
+        let macOSDir = appURL.standardizedFileURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let execURL = macOSDir.appendingPathComponent(execName).standardizedFileURL
+        guard execURL.deletingLastPathComponent() == macOSDir,
+              FileManager.default.isExecutableFile(atPath: execURL.path) else {
             throw AppUpdateError.invalidAppBundle("Missing executable '\(execName)'.")
         }
         if let expectedBuildNumber {
@@ -545,6 +618,22 @@ private final class DMGDownloader: NSObject, URLSessionDownloadDelegate, @unchec
         case .success(let url): cont?.resume(returning: url)
         case .failure(let error): cont?.resume(throwing: error)
         }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let next = AppUpdater.validatedRedirectRequest(for: request) else {
+            finish(with: .failure(AppUpdateError.invalidResponse("Refused redirect to untrusted download URL.")))
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(next)
     }
 
     func urlSession(

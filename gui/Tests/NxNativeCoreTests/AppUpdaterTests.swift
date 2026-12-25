@@ -201,4 +201,216 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertTrue(swapped, "Swap helper should atomically replace target app after PID exits")
         XCTAssertEqual(leftovers, [], "Swap helper should clean up backup bundle")
     }
+
+    func testSelectLatestReleaseRejectsUntrustedHostsTraversalAndMissingChecksum() throws {
+        let sha = String(repeating: "d", count: 64)
+        let releases: [[String: Any]] = [
+            // Higher build number but untrusted HTTPS host
+            [
+                "tag_name": "gui-v1.0.202612071099",
+                "draft": false,
+                "prerelease": false,
+                "body": "- **SHA-256:** `\(sha)`",
+                "assets": [
+                    ["name": "NxNative-1.0.202612071099.dmg", "browser_download_url": "https://evil.example/NxNative.dmg"]
+                ]
+            ],
+            // Higher build number but traversal asset filename
+            [
+                "tag_name": "gui-v1.0.202612071098",
+                "draft": false,
+                "prerelease": false,
+                "body": "- **SHA-256:** `\(sha)`",
+                "assets": [
+                    ["name": "../escape.dmg", "browser_download_url": "https://github.com/seedds/nxnative/releases/download/gui-v1.0.202612071098/escape.dmg"]
+                ]
+            ],
+            // Higher build number but missing SHA-256
+            [
+                "tag_name": "gui-v1.0.202612071097",
+                "draft": false,
+                "prerelease": false,
+                "body": "No checksum in release body",
+                "assets": [
+                    ["name": "NxNative-1.0.202612071097.dmg", "browser_download_url": "https://github.com/seedds/nxnative/releases/download/gui-v1.0.202612071097/NxNative-1.0.202612071097.dmg"]
+                ]
+            ],
+            // Valid release with untrusted html_url that must fall back to github.com
+            [
+                "tag_name": "gui-v1.0.202612071050",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://phishing.example/release",
+                "body": "- **SHA-256:** `\(sha)`",
+                "assets": [
+                    ["name": "NxNative-1.0.202612071050.dmg", "browser_download_url": "https://github.com/seedds/nxnative/releases/download/gui-v1.0.202612071050/NxNative-1.0.202612071050.dmg"]
+                ]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: releases)
+        let result = try AppUpdater.selectLatestRelease(from: data, currentBuildNumber: 202612071000)
+        XCTAssertTrue(result.isNewer)
+        XCTAssertEqual(result.latest?.buildNumber, 202612071050)
+        XCTAssertEqual(result.latest?.htmlURL.absoluteString, "https://github.com/seedds/nxnative/releases/tag/gui-v1.0.202612071050")
+    }
+
+    func testDownloadAndVerifyDMGFailsClosedBeforeNetworkOrDeletion() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxupdater-sec-\(UUID().uuidString)", isDirectory: true)
+        let destDir = root.appendingPathComponent("downloads", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let sentinel = root.appendingPathComponent("sentinel.dmg")
+        try Data("keep".utf8).write(to: sentinel)
+
+        let sha = String(repeating: "e", count: 64)
+        let validURL = URL(string: "https://github.com/seedds/nxnative/releases/download/gui-v1.0.202612071050/NxNative.dmg")!
+        let htmlURL = URL(string: "https://github.com/seedds/nxnative/releases/tag/gui-v1.0.202612071050")!
+
+        // Traversal asset name must be rejected before removeItem runs.
+        let traversalRelease = AppReleaseInfo(
+            tagName: "gui-v1.0.202612071050",
+            version: "1.0.202612071050",
+            buildNumber: 202612071050,
+            assetName: "../sentinel.dmg",
+            downloadURL: validURL,
+            htmlURL: htmlURL,
+            expectedSHA256: sha
+        )
+        do {
+            _ = try await AppUpdater.downloadAndVerifyDMG(release: traversalRelease, destinationDirectory: destDir) { _, _, _ in }
+            XCTFail("Expected traversal assetName to fail")
+        } catch let err as AppUpdateError {
+            if case .invalidResponse = err {} else { XCTFail("Unexpected error: \(err)") }
+        }
+        XCTAssertTrue(fm.fileExists(atPath: sentinel.path), "Sentinel outside destinationDirectory must not be deleted")
+
+        // Missing SHA-256 must fail closed.
+        let missingSHARelease = AppReleaseInfo(
+            tagName: "gui-v1.0.202612071050",
+            version: "1.0.202612071050",
+            buildNumber: 202612071050,
+            assetName: "NxNative.dmg",
+            downloadURL: validURL,
+            htmlURL: htmlURL,
+            expectedSHA256: nil
+        )
+        do {
+            _ = try await AppUpdater.downloadAndVerifyDMG(release: missingSHARelease, destinationDirectory: destDir) { _, _, _ in }
+            XCTFail("Expected missing SHA-256 to fail")
+        } catch let err as AppUpdateError {
+            if case .invalidResponse = err {} else { XCTFail("Unexpected error: \(err)") }
+        }
+
+        // Untrusted host must fail closed.
+        let badHostRelease = AppReleaseInfo(
+            tagName: "gui-v1.0.202612071050",
+            version: "1.0.202612071050",
+            buildNumber: 202612071050,
+            assetName: "NxNative.dmg",
+            downloadURL: URL(string: "https://github.com.evil.example/NxNative.dmg")!,
+            htmlURL: htmlURL,
+            expectedSHA256: sha
+        )
+        do {
+            _ = try await AppUpdater.downloadAndVerifyDMG(release: badHostRelease, destinationDirectory: destDir) { _, _, _ in }
+            XCTFail("Expected untrusted download host to fail")
+        } catch let err as AppUpdateError {
+            if case .invalidResponse = err {} else { XCTFail("Unexpected error: \(err)") }
+        }
+    }
+
+    func testValidateAppBundleRejectsExecutablePathTraversal() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxupdater-exec-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let app = root.appendingPathComponent("NxNative.app", isDirectory: true)
+        let macOS = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+
+        // Create an executable outside Contents/MacOS to verify traversal is blocked even when the target exists.
+        let outsideExec = app.appendingPathComponent("Contents/outside")
+        try Data("#!/bin/sh\n".utf8).write(to: outsideExec)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outsideExec.path)
+
+        for badExec in ["../outside", "sub/NxNative", "..", ".", "", "NxNative\\bad", "Nx\0Native"] {
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": AppUpdater.expectedBundleID,
+                "CFBundleExecutable": badExec,
+                "CFBundleVersion": "202612071005"
+            ]
+            let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+            try plistData.write(to: app.appendingPathComponent("Contents/Info.plist"))
+            XCTAssertThrowsError(try AppUpdater.validateAppBundle(at: app), "Should reject CFBundleExecutable '\(badExec)'")
+        }
+    }
+
+    func testRedirectAndURLAllowlistProperties() {
+        // Allowed GitHub release and asset CDN hosts
+        let allowed = [
+            "https://github.com/seedds/nxnative/releases/download/gui-v1.0.202612071005/NxNative.dmg",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2",
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/2",
+            "https://github-releases.githubusercontent.com/1/2"
+        ]
+        for raw in allowed {
+            let url = URL(string: raw)!
+            XCTAssertTrue(AppUpdater.isAllowedDownloadURL(url), "Expected allowed URL: \(raw)")
+            let redirected = AppUpdater.validatedRedirectRequest(for: URLRequest(url: url))
+            XCTAssertEqual(redirected?.url, url)
+            XCTAssertEqual(redirected?.value(forHTTPHeaderField: "User-Agent"), "NxNativeGUI")
+        }
+
+        // Property sweep over disallowed schemes, lookalike domains, userinfo, and IP literals
+        let badSchemes = ["http", "file", "ftp", "javascript", "data"]
+        let badHosts = [
+            "example.com",
+            "github.com.evil.example",
+            "evilgithub.com",
+            "sub.github.com",
+            "objects.githubusercontent.com.evil.example",
+            "127.0.0.1",
+            "localhost"
+        ]
+        for scheme in badSchemes {
+            for host in ["github.com", "release-assets.githubusercontent.com"] {
+                if let url = URL(string: "\(scheme)://\(host)/NxNative.dmg") {
+                    XCTAssertFalse(AppUpdater.isAllowedDownloadURL(url), "Must reject scheme \(scheme)")
+                    XCTAssertNil(AppUpdater.validatedRedirectRequest(for: URLRequest(url: url)))
+                }
+            }
+        }
+        for host in badHosts {
+            let url = URL(string: "https://\(host)/NxNative.dmg")!
+            XCTAssertFalse(AppUpdater.isAllowedDownloadURL(url), "Must reject host \(host)")
+            XCTAssertNil(AppUpdater.validatedRedirectRequest(for: URLRequest(url: url)))
+        }
+        // Userinfo credentials must be rejected even on an allowed host
+        let withCreds = URL(string: "https://user:pass@github.com/seedds/nxnative/releases/download/x/y.dmg")!
+        XCTAssertFalse(AppUpdater.isAllowedDownloadURL(withCreds))
+        XCTAssertNil(AppUpdater.validatedRedirectRequest(for: URLRequest(url: withCreds)))
+    }
+
+    func testSinglePathComponentSafetyProperties() {
+        let validNames = ["NxNative.dmg", "NxNative-1.0.202612071005.dmg", "a..b.dmg", ".hidden.dmg"]
+        for name in validNames {
+            XCTAssertTrue(AppUpdater.isSafeSinglePathComponent(name), "Expected safe filename: \(name)")
+        }
+        let separators = ["/", "\\", "\0"]
+        let prefixes = ["", ".", "..", "dir", "/abs"]
+        let suffixes = ["", ".", "..", "NxNative.dmg"]
+        for sep in separators {
+            for pre in prefixes {
+                for suf in suffixes {
+                    let candidate = pre + sep + suf
+                    XCTAssertFalse(AppUpdater.isSafeSinglePathComponent(candidate), "Must reject unsafe component: \(candidate.debugDescription)")
+                }
+            }
+        }
+        XCTAssertFalse(AppUpdater.isSafeSinglePathComponent(""))
+        XCTAssertFalse(AppUpdater.isSafeSinglePathComponent("."))
+        XCTAssertFalse(AppUpdater.isSafeSinglePathComponent(".."))
+    }
 }

@@ -226,12 +226,12 @@ def parse_diags(text):
     for line in text.split('\n'):
         m = DIAG.match(line)
         if not m: continue
-        path, ln, col, _, msg, checks = m.groups()
+        path, ln, col, severity, msg, checks = m.groups()
         r = rel(path)
         if not linted(r): continue
         for check in checks.split(','):
-            # the compiler's own warnings are the build's to report; a parse error is kept (the file was not fully checked)
-            if check.startswith('clang-diagnostic-') and check != 'clang-diagnostic-error': continue
+            # the compiler's own warnings are the build's to report; an error is kept, whatever its name: the static analyzer skips a source that does not compile
+            if check.startswith('clang-diagnostic-') and severity != 'error': continue
             out.append((r, int(ln), int(col), check, msg))
     return out
 

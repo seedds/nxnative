@@ -120,6 +120,11 @@ class ClangTidyOutput(unittest.TestCase):
             ('dm/host/hle_hid.c', 11, 1, 'clang-diagnostic-error', "unknown type name 'foo'"),   # a parse error stays: the file was not fully checked
         ])
 
+    def test_a_compile_error_with_a_flag_of_its_own_stays(self):
+        line = f"{REPO}/dm/gfx/nvn/nvn_mtl.m:29:18: {{}}: incompatible pointer types passing 'os_unfair_lock *' [clang-diagnostic-incompatible-pointer-types]"
+        self.assertEqual([f[3] for f in lint.parse_diags(line.format('error'))], ['clang-diagnostic-incompatible-pointer-types'])
+        self.assertEqual(lint.parse_diags(line.format('warning')), [])
+
 
 class CompileDatabase(unittest.TestCase):
     def test_compile_line(self):

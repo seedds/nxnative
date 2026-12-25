@@ -435,5 +435,6 @@ int nvn_sparse_backing_address_hits(uint64_t addr, uint64_t size, nvn_buffer_ran
 uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size);
 int nvn_sparse_read_alias(uint64_t lo, uint64_t hi);
 int nvn_sparse_copy_tbuf(const void *pool, uint64_t a, uint64_t n, uint8_t *dst, uint64_t *mapped_end_out);
+int nvn_vpool_unmapped(uint64_t a);
 // Serials handed out from now on are above s (dm/gfx/tests/nvn_replay.m: the objects of a capture keep the live run's serials)
 void nvn_serial_floor(uint64_t s);

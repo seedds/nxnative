@@ -9,7 +9,7 @@ using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 namespace Ryujinx.Graphics.Shader.Instructions
 {
     delegate void AmpereAluRegistrar(int op9, InstName name, InstEmitter emitter, bool uniform = false, bool writesRd = true);
-    delegate void AmpereRegistrar(int opcode, InstName name, InstEmitter emitter, InstProps props, bool uniform = false, bool writesRd = true);
+    delegate void AmpereRegistrar(int opcode, InstName name, InstEmitter emitter, InstProps props, bool uniform = false, bool writesRd = true, bool? uniformRd = null);
 
     // Ampere ALU, conversion, move and predicate instructions. Field positions: Mesa NAK sm70_encode.rs. The uniform-datapath forms (UIADD3, ULOP3, ...)
     // share the vector forms' code with uniform registers and predicates.
@@ -93,7 +93,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x919, InstName.S2r, AS2r, N);
             x(0x925, InstName.Pixld, APixelCovered, N);
             x(0x9c3, InstName.S2r, AS2r, N, uniform: true);
-            x(0x3c2, InstName.Mov, AR2ur, N);
+            x(0x3c2, InstName.Mov, AR2ur, N, uniformRd: true);
             x(0xab9, InstName.Ldc, AUldc, N, uniform: true);
             x(0xabb, InstName.Ldc, AUldc, N, uniform: true);
             x(AmpereOpcodes.Ldc, InstName.Ldc, ALdc, N);
@@ -108,7 +108,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x21f, InstName.Psetp, APlop3Sign, N, writesRd: false);
             x(0x80d, InstName.Isetp, AGuardCull, N, writesRd: false);
             x(0x806, InstName.Vote, AVote, N);
-            x(0x886, InstName.Vote, AVote, N);
+            x(0x886, InstName.Vote, AVote, N, uniformRd: true);
             x(0x389, InstName.Shfl, AShfl, N);
             x(0x589, InstName.Shfl, AShfl, N);
             x(0x989, InstName.Shfl, AShfl, N);

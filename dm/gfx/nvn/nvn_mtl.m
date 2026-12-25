@@ -12176,6 +12176,17 @@ static id<MTLTexture> tex_buffer(const tex_t *t) {
             tw = avail > lead_ ? (NSUInteger)((avail - lead_) / (uint64_t)bpb) : 0;
             static int once; if (!once++) MLOG("buffer texture %p declared with %u elements of format %#x, past the buffer that holds it: viewed with the %lu that fit (later cases are not logged)", t->mem, t->d.width, t->d.format, (unsigned long)tw);
             if (!tw) return nil;
+        } else if (t->pool && nvn_sparse_pool(t->pool) && nvn_vpool_unmapped((uint64_t)t->mem)) {
+            // Every page in [t->mem, t->mem + need) of this sparse pool is currently unmapped (nvn_sparse_copy_tbuf above found none):
+            // returning nil leaves the texture uncached so later MapVirtual calls materialize it, while callers bind the all-zero dummy
+            // texture buffer (reads 0, drops stores), matching Switch sparse semantics and sparse_buf_tex_refresh().
+            static int sp_tbuf_noted;
+            if (!sp_tbuf_noted) {
+                sp_tbuf_noted = 1;
+                MLOG("buffer texture %p (%llu bytes, format %#x) lies on unmapped pages of a sparse pool: treated as empty (reads 0, drops stores)",
+                     t->mem, (unsigned long long)need, t->d.format);
+            }
+            return nil;
         } else {
             void nvn_vpool_note(uint64_t, char *, size_t); char nb[256] = ""; nvn_vpool_note((uint64_t)t->mem, nb, sizeof nb);
             RED_ONCE(37, "buffer texture storage is not in a memory pool (%p, %llu bytes, format %#x)%s", t->mem, (unsigned long long)need, t->d.format, nb);

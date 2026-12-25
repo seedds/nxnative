@@ -205,6 +205,47 @@ int main(void) {
     id<MTLTexture> mt_buf = tex_buffer((const tex_t *)&t_buf);
     CHECK("clipped buffer texture created", mt_buf != nil && mt_buf.width == (6 * pg) / 4);
 
+    // 4b. Buffer texture over completely unmapped pages of a sparse pool returns nil without RED_ONCE(37)
+    //     (callers bind the zero dummy), materializes once pages are mapped, drops cleanly on unmap, and
+    //     nvn_vpool_note() formats unmapped pages without a stray trailing '0'. An address outside any
+    //     pool still trips RED_ONCE(37).
+    {
+        NVNtexture t_unmap;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetDevice(&tb, &dev);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32UI);
+        h_nvnTextureBuilderSetSize1D(&tb, (int)((2 * pg) / 4));
+        h_nvnTextureBuilderSetStorage(&tb, &virt, (ptrdiff_t)(8 * pg));
+        CHECK("unmapped sparse buffer texture init", h_nvnTextureInitialize(&t_unmap, &tb));
+        uint64_t unmap_va = (uint64_t)(uintptr_t)(vbase + 8 * pg);
+        char note[256] = "";
+        nvn_vpool_note(unmap_va, note, sizeof note);
+        CHECK("nvn_vpool_note formats unmapped page without trailing zero",
+              strstr(note, "page not mapped, in no run") != NULL && strstr(note, "page not mapped0") == NULL);
+        CHECK("unmapped sparse address reported by nvn_vpool_unmapped", nvn_vpool_unmapped(unmap_va) == 1);
+        CHECK("unmapped sparse buffer texture returns nil with no RED_ONCE(37)",
+              tex_buffer((const tex_t *)&t_unmap) == nil && atomic_load(&g_red_once[37]) == 0);
+
+        map_req m_tbuf = { &phys1, 0, (int64_t)(8 * pg), 2 * pg, 0, 0 };
+        CHECK("map pages under unmapped buffer texture", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_tbuf));
+        id<MTLTexture> mt_now = tex_buffer((const tex_t *)&t_unmap);
+        CHECK("buffer texture materializes after MapVirtual", mt_now != nil && mt_now.width == (2 * pg) / 4 && atomic_load(&g_red_once[37]) == 0);
+
+        map_req u_tbuf = { NULL, 0, (int64_t)(8 * pg), 2 * pg, 0, 0 };
+        CHECK("unmap pages under buffer texture", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&u_tbuf));
+        CHECK("sparse_buf_tex_refresh drops view on unmap without RED_ONCE(37)",
+              sparse_buf_tex_refresh((const tex_t *)&t_unmap, mt_now, mt_now) == nil && atomic_load(&g_red_once[37]) == 0);
+        CHECK("fresh tex_buffer after unmap returns nil without RED_ONCE(37)",
+              tex_buffer((const tex_t *)&t_unmap) == nil && atomic_load(&g_red_once[37]) == 0);
+
+        tex_t t_oob = *(const tex_t *)&t_unmap;
+        t_oob.mem = vbase + 16 * pg;   // past end of sparse pool reservation
+        CHECK("out-of-reservation address is not nvn_vpool_unmapped", nvn_vpool_unmapped((uint64_t)(uintptr_t)t_oob.mem) == 0);
+        CHECK("out-of-reservation buffer texture still trips RED_ONCE(37)",
+              tex_buffer(&t_oob) == nil && atomic_load(&g_red_once[37]) != 0);
+    }
+
     // 5. tex_from_storage allows NVN_TEXTURE_FLAGS_IMAGE on compressed formats (BC1) in sparse pool, rejects uncompressed
     h_nvnTextureBuilderSetDefaults(&tb);
     h_nvnTextureBuilderSetDevice(&tb, &dev);

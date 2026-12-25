@@ -2593,6 +2593,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md): 16 pixel shaders (an `LDC c[0x1][R20+0x790]`, then a conditional BRA to the BRX).
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_control_flow.py` (`test_table_loaded_in_a_block_split_later`).
 
+### Ampere BRX / BRXU tracking across GPR and uniform destination registers
+
+- **Symptom:** `Ampere 949 at 0x...: BRX with no target found in the c1 jump table`, even though `LDC Rk, c[0x1][...]` reaches the `BRX Rk` with no intervening write to GPR `Rk`.
+- **Cause:** `FindBrxTableAmpere` checked `AmpereTable.HasUniformGuard(op.Opcode) == uniform` to tell whether an intervening instruction wrote a GPR (`Rd`) or a uniform register (`URd`). Vector-guarded instructions that write a uniform destination register — `R2UR` (`0x3c2`), `VOTEU` (`0x886`), and `REDUX` (`0x3c4`) — have `UniformGuard == false` and write `URd` (bits `16..21`), not `Rd`, so an `R2UR UR12, R1` between `LDC R12, c[0x1][R12]` and `BRX R12` falsely ended the search as if GPR `R12` had been clobbered (and `REDUX` had a `writesRd: false` stopgap that hid it from `BRXU`).
+- **Fix:** general (`host`, `runtime`) in `InstEmitAmpere.cs`, `InstEmitAmpereAlu.cs`, `InstEmitAmpereTensor.cs`, and `DecoderAmpere.cs`: add `UniformRd` to `AmpereTable.Entry` (defaulting to `UniformGuard`, overridden `uniformRd: true` on `0x3c2` `R2UR`, `0x886` `VOTEU`, and `0x3c4` `REDUX`), check `AmpereTable.WritesRd(op.Opcode, uniform)` and the 6-bit uniform destination `op.Bits(16, 22)` in `FindBrxTableAmpere`, and rebuild the universal `dmsh_xlate` binary.
+- **Found on:** [EA SPORTS FC 27 (Switch 2)](../../dm/games/0400CE0025D42000/README.md#found-on-this-game): 3 compute shaders (`4cf8245646804124`, `5bc5600789f88d9a`, `06b9b728c3acbfbe`) with `R2UR UR12, R1` between `LDC R12, c[0x1][R12]` and `BRX R12`.
+- **Check:** `DMSH_TEST_METAL=1 python3 -m unittest -v dm/tools/tests/test_dmsh_ampere_brx.py` (covers `R2UR`/`VOTEU`/`REDUX` not clobbering `BRX`, GPR `MOV` not clobbering `BRXU`, and `R2UR`/`VOTEU`/`REDUX` properly clobbering `BRXU`) and `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate python3 -m unittest -v dm/gfx/tests/test_dmsh_control_flow.py`.
+
 ### Maxwell jump tables bounded by a register
 
 - **Symptom:** `Failed to find targets for BRX instruction` in a Maxwell shader whose table index is capped by an unsigned minimum.

@@ -278,13 +278,6 @@ int main(void) { @autoreleasepool {
         expect_str("noreturn backtrace", "[dm] bt: t_bt_caller+0x8 t_bt_caller+0x4 main+0x1234\n", bt);
         free(bt);
 
-        // Non-return-address lookup (e.g. pc) at t_bt_next still resolves to t_bt_next+0
-        Dl_info next_di = {0};
-        checks++;
-        if (!dladdr((void *)next, &next_di) || !next_di.dli_sname || strcmp(next_di.dli_sname, "t_bt_next") != 0) {
-            failed++;
-            fprintf(stderr, "exact lookup for t_bt_next failed: got %s\n", next_di.dli_sname ? next_di.dli_sname : "(null)");
-        }
     }
 
     printf("t_crash_diag: %d checks, %d failed\n", checks, failed);

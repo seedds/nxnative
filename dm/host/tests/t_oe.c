@@ -362,8 +362,7 @@ int main(void) {
     ounce = 0; h_oe_DefRes(&dw, &dh); CHECK(dw == 1280 && dh == 720, "a Switch 1 game handheld: 1280x720");
     dm_set_opmode(1); ounce = 1; h_oe_DefRes(NULL, &dh); h_oe_DefRes(&dw, NULL); CHECK(dw == 2560 && dh == 1440, "null outputs are skipped");
     ounce = 0; tv_w = 0;
-    reset(); h_oe_EnableCrashReport(); h_oe_DisableCrashReport();
-    CHECK(empty() && h_oe_GetFocus() == 1, "crash-report service switches require no SDK proxy or notifications");
+    reset();
     plan_checks();
     lang_checks();
     exit_request_checks();

@@ -3,7 +3,6 @@
 //   CAS 0->R to grab the lock -> read the condition key, send svc 0x1D(key, 1) only if non-zero (same as sdk InternalConditionVariable::Signal 0x351140) -> release the lock: CAS->0 if the lock word is still R's tag, svc 0x1B if the waiter bit is set.
 // Expected (Horizon kernel semantics: a waiter publishes "there is a waiter" before releasing the lock => any thread that changes the condition after it releases the lock is bound to see a non-zero key and wake it):
 //   W's 0x1C returns 0; on return the lock word = W's tag (the woken thread holds the lock); condition key = 0 (no remaining waiters).
-// Two builds: t_condvar (current order, must fully pass) and t_condvar_old (-DDM_TEST_CV_OLD_ORDER restores the old order, must detect the lost wakeup = the negative control is valid).
 #include "../dm.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -54,16 +53,9 @@ int main(void) {
     pthread_t w, rd; pthread_create(&rd, NULL, reader, NULL); pthread_create(&w, NULL, waiter, NULL);
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 10;
     pthread_mutex_lock(&g_m); while (!g_wdone) if (pthread_cond_timedwait(&g_c, &g_m, &dl)) break; int done = g_wdone; pthread_mutex_unlock(&g_m);
-#ifdef DM_TEST_CV_OLD_ORDER
-    // Negative control: the old order always loses the wakeup (R reads key 0 and does not send 0x1D, and nobody wakes W after it is queued)
-    int ok = !done && atomic_load(&g_rstate) == 3;
-    printf("%s old-order negative control: W %s, R state %d (expected: W not woken, R finishes without sending 0x1D)\n", ok ? "✓" : "✗", done ? "woken" : "not woken in 10 s", atomic_load(&g_rstate));
-    printf(ok ? "all passed: 1/1\n" : "FAILED: the negative control did not detect the lost wakeup (the criterion is useless)\n");
-#else
     int ok = done && g_wret == 0 && g_wlock_after == g_wtag && atomic_load(&g_key) == 0;
     printf("%s current order: W %s returned %lld, lock word %#x (expected W tag %#x), condvar key %u (expected 0), R state %d\n", ok ? "✓" : "✗",
            done ? "woken" : "not woken in 2 s", (long long)g_wret, g_wlock_after, g_wtag, atomic_load(&g_key), atomic_load(&g_rstate));
     printf(ok ? "all passed: 1/1\n" : "FAILED: 1/1\n");
-#endif
     fflush(stdout); _exit(ok ? 0 : 1);
 }

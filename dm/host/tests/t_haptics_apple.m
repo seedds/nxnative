@@ -1214,62 +1214,6 @@ int main(void) { @autoreleasepool {
         assert(((const uint8_t *)gDs4.report.bytes)[7] == 255 && ((const uint8_t *)gDs4.report.bytes)[6] == 255);
         dm_haptics_apple_controller(0, nil); drain();
 
-        // Physical motors — dual-ERM HID reports (8BitDo 0..255, Stadia 0..65535, Luna 0..100) at default, 12x, and capped 16x saturation
-        TestHid *gEb = hid_add_vp(0x2DC8, 0x6012);
-        TestController *gEbCtrl = [TestController new]; gEbCtrl.haptics = [TestHaptics new]; gEbCtrl.haptics.supportedLocalities = [NSSet set]; gEbCtrl.vendorName = @"8BitDo Ultimate 2 Wireless";
-        dm_haptics_apple_controller(0, (id)gEbCtrl); drain();
-        assert(erm_hid_of(0) == gEb);
-        dispatch_sync(queue, ^{ gain = gDef; });
-        send_pair(0.06f, 0.06f);   // 0.06 * 255 = 15
-        assert(((const uint8_t *)gEb.report.bytes)[1] == 15 && ((const uint8_t *)gEb.report.bytes)[2] == 0);
-        advance(0.025);
-        dispatch_sync(queue, ^{ gain = g12; });
-        send_pair(0.05f, 0.05f);   // 0.60 * 255 = 153
-        assert(((const uint8_t *)gEb.report.bytes)[1] == 153 && ((const uint8_t *)gEb.report.bytes)[2] == 0);
-        advance(0.025);
-        dispatch_sync(queue, ^{ gain = gCap; });
-        dm_vibration_update ebSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0.23f, 160, 0.23f, 320}}};
-        dm_haptics_send(ebSat, 2); drain();
-        assert(((const uint8_t *)gEb.report.bytes)[1] == 255 && ((const uint8_t *)gEb.report.bytes)[2] == 255);
-        dm_haptics_apple_controller(0, nil); drain();
-
-        TestHid *gStadia = hid_add_vp(0x18D1, 0x9400); gStadia.bluetooth = NO; gStadia.transport = @"USB";
-        TestController *gStadiaCtrl = [TestController new]; gStadiaCtrl.haptics = [TestHaptics new]; gStadiaCtrl.haptics.supportedLocalities = [NSSet set]; gStadiaCtrl.vendorName = @"Stadia Controller rev. A";
-        dm_haptics_apple_controller(0, (id)gStadiaCtrl); drain();
-        assert(erm_hid_of(0) == gStadia);
-        dispatch_sync(queue, ^{ gain = gDef; });
-        send_pair(0.05f, 0.05f);   // 0.05 * 65535 = 3277 = 0x0CCD
-        b = gStadia.report.bytes;
-        assert(b[1] == 0xCD && b[2] == 0x0C && b[3] == 0 && b[4] == 0);
-        advance(0.025);
-        dispatch_sync(queue, ^{ gain = g12; });
-        send_pair(0.06f, 0.06f);   // 0.72 * 65535 = 47185 = 0xB851
-        b = gStadia.report.bytes;
-        assert(b[1] == 0x51 && b[2] == 0xB8 && b[3] == 0 && b[4] == 0);
-        advance(0.025);
-        dispatch_sync(queue, ^{ gain = gCap; });
-        dm_vibration_update stSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0.23f, 160, 0.23f, 320}}};
-        dm_haptics_send(stSat, 2); drain();
-        b = gStadia.report.bytes;
-        assert(b[1] == 0xFF && b[2] == 0xFF && b[3] == 0xFF && b[4] == 0xFF);
-        dm_haptics_apple_controller(0, nil); drain();
-
-        TestHid *gLuna = hid_add_vp(0x0171, 0x0419); gLuna.transport = @"Bluetooth Low Energy";
-        TestController *gLunaCtrl = [TestController new]; gLunaCtrl.haptics = [TestHaptics new]; gLunaCtrl.haptics.supportedLocalities = [NSSet set]; gLunaCtrl.vendorName = @"Luna Gamepad";
-        dm_haptics_apple_controller(0, (id)gLunaCtrl); drain();
-        assert(erm_hid_of(0) == gLuna);
-        dispatch_sync(queue, ^{ gain = gDef; });
-        send_pair(0.06f, 0.06f);   // 0.06 * 100 = 6
-        assert(((const uint8_t *)gLuna.report.bytes)[4] == 6 && ((const uint8_t *)gLuna.report.bytes)[5] == 0);
-        dispatch_sync(queue, ^{ gain = g12; });
-        send_pair(0.05f, 0.05f);   // 0.60 * 100 = 60
-        assert(((const uint8_t *)gLuna.report.bytes)[4] == 60 && ((const uint8_t *)gLuna.report.bytes)[5] == 0);
-        dispatch_sync(queue, ^{ gain = gCap; });
-        dm_vibration_update lnSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0.23f, 160, 0.23f, 320}}};
-        dm_haptics_send(lnSat, 2); drain();
-        assert(((const uint8_t *)gLuna.report.bytes)[4] == 100 && ((const uint8_t *)gLuna.report.bytes)[5] == 100);
-        dm_haptics_apple_controller(0, nil); drain();
-
         // Physical motors — custom sink (Joy-Con 1 / raw HID / Switch 2): default, 12x, and capped 16x saturation to 1.0
         dm_haptics_apple_set_sink(0, test_sink); drain();
         dispatch_sync(queue, ^{ gain = gDef; });

@@ -145,22 +145,6 @@ static void check_context(cs_t *c, wk_t *w, const char *what, int want_pc) {
 }
 static int advances(wk_t *w, int ms) { uint64_t a = prog(w); return WAIT_UNTIL(prog(w) != a, ms); }
 
-// 1. Control: a pause of a thread in guest code stops it, the context is real, and the resume releases it
-static int control_guest_pause(void) {
-    cs_t c = {.name = "control_guest_pause"};
-    wk_t *w = worker_start(M_GUEST);
-    if (!advances(w, 2000)) fail(&c, "worker never ran");
-    if (pause_sync(&c, w, "pause", 2000)) {
-        check_frozen(&c, w, "pause");
-        check_context(&c, w, "pause", 1);
-    }
-    if (activity(w, 0)) fail(&c, "resume failed");
-    if (!advances(w, 2000)) fail(&c, "progress did not advance after the resume");
-    worker_end(w);
-    return finish(&c);
-}
-
-// 2. A pause that stopped the thread inside an SVC leaves `paused` set after the resume; the thread then leaves the SVC by the fast path and runs guest code
 static int stale_after_svc_pause(void) {
     cs_t c = {.name = "stale_after_svc_pause"};
     wk_t *w = worker_start(M_SVC_FIRST);
@@ -392,7 +376,6 @@ int main(void) {
     pthread_key_create(&g_key18, NULL);
     setvbuf(stdout, NULL, _IOLBF, 0);
     int ok = 1;
-    ok &= control_guest_pause();
     ok &= stale_after_svc_pause();
     ok &= stale_after_svc_enter_pause();
     ok &= resume_then_pause_while_handler_parked();

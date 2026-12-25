@@ -1,6 +1,5 @@
 // The views of the Home button's quit prompt (home_quit_mac.h), built without a game, a window or a controller: the texts are shown, the card stays inside a small
 // window and a TV-sized one, a long title wraps instead of widening the card, and a glyph the system does not have falls back to the plain letter.
-// DM_HOME_QUIT_CAPTURE=<folder> also draws both views over a stand-in picture into PNG files there (the pull request's screenshots), in an offscreen window.
 #import "../home_quit_mac.h"
 #include <stdio.h>
 
@@ -18,16 +17,6 @@ static NSImageView *first_image(NSView *v) {
     return nil;
 }
 
-// A stand-in for the game's picture, so the scrim and the card are seen over something
-@interface Backdrop : NSView @end
-@implementation Backdrop
-- (void)drawRect:(NSRect)r {
-    (void)r;
-    NSGradient *g = [[NSGradient alloc] initWithColors:@[hq_color(0.20, 0.42, 0.62, 1), hq_color(0.42, 0.62, 0.30, 1), hq_color(0.86, 0.74, 0.42, 1)]];
-    [g drawInRect:self.bounds angle:-70];
-}
-@end
-
 // The game's view behind the prompt: counts the clicks that reach it
 @interface Clicks : NSView { @public int clicks; } @end
 @implementation Clicks
@@ -36,20 +25,6 @@ static NSImageView *first_image(NSView *v) {
 - (void)mouseUp:(NSEvent *)e { (void)e; clicks++; }
 - (void)magnifyWithEvent:(NSEvent *)e { (void)e; clicks++; }
 @end
-
-static void capture(NSView *overlay, NSSize size, const char *dir, const char *name) {
-    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(-100000, -100000, size.width, size.height) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-    Backdrop *b = [[Backdrop alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)]; b.wantsLayer = YES;
-    w.contentView = b; overlay.frame = b.bounds; [b addSubview:overlay];
-    [b layoutSubtreeIfNeeded]; [b displayIfNeeded];
-    NSBitmapImageRep *rep = [b bitmapImageRepForCachingDisplayInRect:b.bounds];
-    if (!rep) { fprintf(stderr, "t_home_quit_mac: no bitmap for %s\n", name); [overlay removeFromSuperview]; return; }
-    [b cacheDisplayInRect:b.bounds toBitmapImageRep:rep];
-    NSString *path = [NSString stringWithFormat:@"%s/%s", dir, name];
-    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
-    printf("t_home_quit_mac: wrote %s\n", path.UTF8String);
-    [overlay removeFromSuperview];
-}
 
 int main(void) {
     @autoreleasepool {
@@ -114,17 +89,6 @@ int main(void) {
         CHECK(ring && ring.strokeEnd == 0, "the ring starts empty");
         hq_hold_set(ring, 0.6);
         CHECK(fabs(ring.strokeEnd - 0.6) < 1e-6, "the ring follows the hold");
-
-        const char *dir = getenv("DM_HOME_QUIT_CAPTURE");
-        if (dir && *dir) {
-            capture(hq_prompt_view(tv, @"Quit Super Mario Odyssey?", @"Unsaved progress will be lost.", @"Quit", @"Cancel", @"a.circle", @"b.circle"), tv.size, dir, "home-quit-prompt.png");
-            // The controller applet's prompt on the same card (front_mac.m, ctrl_prompt.h): Done drawn plain below the minimum, cream once it is met
-            capture(hq_card_view(tv, @"2 players wanted", @"Press a button on each controller to join.\nPlayers: 1 of 2", @"Done", @"Cancel", @"a.circle", @"b.circle", 0), tv.size, dir, "ctrl-prompt-waiting.png");
-            capture(hq_card_view(tv, @"2 players wanted", @"Press a button on each controller to join.\nPlayers: 2 of 2", @"Done", @"Cancel", @"a.circle", @"b.circle", 1), tv.size, dir, "ctrl-prompt-ready.png");
-            CAShapeLayer *r = nil; NSView *hv = hq_hold_view(tv, @"Keep holding to quit", &r); hq_hold_set(r, 0.6);
-            capture(hv, tv.size, dir, "home-quit-hold.png");
-            capture(hq_prompt_view(tv, @"Quit Super Mario Odyssey?", @"Unsaved progress will be lost.", @"Quit", @"Cancel", @"xmark.circle", @"circle.circle"), tv.size, dir, "home-quit-prompt-ps.png");
-        }
     }
     printf("t_home_quit_mac: %d checks, %d failed\n", checks, fails);
     return fails != 0;

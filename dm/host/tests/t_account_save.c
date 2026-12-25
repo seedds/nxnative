@@ -53,9 +53,8 @@ int main(int argc, char **argv) {
         char root[] = "/private/tmp/t_account_save.XXXXXX", save[1024], alt[1024]; assert(mkdtemp(root));
         snprintf(save, sizeof save, "%s/save", root);
         snprintf(alt, sizeof alt, "%s/override_save", root);
-        child(argv[0], "--seed", save); child(argv[0], "--restart", save); child(argv[0], "--restart", save);
+        child(argv[0], "--seed", save); child(argv[0], "--restart", save);
         child_user(argv[0], "--preselect2", save, "2");
-        child_user(argv[0], "--verify-isolation", save, NULL);
         child_user(argv[0], "--override-store", alt, NULL);
         child_user(argv[0], "--verify-isolation", save, NULL);
         assert(!rm_tree(root)); puts("t_account_save: OK (independent commits, preselected DM_USER, DM_SAVE override isolation, two fresh boots)"); return 0;

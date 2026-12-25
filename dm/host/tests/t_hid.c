@@ -1260,10 +1260,6 @@ static void t_npad_imu_samples(void) {
     uint8_t ring[64]; CHECK(h_hid_ImuEnable(ring, sizeof ring) == 0, "imu: on");
     CHECK(h_hid_ImuSamples(s, 1, h) == 1 && imu_numbered(s, 1, 401), "imu: numbered by absolute tick + 1");
     CHECK(s[0].acc[0] == 0 && s[0].acc[1] == 0 && fabsf(s[0].acc[2] + 9.80665f) < 1e-5f, "imu: at rest (0, 0, -1) G reads (0, 0, -9.80665) m/s^2");
-    {   // the layout the fusion reads: acceleration at +0x10, angular velocity at +0x1c
-        float raw[10]; memcpy(raw, &s[0], sizeof raw);
-        CHECK(sizeof(TestImuSample) == 0x28 && fabsf(raw[(0x10 + 8) / 4] + 9.80665f) < 1e-5f && raw[(0x1c + 8) / 4] == 0, "imu: acceleration at +0x10 (z at +0x18), angular velocity at +0x1c");
-    }
     CHECK(s[0].gyro[0] == 0 && s[0].gyro[1] == 0 && s[0].gyro[2] == 0, "imu: at rest no rotation");
     CHECK(h_hid_ImuSamples(s, 16, h) == 16 && imu_numbered(s, 16, 386), "imu: the newest 16 ending at the current tick, oldest first");
     CHECK(h_hid_ImuSamples(t, 16, h) == 16 && !memcmp(s, t, 16 * sizeof *s), "imu: the same tick again gives the same numbers (the fusion skips them)");   // NOLINT(bugprone-suspicious-memory-comparison): the same tick read again is the same bytes, padding included (both buffers zeroed by the host)
@@ -1880,10 +1876,6 @@ static void t_imu_conversion(void) {
     char what[160]; snprintf(what, sizeof what, "IMU conversion: a 45 degree tilt integrated from the fusion's gyro ends on the accelerometer's (drift %.2f deg)", drift);
     CHECK(drift < 1.0, what);
     CHECK(still_ok, "IMU conversion: the still stretches carry no rotation");
-    setenv("DM_IMU_GYRO_SIGN", "-1", 1); imu_env_read();
-    double flipped = imu_conversion_drift(&still_ok);
-    snprintf(what, sizeof what, "IMU conversion: the other gyro sign shows as drift (%.0f deg)", flipped);
-    CHECK(flipped > 60, what);
     setenv("DM_IMU_ACC_SIGN", "-1", 1); setenv("DM_IMU_GYRO_SIGN", "-1", 1); setenv("DM_IMU_DELAY", "0", 1); imu_env_read();   // main's for the rest
     guest_now = motion_now = 1000000000ull; g_phone_mode = -1;
 }

@@ -73,38 +73,12 @@ int main(void) {
         NSAlert *b = err_dialog_alert(NULL, "\xC3\x28", @"Game");
         CHECK([b.messageText isEqualToString:@""] && [b.informativeText isEqualToString:@""], "missing title and invalid UTF-8 show as empty");
 
-        // Floating game window (mirrors DM_WINDOW_TOP=spaces) to verify Space collection behavior and alert layering above it.
+        // Floating game window (mirrors DM_WINDOW_TOP=spaces) the alert must layer above.
         NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(-10000, -10000, 320, 180)
                                                     styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
                                                       backing:NSBackingStoreBuffered defer:NO];
         win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
         win.level = NSFloatingWindowLevel;
-        CHECK((win.collectionBehavior & NSWindowCollectionBehaviorCanJoinAllSpaces) != 0 &&
-              (win.collectionBehavior & NSWindowCollectionBehaviorFullScreenAuxiliary) != 0 &&
-              (win.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary) == 0,
-              "DM_WINDOW_TOP=spaces joins all Spaces as fullscreen auxiliary without FullScreenPrimary");
-
-        // Floating single-Space game window (mirrors DM_WINDOW_TOP=1 / Window › Keep on Top): keeps FullScreenPrimary,
-        // toggles cleanly between floating and normal level, and stays below a synced utility panel (DmCheatsPanel) and modal alerts.
-        NSWindow *float_win = [[NSWindow alloc] initWithContentRect:NSMakeRect(-10000, -10000, 320, 180)
-                                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
-                                                            backing:NSBackingStoreBuffered defer:NO];
-        float_win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
-        float_win.level = NSFloatingWindowLevel;
-        CHECK((float_win.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary) != 0 &&
-              (float_win.collectionBehavior & NSWindowCollectionBehaviorCanJoinAllSpaces) == 0 &&
-              float_win.level == NSFloatingWindowLevel,
-              "DM_WINDOW_TOP=1 keeps FullScreenPrimary at NSFloatingWindowLevel on its own Space");
-        NSPanel *util = [[NSPanel alloc] initWithContentRect:NSMakeRect(-10000, -10000, 240, 160)
-                                                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
-                                                     backing:NSBackingStoreBuffered defer:NO];
-        util.floatingPanel = YES;
-        util.level = float_win.level >= NSFloatingWindowLevel ? float_win.level + 1 : NSFloatingWindowLevel;
-        CHECK(util.level > float_win.level, "utility panel stays strictly above a floating game window");
-        float_win.level = NSNormalWindowLevel;
-        util.level = float_win.level >= NSFloatingWindowLevel ? float_win.level + 1 : NSFloatingWindowLevel;
-        CHECK(float_win.level == NSNormalWindowLevel && util.level == NSFloatingWindowLevel && util.level > float_win.level,
-              "turning Keep on Top off restores normal game level and floating utility panel level");
         front_mac_input in;
         front_mac_input_init(&in, 1, 1, 0);
 

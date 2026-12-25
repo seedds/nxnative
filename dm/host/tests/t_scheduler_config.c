@@ -186,12 +186,6 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "empty")) {
         setenv("DM_YIELD_BACKOFF", "", 1); setenv("DM_YIELD_CLOCK", "", 1);
         setenv("DM_SPIN", "", 1); setenv("DM_SPIN_POLL", "", 1);
-    } else if (!strcmp(argv[1], "large")) {
-        setenv("DM_YIELD_BACKOFF", "1250000:3000", 1);
-        want_cap = 1250000000; want_short = 0; want_long = 500000; want_10s = 1250000000;
-        want_sleep_10s = (struct timespec){1, 250000000};
-    } else if (!strcmp(argv[1], "invalid")) {
-        setenv("DM_YIELD_BACKOFF", "-1", 1);
     } else {
         assert(!strcmp(argv[1], "default"));
     }

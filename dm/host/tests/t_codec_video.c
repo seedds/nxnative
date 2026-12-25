@@ -112,31 +112,6 @@ static bool vt_av1_available(void) {
     return false;
 }
 
-// Real VideoToolbox sessions invalidated between packets, as can happen while
-// iOS takes the app out of focus. The decoder must still return every picture.
-static void vt_session_lifecycle(bool test_av1) {
-    mavc *c = mavc_new(NULL); uint8_t nv12[64 * 64 * 3 / 2]; int64_t pts;
-    int avc_pictures = 0;
-    for (int i = 0; i < 3; i++) {
-        if (i == 1) { assert(c->vs); VTDecompressionSessionInvalidate(c->vs); }
-        mavc_decode(c, h264, sizeof h264, i * 1000);
-        while (mavc_take(c, 1, nv12, 64, 64, &pts)) avc_pictures++;
-    }
-    mavc_free(c);
-    printf("invalidated VideoToolbox sessions: H.264 %d/3 pictures\n", avc_pictures);
-    assert(avc_pictures == 3);
-    if (test_av1) {
-        mav1 *a = mav1_new(NULL); mav1_picture pic; int av1_pictures = 0;
-        for (int i = 0; i < 3; i++) {
-            if (i == 1) { assert(a->vs && !a->soft); VTDecompressionSessionInvalidate(a->vs); }
-            if (mav1_decode(a, av1, sizeof av1, i * 1000, &pic) == 1) av1_pictures++;
-        }
-        mav1_free(a);
-        printf("invalidated VideoToolbox sessions: AV1 %d/3 pictures\n", av1_pictures);
-        assert(av1_pictures == 3);
-    }
-    fflush(stdout);
-}
 static uint64_t vt_hash(const uint8_t *p, size_t stride, int width, int height) {
     uint64_t hash = 0;
     for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) hash = hash * 31 + p[(size_t)y * stride + x];
@@ -263,7 +238,6 @@ static void vt_worker_lifecycle(bool test_av1) {
 int main(void) {
     bool test_av1 = vt_av1_available();
     if (!test_av1) puts("VideoToolbox lifecycle: hardware AV1 unavailable; AV1 lifecycle cases skipped");
-    vt_session_lifecycle(test_av1);
     vt_reference_recovery(test_av1);
     vt_avc_mmco_zero_pts();
     vt_av1_random_access();

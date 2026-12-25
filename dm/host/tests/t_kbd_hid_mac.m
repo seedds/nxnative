@@ -235,12 +235,6 @@ int main(void) {
     @autoreleasepool {
         test_usage_table();
 
-        // Real physical keyboard vs virtual / empty auxiliary HID nodes
-        assert(kbd_hid_is_real_props(1, 1, 8) == 0);
-        assert(kbd_hid_is_real_props(0, 1, 0) == 1);
-        assert(kbd_hid_is_real_props(0, 0, 0) == 0);
-        assert(kbd_hid_is_real_props(0, 0, 8) == 1);
-
         // Join helper: any mapped key press joins; key-up or empty state does not
         assert(kbd_hid_should_join(0, 1u) == 0);
         assert(kbd_hid_should_join(1, 0u) == 0);

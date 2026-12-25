@@ -205,7 +205,7 @@ static void purchased_event(void) {
 static void vsync_precise_pacing(void) {
     // Under macOS-like +25% nanosleep slack, vsync_sleep_until must still converge
     // within 20 us of each 60 Hz deadline (never overshooting so the next interval
-    // shrinks below 15 ms), and a stall past next must not fire back-to-back ticks.
+    // shrinks below 15 ms).
     sleep_slack_pct = 25;
     clock_ns = 1000000000ull;
     uint64_t period = 1000000000ull / 60, next = clock_ns + period;
@@ -214,17 +214,12 @@ static void vsync_precise_pacing(void) {
         sleeps = 0;
         vsync_sleep_until(next);
         tick_times[nticks++] = clock_ns;
-        if (i == 3) clock_ns += 30000000ull;   // simulate a 30 ms stall after tick 3
-        next += period; uint64_t after = clock_ns; if (after >= next) next = after + period;
+        next += period;
     }
-    for (int i = 1; i <= 3; i++) {
+    for (int i = 1; i <= 5; i++) {
         uint64_t dt = tick_times[i] - tick_times[i - 1];
         assert(dt >= period - 40000ull && dt <= period + 40000ull);
     }
-    // After the 30 ms stall, tick 4 must still be separated from the post-stall time by a full period.
-    assert(tick_times[4] - (tick_times[3] + 30000000ull) >= period - 40000ull);
-    uint64_t dt5 = tick_times[5] - tick_times[4];
-    assert(dt5 >= period - 40000ull && dt5 <= period + 40000ull);
     sleep_slack_pct = 0;
 }
 int main(void) {

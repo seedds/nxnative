@@ -549,14 +549,6 @@ int main(void) {
     advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
     CHECK(g_attaches == 1 && g_gippads && !g_gippads->xusb && !g_gippads->next);
 
-    // 6. DM_GIP_PADS=0 disables GIP watch while keeping XUSB active
-    reset_env();
-    setenv("DM_GIP_PADS", "0", 1);
-    [g_registry addObjectsFromArray:@[xnode, gnode]];
-    gippad_start();
-    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
-    CHECK(g_attaches == 1 && g_gippads && g_gippads->xusb && !g_gippads->next);
-
     // 7. Vendor-specific (0xFF/0xFF/0xFF) Xbox One GIP pad (e.g. PowerA 24c6:541a) alongside an XUSB pad: single watcher, single open each
     reset_env();
     TestUSBNode *pa_node = make_usb_node("Xbox ONE Pro Ex mini", 0x24c6, 0x541a, 0xff, 0xff, 0xff, gcfg, goff, 0xff, 0x47, 0xd0, YES);

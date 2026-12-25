@@ -40,6 +40,15 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(s['options'], [list(l) for l in settings.nacp.LANGUAGES])
         self.assertEqual((s['default'], s['note']), ('en-US', settings.UNKNOWN_LANGUAGES))
 
+    def test_render_resolution_needs_a_tested_nvn_profile_on_mac(self):
+        gid, key = '0400569027BF4000', 'DM_DLSS_RENDER_HEIGHT'
+        s = build(gid, 'nvn', 'mac')[key]
+        self.assertEqual((s['kind'], s['section'], s['default'], s['level']), ('choice', 'Game', '0', 'basic'))
+        self.assertEqual(s['options'], [['0', 'Original'], ['720', '720p'], ['900', '900p'], ['1080', '1080p']])
+        self.assertNotIn(key, build(gid, 'nvn', 'ios'))
+        self.assertNotIn(key, build(gid, 'vulkan', 'mac'))
+        self.assertNotIn(key, build(BOTW, 'nvn', 'mac'))
+
     def test_upscaling_is_opt_in_for_every_graphics_api(self):
         for api, gid in [('nvn', BOTW), ('vulkan', '0100535012974000'), ('gl', '010014E00DB56000')]:
             with self.subTest(api=api):

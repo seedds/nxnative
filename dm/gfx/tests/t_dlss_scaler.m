@@ -88,6 +88,29 @@ int main(void) { @autoreleasepool {
     int (*net_resize)(dlss_net_t *, int, int) = (int (*)(dlss_net_t *, int, int))nvn_entry("nvnDlssNetworkResize");
     void (*net_fin)(dlss_net_t *) = (void (*)(dlss_net_t *))nvn_entry("nvnDlssNetworkFinalize");
     if (!b_def || !b_set_m || !b_get_m || !b_set_f || !b_get_f || !net_init || !net_resize || !net_fin) { check(0, "nvnDlssNetworkBuilder / Network entry points exist"); return 1; }
+    NVNboolean (*optimal)(const dlss_builder_t *, int *, int *, int *, int *, int *, int *, float *) = (void *)nvn_entry("nvnDlssNetworkBuilderGetOptimalSettings");
+    if (!optimal) { check(0, "DLSS optimal settings entry point exists"); return 1; }
+    dlss_builder_t query = {.w = 1920, .h = 1080};
+    const char *values[] = {"0", "720", "900", "1080", "720x"};
+    const int heights[] = {0, 720, 900, 1080, 0};
+    for (int i = 0; i < 5; i++) {
+        setenv("DM_DLSS_RENDER_HEIGHT", values[i], 1);
+        int w, h, lo_w, lo_h, hi_w, hi_h;
+        float sharp;
+        int y = DM_GAME_DLSS_RENDER_HEIGHT ? heights[i] : 0;
+        check(optimal(&query, &w, &h, &lo_w, &lo_h, &hi_w, &hi_h, &sharp) && sharp == 0, "DLSS optimal settings");
+        check(w == (y ? y * 16 / 9 : 960) && h == (y ? y : 540), "preferred resolution");
+        check(lo_w == (y ? w : 640) && lo_h == (y ? h : 360) && hi_w == 1920 && hi_h == 1080, "input bounds");
+    }
+    setenv("DM_DLSS_RENDER_HEIGHT", "720", 1);
+    int height;
+    query.method = 1;
+    optimal(&query, NULL, &height, NULL, NULL, NULL, NULL, NULL);
+    check(height == 360, "other methods keep their preferred resolution");
+    query = (dlss_builder_t){.w = 1536, .h = 864};
+    optimal(&query, NULL, NULL, NULL, &height, NULL, NULL, NULL);
+    check(height == 288, "other output sizes keep their lower bound");
+    unsetenv("DM_DLSS_RENDER_HEIGHT");
     dlss_builder_t qb; b_def(&qb);
     check(b_get_m(&qb) == 0 && b_get_f(&qb) == 0, "nvnDlssNetworkBuilder defaults method and flags to 0");
     b_set_m(&qb, 2); b_set_f(&qb, 0x4au);

@@ -11,6 +11,7 @@ A Switch 2 game: update v131072, SDK 21.4.3 built for the Switch 2 (`Ounce`), NV
 | `modules main subsdk2 sdk` | `game.tsv` | `main` takes nothing from `subsdk0` and `subsdk1` that the host does not supply; it calls the movie library in `subsdk2` |
 | `romfs_marker re_chunk_000.pak`, `zip_store .pak:.metallib` | `game.tsv` | the RomFS is RE Engine PAKs (26.5 GB with the update's patch PAK) |
 | `shader_groups re_chunk=sdf` | `game.tsv` | the shaders are [SDF definitions inside the PAKs](../../../docs/reference/shaders.md#sdf-definitions-in-re-engine-paks), in a third layout |
+| `dlss_render_height on` | `game.tsv` | [Render resolution](../../../docs/settings.md#render-resolution) on Mac. RE Engine allocates larger targets when the 1080p network reports a higher minimum input. |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 (`depth mode: near=0` in the log) |
 
 There is no game-specific patch and no rewriter cut. The profile is the NSP script's guess from the survey, with its comments rewritten; only v131072's build row exists.
@@ -34,6 +35,7 @@ Raw-pointer discovery validation (2026-11-18, Apple M6 16 GB, macOS 27.2, Xcode 
 
 ## Found on this game
 
+- Raising only the preferred [DLSS input](../../../docs/reference/rendering.md#nvn2s-dlss-on-metalfx) left the first frame at 960×540. Raising the minimum as well changed both the texture and the first content size reported by MetalFX. The output stayed at 1920×1080.
 - On an M4 running macOS 27.2.1, a Bluetooth Pro Controller still sent left stick movement in report `0x30` while GameController read zero. Reconnecting restored movement. See [Switch Pro Controller stick stays zero in GameController](../../../docs/reference/services.md#switch-pro-controller-stick-stays-zero-in-gamecontroller) for the recovery test.
 - Turning the camera on the Chapter 1 forest path could stretch dark triangles across the screen ([sparse index buffer lookup](../../../docs/reference/memory.md#stretched-triangles-after-a-sparse-index-buffer-lookup)). On an M4 Mac with macOS 27.2.1 and update `v131072`, the corrected host drew the path and character through repeated turns with the original shader libraries. A separate trace of eight vertex shaders found no non-finite world positions over 2,442 consecutive gameplay frames.
 - The rewriter could not place patch areas for `main`, 185 MB of text with 90 MB of data after it ([Hops for sites neither patch area reaches](../../../docs/reference/rewriter.md#hops-for-sites-neither-patch-area-reaches)).

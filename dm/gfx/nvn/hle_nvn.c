@@ -5730,10 +5730,16 @@ NVN_NOPROTO(nvnDlssNetworkBuilderGetStorageSize, size_t, const dlss_builder_t *b
 // (0: 2x, 1: 3x, 2: 1x)
 NVN_NOPROTO(nvnDlssNetworkBuilderGetOptimalSettings, NVNboolean, const dlss_builder_t *b, int *ow, int *oh, int *minw, int *minh, int *maxw, int *maxh, float *sharp) {
     int f = dlss_factor(b->method);
-    if (ow) *ow = dlss_ceil_div(b->w, f);
-    if (oh) *oh = dlss_ceil_div(b->h, f);
-    if (minw) *minw = dlss_ceil_div(b->w, 3);
-    if (minh) *minh = dlss_ceil_div(b->h, 3);
+    // An opt-in game sizes its targets from the range. Raising only the preferred size can leave it at half resolution.
+    int height = 0;
+    if (DM_GAME_DLSS_RENDER_HEIGHT && b->method == 0 && b->w == 1920 && b->h == 1080) {
+        const char *v = getenv("DM_DLSS_RENDER_HEIGHT");
+        if (v && (!strcmp(v, "720") || !strcmp(v, "900") || !strcmp(v, "1080"))) height = atoi(v);
+    }
+    if (ow) *ow = height ? height * 16 / 9 : dlss_ceil_div(b->w, f);
+    if (oh) *oh = height ? height : dlss_ceil_div(b->h, f);
+    if (minw) *minw = height ? height * 16 / 9 : dlss_ceil_div(b->w, 3);
+    if (minh) *minh = height ? height : dlss_ceil_div(b->h, 3);
     if (maxw) *maxw = b->w;
     if (maxh) *maxh = b->h;
     if (sharp) *sharp = 0;
@@ -5741,7 +5747,7 @@ NVN_NOPROTO(nvnDlssNetworkBuilderGetOptimalSettings, NVNboolean, const dlss_buil
 }
 NVN_NOPROTO(nvnDlssNetworkInitialize, NVNboolean, dlss_net_t *n, const dlss_builder_t *b) {
     n->b = *b; n->serial = nvn_new_serial();   // a serial of its own: a network made again in the same memory is another network to the replay, with a scaler and a history of its own
-    LOG("[nvn] DLSS network %dx%d, method %d (input 1/%d), preset %d, flags %#x: MetalFX's temporal scaler stands in", b->w, b->h, b->method, dlss_factor(b->method), b->preset, b->flags);
+    LOG("[nvn] DLSS network %dx%d, method %d (default input 1/%d), preset %d, flags %#x: MetalFX's temporal scaler stands in", b->w, b->h, b->method, dlss_factor(b->method), b->preset, b->flags);
     return 1;
 }
 // Retires every cached MetalFX scaler for this network on the replay thread (behind the next submission's fence, nvn_mtl.m mtl_dlss_forget / dlss_retire_drain)

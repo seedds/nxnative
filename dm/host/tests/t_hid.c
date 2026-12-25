@@ -2473,6 +2473,44 @@ static void t_six_log(void) {
     hwm_clear(); guest_now = motion_now = 1000000000ull; g_phone_mode = -1;
 }
 
+// Handheld mode: a controller applet request outside single mode, or for styles without Handheld, takes player 1 off the console and onto No1; one that takes Handheld puts it back
+static void t_off_rails(void) {
+    static uint8_t e0[0x40], eh[0x40]; int32_t info[2]; int8_t arg[8] = {1, 1, 0, 1}; const uint32_t no1 = 0, hh = NPAD_HANDHELD;
+    g_mode = 0; ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); dm_pad_players(1); h_hid_SetStyles(0x1a); dm_hid_opmode_changed();
+    h_hid_BindStyleEv(&no1, e0, 0); h_hid_BindStyleEv(&hh, eh, 0);
+    arg[5] = 1; g_signals = 0;
+    CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[0] == 1 && info[1] == NPAD_HANDHELD && g_signals == 0, "single mode takes Handheld: nothing moves");
+    arg[5] = 0;
+    CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[0] == 1 && info[1] == 0, "outside single mode: player 1 is selected on No1");
+    CHECK(g_signals == 2 && h_hid_GetStyle(&hh) == 0 && h_hid_GetStyle(&no1) == STYLE_JOYRIGHT, "Handheld is empty and No1 holds a single Joy-Con, both signalled");
+    CHECK(dm_player_npad(0) == 0, "player 1's npad is No1");
+    dm_pad_set_player(0, DM_BTN_A, 0, 0, 0, 0);
+    CHECK(npad_of(0, STYLE_JOYRIGHT).attributes && buttons_of(0, STYLE_JOYRIGHT), "its buttons are read there");
+    dm_pad_set_player(0, 0, 0, 0, 0, 0); buttons_of(0, STYLE_JOYRIGHT);
+    CHECK(!six_connected(0x4 | NPAD_HANDHELD << 8) && six_connected(0x10007), "six-axis follows player 1 to No1; disconnected Handheld sensor is not connected");
+    g_signals = 0; CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[1] == 0 && g_signals == 0, "asked again: the same answer, nothing changes");
+    h_hid_SetStyles(0x1f); CHECK(h_hid_GetStyle(&no1) == STYLE_FULLKEY && h_hid_GetStyle(&hh) == 0, "wider styles: still off the console, a whole controller");
+    arg[5] = 1; CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[1] == NPAD_HANDHELD && h_hid_GetStyle(&no1) == 0, "single mode again: back on Handheld");
+    h_hid_SetStyles(0x18); CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[1] == 0, "styles without Handheld: No1, in single mode too");
+    h_hid_SetStyles(STYLE_HANDHELD); CHECK(h_hid_GetStyle(&hh) == STYLE_HANDHELD, "a game that takes only Handheld: back on the console");
+    arg[5] = 0; CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[1] == NPAD_HANDHELD, "and it stays there whatever the applet asks");
+    h_hid_SetStyles(0x1f); arg[0] = arg[1] = 2; g_signals = 0;
+    CHECK(h_hid_ShowCtrl(info, arg) == RES_CTRL_CANCELED && info[1] == NPAD_HANDHELD && g_signals == 0, "too few players, canceled: player 1 keeps its npad without spurious signals");
+    // Tabletop 2P with a physical Joy-Con pair: moves off rails and splits; canceled 3P request restores Handheld and rejoins
+    dm_joy_attach(0, 3);
+    arg[0] = arg[1] = 3;
+    CHECK(h_hid_ShowCtrl(info, arg) == RES_CTRL_CANCELED && info[1] == NPAD_HANDHELD && h_hid_GetStyle(&hh) == STYLE_HANDHELD && !atomic_load(&g_pair_split),
+          "too few players even after pair split, canceled: back on Handheld and pair rejoined");
+    arg[0] = arg[1] = 2;
+    CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[0] == 2 && info[1] == 0 && h_hid_GetStyle(&no1) == STYLE_JOYLEFT && h_hid_GetStyle(&(uint32_t){1}) == STYLE_JOYRIGHT,
+          "tabletop 2P with a Joy-Con pair: off rails and split across No1 and No2");
+    dm_joy_attach(0, 0);
+    arg[0] = arg[1] = 1; h_hid_ShowCtrl(info, arg); g_mode = 1; dm_hid_opmode_changed(); g_mode = 0; dm_hid_opmode_changed();
+    CHECK(h_hid_GetStyle(&hh) == STYLE_HANDHELD && h_hid_GetStyle(&no1) == 0, "docked and back: on Handheld again");
+    h_hid_ShowCtrl(info, arg); ids((uint32_t[]){NPAD_HANDHELD}, 1); CHECK(h_hid_GetStyle(&hh) == STYLE_HANDHELD, "No1 no longer supported: back on Handheld");
+    g_mode = 1; dm_hid_opmode_changed(); ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); h_hid_SetStyles(0xffffffffu);
+}
+
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
@@ -2486,6 +2524,7 @@ int main(void) {
     t_script();
     t_vibration();
     t_opmode();
+    t_off_rails();
     t_joycons();
     t_joycon_vibration_lifetime();
     t_unsupported_style();

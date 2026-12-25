@@ -4,7 +4,18 @@ Update 1.0.1 (`v65536`), Nintendo SDK 6.4.0, PhyreEngine on NVN 53.310, FMOD aud
 
 ## What it needs
 
-The game requests a 2.98 GiB heap. The 3.75 GiB reservation leaves a 3 GiB heap with the profile's 256 MiB alias and 256 MiB stack regions. The NPDM declares no system resource. The Mac check used those region sizes and the game's own presentation interval of two 60 Hz ticks.
+The game requests a 2.98 GiB heap. The 3.75 GiB reservation leaves a 3 GiB heap with the profile's 256 MiB alias and 256 MiB stack regions. The NPDM declares no system resource.
+
+## Frame rate
+
+**Current: 60 fps by default, with 30 and 120 fps options.** The game sets NVN present interval 2 (30 fps) on its own while stepping simulation from elapsed time. The profile sets `present_interval display`, `fps_target 60`, and `fps_max 120` using the existing host path ([A present interval that is the game's only limit](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode), [120 fps without an engine limiter](../../../docs/reference/frame-rate.md#120-fps-without-an-engine-limiter-the-host-writes)). Selecting **30 fps** (`DM_FPS_TARGET=30`) restores the original two-tick cadence; **120 fps** (`DM_FPS_TARGET=120`) requires a 120 Hz display.
+
+Verified on Apple M4 (16 GB, macOS 27.3, 120 Hz display, stock resolution, windowed with audio) in Foreign Shore (loaded via **Save slot 1 → Continue game**), with a scripted 2.0 s `LRight` walk from the same checkpoint beside the suitcase at all three targets:
+
+- **Speed parity:** before/after screenshots matched position and tether length identically across 30, 60, and 120 fps (1.0× real-time speed).
+- **30 fps (`DM_FPS_TARGET=30`):** 30.0 fps (`F1800`: 300/300 shown, 0 dropped, frame interval p99 33.46 ms, submit CPU 2.27 ms, CPU energy 0.16 W; one boot-time 1,304 MiB residency commit `[RED]` of 107.3 ms, 0 gameplay `[RED]` lines).
+- **60 fps (`DM_FPS_TARGET=60`):** 60.0 fps (`F3300`: 300/300 shown, 0 dropped, on-screen p99 16.67 ms, frame interval p99 16.76 ms, submit CPU 1.58 ms, CPU energy 0.39 W, 0 `[RED]` lines).
+- **120 fps (`DM_FPS_TARGET=120`):** 120.0 fps (`F5400`–`F6000`: 900/900 shown, 0 dropped, on-screen p99 8.33 ms, frame interval p99 8.41 ms, submit CPU 0.87–0.94 ms, CPU energy 0.94–1.06 W, 0 `[RED]` lines).
 
 ## Found on this game
 

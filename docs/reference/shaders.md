@@ -541,6 +541,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** Use the ZIP reader's payload length and CRC for ordinary ZIP members. Select Star Fox's chained LZ4 reader only for its `VZIP` container. For each indexed entry, read the suffix length after the hash and decoded size and advance by that many bytes past the three words. The SDC reader checks the index and compressed block boundaries, then validates the NVN stages against their control and code lengths. The caches store stages individually, so the split supplies the fragment input cover for pipeline building.
 - **Found on:** [SnowRunner](../../dm/games/0100FBD013AB6000/README.md), update 1.0.42. The split found 4,956 unique stages. All 51 keys captured during the initial boot probe matched the offline split. [World War Z](../../dm/games/010099F013898000/README.md) 1.0.8 has two entries with 13- and 12-byte suffixes in its base cache and seven more caches under the shorter prefix.
 
+### Saber's Switch 2 shader caches named for Ounce
+
+- **Symptom:** the build stops at the shader split with `[RED] the shader split found no shaders in main or the RomFS`, although `paks/shader.pak` holds `shadercacheounce.sdc` and `common_ounce64_*.sdc` members.
+- **Cause:** the SDC reader ([above](#sabers-shader-caches-in-padded-zip-archives)) matched only the Switch build's names (`shadercachenx.sdc`, `common_nx64_*`, `nx64_*`). The Switch 2 Edition keeps both layouts, the dated combined cache and the indexed one, but names them for Ounce, and its records hold NVN2 control sections (version `0xc9`, `0xe0` bytes, the length at their own `+0x30`), which the reader's NVN minimum of `0x754` bytes would refuse.
+- **Fix:** `zip_shaders` sends the `ounce` and `ounce64` names to `saber_sdc_shaders` too (`SABER_SDC_COMBINED`, `SABER_SDC_INDEXED`). For an NVN2 control the record's control length must equal the control's own `+0x30`; NVN controls keep the `0x754` minimum.
+- **Check:** `test_split_saber.py` splits an archive with an indexed `common_ounce64_` cache and a combined `shadercacheounce.sdc` of NVN2 stages, and refuses a record whose control length disagrees with its control. Before the fix the archive gave no stages.
+- **Found on:** SnowRunner Nintendo Switch 2 Edition (`0400B3E026C64000`) 1.45.1: 5,235 records in the ten SDC files (1,211 vertex, 4,024 pixel), 5,151 distinct shaders.
+
 ### CryEngine's CPCK shader caches in backslash-named `.pak` archives
 
 - **Symptom:** the split reports `[RED] N file(s) could not be read` with `BadZipFile: File name in directory 'config/CVarGroups/sys_spec_Full.cfg' and header b'config\\CVarGroups\\sys_spec_Full.cfg' differ`, for nearly every `.pak` in RomFS, and finds a few dozen shaders (`main`'s): Crysis 2 Remastered, 22.

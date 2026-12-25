@@ -20,6 +20,17 @@ def record(stage, control_tail=b''):
     return struct.pack('<4Q', 0x20, len(control), len(code), 0x20 + len(control)) + control + code
 
 
+def nvn2_stage(sph_type):
+    """(control, code) of one NVN2 stage: a 0x80-byte SPH and instructions; the control's version 0xc9 at +4, its own length at +0x30, the code's at +0x44 (test_split_viper.py)"""
+    code = struct.pack('<I', sph_type) + bytes(0x7c) + bytes.fromhex('0f00000000000000') * 0x40
+    control = bytearray(0xe0)
+    control[:4] = ss.CTL_MAGIC
+    struct.pack_into('<I', control, 4, 0xc9)
+    struct.pack_into('<I', control, 0x30, len(control))
+    struct.pack_into('<I', control, 0x44, len(code))
+    return bytes(control), code
+
+
 def indexed(bodies, suffix=b''):
     chunks = [zlib.compress(body) for body in bodies]
     header = struct.pack('<4I', len(chunks), len(chunks), sum(map(len, chunks)), 28 if suffix else 1)
@@ -73,6 +84,29 @@ class SaberShaders(unittest.TestCase):
                          [ss.skey(*stage) for stage in (fz.VS, pixel, fz.VS)])
         pixel_key = ss.skey(*pixel)
         self.assertEqual(ss.separable_pairs(ss.uniq_keys(found)), ({(ss.skey(*fz.VS), pixel_key)}, [pixel_key]))
+
+    def test_switch2_caches_reach_the_split(self):
+        # SnowRunner's Switch 2 Edition: ounce / ounce64 names, NVN2 controls as long as their own +0x30 (0xe0)
+        vs, ps = nvn2_stage(0x0461), nvn2_stage(0x1462)
+        records = [
+            (r'[project]\prebuild\shaders_cache\prebuild\ounce64\common_ounce64_ui.sdc', indexed([record(vs), record(ps)])),
+            (r'[project]\prebuild\shaders_cache_mr\shadercacheounce.sdc', combined(b'\x0f\0\0\0' + record(vs))),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            archive = Path(root) / 'shader.pak'
+            archive.write_bytes(padded_archive(records))
+            jobs, _ = ss.zip_jobs([(str(archive), 'paks/shader.pak')], parts=1)
+            found = []
+            for path, label, (_, names) in jobs:
+                ss.zip_shaders(path, label, names, found)
+        self.assertEqual([stage for _, stage, _, _ in found], ['vs', 'ps', 'vs'])
+        self.assertEqual([ss.skey(control, code) for _, _, control, code in found], [ss.skey(*stage) for stage in (vs, ps, vs)])
+
+    def test_switch2_record_length_must_match_its_control(self):
+        control, code = nvn2_stage(0x0461)
+        data = indexed([struct.pack('<4Q', 0x20, len(control) + 8, len(code), 0x28 + len(control)) + control + bytes(8) + code])
+        with self.assertRaisesRegex(SystemExit, 'invalid shader record lengths'):
+            ss.saber_sdc_shaders(data, 'fixture.sdc', combined=False)
 
     def test_indexed_cache_skips_variable_hash_suffixes(self):
         data = indexed([record(fz.VS), record(fz.PS)], suffix=bytes([1, 2, 5]))

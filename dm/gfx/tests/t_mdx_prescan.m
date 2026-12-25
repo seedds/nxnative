@@ -2,6 +2,7 @@
 // copies their records first and is not split for them. An ORDER_INDIRECT_DATA barrier after a draw with shader writes ends the pass and invalidates those copies
 // (g_mdx_wr): the multi-draw after it copies again before its pass opens (runs=2, splits=0); the same barrier with no shader write since the copies keeps them.
 // A real fragment producer also checks ORDER_PRIMITIVES: the count starts at zero, the shader writes 65535, and a later indexed draw must paint red with its new mask.
+// Two multi-draws over the same records with the same count (mdx_idx): a record both reach at one index shares its mask, at two indices it needs two.
 #import <Foundation/Foundation.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
@@ -133,6 +134,99 @@ static int run_fragment_writer(const char *name, uint8_t *pool, prog_t *prefix, 
     mtl_tex_release(&rt);
     return good;
 }
+// A green multi-draw, then a red one, each of MAXD records from record at[] in steps of step[], with the same count. Only record `lit` covers the target.
+typedef struct { const char *name; int at[2], step[2], lit; uint32_t live; const char *want; uint64_t masks; } pair_t;
+static int run_pair(const pair_t *t, int indexed, uint8_t *pool, prog_t *green, prog_t *red) {
+    enum { REC = 32 };
+    uint64_t base = (uint64_t)(uintptr_t)pool, ind = base + 256;
+    uint32_t *indices = (void *)(pool + 64);
+    indices[0] = 0; indices[1] = 1; indices[2] = 2;
+    memset(pool + 256, 0, 2 * MAXD * REC);
+    uint32_t *rec = (void *)(pool + 256 + t->lit * REC);
+    rec[0] = 3; rec[1] = 1;
+
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    for (int k = 0; k < 2; k++) {
+        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)(k ? red : green), 3);
+        uint64_t at = ind + (uint64_t)t->at[k] * REC;
+        if (indexed) h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, base + 64, at, base, MAXD, t->step[k] * REC);
+        else h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, at, base, MAXD, t->step[k] * REC);
+    }
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td];
+    res_add(out); mtl_tex_init(&rt); serial_put(rt.serial, out);
+    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+    *(uint32_t *)(pool + 16) = t->live;
+    *(uint32_t *)pool = ~t->live;
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    uint64_t masks = g_mdx_draws, runs = g_mdx_runs, waits = g_mdi_waits;
+    mtl_sub_begin(); mtl_exec((const uint8_t *)(uintptr_t)handle);
+    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+    free((void *)(uintptr_t)handle);
+    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+    const char *got = c[0] == 255 && c[1] == 0 ? "red" : c[0] == 0 && c[1] == 255 ? "green" : "neither";
+    int good = done && !strcmp(got, t->want) && g_mdx_draws - masks == t->masks && g_mdx_runs - runs == 1 && g_mdi_waits == waits;
+    printf("%-44s %s: %s (want %s) masks=%llu (want %llu) runs=%llu waits=%llu %s\n", t->name, indexed ? "indexed" : "arrays", got, t->want, (unsigned long long)(g_mdx_draws - masks),
+           (unsigned long long)t->masks, (unsigned long long)(g_mdx_runs - runs), (unsigned long long)(g_mdi_waits - waits), good ? "ok" : "FAILED");
+    mtl_tex_release(&rt);
+    return good;
+}
+// An ordinary draw opens a render pass before a large OP_MULTI_DRAW (>1,024 draws, negative stride): mdx_prescan must step into OP_MULTI_DRAW and mask the range before the pass opens (runs=1, splits=0, waits=0).
+static int run_large_prescan(uint8_t *pool, prog_t *green, prog_t *red, int stride) {
+    enum { BIG = 1025, REC = 32 };
+    uint64_t base = (uint64_t)(uintptr_t)pool, ind = base + 256;
+    memset(pool + 256, 0, BIG * REC);
+    uint32_t *lit = (void *)(pool + 256);   // lowest address: index BIG-1 when stride < 0, index 0 when stride >= 0
+    lit[0] = 3; lit[1] = 1;
+    uint64_t first = stride < 0 ? ind + (uint64_t)(BIG - 1) * REC : ind;
+    NvProg *gp = serial_get(green->serial);
+    gp->c_sw = 1;
+
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+    h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+    h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, first, base, BIG, stride);
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td];
+    res_add(out); mtl_tex_init(&rt); serial_put(rt.serial, out);
+    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+    *(uint32_t *)(pool + 16) = BIG;
+    *(uint32_t *)pool = 0;
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    uint64_t runs = g_mdx_runs, splits = g_mdx_splits, waits = g_mdi_waits;
+    mtl_sub_begin(); mtl_exec((const uint8_t *)(uintptr_t)handle);
+    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+    free((void *)(uintptr_t)handle);
+    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+    int good = done && c[0] == 255 && c[1] == 0 && g_mdx_runs - runs == 1 && g_mdx_splits - splits == 0 && g_mdi_waits == waits && !g_mdx_unknown;
+    printf("large OP_MULTI_DRAW prescan stride=%-4d     pixel=%u,%u runs=%llu splits=%llu waits=%llu unk=%d %s\n", stride, c[0], c[1],
+           (unsigned long long)(g_mdx_runs - runs), (unsigned long long)(g_mdx_splits - splits), (unsigned long long)(g_mdi_waits - waits), g_mdx_unknown, good ? "ok" : "FAILED");
+    mtl_tex_release(&rt);
+    return good;
+}
 int main(void) {
     @autoreleasepool {
         mtl_init();
@@ -184,6 +278,18 @@ int main(void) {
         failures += !run_fragment_writer("fragment count + primitive barrier", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT);
         failures += !run_fragment_writer("fragment count + game barrier 0x21", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);
         failures += !run_fragment_writer("later fragment writer + primitive barrier", pool, &pg[0], &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+        static const pair_t pairs[] = {
+            {"the same records twice: one mask each", {0, 0}, {1, 1}, 1, 2, "red", MAXD},
+            {"the second call starts one record later", {0, 1}, {1, 1}, 1, 1, "red", 2 * MAXD},
+            {"the second call starts one record earlier", {1, 0}, {1, 1}, 1, 1, "green", 2 * MAXD},
+            {"up, then down over the same records", {0, MAXD - 1}, {1, -1}, MAXD - 1, 1, "red", 2 * MAXD},
+            {"stride zero: one mask per index", {0, 0}, {0, 0}, 0, 1, "red", MAXD},
+        };
+        for (size_t k = 0; k < sizeof pairs / sizeof *pairs; k++)
+            for (int indexed = 0; indexed < 2; indexed++) failures += !run_pair(&pairs[k], indexed, pool, &pg[0], &pg[1]);
+        failures += !run_large_prescan(pool, &pg[0], &pg[1], 32);
+        failures += !run_large_prescan(pool, &pg[0], &pg[1], -32);
+        failures += !run_large_prescan(pool, &pg[0], &pg[1], 0);
         for (int k = 0; k < 3; k++) serial_del(pg[k].serial);
         h_nvnMemoryPoolFinalize(&physical);
         mtl_drain();

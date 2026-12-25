@@ -127,7 +127,11 @@ def _lin(expr, env):
 
 def _entry_screen(body, locn):
     """The locns (out struct members → K) that are screen varyings in one entry point's body (the text between its braces)"""
-    if len(re.findall(r'\breturn\b', body)) != 1 or not re.search(r'\n    return out;\n$', body + '\n'): return set()
+    # SPIRV-Cross can leave a literal if (false) around an early exit, with the depth
+    # remap in main0 but not main0_z. Ignore only these braced exits when counting
+    # returns. Keep the original body for the assignment and control-flow checks.
+    exits = re.sub(r'(?m)^    if \(false\)\n    \{\n(?:        out\.gl_Position\.z = [^{};\n]+;\n)? +return out;\n    \}$', '', body)
+    if len(re.findall(r'\breturn\b', exits)) != 1 or not body.endswith('\n    return out;'): return set()
     depth, stmts = 0, []   # (depth, text) of each statement line
     lines = [ln.strip() for ln in body.split('\n')]
     for n, s in enumerate(lines):   # spirv-cross braces every block on lines of their own: a control statement without one is not read

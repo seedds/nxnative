@@ -407,6 +407,20 @@ class UniformBounds(unittest.TestCase):
             dmsh_rewrite.select_guards(src.replace('[_100 ? _96 : 0] : 0u);', '[_96] : 0u);', 1))   # an index without its choice would read outside the binding
 
 class ScreenVaryings(unittest.TestCase):
+    def test_dead_early_exit(self):
+        def early(condition, remap=''):
+            return VS.replace('    float _92', f'    if ({condition})\n    {{\n{remap}        return out;\n    }}\n    float _92')
+
+        # The depth rewrite leaves the early return indented like the final one.
+        main = early('false', '        out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n').replace('        return out;', '    return out;')
+        z = early('false').replace('main0(', 'main0_z(')
+        self.assertEqual(dmsh_fetch.screen_varyings(main + '\n' + z), [4, 5])
+        for cond in ('true', '_81', 'false || _81'):
+            with self.subTest(cond=cond):
+                self.assertEqual(dmsh_fetch.screen_varyings(main + '\n' + z.replace('if (false)', f'if ({cond})')), [])
+        self.assertEqual(dmsh_fetch.screen_varyings(main.replace('    float _92', '    else\n    {\n        return out;\n    }\n    float _92')), [])
+        self.assertNotIn(4, dmsh_fetch.screen_varyings(main.replace('out.m_45.w = _313;', 'out.m_45.w = 1.0;')))
+
     def test_both_spellings_after_a_branch(self):
         self.assertEqual(dmsh_fetch.screen_varyings(VS), [4, 5])
 

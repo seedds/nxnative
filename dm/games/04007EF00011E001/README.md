@@ -39,5 +39,6 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 
 ## Found on this game
 
+- [Same-pass feedback read from the tile](../../../docs/reference/rendering.md#same-pass-feedback-read-from-the-tile) for outdoor decals. Ignoring unreachable vertex shader returns reduced snapshots from 43 to 2 per frame in one outdoor view on an M5 (v1.9.0).
 - [Yaz0-compressed NROs and NROs in add-on content](../../../docs/reference/packing.md#yaz0-compressed-nros-and-nros-in-add-on-content): `.nro/libPorterDll.Nin_Ounce_NVN2.snro` lives in `aoc/3.img` and is Yaz0-compressed.
 - [Flattened Switch 2 Edition upgrade pack NUPs](../../../docs/reference/packing.md#flattened-switch-2-edition-upgrade-pack-nups): the supplied NUP merges program 0's `System/Version.txt` into program 1 while leaving the upgrade pack in `aoc/3.img`, causing `main+0x71d8` to skip mounting `conorig:` and `aocup:` and crash on `Model/TexH.byml` at `main+0x141117c`.

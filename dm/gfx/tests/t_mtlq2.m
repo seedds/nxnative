@@ -1533,6 +1533,118 @@ static void test_cross_queue_completion(void) {
     P(nvnMemoryPoolFinalize)(&xq_pool); P(nvnDeviceFinalize)(&xq_dev); free(xq_mem);
 }
 
+static void test_segment_cut_q1_waits(void) {
+    printf("=== test_segment_cut_q1_waits (%s) ===\n", rec_on() ? "encode thread" : "direct encoding");
+    mtl_finish_gpu();
+    id<MTLBuffer> b = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    CHECK(b != nil, "segment-cut test buffer allocates");
+    if (!b) return;
+    res_add(b); res_commit();
+    volatile uint32_t *w_after = (volatile uint32_t *)((uint8_t *)b.contents + 0);
+    volatile uint32_t *w_src   = (volatile uint32_t *)((uint8_t *)b.contents + 64);
+    volatile uint32_t *w_dst   = (volatile uint32_t *)((uint8_t *)b.contents + 128);
+    const uint32_t expected = 0xa1b2c3d4u, stale = 0xdeadbeefu, sentinel = 0x13579bdfu;
+    *w_after = expected;
+    uint64_t zero[2] = {0, 0};
+
+    // 1. REC_CMT_SEG (both immediate and held in g_rx_held_cb) must run q2_seg_waits() and increment g_sub_segs
+    for (int hold = 0; hold <= (rec_on() ? 1 : 0); hold++) {
+        mtl_finish_gpu();
+        *w_src = stale; *w_dst = sentinel;
+        id<MTLSharedEvent> gate = [g_dev newSharedEvent];
+        if (!gate) abort();
+        rec_drain();
+        os_unfair_lock_lock(&g_res_commit_mu);
+        [g_q4b waitForEvent:gate value:1];
+        os_unfair_lock_unlock(&g_res_commit_mu);
+
+        mtl_sub_begin();
+        enc_b_copy_buffer(blit(), b, 0, b, 64, 4);
+        mtl_sub_route(1, zero);
+        uint64_t f_q1 = mtl_sub_commit();
+        CHECK(mtl_fence_mq(f_q1) == 1 && !mtl_fence_done(f_q1), "Q1 gated producer commits on Q1 and stays unfinished");
+
+        if (hold) atomic_store(&g_rx_busy_hold, 1);
+        uint64_t segw0 = atomic_load(&g_q2_stat[Q2S_SEGWAIT]);
+        mtl_sub_begin();
+        uint64_t pre[2] = {0, f_q1};
+        mtl_sub_preneed(pre);
+        enc_b_copy_buffer(blit(), b, 64, b, 128, 4);
+        if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+        g_stat_draw += 64;
+        sub_cut();
+        uint32_t segs_after = g_sub_segs;
+        uint64_t segw_after = atomic_load(&g_q2_stat[Q2S_SEGWAIT]);
+        mtl_sub_route(0, pre);
+        mtl_sub_commit();
+        if (hold) atomic_store(&g_rx_busy_hold, 0);
+        rec_drain();
+        usleep(50000);
+        uint32_t early_dst = *w_dst;
+        gate.signaledValue = 1;
+        mtl_finish_gpu();
+        CHECK(segs_after == 1 && segw_after == segw0 + 1 && early_dst == sentinel && *w_dst == expected,
+              hold ? "held REC_CMT_SEG segment waits on g_q2_pre[1] before flushing onto Q0 and reads 0xa1b2c3d4"
+                   : "REC_CMT_SEG segment waits on g_q2_pre[1] before committing onto Q0 and reads 0xa1b2c3d4");
+    }
+
+    // 2. First Q0 segment after present must consume g_q2_pp and wait for previous frame's Q1 work
+    {
+        mtl_finish_gpu();
+        *w_src = stale; *w_dst = sentinel;
+        id<MTLSharedEvent> gate = [g_dev newSharedEvent];
+        if (!gate) abort();
+        rec_drain();
+        os_unfair_lock_lock(&g_res_commit_mu);
+        [g_q4b waitForEvent:gate value:1];
+        os_unfair_lock_unlock(&g_res_commit_mu);
+
+        mtl_sub_begin();
+        enc_b_copy_buffer(blit(), b, 0, b, 64, 4);
+        mtl_sub_route(1, zero);
+        uint64_t f_q1 = mtl_sub_commit();
+        mtl_q2_present_mark();
+        CHECK(mtl_fence_mq(f_q1) == 1 && g_q2_pp == f_q1, "mtl_q2_present_mark latches unfinished Q1 fence into g_q2_pp");
+
+        uint64_t segw0 = atomic_load(&g_q2_stat[Q2S_SEGWAIT]);
+        uint64_t ppw0 = atomic_load(&g_q2_stat[Q2S_PRESENTQ1]);
+        mtl_sub_begin();
+        enc_b_copy_buffer(blit(), b, 64, b, 128, 4);
+        if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+        g_stat_draw += 64;
+        sub_cut();
+        uint64_t pp_after = g_q2_pp;
+        uint64_t segw_after = atomic_load(&g_q2_stat[Q2S_SEGWAIT]);
+        uint64_t ppw_after = atomic_load(&g_q2_stat[Q2S_PRESENTQ1]);
+        mtl_sub_route(0, zero);
+        mtl_sub_commit();
+        rec_drain();
+        usleep(50000);
+        uint32_t early_dst = *w_dst;
+        gate.signaledValue = 1;
+        mtl_finish_gpu();
+        CHECK(pp_after == 0 && segw_after == segw0 + 1 && ppw_after == ppw0 + 1 && early_dst == sentinel && *w_dst == expected,
+              "first Q0 segment after present consumes g_q2_pp, blocks before Q1 completes, and reads 0xa1b2c3d4");
+    }
+
+    // 3. mtl_sub_preneed is monotonic within a submission and reset at mtl_sub_begin
+    {
+        mtl_sub_begin();
+        int cleared = (g_q2_pre[0] == 0 && g_q2_pre[1] == 0);
+        uint64_t hi[2] = {10, 100}, lo[2] = {5, 50};
+        mtl_sub_preneed(hi);
+        mtl_sub_preneed(lo);
+        int kept = (g_q2_pre[0] == 10 && g_q2_pre[1] == 100);
+        g_q2_pre[0] = g_q2_pre[1] = 0;
+        mtl_sub_route(0, zero);
+        mtl_sub_commit();
+        CHECK(cleared && kept, "mtl_sub_preneed resets on mtl_sub_begin and preserves higher q2_haz/preneed fences");
+    }
+
+    mtl_finish_gpu();
+    res_remove(b); res_commit();
+}
+
 int main(void) {
     setenv("DM_NVN_ENC_THREAD", "1", 0);   // the Makefile also runs it with 0 (direct encoding) and with DM_NVN_MTLQ2=0
     setenv("DM_NVN_SUB_MERGE", "1", 1);
@@ -1564,6 +1676,7 @@ int main(void) {
     test_guard2_ub_snap_um_overlay();
     test_symmetric_hazard_tracker();
     test_treg_hazard_key_cache();
+    test_segment_cut_q1_waits();
     test_gpu_lost_release_events();
     printf("t_mtlq2: %d/%d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;

@@ -179,6 +179,7 @@ static int g_q2_mode, g_q2_wa_m, g_q2_wa_v[2] = {0, 0};
 static int q2_wa_val(const char *s) { return !s || !*s ? 0 : !strcmp(s, "q0all") ? 5 : !strcmp(s, "q0") ? 1 : !strcmp(s, "q1") ? 2 : atoi(s) == 1 ? 3 : 0; }
 static const char *q2_wa_str(int v) { return v == 5 ? "q0all" : v == 1 ? "q0" : v == 2 ? "q1" : v == 3 ? "1" : "0"; }
 static uint32_t g_sub_segs;
+static uint64_t g_q2_pre[2];
 static void q2_exit_log(void);
 static void q2_frame_log(uint64_t f);
 static void q2_gpu_lost_release(void);
@@ -3641,6 +3642,7 @@ void mtl_sub_begin(void) {
         g_game_barrier = g_m0_gb;
         g_rp_wrote_buf = g_m0_wb;
         g_q2_force_full = 0;
+        g_q2_pre[0] = g_q2_pre[1] = 0;
         q2_haz_sub_reset();
     }
     g_sub_segs = 0;
@@ -6216,7 +6218,7 @@ static int post_claim(post_rec *r, uint64_t fence) {
 // ---------- DM_NVN_MTLQ2 (Phase 1 async-compute second Metal 4 queue + T-211 sync fixes) ----------
 enum { Q2S_ALL, Q2S_Q1, Q2S_KEPT, Q2S_KEPT_UP, Q2S_KEPT_SEG, Q2S_KEPT_REP, Q2S_KEPT_REND, Q2S_WAIT_Q0, Q2S_WAIT_Q1, Q2S_DONE, Q2S_CHAIN, Q2S_HANDOFF, Q2S_UPLOAD, Q2S_PRESENT, Q2S_PRESENTQ1, Q2S_UPWAIT, Q2S_SEGWAIT, Q2S_OOO, Q2S_N };
 static int g_q2_want, g_q2_mq, g_q2_upl_dirty, g_up_gpu_read, g_up_reuse;
-static uint64_t g_q2_need[2], g_q2_pre[2], g_q2_up_fence0;
+static uint64_t g_q2_need[2], g_q2_up_fence0;
 static _Atomic uint8_t g_fmq[POST_RING];
 static _Atomic uint64_t g_fdone[POST_RING];
 static _Atomic uint64_t g_q2_dep[POST_RING];   // by fence: the highest fence of the other Metal queue that its own queue waits for on the GPU before it (q2_dep_note), 0 with none
@@ -6226,7 +6228,7 @@ static unsigned g_q2_chk;
 static void fence_ev_raise(uint64_t f);
 static int q2_on(void) { return q2_active() && sw_on(g_q2_mode); }
 void mtl_sub_route(int want_b, const uint64_t need[2]) { g_q2_want = want_b; g_q2_need[0] = need[0]; g_q2_need[1] = need[1]; }
-void mtl_sub_preneed(const uint64_t n[2]) { g_q2_pre[0] = n[0]; g_q2_pre[1] = n[1]; }
+void mtl_sub_preneed(const uint64_t n[2]) { if (n[0] > g_q2_pre[0]) g_q2_pre[0] = n[0]; if (n[1] > g_q2_pre[1]) g_q2_pre[1] = n[1]; }
 int mtl_sub_mq(void) { return g_q2_mq; }
 int mtl_fence_mq(uint64_t fence) {
     if (!q2_active() || !fence) return 0;
@@ -6313,14 +6315,20 @@ void mtl_q2_wait_q0(uint64_t fence) {
         rec_publish();
     }
 }
-// T-211: an early segment commits to queue 0 before q2_commit; wait for pre-known Q1 hand-offs now
+// T-211: an early segment commits to queue 0 before q2_commit; wait for pre-known Q1 hand-offs and any post-present Q1 boundary now
 static void q2_seg_waits(void) {
     uint64_t v = g_q2_pre[1];
-    if (!v || mtl_fence_done(v)) return;
     g_q2_pre[1] = 0;
+    int from_pp = 0;
+    if (g_q2_pp) {
+        uint64_t pp = g_q2_pp; g_q2_pp = 0;
+        if (!mtl_fence_done(pp) && pp > v) { v = pp; from_pp = 1; }
+    }
+    if (!v || mtl_fence_done(v)) return;
     if (rec_q2_wait(0, 1, v)) {
         atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
         atomic_fetch_add(&g_q2_stat[Q2S_SEGWAIT], 1);
+        if (from_pp) atomic_fetch_add(&g_q2_stat[Q2S_PRESENTQ1], 1);
     }
 }
 // Symmetric cross-queue resource hazard tracker (4-way set-associative, replay-thread only).
@@ -6711,13 +6719,14 @@ static void cb_seal(void) {
     up_flush();
     gmem_commit_patch();
 }
-static void cb_commit(DmCommitFB *o, int end) {   // end: the submission ends with this command buffer (rec_commit)
+static void cb_commit(DmCommitFB *o, int end) {   // end: REC_CMT_NOW / REC_CMT_END / REC_CMT_SEG (rec_commit)
     cb_seal();
     res_commit();
     cb_end(g_cb, nil);
-    if (!end && q2_active_sub()) q2_seg_waits();
+    int seg = end != REC_CMT_END;
+    if (seg && q2_active_sub()) q2_seg_waits();
     rec_commit(g_cb, o, end); g_cbgen++;
-    if (!end) g_sub_segs++;
+    if (seg) g_sub_segs++;
 }
 // What completing this fence proves about the other queue: g_q2_waited holds only waits that went on the queue (a wait for a fence already done, whose record has run, claims nothing),
 // all of them ahead of this commit: its own, and those of its segments, upload batches, sparse updates and presents. Stored on the submit thread before the commit, so before
@@ -6738,7 +6747,7 @@ static void q2_commit(DmCommitFB *o, uint64_t fence, int lost_test) {
         // never wake on a Q0 fence before an earlier unfinished Q1 fence finishes.
         if (wait_v && rec_q2_wait(0, 1, wait_v)) atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
         q2_dep_note(0, fence);
-        cb_commit(o, 1);
+        cb_commit(o, REC_CMT_END);
         if (!lost_test) {
             rec_signal(g_evq[0], fence);
             atomic_store_explicit(&g_q2_sig[0], fence, memory_order_release);
@@ -6845,7 +6854,7 @@ uint64_t mtl_sub_commit(void) {
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; gp_report(slot, hu, gn, gd, gl, gf); }];
     }
     if (q2_active_sub()) q2_commit(o, fence, lost_test);
-    else { cb_commit(o, 1);   // the stores it holds come before any later upload batch (gsb_held)
+    else { cb_commit(o, REC_CMT_END);   // the stores it holds come before any later upload batch (gsb_held)
     if (!lost_test) rec_signal(g_ev, fence); }
     // With the encode thread the records go to it and the replay goes on with the next submission: what comes after it on the queue is a record too (the next submission's commits,
     // upload batches, snapshot copies), a CPU wait for the GPU waits for the fence's signal behind this commit, and a present of the game's own texture waits for this note
@@ -7020,7 +7029,7 @@ static int gpu_read_wait(int site) {
         if (rec_q2_wait(0, 1, q1v)) atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
         g_q2_pre[1] = 0;
     }
-    cb_commit(nil, 0);
+    cb_commit(nil, REC_CMT_NOW);
     if (!g_read_ev) g_read_ev = [g_dev newSharedEvent];
     uint64_t rv = atomic_fetch_add(&g_read_v, 1) + 1;
     rec_signal(g_read_ev, rv); rec_drain();

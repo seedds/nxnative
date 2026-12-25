@@ -24,7 +24,9 @@ env:
   # dm/tools/tests/test_ci_toolchain.py keeps this version, the image and README's in step
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
   GAME: 010015100B514000   # Super Mario Bros. Wonder: the profile the host and gfx tests are built for (any profile does; the tests are about code, not the game)
-  CCACHE_MAXSIZE: 2G
+  # A full build needs about 0.5 GB. At 2 GB the rest was old objects, and as every run saves two of these, GitHub's 10 GB per repository held the caches of the last two or three
+  # runs only: a pull request often found none
+  CCACHE_MAXSIZE: 700M
   CCACHE_COMPILERCHECK: content
 
 defaults:

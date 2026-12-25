@@ -1476,7 +1476,7 @@ static void translate_insn(emit_t *e, uint32_t w) {
         int link = (int)((w >> 24) & 1);
         int32_t imm24 = (int32_t)(w & 0xFFFFFFu);
         if (imm24 & 0x800000) imm24 |= (int32_t)0xFF000000u;
-        int64_t target = (int64_t)e->cur_off + 8 + ((int64_t)imm24 << 2);
+        int64_t target = (int64_t)e->cur_off + 8 + ((int64_t)imm24 * 4);
         if (link) emit_load_guest_pc(e, 14, e->cur_off + 4, REG_X15);
         if (target >= 0 && target < (int64_t)e->text_size && (target & 3) == 0) {
             add_fixup(e, (uint32_t)e->len, (uint32_t)target);

@@ -37,8 +37,10 @@ void arm32_runtime_init(void) {
 }
 
 void arm32_register_module(arm32_mod_desc_t *desc) {
+    if (!desc || !desc->text_size) return;
     uint32_t first = desc->guest_base >> 16;
-    uint32_t last = (desc->guest_base + desc->text_size - 1u) >> 16;
+    uint64_t end = (uint64_t)desc->guest_base + desc->text_size - 1u;
+    uint32_t last = end > 0xFFFFFFFFu ? 0xFFFFu : (uint32_t)(end >> 16);
     for (uint32_t p = first; p <= last; p++) g_arm32_mod_dir[p] = desc;
 }
 
@@ -554,23 +556,30 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
     #undef NEXT_U32
     #undef NEXT_U64
 
-    // Invoke host AArch64 function cleanly by float/int signature shape
+    // Invoke host AArch64 function cleanly by float/int signature shape and return class (AAPCS64 returns float/double in s0/d0).
     uint64_t r64 = 0;
+    float rf = 0.0f;
+    double rd = 0.0;
+    #define INVOKE_RET(DECL, CALL) do { \
+        if (ret_t == 'f') { typedef float (*fn_t) DECL; rf = ((fn_t)fn) CALL; } \
+        else if (ret_t == 'd') { typedef double (*fn_t) DECL; rd = ((fn_t)fn) CALL; } \
+        else { typedef uint64_t (*fn_t) DECL; r64 = ((fn_t)fn) CALL; } \
+    } while (0)
     if (nf == 0) {
-        typedef uint64_t (*fn12_t)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
-        r64 = ((fn12_t)fn)(ia[0],ia[1],ia[2],ia[3],ia[4],ia[5],ia[6],ia[7],ia[8],ia[9],ia[10],ia[11]);
+        INVOKE_RET((uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t),
+                   (ia[0],ia[1],ia[2],ia[3],ia[4],ia[5],ia[6],ia[7],ia[8],ia[9],ia[10],ia[11]));
     } else if (float_mask == ((1 << nf) - 1)) { // all floats
         float f0, f1, f2, f3;
         memcpy(&f0, &fa[0], 4); memcpy(&f1, &fa[1], 4); memcpy(&f2, &fa[2], 4); memcpy(&f3, &fa[3], 4);
-        if (ni == 0 && nf == 4) { typedef uint64_t (*ff4_t)(float,float,float,float); r64 = ((ff4_t)fn)(f0,f1,f2,f3); }
-        else if (ni == 1 && nf == 1) { typedef uint64_t (*fif1_t)(uint64_t,float); r64 = ((fif1_t)fn)(ia[0],f0); }
-        else if (ni == 1 && nf == 2) { typedef uint64_t (*fif2_t)(uint64_t,float,float); r64 = ((fif2_t)fn)(ia[0],f0,f1); }
-        else if (ni == 1 && nf == 4) { typedef uint64_t (*fif4_t)(uint64_t,float,float,float,float); r64 = ((fif4_t)fn)(ia[0],f0,f1,f2,f3); }
-        else { typedef uint64_t (*fmix_t)(uint64_t,uint64_t,uint64_t,uint64_t,float,float,float,float); r64 = ((fmix_t)fn)(ia[0],ia[1],ia[2],ia[3],f0,f1,f2,f3); }
+        if (ni == 0 && nf == 4) INVOKE_RET((float,float,float,float), (f0,f1,f2,f3));
+        else if (ni == 1 && nf == 1) INVOKE_RET((uint64_t,float), (ia[0],f0));
+        else if (ni == 1 && nf == 2) INVOKE_RET((uint64_t,float,float), (ia[0],f0,f1));
+        else if (ni == 1 && nf == 4) INVOKE_RET((uint64_t,float,float,float,float), (ia[0],f0,f1,f2,f3));
+        else INVOKE_RET((uint64_t,uint64_t,uint64_t,uint64_t,float,float,float,float), (ia[0],ia[1],ia[2],ia[3],f0,f1,f2,f3));
     } else {
-        typedef uint64_t (*fdmix_t)(uint64_t,uint64_t,uint64_t,uint64_t,double,double,double,double);
-        r64 = ((fdmix_t)fn)(ia[0],ia[1],ia[2],ia[3],fa[0],fa[1],fa[2],fa[3]);
+        INVOKE_RET((uint64_t,uint64_t,uint64_t,uint64_t,double,double,double,double), (ia[0],ia[1],ia[2],ia[3],fa[0],fa[1],fa[2],fa[3]));
     }
+    #undef INVOKE_RET
 
     if (close_tok) arm32_h64_free(close_tok);
     for (int k = 0; k < nout; k++) {
@@ -582,6 +591,8 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
     case 'v': break;
     case 'i': ctx->r[0] = (uint32_t)r64; break;
     case 'l': ctx->r[0] = (uint32_t)r64; ctx->r[1] = (uint32_t)(r64 >> 32); break;
+    case 'f': memcpy(ctx->v, &rf, 4); break;
+    case 'd': memcpy(ctx->v, &rd, 8); break;
     case 'R':
         if (sret_g32) *(uint64_t *)arm32_ptr(sret_g32) = r64;
         ctx->r[0] = sret_g32;
@@ -1028,23 +1039,24 @@ typedef struct {
     const char *name;
     const arm32_bridge_ent *bridge;
     void *host_fn;
-    uint8_t seen;
+    _Atomic uint8_t seen;
 } arm32_hle_slot_t;
 
 static arm32_hle_slot_t g_slots[ARM32_HLE_MAX_SLOTS];
-static uint32_t g_nslots = 1; // slot 0 unused
+static _Atomic uint32_t g_nslots = 1; // slot 0 unused; published with release after g_slots[id] is populated
 static pthread_mutex_t g_slots_mu = PTHREAD_MUTEX_INITIALIZER;
 
 uint32_t arm32_hle_register(const char *name) {
     pthread_mutex_lock(&g_slots_mu);
-    for (uint32_t i = 1; i < g_nslots; i++) {
+    uint32_t n = atomic_load_explicit(&g_nslots, memory_order_relaxed);
+    for (uint32_t i = 1; i < n; i++) {
         if (!strcmp(g_slots[i].name, name)) {
             pthread_mutex_unlock(&g_slots_mu);
             return ARM32_HLE_BASE + i * 4;
         }
     }
-    if (g_nslots >= ARM32_HLE_MAX_SLOTS) die("arm32: HLE slot overflow");
-    uint32_t id = g_nslots++;
+    if (n >= ARM32_HLE_MAX_SLOTS) die("arm32: HLE slot overflow");
+    uint32_t id = n;
     const arm32_bridge_ent *b = find_bridge(name);
     void *hfn = NULL;
     if (b) {
@@ -1053,20 +1065,24 @@ uint32_t arm32_hle_register(const char *name) {
     } else {
         hfn = find_host_fn(name, NULL);
     }
-    g_slots[id] = (arm32_hle_slot_t){ strdup(name), b, hfn, 0 };
+    g_slots[id].name = strdup(name);
+    g_slots[id].bridge = b;
+    g_slots[id].host_fn = hfn;
+    atomic_store_explicit(&g_slots[id].seen, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_nslots, id + 1, memory_order_release);
     pthread_mutex_unlock(&g_slots_mu);
     return ARM32_HLE_BASE + id * 4;
 }
 
 void arm32_hle_dispatch(uint32_t slot, arm32_ctx_t *ctx) {
-    if (slot == 0 || slot >= g_nslots) die("arm32: bad HLE slot %u", slot);
+    uint32_t n = atomic_load_explicit(&g_nslots, memory_order_acquire);
+    if (slot == 0 || slot >= n) die("arm32: bad HLE slot %u", slot);
     arm32_hle_slot_t *s = &g_slots[slot];
     if (s->bridge) {
         if (s->bridge->custom) { s->bridge->custom(ctx, s->host_fn); return; }
         if (s->host_fn && s->bridge->sig) { arm32_marshal_call(ctx, s->host_fn, s->bridge->sig); return; }
     }
-    if (!s->seen) {
-        s->seen = 1;
+    if (!atomic_exchange_explicit(&s->seen, 1, memory_order_relaxed)) {
         LOG("[RED] arm32 UNBRIDGED HLE: %s (r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x)%s",
             s->name, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14],
             s->host_fn ? " [host fn exists, needs sig]" : " [not in host]");

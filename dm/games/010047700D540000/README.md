@@ -16,6 +16,7 @@ The splitter found 27,697 shaders, including 10,755 vertex, 16,920 pixel and 22 
 ## Found on this game
 
 - **Resolved.** Pixel shaders `85074e1ef52dd515` and `8667f498be65a493` from `Archive/system_boot.nx.bea` failed during translation. [Raw global memory writes in another shader function](../../../docs/reference/shaders.md#raw-global-memory-writes-in-another-shader-function)
+- **Resolved in the host, not yet played on devices.** Mosaic Mode opened the controller applet every 3 seconds. It needs a single Joy-Con on each console and asks the applet for one, and the host answered Handheld. [A controller applet that does not take Handheld](../../../docs/reference/services.md#a-controller-applet-that-does-not-take-handheld)
 - **Resolved.** Pixel shaders `1b21987d06be98ad` and `3e566bc6dda7706b` from `System.nx.bea` lost the `BRX` at `0x2938`. Both load their three destinations from `c[1]` starting at byte `0x24`. The unsigned minimum bounds the index with `R51 = 2` and the value at `c[9][0x12c]`. [Maxwell jump tables bounded by a register](../../../docs/reference/shaders.md#maxwell-jump-tables-bounded-by-a-register)
 
 All 27,697 shaders compiled for macOS and iOS with chain `5a6428b1823c`. The two recovered branches pass SPIR-V validation, and the final build reports zero unresolved bindings.

@@ -1,0 +1,39 @@
+# High On Life 2 (Switch 2, base v0, display version 1.0.9)
+# Unreal Engine 5, Wwise, Bink 2, Oodle, DLSS, NintendoSDK_movie, SDK 20.5.17 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0400410024C4E000
+program_id	0400410024C4E000
+
+# ---- App ----
+name	High On Life 2
+ipa	HighOnLife2.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v0	1.0.9	main=919c76ad94af956787f0a15fcf8f9992	subsdk2=5cc1f9acaf624d2a13b3cb69d8132d05	sdk=32a9ac1480a6f0e9e2e8a813ae9cd731
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The host supplies DLSS (subsdk0) via MetalFX and CUDA (subsdk1); subsdk2 is NintendoSDK_movie.
+modules	main subsdk2 sdk
+romfs_marker	HighOnLife2/Content/Paks/pakchunk0-Sage.ucas
+zip_store	.bk2:.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 40 MiB of system resource. Unreal's 62 GiB engine reservation and
+# FMallocBinned3 are handled by the shared Unreal matchers; alias usage reached +3.76 GB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2800000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+# The game caps itself at 30 fps via Unreal's t.MaxFPS; the shared Unreal CVar matcher raises it to 60 fps.
+fps_target	60
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	High On Life 2 shaders

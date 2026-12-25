@@ -299,12 +299,21 @@ int hle_map_transfer_memory(hle_transfer_mapping *mapping, uint32_t handle, uint
 void hle_unmap_transfer_memory(hle_transfer_mapping *mapping);
 uint32_t hle_dup_readable_handle(uint32_t h);   // hle_thread.c: a second read end of a kernel event (the copy a service hands its client), 0 if h is no read end
 int hle_signal_event_handle(uint32_t write_end);   // hle_thread.c: signal a host-made kernel event by its write end (any thread); 0 once that end is closed
-// Page fault hook / hook before the host writes guest memory (crash.c; used for write-protect dirty page tracking)
+// Page fault hook / hook before the host writes or reads guest memory (crash.c; used for write-protect dirty page tracking and punched-page resurrection)
 void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc));
 void dm_guest_write_prep_register(void (*fn)(void *addr, size_t len));
+void dm_guest_read_prep_register(void (*fn)(const void *addr, size_t len));
 void dm_res_report_register(void (*fn)(uint32_t tick, const char *why));   // Resource count callback (registered by the graphics layer): called every 250 ticks, when the loading screen has been dismissed, and on exit when the record is full
 void (*dm_res_report_cb(void))(uint32_t tick, const char *why);   // Get the registered resource count callback (null if not registered)
 void dm_guest_write_prepare(void *addr, size_t len);
+void dm_guest_read_prepare(const void *addr, size_t len);
+#ifndef DM_CRASH_IMPL
+__attribute__((weak)) void dm_guest_read_prep_register(void (*fn)(const void *addr, size_t len)) { (void)fn; }
+__attribute__((weak)) void dm_guest_read_prepare(const void *addr, size_t len) { (void)addr; (void)len; }
+#endif
+int dm_guest_reclaim_punch(uintptr_t lo, size_t len);   // hle_svc.c: atomically punch whole host pages to PROT_NONE + reclaim physical/file backing
+int dm_guest_reclaim_rw(uintptr_t lo, size_t len);      // hle_svc.c: reclaim whole host pages while keeping PROT_READ | PROT_WRITE (for nvnMemoryPoolFinalize)
+int dm_guest_file_backing(uintptr_t addr, int *fd_out, off_t *off_out);   // hle_svc.c: 1 with fd/offset if addr is DM_GUEST_FILE-backed, 0 if anonymous
 int dm_guest_as_contains(uintptr_t a);   // hle_svc.c: the address lies in the reserved guest address block
 int dm_stack_region_matches(uint64_t start, uint64_t end);   // hle_svc.c: [start, end) is the guest stack region
 uint64_t dm_stack_alloc(size_t size, size_t align, size_t align_offset, size_t guard_size);   // hle_svc.c: deterministic placement in the guest stack region (0 when none fits)

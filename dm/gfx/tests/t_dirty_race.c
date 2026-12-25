@@ -44,6 +44,7 @@ static int g_fail;
 } while (0)
 
 static uint8_t *g_page, *g_shared_write; static _Atomic int g_armed, g_go, g_b_done;
+static volatile uint8_t *g_read_before_write;
 static int g_publish_armed, g_observed_clean;
 static uint8_t *g_publish_page;
 static const volatile void *g_publish_gen;
@@ -67,12 +68,43 @@ static void *thread_b(void *arg) { (void)arg; while (!atomic_load(&g_go)) usleep
 int t_mprotect(void *a, size_t n, int prot) {
     if (prot == PROT_READ && atomic_exchange(&g_armed, 0)) { atomic_store(&g_go, 1); usleep(100000); }   // Before A's mprotect lands: let B in and wait until it runs to the end or gets stuck waiting
     int result = mprotect(a, n, prot);
+    if (!result && prot == (PROT_READ | PROT_WRITE) && g_read_before_write) {
+        volatile uint8_t *next = g_read_before_write;
+        g_read_before_write = NULL;
+        (void)*next;   // fault on the punched page prep_write just found while opening the preceding run
+    }
     // A guest store after the first range opens a shared page, before the next range hashes it.
     if (!result && prot == (PROT_READ | PROT_WRITE) && g_shared_write &&
         (uintptr_t)g_shared_write >= (uintptr_t)a && (uintptr_t)g_shared_write < (uintptr_t)a + n) {
         *g_shared_write = 9; g_shared_write = NULL;
     }
     return result;
+}
+
+static int test_punch(uintptr_t lo, size_t bytes) { return mprotect((void *)lo, bytes, PROT_NONE); }
+static int test_restore(uintptr_t page, int write) {
+    return mprotect((void *)page, g_pg, write ? PROT_READ | PROT_WRITE : PROT_READ);
+}
+// prep_write sees a punched page, then a native load restores it read-only before
+// the writer takes it. A kernel write cannot rely on a second data abort to retry.
+static void read_before_punched_write(size_t pg) {
+    uint8_t *m = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { g_fail++; return; }
+    nvn_dirty_set_resurrect_hooks(test_restore, test_punch);
+    nvn_dirty_add_range(m, 2 * pg);
+    nvn_dirty_protect(m, 2 * pg);
+    EXPECT("second page punched", 0, nvn_dirty_punch_pages((uintptr_t)m + pg, (uintptr_t)m + 2 * pg));
+    uint64_t stamp = nvn_dirty_now();
+    g_read_before_write = m + pg;
+    prep_write(m, 2 * pg);
+    EXPECT("native read won before host write", 1, g_read_before_write == NULL && !nvn_dirty_punched_pages());
+    int fd = open("/dev/zero", O_RDONLY);
+    EXPECT("kernel can write the just-restored page", 16, read(fd, m + pg, 16));
+    close(fd);
+    EXPECT("host write to the just-restored page is stamped", 1, nvn_dirty_since(m + pg, pg, stamp));
+    nvn_dirty_remove_range(m);
+    nvn_dirty_set_resurrect_hooks(NULL, NULL);
+    munmap(m, 2 * pg);
 }
 
 // A page another thread is unprotecting (its mprotect to writable done and the new generation stored, the state still BUSY) must be waited out by nvn_dirty_protect and
@@ -308,5 +340,6 @@ int main(void) {
     foreign_ro_on_none_page(pg);
     fault_vs_concurrent_protect(pg, 0);
     fault_vs_concurrent_protect(pg, 1);
+    read_before_punched_write(pg);
     printf("t_dirty_race: %s\n", g_fail ? "FAILED" : "all passed"); return g_fail != 0;
 }

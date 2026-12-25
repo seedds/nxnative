@@ -1,5 +1,8 @@
 // What the tests that link (or #include) hle_nvn.c and hle_bigstack.c without the host need of it: weak definitions, so a test that defines its own keeps it. Every such test links this file, so a new host symbol is stubbed here once
 #include <stdint.h>
+#include <stddef.h>
+#include <sys/mman.h>
+#include <sys/types.h>
 #ifdef DM_TEST_NVN_SDK
 int dm_test_sdk_ounce;
 int dm_sdk_ounce(void) { return dm_test_sdk_ounce; }   // t_nvn switches SDK targets through the real TextureInitialize boundary
@@ -18,3 +21,19 @@ __attribute__((weak)) void dm_vi_frame_ticket(uint64_t frame, uint64_t ticket) {
 __attribute__((weak)) int dm_native_window_offscreen(const void *native) { (void)native; return 0; }   // no off-screen native window (hle_misc.c), read by hle_nvn WindowInitialize
 __attribute__((weak)) int vk_spirv_translate(const void *code, unsigned long code_size, const char *key, void *out) { (void)code; (void)code_size; (void)key; (void)out; return 0; }   // no C++ SPIRV-Cross runtime fallback in standalone C tests
 __attribute__((weak)) void vk_spirv_free(void *out) { (void)out; }
+__attribute__((weak)) int dm_guest_reclaim_punch(uintptr_t lo, size_t len) {
+    if (!len) return 0;
+    return mmap((void *)lo, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED ? 0 : -1;
+}
+__attribute__((weak)) int dm_guest_reclaim_rw(uintptr_t lo, size_t len) {
+    if (!len) return 0;
+    if (madvise((void *)lo, len, MADV_FREE_REUSABLE) != 0) (void)madvise((void *)lo, len, MADV_FREE);
+    return 0;
+}
+__attribute__((weak)) int dm_guest_file_backing(uintptr_t addr, int *fd_out, off_t *off_out) {
+    (void)addr;
+    if (fd_out) *fd_out = -1;
+    if (off_out) *off_out = 0;
+    return 0;
+}
+__attribute__((weak)) void dm_guest_read_prepare(const void *addr, size_t len) { (void)addr; (void)len; }

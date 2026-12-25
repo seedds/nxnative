@@ -795,6 +795,7 @@ static unsigned net_broadcast_interface(uint32_t bcast_addr) {
 long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const void *addr, unsigned addrlen) {
     if (!buf && len) return net_error(14);
     if (len > SSIZE_MAX) return net_error(22);
+    if (buf && len) dm_guest_read_prepare(buf, len);
     struct sockaddr_in a; if (addr && net_addr_in(addr, addrlen, &a)) return -1;
     int hostflags = net_message_flags(flags, 1); if (hostflags < 0) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;

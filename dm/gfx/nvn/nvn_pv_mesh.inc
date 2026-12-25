@@ -23,7 +23,6 @@ typedef struct {
 } pvm_state;
 static pvm_state g_pvm;
 static int g_pv_hw = -1;   // -1: uninitialized; 1: native vertex_value<T> (Apple10+); 0: mesh fallback (Apple7-9)
-static os_unfair_lock g_pvm_lock = OS_UNFAIR_LOCK_INIT;
 static nvn_hmap g_pso_pvm = {.klen = sizeof(pso_key)};
 static uint64_t g_pvm_draws, g_pvm_ind_draws, g_pvm_fast;
 
@@ -55,18 +54,20 @@ static uint32_t pvm_nprims(int prim, uint32_t count) {
 // Lazily load <key>_bpv.metallib (pre-per_vertex MSL 3.2 fragment library) for an LDTRAM pixel shader.
 static id<MTLLibrary> pv_fs_lib(NvShader *fs) {
     if (!fs || !fs->rf.pv_mask) return nil;
+    size_t extra_bytes = 0;
     os_unfair_lock_lock(&g_pvm_lock);
     if (!fs->pv_lib_state) {
         fs->pv_lib_state = 2;
         size_t kl = strlen(fs->key);
         NSString *path = [NSString stringWithFormat:@"%@/%.*s_bpv.metallib", msl_dir_at(fs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), fs->key];
-        NSError *e = nil;
-        id<MTLLibrary> lib = lib_from_file(path, &e);
-        if (lib) { fs->pv_lib = lib; fs->pv_lib_state = 1; }
+        NSError *e = nil; size_t lb = 0;
+        id<MTLLibrary> lib = lib_from_file_ex(path, &e, &lb);
+        if (lib) { fs->pv_lib = lib; fs->pv_lib_state = 1; extra_bytes = lb; }
         else { static _Atomic int n; if (n++ < 8) MLOG("[RED] pre-Apple10 per-vertex fragment library of %s not usable (%s)", fs->key, e ? e.localizedDescription.UTF8String : "missing _bpv.metallib"); }
     }
     id<MTLLibrary> lib = fs->pv_lib_state == 1 ? fs->pv_lib : nil;
     os_unfair_lock_unlock(&g_pvm_lock);
+    if (extra_bytes && fs->lru_ent) nvn_sh_lru_add_bytes(fs->lru_ent, (uint32_t)MIN(extra_bytes, (size_t)UINT32_MAX));
     return lib;
 }
 
@@ -99,30 +100,36 @@ static id<MTLFunction> pv_fs_fn(const pso_key *k, NvShader *fs, MTLRenderPipelin
 // Lazily load <key>_bm.metallib (`dm_pvm` / `dm_pvm_z`) for a vertex shader paired with an LDTRAM pixel shader.
 static id<MTLFunction> pv_vs_fn(NvShader *vs) {
     if (!vs || !vs->rf.pvm_prims) return nil;
-    int want_z = vs->fn && [vs->fn.name isEqualToString:@"main0_z"];
+    nvn_shader_pin_t pin; sh_pin_1(&pin, vs);
+    int want_z = vs->ventry ? [vs->ventry isEqualToString:@"main0_z"] : (vs->fn && [vs->fn.name isEqualToString:@"main0_z"]);
+    size_t extra_bytes = 0;
     os_unfair_lock_lock(&g_pvm_lock);
     if (!vs->pvm_state || vs->pvm_z != want_z) {
         vs->pvm_state = 2; vs->pvm_z = want_z;
         id<MTLLibrary> lib = vs->pvm_lib;
-        NSError *e = nil;
+        NSError *e = nil; size_t lb = 0;
         if (!lib) {
             size_t kl = strlen(vs->key);
             NSString *path = [NSString stringWithFormat:@"%@/%.*s_bm.metallib", msl_dir_at(vs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), vs->key];
-            lib = lib_from_file(path, &e);
-            if (lib) vs->pvm_lib = lib;
+            lib = lib_from_file_ex(path, &e, &lb);
+            if (lib) { vs->pvm_lib = lib; extra_bytes = lb; }
         }
         NSString *name = want_z ? @"dm_pvm_z" : @"dm_pvm";
-        id<MTLFunction> f = lib ? fn_load(lib, name, &e) : nil;
-        if (!f && lib && want_z) f = fn_load(lib, @"dm_pvm", &e);
+        id<MTLFunction> f = lib ? fn_load_retain(lib, name, &e) : nil;
+        if (!f && lib && want_z) f = fn_load_retain(lib, @"dm_pvm", &e);
         const char *why = !lib ? "no _bm.metallib" : !f ? "no dm_pvm entry" : NULL;
-        if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) {
-            why = "argument buffer differs from base library"; f = nil;
+        if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != shader_arg_len(vs)) {
+            why = "argument buffer differs from base library";
+            nvn_fn_lru_release((__bridge const void *)f, fn_lru_detach_zero);
+            f = nil;
         }
         if (f) { vs->pvm_fn = f; vs->pvm_state = 1; }
         else { static _Atomic int n; if (n++ < 8) MLOG("[RED] pre-Apple10 per-vertex mesh library of %s not usable (%s%s%s)", vs->key, why, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); }
     }
     id<MTLFunction> f = vs->pvm_state == 1 ? vs->pvm_fn : nil;
     os_unfair_lock_unlock(&g_pvm_lock);
+    if (extra_bytes && vs->lru_ent) nvn_sh_lru_add_bytes(vs->lru_ent, (uint32_t)MIN(extra_bytes, (size_t)UINT32_MAX));
+    sh_pin_end(&pin);
     return f;
 }
 
@@ -216,7 +223,9 @@ static id<MTLRenderPipelineState> pv_mesh_pso(NvProg *pr) {
         last_k = k; last_ps = ps; return g_pvm.ps = ps;
     }
     NSError *e = nil; uint64_t t0 = bp_now();
+    nvn_shader_pin_t pin; sh_pin_2(&pin, vs, fs);
     ps = pv_mesh_build(&k, vs, fs, mfn, &e);
+    sh_pin_end(&pin);
     g_bp_pso_n++; g_bp_pso_ns += bp_now() - t0;
     if (!ps) {
         MLOG("[RED] pre-Apple10 per-vertex mesh pipeline failed (vertex %s fragment %s): %s", vs->key, fs->key, e ? e.localizedDescription.UTF8String : "unknown");

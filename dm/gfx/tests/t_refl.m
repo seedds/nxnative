@@ -144,12 +144,12 @@ int main(void) { @autoreleasepool {
         check("fetch calls: three", 3, r.nfc);
         check("fetch calls: projective bit", 2, r.fc_proj);
         check("fetch calls: pixel-position bit", 4, r.fc_fpos);
-        check("fetch calls: pixel-position has no interpolated output", 0xff, r.fc_locn[2]);
-        check("fetch calls: x scale c[6].x", 6 << 2, r.fc_scale[2][0]);
-        check("fetch calls: y scale c[6].y", 6 << 2 | 1, r.fc_scale[2][1]);
+        check("fetch calls: pixel-position has no interpolated output", 0xff, r.bf->fc_locn[2]);
+        check("fetch calls: x scale c[6].x", 6 << 2, r.bf->fc_scale[2][0]);
+        check("fetch calls: y scale c[6].y", 6 << 2 | 1, r.bf->fc_scale[2][1]);
         NSDictionary *far = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[@{@"fc": @0, @"tex_reg": @6, @"frag_pos": @[@[@6, @989, @0], @[@6, @989, @1]]}]}};
         check("fetch calls: a vector past c[x][63] converts (Mario Kart World's c6[989])", 0, nvn_refl_from_json(far, &r, err, sizeof err));
-        check("fetch calls: slot 6, vector 989, x", 6 << 16 | 989 << 2, r.fc_scale[0][0]);
+        check("fetch calls: slot 6, vector 989, x", 6 << 16 | 989 << 2, r.bf->fc_scale[0][0]);
         NSDictionary *bad = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[@{@"fc": @0, @"tex_reg": @3, @"frag_pos": @[@[@16, @6, @0], @[@0, @6, @1]]}]}};
         check("fetch calls: a uniform slot out of range is refused", 1, nvn_refl_from_json(bad, &r, err, sizeof err) != 0);
         // Tiled-barrier calls and up to 8 fetch outputs (Xenoblade Chronicles DE's 5-target G-buffer decals)
@@ -158,10 +158,10 @@ int main(void) { @autoreleasepool {
             @"outputs": @[@{@"color": @0}, @{@"color": @1}, @{@"color": @2}, @{@"color": @3}, @{@"color": @4}, @{@"color": @5}, @{@"color": @6}, @{@"color": @7}]}};
         check("fetch calls: tiled + 8 outputs succeeds", 0, nvn_refl_from_json(tiled, &r, err, sizeof err));
         check("fetch calls: tiled bit", 1, r.fc_tiled);
-        check("fetch calls: tiled sentinel locn", 0xfe, r.fc_locn[0]);
+        check("fetch calls: tiled sentinel locn", 0xfe, r.bf->fc_locn[0]);
         check("fetch calls: 8 outputs", 8, r.nfo);
-        check("fetch calls: 5th output color 4", 4, r.fo_color[4]);
-        check("fetch calls: 8th output color 7", 7, r.fo_color[7]);
+        check("fetch calls: 5th output color 4", 4, r.bf->fo_color[4]);
+        check("fetch calls: 8th output color 7", 7, r.bf->fo_color[7]);
         NSDictionary *too_many = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{
             @"calls": @[],
             @"outputs": @[@{@"color": @0}, @{@"color": @1}, @{@"color": @2}, @{@"color": @3}, @{@"color": @4}, @{@"color": @5}, @{@"color": @6}, @{@"color": @7}, @{@"color": @0}]}};

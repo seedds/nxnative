@@ -167,7 +167,9 @@ static NvRayLibrary *rtp_library(NSString *name) {
         [resourceNames addObject:name];
     }
     o->moduleEntries = [entries copy]; o->moduleAsSlots = [asSlots copy]; o->catalogByKey = [byKey copy];
+    nvn_shader_pin_t pin; sh_pin_1(&pin, shader);
     NSError *error = nil; o->pipeline = cps_new(shader->fn, &error);
+    sh_pin_end(&pin);
     if (!o->pipeline) { rtp_error("%s pipeline failed: %s", name.UTF8String, error.localizedDescription.UTF8String); return nil; }
     o->bank0 = [g_dev newBufferWithLength:0x10000 options:MTLResourceStorageModeShared];
     if (!o->bank0) { rtp_error("could not allocate the readonly RT bank0"); return nil; }

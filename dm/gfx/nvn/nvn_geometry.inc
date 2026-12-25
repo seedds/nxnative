@@ -95,8 +95,10 @@ static id<MTLRenderPipelineState> geo_capture_pso(NvShader *vs) {
     pso_key k; static const uint32_t cf[8]; pso_key_fill(&k, vs, nil, cf, 0, 0, 1, 0); k.fsfn = GEO_MARK;
     id<MTLRenderPipelineState> ps = hm_get_id(&g_pso, &k);
     if (ps || hm_get_id(&g_pso_fail, &k)) return ps;
+    nvn_shader_pin_t pin; sh_pin_1(&pin, vs);
     NSError *e = nil;
     ps = pso_build_dev(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);   // a vertex shader that samples declares the border corrections' constant: specialized, as every device pipeline's (fn_dev_b)
+    sh_pin_end(&pin);
     if (ps) hm_put_id(&g_pso, &k, ps);
     else { hm_put_id(&g_pso_fail, &k, NSNull.null); MLOG("[RED] geometry vertex capture %s: %s", vs->key, e.localizedDescription.UTF8String); }
     return ps;
@@ -112,7 +114,7 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
         frame = f ? strtoull(f,NULL,0) : 0; limit = n ? atoi(n) : key && !strcmp(key,"*") ? 256 : 1; configured = 1;
         g_vsdump_on = (key && path) ? 1 : 0; }
     int all = key && !strcmp(key,"*");
-    if (captured >= limit || !key || !path || atomic_load(&g_cur_frame) < frame || !vs || (!all && strncmp(vs->key, key, 16)) || !vs->geo_fn ||
+    if (captured >= limit || !key || !path || atomic_load(&g_cur_frame) < frame || !vs || (!all && strncmp(vs->key, key, 16)) || !sh_has_geo_cap(vs) ||
         (dw ? dw->ind || dw->mdi_cnt : di->ind || di->mdi_cnt) || S.rast_discard) return;
     for (int i = 0; i < vs->rf.nb; i++) if (vs->rf.b[i].rw) return;
     int count = dw ? dw->count : di->count, instances = dw ? dw->instances : di->instances;
@@ -359,7 +361,7 @@ static NvShader *geo_lean_pick(NvProg *pr, NvShader *gs, int topology, int insta
     // A depth-only mesh pipeline uses the host's empty fragment. The
     // lean compute path still replays the original vertex/fragment pair.
     if (!lean_on || instances > 1 || (gs && (gs->geo_invocations != 1 || !pr->sh[1])) || base->geo_invocations != 1 ||
-        !vs || vs->discard_fn || vs->viewport_mask || S.tf_on || !(topology == 0 || topology == 1 || topology == 3)) return NULL;
+        !vs || sh_has_discard(vs) || vs->viewport_mask || S.tf_on || !(topology == 0 || topology == 1 || topology == 3)) return NULL;
     NvShader *reader = geo_reader_get(base);
     if (reader && reader->layer_out) return NULL;
     if (!(base->geo_lean_tried >> topology & 1)) {
@@ -368,7 +370,10 @@ static NvShader *geo_lean_pick(NvProg *pr, NvShader *gs, int topology, int insta
     }
     __unsafe_unretained NvShader *lean = base->geo_lean_v[topology];
     if (!lean || !lean->geo_slot || lean->geo_vertices != (uint32_t)nvn_geo_width(topology) || lean->geo_invocations != 1) return NULL;
-    if (!lean->geo_pso && !lean->geo_pso_failed) { NSError *e = nil; lean->geo_pso = dev_cps(fn_dev(lean->fn), &e);
+    if (!lean->geo_pso && !lean->geo_pso_failed) {
+        nvn_shader_pin_t pin; sh_pin_1(&pin, lean);
+        NSError *e = nil; lean->geo_pso = dev_cps(fn_dev(lean->fn), &e);
+        sh_pin_end(&pin);
         if (!lean->geo_pso || lean->geo_pso.maxTotalThreadsPerThreadgroup < 32) { lean->geo_pso = nil; lean->geo_pso_failed = 1; MLOG("[RED] lean geometry compute %s: %s; the full kernel draws", lean->key, e ? e.localizedDescription.UTF8String : "no 32-thread group"); } }
     if (!lean->geo_pso) return NULL;
     if (!g_geo_lean_k[2]) {
@@ -407,7 +412,7 @@ static uint32_t geo_mesh_prims(id<MTLFunction> f) {
         if (!prims || prims > GEO_MESH_PRIMS) prims = GEO_MESH_PRIMS; last = f; }
     return prims;
 }
-static struct { NvShader *vs, *lean; id<MTLFunction> f; } g_geo_mesh_last;
+static struct { NvShader *vs, *lean; id<MTLFunction> f; uint64_t evict_gen; } g_geo_mesh_last;
 // Why a geometry draw took the compute path (geo_mesh_fn, geo_mesh_draw, geo_draw_), counted per pair for the log's "geometry compute path" line (mtl_geocomp_stats)
 enum { GCP_OFF, GCP_PRIM, GCP_INST, GCP_IND, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_N };
 static const char *const g_gcp_name[GCP_N] = {"mesh draws off", "not a triangle list", "instanced", "indirect", "restart or index type", "rasterizer discard or transform feedback",
@@ -429,6 +434,7 @@ static NSMutableDictionary *g_geo_mesh_runfn;   // a mesh entry → its run twin
 static uint64_t g_geo_mesh_runfn_gen;   // changes with every write to g_geo_mesh_runfn (geo_mesh_take caches the last lookup)
 // Generated mesh entries inherit the vertex library's constants. Keep their descriptors so fn_dev and fn_dev_b can materialize the defaults or the specialization without the border corrections, as for shader_load.
 static id<MTLFunction> geo_mesh_entry(id<MTLLibrary> lib, NSString *name) { return fn_load(lib, name, NULL); }
+static id<MTLFunction> geo_mesh_entry_retain(id<MTLLibrary> lib, NSString *name) { return fn_load_retain(lib, name, NULL); }
 // The mesh entry takes a triangle list. A restart-enabled draw can use it
 // once this draw's CPU-readable indices prove there is no restart marker.
 // Do not wait for this proof, or read ahead of writes from other draws.
@@ -448,33 +454,51 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
     NvShader *vs = pr->sh[0];
     int why = prim != 4 || count < 3 ? GCP_PRIM : instances > 1 ? GCP_INST : (dw ? dw->ind : di->ind) ? GCP_IND : di && (di->itype < 0 || di->itype > 2) ? GCP_INDEX :
               S.rast_discard || S.tf_on || (!pr->sh[1] && (!R.has_rt || !R.rt.depth)) ? GCP_RAST :
-              !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;
+              !vs || !vs->has_pull || vs->layer_out || sh_has_discard(vs) || !sh_has_fn(vs) ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;
     if (why >= 0) { g_geo_why = why; return nil; }
     NvShader *lean = geo_lean_pick(pr, NULL, 3, instances); if (!lean) { g_geo_why = GCP_LEAN; return nil; }
     if (di && S.restart.on && !geo_mesh_restart_free(di, S.restart.index)) { g_geo_why = GCP_INDEX; return nil; }
+    uint64_t evg = atomic_load_explicit(&g_geo_mesh_evict_gen, memory_order_acquire);
     // the last pair's answer, without a key string and a dictionary lookup a draw (strong references: a pair cannot be freed and another take its addresses)
-    if (vs == g_geo_mesh_last.vs && lean == g_geo_mesh_last.lean) { if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB; return g_geo_mesh_last.f; }
+    if (vs == g_geo_mesh_last.vs && lean == g_geo_mesh_last.lean && g_geo_mesh_last.evict_gen == evg) { if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB; return g_geo_mesh_last.f; }
+    NSString *k = @(lean->key);
+    os_unfair_lock_lock(&g_geo_mesh_lock);
     if (!vs->geo_mesh) vs->geo_mesh = [NSMutableDictionary dictionary];
-    NSString *k = @(lean->key); id f = vs->geo_mesh[k];
+    id f = vs->geo_mesh[k];
+    os_unfair_lock_unlock(&g_geo_mesh_lock);
     if (!f) {
+        size_t lb = 0;
         NSString *path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", msl_dir_at(vs->msl_lib), vs->key, lean->key];
-        id<MTLLibrary> lib = lib_from_file(path, NULL);
+        id<MTLLibrary> lib = lib_from_file_ex(path, NULL, &lb);
         if (!lib && lean->msl_lib != vs->msl_lib) {
             path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", msl_dir_at(lean->msl_lib), vs->key, lean->key];
-            lib = lib_from_file(path, NULL);
+            lib = lib_from_file_ex(path, NULL, &lb);
         }
-        NSString *want = [vs->fn.name isEqualToString:@"main0_z"] ? @"dm_mesh_z" : @"dm_mesh";
-        f = lib ? geo_mesh_entry(lib, want) : nil;
-        if (lib && !f) for (NSString *nm in lib.functionNames) if ([nm hasPrefix:[want stringByAppendingString:@"_p"]]) { f = geo_mesh_entry(lib, nm); break; }   // fewer triangles a group (dm_mesh_p16)
+        NSString *want = (vs->ventry ? [vs->ventry isEqualToString:@"main0_z"] : [vs->fn.name isEqualToString:@"main0_z"]) ? @"dm_mesh_z" : @"dm_mesh";
+        f = lib ? geo_mesh_entry_retain(lib, want) : nil;
+        if (lib && !f) for (NSString *nm in lib.functionNames) if ([nm hasPrefix:[want stringByAppendingString:@"_p"]]) { f = geo_mesh_entry_retain(lib, nm); break; }   // fewer triangles a group (dm_mesh_p16)
         if (f) { if (!g_geo_mesh_runfn) g_geo_mesh_runfn = [NSMutableDictionary dictionary];   // its run twin: dm_mesh_z_p16 → dm_mesh_run_z_p16
             g_geo_mesh_runfn_gen++; g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)f]] = geo_mesh_entry(lib, [@"dm_mesh_run" stringByAppendingString:[((id<MTLFunction>)f).name substringFromIndex:7]]) ?: NSNull.null; }
         static int n; if (f || n++ < 16) MLOG("geometry mesh: vertex %s kernel %s %s", vs->key, lean->key, f ? "has a mesh library" : "has no mesh library: the compute path draws it, and the pipeline record lists the pair (G row)");
         // A lean pair the game draws: the pipeline record's G row asks dmsh_build.py for its mesh library (mesh_pairs), so the libraries follow the pairs a game really draws, recorded as its
         // pipelines are, with no list per game. Once per pair a process (this branch), and the user list keeps each line once
         if (!lib) { pso_record("G\t%.16s\t%.16s\n", vs->key, lean->key); pso_user_record("G\t%.16s\t%.16s\n", vs->key, lean->key); }
-        vs->geo_mesh[k] = f = f ?: NSNull.null;
+        os_unfair_lock_lock(&g_geo_mesh_lock);
+        if (!vs->geo_mesh) vs->geo_mesh = [NSMutableDictionary dictionary];
+        int kept = 0;
+        if (!vs->geo_mesh[k]) { vs->geo_mesh[k] = f ?: NSNull.null; kept = 1; }
+        else {
+            if (f != NSNull.null && [f conformsToProtocol:@protocol(MTLFunction)])
+                nvn_fn_lru_release((__bridge const void *)f, fn_lru_detach_zero);
+            f = vs->geo_mesh[k];
+        }
+        os_unfair_lock_unlock(&g_geo_mesh_lock);
+        if (kept && f != NSNull.null && [f conformsToProtocol:@protocol(MTLFunction)]) {
+            if (lb && vs->lru_ent) nvn_sh_lru_add_bytes(vs->lru_ent, (uint32_t)MIN(lb, (size_t)UINT32_MAX));
+        }
     }
     g_geo_mesh_last.vs = vs; g_geo_mesh_last.lean = lean; g_geo_mesh_last.f = f == NSNull.null ? nil : f;
+    g_geo_mesh_last.evict_gen = atomic_load_explicit(&g_geo_mesh_evict_gen, memory_order_acquire);
     if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB;
     return g_geo_mesh_last.f;
 }
@@ -494,8 +518,10 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     if (!ps) { if (!g_pso_mesh_building) g_pso_mesh_building = [NSObject new]; hm_put_id(&g_pso_mesh, &k, g_pso_mesh_building); }
     os_unfair_lock_unlock(&g_pso_mesh_lock);
     if (!ps) {
+        nvn_shader_pin_t pin; sh_pin_2(&pin, vs, fs);
         MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
         if (pso_desc_has_src1_mrt(d)) {
+            sh_pin_end(&pin);
             MLOG("[RED] geometry mesh pipeline: vertex %s fragment %s: dual-source blending with multiple render targets is unsupported on mesh pipelines", vs->key, fs ? fs->key : "-");
             os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &k, NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
             return nil;
@@ -506,10 +532,13 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
         m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
         for (int i = 0; i < 8; i++) m.colorAttachments[i] = d.colorAttachments[i];
         m.depthAttachmentPixelFormat = d.depthAttachmentPixelFormat; m.stencilAttachmentPixelFormat = d.stencilAttachmentPixelFormat;
+        fn_pin_desc_async(m.meshFunction, m.fragmentFunction, nil);
+        sh_pin_end(&pin);
         const char *vk = vs->key, *fk = fs ? fs->key : "-", *gk = g_geo_mesh.lean->key; pso_key kk = k;
         dispatch_async(pp_bg_queue(), ^{ @autoreleasepool {
             NSError *e = nil; uint64_t t0 = bp_now();
             id<MTLRenderPipelineState> p = dev_mps(m, &e);
+            fn_unpin_desc_async(m.meshFunction, m.fragmentFunction, nil);
             MLOG("%sgeometry mesh pipeline: vertex %s fragment %s kernel %s, %.1f ms in the background%s%s", p ? "" : "[RED] ", vk, fk, gk, (bp_now() - t0) / 1e6, p ? "" : ": ", p ? "" : e.localizedDescription.UTF8String);
             os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
         } });
@@ -518,7 +547,7 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     // A failed pipeline sends the pair back to the compute path for good: with its mesh function still set, every draw of the pair left the geometry runs (geo_run_walk) and drew
     // alone (a mesh output over Metal's limit took Donkey Kong Bananza's translation from about 10 to 22-31 ms a frame)
     if (ps == NSNull.null && run) { g_geo_mesh_runfn[[NSValue valueWithPointer:(__bridge const void *)g_geo_mesh.fn]] = NSNull.null; g_geo_mesh_runfn_gen++; }   // the draws of the pair stay single
-    else if (ps == NSNull.null && g_geo_mesh.lean) { NvShader *vs = pr->sh[0]; vs->geo_mesh[@(g_geo_mesh.lean->key)] = NSNull.null; g_geo_mesh_last.vs = nil; }
+    else if (ps == NSNull.null && g_geo_mesh.lean) { NvShader *vs = pr->sh[0]; os_unfair_lock_lock(&g_geo_mesh_lock); vs->geo_mesh[@(g_geo_mesh.lean->key)] = NSNull.null; os_unfair_lock_unlock(&g_geo_mesh_lock); g_geo_mesh_last.vs = nil; }
     if (ps == NSNull.null || ps == g_pso_mesh_building) return nil;
     last_k = k; last_ps = ps;   // g_pso_mesh retains built pipelines for the life of the process (entries are never removed)
     return ps;
@@ -716,10 +745,12 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
 // taken from such a file then is captured again. Without the compiler, or for a function with no Metal 4 descriptor, only the MTLDevice build. *archived: taken from the archive
 static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, NSError **error, int *archived) {
     if (archived) *archived = 0;
-    if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
+    if (!k || !sh_has_fn(ms) || (!ts && !sh_has_mesh_obj(ms))) return nil;
+    nvn_shader_pin_t pin; sh_pin_3(&pin, ts, ms, fs);
     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
-    if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;
+    if (!pso_desc_formats_valid(d, NULL, NULL)) { sh_pin_end(&pin); return nil; }
     if (pso_desc_has_src1_mrt(d)) {
+        sh_pin_end(&pin);
         if (error) *error = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3 userInfo:@{NSLocalizedDescriptionKey: @"dual-source blending with multiple render targets is unsupported on mesh pipelines"}];
         return nil;
     }
@@ -734,6 +765,7 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
         if (ps) {
             g_mtk_arch++; if (archived) *archived = 1;
             if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(fb_used ?: m4, 1);
+            sh_pin_end(&pin);
             return ps;
         }
         if (g_pre_tool) {
@@ -741,6 +773,7 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
             // of compiling via MTLDevice (dev_mps, a plain compile) and then compiling a second time serially on arch_harvest_q.
             ps = arch_capture_sparse(m4, error, 0, NULL);
             if (ps) g_mtk_built++;
+            sh_pin_end(&pin);
             return ps;
         }
     }
@@ -761,6 +794,7 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     if (has_sp && sparse_stage_known_bad(tfd, mfd, ffd)) {
         id<MTLRenderPipelineState> ps = build_dev_mesh(off & ~(uint64_t)FN_OFF_SPARSE, error);
         if (ps) { if (m4) { g_mtk_built++; arch_harvest(m4_fb ?: m4, 0); } else g_mtk_dev++; }
+        sh_pin_end(&pin);
         return ps;
     }
     NSError *e1 = nil;
@@ -772,27 +806,30 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
             sparse_stage_mark_bad(tfd, mfd, ffd);
             MLOG("task / mesh pipeline compiled with dm_sparse_off=false after compiler crash");
             if (m4) { g_mtk_built++; arch_harvest(m4_fb ?: m4, 0); } else g_mtk_dev++;
+            sh_pin_end(&pin);
             return ps;
         }
         if (error) *error = e2 ?: e1;
+        sh_pin_end(&pin);
         return nil;
     }
     if (error && e1) *error = e1;
     if (ps) { if (m4) { g_mtk_built++; arch_harvest(m4, 0); } else g_mtk_dev++; }
+    sh_pin_end(&pin);
     return ps;
 }
 static void mtk_bind_key(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
     k->vs = (__bridge void *)ms; k->fs = (__bridge void *)fs;
-    k->fsfn = (__bridge void *)(ts ? ts->fn : ms ? ms->fn : nil);   // the third function, distinct from a specialized fragment
+    k->fsfn = (__bridge void *)(ts ?: ms);   // the third shader object, distinct from a specialized fragment
 }
 static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<MTLRenderPipelineState> ps, int archived) {
-    if (!ms || !ms->fn || !ps) return;
+    if (!sh_has_fn(ms) || !ps) return;
     mtk_bind_key(k, ts, ms, fs);
     id current = (__bridge id)pso_gen_peek(&g_pso_mtk, &g_pso_mtk_warm, k);
     if (!current || current == NSNull.null) pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, k, ps, archived && !g_compact_enabled);
 }
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
-    if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
+    if (!raster || !sh_has_fn(g_mtk.ms)) return nil;
     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1];
     if (fs && fs->rf.pv_mask && !pv_hw()) {
         static int pv_mtk_red;
@@ -908,7 +945,7 @@ static void mesh_tasks_draw(const p_draw *dw) {
     if (skip_fs_draw(pr)) return;   // DM_NVN_SKIP_FS by the fragment shader, as for other draws
     NvShader *ts = pr ? pr->sh[3] : nil, *ms = pr ? pr->sh[4] : nil;
     if (ts && ts->mesh_kind != 1) ts = nil;
-    if (!ms || ms->mesh_kind != 2 || !ms->fn || (ts ? !ts->fn : !ms->mesh_notask || !ms->mesh_obj)) {
+    if (!ms || ms->mesh_kind != 2 || !sh_has_fn(ms) || (ts ? !sh_has_fn(ts) : !ms->mesh_notask || !sh_has_mesh_obj(ms))) {
         RED_ONCE(150, "DrawMeshTasks without its task and mesh shaders (task %s mesh %s): draw skipped", ts ? ts->key : "-", ms ? ms->key : "-"); return; }
     if (ts && mtk_spill(ts) != (ms->mesh_payload > DMSH_MESH_PAYLOAD_MAX)) {
         RED_ONCE(175, "DrawMeshTasks task %s (%u-byte payload) and mesh %s (%u-byte payload) disagree on payload spill: draw skipped", ts->key, ts->mesh_payload, ms->key, ms->mesh_payload); return; }
@@ -1070,7 +1107,7 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     *j = (geo_job){.pr = pr, .vs = pr ? pr->sh[0] : nil, .gs = pr ? pr->sh[2] : nil,
                    .dw = dw0 ? *dw0 : (p_draw){0}, .di = di0 ? *di0 : (p_draw_idx){0}, .has_di = di0 != NULL};
     NvShader *vs = j->vs, *base = j->gs;
-    if (!vs || !vs->geo_fn || !base || !base->geo_vertices || pr->sh[3] || pr->sh[4]) {
+    if (!sh_has_geo_cap(vs) || !base || !base->geo_vertices || pr->sh[3] || pr->sh[4]) {
         if (!may_wait) return -1;
         static int red; if (red++ < 8) MLOG("[RED] geometry draw cannot capture this pipeline (vertex %s, geometry %s, tessellation %d, feedback %d)", vs ? vs->key : "-", base ? base->key : "-", !!(pr->sh[3] || pr->sh[4]), S.tf_on); return 0;
     }
@@ -1114,7 +1151,10 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     if (lean) gs = lean;
     uint32_t record = lean ? gs->geo_words : GEO_CAPTURE_WORDS;
     id<MTLRenderPipelineState> capture = geo_capture_pso(vs); if (!capture) return 0;
-    if (!gs->geo_pso) { NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);   // fn_dev: a kernel that samples has the border corrections' constant (kept)
+    if (!gs->geo_pso) {
+        nvn_shader_pin_t pin; sh_pin_1(&pin, gs);
+        NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);   // fn_dev: a kernel that samples has the border corrections' constant (kept)
+        sh_pin_end(&pin);
         if (!gs->geo_pso) { MLOG("[RED] geometry compute %s: %s", gs->key, e.localizedDescription.UTF8String); return 0; } }
     if (gs->geo_pso.maxTotalThreadsPerThreadgroup < 32) { MLOG("[RED] geometry kernel cannot run a 32-thread group"); return 0; }
 
@@ -1275,7 +1315,10 @@ static uint64_t geo_gpu_kernels(NvProg *pr, NvShader *__strong *gs_out, NvShader
     }
     NvShader *gs = base->geo_bg_v[topology], *reader = geo_reader_get(base);
     if (!gs || !reader) return 0;
-    if (!gs->geo_pso) { NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);
+    if (!gs->geo_pso) {
+        nvn_shader_pin_t pin; sh_pin_1(&pin, gs);
+        NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);
+        sh_pin_end(&pin);
         if (!gs->geo_pso) { MLOG("[RED] geometry compute %s: %s", gs->key, e.localizedDescription.UTF8String); return 0; } }
     if (gs->geo_pso.maxTotalThreadsPerThreadgroup < 32) return 0;
     *gs_out = gs; *reader_out = reader;
@@ -1504,7 +1547,7 @@ static int geo_report_pending(uint64_t lo, uint64_t n) {
 static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base) {
     if (!geo_gpu_on() || g_geo_split_depth) return 0;
     NvShader *vs = pr ? pr->sh[0] : nil, *base = pr ? pr->sh[2] : nil;
-    if (!vs || !vs->geo_fn || !base || !base->geo_vertices || pr->sh[3] || pr->sh[4]) return 0;
+    if (!sh_has_geo_cap(vs) || !base || !base->geo_vertices || pr->sh[3] || pr->sh[4]) return 0;
     int prim = dw0 ? dw0->prim : di0->prim;
     if (!(prim == 0 || prim == 1 || prim == 4 || prim == 10 || prim == 12)) return 0;
     int topology = nvn_geo_topology(prim), width = nvn_geo_width(topology);
@@ -1564,7 +1607,10 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
     NvShader *gs = base->geo_bg_v[topology], *reader = geo_reader_get(base);
     if (!gs || !reader) return 0;
     id<MTLRenderPipelineState> capture = geo_capture_pso(vs); if (!capture) return 0;
-    if (!gs->geo_pso) { NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);
+    if (!gs->geo_pso) {
+        nvn_shader_pin_t pin; sh_pin_1(&pin, gs);
+        NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);
+        sh_pin_end(&pin);
         if (!gs->geo_pso) { MLOG("[RED] geometry compute %s: %s", gs->key, e.localizedDescription.UTF8String); return 0; } }
     if (gs->geo_pso.maxTotalThreadsPerThreadgroup < 32) return 0;
 

@@ -1493,6 +1493,13 @@ t_yaz0_asan: t_yaz0.c ../tools/yaz0.c
 yaz0-asan: t_yaz0_asan
 	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./t_yaz0_asan
 
+# Bounded NvShader MTLLibrary LRU with lazy re-hydration, lazy c1_store, WarmShaderMeta parity, encode_args with ae==nil, side-fn reset, shared fn refcounting, DMArchLazy LRU, DM_MSL_IMG_DONTNEED guard
+t_shader_lru: $(OBJ_DIR)/t/t_shader_lru.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_shader_lru
+check_t_shader_lru: t_shader_lru
+	MTL_DEBUG_LAYER=1 ./t_shader_lru
+
 .PHONY: clean
 clean:
 	rm -rf build

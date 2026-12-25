@@ -68,14 +68,16 @@ static id<MTLRenderPipelineState> tf_pso(NvShader *vs) {
     pso_key k; static const uint32_t cf[8]; pso_key_fill(&k, vs, nil, cf, 0, 0, 1, 0); k.fsfn = TF_MARK;
     id<MTLRenderPipelineState> cached = hm_get_id(&g_pso, &k);
     if (cached || hm_get_id(&g_pso_fail, &k)) return cached;
+    nvn_shader_pin_t pin; sh_pin_1(&pin, vs);
     NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);
+    sh_pin_end(&pin);
     if (!ps) { MLOG("[RED] transform feedback pipeline %s: %s", vs->key, e.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
     else hm_put_id(&g_pso, &k, ps);
     return ps;
 }
 static uint64_t tf_prepare(NvShader *vs, uint64_t source_count, uint64_t order, uint32_t count, uint32_t primitive,
                            uint32_t first, uint32_t per_instance, uint32_t base_instance, uint64_t dst[4]) {
-    if (!g_tf_state || !vs || !vs->tf_fn) { RED_ONCE(100, "transform feedback shader %s has no capture entry", vs ? vs->key : "-"); return 0; }
+    if (!g_tf_state || !sh_has_tf(vs)) { RED_ONCE(100, "transform feedback shader %s has no capture entry", vs ? vs->key : "-"); return 0; }
     tf_state_to_gpu(); g_tf_ngpu++;
     nvn_tf_job j = {.order=order,.first=first,.count=per_instance,.base_instance=base_instance,
                     .state=g_tf_state.gpuAddress,.source_count=source_count,.requested=count,.primitive=primitive};
@@ -167,7 +169,7 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     if(dw->count<=0||dw->instances<0)return;
     unsigned instances=MAX(dw->instances,1);uint64_t count=(uint64_t)dw->count*instances;
     if(count>UINT32_MAX)return;
-    id<MTLRenderPipelineState> ps=vs&&vs->tf_fn?tf_pso(vs):nil;if(!ps)return;
+    id<MTLRenderPipelineState> ps=sh_has_tf(vs)?tf_pso(vs):nil;if(!ps)return;
     uint32_t primitive=dw->prim==0?1:dw->prim==1?2:3;
     uint64_t dst[4]={0},wl[4]={0},wh[4]={0};uint64_t job=0;int cpu=tf_cpu_on()&&g_tf_known&&g_tf_state,nw=0,wild=0,nm=0,nr=0;tf_rng m[52];
     if(cpu) {
@@ -207,7 +209,7 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     PD("T %llu tf capture vs=%s first=%d count=%d instances=%u%s",g_stat_pass,vs->key,dw->first,dw->count,instances,cpu?" (state on the CPU)":"");
 }
 static void tf_geometry(NvShader *reader,uint64_t indices,uint64_t args,uint32_t primitive,uint32_t base_instance) {
-    if(!reader->tf_fn){RED_ONCE(104,"geometry feedback reader %s has no capture entry",reader->key);return;}
+    if(!sh_has_tf(reader)){RED_ONCE(104,"geometry feedback reader %s has no capture entry",reader->key);return;}
     id<MTLRenderPipelineState> ps=tf_pso(reader);if(!ps)return;
     uint64_t dst[4]={0};uint64_t job=tf_prepare(reader,args,indices,0,primitive,0,0,base_instance,dst);if(!job)return;
     tf_pass_end();

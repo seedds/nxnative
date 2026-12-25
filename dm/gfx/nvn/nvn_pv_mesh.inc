@@ -267,7 +267,7 @@ static int pv_mdx_next(const p_draw *dw, const p_draw_idx *di) {
         || (ibuf && (g_pvm_mdxc.pgen != pool_gen_cur() || g_pvm_mdxc.vgen != atomic_load_explicit(&g_vbuf_gen, memory_order_acquire)))
         || passdump()) return 0;
     uint64_t out = 0;
-    if (!mdx_find_ex(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.words, &out) || !out) return 0;
+    if (!mdx_find_ex(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.words, i, &out) || !out) return 0;
     pvm_block blk = g_pvm_mdxc.tpl; blk.ind = out;
     __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
     memcpy(at.cpu, &blk, sizeof blk);
@@ -385,7 +385,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         uint64_t key_cnt = mdx_cnt ? mdx_cnt : ia;
         uint32_t words = (dw ? 4u : 5u) | extra;
         uint64_t out = 0;
-        if (!mdx_find_ex(ia, key_cnt, words, &out))
+        if (!mdx_find_ex(ia, key_cnt, words, dw ? dw->mdi_i : di->mdi_i, &out))
             out = mdx_run_ex(dw, di, extra);
         if (!out) {
             if (mdx_cnt && !mdi_live(mdx_cnt, dw ? dw->mdi_i : di->mdi_i)) return 1;

@@ -1333,8 +1333,10 @@ static void motion_set(int p, const float acc[3], const float rot[3], int source
     motion_set_to(source == 1 ? &g_phone_motion : source == 2 ? &g_hid_motion[p] : &g_motion[p], p, acc, rot, source, sample_ns);
 }
 // DM_IMU_LOG=<n> (diagnostic, for checking a real controller against the host's synthetic samples): every n-th raw motion sample as the host receives it, per stream (the source,
-// player, the sample's host time, acceleration in G and rotation in rad/s as the front end gave them, before any axis map), and every n-th GetNpadImuSamples answer (the handle,
-// how many, their sampling numbers, the newest one's values in the units the game gets: m/s^2 and rad/s, and whether live motion drove it). One line each
+// player, the sample's host time, acceleration in G and rotation in rad/s as the front end gave them, before any axis map), every n-th GetNpadImuSamples answer (the handle,
+// how many, their sampling numbers, the newest one's values in m/s^2 and rad/s, and whether live motion drove it), every n-th GetSixAxisSensorStates / GetSixAxisSensorState answer
+// (connected and disconnected on separate counters: handle, count, sampling numbers, newest acc, gyro, angle, 3x3 direction, live/synthetic, held ticks and playout delay), and
+// six-axis setup calls (GetSixAxisSensorHandles, StartSixAxisSensor, StopSixAxisSensor, SetGyroscopeZeroDriftMode: first IMU_LOG_SETUP_BURST calls, then every n-th). One line each
 static _Atomic int g_imu_log = -1;   // -1 unread, 0 off, else n
 static int imu_log_every(void) {
     int n = atomic_load(&g_imu_log);
@@ -1342,6 +1344,12 @@ static int imu_log_every(void) {
     return n;
 }
 static int imu_log_due(_Atomic uint64_t *count) { int n = imu_log_every(); return n > 0 && atomic_fetch_add(count, 1) % (uint64_t)n == 0; }
+enum { IMU_LOG_SETUP_BURST = 8 };
+static int imu_log_setup_due(_Atomic uint64_t *count) {
+    int n = imu_log_every(); if (n <= 0) return 0;
+    uint64_t c = atomic_fetch_add(count, 1);
+    return c < IMU_LOG_SETUP_BURST || c % (uint64_t)n == 0;
+}
 static void motion_set_to(live_motion *m, int p, const float acc[3], const float rot[3], int source, uint64_t sample_ns) {
     static _Atomic uint64_t raw_count[5];   // per kind of stream: gc, phone, hid, joyL, joyR (a shared count logged every n-th of the HID and Joy-Con streams together, always one of them)
     int kind = source == 2 ? (m == &g_joy_motion[p][0] ? 3 : m == &g_joy_motion[p][1] ? 4 : 2) : source & 1;
@@ -1652,26 +1660,57 @@ static int six_at(SixAxisState *s, int64_t samp, const live_hist *src, int shake
     six_sample(s, samp, shakes); return 0;
 }
 static int six_states(SixAxisState *out, int n, uint32_t h) {
-    if (n <= 0) return 0;
-    if (!six_connected(h)) { memset(out, 0, sizeof *out * (size_t)n); return 0; }
+    if (!out || n <= 0) return 0;
+    if (!six_connected(h)) {
+        memset(out, 0, sizeof *out * (size_t)n);
+        static _Atomic uint64_t disc_count;
+        if (imu_log_due(&disc_count))
+            LOG("six out h=%#x n=%d disconnected (style %#x)", h, n, style_of(h >> 8 & 0xff));
+        return 0;
+    }
     static _Thread_local live_hist src;   // 10 KB: off the guest thread's stack
     int64_t samp = answer_tick(&g_hwm_states, h, (int64_t)(guest_ns() / SIX_PERIOD_NS)), first = samp - n + 1;
-    int shakes; six_source(h, first > 0 ? (uint64_t)first * SIX_PERIOD_NS : 0, &src, &shakes, &g_hwm_states);
-    for (int i = 0; i < n; i++) six_at(&out[i], samp - i, &src, shakes);
+    int shakes; unsigned live = six_source(h, first > 0 ? (uint64_t)first * SIX_PERIOD_NS : 0, &src, &shakes, &g_hwm_states);
+    int held = 0;
+    for (int i = 0; i < n; i++) held += six_at(&out[i], samp - i, &src, shakes);
+    static _Atomic uint64_t out_count;
+    if (imu_log_due(&out_count))
+        LOG("six out h=%#x n=%d s=%lld..%lld acc %+.3f %+.3f %+.3f G gyro %+.3f %+.3f %+.3f rev/s ang %+.3f %+.3f %+.3f rev dir (%+.3f,%+.3f,%+.3f) (%+.3f,%+.3f,%+.3f) (%+.3f,%+.3f,%+.3f) %s (%d held, delay %.1f ms)",
+            h, n, (long long)out[n - 1].sampling, (long long)out[0].sampling,
+            out[0].acc[0], out[0].acc[1], out[0].acc[2],
+            out[0].gyro[0], out[0].gyro[1], out[0].gyro[2],
+            out[0].angle[0], out[0].angle[1], out[0].angle[2],
+            out[0].dir[0], out[0].dir[1], out[0].dir[2],
+            out[0].dir[3], out[0].dir[4], out[0].dir[5],
+            out[0].dir[6], out[0].dir[7], out[0].dir[8],
+            live ? "live" : "synthetic", live ? held : 0, (double)src.delay / 1e6);
     return n;
 }
 // A style set of several styles (FullKey | JoyDual, as a game that takes either passes) gets the style the npad's controller is shown in, when it is one of them (else the first, as
 // the SDK's utility). A selected single Joy-Con has one sensor. For other styles the existing mixed-mask answer is two handles when the mask includes Handheld or JoyDual.
 HLE_FORCE("_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", "six-axis sensor handles: two for handheld / dual Joy-Cons, one otherwise",
           int, h_hid_SixHandles, uint32_t *h, int n, const uint32_t *id, uint32_t style) {
-    uint32_t shown = six_style_index(style & style_of(*id & 0xff)), idx = shown ? shown : six_style_index(style);
-    if (!idx || n <= 0) return 0;
-    int k = idx != SIX_IDX_JOYLEFT && idx != SIX_IDX_JOYRIGHT && (style & (STYLE_HANDHELD | STYLE_JOYDUAL | STYLE_JOYDUAL2)) ? 2 : 1; if (k > n) k = n;
-    uint32_t dev0 = idx == SIX_IDX_JOYRIGHT;   // a right Joy-Con's sensor is device 1, as the SDK's (0x10007)
-    for (int i = 0; i < k; i++) h[i] = idx | (*id & 0xff) << 8 | ((uint32_t)i + dev0) << 16;
+    uint32_t npad = *id & 0xff, active = style_of(npad);
+    uint32_t shown = six_style_index(style & active), idx = shown ? shown : six_style_index(style);
+    int k = 0;
+    if (idx && h && n > 0) {
+        k = idx != SIX_IDX_JOYLEFT && idx != SIX_IDX_JOYRIGHT && (style & (STYLE_HANDHELD | STYLE_JOYDUAL | STYLE_JOYDUAL2)) ? 2 : 1;
+        if (k > n) k = n;
+        uint32_t dev0 = idx == SIX_IDX_JOYRIGHT;   // a right Joy-Con's sensor is device 1, as the SDK's (0x10007)
+        for (int i = 0; i < k; i++) h[i] = idx | npad << 8 | ((uint32_t)i + dev0) << 16;
+    }
+    static _Atomic uint64_t handles_count;
+    if (imu_log_setup_due(&handles_count)) {
+        if (k >= 2) LOG("six handles id=%#x style=%#x (active=%#x) n=%d -> k=%d [%#x, %#x]", npad, style, active, n, k, h[0], h[1]);
+        else if (k == 1) LOG("six handles id=%#x style=%#x (active=%#x) n=%d -> k=1 [%#x]", npad, style, active, n, h[0]);
+        else LOG("six handles id=%#x style=%#x (active=%#x) n=%d -> k=0", npad, style, active, n);
+    }
     return k;
 }
-HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axis sensor; always sampling on the host", void, h_hid_SixStart, const uint32_t *h) { (void)h; }
+HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axis sensor; always sampling on the host", void, h_hid_SixStart, const uint32_t *h) {
+    static _Atomic uint64_t start_count;
+    if (imu_log_setup_due(&start_count)) LOG("six start h=%#x (connected=%d)", h ? *h : 0u, h ? six_connected(*h) : 0);
+}
 // Merged mouse pointer (Nmouse, Switch 2 SDKs; Pokemon Pokopia, main+0x11251dc). The SDK opens the hid service itself in InitializeNmouse, which the host does not serve (abort 0xe15). No device
 // reports here: GetNmouseHandles finds none and the merged handle, which exists without a device on the console, has no states. The game skips its mouse code on those answers (main+0x112638c, +0x11262b4)
 static _Atomic uint32_t g_jcms_wanted;   // the game reads the mouse sensors (dm_joy_mouse_wanted, with InitializeJcms below)
@@ -1855,6 +1894,7 @@ static void imu_env_read(void) {
     // own (motion_lag), 0 none (ticks past the newest sample hold it), <ms> fixed
     atomic_store(&g_live_delay_cfg[1], live_delay_env("DM_IMU_DELAY", -1));
     atomic_store(&g_live_delay_cfg[0], live_delay_env("DM_SIX_DELAY", 0));
+    atomic_store(&g_imu_log, -1);
 }
 // Sensor noise. A real IC's samples are never all alike, and the SDK's fusion (NERD's gyro_pointing, sdk+0x700e60) is built for that. With samples that do not change at all
 // (the host's flat controller), the fusion reset itself several times a second (its initialization, which asks GetSixAxisSensorIcInformation, ran 612 times in one Nintendo Switch
@@ -2328,7 +2368,10 @@ HLE_FORCE("_ZN2nn3hid16GetGestureStatesEPNS0_12GestureStateEi", "gesture states,
 }
 
 // Six-axis details: the current state, at rest unless shaking, fusion off
-HLE_FORCE("_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axis sensor; always sampling on the host", void, h_hid_SixStop, const uint32_t *h) { (void)h; }
+HLE_FORCE("_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axis sensor; always sampling on the host", void, h_hid_SixStop, const uint32_t *h) {
+    static _Atomic uint64_t stop_count;
+    if (imu_log_setup_due(&stop_count)) LOG("six stop h=%#x", h ? *h : 0u);
+}
 HLE_FORCE("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", "six-axis sensor current state", void, h_hid_SixState, SixAxisState *s, const uint32_t *h) { six_states(s, 1, *h); }
 HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "six-axis sensor at rest: yes unless player 1's is shaking or a live controller is turning", unsigned, h_hid_SixRest, const uint32_t *h) {
     int pl = player_of(*h >> 8 & 0xff); motion_state ms;
@@ -2381,7 +2424,10 @@ HLE_FORCE("_ZN2nn3hid33IsSixAxisSensorPassthroughEnabledERKNS0_19SixAxisSensorHa
     return atomic_load_explicit(&g_six_pass[slot][six_cal_dev(dev)], memory_order_relaxed);
 }
 HLE_FORCE("_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE", "gyroscope zero-drift mode: standard", int, h_hid_GyroGet, const uint32_t *h) { (void)h; return 1; }
-HLE_FORCE("_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE", "gyroscope zero-drift mode; ignored by the host", void, h_hid_GyroSet, const uint32_t *h, const int *m) { (void)h; (void)m; }
+HLE_FORCE("_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE", "gyroscope zero-drift mode; ignored by the host", void, h_hid_GyroSet, const uint32_t *h, const int *m) {
+    static _Atomic uint64_t zd_count;
+    if (imu_log_setup_due(&zd_count)) LOG("six zerodrift h=%#x mode=%d", h ? *h : 0u, m ? *m : -1);
+}
 HLE_FORCE("_ZN2nn3hid32GetSixAxisSensorFusionParametersEPfS1_RKNS0_19SixAxisSensorHandleE", "six-axis sensor fusion parameters: 0", void, h_hid_FusionGet, float *a, float *b, const uint32_t *h) { (void)h; *a = 0; *b = 0; }
 HLE_FORCE("_ZN2nn3hid32SetSixAxisSensorFusionParametersERKNS0_19SixAxisSensorHandleEff", "six-axis sensor fusion parameters; ignored by the host", void, h_hid_FusionSet, const uint32_t *h, float a, float b) { (void)h; (void)a; (void)b; }
 HLE_FORCE("_ZN2nn3hid34ResetSixAxisSensorFusionParametersERKNS0_19SixAxisSensorHandleE", "six-axis sensor fusion parameters; ignored by the host", void, h_hid_FusionReset, const uint32_t *h) { (void)h; }

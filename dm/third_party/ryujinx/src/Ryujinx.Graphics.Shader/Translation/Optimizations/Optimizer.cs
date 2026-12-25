@@ -9,7 +9,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
     static class Optimizer
     {
-        public static void RunPass(TransformContext context, bool hasGlobalWrite)
+        public static void RunPass(ref TransformContext context, bool hasGlobalWrite)
         {
             NarrowDirectedFmulRz(context.Blocks, context.Stage);
 
@@ -18,12 +18,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 XmadOptimizer.RunPass(context.Blocks[blkIndex]);
             }
 
-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
 
             if (context.UsedFeatures.HasFlag(FeatureFlags.SampleMask))
             {
                 SampleMask.RunPass(context.Blocks, context.GpuAccessor);
-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
             }
 
             // nxnative: a hull shader's stores into the stage's circular buffer become its outputs, once the header words are constants and the addresses are folded
@@ -31,11 +31,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 if (DirectCbeWrites.AnswerHeader(context.Blocks, context.Definitions))
                 {
-                    RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                    RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
                 }
 
                 DirectCbeWrites.RunPass(context.Blocks, context.Definitions, context.GpuAccessor);
-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
             }
 
             // TODO: Some of those are not optimizations and shouldn't be here.
@@ -83,10 +83,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             // Run optimizations one last time to remove any code that is now optimizable after above passes.
-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
         }
 
-        private static void RunOptimizationPasses(BasicBlock[] blocks, ResourceManager resourceManager)
+        private static void RunOptimizationPasses(ref BasicBlock[] blocks, ResourceManager resourceManager)
         {
             bool modified;
 
@@ -163,8 +163,547 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         modified = true;
                     }
                 }
+
+                if (OptimizeFloatPatterns(blocks))
+                {
+                    modified = true;
+                }
+
+                if (FoldConstantBranches(ref blocks))
+                {
+                    modified = true;
+                }
             }
             while (modified);
+        }
+
+        private static bool IsFP32Comparison(Instruction inst)
+        {
+            return (inst & ~Instruction.Mask) == Instruction.FP32 &&
+                   (inst & Instruction.Mask) is Instruction.CompareEqual or Instruction.CompareNotEqual
+                       or Instruction.CompareLess or Instruction.CompareLessOrEqual
+                       or Instruction.CompareGreater or Instruction.CompareGreaterOrEqual;
+        }
+
+        private static bool AllUsesAreFP32Comparison(Operand dest)
+        {
+            if (dest.UseOps.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (INode use in dest.UseOps)
+            {
+                if (use is not Operation useOp || !IsFP32Comparison(useOp.Inst))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool MatchesPair(Operand a, Operand b, Operand x, Operand y)
+        {
+            return (InstEmitAluHelper.IsSameFloatOperand(a, x) && InstEmitAluHelper.IsSameFloatOperand(b, y)) ||
+                   (InstEmitAluHelper.IsSameFloatOperand(a, y) && InstEmitAluHelper.IsSameFloatOperand(b, x));
+        }
+
+        private static bool IsPosZeroConst(Operand v) =>
+            InstEmitAluHelper.TryGetConstF32Bits(v, out int bits) && bits == 0;
+
+        private static bool TrySimplifyMinMaxBothZero(Operation sel)
+        {
+            // Match InstEmitAluHelper.FPMinMax signed-zero tie-break:
+            //   Form A (two non-zero-const operands):
+            //     or = BitwiseOr(a, b); bothZero = ICompareEqual(ShiftLeft(or, 1), 0);
+            //     sel = ConditionalSelect(bothZero, or, FPMinimum(a, b))
+            //     or ConditionalSelect(bothZero, BitwiseAnd(a, b), FPMaximum(a, b))
+            //   Form B (one operand is +0.0, so Simplification folded BitwiseOr(0, x) -> x and BitwiseAnd(0, x) -> 0):
+            //     bothZero = ICompareEqual(ShiftLeft(x, 1), 0);
+            //     sel = ConditionalSelect(bothZero, x, FPMinimum(x, +0.0) or FPMinimum(+0.0, x))
+            //     or ConditionalSelect(bothZero, 0, FPMaximum(x, +0.0) or FPMaximum(+0.0, x))
+            if (sel.GetSource(0).AsgOp is not Operation eq ||
+                eq.Inst != Instruction.CompareEqual ||
+                eq.GetSource(1).Type != OperandType.Constant || eq.GetSource(1).Value != 0 ||
+                eq.GetSource(0).AsgOp is not Operation shl ||
+                shl.Inst != Instruction.ShiftLeft ||
+                shl.GetSource(1).Type != OperandType.Constant || shl.GetSource(1).Value != 1)
+            {
+                return false;
+            }
+
+            Operand trueVal = sel.GetSource(1);
+            Operand falseVal = sel.GetSource(2);
+            if (falseVal.AsgOp is not Operation mmOp)
+            {
+                return false;
+            }
+
+            Operand shlSrc = shl.GetSource(0);
+            Operand a, b;
+            bool matched = false;
+
+            if (shlSrc.AsgOp is Operation orOp && orOp.Inst == Instruction.BitwiseOr)
+            {
+                a = orOp.GetSource(0);
+                b = orOp.GetSource(1);
+                if (mmOp.Inst == (Instruction.FP32 | Instruction.Minimum) &&
+                    trueVal == orOp.Dest &&
+                    MatchesPair(a, b, mmOp.GetSource(0), mmOp.GetSource(1)))
+                {
+                    matched = true;
+                }
+                else if (mmOp.Inst == (Instruction.FP32 | Instruction.Maximum) &&
+                         trueVal.AsgOp is Operation andOp &&
+                         andOp.Inst == Instruction.BitwiseAnd &&
+                         MatchesPair(a, b, andOp.GetSource(0), andOp.GetSource(1)) &&
+                         MatchesPair(a, b, mmOp.GetSource(0), mmOp.GetSource(1)))
+                {
+                    matched = true;
+                }
+            }
+            else
+            {
+                // Form B: +0.0 simplified away BitwiseOr/BitwiseAnd.
+                a = shlSrc;
+                b = null;
+                Operand m0 = mmOp.GetSource(0);
+                Operand m1 = mmOp.GetSource(1);
+                bool hasZero = (IsPosZeroConst(m0) && InstEmitAluHelper.IsSameFloatOperand(m1, a)) ||
+                               (IsPosZeroConst(m1) && InstEmitAluHelper.IsSameFloatOperand(m0, a));
+                if (hasZero)
+                {
+                    if (mmOp.Inst == (Instruction.FP32 | Instruction.Minimum) &&
+                        InstEmitAluHelper.IsSameFloatOperand(trueVal, a))
+                    {
+                        matched = true;
+                    }
+                    else if (mmOp.Inst == (Instruction.FP32 | Instruction.Maximum) &&
+                             IsPosZeroConst(trueVal))
+                    {
+                        matched = true;
+                    }
+                }
+            }
+
+            if (!matched)
+            {
+                return false;
+            }
+
+            if (b == null)
+            {
+                if (InstEmitAluHelper.IsNonZeroConstF32(a) || InstEmitAluHelper.CannotBeNegZeroF32(a))
+                {
+                    sel.TurnIntoCopy(falseVal);
+                    return true;
+                }
+            }
+            else if (InstEmitAluHelper.IsNonZeroConstF32(a) ||
+                     InstEmitAluHelper.IsNonZeroConstF32(b) ||
+                     (InstEmitAluHelper.CannotBeNegZeroF32(a) && InstEmitAluHelper.CannotBeNegZeroF32(b)))
+            {
+                sel.TurnIntoCopy(falseVal);
+                return true;
+            }
+
+            return false;
+        }
+
+        private readonly struct FlushKey : IEquatable<FlushKey>
+        {
+            private readonly OperandType _type;
+            private readonly int _value;
+            private readonly Operand _ref;
+
+            public FlushKey(Operand operand)
+            {
+                _type = operand.Type;
+                if (operand.Type is OperandType.ConstantBuffer or OperandType.Constant)
+                {
+                    _value = operand.Value;
+                    _ref = null;
+                }
+                else
+                {
+                    _value = 0;
+                    _ref = operand;
+                }
+            }
+
+            public bool Equals(FlushKey other) =>
+                _type == other._type && _value == other._value && ReferenceEquals(_ref, other._ref);
+
+            public override bool Equals(object obj) => obj is FlushKey other && Equals(other);
+
+            public override int GetHashCode() => HashCode.Combine((int)_type, _value, _ref);
+        }
+
+        // nxnative: SSA float pattern cleanup after copy propagation & constant folding:
+        // 1. Elide FlushDenormal(x) when x is provably non-subnormal (or compared against a normal non-zero constant).
+        // 2. Deduplicate identical FlushDenormal(x) operations along dominating blocks (dominator-tree CSE).
+        // 3. Elide FPMinMax signed-zero tie-break when either operand is a non-zero constant or neither can be -0.0.
+        private static bool OptimizeFloatPatterns(BasicBlock[] blocks)
+        {
+            if (blocks.Length == 0)
+            {
+                return false;
+            }
+
+            bool modified = false;
+
+            // Step 1: Elide provably non-subnormal FTZ flushes, post-folding normal-constant compare flushes, and unreachable FPMinMax bothZero guards.
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                {
+                    if (node.Value is not Operation op || op.Inst != Instruction.ConditionalSelect || op.Dest == null)
+                    {
+                        continue;
+                    }
+
+                    if (InstEmitAluHelper.TryUnwrapFlushDenormal(op.Dest, out Operand inner))
+                    {
+                        if (AllUsesAreFP32Comparison(op.Dest))
+                        {
+                            if (InstEmitAluHelper.IsProvablyNonSubnormalF32(inner))
+                            {
+                                op.TurnIntoCopy(inner);
+                                modified = true;
+                                continue;
+                            }
+
+                            // If any individual FP32 comparison compares this flushed value against a normal non-zero constant, unwrap directly there.
+                            INode[] uses = op.Dest.UseOps.ToArray();
+                            foreach (INode useNode in uses)
+                            {
+                                if (useNode is Operation cmp && IsFP32Comparison(cmp.Inst) && cmp.SourcesCount == 2)
+                                {
+                                    Operand s0 = cmp.GetSource(0);
+                                    Operand s1 = cmp.GetSource(1);
+                                    if (s0 == op.Dest && InstEmitAluHelper.IsNormalNonZeroConstF32(s1))
+                                    {
+                                        cmp.SetSource(0, inner);
+                                        modified = true;
+                                    }
+                                    else if (s1 == op.Dest && InstEmitAluHelper.IsNormalNonZeroConstF32(s0))
+                                    {
+                                        cmp.SetSource(1, inner);
+                                        modified = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (TrySimplifyMinMaxBothZero(op))
+                    {
+                        modified = true;
+                    }
+                }
+            }
+
+            // Step 2: Dominator-tree CSE for identical FlushDenormal(x) on the same SSA operand x.
+            bool hasDom = blocks[0].ImmediateDominator != null;
+            Dictionary<BasicBlock, List<BasicBlock>> domChildren = null;
+            HashSet<BasicBlock> visited = null;
+            if (hasDom)
+            {
+                domChildren = new Dictionary<BasicBlock, List<BasicBlock>>(blocks.Length);
+                visited = new HashSet<BasicBlock>();
+                for (int i = 0; i < blocks.Length; i++)
+                {
+                    BasicBlock b = blocks[i];
+                    BasicBlock idom = b.ImmediateDominator;
+                    if (idom != null && idom != b)
+                    {
+                        if (!domChildren.TryGetValue(idom, out List<BasicBlock> list))
+                        {
+                            list = [];
+                            domChildren[idom] = list;
+                        }
+                        list.Add(b);
+                    }
+                }
+            }
+
+            Dictionary<FlushKey, Operand> activeFlushes = new();
+
+            void VisitBlock(BasicBlock block)
+            {
+                List<FlushKey> added = null;
+
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                {
+                    if (node.Value is Operation op &&
+                        op.Inst == Instruction.ConditionalSelect &&
+                        op.Dest != null &&
+                        InstEmitAluHelper.TryUnwrapFlushDenormal(op.Dest, out Operand inner))
+                    {
+                        FlushKey key = new(inner);
+                        if (activeFlushes.TryGetValue(key, out Operand existing))
+                        {
+                            op.TurnIntoCopy(existing);
+                            modified = true;
+                        }
+                        else
+                        {
+                            activeFlushes[key] = op.Dest;
+                            added ??= [];
+                            added.Add(key);
+                        }
+                    }
+                }
+
+                if (domChildren != null && domChildren.TryGetValue(block, out List<BasicBlock> children))
+                {
+                    for (int i = 0; i < children.Count; i++)
+                    {
+                        BasicBlock child = children[i];
+                        if (visited.Add(child))
+                        {
+                            VisitBlock(child);
+                        }
+                    }
+                }
+
+                if (added != null)
+                {
+                    for (int i = 0; i < added.Count; i++)
+                    {
+                        activeFlushes.Remove(added[i]);
+                    }
+                }
+            }
+
+            if (hasDom)
+            {
+                visited.Add(blocks[0]);
+                VisitBlock(blocks[0]);
+                // Any block not reached from entry via ImmediateDominator still gets local per-block CSE.
+                for (int i = 1; i < blocks.Length; i++)
+                {
+                    if (!visited.Contains(blocks[i]))
+                    {
+                        activeFlushes.Clear();
+                        VisitBlock(blocks[i]);
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < blocks.Length; i++)
+                {
+                    activeFlushes.Clear();
+                    VisitBlock(blocks[i]);
+                }
+            }
+
+            return modified;
+        }
+
+        // nxnative: fold constant-condition branches (such as AGuardCull 0x80d setting Pd = false before @Pd EXIT)
+        // into unconditional jumps or fallthroughs, prune unreachable blocks and dead phi entries, refresh dominators,
+        // and turn trivial jumps to the immediately following block into fallthroughs.
+        private static bool FoldConstantBranches(ref BasicBlock[] blocks)
+        {
+            if (blocks.Length == 0)
+            {
+                return false;
+            }
+
+            bool cfgChanged = false;
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+
+                if (block.GetLastOp() is not Operation branchOp ||
+                    branchOp.Inst is not (Instruction.BranchIfTrue or Instruction.BranchIfFalse) ||
+                    branchOp.GetSource(0).Type != OperandType.Constant)
+                {
+                    continue;
+                }
+
+                bool condTrue = branchOp.GetSource(0).Value != 0;
+                bool taken = (branchOp.Inst == Instruction.BranchIfTrue) == condTrue;
+
+                if (!taken)
+                {
+                    RemoveNode(block, block.Operations.Last);
+                    block.Branch = null;
+                    cfgChanged = true;
+                }
+                else if (block.Branch != null)
+                {
+                    Operand targetLabel = branchOp.Dest;
+                    RemoveNode(block, block.Operations.Last);
+                    block.Operations.AddLast(new Operation(Instruction.Branch, targetLabel));
+                    block.Next = null;
+                    cfgChanged = true;
+                }
+            }
+
+            if (!cfgChanged)
+            {
+                return false;
+            }
+
+            bool[] reachable = new bool[blocks.Length];
+            Stack<BasicBlock> worklist = new();
+
+            reachable[blocks[0].Index] = true;
+            worklist.Push(blocks[0]);
+
+            while (worklist.TryPop(out BasicBlock block))
+            {
+                if (block.Next != null && !reachable[block.Next.Index])
+                {
+                    reachable[block.Next.Index] = true;
+                    worklist.Push(block.Next);
+                }
+
+                if (block.Branch != null && !reachable[block.Branch.Index])
+                {
+                    reachable[block.Branch.Index] = true;
+                    worklist.Push(block.Branch);
+                }
+            }
+
+            int liveCount = 0;
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+
+                if (reachable[blkIndex])
+                {
+                    liveCount++;
+                    continue;
+                }
+
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                {
+                    INode value = node.Value;
+
+                    for (int index = 0; index < value.SourcesCount; index++)
+                    {
+                        Operand src = value.GetSource(index);
+
+                        if (src.Type == OperandType.LocalVariable)
+                        {
+                            src.UseOps.Remove(value);
+                        }
+                    }
+                }
+
+                block.Operations.Clear();
+                block.Next = null;
+                block.Branch = null;
+            }
+
+            // Prune dead PhiNode sources using pre-pruning ImmediateDominator links (every old dominator
+            // of a still-reachable predecessor is guaranteed to still be reachable).
+            HashSet<BasicBlock> livePhiBlocks = [];
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                if (!reachable[blkIndex])
+                {
+                    continue;
+                }
+
+                BasicBlock block = blocks[blkIndex];
+                LinkedListNode<INode> node = block.Operations.First;
+
+                while (node != null && node.Value is PhiNode phi)
+                {
+                    LinkedListNode<INode> nextNode = node.Next;
+
+                    if (block.Predecessors.Count == 0)
+                    {
+                        Operand undef = OperandHelper.Undef();
+                        INode[] uses = phi.Dest.UseOps.ToArray();
+
+                        foreach (INode useNode in uses)
+                        {
+                            for (int index = 0; index < useNode.SourcesCount; index++)
+                            {
+                                if (useNode.GetSource(index) == phi.Dest)
+                                {
+                                    useNode.SetSource(index, undef);
+                                }
+                            }
+                        }
+
+                        RemoveNode(block, node);
+                    }
+                    else
+                    {
+                        livePhiBlocks.Clear();
+
+                        foreach (BasicBlock pred in block.Predecessors)
+                        {
+                            for (BasicBlock dom = pred; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
+                            {
+                                if (phi.ContainsBlock(dom))
+                                {
+                                    livePhiBlocks.Add(dom);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (livePhiBlocks.Count > 0)
+                        {
+                            phi.RetainBlocks(livePhiBlocks);
+                        }
+                    }
+
+                    node = nextNode;
+                }
+            }
+
+            if (liveCount < blocks.Length)
+            {
+                BasicBlock[] compacted = new BasicBlock[liveCount];
+                int dst = 0;
+
+                for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+                {
+                    if (reachable[blkIndex])
+                    {
+                        blocks[blkIndex].Index = dst;
+                        compacted[dst++] = blocks[blkIndex];
+                    }
+                }
+
+                blocks = compacted;
+            }
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                blocks[blkIndex].ImmediateDominator = null;
+            }
+
+            Dominance.FindDominators(new ControlFlowGraph(blocks));
+
+            for (int blkIndex = 0; blkIndex < blocks.Length - 1; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+
+                if (block.Next == null &&
+                    block.Branch == blocks[blkIndex + 1] &&
+                    block.GetLastOp() is Operation { Inst: Instruction.Branch })
+                {
+                    block.Operations.RemoveLast();
+                    block.Branch = null;
+                    block.Next = blocks[blkIndex + 1];
+                }
+            }
+
+            return true;
         }
 
         private static void PropagateCopy(Operation copyOp)

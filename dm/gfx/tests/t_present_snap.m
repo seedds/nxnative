@@ -53,7 +53,7 @@ static void pixels(id<MTLTexture> t, int value) {
 static _Atomic uint64_t gate_note;
 static void gate_encoder(void) {
     pthread_mutex_lock(&g_note_mu);
-    rec_t *r = rec_put(RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&gate_note; r->a[1] = 1; rec_publish();
+    uint64_t *q = rec_putn(RO_NOTE, 0, 2); q[0] = (uint64_t)(uintptr_t)&gate_note; q[1] = 1; rec_publish();
 }
 static dispatch_semaphore_t suspend_started, suspend_done;
 static void *suspend_thread(void *arg) {

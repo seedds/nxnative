@@ -253,7 +253,7 @@ kernel void main0(device uint* o [[buffer(0)]])
         sh = dmsh_side.shared_body(ps)
         self.assertIn('main0_out dm_body_main0(float4 p, uint gl_SubgroupInvocationID)', sh)
         self.assertIsNotNone(dmsh_side.unit(sh + fu)[0])
-        cs = W.apply(QUEUE, {3, 9})[0]
+        cs = W.apply(QUEUE.replace('_11 < 4', '_11 < 2048'), {3, 9})[0]
         capped, sites = dmsh_rewrite.compute_loops(cs)
         self.assertEqual(len(sites), 1)
         self.assertIn('if ((ulong)simd_active_threads_mask()) break;   // KK_WORKAROUND_9', capped)
@@ -282,7 +282,7 @@ kernel void main0(device uint* o [[buffer(0)]])
         mwa_sec = mwa_sec[:mwa_sec.index('\n}\n')]
         self.assertIn('strcmp(e, "0") != 0 : 0', mwa_sec)
         # Every host specialization path wires fc_set_mwa, and compute archive lookup recognizes dm_mwa3_fc
-        for fn_head in ('static id<MTLFunction> fn_load(', 'static FnOff *fn_off(', 'static id<MTLFunction> side_spec(', 'static MTL4FunctionDescriptor *pre_fn(', 'static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap) {'):
+        for fn_head in ('static id<MTLFunction> fn_load(', 'static FnOff *fn_off_sb(', 'static id<MTLFunction> side_spec(', 'static MTL4FunctionDescriptor *pre_fn(', 'static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap) {'):
             sec = m[m.index(fn_head):]
             sec = sec[:sec.index('\n}\n')]
             self.assertIn('fc_set_mwa(', sec, fn_head)

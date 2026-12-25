@@ -475,6 +475,7 @@ static void *nq_worker(void *unused) {
                 nvn_cap_submit(1,&handle);
                 if (nq_q2_async(q)) mtl_q2_activate();
                 if (q->q1_handoff || q->lmq == 1) mtl_q2_force_full_barrier();
+                mtl_sub_alloc_q(nq_q2_async(q) && (!n->cls_any || n->cls_any == (1u << NQC_COMPUTE)));
                 mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
                 uint64_t sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg);
                 uint64_t pre[2]={q->q2_need[0],q->q2_need[1]};

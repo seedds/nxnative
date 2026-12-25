@@ -784,5 +784,100 @@ class RawCacheByValue(unittest.TestCase):
         self.assertIn('int dmsh_raw_base(thread const int& _1, thread const int& _2, thread const int& _3, const device _15& cp_s0, thread uint& _20', out)
 
 
+STG_BASE = (0x000fe2200c101900, 0x0000000c08ff7986)   # STG.E [R8.64], R12 (size bits 73..75 = 4 -> B32; Ra=R8, Rb=R12)
+STG64 = ((STG_BASE[0] & ~(7 << 9)) | (5 << 9), STG_BASE[1])    # STG.E.64 [R8.64], R12 (R12..R13)
+STG128 = ((STG_BASE[0] & ~(7 << 9)) | (6 << 9), STG_BASE[1])   # STG.E.128 [R8.64], R12 (R12..R15)
+VEC_STORE64_HELPER = re.compile(rf'(?m)^void (_\d+)\((?:thread const int& _\d+, ){{4}}{_HDR10}device (_\d+)& \w+, device (_\d+)& \w+\)\n\{{\n')
+VEC_STORE128_HELPER = re.compile(rf'(?m)^void (_\d+)\((?:thread const int& _\d+, ){{6}}{_HDR10}device (_\d+)& \w+, device (_\d+)& \w+\)\n\{{\n')
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
+class RawVectorStore(Translated):
+    """STG.64 / STG.128 through an untraced raw address resolves unified gmem_map and logs gmem_log ONCE,
+    then writes all 2 or 4 words using the single translated host pointer."""
+    def msl_for(self, stg_op):
+        code = (s2r_tid(8), s2r_tid(12), s2r_tid(13), s2r_tid(14), s2r_tid(15), stg_op)
+        return self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+
+    def test_stg128_uses_one_lookup_and_writes_four_words(self):
+        msl = self.msl_for(STG128)
+        m = VEC_STORE128_HELPER.search(msl)
+        self.assertTrue(m, msl[:4000])
+        helper = msl[m.end():msl.index('\n}\n', m.end())]
+        self.assertEqual(helper.count('dmsh_raw_find('), 1, helper)
+        self.assertEqual(len(re.findall(r'\*\(reinterpret_cast<device uint\*>', helper)), 4, helper)
+        self.assertEqual(helper.count('atomic_fetch_or_explicit('), 1, helper)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(rf'\b{m.group(1)}\(', main)), 1, main)
+
+    def test_stg64_uses_one_lookup_and_writes_two_words(self):
+        msl = self.msl_for(STG64)
+        m = VEC_STORE64_HELPER.search(msl)
+        self.assertTrue(m, msl[:4000])
+        helper = msl[m.end():msl.index('\n}\n', m.end())]
+        self.assertEqual(helper.count('dmsh_raw_find('), 1, helper)
+        self.assertEqual(len(re.findall(r'\*\(reinterpret_cast<device uint\*>', helper)), 2, helper)
+        self.assertEqual(helper.count('atomic_fetch_or_explicit('), 1, helper)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(rf'\b{m.group(1)}\(', main)), 1, main)
+
+    @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
+    def test_stg128_and_stg64_write_all_words_and_log_bits_on_gpu(self):
+        msl128 = self.msl_for(STG128)
+        m128 = VEC_STORE128_HELPER.search(msl128)
+        self.assertTrue(m128, msl128[:4000])
+        kernel = (msl128[:msl128.index('kernel void main0')] +
+                  f'kernel void k(device {m128.group(2)}& map [[buffer(0)]], device {m128.group(3)}& log [[buffer(1)]], const device uint2* addr [[buffer(2)]])\n'
+                  f'{{\n{HDR_LOAD_MSL}'
+                  f'    {m128.group(1)}(int(addr[0].x), int(addr[0].y), 0x11111111, 0x22222222, 0x33333333, 0x44444444, {HDR_ARGS_MSL}, map, log);\n'
+                  f'    {m128.group(1)}(int(addr[1].x), int(addr[1].y), 0x55555555, 0x66666666, 0x77777777, 0x08888888, {HDR_ARGS_MSL}, map, log);\n'
+                  f'    {m128.group(1)}(int(addr[2].x), int(addr[2].y), 0x09999999, 0x0aaaaaaa, 0x0bbbbbbb, 0x0ccccccc, {HDR_ARGS_MSL}, map, log);\n'
+                  '}\n')
+        runner = MAP_DEFINES + '''
+int main(int ac, char **av) { @autoreleasepool {
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
+    id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
+    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:load_fn(l, @"k", NO, &e) error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
+    id<MTLBuffer> pool[2], zb = nil, log = [d newBufferWithLength:(MAP_ENTRIES / 32) * 4 options:MTLResourceStorageModeShared];
+    memset(log.contents, 0, (MAP_ENTRIES / 32) * 4);
+    uint64_t guest[2] = {0x10000000ull, 0x3fffff800ull};
+    for (int p = 0; p < 2; p++) {
+        pool[p] = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        memset(pool[p].contents, 0, 4096);
+    }
+    id<MTLBuffer> map = build_gmem_map(d, pool, guest, 2, 4096, &zb);
+    id<MTLBuffer> addr = [d newBufferWithLength:3 * 8 options:MTLResourceStorageModeShared];
+    uint64_t *a = addr.contents;
+    a[0] = guest[0] + 0x10;    // 16-byte aligned in pool 1
+    a[1] = guest[1] + 0x810;   // 16-byte aligned past 4 GiB in pool 2
+    a[2] = 0x50000000ull;      // unmapped: must drop without logging
+    id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
+    [ce setComputePipelineState:ps]; [ce setBuffer:map offset:0 atIndex:0]; [ce setBuffer:log offset:0 atIndex:1]; [ce setBuffer:addr offset:0 atIndex:2];
+    [ce useResource:zb usage:MTLResourceUsageRead];
+    for (int p = 0; p < 2; p++) [ce useResource:pool[p] usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
+    uint32_t bits = *(uint32_t *)log.contents;
+    uint32_t *p0 = pool[0].contents, *p1 = pool[1].contents;
+    int ok = (p0[4] == 0x11111111u && p0[5] == 0x22222222u && p0[6] == 0x33333333u && p0[7] == 0x44444444u &&
+              p1[0x204] == 0x55555555u && p1[0x205] == 0x66666666u && p1[0x206] == 0x77777777u && p1[0x207] == 0x08888888u &&
+              bits == 0x6u);
+    printf("ok=%d bits=0x%x p0=%x,%x,%x,%x p1=%x,%x,%x,%x\\n", ok, bits, p0[4], p0[5], p0[6], p0[7], p1[0x204], p1[0x205], p1[0x206], p1[0x207]);
+    return ok ? 0 : 1;
+} }
+'''
+        for form, src in (('inline', kernel), ('rewritten', raw_noinline(kernel))):
+            with tempfile.TemporaryDirectory() as w:
+                w = Path(w)
+                (w / 'k.metal').write_text(src)
+                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+                subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
+                (w / 'r.m').write_text(runner)
+                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+                out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
+                self.assertIn('ok=1 bits=0x6', out.stdout, form + ': ' + out.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

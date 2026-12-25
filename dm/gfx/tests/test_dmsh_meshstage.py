@@ -289,7 +289,33 @@ class Stage(unittest.TestCase):
         self.assertNotIn('kernel void', src)
 
     def test_memory_starts_at_zero(self):   # the count byte relies on it (InstEmitAmpereMem.cs AStageOut)
-        self.assertIn('_23[i] = 0u;', self.task()[0])
+        self.assertIn('((threadgroup uint4*)&_23[0])[i] = uint4(0u);', self.task()[0])
+        # Non-multiple-of-4 word count still clears the scalar tail
+        src = self.mesh(vertices=32, primitives=32, pos=0xf8, verts=1)[0]
+        self.assertIn('((threadgroup uint4*)&_23[0])[i] = uint4(0u);', src)
+        self.assertIn('_23[i] = 0u;', src)
+
+    def test_culled_meshlet_skips_export_loops_and_still_releases_scratch(self):
+        # np == 0 must skip vertex/primitive/index export loops while still releasing any leased scratch slice
+        for src, spilled in ((self.mesh(primitive=True)[0], False), (self.big()[0], True)):
+            for entry in src.split('[[mesh]] void ')[1:]:
+                self.assertIn('    if (np > 0u)\n    {\n', entry)
+                guard_pos = entry.index('    if (np > 0u)\n    {\n')
+                self.assertLess(guard_pos, entry.index('dm_out.set_vertex(n, v);'))
+                self.assertLess(guard_pos, entry.index('dm_out.set_primitive(n, p);'))
+                self.assertLess(guard_pos, entry.index('dm_out.set_index(n,'))
+                if spilled:
+                    rel_pos = entry.index('atomic_store_explicit((device atomic_uint*)dm_scr')
+                    close_guard = entry.rindex('    }\n', guard_pos, rel_pos)
+                    self.assertGreater(rel_pos, close_guard)
+
+    def test_task_fed_mesh_skips_redundant_payload_zero_and_barriers(self):
+        src = self.mesh(task=True)[0]
+        for entry in src.split('[[mesh]] void ')[1:]:
+            # Zeroing starts at out/4 (9) instead of 0, skipping the payload area written by dm_payload.w
+            self.assertIn('for (uint i = 9u + gl_LocalInvocationID.x; i <', entry)
+            # Only 2 barriers per entry: one before dm_stage_body and one after (no redundant pre-fill or post-copy barrier)
+            self.assertEqual(entry.count('threadgroup_barrier(mem_flags::mem_threadgroup)'), 2)
 
     def test_loop_guard_counter_before_the_stage_memory(self):   # dmsh_build.py loop_guard runs first: its counter comes before the array and stays in the body
         i = ms.info(control(6), bytes(0x80))
@@ -352,7 +378,7 @@ class Stage(unittest.TestCase):
     def test_pad_unwritten_pixel_inputs(self):   # Ocarina of Time's foliage point mesh 3a6340a04bf09797 writes no generic output, its pixel shader 2a7c48d595feaaeb reads locn5
         src = self.mesh(primitive=True, reads={0: 1, 1: 1, 5: 0xf})[0]   # 1 is a vertex output and 0 a primitive output: only 5 is padded, as (0,0,0,1)
         self.assertIn('    float4 dm_pad5 [[user(locn5)]];\n};', src)
-        self.assertIn('        v.dm_pad5 = float4(0.0, 0.0, 0.0, 1.0);\n', src)
+        self.assertIn('            v.dm_pad5 = float4(0.0, 0.0, 0.0, 1.0);\n', src)
         self.assertEqual(src.count('[[user(locn1)]]'), 1); self.assertEqual(src.count('[[user(locn0)]]'), 1)
         self.assertNotIn('dm_pad', self.mesh(primitive=True)[0])
 
@@ -475,7 +501,7 @@ class Stage(unittest.TestCase):
             self.assertNotIn('threadgroup spvUnsafeArray', entry)
             self.assertNotIn('barrier(mem_flags::mem_threadgroup)', entry)
         self.assertIn(f'dm_stage_body(constant spvDescriptorSetBuffer0& spvDescriptorSet0, uint3 gl_LocalInvocationID, device spvUnsafeArray<uint, {w}>& _23)', src)
-        self.assertEqual(src.count('threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)'), 8)   # the start, the two around the body and the release's, in each depth convention
+        self.assertEqual(src.count('threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)'), 6)   # the two around the body and the release's, in each depth convention
 
     def test_device_slice_takes_the_byte_store_helpers(self):
         src = self.big(store=True)[0]
@@ -486,7 +512,7 @@ class Stage(unittest.TestCase):
 
     def test_device_slice_only_where_it_pays(self):   # a stage array under 6000 bytes, a task shader, or a group that is not one SIMD-group stay in threadgroup memory
         for src, i in (self.mesh(primitive=True), self.task(), self.big(threads=64)):
-            self.assertNotIn('spill', i); self.assertNotIn('dm_scr', src); self.assertRegex(src, r'\n    threadgroup spvUnsafeArray<uint, \d+> _23;\n')
+            self.assertNotIn('spill', i); self.assertNotIn('dm_scr', src); self.assertRegex(src, r'\n    alignas\(16\) threadgroup spvUnsafeArray<uint, \d+> _23;\n')
             self.assertNotIn('mem_device', src); self.assertNotIn('dm_tag', src)
 
     def test_payload_spill_task_stores_in_slice_and_fences(self):

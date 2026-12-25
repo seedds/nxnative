@@ -250,6 +250,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [EA SPORTS FC 26](01004FF021942000/README.md) | `01004FF021942000` | 1.8b.4f9e (Mac match tested) | 19.3.3 | Frostbite 2024.1.2 (its NVN renderer in an NRO) | NVN | [60 fps target](01004FF021942000/README.md#frame-rate) |
 | [EA SPORTS FC 26](0400C460219B2000/README.md) | `0400C460219B2000` | 1.8b.4f9d (Switch 2, Mac match tested) | 20.5.8 (Ounce) | Frostbite 2024.1.2 (its NVN2 renderer in an NRO) | NVN2 | [60 fps target](0400C460219B2000/README.md#frame-rate) |
 | [EA SPORTS FC 27](0100C49025D3E000/README.md) | `0100C49025D3E000` | 1.8d.310c | 22.2.0 | Frostbite 2025.1.2 (its NVN renderer in an NRO) | NVN | [60 fps target](0100C49025D3E000/README.md#frame-rate) |
+| [EA SPORTS FC 27](0400CE0025D42000/README.md) | `0400CE0025D42000` | 1.8f.d0b6 (Switch 2, Mac match tested) | 22.2.0 (Ounce) | Frostbite 2025.1.2 (its NVN2 renderer in an NRO) | NVN2 | [60 fps target](0400CE0025D42000/README.md#frame-rate) |
 | [eFootball Kick-Off!](0400984020BE8000/README.md) | `0400984020BE8000` | v0 (Switch 2, Mac opening verified) | 20.5.24 (Ounce) | Unreal Engine 5.4.2, CRIWARE | NVN2 | — |
 | [Eigengrau](010079701C15C000/README.md) | `010079701C15C000` | 1.3.4 (Mac Stage 0-1 verified) | 17.5.6 | Core Engine, SDL2 | OpenGL | — |
 | [ELDEN RING Tarnished Edition](0400F5802371E000/README.md) | `0400F5802371E000` | 1.0.1 (Switch 2) | 19.3.9 (Ounce) | FromSoftware's engine, Havok, Wwise, Bink 2 | NVN2 | [60 fps target](0400F5802371E000/README.md#frame-rate) |
@@ -310,6 +311,8 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hades II – Nintendo Switch 2 Edition](0400A00019DE0000/README.md) | `0400A00019DE0000` | 1.0.132876 (Switch 2, Mac opening tested) | 20.5.15 (Ounce) | Supergiant Games' engine, FMOD | NVN2 | — |
 | [Hand of Fate 2](01003620068EA000/README.md) | `01003620068EA000` | 1.0.5 (Mac opening verified) | 4.5.0 | Unity 2017.4.0f1 IL2CPP, FMOD | NVN | — |
 | [Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition](0400839022642001/README.md) | `0400839022642001` | 1.1.0 (Switch 2) | 20.5.24 (Ounce) | Unity 6000.3.7f1 IL2CPP, FMOD | NVN2 | — |
+| [Hatsune Miku: Project DIVA Mega Mix](01001CC00FA1A000/README.md) | `01001CC00FA1A000` | 1.0.6 (Mac opening verified) | 8.3.2 | Sega's Project DIVA engine, NintendoSDK_movie | NVN | — |
+| [High On Life](0100C1101EE5A000/README.md) | `0100C1101EE5A000` | 1.0.5 (Mac opening verified) | 18.3.2 | Unreal Engine 4, Wwise, Bink 2 | NVN | [60 fps target](0100C1101EE5A000/README.md#frame-rate) |
 | [High On Life 2](0400410024C4E000/README.md) | `0400410024C4E000` | 1.0.9 (Switch 2, Mac opening verified) | 20.5.17 (Ounce) | Unreal Engine 5, Wwise, Bink 2, Oodle, DLSS | NVN2 | [60 fps target](0400410024C4E000/README.md#frame-rate) |
 | [Hitman: Absolution](010037C022390000/README.md) | `010037C022390000` | 1.4_107768 (Mac prologue verified) | 22.2.0 | IO Interactive's Glacier 2 (Feral Interactive), FMOD | NVN | <!-- frame-rate-note --> [60 fps default](010037C022390000/README.md#frame-rate) |
 | [HITMAN World of Assassination – Signature Edition](04006CC0223D2000/README.md) | `04006CC0223D2000` | 1.0.12 (Switch 2, Mac offline prologue verified) | 20.5.1 (Ounce) | IO Interactive's Glacier, Wwise | NVN2 | [60 fps target](04006CC0223D2000/README.md#frame-rate) |
@@ -603,6 +606,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Sonic Mania](01009AA000FAA000/README.md) | `01009AA000FAA000` | 1.04 (Mac opening verified) | 4.5.0 | Retro Engine v5 | NVN | — |
 | [SONIC PICO PARK](0100A1A029580000/README.md) | `0100A1A029580000` | 1.0.1a (Mac opening verified) | 22.2.8 | Unity 6.3 IL2CPP, FMOD | NVN | — |
 | [Sonic Racing: CrossWorlds](01006E001823C000/README.md) | `01006E001823C000` | 1.41 | 18.3.1 | Unreal Engine 5, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps patch (one-player races)](01006E001823C000/README.md#frame-rate) |
+| [Sonic Racing: CrossWorlds Nintendo Switch 2 Edition](04006E001823C001/README.md) | `04006E001823C001` | 2.01 (Switch 2, Mac opening and E-Stadium verified) | 19.3.14 (Ounce) | Unreal Engine 5, CRIWARE | NVN2 | — |
 | [Sonic Superstars](01008F701C074000/README.md) | `01008F701C074000` | 1.1.8 | 16.2.0 | Unity 2021.3.25f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [SONIC X SHADOW GENERATIONS](01005EA01C0FC000/README.md) | `01005EA01C0FC000` | v131072 (Shadow 1.10, Sonic 1.01) | 17.5.3 | Hedgehog Engine 2 / Hedgehog Engine, CRIWARE | NVN | [60 fps target](01005EA01C0FC000/README.md#frame-rate), <!-- frame-rate-note --> [60 fps mode in Sonic](01005EA01C0FC001/README.md#frame-rate) |
 | [South Park: The Fractured But Whole](01008F2005154000/README.md) | `01008F2005154000` | 1.05 | 3.5.1 | Ubisoft Snowdrop | NVN | [60 fps target](01008F2005154000/README.md#frame-rate) |

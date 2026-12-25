@@ -159,13 +159,44 @@ int main(void) { @autoreleasepool {
     binding s = bind_addr(base);
     CHECK("the run's buffer, from its start", s.buf && s.off == 0 && s.buf.length == RUN);
     CHECK("nothing before; the run's words in all", s.before == 0 && s.total == RUN / 4);
-    {   // Sparse virtual pool (PRAGMATA): mtl_lookup_why_ex reports whole_ord == 0 and sb_note_addr latches sb_live.
+    {   // Sparse virtual pool with no NVNbuffer (raw pool address, issue #2618): whole_ord == 0 and sb_note_addr latches sb_live.
         void *mb = NULL; uint64_t mo = 0, gpu = 0, blen = 0; int whole_ord = 1;
         int hit = mtl_lookup_why_ex(base, MTL_LEN_UNKNOWN, "t_storage_bounds sparse", &mb, &mo, &gpu, &blen, &whole_ord);
         NvShader *sh = [NvShader new]; sh->rf.sblen = 1; sh->rf.sblen_fits = 1;
         nvn_rbind rbq = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 1};
         g_sb_flip = 0; sb_note_addr(sh, &rbq, base, hit, whole_ord);
         CHECK("sparse virtual pool clears whole_ord and latches sb_live", hit && whole_ord == 0 && sh->sb_live && g_sb_flip);
+    }
+    {   // Fully-backed NVNbuffer inside a virtual pool: whole_ord == 1 (including pc_get cache hit) and sb_live stays 0.
+        buf_t bfull = {0}; buf_builder_t bb = {.pool = &vp, .off = 0x4000, .size = 0x8000};
+        CHECK("init fully-backed virtual NVNbuffer", h_nvnBufferInitialize((NVNbuffer *)&bfull, (const NVNbufferBuilder *)&bb));
+        uint64_t baddr = (uint64_t)h_nvnBufferGetAddress((const NVNbuffer *)&bfull);
+        void *mb = NULL; uint64_t mo = 0, gpu = 0, blen = 0; int wo1 = 0, wo2 = 0;
+        int hit1 = mtl_lookup_why_ex(baddr, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf backed", &mb, &mo, &gpu, &blen, &wo1);
+        int hit2 = mtl_lookup_why_ex(baddr + 0x100, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf backed cached", &mb, &mo, &gpu, &blen, &wo2);
+        NvShader *sh = [NvShader new]; sh->rf.sblen = 1; sh->rf.sblen_fits = 1;
+        nvn_rbind rbq = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 1};
+        g_sb_flip = 0; sb_note_addr(sh, &rbq, baddr, hit1, wo1);
+        CHECK("fully-backed virtual NVNbuffer sets whole_ord on miss and cache hit and keeps sb_live == 0",
+              hit1 && hit2 && wo1 == 1 && wo2 == 1 && !sh->sb_live && !g_sb_flip);
+
+        // Overlapping partially-mapped sparse NVNbuffer (extends past mapped RUN into unmapped tail): fails closed to whole_ord == 0.
+        buf_t bsparse = {0}; buf_builder_t bs = {.pool = &vp, .off = 0, .size = VPOOL};
+        CHECK("init partially-mapped sparse NVNbuffer", h_nvnBufferInitialize((NVNbuffer *)&bsparse, (const NVNbufferBuilder *)&bs));
+        int wo3 = 1;
+        int hit3 = mtl_lookup_why_ex(baddr, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf sparse tail", &mb, &mo, &gpu, &blen, &wo3);
+        nvn_rbind rbq2 = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 2};
+        g_sb_flip = 0; sb_note_addr(sh, &rbq2, baddr, hit3, wo3);
+        CHECK("partially-mapped sparse NVNbuffer clears whole_ord and latches only its sbx bit",
+              hit3 && wo3 == 0 && sh->sb_live == 2u && g_sb_flip && sb_checked_need(NULL, sh) == 1 && sb_mask_for(sh, 1) == 0xFFFFFFFDu);
+        h_nvnBufferFinalize((NVNbuffer *)&bsparse);
+
+        // After removing the sparse buffer, fully-backed buffer restores whole_ord == 1; after finalizing it, raw pool returns whole_ord == 0.
+        int wo4 = 0, wo5 = 1;
+        int hit4 = mtl_lookup_why_ex(baddr, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf restored", &mb, &mo, &gpu, &blen, &wo4);
+        h_nvnBufferFinalize((NVNbuffer *)&bfull);
+        int hit5 = mtl_lookup_why_ex(baddr, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf gone", &mb, &mo, &gpu, &blen, &wo5);
+        CHECK("g_vbuf_gen invalidates whole_ord on buffer add and finalize", hit4 && wo4 == 1 && hit5 && wo5 == 0);
     }
     {   int first = -4; uint32_t n = READ / 4 + 4;
         id<MTLBuffer> out = run_kernel(@"rd", &s, &first, sizeof first, n, n * 4);

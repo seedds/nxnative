@@ -1,0 +1,37 @@
+# Sonic Racing: CrossWorlds Nintendo Switch 2 Edition (2.01, Unreal Engine 5, CRIWARE, Nintendo SDK 19.3.14 Ounce, NVN2).
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	04006E001823C001
+program_id	04006E001823C001
+
+# ---- App ----
+name	Sonic Racing: CrossWorlds Nintendo Switch 2 Edition
+ipa	SonicRacingCrossWorldsNintendoSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	2.01	main=dde85247ebac8a0e50befdae30c68732	subsdk0=1faa0c4c01226f96ef097c36e107f9c8	sdk=9a459fa0572896cb6626f4c351a72ca5
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	UNION/Content/Paks/pakchunk0-Sage.pak
+zip_store	.nro:.pak:.txt:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resource. Unreal's 62 GiB engine reservation and
+# FMallocBinned3 are handled by the shared Unreal matchers; alias usage reached +3.00 GB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Sonic Racing: CrossWorlds Nintendo Switch 2 Edition shaders

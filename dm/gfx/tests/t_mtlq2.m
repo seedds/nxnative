@@ -24,6 +24,7 @@ static int checks, fails;
 static void synth_reset(uint64_t top, uint64_t done_all, uint64_t q0_done, uint64_t q1_done) {
     atomic_store(&g_fence, top);
     atomic_store(&g_done, done_all);
+    atomic_store(&g_fb_done, done_all);
     atomic_store(&g_qdone[0], q0_done);
     atomic_store(&g_qdone[1], q1_done);
     atomic_store(&g_rc_complete, done_all);
@@ -32,6 +33,7 @@ static void synth_reset(uint64_t top, uint64_t done_all, uint64_t q0_done, uint6
     atomic_store(&g_rx_need_fence, 0);
     memset((void *)g_fmq, 0, sizeof g_fmq);
     memset((void *)g_fdone, 0, sizeof g_fdone);
+    memset((void *)g_fb_fdone, 0, sizeof g_fb_fdone);
 }
 static void synth_set_mq(uint64_t f, uint8_t mq) {
     atomic_store_explicit(&g_fmq[f % POST_RING], mq, memory_order_release);
@@ -294,13 +296,15 @@ static void test_compact_ops_and_chain(void) {
 
 static void test_q1_state_and_sub_merge_and_wait_publish(void) {
     printf("=== test_q1_state_and_sub_merge_and_wait_publish ===\n");
-    // Reset synthetic state BEFORE mtl_finish_gpu() so g_fence matches real GPU work
+    // Drain prior real submissions (e.g. test_compact_ops_and_chain) before resetting synthetic state
+    if (rec_on()) rec_drain();
+    mtl_finish_gpu();
     uint64_t real_f = atomic_load(&g_fence);
+    if (real_f) mtl_wait_at(real_f, UINT64_MAX, WS_ALLOC);
     synth_reset(real_f, real_f, real_f, real_f);
     if (g_evq[0]) g_evq[0].signaledValue = real_f;
     if (g_evq[1]) g_evq[1].signaledValue = real_f;
     g_q2_waited[0] = g_q2_waited[1] = 0;
-    mtl_finish_gpu();
 
     // 1. g_rp_wrote_buf and g_rpw save/restore across a real Q1 compute submission
     g_cur_serial = 100;
@@ -1649,6 +1653,88 @@ static void test_segment_cut_q1_waits(void) {
     res_remove(b); res_commit();
 }
 
+static void test_allocator_fb_gate_and_q1_pool(void) {
+    printf("=== test_allocator_fb_gate_and_q1_pool ===\n");
+    mtl_finish_gpu();
+    uint64_t f_cur = atomic_load(&g_fence);
+    if (f_cur) mtl_wait_at(f_cur, UINT64_MAX, WS_ALLOC);
+    uint64_t zero[2] = {0, 0};
+
+    // 1. post_early (DM_NVN_FAST_WAKE) must advance g_done without advancing g_fb_done / WS_ALLOC
+    {
+        uint64_t saved_f = atomic_load(&g_fence);
+        uint64_t base = saved_f + 200;
+        uint64_t f0 = base + 1, f1 = base + 2;
+        synth_reset(f1, base, base, base);
+        synth_set_mq(f0, 0);
+        synth_set_mq(f1, 1);
+        atomic_store_explicit(&g_q2_dep[f0 % POST_RING], 0, memory_order_release);
+        atomic_store_explicit(&g_q2_dep[f1 % POST_RING], f0, memory_order_release);
+        post_rec *r0 = &g_postr[f0 % POST_RING], *r1 = &g_postr[f1 % POST_RING];
+        post_rec s0 = *r0, s1 = *r1;
+        *r0 = (post_rec){0}; atomic_store(&r0->fence, f0);
+        *r1 = (post_rec){0}; atomic_store(&r1->fence, f1);
+
+        // Early wake on f0 advances g_done, NOT g_fb_done
+        post_early(f0);
+        CHECK(atomic_load(&g_done) == f0 && atomic_load(&g_fb_done) == base && !wait_done(f0, WS_ALLOC),
+              "post_early advances g_done without unlocking WS_ALLOC / g_fb_done");
+
+        // Real feedback on Q1 f1 (with g_q2_dep[f1] = f0) advances g_done to f1, but g_fb_done must wait for Q0 f0's real feedback
+        post_complete(f1, 0, 0);
+        CHECK(atomic_load(&g_done) == f1 && atomic_load(&g_fb_done) == base && !wait_done(f0, WS_ALLOC) && !wait_done(f1, WS_ALLOC),
+              "Q1 feedback via g_q2_dep advances g_done without unlocking g_fb_done before Q0 real feedback");
+
+        // Once Q0 f0's real feedback arrives, g_fb_done catches up through f1
+        post_complete(f0, 0, 0);
+        CHECK(atomic_load(&g_fb_done) == f1 && wait_done(f0, WS_ALLOC) && wait_done(f1, WS_ALLOC),
+              "Q0 real feedback advances g_fb_done through both f0 and f1 and unlocks WS_ALLOC");
+
+        *r0 = s0; *r1 = s1;
+        atomic_store_explicit(&g_q2_dep[f1 % POST_RING], 0, memory_order_release);
+        synth_reset(saved_f, saved_f, saved_f, saved_f);
+        synth_events(saved_f);
+    }
+
+    // 2. Real Q0 and Q1 submissions in the same frame use disjoint MTL4CommandAllocator pools, while consecutive Q1 submits share Q1's allocator
+    {
+        mtl_set_frame(atomic_load(&g_cur_frame) + 1);
+        mtl_sub_alloc_q(0);
+        mtl_sub_begin();
+        id<MTL4CommandAllocator> a0 = cur_alloc4();
+        mtl_sub_route(0, zero);
+        uint64_t fq0 = mtl_sub_commit();
+
+        mtl_sub_alloc_q(1);
+        mtl_sub_begin();
+        id<MTL4CommandAllocator> a1 = cur_alloc4();
+        int q1_flag = g_alloc_cur_q;
+        mtl_sub_route(1, zero);
+        uint64_t fq1 = mtl_sub_commit();
+
+        mtl_sub_alloc_q(1);
+        mtl_sub_begin();
+        id<MTL4CommandAllocator> a1b = cur_alloc4();
+        mtl_sub_route(1, zero);
+        uint64_t fq1b = mtl_sub_commit();
+
+        CHECK(a0 != nil && a1 != nil && a0 != a1 && q1_flag == 1 && (allocprof_level() == 2 ? (a1b != a1) : (a1b == a1)),
+              "Q0 and Q1 take disjoint MTL4CommandAllocators in the same frame, and consecutive Q1 submits share Q1's allocator");
+
+        // 3. A Q1-hinted submission that falls back to Q0 clears g_q1_alloc_used so it is not shared further on Q1
+        mtl_sub_alloc_q(1);
+        mtl_sub_begin();
+        mtl_sub_route(0, zero);
+        uint64_t fkept = mtl_sub_commit();
+        int used_after_kept = g_q1_alloc_used;
+
+        CHECK(used_after_kept == 0,
+              "Q1-hinted submission routed to Q0 clears g_q1_alloc_used to stop cross-queue allocator sharing");
+        CHECK(mtl_wait_at(fkept, 5000000000ull, WS_ALLOC) && atomic_load(&g_fb_done) >= fkept && fkept > fq1b && fq1b > fq1 && fq1 > fq0,
+              "real feedback advances g_fb_done through interleaved Q0/Q1 submissions");
+    }
+}
+
 int main(void) {
     setenv("DM_NVN_ENC_THREAD", "1", 0);   // the Makefile also runs it with 0 (direct encoding) and with DM_NVN_MTLQ2=0
     setenv("DM_NVN_SUB_MERGE", "1", 1);
@@ -1681,6 +1767,7 @@ int main(void) {
     test_symmetric_hazard_tracker();
     test_treg_hazard_key_cache();
     test_segment_cut_q1_waits();
+    test_allocator_fb_gate_and_q1_pool();
     test_gpu_lost_release_events();
     printf("t_mtlq2: %d/%d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;

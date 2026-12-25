@@ -2368,6 +2368,111 @@ static void t_resort_split(void) {
     CHECK(atomic_load(&g_seats) == SEATS_HOME, "every player on their own npad at the end");
 }
 
+static int count_substr(const char *hay, const char *needle) {
+    int n = 0; size_t len = strlen(needle);
+    if (!len) return 0;
+    for (const char *p = hay; (p = strstr(p, needle)) != NULL; p += len) n++;
+    return n;
+}
+// DM_IMU_LOG=<n> also logs Switch 1 six-axis setup calls (handles, start, stop, zero-drift: first 8 each, then every n-th) and GetSixAxisSensorStates / GetSixAxisSensorState
+// answers (connected and disconnected on separate counters), and imu_env_reread() reloads DM_IMU_LOG live (as DM_CTL "env DM_IMU_LOG=..." does).
+static void t_six_log(void) {
+    g_mode = 1; dm_pad_players(1); ids((uint32_t[]){0, NPAD_HANDHELD}, 2); h_hid_SetStyles(0x7); g_phone_mode = 0;
+    dm_motion_clear(0); dm_motion_clear_hid(0); hwm_clear();
+    guest_now = motion_now = 50000000000ull;
+
+    FILE *capture = tmpfile(); int saved = dup(STDERR_FILENO);
+    CHECK(capture && saved >= 0, "six log: capture stderr");
+    if (!capture || saved < 0) { if (capture) fclose(capture); if (saved >= 0) close(saved); return; }
+
+    uint32_t id = 0, hh_id = NPAD_HANDHELD, hs[2] = {0}, h_disc = 0x2004;
+    SixAxisState st[2]; int mode = 2;
+
+    // 1) Off by default: no six-axis lines emitted.
+    unsetenv("DM_IMU_LOG"); imu_env_reread();
+    fflush(stderr); int redir = dup2(fileno(capture), STDERR_FILENO);
+    CHECK(redir >= 0, "six log: redirect stderr (off)");
+    if (redir >= 0) {
+        CHECK(h_hid_SixHandles(hs, 1, &id, STYLE_FULLKEY) == 1, "six log off: handles unchanged");
+        h_hid_SixStart(&hs[0]); h_hid_GyroSet(&hs[0], &mode);
+        CHECK(h_hid_SixStates(st, 2, &hs[0]) == 2, "six log off: states unchanged");
+        CHECK(h_hid_SixStates(st, 2, &h_disc) == 0, "six log off: disconnected unchanged");
+        h_hid_SixStop(&hs[0]);
+        fflush(stderr); CHECK(dup2(saved, STDERR_FILENO) >= 0, "six log off: restore stderr");
+        int rewound = fseek(capture, 0, SEEK_SET) == 0;
+        CHECK(rewound, "six log off: seek capture");
+        if (rewound) {
+            char buf[4096]; size_t n = fread(buf, 1, sizeof buf - 1, capture); buf[n] = 0;
+            CHECK(!strstr(buf, "six "), "six log off: emits no six-axis diagnostic lines");
+        }
+    }
+    fclose(capture);
+
+    // 2) Enabled via imu_env_reread() (DM_IMU_LOG=3): startup burst + throttling, connected live/synthetic + disconnected on independent counters, null safety.
+    capture = tmpfile(); CHECK(capture != NULL, "six log: second capture file");
+    if (capture) {
+        setenv("DM_IMU_LOG", "3", 1); imu_env_reread();
+        fflush(stderr); redir = dup2(fileno(capture), STDERR_FILENO);
+        CHECK(redir >= 0, "six log: redirect stderr (on)");
+        if (redir >= 0) {
+            // Setup burst (8) + throttling (calls 8..13 -> only 9 and 12 log -> 8 + 2 = 10 lines total).
+            CHECK(h_hid_SixHandles(hs, 1, &id, STYLE_FULLKEY) == 1 && hs[0] == 0x3, "six log: 1 handle for FullKey");
+            CHECK(h_hid_SixHandles(hs, 2, &id, STYLE_JOYDUAL) == 2 && hs[0] == 0x5 && hs[1] == 0x10005, "six log: 2 handles for JoyDual");
+            CHECK(h_hid_SixHandles(hs, 1, &id, 0) == 0, "six log: 0 handles for empty style");
+            CHECK(h_hid_SixHandles(NULL, 1, &id, STYLE_FULLKEY) == 0, "six log: null handle buffer safe");
+            for (int i = 0; i < 10; i++) h_hid_SixHandles(hs, 1, &hh_id, STYLE_HANDHELD);
+            uint32_t fk = 0x3;
+            h_hid_SixStart(&fk); h_hid_SixStart(NULL);
+            h_hid_GyroSet(&fk, &mode); h_hid_GyroSet(NULL, NULL);
+            h_hid_SixStop(&fk); h_hid_SixStop(NULL);
+
+            // Synthetic connected read #0 (logged), then disconnected reads #0..#2 (#0 logged, must not shift connected cadence),
+            // then connected reads #1, #2 (skipped) and live connected read #3 (logged with non-zero yaw + pitch).
+            CHECK(h_hid_SixStates(st, 2, &fk) == 2, "six log: synthetic states");
+            for (int i = 0; i < 3; i++) CHECK(h_hid_SixStates(st, 2, &h_disc) == 0, "six log: disconnected states");
+            CHECK(h_hid_SixStates(st, 2, &fk) == 2, "six log: connected #1");
+            h_hid_SixState(&st[0], &fk);   // connected #2 via singular GetSixAxisSensorState
+            float a[3] = {0, 0, -1}, w[3] = {0, 0, (float)M_PI};   // +0.5 rev/s yaw
+            for (int i = 0; i < 4; i++) {
+                motion_now += 5000000ull; guest_now = motion_now;
+                dm_motion_set_hid(0, a, w, motion_now);
+            }
+            CHECK(h_hid_SixStates(st, 2, &fk) == 2 && fabsf(st[0].gyro[2] - 0.5f) < 1e-3f, "six log: live connected #3");
+            CHECK(h_hid_SixStates(NULL, 1, &fk) == 0, "six log: null state buffer safe");
+
+            // Reload DM_IMU_LOG=0 live via imu_env_reread(): stops emitting.
+            setenv("DM_IMU_LOG", "0", 1); imu_env_reread();
+            h_hid_SixHandles(hs, 1, &id, STYLE_FULLKEY);
+            h_hid_SixStates(st, 2, &fk);
+
+            fflush(stderr); CHECK(dup2(saved, STDERR_FILENO) >= 0, "six log: restore stderr");
+            int rewound = fseek(capture, 0, SEEK_SET) == 0;
+            CHECK(rewound, "six log: seek capture");
+            if (rewound) {
+                char buf[8192]; size_t n = fread(buf, 1, sizeof buf - 1, capture); buf[n] = 0;
+                CHECK(count_substr(buf, "six handles ") == 10, "six log: handles logs first 8 calls then every 3rd (10 of 14)");
+                CHECK(strstr(buf, "six handles id=0 style=0x1 (active=0x1) n=1 -> k=1 [0x3]") != NULL, "six log: 1-handle line");
+                CHECK(strstr(buf, "six handles id=0 style=0x4 (active=0x1) n=2 -> k=2 [0x5, 0x10005]") != NULL, "six log: 2-handle line");
+                CHECK(strstr(buf, "six handles id=0 style=0 (active=0x1) n=1 -> k=0") != NULL, "six log: 0-handle line");
+                CHECK(strstr(buf, "six start h=0x3 (connected=1)") != NULL && strstr(buf, "six start h=0 (connected=0)") != NULL, "six log: start logged and null-safe");
+                CHECK(strstr(buf, "six zerodrift h=0x3 mode=2") != NULL && strstr(buf, "six zerodrift h=0 mode=-1") != NULL, "six log: zerodrift logged and null-safe");
+                CHECK(strstr(buf, "six stop h=0x3") != NULL && strstr(buf, "six stop h=0") != NULL, "six log: stop logged and null-safe");
+                CHECK(count_substr(buf, "six out h=0x2004 n=2 disconnected (style 0)") == 1, "six log: disconnected logs every 3rd on its own counter");
+                CHECK(count_substr(buf, "six out h=0x3 ") == 2, "six log: connected logs calls #0 and #3 (unaffected by disconnected calls)");
+                CHECK(strstr(buf, "six out h=0x3 n=2 s=9999..10000 acc +0.000 +0.000 -1.000 G gyro +0.000 +0.000 +0.000 rev/s ang +0.000 +0.000 +0.000 rev dir (+1.000,+0.000,+0.000) (-0.000,+1.000,+0.000) (+0.000,+0.000,+1.000) synthetic (0 held, delay 0.0 ms)") != NULL,
+                      "six log: synthetic six out fields and format");
+                CHECK(strstr(buf, "gyro +0.000 +0.000 +0.500 rev/s") != NULL && strstr(buf, " live (") != NULL,
+                      "six log: live six out carries yaw gyro and live tag");
+            }
+        }
+        fclose(capture);
+    }
+    close(saved);
+    unsetenv("DM_IMU_LOG"); imu_env_reread();
+    dm_motion_clear_hid(0); h_hid_SetStyles(0xffffffffu); ids((uint32_t[]){0, 1, 2, 3, NPAD_HANDHELD}, 5);
+    hwm_clear(); guest_now = motion_now = 1000000000ull; g_phone_mode = -1;
+}
+
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
@@ -2408,6 +2513,7 @@ int main(void) {
     t_live_pinned();
     t_pair_half_pause();
     t_six_ic_info();
+    t_six_log();
     t_touch_sampling();
     t_rec();
     {

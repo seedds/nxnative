@@ -151,6 +151,42 @@ class MaxwellCompareFtz(unittest.TestCase):
             self.assertEqual(stage, 'ok', got)
             self.assertEqual([r[0] for r in got], [int(n) for n in is_nan], 'MOV R3, R1; FSETP.NEU.FTZ R1, R3 failed on GPU')
 
+    def test_ftz_cse_and_i2f_elision(self):
+        # Two dominated FSETP.NEU.FTZ compares against RZ on R1 share one FLT_MIN flush
+        fsetp_p1 = op(0x5bb, 52, a=1, b=RZ) | NEU << 48 | 1 << 47 | PT << 39 | 1 << 3 | PT
+        sel_p1 = op(0x5ca, 52, rd=2, a=1, b=2) | 1 << 39
+        iadd_3 = op(0x5c10, 48, rd=3, a=3, b=2)
+        msl = self.msl(fsetp(1, RZ), fsetp_p1, sel(3, 1, 2), sel_p1, iadd_3)
+        self.assertEqual(msl.count(FLUSH), 1, msl)
+        # I2F.F32.S32 cannot produce a subnormal f32 -> no FLT_MIN flush
+        i2f_s32 = 0x5cb8000000070000 | (1 << 13) | (2 << 8) | (2 << 10) | (1 << 20) | 2
+        self.assertNotIn(FLUSH, self.msl(i2f_s32, fsetp(2, RZ), sel(3, 1, 2)))
+
+    def test_maxwell_native_half2_and_stg128_vector_store(self):
+        # Maxwell HADD2_R (0x5d10) / HMUL2_R (0x5d08) / HFMA2_R (0x5d00) emit packed half2 arithmetic (HFMA2 uses single-rounded fma(half2)).
+        hadd2_r = 0x5d10000000070000 | (1 << 8) | (2 << 20) | 3             # HADD2 R3, R1, R2
+        hmul2_r = 0x5d08000000070000 | (1 << 8) | (2 << 20) | 3             # HMUL2 R3, R1, R2
+        hfma2_r = 0x5d00000000070000 | (1 << 8) | (2 << 20) | (3 << 39) | 3 # HFMA2 R3, R1, R2, R3
+        self.assertIn('as_type<half2>(', self.msl(hadd2_r))
+        self.assertIn('as_type<half2>(', self.msl(hmul2_r))
+        msl_fma = self.msl(hfma2_r)
+        self.assertIn('fma(as_type<half2>(', msl_fma)
+        # Maxwell STG.E.128 [R2], R4 (size=6 at bits 48..50, E=1 at bit 45) coalesces into one vector store helper.
+        stg128 = 0xeed8000000070000 | (6 << 48) | (1 << 45) | (2 << 8) | 4
+        with tempfile.TemporaryDirectory(prefix='maxwell_stg128_') as d:
+            work = Path(d)
+            (work / 'k.bin').write_bytes(code(s2r_tid(2), s2r_tid(3), s2r_tid(4), s2r_tid(5), s2r_tid(6), s2r_tid(7), stg128, EXIT))
+            (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage='cs', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True)]))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            sys.path.insert(0, str(TOOLS)); import dmsh_geometry
+            dmsh_geometry.flatten_sets(work / 'k.spv')
+            r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, '--msl-argument-buffers', str(work / 'k.spv')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            msl = r.stdout
+            self.assertEqual(msl.count('atomic_fetch_or_explicit('), 1, msl)
+            self.assertEqual(msl.count('*(reinterpret_cast<device uint*>'), 4, msl)
+
 
 if __name__ == '__main__':
     unittest.main()

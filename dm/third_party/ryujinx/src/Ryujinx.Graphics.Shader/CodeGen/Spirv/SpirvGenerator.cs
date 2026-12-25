@@ -437,8 +437,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                     if (dest.Type == OperandType.LocalVariable)
                     {
+                        int epochBefore = context.SpvBlockEpoch;
+                        bool isNonNan = dest.VarType == AggregateType.FP32 && Instructions.IsProvablyNonNanAst(context, assignment.Source);
                         SpvInstruction source = context.Get(dest.VarType, assignment.Source);
                         context.Store(context.GetLocalPointer(dest), source);
+                        context.InvalidateLocalTexCoordState(dest);
+                        if (isNonNan && context.SpvBlockEpoch == epochBefore)
+                        {
+                            context.SetNonNanLocal(dest, true);
+                        }
                     }
                     else if (dest.Type == OperandType.Argument)
                     {

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "../nvn/include/nvn.h"
 #include "../nvn/nvn_tex.h"
 #include "../tex/nvn_deswizzle.h"
@@ -126,6 +127,118 @@ int main(void) {
         id<MTLBuffer> pdst = [dev newBufferWithLength:perf_size options:MTLResourceStorageModeShared];
         c0 = now_ns(); id<MTLCommandBuffer> pcb = [queue commandBuffer]; id<MTLComputeCommandEncoder> pe = [pcb computeCommandEncoder]; perf_cursor = 0; for (unsigned l = 0; l < perf.d.levels; l++) { uint32_t pr, py, pz, pb; uint64_t pbase; unsigned pth, ptd; nvn_deswizzle_geom(&perf.d, l, 0, &pr, &py, &pz, &pbase, &pth, &ptd, &pb); nvn_deswz_gpu_encode(pe, psrc, 0, &perf.d, l, 0, pdst, perf_cursor, pr); perf_cursor += (size_t)pr * py; } [pe endEncoding]; uint64_t encode_ns = now_ns() - c0; [pcb commit]; [pcb waitUntilCompleted]; uint64_t gpu_ns = now_ns() - c0;
         printf("performance reference: 2048x2048 RGBA8 with mips (about 22 MB), CPU nvn_deswizzle %.3f ms; GPU encode %.3f ms + waitUntilCompleted, total %.3f ms\n", cpu_ns / 1e6, encode_ns / 1e6, gpu_ns / 1e6); free(ps); free(pd);
+
+        // Metal 4 multi-layer batching (nvn_deswz_gpu_encode_layers_m4): 2D array & cubemap in one dispatch per mip (both GOB orders, contiguous + sparse page table)
+        id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+        id<MTL4CommandAllocator> alloc4 = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+        atd.maxBufferBindCount = 8;
+        NSError *err4 = nil;
+        id<MTL4ArgumentTable> tbl4 = [dev newArgumentTableWithDescriptor:atd error:&err4];
+        id<MTLSharedEvent> ev4 = [dev newSharedEvent];
+        id<MTLBuffer> params4 = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+        MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+        rsd.initialCapacity = 16;
+        id<MTLResidencySet> rset4 = [dev newResidencySetWithDescriptor:rsd error:&err4];
+        if (!q4 || !alloc4 || !cb4 || !tbl4 || !ev4 || !params4 || !rset4) { printf("BAD: Metal 4 setup failed\n"); return 1; }
+        [rset4 addAllocation:params4];
+        [rset4 commit];
+        [q4 addResidencySet:rset4];
+        uint64_t ev4_val = 0;
+
+        test_case m4_layers[] = {
+            {"M4 2D array 5 RGBA8", {4, NVN_FORMAT_RGBA8, 0, 0, 17, 9, 5, 2, 0}},
+            {"M4 cube BC7", {8, NVN_FORMAT_BPTC_UNORM, 0, 0, 30, 18, 1, 3, 0}},
+            {"M4 2D array R8 odd pitch", {4, NVN_FORMAT_R8, 0, 0, 19, 11, 4, 2, 0}},
+        };
+        for (int order = 0; order < 2; order++) {
+            for (int sparse = 0; sparse < 2; sparse++) {
+                if (sparse && !nvn_deswz_gpu_sparse_supported()) continue;
+                for (unsigned ci = 0; ci < sizeof(m4_layers) / sizeof(*m4_layers); ci++) {
+                    test_case tc = m4_layers[ci]; tc.d.gob_order = (uint16_t)order;
+                    nvn_texlayout lyt; nvn_tex_layout(&tc.d, &lyt);
+                    unsigned levels = tc.d.levels ? tc.d.levels : 1;
+                    unsigned char *src_raw = calloc(1, lyt.size + 4096);
+                    size_t total_dst = 0;
+                    for (unsigned l = 0; l < levels; l++) {
+                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
+                        nvn_deswizzle_geom(&tc.d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
+                        size_t pitch = (rb + 3u) & ~3ull;
+                        size_t img = (size_t)rows * pitch;
+                        total_dst += img * lyt.layers;
+                    }
+                    unsigned char *exp_buf = calloc(1, total_dst + 64);
+                    size_t cur = 0;
+                    for (unsigned l = 0; l < levels; l++) {
+                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
+                        nvn_deswizzle_geom(&tc.d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
+                        size_t pitch = (rb + 3u) & ~3ull;
+                        size_t img = (size_t)rows * pitch;
+                        for (unsigned layer = 0; layer < lyt.layers; layer++) {
+                            fill_bytes(exp_buf + cur + layer * img, img, 101u + l * 31u + layer * 13u + (unsigned)order * 7u);
+                            if (nvn_swizzle(&tc.d, l, layer, exp_buf + cur + layer * img, pitch, src_raw)) { fail = 1; }
+                        }
+                        cur += img * lyt.layers;
+                    }
+                    id<MTLBuffer> sbuf = nil, shuf = nil;
+                    size_t npages = (lyt.size + 4095u) >> 12;
+                    if (sparse) {
+                        shuf = [dev newBufferWithLength:npages * 4096 options:MTLResourceStorageModeShared];
+                        sbuf = [dev newBufferWithLength:npages * sizeof(uint64_t) options:MTLResourceStorageModeShared];
+                        uint64_t *pt = (uint64_t *)sbuf.contents;
+                        for (size_t p = 0; p < npages; p++) {
+                            size_t dst_p = npages - 1 - p;
+                            memcpy((unsigned char *)shuf.contents + dst_p * 4096, src_raw + p * 4096, 4096);
+                            pt[p] = shuf.gpuAddress + dst_p * 4096;
+                        }
+                    } else {
+                        sbuf = [dev newBufferWithBytes:src_raw length:lyt.size + 64 options:MTLResourceStorageModeShared];
+                    }
+                    id<MTLBuffer> dbuf = [dev newBufferWithLength:total_dst + 64 options:MTLResourceStorageModeShared];
+                    memset(dbuf.contents, 0xCC, dbuf.length);
+                    [rset4 addAllocation:sbuf];
+                    [rset4 addAllocation:dbuf];
+                    if (shuf) [rset4 addAllocation:shuf];
+                    [rset4 commit];
+
+                    [alloc4 reset];
+                    [cb4 beginCommandBufferWithAllocator:alloc4];
+                    id<MTL4ComputeCommandEncoder> ce4 = [cb4 computeCommandEncoder];
+                    size_t poff = 0; cur = 0;
+                    for (unsigned l = 0; l < levels; l++) {
+                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
+                        nvn_deswizzle_geom(&tc.d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
+                        size_t pitch = (rb + 3u) & ~3ull;
+                        size_t img = (size_t)rows * pitch;
+                        int rc = nvn_deswz_gpu_encode_layers_m4(ce4, tbl4, params4, poff, sbuf, 0, 0, sparse, &tc.d, l, 0, lyt.layers, dbuf, cur, pitch, img);
+                        if (rc) { printf("BAD: %s ord=%d sp=%d L%u rc=%d\n", tc.name, order, sparse, l, rc); fail = 1; }
+                        poff += 128; cur += img * lyt.layers;
+                    }
+                    [ce4 endEncoding];
+                    [cb4 endCommandBuffer];
+                    [q4 commit:&cb4 count:1];
+                    [q4 signalEvent:ev4 value:++ev4_val];
+                    while (ev4.signaledValue < ev4_val) { usleep(100); }
+
+                    cur = 0; int ok = 1;
+                    for (unsigned l = 0; l < levels; l++) {
+                        uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
+                        nvn_deswizzle_geom(&tc.d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
+                        size_t pitch = (rb + 3u) & ~3ull;
+                        size_t img = (size_t)rows * pitch;
+                        for (unsigned layer = 0; layer < lyt.layers; layer++)
+                            for (unsigned y = 0; y < rows; y++)
+                                ok &= !memcmp((unsigned char *)dbuf.contents + cur + layer * img + (size_t)y * pitch,
+                                              exp_buf + cur + layer * img + (size_t)y * pitch, rb);
+                        cur += img * lyt.layers;
+                    }
+                    printf("%s ord=%d sparse=%d: %s\n", tc.name, order, sparse, ok ? "OK" : "BAD");
+                    fail |= !ok; n++;
+                    free(src_raw); free(exp_buf);
+                }
+            }
+        }
         printf("== all %u cases pass / negative control flagged ==\n", n);
         return fail != 0;
     }

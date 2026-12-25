@@ -573,7 +573,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     {
                         continue;
                     }
-                    if (op.Inst == Instruction.Load && op.StorageKind == StorageKind.GlobalMemory && op.GlobalVectorCount > 1)
+                    if (op.Inst is Instruction.Load or Instruction.Store && op.StorageKind == StorageKind.GlobalMemory && op.GlobalVectorCount > 1)
                     {
                         if (op.GlobalVectorWord == 0)
                         {

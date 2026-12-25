@@ -782,6 +782,102 @@ static void sdk3_cpu_output_capacity(void) {
     b.capacity = sizeof dst;
     assert(!h_movie_GetOut(self, 0, &b) && !memcmp(dst, src, sizeof src) && last_range_size == (int)sizeof src);
 }
+// CPU-mode video exposes NintendoSDK_movie's 2-buffer output port (indices 0..1) while keeping 16 internal decoded slots for lookahead.
+static void cpu_video_output_port(void) {
+    static mdec_t d;
+    d = (mdec_t){
+        .type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .mode = MD_MODE_CPU,
+        .nout = MD_NOUT_VIDEO, .nout_cli = MD_NOUT_VIDEO_CPU,
+        .started = 1, .fmt_sent = 1, .w = 16, .h = 16, .ninfree = MD_NIN_AVC,
+    };
+    pthread_mutex_init(&d.mu, NULL); pthread_mutex_init(&d.dmu, NULL);
+    pthread_mutex_init(&d.wmu, NULL); pthread_cond_init(&d.wcv, NULL);
+    assert(!pthread_create(&d.wk, NULL, md_worker, &d));
+    d.avc = synthetic_avc(); d.avc->depth = 0;
+    uint8_t inbufs[MD_NIN_AVC][16];
+    for (int i = 0; i < MD_NIN_AVC; i++) { d.in[i] = inbufs[i]; d.infree[i] = i; }
+    movie_test_event output = {0}, fence = {0};
+    d.ev[1] = &output;
+    mdec_t marker = {.started = 1}; marker.ev[3] = &fence; pthread_mutex_init(&marker.mu, NULL);
+    G.signal = movie_test_signal; G.data = native_data; G.cap = native_capacity; G.set_range = save_range;
+    assert(!g_ndfq); g_dfthr = 1;
+
+    void *self[2] = {NULL, &d};
+    uint8_t dst[16 * 16 * 3 / 2]; native_buffer buf = {dst, sizeof dst};
+    int idx, left; int64_t pts; uint32_t flags;
+
+    // Decode 6 pictures + EOS (with pts 0, as Mega Mix sends) before starting the signaller:
+    // all 7 queue internally, every input returns, notifications coalesce, and the empty EOS keeps the last picture's timestamp (5000).
+    for (int f = 0; f < 6; f++) {
+        assert(!h_movie_AcqIn(self, &idx, &left));
+        const uint8_t au[] = {0, 0, 0, 1, 0x65, (uint8_t)(20 + f)};
+        memcpy(d.in[idx], au, sizeof au);
+        assert(!h_movie_SendIn(self, idx, 0, (int)sizeof au, f * 1000, 0));
+    }
+    assert(!h_movie_AcqIn(self, &idx, &left));
+    assert(!h_movie_SendIn(self, idx, 0, 0, 0, 4));
+    assert(d.noutq == 7 && d.ninfree == MD_NIN_AVC);
+
+    pthread_t signaller; assert(!pthread_create(&signaller, NULL, movie_test_signaller, NULL));
+
+    // Client holds both CPU output indices (0 and 1): *left clamps to the remaining free port count, 3rd acquire fails, no spurious output event fires.
+    movie_test_wait(&output);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 0 && pts == 0 && !flags && left == 1);
+    movie_test_wait(&output);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 1 && pts == 1000 && !flags && left == 0);
+    assert(h_movie_AcqOut(self, &idx, &pts, &flags, &left) == MD_NO_OUTPUT && idx == -1 && !left);
+    md_defer_at(&marker, 3, now_ns()); movie_test_wait(&fence);
+    assert(output.count == 2 && !output.signalled);
+
+    // Out-of-range client indices are rejected; held indices copy their bound internal pictures.
+    assert(h_movie_GetOut(self, 2, &buf) == 0x100b && h_movie_RelOut(self, 2) == 0x100b);
+    assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 20);
+    assert(!h_movie_GetOut(self, 1, &buf) && dst[0] == 21);
+
+    // Releasing index 0 immediately re-arms output_ready, reuses index 0 for picture 2, and leaves index 1 intact.
+    assert(!h_movie_RelOut(self, 0));
+    assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 16);   // released index has no picture (black frame)
+    movie_test_wait(&output);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 0 && pts == 2000 && !flags && left == 0);
+    assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 22);
+    assert(!h_movie_GetOut(self, 1, &buf) && dst[0] == 21);
+
+    // Drain remaining pictures and EOS alternating releases on indices 0 and 1.
+    int held[2] = {0, 1}, next_rel = 1;
+    for (int f = 3; f <= 6; f++) {
+        int r = held[next_rel]; next_rel ^= 1;
+        assert(!h_movie_RelOut(self, r));
+        movie_test_wait(&output);
+        int64_t want_pts = f < 6 ? f * 1000 : 5000;
+        assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == r && pts == want_pts && left == 0);
+        if (f < 6) { assert(!flags && !h_movie_GetOut(self, idx, &buf) && dst[0] == 20 + f); }
+        else { assert(flags == 4 && !h_movie_GetOut(self, idx, &buf) && dst[0] == 16); }
+    }
+    assert(!h_movie_RelOut(self, 0) && !h_movie_RelOut(self, 1));
+    assert(h_movie_AcqOut(self, &idx, &pts, &flags, &left) == MD_NO_OUTPUT && !d.ncli && !d.noutq);
+
+    // Flush unbinds held indices while preserving the last picture for a post-Flush GetOutputBuffer; Stop clears it.
+    assert(!h_movie_Flush(self));
+    assert(!h_movie_AcqIn(self, &idx, &left));
+    const uint8_t au_flush[] = {0, 0, 0, 1, 0x65, 42};
+    memcpy(d.in[idx], au_flush, sizeof au_flush);
+    assert(!h_movie_SendIn(self, idx, 0, (int)sizeof au_flush, 9000, 0));
+    movie_test_wait(&output);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 0 && pts == 9000);
+    assert(!h_movie_Flush(self) && !d.ncli && !d.cli_slot[0]);
+    assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 42);
+    synthetic_free(d.avc); d.avc = NULL;
+    assert(!h_movie_Stop(self) && !d.cli_last[0]);
+    assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 16);
+
+    assert(!pthread_cancel(signaller) && !pthread_join(signaller, NULL));
+    md_defer_drop(&d); md_defer_drop(&marker); G.signal = NULL; pthread_mutex_destroy(&marker.mu);
+    md_job(&d, MDJ_QUIT); pthread_join(d.wk, NULL);
+    for (int i = 0; i < MD_NOUT; i++) free(d.out[i].frm);
+    pthread_mutex_destroy(&d.mu); pthread_mutex_destroy(&d.dmu);
+    pthread_mutex_destroy(&d.wmu); pthread_cond_destroy(&d.wcv);
+    puts("CPU video output port: 2 client-visible indices over 16 internal slots, clamped left, release wake, and Flush/Stop cleanup");
+}
 static void save_color_key(void *md, const char *key, int value) {
     if (!strcmp(key, "nv12-colorspace")) *(int *)md = value;
 }
@@ -887,6 +983,7 @@ int main(void) {
     puts("native texture buffers: zero and eight capacity accepted; null and invalid objects rejected");
     sdk3_cpu_output_capacity();
     puts("SDK 3 CPU video output buffers: undersized capacity accepted when data is valid; null and SDK 4+ undersized buffers rejected");
+    cpu_video_output_port();
     tex_slots();
     puts("native texture: a rendered slot waits for the client's release, or for its next GetOutputBuffer while it has never released one");
     writer w;

@@ -779,6 +779,17 @@ static void test_pso_keyed(uint8_t *pool) {
     state_op(OP_BIND_STATE, &st_ms);
     k_draw(&tri, pr, "alpha to coverage off", 1, ps0, NULL);
 
+    // The bounded storage slots whose length tests a pipeline keeps (NvShader.sb_live, the upper byte of pso_flags): one more slot is another pipeline, and nothing else changed
+    fs->rf.sblen_fits = 1;
+    atomic_store(&fs->sb_live, 1u);
+    void *ps_sb1 = k_draw(&tri, pr, "one storage slot keeps its length tests", 0, NULL, NULL);
+    atomic_store(&fs->sb_live, 3u);
+    k_draw(&tri, pr, "a second storage slot keeps its length tests", 0, NULL, NULL);
+    atomic_store(&fs->sb_live, 1u);   // the host never clears a slot: here only to find the kept pipelines again
+    k_draw(&tri, pr, "one slot again", 1, ps_sb1, NULL);
+    atomic_store(&fs->sb_live, 0u); fs->rf.sblen_fits = 0;
+    k_draw(&tri, pr, "no bounded storage again", 1, ps0, NULL);
+
     // The vertex layout, as far as the program's vertex shader reads it (pso_keyed_vl). This one reads no attribute: whatever is bound, it finds its pipeline
     p_bind_vattr va0 = {.n = 0}, va1 = {.n = 1}, va2 = {.n = 2}, va1o = {.n = 1};
     va_st a0 = {.fmt = NVN_FORMAT_RGB32F, .offset = 0, .stream = 0}, a1 = {.fmt = NVN_FORMAT_RG32F, .offset = 0, .stream = 1}, a0o = {.fmt = NVN_FORMAT_RGB32F, .offset = 4, .stream = 0};

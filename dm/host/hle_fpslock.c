@@ -248,6 +248,35 @@ static void fb_find_inline_reg(const module_t *m, uint64_t size) {
         LOG("main: Frostbite frame regulator at [main+%#llx]+0x8 (set at main+%#llx)", (unsigned long long)found, (unsigned long long)site);
     }
 }
+// Some Frostbite builds register SimulationTimeSettings by calling an out-of-line TypeInfo constructor: adrp/add x1 = record, x0 = type info (either
+// directly by adrp/add or copied by mov x0, xT from an earlier adrp/add), then bl. Verify the initialized type info's first word points to the record.
+static void fb_find_ctor_ti(const module_t *m, uint64_t size, uint64_t rec) {
+    const uint32_t *t = (const uint32_t *)m->base;
+    uint64_t nw = m->text_end / 4, base = (uint64_t)(uintptr_t)m->base, found = 0;
+    for (uint64_t i = 0; i + 3 < nw; i++) {
+        if (fb_pair(t, i, 1) != (int64_t)rec) continue;
+        uint64_t j = i + 2;
+        while (j < nw && j < i + 8 && (t[j] & 0xfc000000u) != 0x94000000u) j++;   // bl
+        if (j >= nw || j >= i + 8) continue;
+        uint64_t lo = i >= 6 ? i - 6 : 0;
+        int64_t ti = -1;
+        for (uint64_t k = j; k-- > lo; ) {
+            if (k + 1 < j && (ti = fb_pair(t, k, 0)) >= 0) break;
+            if ((t[k] & 0xffe0ffffu) == 0xaa0003e0u) {   // mov x0, xT
+                int xt = (int)((t[k] >> 16) & 31);
+                if (xt != 31) {
+                    for (uint64_t p = k; p-- > lo; )
+                        if (p + 1 < k && (ti = fb_pair(t, p, xt)) >= 0) break;
+                }
+                break;
+            }
+        }
+        if (!fb_data_slot(m, ti, size) || *(const uint64_t *)(m->base + ti) != base + rec) continue;
+        if (found && found != (uint64_t)ti) return;
+        found = (uint64_t)ti;
+    }
+    if (found) fb.ti = found;
+}
 static void fb_find(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || m->native_fps_blocked || !m->text_end || !m->ro_off || m->ro_off >= m->size) return;
@@ -263,6 +292,7 @@ static void fb_find(void) {
         int xt = (int)((st >> 5) & 31);
         for (uint64_t k = i >= 6 ? i - 6 : 0; k < i; k++) { int64_t ti = fb_pair(t, k, xt); if (ti > 0) fb.ti = (uint64_t)ti; }
     }
+    if (!fb.ti) fb_find_ctor_ti(m, size, rec);
     for (uint64_t i = 8; fb.ti && i + 12 < nw && fb.ncache < 8; i++) {   // the readers: adrp / add x1 = type info, adrp / add x2 = cache word, near each other before a bl
         if (fb_pair(t, i, 1) != (int64_t)fb.ti) continue;
         for (uint64_t k = i - 8; k < i + 10; k++) {

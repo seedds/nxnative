@@ -41,6 +41,7 @@ static inline void pso_key_norm(pso_key *k, int merged) {
 static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, int merged, const pso_fz_desc *fz, pso_skey *out) {
     memset(out, 0, sizeof *out);
     memcpy(&out->k, k, sizeof out->k);
+    if (out->k.sb_checked > 1) out->k.sb_checked = (k->sb_checked == 255) ? 1 : 0;   // partial runtime per-binding masks depend on live bindings; serialize canonical 0/1
     out->k.vs = out->k.fs = out->k.fsfn = NULL;
     if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)vs->stage; }
     if (fs && !k->bias_clamp) { memcpy(out->fs, fs->key, sizeof out->fs); out->fs_stage = (uint8_t)fs->stage; }

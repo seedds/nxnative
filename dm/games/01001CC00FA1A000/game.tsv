@@ -1,0 +1,36 @@
+# Hatsune Miku: Project DIVA Mega Mix 1.0.6 (v393216), Sega Project DIVA engine, Nintendo SDK 8.3.2, NVN.
+
+# ---- Identity ----
+title_id	01001CC00FA1A000
+program_id	01001CC00FA1A000
+
+# ---- App ----
+name	Hatsune Miku: Project DIVA Mega Mix
+ipa	HatsuneMikuProjectDivaMegaMix.ipa
+app_category	public.app-category.games
+# Arcade Mode uses the D-pad, face buttons, and L/R shoulder buttons for notes and slides.
+pad_layout	full
+
+# ---- Versions ----
+build	v393216	1.0.6	main=179265bd41f7781dac979e7770201124	subsdk0=26da039bf496ec900d20b7a05f0ee7f9	subsdk1=721b196b95fde7248f270bdbcad7ac53	sdk=0444aea83c4abc8f12a7ac7ba5c0dd3a
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 is GLSLC, subsdk1 is NintendoSDK_movie. subsdk2 is a byte-identical copy of sdk and is not loaded.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	rom_switch/rom/skin_param/sp_skp.farc
+zip_store	.bntx:.farc:.mp4:.ogg:.sbo:.metallib
+
+# ---- Memory ----
+# main never sets a heap (its memory lives in its 2.97 GiB .bss): a 256 MB heap region.
+mem_reserve	0x40000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/rom_ps4/=romps4 /rom_switch/=romswitch /rom/=rom /rom_ps4_dlc/=romps4dlc /shader/=shader /rom_switch_en/=romswitchen /rom_ps4_patch/=romps4patch /rom_switch_dlc/=romswitchdlc
+shader_note	Hatsune Miku: Project DIVA Mega Mix shaders

@@ -14,6 +14,8 @@ sys.path.insert(0, str(REPO / 'dm/tools'))
 import docs_games   # noqa: E402
 import docs_symptoms   # noqa: E402
 import docs_patches   # noqa: E402
+sys.path.insert(0, str(REPO / 'dm/games'))
+import profile_guess   # noqa: E402
 
 SKIP = ('third_party', 'node_modules')
 AGENTS_WORDS, GUIDE_WORDS = 2500, 6000
@@ -80,6 +82,16 @@ class GameNotes(unittest.TestCase):
             self.assertIn((g, g), rows, f'dm/games/{g} has no row in the games table of dm/games/README.md')
         for g, _ in rows:
             self.assertIn(g, profiles, f'the games table lists {g}, which has no profile')
+
+    def test_survey_knows_the_unity_versions_read(self):   # the survey tells a Unity game's reader whether its version was read before (profile_guess.py UNITY_READ)
+        def versions(text): return {('6000' if a == '6' else a) + '.' + b for a, b in re.findall(r'\bUnity (\d+)\.(\d+)', text)}   # Unity 6.3 is 6000.3
+        table = versions('\n'.join(re.findall(r'^\| \[.*', (REPO / 'dm/games/README.md').read_text(), re.M)))
+        read = profile_guess.UNITY_READ
+        self.assertLessEqual({'2018.4', '2022.3', '6000.3'}, table)   # the table still names versions this way
+        self.assertEqual(sorted(table - set(read)), [], 'the games table has games on Unity versions that UNITY_READ (dm/games/profile_guess.py) lacks: add them')
+        others = set(read) - table
+        self.assertEqual(sorted(others - versions((REPO / 'docs/reference/shaders.md').read_text())), [], 'UNITY_READ (dm/games/profile_guess.py) lists Unity versions no registered game has and docs/reference/shaders.md does not record')
+        self.assertEqual(list(read), sorted(set(read), key=lambda v: tuple(map(int, v.split('.')))))
 
     def test_frame_rate_column_is_current(self):
         text = docs_games.OUT.read_text()

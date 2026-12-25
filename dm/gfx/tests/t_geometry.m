@@ -596,7 +596,7 @@ static void replay_local(int mode) {
     mtl_sub_begin();mtl_exec(commands);
     if(mode==0||mode==6){int use_small=mode==0;EXPECT("production draw selects bounded fused path",use_small,g_geo_pack_small-small_before);EXPECT("production large draw retains multi-stage path",!use_small,g_geo_pack_large-large_before);}
     if(mode>=11)EXPECT("only bounded masked geometry omits color",mode>=16?2:mode==11||mode==12?1:0,g_geo_color_omits-omits);
-    if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { EXPECT("geometry run batches consecutive draws",2,g_geo_nrun); EXPECT("geometry run shares depth pass before cover pass",3,g_stat_pass-passes); } }
+    if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { EXPECT("geometry run batches consecutive draws",2,g_geo_nrun); EXPECT("geometry run shares depth pass, which takes the clears, before cover pass",2,g_stat_pass-passes); } }   // the waiting clears stay queued across the run's dispatches (DM_NVN_LAZY_CLEAR)
     if((mode>=1&&mode<=3)||mode>=9) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); EXPECT("static index reads avoid GPU drain",policy&&!strcmp(policy,"always")?(mode>=16?2:1):0,g_mdi_waits-waits); }
     if(mode==7) EXPECT("GPU-copied indices retain drain",1,g_mdi_waits-waits);
     id<MTLBuffer> b=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];res_add(b);

@@ -220,7 +220,7 @@ int main(void) { @autoreleasepool {
             {.kind = NVN_RB_IMGQ, .reg = 1, .aid = 1},
             {.kind = NVN_RB_SBUFQ, .reg = 1, .aid = 1},
             {.kind = NVN_RB_UBOP, .reg = 1, .aid = 1},
-            {.kind = NVN_RB_SBUFU, .rw = 1, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_SBUFU, .rw = 1, .reg = 16, .aid = 1},
             {.kind = NVN_RB_IMGU, .rw = 1, .reg = 1, .aid = 1},
             {.kind = NVN_RB_IMGU, .atom = 1, .reg = 1, .aid = 1},
             {.kind = NVN_RB_TEXU, .reg = 16, .aid = 1},
@@ -231,6 +231,16 @@ int main(void) { @autoreleasepool {
             s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
             s->rf.b[1] = no_binds[k];
             CHECK(args_cbuf_only(s) == 0, "disallowed bindless/UBO kind stays excluded from patching");
+        }
+        {   // Up to 4 writable SBUFU bindings stay patchable (with ab_hu_mask tracking their UBO slot and sbw_note replay); 5+ stay excluded.
+            NvShader *s4 = [NvShader new]; s4->rf.nb = 5;
+            s4->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            for (int k = 0; k < 4; k++) s4->rf.b[1 + k] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 2, .off = 8 * k, .aid = 1 + k};
+            CHECK(args_cbuf_only(s4) == 1 && s4->ab_hu_mask == (1u << 2), "up to 4 writable SBUFU bindings allow CBUF patching");
+            NvShader *s5 = [NvShader new]; s5->rf.nb = 6;
+            s5->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            for (int k = 0; k < 5; k++) s5->rf.b[1 + k] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 2, .off = 8 * k, .aid = 1 + k};
+            CHECK(args_cbuf_only(s5) == 0, "more than 4 writable SBUFU bindings stay excluded from patching");
         }
 
         mtl_sub_begin(); state_reset();

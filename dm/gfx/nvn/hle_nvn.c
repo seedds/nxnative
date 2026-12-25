@@ -4491,7 +4491,8 @@ static struct vpool *vpool_find_locked(uint64_t a) {   // caller holds g_vp_mu: 
     int i = vpool_first_ending_after(a);
     return (i < g_nvp && a >= (uint64_t)(uintptr_t)g_vp[i]->base) ? g_vp[i] : NULL;
 }
-static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
+_Atomic uint64_t g_nvn_vp_gen;   // bumped per mapping request (also read inline from nvn_mtl.m)
+#define g_vp_gen g_nvn_vp_gen
 // Physical pages that have backed a sparse mapping. Retain them across unmaps,
 // since submitted work can still use the old Metal buffer. Grow dynamically so
 // titles with hundreds of sparse mapping runs do not fall back to the

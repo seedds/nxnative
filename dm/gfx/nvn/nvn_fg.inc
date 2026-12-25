@@ -131,8 +131,8 @@ static int fg_scale(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> src, id<MTLT
 }
 
 // ---------- Host-side Catmull-Rom + detail-transfer frame synthesizer (fgwarp.metal) ----------
-typedef struct { int32_t R, coarse, patch, sub; float lambda, zbias; int32_t gx, gy; } fgw_params;
-enum { FGW_LUMA0, FGW_DOWN2, FGW_SEARCH, FGW_MEDIAN, FGW_CONF, FGW_PIN, FGW_PICK, FGW_INTERP };
+typedef struct { int32_t R, coarse, patch, sub; float lambda, zbias; int32_t gx, gy; float mw, mh, sx, sy; } fgw_params;
+enum { FGW_LUMA0, FGW_DOWN2, FGW_SEARCH, FGW_MEDIAN, FGW_CONF, FGW_PIN, FGW_PICK, FGW_INTERP, FGW_PICK_MOTION };
 static id<MTLComputePipelineState> g_fgw_ps[8]; static id<MTL4ArgumentTable> g_fgw_args; static int g_fgw_ok = -1;
 static NSUInteger g_fgw_key[3], g_fgw_lw[FGW_LEVELS], g_fgw_lh[FGW_LEVELS];
 static id<MTLTexture> g_fgw_mv[FGW_LEVELS], g_fgw_mvt, g_fgw_mvf, g_fgw_conf, g_fgw_mvp, g_fgw_msel;
@@ -218,6 +218,20 @@ static id<MTLTexture> fgw_tex(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
     return [g_dev newTextureWithDescriptor:d];
 }
 
+// Only compile the extra candidate for games with usable vectors. Failure
+// leaves the original pick pipeline available.
+static id<MTLComputePipelineState> fgw_motion_pipeline(void) {
+    static id<MTLComputePipelineState> ps;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *err = nil;
+        id<MTLFunction> f = [host_lib("fgwarp", &err) newFunctionWithName:@"fgw_pick_motion"];
+        if (f) ps = [g_dev newComputePipelineStateWithFunction:f error:&err];
+        if (!ps) MLOG("[RED] frame generation: no game motion pipeline (%s), using image motion", err.description.UTF8String);
+    });
+    return ps;
+}
+
 static int fgw_for(id<MTLTexture> col) {
     if (!fgw_init()) return 0;
     if (!fg_write_fmt(col.pixelFormat)) {
@@ -260,7 +274,7 @@ static int fgw_for(id<MTLTexture> col) {
 }
 
 static void fgw_disp(id<MTL4ComputeCommandEncoder> ce, int ps, id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2, id<MTLTexture> t3, int slot, int pi, NSUInteger w, NSUInteger h) {
-    [ce setComputePipelineState:g_fgw_ps[ps]];
+    [ce setComputePipelineState:ps == FGW_PICK_MOTION ? fgw_motion_pipeline() : g_fgw_ps[ps]];
     id<MTLTexture> t[4] = {t0, t1, t2, t3};
     for (int i = 0; i < 4; i++) if (t[i]) [g_fgw_args setTexture:t[i].gpuResourceID atIndex:(NSUInteger)i];
     if (pi >= 0) [g_fgw_args setAddress:g_fgw_params[slot].gpuAddress + sizeof(fgw_params) * (NSUInteger)pi atIndex:0];
@@ -320,6 +334,13 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
         pp[l] = (fgw_params){.R = l == top ? r_top : 1, .coarse = l != top, .patch = 1, .sub = l == 0, .lambda = 0.02f, .zbias = l == top ? 0.025f : 0.005f, .gx = 0, .gy = 0};
     }
     pp[6] = (fgw_params){.R = 0, .coarse = 0, .patch = 0, .sub = 30, .lambda = 0.6f, .zbias = 1.2f, .gx = 0, .gy = 0};
+    int game_motion = g_snap[k].motion_valid && g_snap[pk].motion_valid && !g_fg_motion.reset &&
+                      g_snap[pk].motion_frame + 1 == g_snap[k].motion_frame && g_snap[pk].motion_net == g_snap[k].motion_net &&
+                      fgw_motion_pipeline() != nil;
+    if (game_motion) {
+        pp[6].mw = g_fg_motion.w; pp[6].mh = g_fg_motion.h;
+        pp[6].sx = g_fg_motion.sx; pp[6].sy = g_fg_motion.sy;
+    }
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit | MTLStageDispatch visibilityOptions:resource_vis()];
     if (!timed && g_fg_heap) { [ce copyFromBuffer:g_fg_tsbuf sourceOffset:0 toBuffer:g_fg_tsbuf destinationOffset:4 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k]; }
@@ -333,7 +354,8 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
     fgw_disp(ce, FGW_PIN, g_fgw_mvf, g_fgw_conf, g_fgw_mvp, nil, k, -1, g_fgw_lw[0], g_fgw_lh[0]);
     id<MTLTexture> prev2 = prev;
     for (int i = 0; i < g_snap_n; i++) if (i != k && i != pk && g_snap[i].seq + 2 == g_snap[k].seq && g_snap[i].tex.width == col.width && g_snap[i].tex.height == col.height && g_snap[i].tex.pixelFormat == col.pixelFormat) prev2 = g_snap[i].tex;
-    fgw_disp(ce, FGW_PICK, prev, col, g_fgw_mvp, g_fgw_msel, k, 6, g_fgw_msel.width, g_fgw_msel.height);
+    if (game_motion) [g_fgw_args setTexture:g_fg_motion.map.gpuResourceID atIndex:4];
+    fgw_disp(ce, game_motion ? FGW_PICK_MOTION : FGW_PICK, prev, col, g_fgw_mvp, g_fgw_msel, k, 6, g_fgw_msel.width, g_fgw_msel.height);
     [g_fgw_args setTexture:prev2.gpuResourceID atIndex:4];
     fgw_disp(ce, FGW_INTERP, prev, col, g_fgw_msel, gen, k, -1, col.width, col.height);
     if (g_fg_heap) {

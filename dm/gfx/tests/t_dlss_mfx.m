@@ -134,7 +134,27 @@ static float *moved_with_motion(int net, int mv_out, unsigned cw, unsigned ch, f
     const unsigned split = mv_out ? OW / 2 : cw / 2;
     for (unsigned y = 0; y < mh; y++) for (unsigned x = 0; x < mw; x++) mv[2 * ((size_t)y * mw + x)] = x < split ? len_left : len_right;
     upload(tex_mtl(&m), mv, 4); free(mv);
+    mtl_set_frame((uint64_t)net);
     c.tex[DLSS_COLOR] = &c1; mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull);
+    if (fg_on() && getenv("DM_FRAMEGEN_MOTION") && atoi(getenv("DM_FRAMEGEN_MOTION"))) {
+        int native = 0;
+        if (@available(macOS 27.0, iOS 27.0, *)) native = mv_out && !g_dlss_no_native_out_mv;
+        CHECK(g_fg_motion.valid && !g_fg_motion.reset && g_fg_motion.net == c.net &&
+              g_fg_motion.w == (native ? OW : cw) && g_fg_motion.h == (native ? OH : ch),
+              "frame generation captures the active motion grid, including dynamic inputs");
+        if (!g_fg_motion.valid) return readback(tex_mtl(&o));
+        // Overwrite the guest map before reading the private copy. A borrowed
+        // texture would now return zero in the moving half.
+        fill(tex_mtl(&m), MTLClearColorMake(0, 0, 0, 0), 0);
+        id<MTLBuffer> sample = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:g_fg_motion.map sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(16, 16, 0) sourceSize:MTLSizeMake(1, 1, 1)
+                     toBuffer:sample destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+        [blit endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        float expected = len_left / (float)(mv_out ? OW : cw);
+        CHECK(!cb.error && fabsf(*(const __fp16 *)sample.contents * g_fg_motion.sx - expected) < 0.00001f,
+              "motion survives guest reuse and converts map pixels to UV");
+    }
     return readback(tex_mtl(&o));
 }
 int main(void) { @autoreleasepool {
@@ -154,6 +174,7 @@ int main(void) { @autoreleasepool {
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the submission completes");
         c.reset = c2.reset = 0;
     }
+    CHECK(!g_fg_motion.valid, "multiple evaluations in one frame give no motion hint");
     CHECK(g_dlss[0].sc != nil, "MetalFX made a temporal scaler for these formats");
     CHECK(g_dlss[0].mask && g_dlss[0].sc.reactiveMaskTextureFormat == MTLPixelFormatR8Unorm, "the scaler takes the DLSS bias mask as its reactive mask, in the mask's format");
     CHECK(g_dlss[0].sc.reactiveMaskTexture == tex_mtl(&bias), "the evaluation hands the bias mask's texture to the scaler");

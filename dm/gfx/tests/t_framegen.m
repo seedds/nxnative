@@ -161,14 +161,14 @@ static void sb_pixel(float ox, int x, int y, uint8_t *px) {
     px[0] = (uint8_t)fminf(255, r * 255 + 0.5f); px[1] = (uint8_t)fminf(255, g * 255 + 0.5f); px[2] = (uint8_t)fminf(255, b * 255 + 0.5f); px[3] = 255;
 }
 static uint8_t *sb_image(float ox) { uint8_t *p = malloc((size_t)g_sw * g_sh * 4); for (int y = 0; y < g_sh; y++) for (int x = 0; x < g_sw; x++) sb_pixel(ox, x, y, p + 4 * ((size_t)y * g_sw + x)); return p; }
-static tex_t sb_tex(float ox, int i) {
-    uint8_t *p = sb_image(ox);
+static tex_t sb_upload(uint8_t *p, int i) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)g_sw height:(NSUInteger)g_sh mipmapped:NO];
     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead; id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
     [mt replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)g_sw, (NSUInteger)g_sh) mipmapLevel:0 withBytes:p bytesPerRow:(NSUInteger)g_sw * 4]; free(p);
     tex_t t = {.magic=MAGIC('T','E','X',0), .serial=95001+(uint64_t)i}; t.d.width = (uint32_t)g_sw; t.d.height = (uint32_t)g_sh; t.d.depth = t.d.levels = t.d.samples = 1;
     t.d.target = NVN_TEXTURE_TARGET_2D; t.d.format = NVN_FORMAT_RGBA8; serial_put(t.serial, mt); res_add(mt); res_commit(); return t;
 }
+static tex_t sb_tex(float ox, int i) { return sb_upload(sb_image(ox), i); }
 static uint8_t *sb_read(id<MTLTexture> t) {
     size_t nb = (size_t)g_sw * g_sh * 4;
     id<MTLBuffer> out = readback_buffer(nb);
@@ -263,7 +263,108 @@ static int bench_case(void) {
     mtl_drain(); return 0;
 }
 
+// A 32-pixel grating moves right 40 pixels. Its quarter-size luma aliases to an
+// 8-pixel move (opposite phase at halfway). A fine marker alternates from bar to
+// bar and cancels over four rows, so the full-resolution match can disambiguate.
+static uint8_t grating(int x, int y, int dx) {
+    if (y < 64) return (x & 8) ? 235 : 20;   // still overlay
+    unsigned u = (unsigned)(x - dx);
+    int marker = ((u >> 5) ^ (y >> 1)) & 1 ? 8 : -8;
+    return (uint8_t)(128 + lround(92 * sin((u & 31) * M_PI / 16)) + marker);
+}
+
+static int motion_case(void) {
+    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_FRAMEGEN_MOTION", "1", 1);
+    setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
+    mtl_init();
+    g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    mtl_present_layer(g_sw, g_sh);
+    tex_t frames[8];   // 8 * 40 is a multiple of the marked grating's 64-pixel period
+    for (int i = 0; i < 8; i++) {
+        uint8_t *p = malloc((size_t)g_sw * g_sh * 4);
+        for (int y = 0; y < g_sh; y++) for (int x = 0; x < g_sw; x++) {
+            uint8_t *q = p + 4 * (y * g_sw + x);
+            q[0] = q[1] = q[2] = grating(x, y, 40 * i); q[3] = 255;
+        }
+        frames[i] = sb_upload(p, i);
+    }
+    // Half-size current-to-previous motion in a padded allocation. Supply motion
+    // behind the HUD as well: the generator must preserve the overlay itself.
+    int w = g_sw / 2, h = g_sh / 2;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:w + 32 height:h + 16 mipmapped:NO];
+    d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> mv = [g_dev newTextureWithDescriptor:d];
+    __fp16 *v = calloc(d.width * d.height * 2, sizeof *v);
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) v[2 * ((y + 8) * d.width + x + 16)] = -20;
+    [mv replaceRegion:MTLRegionMake2D(0, 0, d.width, d.height) mipmapLevel:0 withBytes:v bytesPerRow:4 * d.width];
+    free(v); res_add(mv); res_commit();
+    enum { BASE, GAME, MISSING, RESET, REVERSED, STALE, RESIZED, CASES };
+    double copy_ms = 0;
+    int copies = 0;
+    double error[CASES] = {0}; uint64_t seq = 0;
+    for (int run = 0; run < CASES; run++) {
+        int n = run <= GAME ? 20 : 4;
+        double gpu[16]; int ng = 0;
+        for (int i = 0; i < n; i++) { @autoreleasepool {
+            __attribute__((objc_precise_lifetime)) id<MTL4CommandAllocator> alloc = nil;
+            __block double copy_time = 0;
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            mtl_set_frame(++seq);
+            if (run != BASE && !(run == MISSING && i == n - 1)) {
+                alloc = [g_dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
+                [cb beginCommandBufferWithAllocator:alloc];
+                fg_motion_capture(cb, mv, 16, 8, w, h, run == REVERSED ? -1 : 1, 1, g_sw + (run == RESIZED && i == n - 1), g_sh, run == RESET && i == n - 1);
+                cb_end(cb, nil);
+                MTL4CommitOptions *opts = [MTL4CommitOptions new];
+                [opts addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+                    copy_time = f.error ? -1 : (f.GPUEndTime - f.GPUStartTime) * 1e3;
+                    dispatch_semaphore_signal(done);
+                }];
+                os_unfair_lock_lock(&g_res_commit_mu); [g_q4 commit:&cb count:1 options:opts]; os_unfair_lock_unlock(&g_res_commit_mu);
+                if (run == STALE && i == n - 1) mtl_set_frame(++seq);
+            }
+            present_enqueue(&frames[i & 7], 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied();
+            int k = last_slot();
+            if (alloc) {
+                if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) || copy_time < 0)
+                    die("motion copy timed out or failed");
+                if (i >= 4) { copy_ms += copy_time; copies++; }
+            }
+            if (i >= 4 && g_snap[k].gen_ok && g_fg_heap) {
+                NSData *r = [g_fg_heap resolveCounterRange:NSMakeRange(2 * k, 2)]; const uint64_t *ts = r.bytes;
+                if (ts && ts[1] > ts[0]) gpu[ng++] = (ts[1] - ts[0]) * 1e3 / [g_dev queryTimestampFrequency];
+            }
+        } }
+        if (ng) {
+            for (int i = 1; i < ng; i++) { double x = gpu[i]; int j = i; while (j && gpu[j - 1] > x) { gpu[j] = gpu[j - 1]; j--; } gpu[j] = x; }
+            printf("motion %s %dx%d synthesis only (excludes capture), n=%d GPU p50 %.3f ms\n", run == BASE ? "image" : "game", g_sw, g_sh, ng, gpu[ng / 2]);
+        }
+        int k = last_slot();
+        CHECK("grating: halfway frame produced", g_snap[k].gen_ok);
+        if (!g_snap[k].gen_ok) continue;
+        uint8_t *got = sb_read(g_snap[k].gen); int hud = 0, count = 0;
+        for (int y = 0; y < g_sh; y++) for (int x = 64; x < g_sw - 64; x++) {
+            int delta = abs(got[4 * (y * g_sw + x)] - grating(x, y, 40 * (n - 1) - 20));
+            if (y < 64) hud += delta;
+            if (y >= 96) { error[run] += delta; count++; }
+        }
+        free(got); error[run] /= 255.0 * count;
+        CHECK("grating: still overlay stays exact", !hud);
+    }
+    if (copies) printf("motion copy command buffer mean %.3f ms (%d samples)\n", copy_ms / copies, copies);
+    CHECK("stale motion or output size mismatch uses image motion", fabs(error[BASE] - error[STALE]) < 0.001 && fabs(error[BASE] - error[RESIZED]) < 0.001);
+    printf("grating midpoint MAE: image %.5f, game %.5f, missing %.5f, reset %.5f, reversed %.5f\n",
+           error[BASE], error[GAME], error[MISSING], error[RESET], error[REVERSED]);
+    CHECK("game motion resolves the ambiguous pan", error[GAME] < 0.03 && error[GAME] < error[BASE] * 0.25);
+    CHECK("missing or reset motion does not reuse a previous map", fabs(error[BASE] - error[MISSING]) < 0.001 && fabs(error[BASE] - error[RESET]) < 0.001);
+    CHECK("motion contradicted by the image is rejected", fabs(error[BASE] - error[REVERSED]) < 0.01);
+    mtl_drain();
+    printf("frame generation motion: %d checks, %d failed\n", checks, failed); return failed != 0;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
+    if (argc > 1 && !strcmp(argv[1], "motion")) return motion_case();
     if (argc > 1 && !strcmp(argv[1], "size")) return size_case();
     if (argc > 1 && !strcmp(argv[1], "stab")) return stab_case();
     if (argc > 1 && !strcmp(argv[1], "bench")) return bench_case();

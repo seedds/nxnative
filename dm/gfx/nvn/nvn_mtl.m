@@ -38716,7 +38716,57 @@ static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTextur
     a->mv[0] *= (float)iw / (float)ow; a->mv[1] *= (float)ih / (float)oh;
     return 1;
 }
+// The scaler reads guest motion that a later pass can overwrite before present.
+// The submit thread records capture and snapshot in order on g_q4. mfx_order
+// brackets the copy with queue barriers, so one private map suffices.
+static int fg_on(void);
+static struct {
+    id<MTLTexture> map;
+    uint64_t frame, net;
+    NSUInteger ow, oh, w, h;
+    float sx, sy;
+    int valid, reset;
+} g_fg_motion;
+
+static void fg_motion_capture(id<MTL4CommandBuffer> cb, id<MTLTexture> mot, int x, int y, NSUInteger w, NSUInteger h,
+                              float sx, float sy, NSUInteger ow, NSUInteger oh, int reset) {
+    g_fg_motion.valid = 0;
+    if (!cb || !mot || mot.textureType != MTLTextureType2D || mot.sampleCount != 1 ||
+        (mot.pixelFormat != MTLPixelFormatRG16Float && mot.pixelFormat != MTLPixelFormatRG32Float) ||
+        !w || !h || !ow || !oh || x < 0 || y < 0 || w > mot.width || h > mot.height ||
+        (NSUInteger)x > mot.width - w || (NSUInteger)y > mot.height - h ||
+        !isfinite(sx) || !isfinite(sy) || !sx || !sy) return;
+    id<MTLTexture> map = g_fg_motion.map;
+    if (!map || map.pixelFormat != mot.pixelFormat || map.width < w || map.height < h) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mot.pixelFormat width:w height:h mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> next = [g_dev newTextureWithDescriptor:d];
+        if (!next) return;
+        next.label = @"Frame generation motion";
+        res_add(next); res_commit();
+        if (map) defer_obj_release(map);
+        g_fg_motion.map = map = next;
+    }
+    mfx_order(cb, mot, MTLOriginMake(x, y, 0), MTLSizeMake(w, h, 1), map);
+    g_fg_motion.w = w; g_fg_motion.h = h;
+    g_fg_motion.sx = sx / (float)w; g_fg_motion.sy = sy / (float)h;
+    g_fg_motion.ow = ow; g_fg_motion.oh = oh;
+    g_fg_motion.frame = atomic_load(&g_cur_frame);
+    g_fg_motion.reset = reset; g_fg_motion.valid = 1;
+}
+
 static void dlss_eval(const p_dlss *c) {
+    // Multiple evaluations may be different views. Don't guess which one reaches the screen.
+    static int mode = -1;
+    if (mode < 0) mode = sw_mode("DM_FRAMEGEN_MOTION", 0);
+    int capture = sw_on(mode) && fg_on();
+    if (capture) {
+        static uint64_t seen = UINT64_MAX;
+        uint64_t frame = atomic_load(&g_cur_frame);
+        g_fg_motion.valid = 0;
+        capture = frame != seen;
+        seen = frame;
+    }
     rp_flush();   // the passes before it land first: they write its inputs
     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
                    out = c->tex[DLSS_OUTPUT] ? tex_mtl_replay(c->tex[DLSS_OUTPUT]) : nil, bias = c->tex[DLSS_BIAS] ? tex_mtl_replay(c->tex[DLSS_BIAS]) : nil;
@@ -38843,6 +38893,13 @@ static void dlss_eval(const p_dlss *c) {
     if (!dlss_full) ua_before_read(c->tex[DLSS_OUTPUT], out);
     fam_prepare_write(out, dlss_full);
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    // Use the exact map and scale handed to MetalFX, including its pre-27
+    // output-to-input conversion. Partial output rectangles need a separate mapping.
+    if (capture && dlss_full && !atomic_load(&g_origin_ll)) {
+        fg_motion_capture(g_cb, mot, a.base[DLSS_MOTION][0], a.base[DLSS_MOTION][1],
+                          e->out_mv ? ow : iw, e->out_mv ? oh : ih, a.mv[0], a.mv[1], ow, oh, reset);
+        g_fg_motion.net = c->net;
+    }
     // On the real command buffer, the scaler's state set with it: on the encoding thread when it runs (the recording's stand-in has none of MetalFX's calls), where a later
     // evaluation through the same scaler may already have been recorded
     void (^encode_scaler)(id<MTL4CommandBuffer>) = ^(id<MTL4CommandBuffer> cb) {
@@ -42559,6 +42616,8 @@ static struct {
     id<MTLTexture> tex, old, gen, gen_old;
     id<MTLTexture> pyr[FGW_LEVELS], pyr_old[FGW_LEVELS];
     uint64_t serial, gen_serial, seq;
+    uint64_t motion_frame, motion_net;
+    int motion_valid;
     int gen_ok;
     _Atomic uint64_t ticket, ev, pq;
 } g_snap[SNAP_MAX];
@@ -42649,7 +42708,7 @@ int mtl_snap_acquire_ready(void) {
     return !busy && (!ev || g_snap_ev.signaledValue >= ev);
 }
 // Copy the presented texture into the next ring slot; returns the slot's serial (0 = no snapshot: the game's texture is presented as before).
-static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], int *whole, id<MTLTexture> *out_tex) {
+static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], unsigned flags, int *whole, id<MTLTexture> *out_tex) {
     if (!src) return 0;
     int k = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n);
     pthread_mutex_lock(&g_pq_mu); int busy = !snap_slot_free(atomic_load(&g_snap[k].ticket)); pthread_mutex_unlock(&g_pq_mu);
@@ -42723,6 +42782,12 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
     if (fg_on()) {
         int pk = (int)((atomic_load(&g_snap_next) + (uint64_t)g_snap_n - 1) % (uint64_t)g_snap_n);
         g_snap[k].seq = g_fg_seq;
+        g_snap[k].motion_valid = g_fg_motion.valid && g_fg_motion.frame == atomic_load(&g_cur_frame) &&
+            fgc && !sub && !cr[0] && !cr[1] && cr[2] == raw.width && cr[3] == raw.height &&
+            !(flags & PRESENT_ORIGIN_LL) && raw.width == g_fg_motion.ow && raw.height == g_fg_motion.oh;
+        g_snap[k].motion_frame = g_fg_motion.frame;
+        g_snap[k].motion_net = g_fg_motion.net;
+        g_fg_motion.valid = 0;
         fg_snap_encode(cb, k, pk, period);
     }
     cb_end(cb, nil);
@@ -42792,7 +42857,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
     if (!ev_val && mtl_snap_on()) {
         slot = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n); g_fg_seq++;
         id<MTLTexture> snap_tex = nil;
-        if ((ss = snap_take(src, period, crop, &whole, &snap_tex))) { memset(&snap, 0, sizeof snap); snap.magic = MAGIC('T', 'E', 'X', 0); snap.serial = ss; t = &snap; src = snap_tex; }
+        if ((ss = snap_take(src, period, crop, flags, &whole, &snap_tex))) { memset(&snap, 0, sizeof snap); snap.magic = MAGIC('T', 'E', 'X', 0); snap.serial = ss; t = &snap; src = snap_tex; }
     }
     int slow_rate = period > 0 ? nvn_period_hz(period) : mtl_fps_target();
     int slow_screen = link_screen_slow(slow_rate);

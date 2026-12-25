@@ -6,7 +6,9 @@
 //   3. Without a window to rise above, the alert keeps AppKit's level.
 //   4. The alert opens on the display its window is on, not on the one with the keyboard focus, which is where AppKit centres it. One display is enough for this: the game window's
 //      screen is a stand-in whose visible frame is a part of the real one.
-//   5. Non-ASCII UTF-8 nicknames render intact rather than in the system encoding, and truncated invalid UTF-8 falls back to empty.
+//   5. A visible game window or utility panel attaches the alert as its child window (binding it to that window's ordering group and Space), keeps FullScreenAuxiliary and level
+//      above it, recovers even if first order-in is constrained to another display when the window is already on mainScreen, and detaches cleanly on close.
+//   6. Non-ASCII UTF-8 nicknames render intact rather than in the system encoding, and truncated invalid UTF-8 falls back to empty.
 #import "../user_select_mac.h"
 #import <objc/runtime.h>
 #include <pthread.h>
@@ -41,6 +43,8 @@ typedef struct {
     _Atomic int done;
     NSWindowLevel level;      // the alert's level while it is up
     NSRect frame;             // and its frame
+    int parent_is_over;       // whether w.parentWindow == c->over while the alert is up
+    NSWindowCollectionBehavior behavior;   // and its collectionBehavior
     int moved;                // how often the alert moved while it was on screen
     NSInteger result;
     char title0[128], title1[128];   // popup item titles captured while the selector is up
@@ -55,6 +59,8 @@ static void *worker(void *arg) {
             NSWindow *w = NSApp.modalWindow;
             c->level = w.level;
             c->frame = w.frame;
+            c->parent_is_over = (w.parentWindow != nil && w.parentWindow == c->over);
+            c->behavior = w.collectionBehavior;
             NSView *root = w.contentView;
             if (!root) { [NSApp stopModalWithCode:NSModalResponseAbort]; return; }   // no alert window: the check on the result fails
             // the alert's buttons are the push buttons in its window: click the one with the wanted title
@@ -212,8 +218,38 @@ int main(void) {
             class_replaceMethod(alert_cls, constrain, (IMP)constrain_pulled, method_getTypeEncoding(m));
             modal_case pulled = {.over = (NSWindow *)there, .click_button = 0, .selector = 1};
             run_case(&pulled);
-            class_replaceMethod(alert_cls, constrain, constrain_old, method_getTypeEncoding(m));
             CHECK(placed_in(pulled.frame, there.screen.visibleFrame), "an alert whose first order-in AppKit pulls to another display is put back");
+
+            // A real visible game window on mainScreen: attaches as child window (so WindowServer binds it to the window's Space), keeps FullScreenAuxiliary and
+            // level above a floating game window, puts the alert back even if first order-in pulls it toward defaultSpaceForConnection, and detaches on close.
+            NSWindow *vis = [[NSWindow alloc] initWithContentRect:NSMakeRect(all.origin.x + 20, all.origin.y + 20, 320, 180)
+                                                        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+                                                          backing:NSBackingStoreBuffered defer:NO];
+            vis.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+            vis.level = NSFloatingWindowLevel;
+            [vis orderFront:nil];
+            pull_to = NSMakeRect(all.origin.x + 10, all.origin.y + 10, 300, 200);
+            modal_case attached = {.over = vis, .click_button = 0, .selector = 1};
+            run_case(&attached);
+            CHECK(attached.parent_is_over, "a visible game window attaches the alert as its child window");
+            CHECK((attached.behavior & NSWindowCollectionBehaviorFullScreenAuxiliary) != 0, "an attached alert keeps FullScreenAuxiliary");
+            CHECK(attached.level > vis.level && attached.level >= NSModalPanelWindowLevel, "an attached alert stays above a floating game window");
+            CHECK(placed_in(attached.frame, vis.screen.visibleFrame), "an attached alert on mainScreen still recovers from a pulled first order-in");
+            CHECK(vis.childWindows.count == 0 && attached.result == 0, "the child alert detaches cleanly after runModal");
+
+            NSPanel *vis_panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(all.origin.x + 40, all.origin.y + 40, 240, 160)
+                                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
+                                                              backing:NSBackingStoreBuffered defer:NO];
+            vis_panel.floatingPanel = YES; vis_panel.level = vis.level + 1;
+            [vis_panel orderFront:nil];
+            modal_case attached_panel = {.over = vis_panel, .click_button = 1, .selector = 0};
+            run_case(&attached_panel);
+            CHECK(attached_panel.parent_is_over && attached_panel.level > vis_panel.level, "a visible utility panel attaches the alert and keeps it above the panel");
+            CHECK(vis_panel.childWindows.count == 0 && attached_panel.result == NSAlertSecondButtonReturn, "the panel child alert detaches cleanly and returns Cancel");
+            [vis_panel orderOut:nil];
+            [vis orderOut:nil];
+
+            class_replaceMethod(alert_cls, constrain, constrain_old, method_getTypeEncoding(m));
         }
 
         // UTF-8 Japanese nickname and truncated mid-character UTF-8 fallback (PR #4292)

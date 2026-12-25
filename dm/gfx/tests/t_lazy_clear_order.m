@@ -532,6 +532,176 @@ static void selective_img_ubo_and_pool_take(void) {
     mtl_tex_release(&a); mtl_tex_release(&b);
 }
 
+static void storage_buffer_op_hazards(void) {
+    void *mem = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(mem != MAP_FAILED, "storage buffer hazard pool allocates");
+    if (mem == MAP_FAILED) return;
+    memset(mem, 0x11, 0x20000);
+    pool_t pool = {.magic = MAGIC('P','O','O','L'), .mem = mem, .size = 0x20000, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    mtl_pool_add(mem, 0x20000);
+    // Linear CPU-visible render target (tex_from_storage == 1) backed by mem[0..4096).
+    tex_t lin = {.magic = MAGIC('T','E','X',0), .serial = 99910, .mem = mem, .pool = &pool, .off = 0,
+        .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1,
+              .flags = NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, .stride = 256}};
+    nvn_tex_layout(&lin.d, &lin.L);
+    mtl_tex_init(&lin);
+    id<MTLTexture> mt = tex_mtl(&lin);
+    CHECK(mt != nil, "linear storage-backed RT allocates");
+    if (!mt) { mtl_pool_del(mem); munmap(mem, 0x20000); return; }
+
+    uint64_t base = (uint64_t)(uintptr_t)mem;
+    uint64_t copy_dst = base + 0x10000;
+    const uint32_t red_px = 0xff0000ffu, green_px = 0xff00ff00u, blue_px = 0xffff0000u;
+
+    // 1. RAW: queued clear to red -> OP_COPY_B2B reading RT storage must land the clear first.
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    p_set_rt rt = {.n = 1, .color = {&lin}}, empty = {0};
+    R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
+    lc_push(); R.rt = empty;
+    CHECK(g_nlc == 1, "storage-backed clear queued before COPY_B2B");
+    sub_copy(base, copy_dst, 256, 1);
+    CHECK(g_nlc == 0, "sub_copy reading overlapping storage lands queued clear immediately");
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "COPY_B2B hazard submission completes");
+    uint32_t got = 0; memcpy(&got, (uint8_t *)mem + 0x10000, 4);
+    CHECK(got == red_px, "OP_COPY_B2B reads cleared red pixel from storage");
+
+    // 2. WAW: queued clear to red -> OP_CLEAR_BUF(green) writing RT storage must land the clear first so green survives.
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
+    lc_push(); R.rt = empty;
+    mtl_sub_fill(base, 256, green_px);
+    CHECK(g_nlc == 0, "mtl_sub_fill writing overlapping storage lands queued clear immediately");
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "CLEAR_BUF hazard submission completes");
+    memcpy(&got, mem, 4);
+    CHECK(got == green_px, "OP_CLEAR_BUF write is not overwritten by older queued clear");
+
+    // 3. WAW: queued clear to red -> OP_UPDATE_UB(blue) writing RT storage must land the clear first so blue survives.
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
+    lc_push(); R.rt = empty;
+    mtl_sub_update(&blue_px, base, 4);
+    CHECK(g_nlc == 0, "mtl_sub_update writing overlapping storage lands queued clear immediately");
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "UPDATE_UB hazard submission completes");
+    memcpy(&got, mem, 4);
+    CHECK(got == blue_px, "OP_UPDATE_UB write is not overwritten by older queued clear");
+
+    mtl_tex_release(&lin);
+    mtl_alias_drop_pool(&pool);
+    mtl_pool_del(mem);
+    munmap(mem, 0x20000);
+}
+
+static void pending_clear_before_clear_tex_and_b2t(void) {
+    void *mem = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(mem != MAP_FAILED, "b2t source pool allocates");
+    if (mem == MAP_FAILED) return;
+    mtl_pool_add(mem, 0x10000);
+    // Fill source buffer with yellow RGBA8 (255, 255, 0, 255) for OP_COPY_B2T.
+    for (int i = 0; i < 64; i++) { ((uint8_t *)mem)[i * 4 + 0] = 255; ((uint8_t *)mem)[i * 4 + 1] = 255; ((uint8_t *)mem)[i * 4 + 2] = 0; ((uint8_t *)mem)[i * 4 + 3] = 255; }
+
+    tex_t t[3]; id<MTLTexture> mt[3];
+    for (int i = 0; i < 3; i++) {
+        t[i] = (tex_t){.magic = MAGIC('T','E','X',0), .serial = (uint64_t)(99920 + i),
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        MTLTextureDescriptor *d = tex_desc(&t[i], 0); d.usage |= MTLTextureUsageRenderTarget;
+        mt[i] = [g_dev newTextureWithDescriptor:d];
+        CHECK(mt[i] != nil, "pending clear ordering target allocates");
+        if (!mt[i]) { mtl_pool_del(mem); munmap(mem, 0x10000); return; }
+        res_add(mt[i]); mtl_tex_init(&t[i]); serial_put(t[i].serial, mt[i]);
+    }
+    const size_t snap_off = (sizeof(p_clear_tex) + 7) & ~(size_t)7;
+
+    // 1. OP_SET_RT(t0) -> OP_CLEAR_COLOR(red) -> OP_CLEAR_TEX(t0, partial 4x4 blue) -> rp_flush:
+    //    red must land first so 4x4 stays blue and outside stays red.
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    p_set_rt rt0 = {.n = 1, .color = {&t[0]}};
+    nops = 0;
+    *(p_set_rt *)op(OP_SET_RT, sizeof rt0) = rt0;
+    *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){0, 0xf, {1, 0, 0, 1}};
+    p_clear_tex *ct = op(OP_CLEAR_TEX, snap_off + sizeof(tex_t));
+    tex_t *snap = (void *)((uint8_t *)ct + snap_off); *snap = t[0];
+    *ct = (p_clear_tex){.tex = snap, .r = {0, 0, 0, 4, 4, 1}, .mask = 0xf, .c.f = {0, 0, 1, 1}};
+    op(OP_END, 0);
+    mtl_exec(ops);
+    CHECK(!R.clear_c[0], "OP_CLEAR_TEX flushes pending R.clear_c");
+
+    // 2. OP_SET_RT(t1) -> OP_CLEAR_COLOR(red) -> batched OP_CLEAR_TEX(t1=green, t2=blue) -> rp_flush:
+    //    t1 must end up green (not overwritten by older red R.clear_c[0]).
+    p_set_rt rt1 = {.n = 1, .color = {&t[1]}};
+    nops = 0;
+    *(p_set_rt *)op(OP_SET_RT, sizeof rt1) = rt1;
+    *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){0, 0xf, {1, 0, 0, 1}};
+    for (int j = 0; j < 2; j++) {
+        p_clear_tex *c = op(OP_CLEAR_TEX, snap_off + sizeof(tex_t));
+        tex_t *s = (void *)((uint8_t *)c + snap_off); *s = t[1 + j];
+        *c = (p_clear_tex){.tex = s, .r = {0, 0, 0, 8, 8, 1}, .mask = 0xf, .c.f = {0, j == 0 ? 1.f : 0.f, j == 1 ? 1.f : 0.f, 1}};
+    }
+    op(OP_END, 0);
+    mtl_exec(ops);
+    CHECK(!R.clear_c[0], "clear_tex_batch flushes pending R.clear_c");
+
+    // 3. OP_SET_RT(t2) -> OP_CLEAR_COLOR(red) -> OP_COPY_B2T(yellow 4x4 into t2):
+    //    red must land first so 4x4 stays yellow and outside stays red.
+    p_set_rt rt2 = {.n = 1, .color = {&t[2]}};
+    nops = 0;
+    *(p_set_rt *)op(OP_SET_RT, sizeof rt2) = rt2;
+    *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){0, 0xf, {1, 0, 0, 1}};
+    *(p_copy_b2t *)op(OP_COPY_B2T, sizeof(p_copy_b2t)) = (p_copy_b2t){.src = (uint64_t)(uintptr_t)mem, .tex = &t[2], .r = {0, 0, 0, 4, 4, 1}};
+    op(OP_END, 0);
+    mtl_exec(ops);
+    CHECK(!R.clear_c[0], "OP_COPY_B2T flushes pending R.clear_c");
+
+    id<MTLBuffer> out = [g_dev newBufferWithLength:3 * 2048 options:MTLResourceStorageModeShared]; res_add(out);
+    for (int i = 0; i < 3; i++)
+        enc_b_copy_texture_buffer(blit(), mt[i], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, (NSUInteger)i * 2048, 256, 2048);
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "pending clear vs CLEAR_TEX/COPY_B2T submission completes");
+
+    const uint8_t red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255}, yellow[4] = {255, 255, 0, 255};
+    int ok0 = 1, ok1 = 1, ok2 = 1;
+    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+        int in4 = x < 4 && y < 4;
+        ok0 &= !memcmp((const uint8_t *)out.contents + y * 256 + x * 4, in4 ? blue : red, 4);
+        ok1 &= !memcmp((const uint8_t *)out.contents + 2048 + y * 256 + x * 4, green, 4);
+        ok2 &= !memcmp((const uint8_t *)out.contents + 4096 + y * 256 + x * 4, in4 ? yellow : red, 4);
+    }
+    CHECK(ok0, "partial OP_CLEAR_TEX preserves prior pending R.clear_c outside rect and wins inside rect");
+    CHECK(ok1, "batched OP_CLEAR_TEX wins over prior pending R.clear_c");
+    CHECK(ok2, "partial OP_COPY_B2T preserves prior pending R.clear_c outside rect and wins inside rect");
+
+    for (int i = 0; i < 3; i++) mtl_tex_release(&t[i]);
+    mtl_pool_del(mem);
+    munmap(mem, 0x10000);
+}
+
+static void rt_dims_defers_materialization(void) {
+    static pool_t pl = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE};
+    tex_t mip = {.magic = MAGIC('T','E','X',0), .serial = 99930, .pool = &pl,
+        .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 32, .depth = 1, .levels = 2, .samples = 1}};
+    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 99931, .pool = &pl,
+        .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 32, .depth = 1, .levels = 1, .samples = 1}};
+    nvn_tex_layout(&mip.d, &mip.L);
+    nvn_tex_layout(&t.d, &t.L);
+    mtl_tex_init(&mip); mtl_tex_init(&t);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.rt = (p_set_rt){.n = 1, .color = {&mip}, .has_cview = {1}, .cview = {{.set_levels = 1, .base_level = 1, .nlevels = 1}}};
+    R.has_rt = 1;
+    NSUInteger tw = 0, th = 0;
+    rt_dims(&tw, &th);
+    CHECK(tw == 32 && th == 16, "rt_dims returns selected mip dimensions from NVN metadata");
+    CHECK(tex_get(mip.serial) == nil, "rt_dims does not materialize a multi-level target");
+    R.rt = (p_set_rt){.n = 1, .color = {&t}};
+    R.has_rt = 1;
+    rt_dims(&tw, &th);
+    CHECK(tw == 64 && th == 32 && tex_get(t.serial) == nil, "rt_dims does not materialize a single-level target before g_zp_open");
+    uint64_t zpc0 = g_zp_cleared;
+    CHECK(rp_begin() != nil, "first pass materializes target inside g_zp_open");
+    rp_end();
+    CHECK(g_zp_cleared == zpc0 + 1, "first-use target zeroing folds into opening pass load clear");
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "rt_dims zero-fold submission completes");
+    mtl_tex_release(&mip); mtl_tex_release(&t);
+    mtl_alias_drop_pool(&pl);
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
@@ -673,6 +843,9 @@ int main(void) { @autoreleasepool {
     selective_img_ubo_and_pool_take();
     pass_split_tail_lookahead();
     clear_only_barrier_transparency();
+    storage_buffer_op_hazards();
+    pending_clear_before_clear_tex_and_b2t();
+    rt_dims_defers_materialization();
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

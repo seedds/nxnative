@@ -39,3 +39,35 @@ static inline double nvn_rt_sample(nvn_rt *r, uint64_t frame, uint64_t cpu_ns, d
     double c = nvn_rt_need(r->win, RT_WIN, period_ms);
     return !r->comp_ms || c > r->comp_ms * 1.15 || c < r->comp_ms * 0.85 ? c : 0;
 }
+
+// Per-RT-thread clock-collapse tracker (pure logic, unit-tested in t_fstep.c).
+// Detects Apple Silicon CLPC P-core cluster frequency collapse (e.g. 3.8 -> 1.65-2.01 GHz while P-core share stays > 50%
+// and thermal <= 1) without chip-specific frequency tables by comparing smoothed thread clock against observed peak clock.
+#define RT_CLK_WIN_NS    50000000ull   // accumulate >= 50 ms of thread CPU time (~8-15 frames) per reading
+#define RT_CLK_MIN_PEAK  2500u         // only flag collapse once a P-core peak >= 2.5 GHz has been observed
+#define RT_CLK_DROP_NUM  65u           // slowed when smoothed clock < 65% of observed peak
+#define RT_CLK_DROP_DEN  100u
+
+typedef struct {
+    uint64_t acc_cpu, acc_cyc;
+    uint32_t cur_mhz, peak_mhz;
+    int low_run;
+} nvn_rt_clk;
+
+static inline int nvn_rt_clk_sample(nvn_rt_clk *c, uint64_t d_cpu_ns, uint64_t d_cyc) {
+    if (!d_cpu_ns || !d_cyc) return c->low_run >= 2;
+    c->acc_cpu += d_cpu_ns;
+    c->acc_cyc += d_cyc;
+    if (c->acc_cpu >= RT_CLK_WIN_NS) {
+        double ghz = (double)c->acc_cyc / (double)c->acc_cpu;
+        c->acc_cpu = c->acc_cyc = 0;
+        if (ghz >= 0.2 && ghz <= 10.0) {
+            uint32_t mhz = (uint32_t)(ghz * 1000.0 + 0.5);
+            c->cur_mhz = c->cur_mhz ? (c->cur_mhz * 3u + mhz) / 4u : mhz;
+            if (c->cur_mhz > c->peak_mhz) c->peak_mhz = c->cur_mhz;
+            int low = c->peak_mhz >= RT_CLK_MIN_PEAK && c->cur_mhz * RT_CLK_DROP_DEN < c->peak_mhz * RT_CLK_DROP_NUM;
+            c->low_run = low ? (c->low_run < 8 ? c->low_run + 1 : 8) : 0;
+        }
+    }
+    return c->low_run >= 2;
+}

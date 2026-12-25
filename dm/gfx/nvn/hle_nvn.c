@@ -3460,21 +3460,22 @@ static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char
 #define RT_THREADS 8
 typedef struct {
     const char *name; mach_port_t port; uint64_t tid; int acq;   // tid: the thread's ID (pthread_threadid_np), which the port is checked against before another thread acts on it; acq: an acquire thread
-    nvn_rt r; uint64_t cyc;   // the thread's cycles at its last sample
+    nvn_rt r; nvn_rt_clk clk; uint64_t cyc, reassert_seen;   // clock-collapse tracker, thread's cycles at its last sample, last g_rt_reassert_gen applied
     _Atomic uint64_t period_ns, comp_us;   // the period and computation declared (0: none), read by the thread policy line
     unsigned ndecl; int retired;   // retired: an acquire thread that stopped acquiring, put back on the standard policy (rt_retire); the slot may go to the next acquire thread
     _Atomic uint64_t seen_ns;   // an acquire thread's last acquire (now_ns), which rt_stall_check reads: wall time, as the frame count stands still while the only acquire thread is away
-    _Atomic int ready, pri, base, pol;   // the thread's priority, base priority and policy at its last sample (thread_info)
+    _Atomic int ready, pri, base, pol, clk_slow;   // the thread's priority, base priority, policy, and CLPC clock-collapse flag at its last sample
     _Atomic uint64_t frames, demoted, cpu_ns, cycles;   // since the last thread policy line: frames sampled, of them declared but below real-time priority (the kernel's fail-safe demotes
                                                         // a real-time thread that runs about 1.5 s without blocking), and the thread's CPU time and cycles
 } rt_thr;
 static rt_thr g_rtt[RT_THREADS]; static _Atomic int g_rtt_n;
 static _Atomic uint64_t g_rt_frame_ns;   // the period the acquire thread declares; the frame threads follow it
+static _Atomic uint64_t g_rt_reassert_gen;   // bumped on settle, hold recovery, or CLPC clock collapse so the kernel re-evaluates P-core placement & clock
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;   // the acquire threads' slots (rt_acquire): several threads may acquire, and one retires another's
 static void rt_init(rt_thr *t, const char *name, int acq, uint64_t tid) {   // on the thread itself
     t->name = name; t->acq = acq; t->tid = tid; t->port = pthread_mach_thread_np(pthread_self());
-    memset(&t->r, 0, sizeof t->r); t->cyc = 0; t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
-    atomic_store(&t->seen_ns, 0);
+    memset(&t->r, 0, sizeof t->r); memset(&t->clk, 0, sizeof t->clk); t->cyc = 0; t->reassert_seen = atomic_load_explicit(&g_rt_reassert_gen, memory_order_relaxed); t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
+    atomic_store(&t->seen_ns, 0); atomic_store(&t->clk_slow, 0);
     atomic_store(&t->frames, 0); atomic_store(&t->demoted, 0); atomic_store(&t->cpu_ns, 0); atomic_store(&t->cycles, 0); atomic_store(&t->ready, 1);
 }
 static uint64_t rt_self_tid(void) { uint64_t id = 0; pthread_threadid_np(NULL, &id); return id; }
@@ -3498,8 +3499,10 @@ static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
 // On the thread itself, before each piece of its work: one sample a presented frame (its CPU and cycles, its priority), and the declaration when the period or the need moved
 static void rt_tick(rt_thr *t, uint64_t period_ns) {
     uint64_t f = atomic_load_explicit(&g_frame, memory_order_relaxed), declared = atomic_load_explicit(&t->period_ns, memory_order_relaxed);
+    uint64_t rgen = atomic_load_explicit(&g_rt_reassert_gen, memory_order_relaxed);
+    int reassert = rgen != t->reassert_seen && declared && rt_allowed(t);
     int period_moved = period_ns && period_ns != declared && (t->acq || t->r.comp_ms > 0);
-    if (f == t->r.frame && !period_moved) return;
+    if (f == t->r.frame && !period_moved && !reassert) return;
     if (f != t->r.frame) {
         uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), ins, cyc; thr_counts(&ins, &cyc);
         if (t->r.frame && f > t->r.frame) {
@@ -3508,15 +3511,19 @@ static void rt_tick(rt_thr *t, uint64_t period_ns) {
                 atomic_store(&t->pri, xi.pth_curpri); atomic_store(&t->base, xi.pth_priority); atomic_store(&t->pol, xi.pth_policy);
                 if (declared && xi.pth_curpri < 97) atomic_fetch_add(&t->demoted, 1);   // 97: BASEPRI_RTQUEUES, where a time-constraint thread runs
             }
-            atomic_fetch_add(&t->frames, 1); atomic_fetch_add(&t->cpu_ns, cpu - t->r.cpu); atomic_fetch_add(&t->cycles, cyc - t->cyc);
+            uint64_t d_cpu = cpu > t->r.cpu ? cpu - t->r.cpu : 0, d_cyc = cyc > t->cyc ? cyc - t->cyc : 0;
+            atomic_fetch_add(&t->frames, 1); atomic_fetch_add(&t->cpu_ns, d_cpu); atomic_fetch_add(&t->cycles, d_cyc);
+            atomic_store_explicit(&t->clk_slow, declared ? nvn_rt_clk_sample(&t->clk, d_cpu, d_cyc) : 0, memory_order_relaxed);
         }
         t->cyc = cyc;
         double c = nvn_rt_sample(&t->r, f, cpu, (double)(period_ns ? period_ns : declared) / 1e6);
-        if (c > 0 && period_ns && rt_allowed(t) && !(t->acq && rt_comp_fixed_ms() > 0) && (declared || !t->acq)) { rt_declare(t, period_ns, c); return; }
+        if (c > 0 && period_ns && rt_allowed(t) && !(t->acq && rt_comp_fixed_ms() > 0) && (declared || !t->acq)) { t->reassert_seen = rgen; rt_declare(t, period_ns, c); return; }
     }
-    if (period_moved && rt_allowed(t)) {   // a new period: the acquire thread declares at once (DM_RT_COMP, what it declared so far, or 2 ms the first time), a frame thread with what it measured
+    if ((period_moved || reassert) && rt_allowed(t)) {   // a new period or P-core recovery nudge: re-assert the thread's time-constraint policy
+        t->reassert_seen = rgen;
         int fx = t->acq ? rt_comp_fixed_ms() : -1;
-        rt_declare(t, period_ns, fx > 0 ? fx : t->r.comp_ms > 0 ? t->r.comp_ms : 2);
+        uint64_t pn = period_ns ? period_ns : declared;
+        rt_declare(t, pn, fx > 0 ? fx : t->r.comp_ms > 0 ? t->r.comp_ms : 2);
     }
 }
 // Back from a time-constraint policy, set from another thread. That policy took the thread's QoS away, which the standard policy does not restore and the thread cannot set again
@@ -3602,6 +3609,16 @@ static void rt_acquire(uint64_t period_ns) {
 }
 void *nvn_rt_join(const char *name) { return rt_register(name, 0); }
 void nvn_rt_tick(void *h) { if (h) rt_tick(h, atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed)); }
+static int rt_clk_slowed(void) {
+    int nt = atomic_load_explicit(&g_rtt_n, memory_order_relaxed); if (nt > RT_THREADS) nt = RT_THREADS;
+    for (int i = 0; i < nt; i++) {
+        rt_thr *t = &g_rtt[i];
+        if (atomic_load_explicit(&t->ready, memory_order_relaxed) && atomic_load_explicit(&t->period_ns, memory_order_relaxed)
+            && atomic_load_explicit(&t->clk_slow, memory_order_relaxed))
+            return 1;
+    }
+    return 0;
+}
 // The thread policy line: each registered thread's declaration, priority and policy, the frames it was demoted in, and its CPU per frame with its mean clock (cycles per CPU
 // second: an efficiency core runs below about 2.6 GHz on the A19, a performance core up to 4.3)
 static void rt_line(char *b, size_t n) {
@@ -3861,7 +3878,11 @@ static int game_itv(const win_t *o) {
 }
 int nvn_game_fps(void) {
     int c = fps_present_cap();
-    if (c) return c == 30 && (atomic_load(&g_fs_k) == fstep_hz() / 60 || atomic_load(&g_fs_fine)) && fstep_on() ? 60 : c;
+    if (c) {
+        if (c == 30 && (atomic_load(&g_fs_k) == fstep_hz() / 60 || atomic_load(&g_fs_fine)) && fstep_on()) return 60;
+        if (c == 60 && fstep_t120() && atomic_load(&g_fs_k) == 3) return 40;
+        return c;
+    }
     if (native_120()) return 120;
     if (nvn_vrr_fps()) return 60;
     uint64_t s = atomic_load(&g_itv2_since);
@@ -3967,15 +3988,18 @@ static int g_fs_pshare = -1;   // the last window's share in percent (−1 = not
 static int fstep_cpu_slowed(uint64_t presents) {
     static int levels = -1, slowed, low_was; static uint64_t pc, pp;
     if (levels < 0) { size_t n = sizeof levels; if (sysctlbyname("hw.nperflevels", &levels, &n, 0, 0)) levels = 1; }
-    if (levels < 2 || presents % 30) return levels >= 2 && slowed;
-    task_power_info_v2_data_t pw; mach_msg_type_number_t n = TASK_POWER_INFO_V2_COUNT;
-    if (task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&pw, &n) != KERN_SUCCESS) return slowed;
-    uint64_t c = pw.cpu_energy.total_user + pw.cpu_energy.total_system, p = pw.task_ptime;   // both in mach time units, as in power_line
-    if (pc && c > pc) g_fs_pshare = (int)(100 * (p - pp) / (c - pc));
-    pc = c; pp = p;
-    int low = g_fs_pshare >= 0 && g_fs_pshare < 30;
-    slowed = low && low_was && dm_thermal_now() <= 1 && !dm_low_power_now(); low_was = low;
-    return slowed;
+    if (levels >= 2 && !(presents % 30)) {
+        task_power_info_v2_data_t pw; mach_msg_type_number_t n = TASK_POWER_INFO_V2_COUNT;
+        if (task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&pw, &n) == KERN_SUCCESS) {
+            uint64_t c = pw.cpu_energy.total_user + pw.cpu_energy.total_system, p = pw.task_ptime;   // both in mach time units, as in power_line
+            if (pc && c > pc) g_fs_pshare = (int)(100 * (p - pp) / (c - pc));
+            pc = c; pp = p;
+            int low = g_fs_pshare >= 0 && g_fs_pshare < 30;
+            slowed = low && low_was && dm_thermal_now() <= 1 && !dm_low_power_now(); low_was = low;
+        }
+    }
+    int clk_low = rt_clk_slowed() && dm_thermal_now() <= 1 && !dm_low_power_now();
+    return (levels >= 2 && slowed) || clk_low;
 }
 // Whether late frames may raise the hold above the cap's vsyncs (profile fps_hold, DM_FPS_HOLD=on / off). Off for a game whose updates do not wait for the presents and step
 // by the cap whatever the hold (Age of Calamity): holding frames there only paces the screen, and an iPhone lowers the GPU clock to the longer hold, so frames got slower and
@@ -3988,6 +4012,19 @@ static int fstep_hold(void) {
         if (!h) LOG("[nvn] frame step: frames are not held longer than the cap's vsyncs (%s)", e ? "DM_FPS_HOLD" : "game profile fps_hold");
     }
     return h;
+}
+// Intermediate 40 fps fallback (hold 3 ticks of 1/120 s = 25.0 ms) on FRAME_STEP_120 titles targeting 60 fps on a 120 Hz ProMotion display. DM_FPS_40_STEP=0 disables.
+static int fstep_40_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("DM_FPS_40_STEP");
+        v = !(e && !strcmp(e, "0"));
+        if (e && strcmp(e, "0") && strcmp(e, "1")) LOG("[RED] DM_FPS_40_STEP=%s: must be 0 or 1; using 1", e);
+        if (!v) LOG("[nvn] frame step: intermediate 40 fps fallback disabled (DM_FPS_40_STEP=0)");
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v;
 }
 // The longest hold the frame step may give at cap c (nvn_fstep_next's kmax), and why it may go no higher, for the log: a 30 fps cap's display link runs at 30 Hz, where a hold of 3
 // would take two ticks (66.7 ms), so it holds 2 and late frames are shown at the next vsync instead (nvn_fstep.h fine). fps_hold decides first at every target: off keeps kmax at
@@ -4056,11 +4093,21 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.ramp = 1;
     g_fs.settle = settled;   // a pause ended, graphics resumed, or the window changed: this frame and the grace after it are not what the scene costs
     g_fs.per_vsync = fstep_hz() / 60; g_fs.t120 = t120;
+    g_fs.allow_odd_hold = t120 && c == 60 && fstep_40_on() && (mtl_link_rate() >= 120 || !fps40_refused());
     g_fs.smax = dm_fps_step_max;   // the stub's largest step (Mario Kart World: 2): frames held longer than the game steps would play in slow motion
     g_fs.no_payback = fps_high();   // at 120 fps a game may step by its target, not by the step: a late frame is slow motion there, so three raise the hold whatever the average (while fps_hold allows it, fstep_kmax)
     g_fs.gpu_on = gpu_on; g_fs.gpu = gpu;   // an idle GPU's late frames do not step up; a hold the GPU does not explain is probed (nvn_fstep.h)
     g_fs.gpu_to = gto;
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow ? FSTEP_SLOW_FAST : gslow);
+    static uint64_t rt_nudge_ns;
+    int clk_nudge = g_fs.k <= kmin && gok && rt_clk_slowed() && (cost > kmin || shown > kmin + FSTEP_LATE * kv);
+    if (clk_nudge) {
+        uint64_t now = now_ns();
+        if (!rt_nudge_ns || now - rt_nudge_ns >= 1000000000ull) rt_nudge_ns = now;
+        else clk_nudge = 0;
+    }
+    if (settled || (k0 && g_fs.k < k0) || clk_nudge)
+        atomic_fetch_add_explicit(&g_rt_reassert_gen, 1, memory_order_relaxed);
     nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);
     if (state) __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_k, g_fs.k);
@@ -4077,7 +4124,7 @@ static void fstep_tick(const win_t *o, int c) {
     fixed_was = fixed;
     if (k0 && g_fs.k != k0 && nlog < 40) {
         char why[256], held[48] = ""; int w = snprintf(why, sizeof why, "probe");
-        if (cslow) w += snprintf(why + w, sizeof why - w, ", CPU %d%% on performance cores", g_fs_pshare);
+        if (cslow) w += snprintf(why + w, sizeof why - w, ", CPU %d%% on performance cores%s", g_fs_pshare, rt_clk_slowed() ? " (RT clock collapsed)" : "");
         double gr = nvn_fgpu_ratio(&g_fg);   // the failed probes' ratio: the scene's time at kmin is cur over it
         const char *gcpu = gslow == FSTEP_SLOW_BACKOFF ? " (after CPU-failed probe)" : "";
         if ((gslow == FSTEP_SLOW_FAST || gslow == FSTEP_SLOW_BACKOFF) && gr > 0) w += snprintf(why + w, sizeof why - w, ", GPU %.2f at hold %d, %.2f at hold %d by the failed probes%s", g_fg.cur, g_fg.k, g_fg.cur / gr, kmin, gcpu);

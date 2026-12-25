@@ -454,9 +454,9 @@ static void check(int which) {
         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
         f = (float *)object; f[0] = f[1] = 30;
         sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
-    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings
+    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings; a front-patch module, the regulator's global in its .bss
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
-        frostbite(base, object + 0x100);
+        frostbite(base, object + 0x100); g_mod[0].file_image_len = 0x44000;
         *(float *)(object + 0x134) = 30; *(int32_t *)(object + 0x138) = 30;
         frostbite_reg(base, 300, 0xda5d0f8, 1);
         *(uintptr_t *)(base + 0xda5d0f8) = (uintptr_t)object;
@@ -647,7 +647,20 @@ static void check(int which) {
     munmap(base, len);
 }
 
+// The search for Frostbite's class name stays inside a front-patch module's file image: its .bss is not read (here it cannot be)
+static void check_frostbite_bss(void) {
+    size_t len = 0x100000; uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
+    assert(!mprotect(base + 0x8000, len - 0x8000, PROT_NONE));
+    g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base; g_mod[0].size = len;
+    g_mod[0].text_end = 0x1000; g_mod[0].ro_off = 0x4000; g_mod[0].file_image_len = 0x8000;
+    fb_find(); assert(!fb.n);
+    munmap(base, len);
+}
+
 int main(void) {
+    pid_t bss = fork(); assert(bss >= 0);
+    if (!bss) { check_frostbite_bss(); _exit(0); }
+    int bss_status; assert(waitpid(bss, &bss_status, 0) == bss); assert(WIFEXITED(bss_status) && WEXITSTATUS(bss_status) == 0);
     // Each process starts the production one-time initialization with a fresh build and target.
     for (int i = 0; i < 102; i++) {
         pid_t p = fork(); assert(p >= 0);

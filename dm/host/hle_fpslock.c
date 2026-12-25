@@ -253,7 +253,9 @@ static void fb_find(void) {
     if (!m || m->native_fps_blocked || !m->text_end || !m->ro_off || m->ro_off >= m->size) return;
     static const char cls[] = "SimulationTimeSettings";
     uint8_t *base = m->base, *ro = base + m->ro_off; uint64_t size = m->back_off ? m->back_off : m->size;
-    if (!memmem(ro, (size_t)(size - m->ro_off), "\0SimulationTimeSettings\0", sizeof cls + 1)) return;   // not Frostbite
+    // The name is in the file's read-only data. A front-patch module's .bss follows the file image and can be gigabytes: reading an untouched page of it makes the page resident
+    uint64_t end = m->file_image_len > m->ro_off && m->file_image_len < size ? m->file_image_len : size;
+    if (!memmem(ro, (size_t)(end - m->ro_off), "\0SimulationTimeSettings\0", sizeof cls + 1)) return;   // not Frostbite
     uint64_t rec = fb_find_rec(base, m->ro_off, size, cls, "ForceSimRate", &fb.off_rate, "MaxSimFps", &fb.off_max);
     if (!rec) { LOG("[RED] main: Frostbite's %s found, but not its ForceSimRate and MaxSimFps fields; leaving the simulation rate", cls); return; }
     const uint32_t *t = (const uint32_t *)base; uint64_t nw = m->text_end / 4;

@@ -34026,13 +34026,13 @@ static int big_ind_resolve(const p_draw_idx *di, p_draw_idx *out) {
 // (6 ms of work), and the game ran at 36–54 fps. Instead a compute pass copies each such draw's record into the frame arena, or zeros for a draw past the count, and the draw reads the copy:
 // past the count it draws nothing, and the CPU never waits. As in ixc_run, a compute pass cannot run inside a render pass: at the first such draw with no copy yet, mdx_run copies it and every
 // such draw after it in replay order up to the next write that could change a record or count (a dispatch, copy, fill or texture → buffer copy, which bump g_mdx_epoch; a uniform update only
-// when it covers one: g_mdx_stop), so only a draw met inside an open render pass splits it. Copies are found by record and count address in an open-addressing table, valid for one g_mdx_tag
+// when it covers one: g_mdx_stop), so only a draw met inside an open render pass splits it. Copies are found by record, count address and draw index (mdx_idx) in an open-addressing table, valid for one g_mdx_tag
 // (Kamura Village draws the same records with two counts between the same writes: keyed by the record alone, the second multi-draw found no copy and waited for the GPU each frame)
 #define MDX_SLOTS 65536   // a power of two; a scan fills at most a quarter
 #define MDXR_SLOTS 128    // contiguous OP_MULTI_DRAW ranges masked per epoch via mdx_mask_range (zero g_mdx table pollution)
 static const p_multi_draw *g_mdx_range;   // only while replaying a compact range through the GPU mask
 static uint64_t g_mdx_range_out;          // GPU address of the current record inside a contiguous mdx_mask_range output buffer
-typedef struct { uint64_t ind, cnt, out, tag; uint32_t words; } mdx_ent;   // out: GPU address of the copy, 0 when the record or count is in no Metal buffer (those draws wait, mdi_live); words: full mdx.metal words (low 3 bits word count + high bits for pre-Apple10 pv_mesh)
+typedef struct { uint64_t ind, cnt, out, tag; uint32_t words, i; } mdx_ent;   // out: GPU address of the copy, 0 when the record or count is in no Metal buffer (those draws wait, mdi_live); words: full mdx.metal words (low 3 bits word count + high bits for pre-Apple10 pv_mesh); i: mdx_idx
 typedef struct { uint64_t ind, cnt, out, tag; uint32_t stride, max_n, words; } mdxr_ent;   // contiguous OP_MULTI_DRAW range masked into 48-byte-spaced records at out
 typedef struct { uint64_t ind, site, gpu, tag; void *buf; uint8_t *cpu; } mdx_c0_ent;   // per-draw c0 slice whose +DMSH_C0_MESH_DIM mdx_mask filled on the GPU
 static mdx_ent g_mdx[MDX_SLOTS]; static mdx_c0_ent g_mdx_c0[MDX_SLOTS]; static mdxr_ent g_mdxr[MDXR_SLOTS]; static int g_mdx_n, g_mdx_c0_n, g_mdxr_n; static uint64_t g_mdx_tag = 1, g_mdx_ep = ~0ull, g_mdx_sub, g_mdx_sparse, g_mdx_runs, g_mdx_splits, g_mdx_draws, g_mdx_fast, g_mdx_pre, g_mdx_wr = ~0ull; static const uint8_t *g_mdx_stop;
@@ -34076,12 +34076,15 @@ static int mdxr_find(uint64_t ind, uint64_t cnt, uint32_t stride, uint32_t max_n
     }
     return 0;
 }
-static mdx_ent *mdx_slot(uint64_t ind, uint64_t cnt, uint32_t words) {   // its entry in this tag, or the free slot for it
-    for (uint64_t h = ((ind ^ cnt * 0xD6E8FEB86659FD93ull ^ (uint64_t)words * 0xBF58476D1CE4E5B9ull) * 0x9E3779B97F4A7C15ull) >> 48;; h = (h + 1) & (MDX_SLOTS - 1)) { mdx_ent *e = &g_mdx[h]; if (e->tag != g_mdx_tag || (e->ind == ind && e->cnt == cnt && e->words == words)) return e; }
+// The draw's index in its multi-draw, which mdx_mask compares with the count: two multi-draws can reach one record at different indices, and only one of them may be past the count.
+// 0 where no count is read (an indirect mesh draw, words bit 3), so those draws share a copy whatever their index
+static inline uint32_t mdx_idx(uint32_t words, uint32_t i) { return (words & 7u) >= 4u && !(words & 8u) ? i : 0; }
+static mdx_ent *mdx_slot(uint64_t ind, uint64_t cnt, uint32_t words, uint32_t i) {   // its entry in this tag, or the free slot for it; i: mdx_idx
+    for (uint64_t h = ((ind ^ cnt * 0xD6E8FEB86659FD93ull ^ ((uint64_t)i << 32 | words) * 0xBF58476D1CE4E5B9ull) * 0x9E3779B97F4A7C15ull) >> 48;; h = (h + 1) & (MDX_SLOTS - 1)) { mdx_ent *e = &g_mdx[h]; if (e->tag != g_mdx_tag || (e->ind == ind && e->cnt == cnt && e->words == words && e->i == i)) return e; }
 }
-static int mdx_find_ex(uint64_t ind, uint64_t cnt, uint32_t words, uint64_t *out) {   // → 1 when mdx_run has taken this draw (*out: its copy, or 0)
+static int mdx_find_ex(uint64_t ind, uint64_t cnt, uint32_t words, int i, uint64_t *out) {   // → 1 when mdx_run has taken this draw (*out: its copy, or 0)
     if (!mdx_live()) return 0;
-    const mdx_ent *e = mdx_slot(ind, cnt, words); if (e->tag != g_mdx_tag) return 0;
+    const mdx_ent *e = mdx_slot(ind, cnt, words, mdx_idx(words, (uint32_t)i)); if (e->tag != g_mdx_tag) return 0;
     *out = e->out; return 1;
 }
 static uint64_t mdx_site(const uint8_t *p, const uint8_t *const *ret, int ret_n) {
@@ -34118,15 +34121,15 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
     struct { mdxr_ent *e; uint64_t ind, cnt, span, iblo, cblo; uint32_t stride, max_n, words; } rq[MDXR_SLOTS]; int nrq = 0;
     uint64_t lo = UINT64_MAX, hi = 0; int unk = 0;   // sparse-backing hull of q[] and rq[], for OP_UPDATE_UB checks
     #define MDX_HULL(BLO, BYTES) do { if (!(BLO) || (BYTES) > UINT64_MAX - (BLO)) unk = 1; else { if ((BLO) < lo) lo = (BLO); if ((BLO) + (BYTES) > hi) hi = (BLO) + (BYTES); } } while (0)
-    #define MDX_TAKE(IND, CNT, I, W) do { mdx_ent *e_ = mdx_slot((IND), (CNT), (W)); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){(IND), (CNT), 0, g_mdx_tag, (W)}; g_mdx_n++; \
+    #define MDX_TAKE(IND, CNT, I, W) do { uint32_t i_ = mdx_idx((W), (uint32_t)(I)); mdx_ent *e_ = mdx_slot((IND), (CNT), (W), i_); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){(IND), (CNT), 0, g_mdx_tag, (W), i_}; g_mdx_n++; \
         uint32_t bw_ = (W) & 7u; uint64_t ilen_ = 4ull * (bw_ ? bw_ : 2u); int has_cnt_ = bw_ >= 4u && !((W) & 8u); \
         uint64_t iblo_ = nvn_sparse_backing_span((IND), ilen_), cblo_ = has_cnt_ ? nvn_sparse_backing_span((CNT), 4) : 0; \
         q[nq].e = e_; q[nq].c0 = NULL; q[nq].ind = (IND); q[nq].cnt = (CNT); q[nq].iblo = iblo_; q[nq].cblo = cblo_; q[nq].site = 0; q[nq].i = (uint32_t)(I); q[nq++].words = (W); \
         MDX_HULL(iblo_, ilen_); mdx_hull_add((IND), ilen_); if (has_cnt_) { MDX_HULL(cblo_, 4); mdx_hull_add((CNT), 4); } } } while (0)
-    #define MDX_TAKE_3D(IND, SITE) do { mdx_ent *e_ = mdx_slot((IND), (IND) + 1, 3u); mdx_c0_ent *c0_ = (IND) ? mdx_c0_slot((IND), (SITE)) : NULL; \
+    #define MDX_TAKE_3D(IND, SITE) do { mdx_ent *e_ = mdx_slot((IND), (IND) + 1, 3u, 0); mdx_c0_ent *c0_ = (IND) ? mdx_c0_slot((IND), (SITE)) : NULL; \
         int need_e = e_->tag != g_mdx_tag, need_c = c0_ && c0_->tag != g_mdx_tag; \
         if ((need_e || need_c) && nq < QMAX) { \
-            if (need_e) { *e_ = (mdx_ent){(IND), (IND) + 1, 0, g_mdx_tag, 3u}; g_mdx_n++; } \
+            if (need_e) { *e_ = (mdx_ent){(IND), (IND) + 1, 0, g_mdx_tag, 3u, 0}; g_mdx_n++; } \
             if (need_c) { *c0_ = (mdx_c0_ent){(IND), (SITE), 0, g_mdx_tag, NULL, NULL}; g_mdx_c0_n++; } \
             uint64_t iblo_ = nvn_sparse_backing_span((IND), 12); \
             q[nq].e = need_e ? e_ : NULL; q[nq].c0 = need_c ? c0_ : NULL; q[nq].ind = (IND); q[nq].cnt = (IND) + 1; q[nq].iblo = iblo_; q[nq].cblo = 0; q[nq].site = (SITE); \
@@ -34274,8 +34277,8 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             g_mdx_lo = UINT64_MAX; g_mdx_hi = 0; g_mdx_unknown = 0; g_mdx_stop = NULL;
             for (int k = 0; k < nq; k++) {
                 if (q[k].e || (q[k].words == 3u && q[k].c0)) {
-                    mdx_ent *e_ = mdx_slot(q[k].ind, q[k].cnt, q[k].words);
-                    if (e_->tag != g_mdx_tag) { *e_ = (mdx_ent){q[k].ind, q[k].cnt, 0, g_mdx_tag, q[k].words}; g_mdx_n++; q[k].e = e_; }
+                    uint32_t i_ = mdx_idx(q[k].words, q[k].i); mdx_ent *e_ = mdx_slot(q[k].ind, q[k].cnt, q[k].words, i_);
+                    if (e_->tag != g_mdx_tag) { *e_ = (mdx_ent){q[k].ind, q[k].cnt, 0, g_mdx_tag, q[k].words, i_}; g_mdx_n++; q[k].e = e_; }
                     else q[k].e = NULL;
                 }
                 if (q[k].c0) {
@@ -34365,7 +34368,7 @@ static void mdx_chain(uint64_t cnt, int i, MTLPrimitiveType mp, MTLIndexType it,
 static int mdx_next(const p_draw *dw, const p_draw_idx *di) {
     uint64_t cnt = dw ? dw->mdi_cnt : di->mdi_cnt, out; int i = dw ? dw->mdi_i : di->mdi_i;
     if (!g_mdxc.next || g_mdxc.next != g_exec_cur || !g_enc || g_mdxc.enc != (__bridge const void *)g_enc || g_mdxc.pass != g_stat_pass || g_mdxc.cnt != cnt || g_mdxc.i + 1 != i
-        || passdump() || !mdx_find_ex(dw ? dw->ind : di->ind, cnt, dw ? 4u : 5u, &out) || !out) return 0;
+        || passdump() || !mdx_find_ex(dw ? dw->ind : di->ind, cnt, dw ? 4u : 5u, i, &out) || !out) return 0;
     if (dw) enc_r_draw_indirect(g_enc, g_mdxc.mp, out); else enc_r_draw_indexed_indirect(g_enc, g_mdxc.mp, g_mdxc.it, g_mdxc.ig, g_mdxc.il, out);
     g_stat_draw++; g_ua_rp_bar = g_fb_bar; g_mdx_fast++; g_mdxc.next = g_mdx_range ? g_exec_cur : g_exec_next; g_mdxc.i = i;
     return 1;
@@ -35788,7 +35791,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     uint64_t mdx = 0;   // the masked copy of the record (mdx_run); a draw it could not copy waits for the count instead
     if (mdx_on) { uint64_t ind = dw ? dw->ind : di->ind, cnt = dw ? dw->mdi_cnt : di->mdi_cnt; int i = dw ? dw->mdi_i : di->mdi_i; uint32_t bw = dw ? 4u : 5u;
         if (g_mdx_range_out) mdx = g_mdx_range_out;
-        else if (!mdx_find_ex(ind, cnt, bw, &mdx)) mdx = mdx_run(dw, di);
+        else if (!mdx_find_ex(ind, cnt, bw, i, &mdx)) mdx = mdx_run(dw, di);
         if (!mdx && !mdi_live(cnt, i)) return; }
     else if (!g_enc && g_exec_next) mdx_prescan();   // the pass this draw opens: its multi-draws copied first (see mdx_prescan)
     if (di && !g_wl.on && !g_pvm.on && wide_wanted(di) && !wide_find(di)) wide_run(di);   // 8-bit indices written earlier in this submission: widened on the GPU before the render pass (see wide_run)

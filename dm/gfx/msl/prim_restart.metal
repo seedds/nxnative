@@ -1,4 +1,4 @@
-// Direct triangle lists with NVN primitive restart compacted on the GPU into 32-bit indices and indirect draw arguments (nvn_mtl.m trst_run).
+// Triangle lists with restart and quad strips compacted into 32-bit indices and indirect draw arguments (nvn_mtl.m trst_run).
 #include <metal_stdlib>
 using namespace metal;
 
@@ -8,7 +8,7 @@ struct rjob {
     device uint *args;
     uint count, shift, isz, restart, inst;
     int base;
-    uint binst, _pad;
+    uint binst, flags; // bit 0: quad strip, bit 1: restart disabled
 };
 
 static inline uint read_idx(device const uchar *p, uint i, uint isz, uint shift) {
@@ -25,6 +25,8 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
                              uint tid [[thread_position_in_threadgroup]]) {
     rjob j = jobs[gid];
     if (!j.count) return;
+    bool strip = (j.flags & 1u) != 0;
+    uint width = strip ? 6u : 3u;
 
     threadgroup uint vals[256];
     threadgroup int last_rst[256];
@@ -38,7 +40,7 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
         uint n = min(256u, j.count - base);
         bool in_bounds = tid < n;
         uint v = in_bounds ? read_idx(j.src, base + tid, j.isz, j.shift) : 0u;
-        bool is_rst = !in_bounds || v == j.restart;
+        bool is_rst = !in_bounds || (!(j.flags & 2u) && v == j.restart);
         vals[tid] = v;
         last_rst[tid] = is_rst ? int(tid) : -1;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -52,7 +54,7 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
 
         int lr = last_rst[tid];
         uint run_pos = lr < 0 ? carry_have + tid : tid - uint(lr) - 1u;
-        bool completes = !is_rst && (run_pos % 3u == 2u);
+        bool completes = !is_rst && (strip ? (run_pos >= 3u && (run_pos & 1u)) : run_pos % 3u == 2u);
         emit[tid] = completes ? 1u : 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -63,7 +65,16 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (completes) {
+        if (completes && strip) {
+            // A complete pair after the first closes one quad. At a chunk
+            // boundary the preceding vertices still live in the source.
+            uint i = base + tid, o = out_total + (emit[tid] - 1u) * width;
+            uint a = tid >= 3 ? vals[tid - 3] : read_idx(j.src, i - 3, j.isz, j.shift);
+            uint b = tid >= 2 ? vals[tid - 2] : read_idx(j.src, i - 2, j.isz, j.shift);
+            uint c = tid >= 1 ? vals[tid - 1] : read_idx(j.src, i - 1, j.isz, j.shift);
+            j.dst[o] = a; j.dst[o + 1] = b; j.dst[o + 2] = v;
+            j.dst[o + 3] = a; j.dst[o + 4] = v; j.dst[o + 5] = c;
+        } else if (completes) {
             uint v0 = tid >= 2 ? vals[tid - 2] : carry_v0;
             uint v1 = tid >= 1 ? vals[tid - 1] : carry_v1;
             uint o = out_total + (emit[tid] - 1u) * 3u;
@@ -74,9 +85,11 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid == n - 1u) {
-            out_total += emit[255] * 3u;
+            out_total += emit[255] * width;
             if (is_rst) {
                 carry_have = 0;
+            } else if (strip) {
+                carry_have = run_pos + 1u;
             } else {
                 uint rem = (run_pos + 1u) % 3u;
                 carry_have = rem;

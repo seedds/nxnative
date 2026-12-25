@@ -30,6 +30,19 @@ static void assembly(void) {
     EXPECT("strip count",9,nvn_geo_assemble(5,a,8,1,UINT32_MAX,NULL,0));
     EXPECT("strip write",9,nvn_geo_assemble(5,a,8,1,UINT32_MAX,out,32));
     EXPECT("strip winding and restart",0,memcmp(out,want,sizeof want));
+    {
+        uint32_t strip[]={0,1,2,3,4,5,6,99,7,8,9,10};
+        uint32_t tris[]={0,1,3,0,3,2,2,3,5,2,5,4,7,8,10,7,10,9};
+        EXPECT("quad strip count",18,nvn_geo_assemble(8,strip,12,1,99,NULL,0));
+        EXPECT("quad strip write",18,nvn_geo_assemble(8,strip,12,1,99,out,32));
+        EXPECT("quad strip winding, diagonal and restart",0,memcmp(out,tris,sizeof tris));
+        uint8_t unaligned[sizeof strip + 1];
+        memcpy(unaligned + 1, strip, sizeof strip);
+        EXPECT("quad strip indexed",18,nvn_expand_primitive(out,unaligned+1,12,4,8,1,99));
+        EXPECT("indexed quad strip triangles",0,memcmp(out,tris,sizeof tris));
+        EXPECT("quad strip arrays",12,nvn_expand_primitive(out,NULL,7,0,8,0,0));
+        EXPECT("array quad strip triangles",0,memcmp(out,tris,12*sizeof *out));
+    }
     for(int i=0;i<32;i++) out[i]=123;
     EXPECT("short output rejected",SIZE_MAX,nvn_geo_assemble(5,a,8,1,UINT32_MAX,out,8));
     for(int i=0;i<32;i++) EXPECT("short output untouched",123,out[i]);

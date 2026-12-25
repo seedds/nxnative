@@ -4,13 +4,14 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "nvn_primitive.h"
 
 static int nvn_geo_topology(int prim) {
     switch (prim) {
         case 0: return 0;
         case 1: case 2: case 3: return 1;
         case 10: case 11: return 2;
-        case 4: case 5: case 6: case 7: return 3;
+        case 4: case 5: case 6: case 7: case 8: return 3;
         case 12: return 4;
         default: return -1;
     }
@@ -45,13 +46,19 @@ static size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int 
             case 4: np = n / 3; break;
             case 5: case 6: np = n > 2 ? n - 2 : 0; break;
             case 7: np = n / 4 * 2; break;
+            case 8: np = nvn_quad_strip_triangles(n); break;
             case 10: np = n / 4; break;
             case 11: np = n > 3 ? n - 3 : 0; break;
             case 12: np = n / 6; break;
         }
         if (np > (SIZE_MAX - words) / (size_t)width) return SIZE_MAX;
         if (dst && words + np * width > capacity) return SIZE_MAX;
-        for (size_t i = 0; dst && i < np; i++) {
+        if (dst && prim == 8) {
+            for (size_t i = 0; i < np; i += 2) {
+                const uint32_t *q = src + begin + i;
+                nvn_quad_strip_emit(dst + words + i * 3, q[0], q[1], q[2], q[3]);
+            }
+        } else for (size_t i = 0; dst && i < np; i++) {
             size_t k[6] = {0};
             switch (prim) {
                 case 0: k[0] = i; break;

@@ -43,6 +43,7 @@ Measured on the M4 Pro, in a 1920x1080 window: 60 fps at the title, 44 to 52 fps
 
 ## Found on this game
 
+- [Partially texture-covered sparse virtual segments dropped from `gmem_map`](../../../docs/reference/memory.md#partially-texture-covered-sparse-virtual-segments-dropped-from-gmem_map): intermittent geometry/polygon flickering and missing walls/railings/panels ([GitHub issue #4035](https://github.com/seedds/nxnative/issues/4035)); verified flicker-free in the opening scene on Apple M4 Pro (macOS 27.3.1, 60.0 fps).
 - [RE Engine's 32 GiB virtual allocator and 6.9 GiB GPU pool on Switch 2](../../../docs/reference/memory.md#re-engines-32-gib-virtual-allocator-and-69-gib-gpu-pool-on-switch-2): engine-wide `alias_only` rule (`main+0x12dd99c`, `main+0x12e1938`, `main+0x14ce008`) brings startup alias reach from `+38.41 GiB` to `+4.14 GiB` inside the standard 4.375 GiB free-signed iPhone alias region without `extended-virtual-addressing`.
 - [HFMA2.MMA and half .RELU NaN handling](../../../docs/reference/shaders.md#hfma2mma-the-half-pair-fma-on-the-tensor-pipe): see [validation](#half-relu-validation); no picture symptom has been traced to these instructions.
 - [Raw global memory lookups that start from their last entry](../../../docs/reference/shaders.md#raw-global-memory-lookups-that-start-from-their-last-entry) — on the M6 (macOS 27.2, game v196608), the CPU-compatible address build reached the title screen, rendered both characters and ran the `251426e9d44fd558_b` culling shader with GPU stores and atomics.

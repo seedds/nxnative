@@ -2002,11 +2002,9 @@ static int vtouch_overlaps(uintptr_t lo, uintptr_t hi) {
     return i < g_nvtouch && g_vtouch[i].lo < hi;
 }
 static int big_of(uint64_t addr);
-// Whether live block-linear textures cover p's storage closely enough for gmem_map to skip wiring a duplicate zero-copy buffer.
-// Sparse virtual segments skip when any live block-linear texture overlaps the segment; ordinary non-big pools skip only when live
-// block-linear textures cover the entire pool [p->lo, p->hi) so no sub-allocated raw buffer can live in an uncovered slice.
+// Whether live block-linear textures cover every byte of [p->lo, p->hi) so gmem_map can skip wiring a duplicate zero-copy buffer
+// without dropping any uncovered sub-allocated raw buffer (mixed sparse virtual segments and ordinary pools alike).
 static int pool_vtex_covers_locked(const pool_ent *p) {
-    if (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) return vrange_overlaps(&g_vtex, p->lo, p->hi);
     return vrange_covers(&g_vtex, p->lo, p->hi);
 }
 static int pool_vtex_skippable_locked(const pool_ent *p) {
@@ -27698,7 +27696,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->reach == REACH_SPAN && !p->res) continue;   // emit already-resident REACH_SPANs so interior base segments are not double-wired
         if (!addr_meets(p->lo, p->hi)) continue;
-        // A sparse virtual segment or fully-covered ordinary pool holding only live block-linear textures keeps its texels in Metal textures; do not wire a duplicate zero-copy buffer in gmem_map.
+        // A sparse virtual segment or ordinary pool whose entire range is covered by live block-linear textures keeps its texels in Metal textures; do not wire a duplicate zero-copy buffer in gmem_map.
         if (pool_vtex_skippable_locked(p)) {
             p->gmem_skip = 1;
             continue;

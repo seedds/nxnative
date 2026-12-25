@@ -142,7 +142,7 @@ static void test_fb_caches(void) {
     CHECK(g_args_gen[1] > agen_before, "pool_was_active bypasses inline fast path and dirties stage 1 args");
     CHECK(fs1->fb_c_pass == 0, "pool_was_active draw does not stamp fb_c_pass");
 
-    // 10. Shaders with rf.pool, rf.dyn, rf.bindless, or NVN_RB_TEXU never stamp incompatible caches.
+    // 10. A shader with rf.pool never stamps the caches; one that reads a texture handle in a uniform buffer (NVN_RB_TEXU) does, until that uniform slot changes.
     NvShader *fs_pool = [NvShader new]; fs_pool->stage = 1; fs_pool->rf.pool = 1;
     NvProg *pr_pool = [NvProg new]; pr_pool->sh[1] = fs_pool;
     fb_prepare(pr_pool);
@@ -151,8 +151,22 @@ static void test_fb_caches(void) {
     NvShader *fs_bl = [NvShader new]; fs_bl->stage = 1; fs_bl->rf.bindless = 1; fs_bl->rf.nb = 1;
     fs_bl->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .off = 0, .dtt = MTLTextureType2D};
     NvProg *pr_bl = [NvProg new]; pr_bl->sh[1] = fs_bl;
+    static uint32_t (*handles)[64];   // guest memory (handles are read only in a pool), mapped once: a second map would move test_ubd_caches' pool onto addresses its first run's queued updates still cover
+    if (!handles) { handles = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); CHECK(handles != MAP_FAILED, "mapped guest memory for the handles"); mtl_pool_add(handles, 16384); }
+    handles[0][0] = (uint32_t)tid_other; handles[1][0] = (uint32_t)tid_color; handles[2][0] = (uint32_t)tid_depth;
+    bind_ubo_slot(1, 0, (uintptr_t)handles[0], 256);
     fb_prepare(pr_bl);
-    CHECK(fs_bl->fb_c_pass == 0 && fs_bl->fbd_dser == 0, "bindless/TEXU shader never stamps fb_c_pass or fbd_dser");
+    CHECK(g_fb_n == 0 && fs_bl->fb_c_pass == g_pass.serial && fs_bl->fbd_dser == dtex.serial, "TEXU shader with an unrelated handle stamps fb_c_pass and fbd_dser");
+    bind_ubo_slot(1, 0, (uintptr_t)handles[1], 256);
+    fb_prepare(pr_bl);
+    CHECK(g_fb_n == 1 && fs_bl->fb_c_pass == 0, "a uniform slot with the color attachment's handle invalidates and detects feedback");
+    bind_ubo_slot(1, 0, (uintptr_t)handles[0], 256);
+    if (!g_enc) { R.clear_c[0] = 1; CHECK(rp_begin() != nil, "reopen pass after TEXU snapshot"); }
+    fb_prepare(pr_bl);
+    CHECK(g_fb_n == 0 && fs_bl->fb_c_pass == g_pass.serial && fs_bl->fbd_dser == dtex.serial, "TEXU caches restored with the unrelated handle");
+    bind_ubo_slot(1, 0, (uintptr_t)handles[2], 256);
+    fb_prepare(pr_bl);
+    CHECK(fs_bl->fbd_dser == 0 && (g_fb_n == 1 || g_fb_dread != 0), "a uniform slot with the depth attachment's handle invalidates and detects depth feedback");
 
     // 11. state_reset and mtl_queue_activate bump g_fbc_gen and clear g_vbuf_ubd_clean.
     rp_end();

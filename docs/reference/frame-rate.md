@@ -1312,6 +1312,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Fix:** a second table direct-mapped by 64 KB region is looked at first (`pc_slot_w` in `nvn_mtl.m`), filled and cleared with the page table. Every entry is still checked against its pool's range (`pc_holds`), so only the hit rate changes. It costs about 57 KB more thread-local memory in each thread that looks pools up.
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#found-on-this-game): about 3,500 pools; the lookups were about 5 % of the replay thread on Layer 1400 (a Metal System Trace's time profile of the replay thread before these changes).
 
+### A texture change rebuilt the graphics driver constant buffer
+
+- **Symptom:** A draw changes a direct texture or uniform binding and replay rebuilds its driver constants and entire argument block.
+- **Cause:** The incremental path rejected every shader reading c0, even though direct slot bindings do not move the graphics c0 table. Every storage-buffer slot can affect that table, including slots outside the shader's reflected mask.
+- **Fix:** Allow incremental patches (`encode_args_patch_delta`) and pass-spanning argument reuse (`DM_NVN_ARGS_SUB_CACHE=1`) for ordinary graphics bindings with stable driver inputs. Storage-buffer changes anywhere in the stage and acceleration structure address changes invalidate the old table. Indirect handles, array and image views, unknown stages and changes to other driver constants retain the full encode. `t_args_gen` checks the resulting values on Metal.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### Argument blocks encoded again when only a uniform buffer moved
 
 - **Symptom:** a submit thread busy in `encode_args` with few blocks reused: the per-frame TSV's `@args_enc` close to `@draws`, though most draws keep their textures and samplers.

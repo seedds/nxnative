@@ -7,6 +7,8 @@ module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
+static int test_ounce;
+int dm_sdk_ounce(void) { return test_ounce; }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
 
@@ -24,6 +26,98 @@ static uint64_t reuse_n(void) { uint64_t e, r, p; mtl_args_stats(&e, &r, &p); re
 static uint64_t patch_n(void) { uint64_t e, r, p; mtl_args_stats(&e, &r, &p); return p; }
 static void bind_ssbo(void *addr) { p_bind_buf b = {.stage = 2, .index = 0, .addr = (uint64_t)addr, .size = 64}; state_op(OP_BIND_SSBO, &b); }
 static void bind_ubo(void *addr) { p_bind_buf b = {.stage = 2, .index = 0, .addr = (uint64_t)addr, .size = 16}; state_op(OP_BIND_UBO, &b); }
+
+// Exercise the graphics c0 layout through a geometry-stage kernel. Its only explicit SBUFP is slot 0,
+// but c0 also exposes slot 5 and the NVN2 acceleration structure address table.
+static void c0_delta(uint8_t *data, id<MTLTexture> t1, id<MTLTexture> t2) {
+    const nvn_rbind excluded[] = {
+        {.kind = NVN_RB_IMG}, {.kind = NVN_RB_TEXU, .n = 2}, {.kind = NVN_RB_SAMPU, .sreg = DMSH_SREG_C2, .soff = 1},
+        {.kind = NVN_RB_TEX, .dtt = MTLTextureTypeTextureBuffer}, {.kind = NVN_RB_TEX, .f1d = 1, .tbx = 1},
+        {.kind = NVN_RB_TEX, .reg = 32}, {.kind = NVN_RB_TEXP}, {.kind = NVN_RB_DRV2}
+    };
+    for (size_t i = 0; i < sizeof excluded / sizeof *excluded; i++) {
+        NvShader *other = [NvShader new]; other->rf.nb = 2; other->rf.drv_read[0] = 1;
+        other->rf.drv_read[2] = excluded[i].kind == NVN_RB_DRV2;
+        other->rf.b[0] = (nvn_rbind){.kind = NVN_RB_DRV0}; other->rf.b[1] = excluded[i];
+        CHECK(!args_delta_ok(other), "c0 delta excludes images, arrays, buffer views, pools and c2");
+    }
+    NSString *src = [NSString stringWithFormat:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct A { device uint4 *out [[id(0)]]; constant uint *cb [[id(1)]]; constant uint *c0 [[id(2)]];"
+         "texture2d<float> tex [[id(3)]]; sampler samp [[id(4)]]; };\n"
+         "kernel void test_c0(constant A &a [[buffer(0)]]) {"
+         "  uint r = uint(round(a.tex.sample(a.samp, float2(0.5f), level(0)).r * 255.0f));"
+         "  a.out[a.cb[0]] = uint4(r, a.c0[%d], a.c0[%d], a.c0[%d]); }\n",
+         (DMSH_C0_SSBO_GS + 5 * DMSH_C0_ROW + 8) / 4, DMSH_C0_AS / 4, DMSH_C0_BASE_INSTANCE / 4];
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&error];
+    CHECK(lib != nil, "c0 shader compiles"); if (!lib) return;
+    NvShader *s = shader(lib, @"test_c0");
+    s->rf.nb = 5; s->rf.drv_read[0] = 1;
+    s->rf.b[2] = (nvn_rbind){.kind = NVN_RB_DRV0, .aid = 2};
+    s->rf.b[3] = (nvn_rbind){.kind = NVN_RB_TEX, .aid = 3, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+    s->rf.b[4] = (nvn_rbind){.kind = NVN_RB_SAMPT, .aid = 4};
+    id<MTLComputePipelineState> ps = [g_dev newComputePipelineStateWithFunction:s->fn error:&error];
+    CHECK(ps != nil, "c0 pipeline"); if (!ps) return;
+    uint8_t pixels[64];
+    memset(pixels, 10, sizeof pixels); [t1 replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:pixels bytesPerRow:16];
+    memset(pixels, 20, sizeof pixels); [t2 replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:pixels bytesPerRow:16];
+    samp_par sp = {0}; mtl_reg_samp(95, &sp);
+    const uint32_t expected[][4] = {{10,64,0,0}, {20,64,0,0}, {10,32,0,0}, {20,32,0x123400,0}, {10,32,0x123400,7}};
+    uint32_t *out = (uint32_t *)(data + 8192);
+    memset(out, 0, sizeof expected);
+    test_ounce = 1;
+    mtl_sub_begin(); state_reset(); args_dirty_all();
+    id<MTL4ComputeCommandEncoder> en = enc_c_begin();
+    p_bind_buf dst = {.stage = 2, .index = 0, .addr = (uintptr_t)out, .size = sizeof expected};
+    p_bind_buf extra = {.stage = 2, .index = 5, .addr = (uintptr_t)(data + 12288), .size = 64};
+    state_op(OP_BIND_SSBO, &dst); state_op(OP_BIND_SSBO, &extra);
+    uint64_t e = enc_n(), r = reuse_n(), p = patch_n(), c0 = 0;
+    uint32_t old_base = g_draw_binst; g_draw_binst = 0;
+    for (unsigned i = 0; i < sizeof expected / sizeof *expected; i++) {
+        uint32_t *cb = (uint32_t *)(data + 16384 + i * 256); cb[0] = i; bind_ubo(cb);
+        if (i == 2) { extra.size = 32; state_op(OP_BIND_SSBO, &extra); }
+        if (i == 3) {
+            p_bind_as as = {.stage = 2, .index = 0, .address = 0x123400};
+            as_exec_bind(&as);
+            uint64_t gen = g_args_seq;
+            CHECK(g_args_dgen[2] == gen && gen > s->ab_dgen, "AS bind invalidates c0 in the stage generation sequence");
+            as_exec_bind(&as);
+            CHECK(g_args_seq == gen, "rebinding the same AS preserves the generation");
+        }
+        if (i == 4) g_draw_binst = 7;
+        p_bind_tex1 tex = {.stage = 2, .slot = 0, .h = (95u << 20) | (925u + (i & 1))};
+        state_op(OP_BIND_TEX1, &tex);
+        CHECK(encode_args((id<MTLCommandEncoder>)en, s, 2, 0), "c0 encoded");
+        if (i == 0) {
+            c0 = ((uint64_t *)s->ab_cpu)[2];
+            tex.slot = 7; state_op(OP_BIND_TEX1, &tex);
+            CHECK(encode_args((id<MTLCommandEncoder>)en, s, 2, 0) && reuse_n() == r + 1, "unused TEX slot reuses c0 block");
+        } else if (i == 1) {
+            CHECK(enc_n() == e + 1 && patch_n() == p + 1 && ((uint64_t *)s->ab_cpu)[2] == c0, "TEX + UBO patch keeps c0");
+        } else CHECK(enc_n() == e + i, "SSBO outside reflection, AS and base instance each refresh c0");
+        enc_c_pso(en, ps); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1));
+    }
+    p_bind_handles img = {.stage = 2, .n = 1, .h = {925}};
+    state_op(OP_BIND_IMG, &img);
+    CHECK(encode_args((id<MTLCommandEncoder>)en, s, 2, 0) && enc_n() == e + 5, "image changes still invalidate the whole stage");
+    s->ab_sbuf_epoch = 1;
+    state_op(OP_BIND_TEX1, &(p_bind_tex1){.stage = 2, .slot = 0, .h = (95u << 20) | 926u});
+    CHECK(encode_args((id<MTLCommandEncoder>)en, s, 2, 0) && enc_n() == e + 6, "sparse-buffer blocks stay off the TEX delta path");
+    enc_c_end(en);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "c0 GPU submission completed"); mtl_drain();
+    CHECK(!memcmp(out, expected, sizeof expected), "GPU read each draw's texture, SSBO size, AS address and base instance");
+    // The same c0 guard also covers stage-specific fields outside the slot-generation counters.
+    NvShader *other = [NvShader new]; other->rf.drv_read[0] = 1;
+    other->ab_cbgen = g_cbgen + 1; other->ab_epoch = g_arena_epoch; other->ab_pass = g_pass.serial + 1;
+    other->ab_samples = g_pass.samples + 1;
+    CHECK(!ab_scope_ok(other, 1), "different sample count forbids cross-pass fragment c0 reuse");
+    memcpy(other->ab_mtk_dim, g_mtk_dim, sizeof g_mtk_dim); other->ab_mtk_dim[0]++;
+    other->mesh_kind = 1; CHECK(!ab_mtk_c0_ok(other, 3), "different grid invalidates task c0");
+    other->mesh_kind = 2; CHECK(!ab_mtk_c0_ok(other, 4), "different grid invalidates mesh c0");
+    mtl_reg_samp(95, NULL);
+    g_draw_binst = old_base; test_ounce = 0;
+}
 
 static void composite_slots(void) {
     // NCMP + 1 vertex programs and one fragment program: every vertex program with the fragment one is a combination of its own
@@ -618,6 +712,9 @@ int main(void) { @autoreleasepool {
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pool patch GPU submission completed"); mtl_drain();
         CHECK(outp[0] == mt1.gpuResourceID._impl, "slot 0 read mt1 resource ID before pool fork");
         CHECK(outp[1] == mt2.gpuResourceID._impl && outp[2] == mt2.gpuResourceID._impl, "slots 1 & 2 read mt2 resource ID after encode_args_patch_pool");
+        mtl_reg_tex(926, &pt2, NULL);
+        c0_delta(data, mt1, mt2);
+        mtl_reg_tex(926, NULL, NULL);
         mtl_reg_tex(925, NULL, NULL);
         mtl_tex_release(&pt1); mtl_tex_release(&pt2);
     }

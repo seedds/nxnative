@@ -273,12 +273,21 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     draw_(&tri, NULL);
     CHECK(g_stat_draw == d0 + 1 && g_ed.sc.x == 1 && g_ed.sc.y == 1 && g_ed.sc.width == 2 && g_ed.sc.height == 2 && g_ed_dirty == 0, "valid scissor updated g_ed.sc and drew");
 
-    // 6. Front+back cull skips draw without clearing g_ed_dirty; restoring NONE draws.
+    // 6. Front+back cull skips draw without clearing g_ed_dirty; polygon state is dynamic and does not dirty PSOs.
     p_bind_state st_poly = {.kind = 4};
     poly_st ps_fb = {.cull = NVN_FACE_FRONT_AND_BACK, .front = NVN_FRONT_FACE_CCW, .mode = NVN_POLYGON_MODE_FILL};
     memcpy(st_poly.bytes, &ps_fb, sizeof ps_fb);
     state_op(OP_BIND_STATE, &st_poly);
-    CHECK(g_pso_st_sgen > stgen0 && g_mpso_sgen > mgen0, "OP_BIND_STATE(poly) bumps g_pso_st_sgen and g_mpso_sgen");
+    CHECK(g_pso_st_sgen == stgen0 && g_mpso_sgen == mgen0 && (g_ed_dirty & ED_CULL) != 0, "OP_BIND_STATE(poly) dirties dynamic state without bumping PSO gens");
+    CHECK(bound_tex(-1, 0) == 0 && bound_tex(NVN_RESOURCE_STAGES, 0) == 0 && bound_tex(0, NTEX) == 0, "bound_tex rejects out-of-range stage/reg");
+    CHECK(bound_img(-1, 0) == 0 && bound_img(NVN_RESOURCE_STAGES, 0) == 0 && bound_img(0, 32) == 0, "bound_img rejects out-of-range stage/reg");
+    {
+        int prev_nattr = S.nattr, prev_nstream = S.nstream;
+        p_bind_vattr va_neg = {.n = -1}; p_bind_vstream vs_neg = {.n = -1};
+        state_bind_vattr(&va_neg); state_bind_vstream(&vs_neg);
+        CHECK(S.nattr == 0 && S.nstream == 0, "negative vattr/vstream counts clamp to 0");
+        S.nattr = prev_nattr; S.nstream = prev_nstream;
+    }
     d0 = g_stat_draw;
     draw_(&tri, NULL);
     CHECK(g_stat_draw == d0 && g_ed_dirty != 0, "front+back cull skipped draw without clearing g_ed_dirty");
@@ -639,6 +648,30 @@ static void test_probe_split_depth(void) {
     atomic_store(&g_cur_frame, saved_frame);
 }
 
+static void test_m4_end_up_preserves_cb_state(void) {
+    // Ending encoders on the separate upload command buffer (g_up_cb) must not clear g_cb's barrier/relaxed state.
+    g_last_end_relaxed = 1;
+    g_prim_pend = 1;
+    g_rp_wrote_buf = 1;
+    up_begin();
+    up_flush();
+    CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
+          "up_flush (m4_end_up) preserves g_cb relaxed/prim/wrote state");
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:8 height:8 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:td];
+    CHECK(dt != nil, "created depth texture for tex_zero_fill check");
+    if (dt) {
+        tex_zero_fill(dt);
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
+              "tex_zero_fill render clear on g_up_cb preserves g_cb relaxed/prim/wrote state");
+    }
+    g_last_end_relaxed = 0;
+    g_prim_pend = 0;
+    g_rp_wrote_buf = 0;
+}
+
 int main(void) {
     @autoreleasepool {
         char pso_user_tmp[] = "/tmp/t_draw_cache_pso_user.XXXXXX";
@@ -659,6 +692,7 @@ int main(void) {
             test_cbsize_and_arg_patch(pool);
             test_pso_dyn_vbuf_border_udc(pool);
             test_probe_split_depth();
+            test_m4_end_up_preserves_cb_state();
             mtl_drain();
             mtl_pool_del(pool);
             munmap(pool, plen);

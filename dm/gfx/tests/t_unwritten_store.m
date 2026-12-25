@@ -14,7 +14,7 @@ static tex_t depth = {.magic=MAGIC('T','E','X',0), .serial=99502};
 static prog_t program = {.serial=99503};
 static prog_t remapped_program = {.serial=99504};
 static prog_t no_color_program = {.serial=99505};
-enum { MASKED_COLOR = 8, REMAPPED_COLOR, NO_COLOR_OUTPUT, MODE_COUNT };
+enum { MASKED_COLOR = 8, REMAPPED_COLOR, NO_COLOR_OUTPUT, READONLY_SBUFP, MODE_COUNT };
 static void seed(void) {
     MTL4RenderPassDescriptor *p=[MTL4RenderPassDescriptor new];
     p.colorAttachments[0].texture=tex_mtl(&color);
@@ -63,6 +63,10 @@ static result run(int mode) {
             alias->sh[1]->rf.color_mask=1; alias->sh[1]->rf.nb=1;
             int kinds[]={NVN_RB_IMG,NVN_RB_SBUFP,NVN_RB_SBUFU};
             alias->sh[1]->rf.b[0]=(nvn_rbind){.kind=kinds[(mode-4)%3],.rw=1}; udc_note_draw(alias, 1);
+        } else if (mode==READONLY_SBUFP) { // Read-only SBUFP (sb_ro bit set) must not force unwritten plane stores.
+            NvProg *ro=[NvProg new]; ro->sh[1]=[NvShader new];
+            ro->sh[1]->rf.color_mask=1; ro->sh[1]->rf.nb=1; ro->sh[1]->sb_ro=1u;
+            ro->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.rw=1}; udc_note_draw(ro, 1);
         }
         rp_end();
     }
@@ -105,7 +109,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             good &= on.stencil[i]==(mode==2?0x36:mode==3?0x63:0x2d);
         }
         CHECK(good,"all 64 pixels match hand-computed color/depth/stencil");
-        static const uint8_t saved_per_pixel[MODE_COUNT]={5,1,4,[MASKED_COLOR]=5,[REMAPPED_COLOR]=5,[NO_COLOR_OUTPUT]=9};
+        static const uint8_t saved_per_pixel[MODE_COUNT]={5,1,4,[MASKED_COLOR]=5,[REMAPPED_COLOR]=5,[NO_COLOR_OUTPUT]=9,[READONLY_SBUFP]=5};
         uint64_t want=(uint64_t)width*height*repeats*saved_per_pixel[mode];
         CHECK(on.saved==want,"only provably unchanged planes skip their store");
         printf("mode %d: saved %llu bytes, expected %llu\n",mode,(unsigned long long)on.saved,(unsigned long long)want);

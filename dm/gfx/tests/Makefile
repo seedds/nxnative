@@ -293,6 +293,8 @@ t_refl: t_refl.m ../nvn/nvn_refl.m ../nvn/nvn_refl.h
 	clang -O1 -g -Wall -I../nvn -fobjc-arc -o $@ t_refl.m ../nvn/nvn_refl.m -framework Metal -framework Foundation
 t_hmap: t_hmap.c ../nvn/nvn_hmap.h
 	clang -O1 -Wall -o $@ t_hmap.c
+t_ft_hash: t_ft_hash.c ../nvn/nvn_ft_hash.h
+	clang -O1 -Wall -Wextra -Werror -o $@ t_ft_hash.c
 t_aniso: t_aniso.c ../nvn/nvn_aniso.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_aniso.c
 t_aniso_replay: $(OBJ_DIR)/t/t_aniso_replay.m.o $(MTL_T_OBJ)

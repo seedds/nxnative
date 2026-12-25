@@ -217,7 +217,7 @@ jobs:
           make GAME="$GAME" -j3 CCACHE=ccache tsan-dirty-init tsan-dirty-reuse 2>&1 | tee ../../../logs/t_dirty-tsan.log
           make GAME="$GAME" -j3 CCACHE=ccache present-history-tsan 2>&1 | tee ../../../logs/t_present_history-tsan.log
           # Each name is a test target in dm/gfx/tests/Makefile that runs without a GPU, listed by hand: a test removed there is removed here too
-          tests="t_gfx_suspend t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0"
+          tests="t_gfx_suspend t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_ft_hash t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0"
           make GAME="$GAME" -j3 CCACHE=ccache $tests 2>&1 | tee ../../../logs/gfx-build.log
           python3 - $tests <<'PY'
           import concurrent.futures as cf, pathlib, subprocess, sys, time
@@ -537,7 +537,7 @@ jobs:
           mkdir -p logs
           cd dm/gfx/tests
           # Skip targets already compiled and run by host-tests/sanitizers; compile without -g since these binaries are not run or debugged.
-          covered="t_gfx_suspend t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0 t_perf_order t_perf_order_tsan t_thermal t_thermal_tsan t_gpuarchiver t_gl_imports t_dirty_init_tsan t_dirty_reuse_tsan t_present_history_tsan t_registration_asan t_registration_asan_host t_yaz0_asan"
+          covered="t_gfx_suspend t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_ft_hash t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0 t_perf_order t_perf_order_tsan t_thermal t_thermal_tsan t_gpuarchiver t_gl_imports t_dirty_init_tsan t_dirty_reuse_tsan t_present_history_tsan t_registration_asan t_registration_asan_host t_yaz0_asan"
           all_tests=$(sed -n 's/^\(t_[a-z0-9_]*\):.*/\1/p' Makefile | LC_ALL=C sort -u)
           rem_tests=$(LC_ALL=C comm -23 <(printf '%s\n' $all_tests | LC_ALL=C sort -u) <(printf '%s\n' $covered | LC_ALL=C sort -u))
           echo "$rem_tests" | tr '\n' ' '; echo

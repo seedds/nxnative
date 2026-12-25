@@ -35146,9 +35146,10 @@ static void draw_multi(const p_multi_draw *m) {
         if (m->cnt <= UINT64_MAX - 4) lc_land_storage_range(m->cnt, m->cnt + 4);
         else lc_land_storage_backed();
         if (m->ind) {
-            uint64_t esz = m->stride ? (uint64_t)(uint32_t)m->stride : (m->itype < 0 ? 16ull : 20ull);
-            if (esz && (uint32_t)m->max <= (UINT64_MAX - m->ind) / esz) lc_land_storage_range(m->ind, m->ind + (uint64_t)(uint32_t)m->max * esz);
-            else lc_land_storage_backed();
+            uint64_t lo = m->ind, hi = m->ind, step = m->stride < 0 ? 0 - (uint64_t)m->stride : (uint64_t)m->stride, span;   // the records lie below m->ind when the stride is negative
+            int over = __builtin_mul_overflow(step, (uint64_t)m->max - 1, &span) || (m->stride < 0 ? __builtin_sub_overflow(lo, span, &lo) : __builtin_add_overflow(hi, span, &hi));
+            if (over || __builtin_add_overflow(hi, m->itype < 0 ? 16ull : 20ull, &hi)) lc_land_storage_backed();
+            else lc_land_storage_range(lo, hi);
         }
     }
     p_draw arr = {.prim = m->prim, .instances = 1, .ind = m->ind, .mdi_cnt = m->cnt};
@@ -35158,7 +35159,8 @@ static void draw_multi(const p_multi_draw *m) {
     uint32_t n = (uint32_t)m->max;
     uint32_t pv_ex = !pv_hw() ? pv_mdx_extra_bst(S.bst, dw, di) : 0;
     int big_ind = di && big_ind_should_resolve(di->ibuf);
-    if (!big_ind && n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di) && !pv_ex) {
+    int by_record = pv_ex || m->stride < 0;   // mdx_run_multi masks a range of records that ascends from m->ind
+    if (!big_ind && n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di) && !by_record) {
         uint32_t bw = dw ? 4u : 5u; uint64_t og = 0;
         if (!mdxr_find(m->ind, m->cnt, (uint32_t)m->stride, n, bw, &og)) {
             og = mdx_run_multi(m, 0);
@@ -35191,7 +35193,7 @@ static void draw_multi(const p_multi_draw *m) {
             return;
         }
     }
-    if (!big_ind && n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di) && pv_ex) {
+    if (!big_ind && n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di) && by_record) {
         g_mdx_range = m; g_md_masked_calls++; g_md_masked += n;
     } else {
         n = MIN(n, mdi_count(m->cnt));

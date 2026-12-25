@@ -596,6 +596,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Silver Pines](0100D5B026844000/README.md) | `0100D5B026844000` | 1.0.0 (base) | 21.4.7 | Unity 6000.3.15f1 IL2CPP | NVN | — |
 | [Slay the Spire](010026300BA4A000/README.md) | `010026300BA4A000` | 1.0 (base) | 7.3.2 | libGDX on MonoGame.Switch (BRUTE) | OpenGL | — |
 | [SnowRunner](0100FBD013AB6000/README.md) | `0100FBD013AB6000` | 1.0.42 (Mac opening verified) | 10.4.1 | Saber Interactive's engine, Havok | NVN | [60 fps target](0100FBD013AB6000/README.md#frame-rate) |
+| [SnowRunner](0400B3E026C64000/README.md) | `0400B3E026C64000` | 1.45.1 (Switch 2, Mac tested) | 20.5.15 (Ounce) | Saber Interactive's engine, Havok | NVN2 | — |
 | [SONIC FORCES](0100111004460000/README.md) | `0100111004460000` | 1.1.0 | 1.5.0 | Hedgehog Engine 2, Havok, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps target](0100111004460000/README.md#frame-rate) |
 | [SONIC FORCES (01001270012B6000)](01001270012B6000/README.md) | `01001270012B6000` | 1.1.0 (Mac boot only) | 1.5.0 | Hedgehog Engine 2, Havok, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps target](01001270012B6000/README.md#frame-rate) |
 | [Sonic Frontiers](01004AD014BF0000/README.md) | `01004AD014BF0000` | 1.4.1 | 13.3.2 | Hedgehog Engine 2, CRIWARE | NVN | [60 fps target](01004AD014BF0000/README.md#frame-rate) |

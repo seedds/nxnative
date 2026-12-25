@@ -59,7 +59,7 @@ class LauncherStorageTests(unittest.TestCase):
                             '-framework', 'Foundation', '-framework', 'Network'],
                             capture_output=True, text=True, timeout=300)
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
-            r = subprocess.run([str(exe), str(tmp / 'launcher.json'), str(tmp / 'launcher_mac.json')], capture_output=True, text=True, timeout=60)
+            r = subprocess.run([str(exe), str(tmp / 'launcher.json'), str(tmp / 'launcher_mac.json'), str(tmp)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn('launcher storage: 0 failed', r.stdout)
             self.assertNotIn('launcher: save sync:', r.stderr)

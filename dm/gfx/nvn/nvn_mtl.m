@@ -15239,6 +15239,12 @@ static uint8_t prog_stage_mask(const prog_t *p) {
     if (ser) smc[h] = (smc_ent){ser, gen, m};
     return m;
 }
+// DM_LOCK_SPIN=ab: the host's poll of contended locks (hle_thread.c) follows the DM_AB phases, asked once a frame at present; any other value is the host's own to read
+int mtl_lock_spin_ab(void) {
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("DM_LOCK_SPIN"); m = e && !strncmp(e, "ab", 2) ? sw_mode("DM_LOCK_SPIN", 1) : 1; }
+    return sw_on(m);
+}
 // The submit thread reads the switch lock-free (before g_sub_mu) and latches it for the job.
 int mtl_sub_stream_on(void) {
     static _Atomic int mode = -1;

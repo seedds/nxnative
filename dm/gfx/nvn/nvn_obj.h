@@ -421,6 +421,7 @@ const prog_t *own_prog_record(const prog_t *p);   // immutable host copy of p at
 const prog_t *own_prog_find(uint64_t serial);     // immutable host copy previously registered for serial, or NULL
 void mtl_prog_unpin(prog_t *p); // submit lock held: release a queued descriptor or saved binding
 int mtl_sub_stream_on(void);
+int mtl_lock_spin_ab(void);
 void mtl_prog_snapshot_pin(prog_t *copy, const prog_t *source); // retain the serial without resolving the program on the submit thread
 void mtl_prog_snapshot(prog_t *copy, const prog_t *source); // submit lock held: retain compiled shaders behind owned metadata
 void mtl_prog_prefetch(const prog_t *p);   // loads a new program's shader libraries in the background (nvn_mtl.m)

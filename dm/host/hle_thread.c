@@ -80,6 +80,8 @@ typedef struct thr {
     int last_svc; uint64_t last_lr;
     int closed, refs;           // Reclaim only after handle close, thread exit and the last reference: synchronization waits and a pause in progress (thr_put)
     uint64_t nsvc;             // SVC count (for the state dump)
+    struct lspin { uint32_t owner; uint8_t lost, skip; uint64_t epoch; } lspin[16];   // ArbitrateLock: the owners this thread may wait out without sleeping (lock_spin), by the owner handle's low bits
+    uint64_t nlspin, nlspin_lost, nlspin_seen, nlspin_lost_seen;   // lock waits that ended while the thread polled the word and those that went on to sleep, with both counts at the last power report (dm_yield_top)
     uint64_t nyield, nyield_seen, nbackoff, nbackoff_seen;   // Yields (SleepThread 0/-1/-2) and those the back-off turned into short sleeps, with both counts at the last power report (dm_yield_top)
     uint64_t nclkyield, nclkyield_seen;       // Yields of clock waits (thr_yield), and their count at the last power report
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
@@ -154,8 +156,11 @@ static inline thr_t **wait_head(int kind, uint64_t a) {
     return &g_wait_b[(x ^ (x >> 6) ^ (x >> 12)) & WAIT_MASK];
 }
 
+// Counted up, G held, when a thread handle is made or closed or a thread's priority, core or affinity changes: what a thread noted about another without G holds while it stands (lock_spin_note)
+static _Atomic uint64_t g_thr_epoch = 1;
+static inline void thr_epoch_bump(void) { atomic_store_explicit(&g_thr_epoch, atomic_load_explicit(&g_thr_epoch, memory_order_relaxed) + 1, memory_order_release); }
 static uint32_t h_try_new(int type, void *obj) {     // Caller holds G
-    for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
+    for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; if (type == O_THREAD) thr_epoch_bump(); return 0x1000 + i; }
     return 0;
 }
 static uint32_t h_new(int type, void *obj) {     // Caller holds G
@@ -401,6 +406,52 @@ static inline uint64_t ld64(uint64_t a) { return __atomic_load_n((uint64_t *)a, 
 static inline void st32(uint64_t a, uint32_t v) { __atomic_store_n((uint32_t *)a, v, __ATOMIC_SEQ_CST); }
 static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic_compare_exchange_n((uint32_t *)a, exp, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
 
+// A contended lock that is free again within microseconds. nn::os's mutex is a word the owner's handle is stored in; a thread that finds it taken sets the waiters bit and calls
+// ArbitrateLock, and the owner, seeing the bit, releases through ArbitrateUnlock, which hands the lock to the first waiter. The host's waiter sleeps on its condition variable,
+// and waking it takes about 20 µs on a Mac (the signal, the scheduler, the way back through G), during which the lock belongs to a thread that is not running and every other
+// thread that wants it queues behind: a convoy that moves one lock per wake. A game's job system takes its queue lock for well under a microsecond at a time.
+// Ocarina of Time in Hyrule Field: about 300 contended locks a frame among the main thread and five workers, 1.0 ms of the main thread's 3 ms before the frame's first submit
+// spent asleep in 52 of them; polled instead, 99.9% of the locks are free within 25 µs, after 0.8 µs on average.
+// So ArbitrateLock first polls the word for up to g_lock_spin_ns: Horizon answers success at once when the word is not (owner | waiters bit), which is what the caller gets the
+// moment the owner lets go. The owner's ArbitrateUnlock finds no waiter and clears the word (lock_handoff), and the caller's own code takes the lock as after any success.
+// That is the order of events of a caller that reached the kernel a moment later; nothing else changes, for the cases below are left to the wait as it was:
+// - A caller of higher priority pinned to the owner's core. Its wake is a same-core handoff, the owner waits until it blocks again (note_runnable), and a poll would let both run on.
+//   Whether a pair is one needs the owner's thread, and that needs G: the wait decides it once (lock_spin_note) and the thread keeps the answer by owner handle for as long
+//   as no thread handle, priority, core or affinity changes (g_thr_epoch). A caller polls only an owner it has such an answer for.
+// - core_preempt games: every thread SVC there is a scheduling point for all the threads of a core.
+// - An owner that keeps the lock for longer than the poll (it sleeps holding it, or lost its core): after two polls in a row that ran out, the next eight waits on that owner sleep at once.
+// DM_LOCK_SPIN=<µs> sets the poll's length (default 20), 0 turns it off; ab alternates it with DM_AB (hle_nvn.c feeds the phase through dm_lock_spin_phase)
+static uint64_t g_lock_spin_ns = 20000;
+static _Atomic int g_lock_spin_phase = 1;
+void dm_lock_spin_phase(int on) { atomic_store_explicit(&g_lock_spin_phase, on != 0, memory_order_relaxed); }
+static void lock_spin_init(void) {
+    const char *e = getenv("DM_LOCK_SPIN");
+    if (e && *e && strncmp(e, "ab", 2)) g_lock_spin_ns = strtoull(e, 0, 10) * 1000;
+    if (!g_lock_spin_ns) LOG("DM_LOCK_SPIN=0: a contended lock is waited for asleep from the start");
+    else if (e && *e && strncmp(e, "ab", 2)) LOG("DM_LOCK_SPIN: a contended lock is polled for up to %llu µs before the wait", (unsigned long long)(g_lock_spin_ns / 1000));
+}
+#if defined(__aarch64__)
+#define CPU_RELAX() __asm__ volatile("isb")
+#else
+#define CPU_RELAX() __asm__ volatile("pause")
+#endif
+// Poll the lock word at addr while it is `want`: 1 once it is not, 0 when the poll's time ran out. The clock is read every 16 passes, and not at all in the first 16
+static int lock_spin(uint64_t addr, uint32_t want) {
+    uint64_t t0 = 0;
+    for (unsigned i = 1;; i++) {
+        if (ld32(addr) != want) return 1;
+        CPU_RELAX();
+        if (!(i & 15)) { uint64_t now = now_ns(); if (!t0) t0 = now; else if (now - t0 >= g_lock_spin_ns) return 0; }
+    }
+}
+// Holding G, as t is about to wait for the lock behind owner thread o (handle `owner`): note whether t may poll the next time it finds o holding a lock
+static void lock_spin_note(thr_t *t, thr_t *o, uint32_t owner) {
+    struct lspin *e = &t->lspin[owner & 15];
+    uint64_t ep = atomic_load_explicit(&g_thr_epoch, memory_order_relaxed);
+    int handoff = t->prio < o->prio && t->mask == 1ull << (o->core & 63) && !(o->mask & ~t->mask);   // o's release would be a same-core handoff to t (note_runnable)
+    if (handoff || g_core_preempt || o == t || o->exited) { if (e->owner == owner) e->owner = 0; return; }
+    if (e->owner != owner || e->epoch != ep) *e = (struct lspin){.owner = owner, .epoch = ep};
+}
 // Release the lock at addr: hand it to the first thread waiting on it, or clear it to zero (holding G)
 static void lock_handoff(uint64_t addr) {
     thr_t *w = pick(1, addr); int more = 0;
@@ -743,11 +794,13 @@ static void hitch_init(void) {
     LOG("DM_HITCH_DUMP=%s: host and guest threads are logged when no frame is presented for that many ms", e);
 }
 static void yield_spin_init(void);
+static void lock_spin_init(void);
 // Register the main thread and return its handle (passed to nnosInitialize as the main thread handle)
 uint32_t svc_thread_main_init(void) {
     pthread_key_create(&g_keythr, NULL);
     qos_map_init();
     yield_spin_init();
+    lock_spin_init();
     { const char *e = getenv("DM_PREEMPT"); g_core_preempt = e ? atoi(e) != 0 : DM_GAME_CORE_PREEMPT; }
     pause_install();
     hitch_init();
@@ -1322,9 +1375,10 @@ static void poll_sleep(thr_t *me, int64_t ns) {
 // The threads that yielded or passed through spin waits most since the last call (the power line every 300 frames, hle_nvn.c): "handle name N (back-off sleeps M)", at most two,
 // N the yields (spin wait passes that yielded among them), with the clock waits' yields among them ("; clock waits C"), the spin wait passes and the last one's site ("; spin passes K, last at main+0x…")
 void dm_yield_top(char *out, size_t n) {
-    thr_t *top[2] = {0}; uint64_t d[2] = {0}, b[2] = {0}, c[2] = {0}, cp[2] = {0}, s[2] = {0}, r[2] = {0};
+    thr_t *top[2] = {0}; uint64_t d[2] = {0}, b[2] = {0}, c[2] = {0}, cp[2] = {0}, s[2] = {0}, r[2] = {0}, lsw = 0, lsl = 0;
     g_lock();
     for (thr_t *t = g_all; t; t = t->all) {
+        lsw += t->nlspin - t->nlspin_seen; lsl += t->nlspin_lost - t->nlspin_lost_seen; t->nlspin_seen = t->nlspin; t->nlspin_lost_seen = t->nlspin_lost;
         uint64_t y = t->nyield - t->nyield_seen, bo = t->nbackoff - t->nbackoff_seen, ck = t->nclkyield - t->nclkyield_seen, pr = t->ncwpred - t->ncwpred_seen, sp = t->nspin - t->nspin_seen, k = y + sp;
         t->nyield_seen = t->nyield; t->nbackoff_seen = t->nbackoff; t->nclkyield_seen = t->nclkyield; t->ncwpred_seen = t->ncwpred; t->nspin_seen = t->nspin;
         if (k > r[0]) { top[1] = top[0]; d[1] = d[0]; b[1] = b[0]; c[1] = c[0]; cp[1] = cp[0]; s[1] = s[0]; r[1] = r[0]; top[0] = t; d[0] = y; b[0] = bo; c[0] = ck; cp[0] = pr; s[0] = sp; r[0] = k; }
@@ -1338,7 +1392,8 @@ void dm_yield_top(char *out, size_t n) {
         if (o < n) o += snprintf(out + o, n - o, ")");
     }
     g_unlock();
-    if (!o && n) snprintf(out, n, "none");
+    if (!o && n) o = (size_t)snprintf(out, n, "none");
+    if ((lsw || lsl) && o < n) snprintf(out + o, n - o, "; contended locks polled free %llu, slept after the poll %llu", (unsigned long long)lsw, (unsigned long long)lsl);
 }
 // CPU time of the guest threads since the last call, by Switch priority band (<= 44: the main thread's level and above; 45-59; >= 60) and the three busiest threads with their priority.
 // For the power line (hle_nvn.c power_line): it shows which threads a priority-to-QoS mapping would move and how much CPU they use. secs = the window length
@@ -1482,7 +1537,7 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
     case 0x0C: { g_lock(); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);
         regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)t->prio : 0; g_unlock(); return 1; }
     case 0x0D: { g_lock(); thr_t *t = h_get((uint32_t)regs[0], O_THREAD);   // SetThreadPriority; under DM_QOS_MAP the class follows (now on the calling thread, else at the target's next SVC)
-        if (t) { t->prio = (int)regs[1]; if (g_qos_map) { if (t == (me ? me : cur())) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
+        if (t) { if (t->prio != (int)regs[1]) thr_epoch_bump(); t->prio = (int)regs[1]; if (g_qos_map) { if (t == (me ? me : cur())) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
         regs[0] = t ? 0 : R_BAD_HANDLE; g_unlock(); return 1; }
     // The handle queries below hold G across lookup and read, as every other thread SVC does: CloseHandle frees an exited thread under G, and a lookup without it could read a freed object
     case 0x0E: { g_lock(); thr_t *t = h_get((uint32_t)regs[2], O_THREAD);
@@ -1496,6 +1551,7 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
             // Otherwise GetCurrentProcessorNumber reports core 0 even for threads pinned to cores 1 / 2, and a job system with per-core queues (SMBW's BaseProcExecutor) takes core 0's work while nobody drains the queues of cores 1 / 2
             if (mask && (core < 0 || !(mask >> core & 1))) core = __builtin_ctzll(mask);
             // The final values only, each in one store: GetCurrentProcessorNumber on the target reads them without G
+            if (mask != t->mask || core != t->core) thr_epoch_bump();
             __atomic_store_n(&t->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&t->core, core, __ATOMIC_RELAXED); }
         g_unlock();
         regs[0] = t ? 0 : R_BAD_HANDLE; return 1;
@@ -1567,6 +1623,12 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
 
     case 0x1A: {  // ArbitrateLock(w0 owner handle, x1 address, w2 this thread's tag)
         thr_t *t = me ? me : cur(); uint64_t addr = regs[1]; uint32_t owner = (uint32_t)regs[0];
+        struct lspin *ls = &t->lspin[owner & 15];
+        if (g_lock_spin_ns && ls->owner == owner && owner && ls->epoch == atomic_load_explicit(&g_thr_epoch, memory_order_acquire) && atomic_load_explicit(&g_lock_spin_phase, memory_order_relaxed)) {
+            if (ls->skip) ls->skip--;
+            else if (lock_spin(addr, owner | WAITERS_BIT)) { ls->lost = 0; t->nlspin++; regs[0] = 0; return 1; }   // the word changed: success, as Horizon answers a tag that does not match
+            else { t->nlspin_lost++; if (++ls->lost >= 2) { ls->lost = 0; ls->skip = 8; } }
+        }
         g_lock();
         int64_t r = 0; int no_owner = 0;
         if (ld32(addr) == (owner | WAITERS_BIT)) {
@@ -1576,6 +1638,7 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
             thr_t *o = owner == H_CUR_THREAD ? NULL : h_peek(owner, O_THREAD);
             if (!o) { r = R_BAD_HANDLE; no_owner = 1; }
             else { t->waddr = addr; t->wtag = (uint32_t)regs[2];
+                lock_spin_note(t, o, owner);
                 // Under DM_QOS_MAP the owner runs at least at this thread's class until the lock is handed over (the Horizon kernel lends the waiter's priority the same way): a user-interactive
                 // waiter is never held up by a utility-class owner on a slow core
                 pthread_override_t ov = g_qos_map && o->pt && !o->exited && t->qos > o->qos ? pthread_override_qos_class_start_np(o->pt, (qos_class_t)t->qos, 0) : NULL;
@@ -1733,7 +1796,7 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
             g_h[i].type = O_FREE; g_h[i].obj = NULL;
         } else if (i > 0 && i < MAX_H && g_h[i].type == O_THREAD) {
             thr_t *t = g_h[i].obj;
-            g_h[i].type = O_FREE; g_h[i].obj = NULL;
+            g_h[i].type = O_FREE; g_h[i].obj = NULL; thr_epoch_bump();
             t->closed = 1;
             if (!t->started) pthread_cond_broadcast(&t->cv);   // a thread that never started ends now (thread_main)
             if (t->exited && !t->refs) thr_free(t);

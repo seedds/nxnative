@@ -70,7 +70,7 @@ static thr_t *new_thread(void) {
     return t;
 }
 static _Atomic uint32_t *word_new(uint32_t v) {   // a lock word or condition key of its own for each case
-    static _Atomic uint32_t words[32]; static int n;
+    static _Atomic uint32_t words[96]; static int n;
     assert(n < (int)(sizeof words / sizeof *words));
     atomic_store(&words[n], v); return &words[n++];
 }
@@ -113,8 +113,24 @@ static void waits_for(const char *what, thr_t *caller, uint32_t owner) {
           what, settled(s), (unsigned long long)c->r[0], atomic_load(w), caller->handle);
 }
 
+// One contended ArbitrateLock of `caller` on a word that names `owner`, released by ArbitrateUnlock: 1 when the caller polled the word and got success with the lock left free
+// for its own code (never a waiter: the release cleared the word), 0 when it waited and the release handed it the lock, -1 for anything else.
+// expect_wait: the release comes once the wait is registered; otherwise after 20 ms, which a poll of 10 s is still inside
+static int lock_round(thr_t *caller, uint32_t owner, int expect_wait) {
+    _Atomic uint32_t *w = word_new(owner | WAITERS_BIT);
+    uint64_t polled = caller->nlspin;
+    call_t *c = call_start(caller, 0x1A, owner, (uint64_t)w, caller->handle, 0);
+    if (expect_wait) { if (call_settle(c, 1) != 0) return -1; }
+    else usleep(20000);
+    uint64_t r[31] = {(uint64_t)w}; svc_thread(0x1B, r);
+    if (call_settle(c, 0) != 1 || c->r[0] != 0) return -1;
+    uint32_t v = atomic_load(w);
+    if (caller->nlspin == polled + 1 && v == 0 && !wait_kind(caller)) return 1;
+    return caller->nlspin == polled && v == caller->handle ? 0 : -1;
+}
+
 int main(void) {
-    alarm(30);
+    alarm(60);
     assert(!pthread_key_create(&g_key18, NULL) && !pthread_key_create(&g_keytls, NULL) && !pthread_key_create(&g_keytlr, NULL) && !pthread_key_create(&g_keygate, NULL));
     guest_thread_init();
     uint32_t self = svc_thread_main_init();
@@ -243,6 +259,49 @@ int main(void) {
             CHECK(s == 1 && c->r[0] == 0 && atomic_load(lock) == w->handle, "SignalProcessWideKey, lock word naming a thread: ArbitrateUnlock hands it the lock (%s, result %#llx, word %#x)",
                   settled(s), (unsigned long long)c->r[0], atomic_load(lock));
         }
+    }
+
+    // A contended lock is polled before the wait (lock_spin): only behind an owner the caller has waited for before, with no thread change since, and never by a caller
+    // whose wake would be a same-core handoff. The poll is 10 s here, so that a release 20 ms into it is inside it on any machine
+    {
+        uint64_t spin = g_lock_spin_ns; g_lock_spin_ns = 10000000000ull;
+        thr_t *a = new_thread(), *o = new_thread();
+        int first = lock_round(a, o->handle, 1), second = lock_round(a, o->handle, 0), third = lock_round(a, o->handle, 0);
+        CHECK(first == 0, "lock poll: the first wait behind an owner sleeps and is handed the lock (%d)", first);
+        CHECK(second == 1 && third == 1, "lock poll: the next ones poll, get success when the owner lets go, and the word is left free (%d, %d)", second, third);
+        // a thread's priority changes: what the caller noted no longer stands, and the next wait decides again
+        { uint64_t r[31] = {o->handle, 43}; assert(svc_thread(0x0D, r) && !r[0]); }
+        int after = lock_round(a, o->handle, 1), again = lock_round(a, o->handle, 0);
+        CHECK(after == 0 && again == 1, "lock poll: after SetThreadPriority the caller waits once (%d), then polls again (%d)", after, again);
+        // the DM_AB phase without it
+        dm_lock_spin_phase(0); int off = lock_round(a, o->handle, 1); dm_lock_spin_phase(1); int on = lock_round(a, o->handle, 0);
+        CHECK(off == 0 && on == 1, "lock poll: off in a DM_AB phase without it (%d), on in the next (%d)", off, on);
+        // a caller of higher priority pinned to the owner's core: its wake is a same-core handoff, so it always waits
+        thr_t *hi = new_thread(), *lo = new_thread();
+        g_lock(); hi->prio = 30; hi->core = 1; hi->mask = 2; lo->prio = 44; lo->core = 1; lo->mask = 2; thr_epoch_bump(); g_unlock();   // core 1: the releases below come from this thread, on core 0
+        int h1 = lock_round(hi, lo->handle, 1), h2 = lock_round(hi, lo->handle, 1), l1 = lock_round(lo, hi->handle, 1), l2 = lock_round(lo, hi->handle, 0);
+        CHECK(h1 == 0 && h2 == 0, "lock poll: a higher-priority caller pinned to the owner's core waits every time (%d, %d)", h1, h2);
+        CHECK(l1 == 0 && l2 == 1, "lock poll: the lower-priority one of that pair polls behind the other (%d, %d)", l1, l2);
+        // core_preempt: no polls
+        thr_t *p = new_thread(), *q = new_thread();
+        g_core_preempt = 1; int c1 = lock_round(p, q->handle, 1), c2 = lock_round(p, q->handle, 1); g_core_preempt = 0;
+        CHECK(c1 == 0 && c2 == 0, "lock poll: none with core_preempt (%d, %d)", c1, c2);
+        // an owner handle closed since the caller noted it: InvalidHandle at once, not after a poll
+        { uint64_t r[31] = {o->handle}; assert(svc_thread(0x16, r) && !r[0]); }
+        { uint32_t v = o->handle | WAITERS_BIT; _Atomic uint32_t *w = word_new(v);
+          call_t *c = call_start(a, 0x1A, o->handle, (uint64_t)w, a->handle, 0); int s = call_settle(c, 1);
+          CHECK(s == 1 && c->r[0] == R_BAD_HANDLE && atomic_load(w) == v, "lock poll: a closed owner handle answers InvalidHandle at once (%s, result %#llx)", settled(s), (unsigned long long)c->r[0]); }
+        // polls that run out (the owner keeps the lock longer than the poll): after two in a row the next eight waits sleep at once
+        thr_t *b = new_thread(), *k = new_thread();
+        int n0 = lock_round(b, k->handle, 1);
+        g_lock_spin_ns = 2000000;
+        int r1 = lock_round(b, k->handle, 1), r2 = lock_round(b, k->handle, 1); uint64_t lost = b->nlspin_lost;
+        g_lock_spin_ns = 10000000000ull;
+        int skipped = 1; for (int i = 0; i < 8; i++) if (lock_round(b, k->handle, 1) != 0) skipped = 0;
+        int back = lock_round(b, k->handle, 0);
+        CHECK(n0 == 0 && r1 == 0 && r2 == 0 && lost == 2, "lock poll: two polls of 2 ms run out and the caller sleeps (%d, %d, %d; %llu ran out)", n0, r1, r2, (unsigned long long)lost);
+        CHECK(skipped && b->nlspin_lost == 2 && back == 1, "lock poll: the next eight waits sleep without a poll, the ninth polls again (%d, %llu, %d)", skipped, (unsigned long long)b->nlspin_lost, back);
+        g_lock_spin_ns = spin;
     }
 
     if (g_fails) printf("FAILED: %d/%d\n", g_fails, g_checks); else printf("all passed: %d/%d\n", g_checks, g_checks);

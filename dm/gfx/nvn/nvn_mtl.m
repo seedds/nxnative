@@ -193,9 +193,12 @@ static dispatch_group_t g_present_readbacks;   // Asynchronous screenshot and lu
 static _Atomic uint32_t g_present_qos;
 #define ALLOC_MAX 8
 enum { ALLOC_SHARE = 64 };   // submissions one allocator serves before the next takes another (see g_alloc_fence)
-// The most submissions mtl_sub_begin lets stand uncompleted: ALLOC_MAX allocators of ALLOC_SHARE submissions each. It sizes what is held per submission in flight (POST_RING, VIS_RING)
-enum { SUB_FLIGHT_MAX = ALLOC_MAX * ALLOC_SHARE };
-static id<MTL4CommandAllocator> g_alloc4[ALLOC_MAX]; static int g_alloc_n, g_alloc_cur;   // Command allocator pool of the main submission: at start pick one the GPU has finished with, create a new one if there is none (wait only at the cap)
+// The most submissions mtl_sub_begin lets stand uncompleted: two pools (Q0 + Q1 under DM_NVN_MTLQ2) of ALLOC_MAX allocators of ALLOC_SHARE submissions each. It sizes what is held per submission in flight (POST_RING, VIS_RING)
+enum { SUB_FLIGHT_MAX = 2 * ALLOC_MAX * ALLOC_SHARE };
+static id<MTL4CommandAllocator> g_alloc4[ALLOC_MAX]; static int g_alloc_n, g_alloc_cur;   // Command allocator pool of the main (Q0) submission: at start pick one whose Metal feedback has returned, create a new one if there is none (wait only at the cap)
+static id<MTL4CommandAllocator> g_q1_alloc4[ALLOC_MAX]; static int g_q1_alloc_n, g_q1_alloc_cur;   // DM_NVN_MTLQ2: separate command allocator pool for Q1 (g_q4b) async-compute submissions so Q0 and Q1 never share an allocator concurrently
+static int g_alloc_cur_q, g_q2_alloc_hint;   // active submission's allocator pool (0 = Q0, 1 = Q1); hint from mtl_sub_alloc_q() consumed by mtl_sub_begin()
+static inline id<MTL4CommandAllocator> cur_alloc4(void) { return g_alloc_cur_q ? g_q1_alloc4[g_q1_alloc_cur] : g_alloc4[g_alloc_cur]; }
 static id<MTL4CommandAllocator> g_up_alloc4[3];
 // Present allocators by ticket % 3; 3 to 5 for the pictures frame generation shows after their generated frames (g_fg_owe, made at the first), which would otherwise take
 // the allocator their generated frame took one tick before and wait on the display link thread until the GPU has run it (present_now)
@@ -308,6 +311,7 @@ static os_unfair_lock g_mu = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t g_done;                 // GPU complete and all CPU-visible effects through this fence published
+static _Atomic uint64_t g_fb_done;              // Highest fence through which Metal's real commit feedback has run (never advanced by post_early or g_q2_dep; gates MTL4CommandAllocator reset/release)
 static _Atomic(uint32_t *) g_mesh_scr;         // the mesh scratch buffer's head words, once made (nvn_geometry.inc mesh_scratch): post_complete publishes g_done there
 static _Atomic uint64_t g_arena_made, g_arena_live, g_arena_live_bytes, g_arena_freed, g_arena_freed_bytes;
 static uint64_t g_cm_mdraws;
@@ -316,8 +320,9 @@ static int g_allocprof = -1; static uint64_t g_ap_bytes[64], g_ap_fn[8];
 static uint64_t g_md_masked_calls, g_md_masked, g_md_counted_calls, g_md_counted;   // indirect-count multi-draws: masked (every record up to the maximum encoded) and counted, with the draws each encoded
 static uint64_t g_cm_in[4], g_cm_out, g_cm_inn[4]; static int g_cm_kind = -1;   // DM_NVN_ALLOCPROF=2: command memory added inside render [0] / compute [1] encoders, and between encoders
 static void cm_enc_mark(int kind) {   // kind 0 / 1: an encoder begins; -1: it ends
-    if (g_allocprof != 2 || !g_alloc4[g_alloc_cur]) return;
-    static __unsafe_unretained id last; static uint64_t lz; id a = g_alloc4[g_alloc_cur]; uint64_t z = ((id<MTL4CommandAllocator>)a).allocatedSize;
+    id<MTL4CommandAllocator> a = g_allocprof == 2 ? cur_alloc4() : nil;
+    if (!a) return;
+    static __unsafe_unretained id last; static uint64_t lz; uint64_t z = a.allocatedSize;
     if (a == last && z >= lz) { if (g_cm_kind >= 0) g_cm_in[g_cm_kind] += z - lz; else g_cm_out += z - lz; }   // kinds 2 / 3: a render / compute encoder being made
     last = a; lz = z; g_cm_kind = kind; if (kind >= 0) g_cm_inn[kind]++;
 }
@@ -3601,12 +3606,17 @@ enum { GSR_N = 16384 };
 static struct { uint64_t fence, lo, hi; } g_gsr[GSR_N]; static uint64_t g_gsr_n; static int g_gml_on;
 static pthread_mutex_t g_gsr_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_alloc_fence[ALLOC_MAX]; static uint64_t g_alloc_waits, g_alloc_grown;
+static uint64_t g_q1_alloc_fence[ALLOC_MAX];
 // The submissions of one frame share an allocator: Metal lets an allocator serve command buffers one after another and asks only that all of them are complete before its reset
 // (MTL4CommandBuffer.h), which is what its fence, the last one's, says. So the pool holds an allocator per frame in flight, not per submission. Since the queue replays a guest
 // submission in pieces (nvn_queue.inc), a game makes many small ones a frame: Ocarina of Time's 28-37 took the pool's 8 about once a frame, and the submit thread waited for the
-// GPU (PR #2090). ALLOC_SHARE bounds an allocator's memory while no frame ends (a loading screen): after that many submissions the next takes another
+// GPU (PR #2090). ALLOC_SHARE bounds an allocator's memory while no frame ends (a loading screen): after that many submissions the next takes another.
+// Under DM_NVN_MTLQ2, Q1 (g_q4b) uses its own pool (g_q1_alloc4) so Q0 and Q1 never share one MTL4CommandAllocator concurrently, and recycling/reset/dealloc is gated on g_fb_done
+// (Metal's real commit feedback, not early SharedEvent / cross-queue g_done) so IOGPUNotificationQueue has completed every command buffer before its allocator is reset or released.
 static _Atomic uint64_t g_cur_frame;
-static uint64_t g_alloc_frame, g_alloc_shared, g_alloc_shares; static int g_alloc_used;   // the current allocator: the frame it was taken in, the submissions it has served since its reset; submissions that shared one so far
+static uint64_t g_alloc_frame, g_alloc_shared, g_alloc_shares; static int g_alloc_used;   // the current Q0 allocator: the frame it was taken in, the submissions it has served since its reset; submissions that shared one so far
+static uint64_t g_q1_alloc_frame, g_q1_alloc_shared; static int g_q1_alloc_used;          // the same for Q1 (DM_NVN_MTLQ2)
+void mtl_sub_alloc_q(int q) { g_q2_alloc_hint = q ? 1 : 0; }
 int mtl_wait(uint64_t fence, uint64_t timeout_ns);
 static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site);
 static void up_flush(void);
@@ -3769,26 +3779,38 @@ void mtl_sub_begin(void) {
     atomic_store(&g_sub_open, g_fence + 1); atomic_thread_fence(memory_order_seq_cst);   // before any pool lookup of this submission (pool_gone_release); only this thread moves g_fence
     g_cb = rec_cb_new();
     // Do not wait for the GPU mid-frame (hot real device: with a fixed rotation of 3, when the GPU cannot keep up every frame blocks here, and the submit thread runs at low frequency after waking, instruction count −18% but CPU time +49%):
-    // pick an allocator the GPU has finished with; if all are in use create a new one; only at the cap wait for the oldest one. How far ahead it runs is bounded by the wait where the game acquires the swapchain texture, same as the old interface.
-    int alloc_i = -1; uint64_t done = g_done, alloc_frame = atomic_load(&g_cur_frame);
-    int alloc_share = g_alloc_used && g_alloc_frame == alloc_frame && g_alloc_shared < ALLOC_SHARE && allocprof_level() != 2;
-    if (alloc_share) alloc_i = g_alloc_cur;
-    for (int i = 0; alloc_i < 0 && i < g_alloc_n; i++) if (g_alloc_fence[i] <= done) { alloc_i = i; break; }
-    if (alloc_i < 0 && g_alloc_n < ALLOC_MAX) { NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
-        g_alloc4[g_alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae]; if (!g_alloc4[g_alloc_n]) MDIE("failed to create a new MTL4CommandAllocator: %s", ae.localizedDescription.UTF8String);
-        alloc_i = g_alloc_n++; g_alloc_grown++; }
-    if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait_at(g_alloc_fence[alloc_i], UINT64_MAX, WS_ALLOC); }
-    if (allocprof_level() == 2) {   // the GPU is done with this allocator (picked free, or waited for): what it holds is the last submission encoded with it
-        if (g_alloc4[alloc_i].allocatedSize) { uint64_t z = g_alloc4[alloc_i].allocatedSize; g_cm_sub_n++; g_cm_sub_sum += z; if (z > g_cm_sub_max) g_cm_sub_max = z;
+    // pick an allocator whose Metal commit feedback has completed (g_fb_done); if all are in use create a new one; only at the cap wait for the oldest one. How far ahead it runs is bounded by the wait where the game acquires the swapchain texture, same as the old interface.
+    int alloc_q = (q2_active_sub() && g_q2_alloc_hint) ? 1 : 0;
+    g_q2_alloc_hint = 0;
+    id<MTL4CommandAllocator> __strong *alloc_pool = alloc_q ? g_q1_alloc4 : g_alloc4;
+    uint64_t *alloc_fences = alloc_q ? g_q1_alloc_fence : g_alloc_fence;
+    int *alloc_n = alloc_q ? &g_q1_alloc_n : &g_alloc_n;
+    int *alloc_cur = alloc_q ? &g_q1_alloc_cur : &g_alloc_cur;
+    int *alloc_used = alloc_q ? &g_q1_alloc_used : &g_alloc_used;
+    uint64_t *alloc_frame_p = alloc_q ? &g_q1_alloc_frame : &g_alloc_frame;
+    uint64_t *alloc_shared_p = alloc_q ? &g_q1_alloc_shared : &g_alloc_shared;
+    int alloc_i = -1; uint64_t fb_done = atomic_load_explicit(&g_fb_done, memory_order_acquire), alloc_frame = atomic_load(&g_cur_frame);
+    int alloc_share = *alloc_used && *alloc_frame_p == alloc_frame && *alloc_shared_p < ALLOC_SHARE && allocprof_level() != 2;
+    if (alloc_share) alloc_i = *alloc_cur;
+    for (int i = 0; alloc_i < 0 && i < *alloc_n; i++) if (alloc_fences[i] <= fb_done) { alloc_i = i; break; }
+    if (alloc_i < 0 && *alloc_n < ALLOC_MAX) { NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
+        ad.label = alloc_q ? [NSString stringWithFormat:@"nvn-mtl q1 allocator %d", *alloc_n] : [NSString stringWithFormat:@"nvn-mtl allocator %d", *alloc_n];
+        alloc_pool[*alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae]; if (!alloc_pool[*alloc_n]) MDIE("failed to create a new MTL4CommandAllocator: %s", ae.localizedDescription.UTF8String);
+        alloc_i = (*alloc_n)++; g_alloc_grown++; }
+    if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < *alloc_n; i++) if (alloc_fences[i] < alloc_fences[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait_at(alloc_fences[alloc_i], UINT64_MAX, WS_ALLOC); }
+    if (allocprof_level() == 2) {   // Metal commit feedback is done with this allocator (picked free, or waited for): what it holds is the last submission encoded with it
+        if (alloc_pool[alloc_i].allocatedSize) { uint64_t z = alloc_pool[alloc_i].allocatedSize; g_cm_sub_n++; g_cm_sub_sum += z; if (z > g_cm_sub_max) g_cm_sub_max = z;
             int hb = 0; while (hb < 6 && z >= (4ull << 20) << hb) hb++; g_cm_hist[hb]++; }
-        { uint64_t ne = g_cm_enc - g_cm_enc0, nd = g_cm_mdraws - g_cm_mdraws0, zz = g_alloc4[g_alloc_cur].allocatedSize;   // the submission just ended was encoded with g_alloc_cur
+        { uint64_t ne = g_cm_enc - g_cm_enc0, nd = g_cm_mdraws - g_cm_mdraws0, zz = cur_alloc4() ? cur_alloc4().allocatedSize : 0;   // the submission just ended was encoded with the previous allocator
           if (zz > g_cm_big_z) { g_cm_big_z = zz; g_cm_big_enc = ne; g_cm_big_draws = nd; } g_cm_enc0 = g_cm_enc; g_cm_mdraws0 = g_cm_mdraws; }
-        g_alloc4[alloc_i] = [g_dev newCommandAllocatorWithDescriptor:[MTL4CommandAllocatorDescriptor new] error:nil]; g_cm_last = 0;
+        [alloc_pool[alloc_i] reset];   // return storage shmem to the pool explicitly before releasing the allocator
+        alloc_pool[alloc_i] = [g_dev newCommandAllocatorWithDescriptor:[MTL4CommandAllocatorDescriptor new] error:nil]; g_cm_last = 0;
     }
-    g_alloc_cur = alloc_i;
-    if (alloc_share) { g_alloc_shared++; g_alloc_shares++; }
-    else { [g_alloc4[alloc_i] reset]; g_alloc_frame = alloc_frame; g_alloc_shared = 1; g_alloc_used = 1; }
-    [g_cb beginCommandBufferWithAllocator:g_alloc4[alloc_i]];
+    g_alloc_cur_q = alloc_q;
+    *alloc_cur = alloc_i;
+    if (alloc_share) { (*alloc_shared_p)++; g_alloc_shares++; }
+    else { [alloc_pool[alloc_i] reset]; *alloc_frame_p = alloc_frame; *alloc_shared_p = 1; *alloc_used = 1; }
+    [g_cb beginCommandBufferWithAllocator:alloc_pool[alloc_i]];
     ts_sub_begin();
     g_commit_blocks = [NSMutableArray array];
     bcp_img_seen_scan();
@@ -6408,6 +6430,7 @@ static int g_q2_want, g_q2_mq, g_q2_upl_dirty, g_up_gpu_read, g_up_reuse;
 static uint64_t g_q2_need[2], g_q2_up_fence0;
 static _Atomic uint8_t g_fmq[POST_RING];
 static _Atomic uint64_t g_fdone[POST_RING];
+static _Atomic uint64_t g_fb_fdone[POST_RING];   // per-fence real-feedback completion marker (DM_NVN_MTLQ2; gates g_fb_done)
 static _Atomic uint64_t g_q2_dep[POST_RING];   // by fence: the highest fence of the other Metal queue that its own queue waits for on the GPU before it (q2_dep_note), 0 with none
 static _Atomic uint64_t g_q2_stat[Q2S_N], g_q2_sig[2], g_q2_wait_cmt;
 static uint64_t g_q2_wait_seq;
@@ -6431,6 +6454,10 @@ uint64_t mtl_q2_last(int k) { return atomic_load_explicit(&g_q2_sig[k], memory_o
 static uint64_t q2_done_through(uint64_t done) {
     while (atomic_load_explicit(&g_fdone[(done + 1) % POST_RING], memory_order_acquire) == done + 1) done++;
     return done;
+}
+static uint64_t q2_fb_done_through(uint64_t fb) {
+    while (atomic_load_explicit(&g_fb_fdone[(fb + 1) % POST_RING], memory_order_acquire) == fb + 1) fb++;
+    return fb;
 }
 static void q2_qdone_raise(int q, uint64_t f) {
     uint64_t c = atomic_load_explicit(&g_qdone[q], memory_order_relaxed);
@@ -6851,7 +6878,7 @@ static void post_one(uint64_t f, uint64_t fence, uint64_t now, uint64_t c0, uint
     if (start > now) start = now;
     post_run(r, f == fence && c1 ? c0 : seg_ts() ? start : 0, f == fence && c1 ? c1 : seg_ts() ? now : 0);
 }
-static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
+static void post_complete_(uint64_t fence, uint64_t c0, uint64_t c1, int from_fb) {
     uint64_t now = guest_ns();
     if (q2_active()) {
         // The queue ran this fence after the fences of the other queue it waited for, so their records are due too, and before its own: the waiter released here may read or reset
@@ -6872,6 +6899,12 @@ static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
             while (completed < through && !atomic_compare_exchange_weak_explicit(&g_rc_complete, &completed, through, memory_order_release, memory_order_relaxed)) {}
             g_done = through;
         }
+        if (from_fb) {
+            atomic_store_explicit(&g_fb_fdone[fence % POST_RING], fence, memory_order_release);
+            uint64_t fb = q2_fb_done_through(atomic_load_explicit(&g_fb_done, memory_order_relaxed));
+            if (fb > atomic_load_explicit(&g_fb_done, memory_order_relaxed))
+                atomic_store_explicit(&g_fb_done, fb, memory_order_release);
+        }
         uint64_t done = g_done;
         uint32_t *scr = atomic_load(&g_mesh_scr); if (scr) __atomic_store_n(scr + DMSH_MESH_SCRATCH_DONE, (uint32_t)done, __ATOMIC_RELAXED);
         pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_done_mu);
@@ -6881,12 +6914,15 @@ static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
     }
     for (uint64_t f = g_done + 1; f <= fence; f++) post_one(f, fence, now, c0, c1);
     pthread_mutex_lock(&g_done_mu); if (fence > g_done) g_done = fence;
+    if (from_fb && fence > atomic_load_explicit(&g_fb_done, memory_order_relaxed))
+        atomic_store_explicit(&g_fb_done, fence, memory_order_release);
     uint64_t done = g_done;
     uint32_t *scr = atomic_load(&g_mesh_scr); if (scr) __atomic_store_n(scr + DMSH_MESH_SCRATCH_DONE, (uint32_t)done, __ATOMIC_RELAXED);   // the slices of groups this fence cut off are free again
     pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_done_mu);
     fence_ev_raise(done);
     nvn_queue_gpu_progress();
 }
+static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) { post_complete_(fence, c0, c1, 1); }
 static uint64_t g_sub_ready;   // mtl_sub_ready, for the submission being encoded
 void mtl_sub_ready(uint64_t t) { g_sub_ready = t; }
 static void rt_preserve_bound(void);
@@ -7049,7 +7085,13 @@ uint64_t mtl_sub_commit(void) {
     // sat idle before most of them while the replay waited and then translated the next one (13.6 of 14.8 ms of gaps in a 35 ms frame; docs/reference/rendering.md)
     if (rec_on() && g_rb_started) { uint64_t *q = rec_putn(RO_NOTE, 0, 2); q[0] = (uint64_t)(uintptr_t)&g_sub_cmt; q[1] = fence; rec_publish(); }
     else atomic_store(&g_sub_cmt, fence);
-    g_alloc_fence[g_alloc_cur] = fence;
+    if (g_alloc_cur_q) {
+        g_q1_alloc_fence[g_q1_alloc_cur] = fence;
+        if (q2_active_sub() && g_q2_mq == 0) g_q1_alloc_used = 0;   // rare kept fallback onto Q0: stop sharing this allocator with later Q1 submits
+    } else {
+        g_alloc_fence[g_alloc_cur] = fence;
+        if (q2_active_sub() && g_q2_mq == 1) g_alloc_used = 0;      // guard direct callers/tests that route a Q0-hinted submission to Q1
+    }
     g_cb = nil; g_cb_enc = nil;
     atomic_store(&g_sub_open, 0);   // after ++g_fence and the last encoding: a buffer retired from now on waits for this fence at most
     pend_reset();   // gw_commit(fence) has moved this submission's pending/sbw/hw writes into the fence-tagged tables; clear them so post-commit lookups (pkg_edges_clean) do not see stale submission writes after the fence completes
@@ -7101,9 +7143,12 @@ static int fast_wake(void) { static int v = -1; if (v < 0) { const char *e = get
 // now (c1); it started at the later of its commit and the previous segment's end (c0), as near as the CPU can tell without its feedback
 static void post_early(uint64_t fence) {
     if (mtl_fence_done(fence)) return;
-    post_complete(fence, 0, 0);
+    post_complete_(fence, 0, 0, 0);
 }
-static int wait_done(uint64_t fence, int site) { return site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_SYNC_POLL || site == WS_ACQ ? mtl_fence_done(fence) : atomic_load_explicit(&g_done, memory_order_acquire) >= fence; }
+static int wait_done(uint64_t fence, int site) {
+    if (site == WS_ALLOC) return atomic_load_explicit(&g_fb_done, memory_order_acquire) >= fence;
+    return site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_SYNC_POLL || site == WS_ACQ ? mtl_fence_done(fence) : atomic_load_explicit(&g_done, memory_order_acquire) >= fence;
+}
 static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
     if (wait_done(fence, site)) { if (ws_on()) ws_put(site, 0, 0); return 1; }
     if (timeout_ns > 0 && fence <= g_fence) rec_wake_for_fence(fence);
@@ -7170,6 +7215,8 @@ void mtl_q2_activate(void) {
     tried = 1;
     if (rec_on()) rec_drain();
     mtl_finish_gpu();
+    uint64_t f_pre = atomic_load_explicit(&g_fence, memory_order_acquire);
+    if (f_pre) mtl_wait_at(f_pre, UINT64_MAX, WS_ALLOC);   // drain real commit feedback through f_pre before zeroing g_fb_fdone
     NSError *re = nil;
     static dispatch_queue_t g_feedback_qb;
     g_feedback_qb = dispatch_queue_create_with_target("dm.nvn.mtl4-feedback-b", DISPATCH_QUEUE_SERIAL, g_feedback_q);
@@ -7196,6 +7243,7 @@ void mtl_q2_activate(void) {
     atomic_store_explicit(&g_q2_sig[1], f, memory_order_release);
     memset((void *)g_fmq, 0, sizeof g_fmq);
     memset((void *)g_fdone, 0, sizeof g_fdone);
+    memset((void *)g_fb_fdone, 0, sizeof g_fb_fdone);
     memset((void *)g_q2_dep, 0, sizeof g_q2_dep);
     g_q2_waited[0] = g_q2_waited[1] = 0;
     q2_haz_reset_all();
@@ -7234,7 +7282,7 @@ static int gpu_read_wait(int site) {
                  site, (unsigned long long)g_read_ev.signaledValue, (unsigned long long)rv);
     }
     if (ok) drw_drained();
-    g_cb = rec_cb_new(); [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];
+    g_cb = rec_cb_new(); [g_cb beginCommandBufferWithAllocator:cur_alloc4()];
     return ok;
 }
 void mtl_gpu_write_wait_fence(uint64_t fence) {
@@ -12536,8 +12584,9 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
       MLOG("texture views by Metal texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu could not be cached); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
            "(tbuf_as_2d); texture type mismatches no view bridges %llu in total (tex_mis_note)",
            vn, (unsigned long long)vh, (unsigned long long)vm, (unsigned long long)vu, (unsigned long long)tb, (unsigned long long)tm, (unsigned long long)tf, (unsigned long long)tc, (unsigned long long)(tcb >> 20), (unsigned long long)mtl_tex_mis_count()); }
-    if (g_allocprof > 0) { char ab[256]; int o = 0; for (int i = 0; i < g_alloc_n && o < 200; i++) o += snprintf(ab + o, sizeof ab - o, " #%d %llu MB", i, (unsigned long long)(g_alloc4[i].allocatedSize >> 20));
-        for (int i = 0; i < 3 && o < 240; i++) o += snprintf(ab + o, sizeof ab - o, " up%d %llu pres%d %llu", i, (unsigned long long)(g_up_alloc4[i].allocatedSize >> 20), i, (unsigned long long)(g_present_alloc4[i].allocatedSize >> 20));
+    if (g_allocprof > 0) { char ab[256]; int o = 0; for (int i = 0; i < g_alloc_n && o < 160; i++) o += snprintf(ab + o, sizeof ab - o, " #%d %llu MB", i, (unsigned long long)(g_alloc4[i].allocatedSize >> 20));
+        for (int i = 0; i < g_q1_alloc_n && o < 210; i++) o += snprintf(ab + o, sizeof ab - o, " q1#%d %llu MB", i, (unsigned long long)(g_q1_alloc4[i].allocatedSize >> 20));
+        for (int i = 0; i < 3 && o < 245; i++) o += snprintf(ab + o, sizeof ab - o, " up%d %llu pres%d %llu", i, (unsigned long long)(g_up_alloc4[i].allocatedSize >> 20), i, (unsigned long long)(g_present_alloc4[i].allocatedSize >> 20));
         MLOG("command allocator usage:%s", ab);
         if (g_allocprof == 2 && g_cm_sub_n) { int top[6] = {-1, -1, -1, -1, -1, -1}; char cl[400]; int co = 0;
             for (int op = 0; op < 64; op++) for (int k = 0; k < 6; k++) if (top[k] < 0 || g_cm_op[op] > g_cm_op[top[k]]) { for (int j = 5; j > k; j--) top[j] = top[j - 1]; top[k] = op; break; }
@@ -39332,7 +39381,7 @@ static void sub_cut_(int force) {
     cb_commit(o, (can_hold && rec_on() && rx_merge_on()) ? REC_CMT_SEG : REC_CMT_NOW);
     if (rec_on()) rec_publish();   // the segment reaches the encode thread now, not when its block of records fills
     g_cb = rec_cb_new();
-    [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];   // one allocator encodes several command buffers in sequence; it is reset only once its fence (the last segment) has passed, when a later submission starts
+    [g_cb beginCommandBufferWithAllocator:cur_alloc4()];   // one allocator encodes several command buffers in sequence; it is reset only once its fence (the last segment) has passed, when a later submission starts
     g_cut_draw0 = g_stat_draw;
     if (!g_cuts++) MLOG("segmented submission: first segment submitted at frame %llu pass %llu", (unsigned long long)f, (unsigned long long)g_stat_pass);
 }
@@ -39975,7 +40024,7 @@ void mtl_exec(const uint8_t *p) {
         if (__builtin_expect(trace, 0)) PD("o cmd=%p pass=%llu op=%u size=%u", p, g_stat_pass, (unsigned)h.op, (unsigned)h.size);
         // Diagnostic DM_NVN_ALLOCPROF=1: growth of the GPU allocated size is charged to the previous operation's type (rough: allocations on other threads are counted too); the memory report line appends the top 4
         if (__builtin_expect(ap, 0)) {
-            if (ap == 2) { static int prev = -1; uint64_t now = g_alloc4[g_alloc_cur].allocatedSize; if (prev >= 0 && prev < 64 && now > g_cm_last) g_cm_op[prev] += now - g_cm_last; g_cm_last = now; prev = (int)h.op; if (h.op < 64) g_cm_opn[h.op]++; }
+            if (ap == 2) { static int prev = -1; id<MTL4CommandAllocator> ca = cur_alloc4(); uint64_t now = ca ? ca.allocatedSize : 0; if (prev >= 0 && prev < 64 && now > g_cm_last) g_cm_op[prev] += now - g_cm_last; g_cm_last = now; prev = (int)h.op; if (h.op < 64) g_cm_opn[h.op]++; }
             { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
         }
         const void *a = p + 8;
@@ -43298,9 +43347,11 @@ id<CAMetalDrawable> mtl_present_take_prefetched(void) { return g_prefetched_draw
 void mtl_wait_state_dump(void) {
     uint64_t fence = atomic_load_explicit(&g_fence, memory_order_relaxed);
     uint64_t done = atomic_load_explicit(&g_done, memory_order_relaxed);
-    MLOG("wait points: main fence submitted %llu / completed %llu; main allocator fences [%llu %llu %llu]; uploads pending %d, allocators busy [%d %d %d], seq %u, unflushed batch %d; encode started %d head %d busy %d sleeping %d held %d drain %d queued %llu; ubc head %llu / done %llu sleeping %u waiting %u; present queue in %llu / read %llu / done %llu inflight %d link %d suspended %d discard %d; main command buffer encoding %d, submit thread set %d",
-         (unsigned long long)fence, (unsigned long long)done,
+    uint64_t fb_done = atomic_load_explicit(&g_fb_done, memory_order_relaxed);
+    MLOG("wait points: main fence submitted %llu / completed %llu / fb %llu; main allocator fences [%llu %llu %llu] q1 [%llu %llu %llu]; uploads pending %d, allocators busy [%d %d %d], seq %u, unflushed batch %d; encode started %d head %d busy %d sleeping %d held %d drain %d queued %llu; ubc head %llu / done %llu sleeping %u waiting %u; present queue in %llu / read %llu / done %llu inflight %d link %d suspended %d discard %d; main command buffer encoding %d, submit thread set %d",
+         (unsigned long long)fence, (unsigned long long)done, (unsigned long long)fb_done,
          (unsigned long long)g_alloc_fence[0], (unsigned long long)g_alloc_fence[1], (unsigned long long)g_alloc_fence[2],
+         (unsigned long long)g_q1_alloc_fence[0], (unsigned long long)g_q1_alloc_fence[1], (unsigned long long)g_q1_alloc_fence[2],
          atomic_load(&g_up_pending), atomic_load(&g_up_alloc_busy[0]), atomic_load(&g_up_alloc_busy[1]), atomic_load(&g_up_alloc_busy[2]), g_up_seq, g_up_cb != nil,
          __atomic_load_n(&g_rb_started, __ATOMIC_RELAXED), __atomic_load_n(&g_rb_head, __ATOMIC_RELAXED) != NULL,
          __atomic_load_n(&g_rb_busy, __ATOMIC_RELAXED), __atomic_load_n(&g_rb_sleeping, __ATOMIC_RELAXED),
@@ -43314,7 +43365,7 @@ void mtl_wait_state_dump(void) {
     if (done < fence) cbs_fly_report_trylock(done + 1);
 }
 uint64_t mtl_alloc_shares(void) { return g_alloc_shares; }   // main submissions that began in the allocator of the one before them
-void mtl_alloc_stats(uint64_t *waits, uint64_t *grown, int *n) { *waits = g_alloc_waits; *grown = g_alloc_grown; *n = g_alloc_n; }   // Main submit allocator pool: how many times it waited, how many times it grew, how many exist now
+void mtl_alloc_stats(uint64_t *waits, uint64_t *grown, int *n) { *waits = g_alloc_waits; *grown = g_alloc_grown; *n = g_alloc_n + g_q1_alloc_n; }   // Main submit allocator pool(s): how many times it waited, how many times it grew, how many exist now
 // Memory census for restop, memory pressure and GPU OOM (diagnostic): residency-set textures by Metal format; which of them anything still names (serial tables, sharing table,
 // descriptor views) and which only the deferred-release queue or nothing holds; game textures at one storage address held as several Metal textures; and double residency (guest
 // pool storage held beside private Metal textures) by pool type, single-stored GPU textures, D24S8 expansion, and host extras (#1281). Under no lock of the caller's

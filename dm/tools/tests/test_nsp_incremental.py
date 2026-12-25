@@ -640,6 +640,7 @@ class DlcOnlyShaders(Base):
         cases = [
             ('removed DLC and reindexed base', base.replace('\t8\t', '\t0\t'), 'base\t{"local":[8,1,1]}\n', True),
             ('added DLC', base + dlc + 'pkg.bin\t9\tpixel\tnew-dlc\t/aoc/7/new.shader\n', old_facts, True),
+            ('added mod', base + dlc + 'pkg.bin\t9\tpixel\tnew-mod\t/mods/new.shader\n', old_facts, True),
             ('shaderless DLC', base + dlc, old_facts, False),
             ('changed base key', base.replace('\tbase\t', '\tother\t'), old_facts, False),
             ('changed base source', base.replace('/base.shader', '/different.shader'), old_facts, False),
@@ -766,10 +767,20 @@ class SplitShaders(Base):
             p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1')
         self.pkg = self.tmp / 'work/shader/pkg'; self.logs = self.tmp / 'logs'; self.logs.mkdir()
         self.splits, self.rows, self.log = 0, 'derived', 'shaders: 3 (3 vertex)\n'
+        self.mod_scans, self.mod_shaders, self.mods_readable = 0, [], True
         cm = mock.patch.object(nsp, 'run', self.split); cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
-    def split(self, cmd, log, env=None, cwd=None, on_line=None):   # shader_split.py: the package and the four tables, deterministic for the same rows
-        self.splits += 1; self.last_cmd = cmd; out = Path(cmd[5]); out.mkdir(parents=True); (out / 'main.bin').write_bytes(self.rows.encode())
+    def scan_mods(self, cmd, log):
+        self.mod_scans += 1
+        Path(log).write_text(f'mod shaders: {len(self.mod_shaders)}; unread: 0\n')
+        if self.mods_readable: Path(cmd[3]).write_text(json.dumps({'shaders': self.mod_shaders, 'pairs': []}))
+        return int(not self.mods_readable)
+
+    def split(self, cmd, log, env=None, cwd=None, on_line=None, fatal=True):   # shader_split.py: the package and the four tables, deterministic for the same rows
+        if '--write-mod-shaders' in cmd: return self.scan_mods(cmd, log)
+        self.splits += 1; self.last_cmd = list(cmd)
+        if '--mod-shaders' in cmd: at = cmd.index('--mod-shaders'); del cmd[at:at + 2]
+        out = Path(cmd[5]); out.mkdir(parents=True); (out / 'main.bin').write_bytes(self.rows.encode())
         for n, t in zip(self.NAMES, cmd[6:]): Path(t).write_text(self.table(n))
         Path(cmd[8]).with_name('geo_pairs.tsv').write_text(self.table('geo_pairs.tsv'))   # written beside shader_pairs.tsv
         Path(log).write_text(self.log)
@@ -778,8 +789,8 @@ class SplitShaders(Base):
         if hasattr(self, 'tables'): return self.tables[n] if n != 'geo_pairs.tsv' else self.tables.get(n, '# none\n')
         return f'# split header\n{n}\t{self.rows}\n'
 
-    def go(self, g, own=True, oodle=None, dlc_roms=(), derive_dlc=None, derive_compute=None, env=None, glslc_play=()):
-        return nsp.split_shaders(sys.executable, self.repo, [self.ex / 'RomFS'], [self.ex / 'ExeFS/main'], self.pkg, env or {}, self.logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play)
+    def go(self, g, own=True, oodle=None, dlc_roms=(), derive_dlc=None, derive_compute=None, env=None, glslc_play=(), mods=()):
+        return nsp.split_shaders(sys.executable, self.repo, [self.ex / 'RomFS'], [self.ex / 'ExeFS/main'], self.pkg, env or {}, self.logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play, mods=mods)
 
     def compute_addition(self):
         self.tables = {'shader_map.tsv': 'vs_data.bin\t0\tvertex\tbase\t/original\ncs_data.bin\t0\tcompute\tadded\t/assets#Compute#run.0\n',
@@ -887,6 +898,36 @@ class SplitShaders(Base):
         asset.write_bytes(b'updated DLC shader')
         self.go(g, dlc_roms=[dlc]); self.assertEqual(self.splits, 3)
         self.go(g); self.assertEqual(self.splits, 4)   # removing the DLC removes its shaders from the union
+
+    def mod_folder(self):
+        folder = self.tmp / 'mod/romfs'; folder.mkdir(parents=True)
+        (folder / 'texture').write_bytes(b'texture')
+        return folder
+
+    def test_mods_without_shaders_keep_the_split(self):
+        g = self.own(); self.go(g); mod = self.mod_folder()
+        self.go(g, mods=[mod]); self.go(g, mods=[mod])
+        self.assertEqual((self.splits, self.mod_scans), (1, 1))
+        (mod / 'texture').write_bytes(b'another texture')
+        self.go(g, mods=[mod]); self.assertEqual((self.splits, self.mod_scans), (1, 2))
+
+    def test_only_the_shaders_of_mods_split_again(self):
+        g = self.own(); self.go(g); mod = self.mod_folder()
+        self.mod_shaders = [['/mods/a', 'vs', '00', '01']]
+        self.go(g, mods=[mod]); self.assertEqual(self.splits, 2)
+        self.assertIn('--mod-shaders', self.last_cmd)
+        (mod / 'texture').write_bytes(b'another texture')
+        self.go(g, mods=[mod]); self.assertEqual((self.splits, self.mod_scans), (2, 2))
+        self.mod_shaders = [['/mods/a', 'vs', '00', '02']]
+        (mod / 'shader').write_bytes(b'shader')
+        self.go(g, mods=[mod]); self.assertEqual((self.splits, self.mod_scans), (3, 3))
+        self.go(g); self.assertEqual((self.splits, self.mod_scans), (4, 3))
+        self.assertNotIn('--mod-shaders', self.last_cmd)
+
+    def test_unreadable_mods_leave_the_game_building(self):
+        g = self.own(); self.go(g); mod = self.mod_folder(); self.mods_readable = False
+        self.go(g, mods=[mod]); self.go(g, mods=[mod])
+        self.assertEqual((self.splits, self.mod_scans), (1, 2))
 
     def test_gameplay_capture_content_invalidates_the_split(self):
         g = self.own(); self.go(g)

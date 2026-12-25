@@ -355,5 +355,33 @@ class ImagePoolMarks(unittest.TestCase):
         self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_ib_cb0_40000000,', out)
 
 
+class RasterFactsPosZConst(unittest.TestCase):
+    TEMPLATE = (
+        'struct main0_in { float4 a_0 [[attribute(0)]]; };\n'
+        'struct main0_out { float4 gl_Position [[position]]; };\n'
+        'vertex main0_out main0(main0_in in [[stage_in]]) {\n'
+        '    main0_out out = {};\n'
+        '    float _1 = in.a_0.x;\n'
+        '    float _2 = in.a_0.y;\n'
+        '    out.gl_Position.x = _1;\n'
+        '    out.gl_Position.y = _2;\n'
+        '    out.gl_Position.z = %s;\n'
+        '    out.gl_Position.w = 1.0;\n'
+        '    return out;\n'
+        '}\n'
+    )
+
+    def test_const_z_in_unit_range_sets_pos_z_const(self):
+        r = dmsh_reflect.raster_facts('vs', self.TEMPLATE % '1.0')
+        self.assertEqual(r['pos_attr'], 0)
+        self.assertEqual(r['pos_w'], 'one')
+        self.assertEqual(r.get('pos_z'), 'const')
+
+    def test_const_z_outside_unit_range_rejected(self):
+        for z in ('-0.5', '1.5'):
+            r = dmsh_reflect.raster_facts('vs', self.TEMPLATE % z)
+            self.assertEqual(r['pos_attr'], -1)
+
+
 if __name__ == '__main__':
     unittest.main()

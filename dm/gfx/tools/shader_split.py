@@ -2541,8 +2541,12 @@ def saber_sdc_blocks(d, label, combined):
             red(f'{where}: zlib stream does not match its declared or bounded size')
         yield offset, body
 
+# Saber's caches by name: SnowRunner's Switch build ships nx / nx64 files, its Switch 2 Edition ounce / ounce64 ones in the same layout with NVN2 controls
+SABER_SDC_COMBINED, SABER_SDC_INDEXED = ('shadercachenx.sdc', 'shadercacheounce.sdc'), ('common_nx64_', 'nx64_', 'common_ounce64_', 'ounce64_')
+
 def saber_sdc_shaders(d, label, combined):
-    """Byte-packed stages. Four u64s before the NVN control give control offset (0x20), control length, code length and code offset."""
+    """Byte-packed stages. Four u64s before the NVN control give control offset (0x20), control length, code length and code offset. An NVN2 control (0xc9, SnowRunner's
+    Switch 2 Edition) is as long as its own +0x30 says (0xe0); an NVN one is at least 0x754 bytes."""
     out = []
     for block, body in saber_sdc_blocks(d, label, combined):
         end = 0
@@ -2551,7 +2555,8 @@ def saber_sdc_shaders(d, label, combined):
             if c < end + 0x20 or field(body, '<Q', c - 0x20, label)[0] != 0x20: continue
             where = f'{label}#SDC@{block:#x}:{c - 0x20:#x}'
             nctl, ncode, pcode = field(body, '<3Q', c - 0x18, where)
-            if nctl < 0x754 or pcode != 0x20 + nctl or not ncode:
+            nvn2 = nctl >= 0x48 and nvn2_ctl(body[c:c + 0x48])
+            if (nctl != struct.unpack_from('<I', body, c + 0x30)[0] if nvn2 else nctl < 0x754) or pcode != 0x20 + nctl or not ncode:
                 red(f'{where}: invalid shader record lengths')
             ctl = span(body, c, nctl, where)
             code = span(body, c + nctl, ncode, where)
@@ -2694,8 +2699,8 @@ def zip_shaders(path, rel, names, out):
             d = zip_member(z, nm, viper)
             label = f'/{rel}/{nm}'
             name = nm.replace('\\', '/').rsplit('/', 1)[-1].lower()
-            if name == 'shadercachenx.sdc' or name.startswith(('common_nx64_', 'nx64_')) and name.endswith('.sdc'):
-                out.extend(saber_sdc_shaders(d, label, combined=name == 'shadercachenx.sdc'))
+            if name in SABER_SDC_COMBINED or name.startswith(SABER_SDC_INDEXED) and name.endswith('.sdc'):
+                out.extend(saber_sdc_shaders(d, label, combined=name in SABER_SDC_COMBINED))
                 continue
             n = len(out)
             scan_blob(d, label, out)

@@ -603,6 +603,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int count = GetVectorCount(size);
             StorageKind storageKind = GetStorageKind(size);
 
+            // The words of one STG.64 / STG.128 are marked as one access (Operation.GlobalVectorCount): an address traced to no storage buffer then resolves the host pointer
+            // and logs the pool bit once instead of repeating the lookup for every 32-bit word.
+            bool vector = count > 1 && storageKind == StorageKind.GlobalMemory;
+            int group = vector ? ++context.GlobalVectorGroups : 0;
+
             for (int index = 0; index < count; index++)
             {
                 bool isRz = x.Rb + index >= RegisterConsts.RegisterZeroIndex;
@@ -610,7 +615,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 (Operand lo, Operand hi) = AGlobalAddress(context, x, 90, 64, index * 4, 76);
 
-                context.Store(storageKind, lo, hi, value);
+                Operation store = new(Instruction.Store, storageKind, null, lo, hi, value);
+
+                if (vector)
+                {
+                    store.GlobalVectorCount = count;
+                    store.GlobalVectorWord = index;
+                    store.GlobalVectorGroup = group;
+                }
+
+                context.Add(store);
             }
         }
 

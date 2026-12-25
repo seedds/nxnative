@@ -565,6 +565,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         return GenerateRawVectorLoad(resourceManager, node, operation, vectorFunctionId, extraHdr, extraInvBase);
                     }
 
+                    if (operation.Inst == Instruction.Store &&
+                        operation.StorageKind == StorageKind.GlobalMemory &&
+                        operation.GlobalVectorCount > 1 &&
+                        operation.GlobalVectorWord == 0 &&
+                        TryFindRawVectorStoreFollowers(node, operation, out LinkedListNode<INode>[] storeFollowers) &&
+                        TryGetRawVectorFunction(gtsContext, resourceManager, gpuAccessor, operation, extraInvBase != null, out int vectorStoreFunctionId))
+                    {
+                        return GenerateRawVectorStore(node, operation, storeFollowers, vectorStoreFunctionId, extraHdr, extraInvBase);
+                    }
+
                     return GenerateCallStorageOp(node, operation, null, functionId, extraHdr, extraInvBase);
                 }
 
@@ -639,6 +649,100 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     break;
                 }
             }
+        }
+
+        // nxnative: collect all follower words (1 .. count - 1) of a 64- or 128-bit raw global store (STG.64 / STG.128) in the same basic block.
+        // Stops at any intervening memory access, call, barrier or atomic so store ordering is preserved.
+        private static bool TryFindRawVectorStoreFollowers(
+            LinkedListNode<INode> node,
+            Operation operation,
+            out LinkedListNode<INode>[] followers)
+        {
+            int count = operation.GlobalVectorCount;
+            followers = new LinkedListNode<INode>[count - 1];
+            int expectedWord = 1;
+
+            for (LinkedListNode<INode> next = node.Next; next != null; next = next.Next)
+            {
+                if (next.Value is not Operation follower)
+                {
+                    continue;
+                }
+
+                if (follower.Inst == Instruction.Store &&
+                    follower.StorageKind == StorageKind.GlobalMemory &&
+                    follower.GlobalVectorCount == count &&
+                    follower.GlobalVectorGroup == operation.GlobalVectorGroup &&
+                    follower.GlobalVectorWord == expectedWord)
+                {
+                    followers[expectedWord - 1] = next;
+                    expectedWord++;
+
+                    if (expectedWord == count)
+                    {
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                if (follower.GlobalVectorCount != 0 ||
+                    follower.StorageKind != StorageKind.None ||
+                    follower.Inst == Instruction.Call ||
+                    follower.Inst == Instruction.Barrier ||
+                    follower.Inst == Instruction.MemoryBarrier ||
+                    follower.Inst.IsAtomic())
+                {
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        private static LinkedListNode<INode> GenerateRawVectorStore(
+            LinkedListNode<INode> node,
+            Operation operation,
+            LinkedListNode<INode>[] followers,
+            int functionId,
+            UnifiedHdr? extraHdr = null,
+            LoopInvBase extraInvBase = null)
+        {
+            int count = operation.GlobalVectorCount;
+            int baseLen = 3 + count;
+            int extraLen = (extraHdr.HasValue ? UnifiedHdrWordCount : 0) + (extraInvBase != null ? 7 : 0);
+            Operand[] sources = new Operand[baseLen + extraLen];
+            sources[0] = Const(functionId);
+            sources[1] = operation.GetSource(0);
+            sources[2] = operation.GetSource(1);
+            sources[3] = operation.GetSource(2);
+
+            for (int k = 0; k < followers.Length; k++)
+            {
+                sources[4 + k] = ((Operation)followers[k].Value).GetSource(2);
+            }
+
+            int pos = baseLen;
+            if (extraHdr.HasValue)
+            {
+                extraHdr.Value.CopyTo(sources, ref pos);
+            }
+            if (extraInvBase != null)
+            {
+                extraInvBase.CopyTo(sources, ref pos, includeMapIdx: true);
+            }
+
+            Operation callOp = new(Instruction.Call, null, sources);
+            LinkedListNode<INode> lastFollower = followers[^1];
+            LinkedListNode<INode> callNode = lastFollower.List.AddBefore(lastFollower, callOp);
+
+            Utils.DeleteNode(node, operation);
+            foreach (LinkedListNode<INode> followerNode in followers)
+            {
+                Utils.DeleteNode(followerNode, (Operation)followerNode.Value);
+            }
+
+            return callNode;
         }
 
         private static bool TryGetRawVectorFunction(
@@ -1217,7 +1321,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 baseArgs = 4;
             }
-            else if (operation.Inst == Instruction.Store || operation.Inst.IsAtomic())
+            else if (operation.Inst == Instruction.Store)
+            {
+                baseArgs = 2 + vectorCount;
+            }
+            else if (operation.Inst.IsAtomic())
             {
                 baseArgs = 3;
             }
@@ -1330,6 +1438,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     Operand casResult = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, oldValue, newValue);
 
                     context.BranchIfTrue(lblLoopHead, context.ICompareNotEqual(casResult, oldValue));
+                }
+                else if (vectorCount > 1)
+                {
+                    // All words of a 64- or 128-bit store in one pool-table lookup and write-log check: such a store is aligned to its size on the GPU,
+                    // and every pool entry starts and ends on a 4 KiB boundary (nvn_mtl.m gmem_map), so all words stay in the same entry and hostLow + 4*k cannot wrap 32 bits.
+                    for (int k = 0; k < vectorCount; k++)
+                    {
+                        Operand wLo = k == 0 ? hostLow : context.IAdd(hostLow, Const(k * 4));
+                        context.Store(StorageKind.GlobalMemory, wLo, hostHigh, Argument(2 + k));
+                    }
                 }
                 else
                 {

@@ -1539,6 +1539,10 @@ static NVNsyncWaitResult sync_expired(const sync_t *o, uint64_t timeout, uint64_
 }
 NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     const sync_t *o = (const sync_t *)s;
+    // Recorded into a command buffer with nvnCommandBufferFenceSync, but that command list has not been submitted to a queue yet: waiting cannot complete until the app submits it.
+    // Real NVN returns FAILED so callers either leave the guarded buffer in use (CryEngine CDeviceBufferManager / SBufferPool on Kingdom Come: Deliverance, main+0x1d30450) or flush the
+    // command buffer and retry (main+0x1d3b2ac). Returning ALREADY_SIGNALED here let the next frame overwrite dynamic vertex/index/uniform buffers while the previous frame still ran on the GPU
+    if (o->fenced == NVN_SYNC_RECORDED) return NVN_SYNC_WAIT_RESULT_FAILED;
     // Never fenced since its Initialize: no GPU work stands behind it, so it is signalled. PRAGMATA initializes its two frame syncs again at a screen change (the Initial Settings
     // menu's Next) and then waits 15 s on the one it has not fenced yet, aborting on TIMEOUT_EXPIRED or FAILED (main+0x4a8cf0) once two frames are in flight: a shipped path,
     // so on the console that wait does not expire. Answered as a timeout (the host's rule from its first version, with no game behind it), the game aborted at once
@@ -1995,9 +1999,11 @@ NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, N
     const ev_t *ev = (const ev_t *)e; volatile uint32_t *val = ev->val; uint32_t mm = m;
     memcpy(p + 8, &val, 8); memcpy(p + 16, &mm, 4); memcpy(p + 20, &v, 4);
 }
-// A fence recorded in a command buffer: the replay fences the sync with the submission that reaches this point (OP_FENCE_SYNC). Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it
+// A fence recorded in a command buffer: mark the sync recorded (so SyncWait before submit returns FAILED rather than ALREADY_SIGNALED); submission replaces it with a logical receipt (OP_FENCE_SYNC)
+// Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it; CryEngine's SBufferPool polls it before submit
 NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
     (void)cond; (void)flags;
+    nvn_sync_record((sync_t *)s);
     cmd_emit_sync(CB(c), OP_FENCE_SYNC, s);
 }
 NVN(nvnCommandBufferResetCounter, void, NVNcommandBuffer *c, NVNcounterType t) {

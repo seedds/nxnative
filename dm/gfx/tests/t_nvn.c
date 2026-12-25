@@ -1660,6 +1660,32 @@ int main(void) {
     EXPECT("wait on a sync never fenced since Initialize = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));   // the console's driver initializes it signalled (docs/reference/nvn-objects.md)
     P(nvnQueueFenceSync)(&q, &s1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
     EXPECT("wait after fence = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));
+    {   // 6a. CommandBufferFenceSync before submit: SyncWait returns FAILED (3) until the command list is submitted (CryEngine SBufferPool on Kingdom Come: Deliverance, #4278)
+        NVNsync scb; P(nvnSyncInitialize)(&scb, &dev);
+        EXPECT("never-fenced sync stays ALREADY_SIGNALED (0)", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&scb, UINT64_MAX));
+        P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferFenceSync)(&cb, &scb, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle hcb = P(nvnCommandBufferEndRecording)(&cb);
+        EXPECT("CommandBufferFenceSync sets NVN_SYNC_RECORDED", NVN_SYNC_RECORDED, ((sync_t *)&scb)->fenced);
+        EXPECT("SyncWait(0) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0));
+        EXPECT("SyncWait(0xffffffff) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0xffffffffu));
+        EXPECT("SyncWait(UINT64_MAX) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, UINT64_MAX));
+        P(nvnQueueWaitSync)(&q, &scb);   // waiting on an unsubmitted recorded sync must not stall the queue
+        P(nvnQueueSubmitCommands)(&q, 1, &hcb);
+        EXPECT("submit replaces NVN_SYNC_RECORDED with logical receipt (3)", 3, ((sync_t *)&scb)->fenced);
+        NVNsyncWaitResult r_sub = P(nvnSyncWait)(&scb, 5000000000ull);
+        EXPECT("SyncWait after submit succeeds (0 or 1)", 1, r_sub == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_sub == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+        // Re-recording directly over a fenced==3 sync releases its prior receipt and returns FAILED until submitted again
+        P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferFenceSync)(&cb, &scb, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle hcb2 = P(nvnCommandBufferEndRecording)(&cb);
+        EXPECT("re-recorded CommandBufferFenceSync sets NVN_SYNC_RECORDED", NVN_SYNC_RECORDED, ((sync_t *)&scb)->fenced);
+        EXPECT("re-recorded SyncWait before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0xffffffffu));
+        P(nvnQueueSubmitCommands)(&q, 1, &hcb2); P(nvnQueueFinish)(&q);
+        NVNsyncWaitResult r_sub2 = P(nvnSyncWait)(&scb, 0);
+        EXPECT("re-recorded SyncWait after submit+finish = ALREADY_SIGNALED (0)", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, r_sub2);
+        P(nvnSyncFinalize)(&scb);
+    }
     NVNtexture sc[2]; NVNtextureBuilder tb; P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb);
     P(nvnTextureBuilderSetWidth)(&tb, 1280); P(nvnTextureBuilderSetHeight)(&tb, 720); P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
     P(nvnTextureBuilderSetStorage)(&tb, &pool, 0); P(nvnTextureInitialize)(&sc[0], &tb); P(nvnTextureInitialize)(&sc[1], &tb);

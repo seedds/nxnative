@@ -22575,7 +22575,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
         k->fs = NULL;
         k->atest = 0; k->logic = 0; k->early_read_only = 0;
         k->pool_mark_off = vs->rf.pool && !vs->rf.img_pool_rw && pool_mark_off();
-        k->sparse = sbuf_sparse_need_sh(vs, vs->stage);
+        k->sparse = sbuf_sparse_need_sh(vs, vs->stage) ? 2 : 0;
         k->sb_checked = sb_checked_need(vs, NULL);
         k->gmem_wide = atomic_load_explicit(&g_gmem_need_radix, memory_order_relaxed) != 0;
         k->border = border_need(vs, vs->stage);
@@ -22585,7 +22585,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
         k->logic = lop_key(k, fs, lmap);
         k->early_read_only = !lmap && dfmt && !k->a2c && !k->atest && !k->logic && pso_early_read_only(fs);
         k->pool_mark_off = ((vs && vs->rf.pool) || (fs && fs->rf.pool)) && !(vs && vs->rf.img_pool_rw) && !(fs && fs->rf.img_pool_rw) && pool_mark_off();
-        k->sparse = sbuf_sparse_need_sh(vs, vs ? vs->stage : 0) || sbuf_sparse_need_sh(fs, 1);
+        k->sparse = sbuf_sparse_need_sh(vs, vs ? vs->stage : 0) || sbuf_sparse_need_sh(fs, 1) ? 2 : 0;
         k->sb_checked = sb_checked_need(vs, fs);
         k->gmem_wide = atomic_load_explicit(&g_gmem_need_radix, memory_order_relaxed) != 0;
         k->border = border_need(vs, vs->stage) || border_need(fs, 1);   // as prog_border, which the draw compares
@@ -23778,7 +23778,7 @@ static int warm_keys_env_hash(uint8_t out[32]) {
     if (!g_msl_dir.length) return 0;
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
     const char *ch = DMSH_CHAIN;
-    CC_SHA256_Update(&ctx, "DMWARMK3:", 9);
+    CC_SHA256_Update(&ctx, "DMWARMK4:", 9);
     CC_SHA256_Update(&ctx, ch, (CC_LONG)(strlen(ch) + 1));
     uint64_t flags[7] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on(), (uint64_t)(pool_mark_skip_mode() != 0), (uint64_t)bc_sw_mode(), (uint64_t)pso_whole_on()};
     CC_SHA256_Update(&ctx, flags, sizeof flags);
@@ -23822,7 +23822,7 @@ static NSMutableArray<WarmKeyRec *> *warm_keys_load(void) {
     NSMutableArray<WarmKeyRec *> *out = [NSMutableArray array];
     NSString *p = warm_keys_path();
     NSData *d = p ? [NSData dataWithContentsOfFile:p] : nil;
-    if (d.length < 12 || memcmp(d.bytes, "DMWARMK3", 8)) return out;
+    if (d.length < 12 || memcmp(d.bytes, "DMWARMK4", 8)) return out;
     const uint8_t *b = d.bytes, *end = b + d.length;
     uint32_t nrec = 0; memcpy(&nrec, b + 8, 4); b += 12;
     if (nrec > 16) return out;
@@ -23846,7 +23846,7 @@ static void warm_keys_save(NSArray<WarmKeyRec *> *recs) {
     NSString *dst = warm_keys_path();
     if (!dst || !recs.count) return;
     uint32_t nrec = (uint32_t)MIN(recs.count, (NSUInteger)16);
-    NSMutableData *buf = [NSMutableData dataWithBytes:"DMWARMK3" length:8];
+    NSMutableData *buf = [NSMutableData dataWithBytes:"DMWARMK4" length:8];
     [buf appendBytes:&nrec length:4];
     for (uint32_t i = 0; i < nrec; i++) {
         WarmKeyRec *r = recs[i];

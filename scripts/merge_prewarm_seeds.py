@@ -195,6 +195,14 @@ def row_key(row: str, parsed: dict[str, ParsedPipeline | None]) -> RowKey:
     return tuple(row.split('\t'))
 
 
+def stored_row(row: str, parsed: dict[str, ParsedPipeline | None]) -> str:
+    """The row as a manifest keeps it: the parser reads pso_key.sparse = 1 (the key's second to last byte) as 0, older hosts do not."""
+    info = parsed.get(row)
+    if info and row[-4:-2] == '01' and len(row.rsplit('\t', 1)[1]) == 2 * len(info[4]):
+        return f'{row[:-4]}00{row[-2:]}'
+    return row
+
+
 def check_stages(row: str, parsed: dict[str, ParsedPipeline | None], shaders: dict[str, str]) -> str:
     kind, key, *rest = row.split('\t')
     if kind in ('R', 'M'):
@@ -509,7 +517,7 @@ def plan_profile(parser: PipelineParser, directory: Path, specs: Sequence[Captur
                 else:
                     seen.add(key)
                     seen_raw.add(row)
-                    additions.append(row + '\n')
+                    additions.append(stored_row(row, parsed) + '\n')
                     kinds[row[0]] += 1
                     counts['added'] += 1
                     versions[capture.version] = None
@@ -600,7 +608,7 @@ def prune_profile(parser: PipelineParser, directory: Path, local_profiles: dict[
         if pending_inbox_header is not None:
             kept_lines.append(pending_inbox_header)
             pending_inbox_header = None
-        kept_lines.append(line)
+        kept_lines.append(stored_row(line, parsed))
         kept_count += 1
     removed_total = sum(removed.values())
     if removed_total == 0 and remove is None:

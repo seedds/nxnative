@@ -484,7 +484,7 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     NvShader *vs = pr->sh[0], *fs = pr->sh[1], *lean = g_geo_mesh.lean;
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
     k.border = border_need(vs, 0) || border_need(lean, 2) || border_need(fs, 1);
-    k.sparse = sbuf_sparse_need_sh(vs, 0) || sbuf_sparse_need_sh(lean, 2) || sbuf_sparse_need_sh(fs, 1);
+    k.sparse = sbuf_sparse_need_sh(vs, 0) || sbuf_sparse_need_sh(lean, 2) || sbuf_sparse_need_sh(fs, 1) ? 2 : 0;
     k.pool_mark_off = ((vs && vs->rf.pool) || (lean && lean->rf.pool) || (fs && fs->rf.pool)) &&
                       !(vs && vs->rf.img_pool_rw) && !(lean && lean->rf.img_pool_rw) && !(fs && fs->rf.img_pool_rw) && pool_mark_off();
     k.sb_checked = sb_checked_need3(vs, lean, fs);
@@ -806,7 +806,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     pso_key k; pso_key_fill(&k, ms, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
     k.border |= border_need(ts, 3);
     if (ts && ts->rf.pool && pool_mark_off()) k.pool_mark_off = 1;
-    k.sparse |= sbuf_sparse_need_sh(ts, 3);
+    if (sbuf_sparse_need_sh(ts, 3)) k.sparse = 2;
     k.sb_checked = sb_checked_need3(ts, ms, fs);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);

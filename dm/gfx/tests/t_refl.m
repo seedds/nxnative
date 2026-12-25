@@ -225,7 +225,18 @@ int main(void) { @autoreleasepool {
         check("B vertex: reads no driver bank", 0, r.drv_read[0] | r.drv_read[2]);
         for (int i = 0; i < 4 && i < r.nv; i++) { char m[48]; snprintf(m, sizeof m, "B vertex input[%d] attribute = location", i); check(m, i, r.v[i].nvn); check(m, i, r.v[i].loc); check("B vertex component float", NVN_CT_FLOAT, r.v[i].ct); }
         check("B vertex: binding[0] uniform slot 0", 0, r.b[0].reg); check("B vertex: binding[1] uniform slot 3", 3, r.b[1].reg);
+        check("B vertex: pos_z_const default 0", 0, r.pos_z_const);
         printf("%-60s %s\n", "B vertex vs_models_v#0: 4 attributes (attribute = MSL attribute)", fail == f1 ? "✓" : "✗");
+    }
+    {   int f1 = fail;   // passthrough xy vertex shader with constant z (PhyreEngine post-process)
+        NSDictionary *j = @{@"route": @"B", @"stage": @"vs", @"bindings": @[],
+            @"vertex_inputs": @[@{@"location": @0, @"msl_type": @"float2"}],
+            @"raster": @{@"pos_attr": @0, @"pos_w": @"one", @"pos_z": @"const"}};
+        check("B vertex pos_z const: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("B vertex pos_z const: pos_attr 0", 0, r.pos_attr);
+        check("B vertex pos_z const: pos_w1 1", 1, r.pos_w1);
+        check("B vertex pos_z const: pos_z_const 1", 1, r.pos_z_const);
+        printf("%-60s %s\n", "B vertex pos_z const: passthrough xy with constant z", fail == f1 ? "✓" : "✗");
     }
     {   int f1 = fail;   // an array of handles in a uniform buffer (Paper Mario: The Thousand-Year Door b352f7af1c86e9fa_b, its last four bindings): array<…, 32> takes 32 argument entries each
         NSDictionary *j = @{@"route": @"B", @"bindings": @[

@@ -907,6 +907,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [FINAL FANTASY VII REMAKE INTERGRADE](../../dm/games/040093D0233B0000/README.md#frame-rate) (M4 Pro uncapped within-run `DM_AB=300`: GPU p50 13.16 → 12.69 ms in cycle 1 and 13.16 → 12.66 ms in cycle 2, −0.47 to −0.50 ms; full draw-pass entry barriers cut from ~19,000 to 3,300 per 300 frames).
 - **Check:** `t_alias_scope` (27 checks, 0 failed) and `DM_AB=300 DM_NVN_BARRIER_PRIM=ab` on FFVII Remake (0 `[RED]` lines).
 
+### A vertex shader read an earlier pass's target before it was written
+
+- **Symptom:** the Purah Pad camera of Tears of the Kingdom shows an orange "?" on a quest target (an ancient stone tablet) instead of its name, steadily or for some runs only, and the photo gets no quest mark. `DM_NVN_ALIAS_SCOPE=0` or `DM_NVN_BARRIER=full` hides it.
+- **Cause:** the game reduces what the camera aims at from 64x64 to a 1x1 target and samples that target in the vertex shader of the next pass, after a barrier of `ORDER_FRAGMENTS | INVALIDATE_TEXTURE` (`0x12`). Under `DM_NVN_BARRIER=game` a relaxed pass end orders earlier passes before later fragment, compute and copy work only, so the vertex stage could run first. An alias flush often covered it by chance; the 64 KiB alignment of compressible textures changed the pool layout and the timing, and exposed it.
+- **Fix:** general, `nvn_mtl.m`. `g_rpw` holds the root textures earlier relaxed draw passes stored to (`rpw_note` in `enc_r_end_pass`) since the last barrier covering pre-fragment stages (and marks `g_rpw_all = 1` when a Q1 compute/copy submission restores relaxed Q0 state). In a relaxed pass, a draw whose vertex, tessellation, geometry, task or mesh stage samples one of them through a texture slot (`rpw_scan`, with a per-pass `g_rpw_seen` cache) takes the deferred pre-fragment barrier (`ad_draw`). Reads through handles or arrays the host cannot name are not covered.
+- **Check:** `t_alias_scope`, `t_mtlq2` (Q0 vs Q1 `g_rpw` scoping), and in the game, 24 samples a run in front of the tablet, three runs each: the target was lost in 72 of 72 before and 0 of 72 after (M3 Pro).
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) 1.4.3.
+
 ### A channel mask that covers every channel is a whole clear
 
 - **Symptom:** `texture clear case not implemented … mask 0x1`.

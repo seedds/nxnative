@@ -395,7 +395,66 @@ int main(void) { @autoreleasepool {
         rp_end();
     }
 
+    // Passes 16-20 (relaxed): a vertex-stage read of an earlier pass's target gets its own barrier when the game asked only for ORDER_FRAGMENTS | INVALIDATE_TEXTURE,
+    // pass-end recording avoids self-attachment repeat barriers and g_ad_wr double-counting, rpw_scan caches non-matching tids per pass, and Q0 commit keeps g_rpw exact.
+    {
+        id<MTLTexture> other = [g_dev newTextureWithDescriptor:td];
+        id<MTLTexture> other_view = [other newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+        res_add(other); res_add(other_view);
+        reg_view(75, own); reg_view(76, t1_view); reg_view(77, other_view);
+        NvProg *p_v = [NvProg new]; NvShader *v = [NvShader new]; v->stage = 0;
+        v->rf.nb = 1; v->rf.b[0].kind = NVN_RB_TEX; v->rf.b[0].reg = 0; p_v->sh[0] = v;
+        NvProg *p_f = [NvProg new]; NvShader *f = [NvShader new]; f->stage = 1;
+        f->rf.nb = 1; f->rf.b[0].kind = NVN_RB_TEX; f->rf.b[0].reg = 0; p_f->sh[1] = f;
+        MTL4RenderPassDescriptor *w = [MTL4RenderPassDescriptor new], *n = [MTL4RenderPassDescriptor new];
+        w.colorAttachments[0].texture = own; w.colorAttachments[0].loadAction = MTLLoadActionClear; w.colorAttachments[0].storeAction = MTLStoreActionStore;
+        n.colorAttachments[0].texture = other; n.colorAttachments[0].loadAction = MTLLoadActionClear; n.colorAttachments[0].storeAction = MTLStoreActionStore;
+        uint64_t saved0 = S.tex[0][0], saved1 = S.tex[1][0];
+        for (int k = 0; k < 4; k++) {   // 0: vertex read of the target; 1: fragment read; 2: vertex read of a texture no pass wrote; 3: the target written two passes earlier
+            rpw_clear(); ad_clear(); g_prim_pend = 0; g_rp_wrote_buf = 0; g_last_end_relaxed = 1; g_game_barrier = 0;
+            g_stat_pass++; g_enc = enc_r_begin_pass_ex(w, 0, 1u); rp_end();
+            if (k == 3) { g_game_barrier = 0x12; g_stat_pass++; g_enc = enc_r_begin_pass_ex(n, 0, 1u); rp_end(); }
+            g_game_barrier = 0x12;
+            g_stat_pass++; g_enc = enc_r_begin_pass_ex(n, 0, 1u);
+            S.tex[0][0] = S.tex[1][0] = k == 2 ? 12 : 11;   // pool-relative handles 11, 12 -> host tids 75, 76
+            uint64_t b0 = g_prim_mid, rb0 = g_rpw_bar, wr0 = g_ad_wr;
+            ad_draw(k == 1 ? p_f : p_v);
+            int bars = (int)(g_prim_mid - b0);
+            CHECK("relaxed entry before the draw", g_ad_relaxed);
+            CHECK("pre-fragment barrier does not double-count g_ad_wr", g_ad_wr == wr0);
+            if (k == 0 || k == 3) {
+                CHECK("vertex read of an earlier target: one barrier", bars == 1 && g_rpw_bar == rb0 + 1);
+                ad_draw(p_v);
+                CHECK("a second draw needs none", g_prim_mid == b0 + 1);
+                // Sampling a view of the open pass's own attachment after g_rpw cleared must not re-trigger barriers.
+                S.tex[0][0] = 13;   // pool-relative handle 13 -> host tid 77 (other_view)
+                ad_draw(p_v);
+                CHECK("open pass's own attachment does not re-trigger barrier", g_prim_mid == b0 + 1);
+            } else {
+                CHECK("fragment read or unwritten texture: no vertex barrier", bars == 0 && g_rpw_bar == rb0);
+                if (k == 2) CHECK("unwritten texture tid cached in g_rpw_seen", g_rpw_nseen == 1 && g_rpw_seen[0] == 76);
+            }
+            if (k != 3) CHECK("open pass's own store is not in g_rpw before rp_end", !rpw_has((__bridge void *)other));
+            rp_end();
+            CHECK("rp_end notes the pass's store in g_rpw", rpw_has((__bridge void *)other));
+        }
+        // Pass 20 (relaxed): overflowing g_rpw_all fast path fires one barrier and clears g_rpw_all.
+        rpw_clear();
+        for (int i = 0; i <= RPW_MAX; i++) rpw_add((void *)(uintptr_t)(0x1000 + i));
+        CHECK("an overflowing set covers every texture", g_rpw_all && rpw_has((void *)(uintptr_t)1));
+        ad_clear(); g_prim_pend = 0; g_rp_wrote_buf = 0; g_last_end_relaxed = 1; g_game_barrier = 0x12;
+        g_stat_pass++; g_enc = enc_r_begin_pass_ex(n, 0, 1u);
+        S.tex[0][0] = 12;
+        uint64_t b0 = g_prim_mid, rb0 = g_rpw_bar;
+        ad_draw(p_v);
+        CHECK("g_rpw_all triggers pre-fragment barrier and clears g_rpw", g_prim_mid == b0 + 1 && g_rpw_bar == rb0 + 1 && !g_rpw_all && g_rpw_n == 0);
+        rp_end();
+        S.tex[0][0] = saved0; S.tex[1][0] = saved1;
+    }
+
     mtl_sub_commit();
+    CHECK("Q0 commit preserves g_rpw without setting g_rpw_all", !g_rpw_all && g_rpw_n > 0);
+    rpw_clear();
     mtl_finish();
     atomic_fetch_sub(&g_image_heap_n, 1);
 

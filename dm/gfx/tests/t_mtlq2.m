@@ -302,29 +302,33 @@ static void test_q1_state_and_sub_merge_and_wait_publish(void) {
     g_q2_waited[0] = g_q2_waited[1] = 0;
     mtl_finish_gpu();
 
-    // 1. g_rp_wrote_buf save/restore across a real Q1 compute submission
+    // 1. g_rp_wrote_buf and g_rpw save/restore across a real Q1 compute submission
     g_cur_serial = 100;
     g_m0_serial = 100;
     g_m0_rel = 1;
     g_m0_gb = NVN_BARRIER_ORDER_PRIMITIVES_BIT;
     g_m0_wb = 1;
+    rpw_clear();
+    rpw_add((void *)(uintptr_t)0x1234);
     mtl_sub_begin();
     id<MTL4ComputeCommandEncoder> ce = [g_cb computeCommandEncoder];
     m4_end(ce);
-    CHECK(g_rp_wrote_buf == 0, "m4_end cleared g_rp_wrote_buf inside Q1 piece");
+    CHECK(g_rp_wrote_buf == 0 && g_rpw_n == 0 && g_rpw_all == 0, "m4_end cleared g_rp_wrote_buf and g_rpw inside Q1 piece");
     uint64_t zero_need[2] = {0, 0};
     mtl_sub_route(1, zero_need);
     uint64_t f_q1 = mtl_sub_commit();
     CHECK(f_q1 > 0 && mtl_sub_mq() == 1, "submission routed to Q1");
-    CHECK(g_last_end_relaxed == 1 && g_game_barrier == NVN_BARRIER_ORDER_PRIMITIVES_BIT && g_rp_wrote_buf == 1,
-          "Q1 piece restored g_last_end_relaxed, g_game_barrier, and g_rp_wrote_buf");
+    CHECK(g_last_end_relaxed == 1 && g_game_barrier == NVN_BARRIER_ORDER_PRIMITIVES_BIT && g_rp_wrote_buf == 1 && g_rpw_all == 1,
+          "Q1 piece restored g_last_end_relaxed, g_game_barrier, g_rp_wrote_buf, and marked g_rpw_all");
 
     // Test (c): Q0 relaxed draw -> Q1 compute + handoff -> Q0 draw forces g_last_end_relaxed == 0
+    rpw_clear();
     mtl_q2_force_full_barrier();
     mtl_sub_begin();
     CHECK(g_last_end_relaxed == 0, "Q1->Q0 handoff forces g_last_end_relaxed==0 (full barrier, not skipped)");
     mtl_sub_route(0, zero_need);
     mtl_sub_commit();
+    CHECK(g_rpw_all == 0, "Q0 commit does not set g_rpw_all");
 
     // 2. mtl_q2_wait_q0 publishes RO_Q2_WAIT + RO_NOTE even when deduplicated
     mtl_finish_gpu();

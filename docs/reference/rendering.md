@@ -192,6 +192,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** a cube view whose layer count is not a multiple of 6 now takes its layers as cubes when the texture has that many faces (`tex_by_id`; else it is read as a 2D array with a red line).
 - **Found on:** [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) (as the player first walks out of the house).
 
+### A texture view of more layers than its texture has
+
+- **Symptom:** an abort in Metal's validation, `_mtlValidateArgumentsForTextureViewOnDevice: … (newSliceRange.location + newSliceRange.length)(36) must be <= (6)`, with `newTextureViewWithPixelFormat:` ← `tex_by_id_ref` ← `img_binding` on the stack.
+- **Cause:** a texture view's layer range ran past the texture. `tex_by_id_ref` cut a view's level count to the levels the texture has but passed its layer count to Metal unchanged.
+- **Fix:** `tex_by_id_ref` cuts the layer count to the layers from the view's first one to the texture's last, after [cube views count their layers in cubes](#cube-views-count-their-layers-in-cubes). A cube view keeps whole cubes, at most one for a cube. A view that starts past the last layer is an empty slot with a red line.
+- **Check:** `t_view_layers` under Metal's validation layer: a cube view of layers 0 + 36 over a 6-face cube map is the one cube, a 2D array view of layers 2 + 8 over 4 layers is layers 2 + 2, and a view from layer 4 of 4 makes no view. Without the fix the first aborts in Metal's validation.
+- **Found on:** BRIGANDINE ABYSS (`040010002804A000`, 1.0.2, Unreal Engine 5.5) on starting a new game: compute shaders bind 6-face cube maps (NVN target CUBEMAP, depth 6) as images through cube views of layers 0 + 36.
+
 ### A texture view without a target reads as the texture's target
 
 - **Symptom:** faces turned from the sun are dark and tinted by the scene's ambient floor colour, while lit faces look right; the log has `cube binding fallback: texture ID <n> has a 2D descriptor; zero cube bound` for a texture whose NVN target is CUBEMAP, and no `[RED]` line. A shader that writes its cube sample out shows zero.

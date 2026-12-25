@@ -7386,7 +7386,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static _Atomic int g_red_once[207];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static _Atomic int g_red_once[208];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!atomic_fetch_add_explicit(&g_red_once[k], 1, memory_order_relaxed)) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -16896,6 +16896,19 @@ static void *tex_by_id_ref(int tid) {
             static int noted; if (fits && !noted++) MLOG("[nvn-mtl] cube texture view of %u + %u layers (texture ID %d, %lu faces): counted in cubes, as the hardware does", (unsigned)s0, (unsigned)ns, tid, (unsigned long)total);
             if (!fits) RED_ONCE(110, "cube texture view of %u + %u layers past the %lu faces of texture ID %d: read as a 2D array", (unsigned)s0, (unsigned)ns, (unsigned long)total, tid);
             if (fits) { s0 *= 6; ns *= 6; } else tt = MTLTextureType2DArray;
+        }
+        // A layer count past the texture's layers is cut to those it has, as the level count is above (BRIGANDINE ABYSS, Unreal Engine 5.5: 6-face cube maps viewed as cubes of
+        // layers 0 + 36, which Metal's validation answers by aborting the process). A cube view keeps whole cubes; a view with no layer left is an empty slot
+        if (base.textureType != MTLTextureType3D) {
+            NSUInteger total = base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+            if (s0 + ns > total) {
+                NSUInteger cut = s0 < total ? total - s0 : 0;
+                if (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray) cut -= cut % 6;
+                if (tt == MTLTextureTypeCube && cut > 6) cut = 6;
+                static int noted; if (!noted++) MLOG("texture view of layers %lu + %lu past the %lu of texture ID %d: cut to %lu", (unsigned long)s0, (unsigned long)ns, (unsigned long)total, tid, (unsigned long)cut);
+                if (!cut) { RED_ONCE(207, "texture view id %d starts at layer %lu past the %lu of its texture: an empty slot", tid, (unsigned long)s0, (unsigned long)total); return NULL; }
+                ns = cut;
+            }
         }
         vc_key k; memset(&k, 0, sizeof k); k.pf = pf; k.tt = (uint8_t)tt; k.l0 = (uint32_t)l0; k.nl = (uint32_t)nl; k.s0 = (uint32_t)s0; k.ns = (uint32_t)ns; memcpy(k.sw, sw, 4);
         NvPkg *pkg = nil;

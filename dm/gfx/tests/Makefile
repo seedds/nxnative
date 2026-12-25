@@ -418,6 +418,11 @@ t_cube_placeholder: $(OBJ_DIR)/t/t_cube_placeholder.m.o $(MTL_T_OBJ)
 .PHONY: check_t_cube_placeholder
 check_t_cube_placeholder: t_cube_placeholder
 	MTL_DEBUG_LAYER=1 ./t_cube_placeholder
+t_view_layers: $(OBJ_DIR)/t/t_view_layers.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_view_layers
+check_t_view_layers: t_view_layers
+	MTL_DEBUG_LAYER=1 ./t_view_layers
 t_ms_slot: $(OBJ_DIR)/t/t_ms_slot.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_ms_slot

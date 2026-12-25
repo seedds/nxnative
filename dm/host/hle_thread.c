@@ -18,6 +18,8 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <mach/mach.h>
+#include <mach/mach_traps.h>
+#include <mach/thread_switch.h>
 #include <pthread/qos.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -1034,6 +1036,9 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me);
 // DM_YIELD_BACKOFF=0 turns it off; DM_YIELD_BACKOFF=<cap µs>[:<start µs>] sets the cap and the run length after which it starts (default 250:2000)
 // Read once in svc_thread_main_init, before any other guest thread exists (defaults hold if never called).
 static int64_t g_bo_cap = 250000, g_bo_start = 2000000;
+__attribute__((weak)) int mtl_sw_mode(const char *name, int dflt) { (void)name; return dflt; }   // nvn_mtl.m: the DM_AB phases; none without that graphics layer (the host's unit tests), where ab is off
+__attribute__((weak)) int mtl_sw_on(int mode) { return mode == 1; }
+static int g_yield_pri = 1, g_yield_pri_ab;   // DM_YIELD_PRI: a yield keeps the thread's priority (yield_cpu); the mode when it alternates with the DM_AB phases
 static int g_yield_clock = 2;   // DM_YIELD_CLOCK: 0 = clock waits are yields as any other, 1 = they back off from their start but sleep to no predicted end, 2 (the default) = both
 static int g_spin_on = 1;
 static uint64_t g_spin_poll_ns = 2000000;
@@ -1060,6 +1065,11 @@ static void yield_spin_init(void) {
     }
     if (!g_bo_cap) LOG("DM_YIELD_BACKOFF=0: no back-off on repeated yields (plain sched_yield spin)");
     else if (bo_custom) LOG("DM_YIELD_BACKOFF: back off after %lld µs of repeated yields, sleeping at most %lld µs at a time", (long long)(g_bo_start / 1000), (long long)(g_bo_cap / 1000));
+    e = getenv("DM_YIELD_PRI"); g_yield_pri = 1; g_yield_pri_ab = 0;
+    if (e && !strncmp(e, "ab", 2)) { g_yield_pri_ab = mtl_sw_mode("DM_YIELD_PRI", 0); if (g_yield_pri_ab < 2) { g_yield_pri = g_yield_pri_ab; g_yield_pri_ab = 0; } }
+    else if (e && *e) g_yield_pri = atoi(e) != 0;
+    if (g_yield_pri_ab) LOG("DM_YIELD_PRI=ab: guest yields keep the thread's priority in the odd DM_AB phases and are sched_yield in the even ones");
+    else if (!g_yield_pri) LOG("DM_YIELD_PRI=0: guest yields are sched_yield, which lowers the thread's priority for up to a scheduler quantum when the core is wanted");
     e = getenv("DM_YIELD_CLOCK"); g_yield_clock = e && *e ? atoi(e) : 2;
     if (g_yield_clock != 2) LOG("DM_YIELD_CLOCK=%d: yield loops that read the clock %s", g_yield_clock, g_yield_clock ? "back off from their start, with no sleep to a predicted end" : "back off after the start, as other yields");
     e = getenv("DM_SPIN"); const char *p = getenv("DM_SPIN_POLL");
@@ -1077,11 +1087,23 @@ static uint64_t yield_backoff_ns(uint64_t run_ns, int clock) {
 static void sleep_precise(uint64_t dl);
 // One back-off sleep of bo ns, counted for the power line
 static void backoff_sleep(thr_t *me, uint64_t bo) { me->nbackoff++; me->sleeping = 1; struct timespec ts = {(time_t)(bo / 1000000000ull), (long)(bo % 1000000000ull)}; nanosleep(&ts, 0); me->sleeping = 0; }
-// sched_yield, or a short sleep once the wait has lasted run_ns past the back-off's start
-static void yield_for(thr_t *me, uint64_t run_ns, int clock) {
-    uint64_t bo = yield_backoff_ns(run_ns, clock);
-    if (bo) backoff_sleep(me, bo); else sched_yield();
+// A guest yield gives up the core without giving up the thread's priority. Darwin's sched_yield is swtch_pri(0): when anything else waits for the core it lowers the caller to
+// the lowest priority there is until it next runs, for a scheduler quantum (10 ms) at most. With the Mac's cores busy with other programs' threads, even ones of lower priority,
+// the yielding thread then ran again only when that time was up: Ocarina of Time's job threads and main thread wait for each other in yield loops (about 180 yields a frame), and
+// in a run with a load average of 80 to 125 from other programs 3.3 yields a frame took 8 ms or more, 10.0 ms most of them, the main thread's own in 25 of 1,425 frames. Horizon's
+// yields do not do that: YieldWithoutCoreMigration (0) and YieldWithCoreMigration (-1) pass the core to threads of the caller's priority or higher, and only YieldToAnyThread (-2)
+// lets lower ones run. thread_switch with no depression is the first two (the kernel runs a waiting thread of the same or a higher priority and comes back otherwise); for the
+// third (any) the depression is kept, bounded to 1 ms. DM_YIELD_PRI=0 yields with sched_yield, as before; ab alternates with the DM_AB phases
+static void yield_cpu(int any) {
+    if (!(g_yield_pri_ab ? mtl_sw_on(g_yield_pri_ab) : g_yield_pri)) { sched_yield(); return; }
+    thread_switch(MACH_PORT_NULL, any ? SWITCH_OPTION_DEPRESS : SWITCH_OPTION_NONE, any ? 1 : 0);
 }
+// A yield of the core (any: one that lets threads of lower priority run too), or a short sleep once the wait has lasted run_ns past the back-off's start
+static void yield_for_(thr_t *me, uint64_t run_ns, int clock, int any) {
+    uint64_t bo = yield_backoff_ns(run_ns, clock);
+    if (bo) backoff_sleep(me, bo); else yield_cpu(any);
+}
+static void yield_for(thr_t *me, uint64_t run_ns, int clock) { yield_for_(me, run_ns, clock, 0); }
 // One yield SVC of the calling thread (me may be NULL); regs = the guest registers at the SVC.
 // A run of yields is a wait only while the loop makes no progress: it also starts again when the caller's callee-saved registers x19–x28 differ from the last yield's. The SDK's
 // YieldThread reaches the SVC through tail branches only (SDK 20: nn::os::YieldThread → ThreadManagerImplByHorizon::YieldThread, mov x0,#-1 → the svc stub), so they are the loop's own:
@@ -1139,7 +1161,8 @@ static inline int yrun_sig_match(uint64_t *arr, uint8_t *cnt, int cap, int same,
 }
 static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
 static void thr_yield(thr_t *me, const uint64_t *regs) {
-    if (!me) { sched_yield(); return; }
+    int any = (int64_t)regs[0] == -2;   // YieldToAnyThread
+    if (!me) { yield_cpu(any); return; }
     uint64_t y0 = now_ns(), sig = yield_sig(regs);
     int clk_read = dm_clock_reads != me->yrun_clk;
     int masked = 0;
@@ -1154,7 +1177,7 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
     me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1;
     me->yrun_clk = dm_clock_reads;
     if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
-    else if (!moved) yield_for(me, y0 - me->yrun_t0, tick_poll && g_yield_clock != 0);
+    else if (!moved) yield_for_(me, y0 - me->yrun_t0, tick_poll && g_yield_clock != 0, any);
     me->poll_ret = moved ? y0 : now_ns();
     if (clock && sig == me->cw_sig) me->cw_last = me->poll_ret;
     if (me->handle == 0x1001) { g_main_yield_ns += me->poll_ret - y0; g_main_yield_n++; }
@@ -1204,7 +1227,7 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
     } else if (me->cw_pred) {   // polling after the predicted sleep
         me->cw_after++;
         uint64_t past = now > me->cw_wake ? now - me->cw_wake : 0;
-        if (past < 2 * CW_MARGIN) sched_yield(); else yield_for(me, past - 2 * CW_MARGIN, 1);
+        if (past < 2 * CW_MARGIN) yield_cpu(0); else yield_for(me, past - 2 * CW_MARGIN, 1);
         return;
     }
     yield_for(me, now - me->yrun_t0, 1);

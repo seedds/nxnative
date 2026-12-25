@@ -12,22 +12,31 @@
 #include <string.h>
 #include "../host/arm32.h"
 
-#define REG_SP   31
-#define REG_ZR   31
-#define REG_X15  15
-#define REG_X16  16
-#define REG_X17  17
-#define REG_CTX  19
-#define REG_QGE  21
-#define REG_X25  25
-#define REG_X26  26
-#define REG_DISP 27
-#define REG_BASE 28
+#define REG_SP       31
+#define REG_ZR       31
+#define REG_LR       30
+#define REG_X15      15
+#define REG_X16      16
+#define REG_X17      17
+#define REG_CTX      19
+#define REG_QGE      21
+#define REG_RAS_BASE 22
+#define REG_RAS_IDX  23
+#define REG_RAS_LEAF 24
+#define REG_X25      25
+#define REG_X26      26
+#define REG_DISP     27
+#define REG_BASE     28
 
 // ---- Dynamic code buffer and branch fixups ----
 typedef struct {
-    uint32_t tr_idx;       // index in buf->code of placeholder B instruction
-    uint32_t guest_target; // guest .text byte offset of branch target
+    uint32_t pc, kind, arg, w;
+} thumb_rec_t;
+
+typedef struct {
+    uint32_t tr_idx;       // index in buf->code of placeholder B / BL instruction
+    uint32_t guest_target; // guest .text byte offset of branch target (bit 0 = Thumb)
+    uint8_t  is_bl;        // 1 = BL (pushes hardware RAS), 0 = B
 } br_fixup_t;
 
 typedef struct {
@@ -38,6 +47,11 @@ typedef struct {
     uint32_t text_size;
     uint32_t cur_off;      // current guest .text byte offset
     uint32_t n_lowered, n_fallback;
+    uint8_t live_flags;    // {N=8, Z=4, C=2, V=1} live after current insn (0xF = conservative)
+    int fuse_vcmp_vmrs;    // 1 if uncond VCMP is immediately followed by uncond VMRS APSR_nzcv, FPSCR
+    size_t vcmp_skip_idx;  // placeholder B index emitted by fused VCMP (0 if none)
+    const thumb_rec_t *trecs;
+    size_t ntrecs;
 } emit_t;
 
 static void emit(emit_t *e, uint32_t insn) {
@@ -49,13 +63,16 @@ static void emit(emit_t *e, uint32_t insn) {
     e->code[e->len++] = insn;
 }
 
-static void add_fixup(emit_t *e, uint32_t tr_idx, uint32_t guest_target) {
+static void add_fixup_ex(emit_t *e, uint32_t tr_idx, uint32_t guest_target, uint8_t is_bl) {
     if (e->nfix == e->fixcap) {
         e->fixcap = e->fixcap ? e->fixcap * 2 : 16384;
         e->fix = realloc(e->fix, e->fixcap * sizeof(br_fixup_t));
         if (!e->fix) { fprintf(stderr, "arm32_xlate: out of memory\n"); exit(1); }
     }
-    e->fix[e->nfix++] = (br_fixup_t){ tr_idx, guest_target };
+    e->fix[e->nfix++] = (br_fixup_t){ tr_idx, guest_target, is_bl };
+}
+static void add_fixup(emit_t *e, uint32_t tr_idx, uint32_t guest_target) {
+    add_fixup_ex(e, tr_idx, guest_target, 0);
 }
 
 // ---- AArch64 encoders ----
@@ -76,6 +93,10 @@ static void emit_mov_imm32(emit_t *e, int rd, uint32_t imm) {
     emit(e, a64_movk_w(rd, (uint16_t)(imm >> 16), 1));
 }
 
+static inline uint32_t a64_adr(int rd, int32_t imm21) {
+    uint32_t u = (uint32_t)imm21;
+    return 0x10000000u | ((u & 3u) << 29) | (((u >> 2) & 0x7FFFFu) << 5) | (uint32_t)rd;
+}
 static inline uint32_t a64_adrp(int rd, int64_t page_delta) {
     uint32_t immlo = (uint32_t)(page_delta & 3);
     uint32_t immhi = (uint32_t)((page_delta >> 2) & 0x7FFFF);
@@ -103,6 +124,30 @@ static inline uint32_t a64_sbc(int sf, int S, int rd, int rn, int rm) {
 static inline uint32_t a64_log_reg(int sf, uint32_t opc, int N, int rd, int rn, int rm, int sh, int imm6) {
     return ((uint32_t)sf << 31) | (opc << 29) | 0x0A000000u | ((uint32_t)sh << 22) | ((uint32_t)N << 21) | ((uint32_t)rm << 16) | ((uint32_t)(imm6 & 63) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
 }
+static inline uint32_t a64_log_imm32(uint32_t opc, int rd, int rn, int immr, int imms) {
+    return (opc << 29) | 0x12000000u | ((uint32_t)(immr & 31) << 16) | ((uint32_t)(imms & 31) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+// Encode a 32-bit contiguous-run (possibly wrap-around) bitmask immediate for AArch64 AND/ORR/EOR/ANDS.
+static int a64_encode_log_imm32(uint32_t v, int *out_immr, int *out_imms) {
+    if (v == 0 || v == 0xFFFFFFFFu) return 0;
+    if ((v & 1u) && (v >> 31)) {
+        uint32_t inv = ~v;
+        int tz = __builtin_ctz(inv);
+        uint32_t s = inv >> tz;
+        if (((s + 1u) & s) != 0) return 0;
+        int zeros = __builtin_popcount(inv);
+        *out_immr = (32 - (tz + zeros)) & 31;
+        *out_imms = (32 - zeros) - 1;
+        return 1;
+    }
+    int tz = __builtin_ctz(v);
+    uint32_t s = v >> tz;
+    if (((s + 1u) & s) != 0) return 0;
+    int ones = __builtin_popcount(v);
+    *out_immr = (32 - tz) & 31;
+    *out_imms = ones - 1;
+    return 1;
+}
 static inline uint32_t a64_shiftv(int sf, int op2, int rd, int rn, int rm) {
     return ((uint32_t)sf << 31) | 0x1AC02000u | ((uint32_t)rm << 16) | ((uint32_t)op2 << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
 }
@@ -120,6 +165,12 @@ static inline uint32_t a64_extr(int sf, int rd, int rn, int rm, int imms) {
 }
 static inline uint32_t a64_csel(int sf, int rd, int rn, int rm, int cond) {
     return ((uint32_t)sf << 31) | 0x1A800000u | ((uint32_t)rm << 16) | ((uint32_t)cond << 12) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static inline uint32_t a64_csinc(int sf, int rd, int rn, int rm, int cond) {
+    return ((uint32_t)sf << 31) | 0x1A800400u | ((uint32_t)rm << 16) | ((uint32_t)cond << 12) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static inline uint32_t a64_csinv(int sf, int rd, int rn, int rm, int cond) {
+    return ((uint32_t)sf << 31) | 0x5A800000u | ((uint32_t)rm << 16) | ((uint32_t)cond << 12) | ((uint32_t)rn << 5) | (uint32_t)rd;
 }
 static inline uint32_t a64_madd(int sf, int rd, int rn, int rm, int ra) {
     return ((uint32_t)sf << 31) | 0x1B000000u | ((uint32_t)rm << 16) | ((uint32_t)ra << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
@@ -161,11 +212,32 @@ static inline uint32_t a64_ldrsb_uxtw(int rt, int rn, int rm) {
 static inline uint32_t a64_ldrsh_uxtw(int rt, int rn, int rm) {
     return 0x78E04800u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rt;
 }
+// Pair loads/stores: [Xn, #simm] (32-bit scaled by 4, 64-bit scaled by 8, 128-bit Q scaled by 16)
+static inline uint32_t a64_ldp_w(int rt1, int rt2, int rn, int32_t simm) {
+    return 0x29400000u | ((((uint32_t)(simm >> 2)) & 0x7Fu) << 15) | ((uint32_t)rt2 << 10) | ((uint32_t)rn << 5) | (uint32_t)rt1;
+}
+static inline uint32_t a64_stp_w(int rt1, int rt2, int rn, int32_t simm) {
+    return 0x29000000u | ((((uint32_t)(simm >> 2)) & 0x7Fu) << 15) | ((uint32_t)rt2 << 10) | ((uint32_t)rn << 5) | (uint32_t)rt1;
+}
+static inline uint32_t a64_ldp_x(int rt1, int rt2, int rn, int32_t simm) {
+    return 0xA9400000u | ((((uint32_t)(simm >> 3)) & 0x7Fu) << 15) | ((uint32_t)rt2 << 10) | ((uint32_t)rn << 5) | (uint32_t)rt1;
+}
+static inline uint32_t a64_stp_x(int rt1, int rt2, int rn, int32_t simm) {
+    return 0xA9000000u | ((((uint32_t)(simm >> 3)) & 0x7Fu) << 15) | ((uint32_t)rt2 << 10) | ((uint32_t)rn << 5) | (uint32_t)rt1;
+}
 // FP/SIMD memory access: [Xn, #uimm]
 static inline uint32_t a64_ldr_s(int rt, int rn, uint32_t uimm) { return 0xBD400000u | (((uimm >> 2) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 static inline uint32_t a64_str_s(int rt, int rn, uint32_t uimm) { return 0xBD000000u | (((uimm >> 2) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 static inline uint32_t a64_ldr_d(int rt, int rn, uint32_t uimm) { return 0xFD400000u | (((uimm >> 3) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 static inline uint32_t a64_str_d(int rt, int rn, uint32_t uimm) { return 0xFD000000u | (((uimm >> 3) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
+static inline uint32_t a64_ldr_q(int rt, int rn, uint32_t uimm) { return 0x3DC00000u | (((uimm >> 4) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
+static inline uint32_t a64_str_q(int rt, int rn, uint32_t uimm) { return 0x3D800000u | (((uimm >> 4) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
+static inline uint32_t a64_ldp_q(int rt1, int rt2, int rn, int32_t simm) {
+    return 0xAD400000u | ((((uint32_t)(simm >> 4)) & 0x7Fu) << 15) | ((uint32_t)rt2 << 10) | ((uint32_t)rn << 5) | (uint32_t)rt1;
+}
+static inline uint32_t a64_stp_q(int rt1, int rt2, int rn, int32_t simm) {
+    return 0xAD000000u | ((((uint32_t)(simm >> 4)) & 0x7Fu) << 15) | ((uint32_t)rt2 << 10) | ((uint32_t)rn << 5) | (uint32_t)rt1;
+}
 
 // Exclusives / acquire-release / barriers / system
 static inline uint32_t a64_ldxr(int sz, int acq, int rt, int rn) {
@@ -179,11 +251,13 @@ static inline uint32_t a64_stlr(int sz, int rt, int rn) { return ((uint32_t)sz <
 static inline uint32_t a64_mrs_nzcv(int rt) { return 0xD53B4200u | (uint32_t)rt; }
 static inline uint32_t a64_msr_nzcv(int rt) { return 0xD51B4200u | (uint32_t)rt; }
 static inline uint32_t a64_b(int32_t imm26) { return 0x14000000u | ((uint32_t)imm26 & 0x03FFFFFFu); }
+static inline uint32_t a64_bl(int32_t imm26) { return 0x94000000u | ((uint32_t)imm26 & 0x03FFFFFFu); }
 static inline uint32_t a64_bcond(int cond, int32_t imm19) { return 0x54000000u | (((uint32_t)imm19 & 0x7FFFFu) << 5) | (uint32_t)cond; }
 static inline uint32_t a64_cbz(int sf, int rt, int32_t imm19) { return ((uint32_t)sf << 31) | 0x34000000u | (((uint32_t)imm19 & 0x7FFFFu) << 5) | (uint32_t)rt; }
 static inline uint32_t a64_cbnz(int sf, int rt, int32_t imm19) { return ((uint32_t)sf << 31) | 0x35000000u | (((uint32_t)imm19 & 0x7FFFFu) << 5) | (uint32_t)rt; }
 static inline uint32_t a64_br(int rn)  { return 0xD61F0000u | ((uint32_t)rn << 5); }
 static inline uint32_t a64_blr(int rn) { return 0xD63F0000u | ((uint32_t)rn << 5); }
+static inline uint32_t a64_ret(void)   { return 0xD65F03C0u; }
 
 // FP/SIMD lane & move helpers
 static inline uint32_t a64_dup_s(int vd, int vn, int idx) { return 0x5E040400u | ((uint32_t)idx << 19) | ((uint32_t)vn << 5) | (uint32_t)vd; }
@@ -237,6 +311,41 @@ static void emit_indirect_branch(emit_t *e, int reg_with_target) {
     emit(e, a64_br(REG_DISP));
 }
 
+// Shadow RAS push (paired with AArch64 BL/BLR so returns hit the CPU hardware RAS via RET).
+// Guest LR (w14) must already hold the expected 32-bit return address.
+// Sets leaf register cache w24 = w14 (so leaf returns skip memory loads completely!) AND writes
+// {host_ret_pc, guest_lr} to ras[w23 & 31] for arbitrary nested call depth. Uses only x15/x16, preserves w17 and NZCV.
+static size_t emit_ras_push_begin(emit_t *e) {
+    size_t adr_idx = e->len;
+    emit(e, 0);                                                    // patched to adr x15, .Lafter_call
+    emit(e, a64_add_imm(0, 0, REG_RAS_IDX, REG_RAS_IDX, 1, 0));    // w23++ (1-cycle monotonic counter)
+    emit(e, a64_log_imm32(0, REG_X16, REG_RAS_IDX, 0, 4));         // w16 = w23 & 31 (off w23 critical path!)
+    emit(e, a64_add_reg(1, 0, REG_X16, REG_RAS_BASE, REG_X16, 0, 4)); // x16 = x22 + (x16 << 4)
+    emit(e, a64_stp_x(REG_X15, 14, REG_X16, 0));                   // ras[idx] = { host_ret_pc, guest_lr }
+    emit(e, a64_mov_w(REG_RAS_LEAF, 14));                          // leaf cache w24 = guest_lr (x30 set by BL/BLR)
+    return adr_idx;
+}
+static void emit_ras_push_end(emit_t *e, size_t adr_idx) {
+    int32_t delta_bytes = (int32_t)(e->len - adr_idx) * 4;
+    e->code[adr_idx] = a64_adr(REG_X15, delta_bytes);
+}
+
+// Fast predicted return:
+// - Leaf hit (w24 == target): ZERO memory loads, ZERO NZCV touch, pops w23, clears w24, executes hardware RET!
+// - Non-leaf / miss: branches to _arm32_dispatch_indirect, whose top checks ras[w23 & 31] and executes RET
+//   without NZCV save/restore or module table lookup; true misses fall through to module lookup.
+static void emit_ras_return(emit_t *e, int reg_with_target) {
+    emit(e, a64_sub_reg(0, 0, REG_X15, REG_RAS_LEAF, reg_with_target, 0, 0)); // 0 iff leaf hit (preserves NZCV!)
+    size_t br_miss = e->len;
+    emit(e, 0);                                                    // cbnz w15, .Lmiss
+    emit(e, a64_sub_imm(0, 0, REG_RAS_IDX, REG_RAS_IDX, 1, 0));    // w23--
+    emit(e, a64_movz_w(REG_RAS_LEAF, 0, 0));                       // clear leaf cache (outer return uses ring)
+    emit(e, a64_ret());                                            // x30 already holds host_ret_pc!
+    e->code[br_miss] = a64_cbnz(0, REG_X15, (int32_t)(e->len - br_miss));
+    if (reg_with_target != REG_X17) emit(e, a64_mov_w(REG_X17, reg_with_target));
+    emit(e, a64_br(REG_DISP));
+}
+
 static void emit_fallback(emit_t *e, uint32_t raw_word) {
     e->n_fallback++;
     emit_load_guest_pc(e, REG_X15, e->cur_off, REG_X16);
@@ -249,6 +358,12 @@ static void emit_fallback(emit_t *e, uint32_t raw_word) {
 static void emit_load_s(emit_t *e, int dst_v, int sn) {
     emit(e, a64_dup_s(dst_v, sn >> 2, sn & 3));
 }
+// Read-only scalar VFP s(sn): lane 0 already lives at S(sn>>2) with zero instructions!
+static int load_s_reg(emit_t *e, int scratch_v, int sn) {
+    if ((sn & 3) == 0) return sn >> 2;
+    emit(e, a64_dup_s(scratch_v, sn >> 2, sn & 3));
+    return scratch_v;
+}
 // Store scratch s(src_v) into VFP s(dn) without clobbering sibling lanes
 static void emit_store_s(emit_t *e, int dn, int src_v) {
     emit(e, a64_ins_s(dn >> 2, dn & 3, src_v, 0));
@@ -256,6 +371,12 @@ static void emit_store_s(emit_t *e, int dn, int src_v) {
 // Load VFP/NEON d(dn) into scratch d(dst_v)
 static void emit_load_d(emit_t *e, int dst_v, int dn) {
     emit(e, a64_dup_d(dst_v, dn >> 1, dn & 1));
+}
+// Read-only scalar/64-bit d(dn): even D-regs already live in lane 0 of V(dn>>1) with zero instructions!
+static int load_d_reg(emit_t *e, int scratch_v, int dn) {
+    if ((dn & 1) == 0) return dn >> 1;
+    emit(e, a64_dup_d(scratch_v, dn >> 1, dn & 1));
+    return scratch_v;
 }
 // Store scratch d(src_v) into VFP/NEON d(dn) without clobbering sibling half
 static void emit_store_d(emit_t *e, int dn, int src_v) {
@@ -276,8 +397,9 @@ static void emit_merge_nz_with_cv_in_x25(emit_t *e) {
 
 // Emit ARM32 barrel-shifted register operand into w_out (REG_X16).
 // If want_carry != 0: x25 MUST already hold old NZCV; this updates x25[29] with shifter carry-out!
-// Uses REG_X15, REG_X17, REG_X26 as temporaries. Does not clobber w0..w14 or NZCV (except via x25).
-static void emit_shift_reg(emit_t *e, int rm, int shift_type, int is_reg_shift, int shift_imm_or_rs, int want_carry) {
+// If preserve_nzcv == 0 and !want_carry: register-shifted register skips saving/restoring NZCV.
+// Uses REG_X15, REG_X17, REG_X26 as temporaries. Does not clobber w0..w14.
+static void emit_shift_reg(emit_t *e, int rm, int shift_type, int is_reg_shift, int shift_imm_or_rs, int want_carry, int preserve_nzcv) {
     int pc_bias = is_reg_shift ? 12 : 8;
     int rm_reg = read_reg(e, rm, REG_X16, pc_bias);
     if (!is_reg_shift) {
@@ -342,10 +464,10 @@ static void emit_shift_reg(emit_t *e, int rm, int shift_type, int is_reg_shift, 
     }
 
     // Register-shifted register: shift amount is Rs[7:0] (may be >= 32! AArch64 shiftv masks mod 32!)
-    // Preserve NZCV across our comparisons!
+    // Preserve NZCV across our comparisons only when live or needed by the consuming op!
     int rs = shift_imm_or_rs;
-    int saved_nzcv = want_carry;
-    if (!saved_nzcv) emit(e, a64_mrs_nzcv(REG_X25));
+    int restore_nzcv = (!want_carry && preserve_nzcv);
+    if (restore_nzcv) emit(e, a64_mrs_nzcv(REG_X25));
     emit(e, a64_ubfm(0, REG_X15, rs, 0, 7)); // w15 = shift & 0xFF
     if (rm_reg != REG_X16) emit(e, a64_mov_w(REG_X16, rm_reg));
 
@@ -416,7 +538,7 @@ static void emit_shift_reg(emit_t *e, int rm, int shift_type, int is_reg_shift, 
         }
     }
     e->code[br_zero] = a64_cbz(0, REG_X15, (int32_t)(e->len - br_zero));
-    if (!saved_nzcv) emit(e, a64_msr_nzcv(REG_X25));
+    if (restore_nzcv) emit(e, a64_msr_nzcv(REG_X25));
 }
 
 // ---- VFP / NEON helpers ----
@@ -527,11 +649,11 @@ static int translate_vfp(emit_t *e, uint32_t w) {
             if (!dp) {
                 int sd = (vd4 << 1) | (int)D;
                 if (L) { emit(e, a64_ldr_s(16, REG_X15, 0)); emit_store_s(e, sd, 16); }
-                else   { emit_load_s(e, 16, sd); emit(e, a64_str_s(16, REG_X15, 0)); }
+                else   { int a = load_s_reg(e, 16, sd); emit(e, a64_str_s(a, REG_X15, 0)); }
             } else {
                 int dd = ((int)D << 4) | vd4;
                 if (L) { emit(e, a64_ldr_d(16, REG_X15, 0)); emit_store_d(e, dd, 16); }
-                else   { emit_load_d(e, 16, dd); emit(e, a64_str_d(16, REG_X15, 0)); }
+                else   { int a = load_d_reg(e, 16, dd); emit(e, a64_str_d(a, REG_X15, 0)); }
             }
             return 1;
         }
@@ -549,13 +671,41 @@ static int translate_vfp(emit_t *e, uint32_t w) {
                 if (W) emit(e, a64_add_imm(0, 0, rn, rn, bytes, 0));
             }
             emit(e, a64_add_uxtw(REG_X15, REG_BASE, REG_X15));
-            for (int k = 0; k < count; k++) {
-                if (!dp) {
-                    if (L) { emit(e, a64_ldr_s(16, REG_X15, (uint32_t)k * 4)); emit_store_s(e, start + k, 16); }
-                    else   { emit_load_s(e, 16, start + k); emit(e, a64_str_s(16, REG_X15, (uint32_t)k * 4)); }
-                } else {
-                    if (L) { emit(e, a64_ldr_d(16, REG_X15, (uint32_t)k * 8)); emit_store_d(e, start + k, 16); }
-                    else   { emit_load_d(e, 16, start + k); emit(e, a64_str_d(16, REG_X15, (uint32_t)k * 8)); }
+            if (dp) {
+                for (int k = 0; k < count; ) {
+                    int dn = start + k;
+                    uint32_t off = (uint32_t)k * 8;
+                    if ((dn & 1) == 0 && (off & 15) == 0 && k + 3 < count) {
+                        int q = dn >> 1;
+                        emit(e, L ? a64_ldp_q(q, q + 1, REG_X15, (int32_t)off) : a64_stp_q(q, q + 1, REG_X15, (int32_t)off));
+                        k += 4;
+                    } else if ((dn & 1) == 0 && (off & 15) == 0 && k + 1 < count) {
+                        int q = dn >> 1;
+                        emit(e, L ? a64_ldr_q(q, REG_X15, off) : a64_str_q(q, REG_X15, off));
+                        k += 2;
+                    } else {
+                        if (L) { emit(e, a64_ldr_d(16, REG_X15, off)); emit_store_d(e, dn, 16); }
+                        else   { int a = load_d_reg(e, 16, dn); emit(e, a64_str_d(a, REG_X15, off)); }
+                        k += 1;
+                    }
+                }
+            } else {
+                for (int k = 0; k < count; ) {
+                    int sn = start + k;
+                    uint32_t off = (uint32_t)k * 4;
+                    if ((sn & 3) == 0 && (off & 15) == 0 && k + 7 < count) {
+                        int q = sn >> 2;
+                        emit(e, L ? a64_ldp_q(q, q + 1, REG_X15, (int32_t)off) : a64_stp_q(q, q + 1, REG_X15, (int32_t)off));
+                        k += 8;
+                    } else if ((sn & 3) == 0 && (off & 15) == 0 && k + 3 < count) {
+                        int q = sn >> 2;
+                        emit(e, L ? a64_ldr_q(q, REG_X15, off) : a64_str_q(q, REG_X15, off));
+                        k += 4;
+                    } else {
+                        if (L) { emit(e, a64_ldr_s(16, REG_X15, off)); emit_store_s(e, sn, 16); }
+                        else   { int a = load_s_reg(e, 16, sn); emit(e, a64_str_s(a, REG_X15, off)); }
+                        k += 1;
+                    }
                 }
             }
             return 1;
@@ -578,40 +728,40 @@ static int translate_vfp(emit_t *e, uint32_t w) {
 
         // Binary arithmetic: VMLA/VMLS/VNMLS/VNMLA/VMUL/VNMUL/VADD/VSUB/VDIV/VFMA/VFMS/VFNMA/VFNMS
         if (op1_nb == 0 || op1_nb == 1 || op1_nb == 2 || op1_nb == 3 || op1_nb == 8 || op1_nb == 9 || op1_nb == 10) {
-            if (dp) { emit_load_d(e, 16, vn); emit_load_d(e, 17, vm); }
-            else    { emit_load_s(e, 16, vn); emit_load_s(e, 17, vm); }
+            int a = dp ? load_d_reg(e, 16, vn) : load_s_reg(e, 16, vn);
+            int b = dp ? load_d_reg(e, 17, vm) : load_s_reg(e, 17, vm);
             if (op1_nb == 3 && (opc3 & 1) == 0) { // VADD
-                emit(e, 0x1E202800u | ftype | (17u << 16) | (16u << 5) | 18u);
+                emit(e, 0x1E202800u | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5) | 18u);
             } else if (op1_nb == 3 && (opc3 & 1) == 1) { // VSUB
-                emit(e, 0x1E203800u | ftype | (17u << 16) | (16u << 5) | 18u);
+                emit(e, 0x1E203800u | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5) | 18u);
             } else if (op1_nb == 2 && (opc3 & 1) == 0) { // VMUL
-                emit(e, 0x1E200800u | ftype | (17u << 16) | (16u << 5) | 18u);
+                emit(e, 0x1E200800u | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5) | 18u);
             } else if (op1_nb == 2 && (opc3 & 1) == 1) { // VNMUL: -(Vn*Vm)
-                emit(e, 0x1E208800u | ftype | (17u << 16) | (16u << 5) | 18u); // FNMUL
+                emit(e, 0x1E208800u | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5) | 18u); // FNMUL
             } else if (op1_nb == 8 && (opc3 & 1) == 0) { // VDIV
-                emit(e, 0x1E201800u | ftype | (17u << 16) | (16u << 5) | 18u);
+                emit(e, 0x1E201800u | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5) | 18u);
             } else if (op1_nb == 0 || op1_nb == 1) { // VMLA/VMLS/VNMLS/VNMLA (unfused!)
-                if (dp) emit_load_d(e, 18, vd); else emit_load_s(e, 18, vd);
-                emit(e, 0x1E200800u | ftype | (17u << 16) | (16u << 5) | 19u); // v19 = vn * vm
+                int c = dp ? load_d_reg(e, 18, vd) : load_s_reg(e, 18, vd);
+                emit(e, 0x1E200800u | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5) | 19u); // v19 = vn * vm
                 if (op1_nb == 0 && (opc3 & 1) == 0)      // VMLA: vd + (vn*vm)
-                    emit(e, 0x1E202800u | ftype | (19u << 16) | (18u << 5) | 18u);
+                    emit(e, 0x1E202800u | ftype | (19u << 16) | ((uint32_t)c << 5) | 18u);
                 else if (op1_nb == 0 && (opc3 & 1) == 1) // VMLS: vd - (vn*vm)
-                    emit(e, 0x1E203800u | ftype | (19u << 16) | (18u << 5) | 18u);
+                    emit(e, 0x1E203800u | ftype | (19u << 16) | ((uint32_t)c << 5) | 18u);
                 else if (op1_nb == 1 && (opc3 & 1) == 0) // VNMLS: -vd + (vn*vm) = (vn*vm) - vd
-                    emit(e, 0x1E203800u | ftype | (18u << 16) | (19u << 5) | 18u);
+                    emit(e, 0x1E203800u | ftype | ((uint32_t)c << 16) | (19u << 5) | 18u);
                 else { // VNMLA: -(vd + vn*vm)
-                    emit(e, 0x1E202800u | ftype | (19u << 16) | (18u << 5) | 18u);
+                    emit(e, 0x1E202800u | ftype | (19u << 16) | ((uint32_t)c << 5) | 18u);
                     emit(e, 0x1E214000u | ftype | (18u << 5) | 18u); // FNEG
                 }
             } else if (op1_nb == 10 || op1_nb == 9) { // VFMA/VFMS/VFNMA/VFNMS
-                if (dp) emit_load_d(e, 18, vd); else emit_load_s(e, 18, vd);
+                int c = dp ? load_d_reg(e, 18, vd) : load_s_reg(e, 18, vd);
                 // FMADD=0x1F000000, FMSUB=0x1F008000, FNMADD=0x1F200000, FNMSUB=0x1F208000 (type in bits 23:22)
                 uint32_t base;
                 if (op1_nb == 10 && (opc3 & 1) == 0)      base = 0x1F000000u; // FMADD: va + vn*vm
                 else if (op1_nb == 10 && (opc3 & 1) == 1) base = 0x1F008000u; // FMSUB: va - vn*vm
                 else if (op1_nb == 9 && (opc3 & 1) == 1)  base = 0x1F200000u; // FNMADD: -va - vn*vm (VFNMA)
                 else                                      base = 0x1F208000u; // FNMSUB: -va + vn*vm (VFNMS)
-                emit(e, base | ftype | (17u << 16) | (18u << 10) | (16u << 5) | 18u);
+                emit(e, base | ftype | ((uint32_t)b << 16) | ((uint32_t)c << 10) | ((uint32_t)a << 5) | 18u);
             } else return 0;
             if (dp) emit_store_d(e, vd, 18); else emit_store_s(e, vd, 18);
             return 1;
@@ -638,45 +788,59 @@ static int translate_vfp(emit_t *e, uint32_t w) {
                 return 1;
             }
             if (opc2 == 0 && opc3 == 3) { // VABS
-                if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
-                emit(e, 0x1E20C000u | ftype | (16u << 5) | 16u);
+                int b = dp ? load_d_reg(e, 16, vm) : load_s_reg(e, 16, vm);
+                emit(e, 0x1E20C000u | ftype | ((uint32_t)b << 5) | 16u);
                 if (dp) emit_store_d(e, vd, 16); else emit_store_s(e, vd, 16);
                 return 1;
             }
             if (opc2 == 1 && opc3 == 1) { // VNEG
-                if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
-                emit(e, 0x1E214000u | ftype | (16u << 5) | 16u);
+                int b = dp ? load_d_reg(e, 16, vm) : load_s_reg(e, 16, vm);
+                emit(e, 0x1E214000u | ftype | ((uint32_t)b << 5) | 16u);
                 if (dp) emit_store_d(e, vd, 16); else emit_store_s(e, vd, 16);
                 return 1;
             }
             if (opc2 == 1 && opc3 == 3) { // VSQRT
-                if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
-                emit(e, 0x1E21C000u | ftype | (16u << 5) | 16u);
+                int b = dp ? load_d_reg(e, 16, vm) : load_s_reg(e, 16, vm);
+                emit(e, 0x1E21C000u | ftype | ((uint32_t)b << 5) | 16u);
                 if (dp) emit_store_d(e, vd, 16); else emit_store_s(e, vd, 16);
                 return 1;
             }
             if (opc2 == 4 || opc2 == 5) { // VCMP / VCMPE (with Vm or #0.0)
                 int with_zero = (opc2 == 5);
-                if (dp) { emit_load_d(e, 16, vd); if (!with_zero) emit_load_d(e, 17, vm); }
-                else    { emit_load_s(e, 16, vd); if (!with_zero) emit_load_s(e, 17, vm); }
-                emit(e, a64_mrs_nzcv(REG_X25)); // preserve integer CPSR.NZCV!
-                if (with_zero) emit(e, 0x1E202008u | ftype | (16u << 5)); // FCMP v16, #0.0
-                else           emit(e, 0x1E202000u | ftype | (17u << 16) | (16u << 5)); // FCMP v16, v17
-                emit(e, a64_mrs_nzcv(REG_X16));
-                emit(e, a64_str_uimm(2, REG_X16, REG_CTX, ARM32_CTX_FPSCR_NZCV_OFF));
-                emit(e, a64_msr_nzcv(REG_X25));
+                int a = dp ? load_d_reg(e, 16, vd) : load_s_reg(e, 16, vd);
+                int b = 0;
+                if (!with_zero) b = dp ? load_d_reg(e, 17, vm) : load_s_reg(e, 17, vm);
+                if (e->fuse_vcmp_vmrs) {
+                    // Fused with immediately following uncond VMRS APSR_nzcv, FPSCR:
+                    // FCMP writes identical NZCV flags directly to APSR; keep ctx->fpscr_nzcv exact
+                    // and skip the standalone VMRS (which remains intact for direct/indirect jumps to it).
+                    if (with_zero) emit(e, 0x1E202008u | ftype | ((uint32_t)a << 5));
+                    else           emit(e, 0x1E202000u | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5));
+                    emit(e, a64_mrs_nzcv(REG_X16));
+                    emit(e, a64_str_uimm(2, REG_X16, REG_CTX, ARM32_CTX_FPSCR_NZCV_OFF));
+                    e->vcmp_skip_idx = e->len;
+                    emit(e, a64_nop()); // patched to B over standalone VMRS after next insn
+                } else {
+                    int save_nzcv = (e->live_flags != 0);
+                    if (save_nzcv) emit(e, a64_mrs_nzcv(REG_X25)); // preserve integer CPSR.NZCV when live
+                    if (with_zero) emit(e, 0x1E202008u | ftype | ((uint32_t)a << 5)); // FCMP v(a), #0.0
+                    else           emit(e, 0x1E202000u | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5)); // FCMP v(a), v(b)
+                    emit(e, a64_mrs_nzcv(REG_X16));
+                    emit(e, a64_str_uimm(2, REG_X16, REG_CTX, ARM32_CTX_FPSCR_NZCV_OFF));
+                    if (save_nzcv) emit(e, a64_msr_nzcv(REG_X25));
+                }
                 return 1;
             }
             if (opc2 == 7 && opc3 == 3) { // VCVT f64<->f32
                 if (dp) { // f64 -> f32: source is Dm, dest is Sd (vd4<<1 | D)
                     int sd = (vd4 << 1) | D;
-                    emit_load_d(e, 16, vm);
-                    emit(e, 0x1E624000u | (16u << 5) | 16u); // FCVT S16, D16
+                    int b = load_d_reg(e, 16, vm);
+                    emit(e, 0x1E624000u | ((uint32_t)b << 5) | 16u); // FCVT S16, D(b)
                     emit_store_s(e, sd, 16);
                 } else { // f32 -> f64: source is Sm, dest is Dd (D<<4 | vd4)
                     int dd = (D << 4) | vd4;
-                    emit_load_s(e, 16, vm);
-                    emit(e, 0x1E22C000u | (16u << 5) | 16u); // FCVT D16, S16
+                    int b = load_s_reg(e, 16, vm);
+                    emit(e, 0x1E22C000u | ((uint32_t)b << 5) | 16u); // FCVT D16, S(b)
                     emit_store_d(e, dd, 16);
                 }
                 return 1;
@@ -694,22 +858,22 @@ static int translate_vfp(emit_t *e, uint32_t w) {
                 int sd = (vd4 << 1) | D;
                 int is_signed = (opc2 == 13);
                 int to_zero = (opc3 >> 1) & 1; // 1 = RZ (CVTZ), 0 = FPSCR rounding (use nearest RN)
-                if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
+                int b = dp ? load_d_reg(e, 16, vm) : load_s_reg(e, 16, vm);
                 uint32_t op = to_zero ? (is_signed ? 0x1E380000u : 0x1E390000u) : (is_signed ? 0x1E200000u : 0x1E210000u);
-                emit(e, op | ftype | (16u << 5) | (uint32_t)REG_X15);
+                emit(e, op | ftype | ((uint32_t)b << 5) | (uint32_t)REG_X15);
                 emit(e, a64_ins_w(sd >> 2, sd & 3, REG_X15));
                 return 1;
             }
             if (opc2 == 6 && (opc3 == 1 || opc3 == 3)) { // VRINTZ (opc3=3) / VRINTR (opc3=1)
-                if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
+                int b = dp ? load_d_reg(e, 16, vm) : load_s_reg(e, 16, vm);
                 uint32_t rop = (opc3 == 3) ? 0x1E25C000u : 0x1E274000u; // FRINTZ / FRINTI
-                emit(e, rop | ftype | (16u << 5) | 16u);
+                emit(e, rop | ftype | ((uint32_t)b << 5) | 16u);
                 if (dp) emit_store_d(e, vd, 16); else emit_store_s(e, vd, 16);
                 return 1;
             }
             if (opc2 == 7 && opc3 == 1) { // VRINTX
-                if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
-                emit(e, 0x1E274000u | ftype | (16u << 5) | 16u);
+                int b = dp ? load_d_reg(e, 16, vm) : load_s_reg(e, 16, vm);
+                emit(e, 0x1E274000u | ftype | ((uint32_t)b << 5) | 16u);
                 if (dp) emit_store_d(e, vd, 16); else emit_store_s(e, vd, 16);
                 return 1;
             }
@@ -818,26 +982,26 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
         if ((op1 & 8) == 0) {
             static const int cc_map[4] = { 0 /*eq*/, 6 /*vs*/, 10 /*ge*/, 12 /*gt*/ };
             int cond = cc_map[op1 & 3];
-            if (dp) { emit_load_d(e, 16, vn); emit_load_d(e, 17, vm); }
-            else    { emit_load_s(e, 16, vn); emit_load_s(e, 17, vm); }
-            emit(e, 0x1E200C00u | ftype | (17u << 16) | ((uint32_t)cond << 12) | (16u << 5) | 18u); // FCSEL
+            int a = dp ? load_d_reg(e, 16, vn) : load_s_reg(e, 16, vn);
+            int b = dp ? load_d_reg(e, 17, vm) : load_s_reg(e, 17, vm);
+            emit(e, 0x1E200C00u | ftype | ((uint32_t)b << 16) | ((uint32_t)cond << 12) | ((uint32_t)a << 5) | 18u); // FCSEL
             if (dp) emit_store_d(e, vd, 18); else emit_store_s(e, vd, 18);
             return 1;
         }
         // VMAXNM / VMINNM: op1 == 8 or 12, bit6 == 0 (max) / 1 (min)
         if ((op1 & 0xBu) == 8) {
             int is_min = (int)((w >> 6) & 1);
-            if (dp) { emit_load_d(e, 16, vn); emit_load_d(e, 17, vm); }
-            else    { emit_load_s(e, 16, vn); emit_load_s(e, 17, vm); }
-            emit(e, (is_min ? 0x1E207800u : 0x1E206800u) | ftype | (17u << 16) | (16u << 5) | 18u);
+            int a = dp ? load_d_reg(e, 16, vn) : load_s_reg(e, 16, vn);
+            int b = dp ? load_d_reg(e, 17, vm) : load_s_reg(e, 17, vm);
+            emit(e, (is_min ? 0x1E207800u : 0x1E206800u) | ftype | ((uint32_t)b << 16) | ((uint32_t)a << 5) | 18u);
             if (dp) emit_store_d(e, vd, 18); else emit_store_s(e, vd, 18);
             return 1;
         }
         // VRINTA/N/P/M: op1_nb == 11, vn4 in 8..11, bit6 == 1
         if ((op1 & 0xBu) == 11 && vn4 >= 8 && vn4 <= 11 && ((w >> 6) & 1) == 1) {
             static const uint32_t rm_op[4] = { 0x1E264000u /*A*/, 0x1E244000u /*N*/, 0x1E24C000u /*P*/, 0x1E254000u /*M*/ };
-            if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
-            emit(e, rm_op[vn4 - 8] | ftype | (16u << 5) | 16u);
+            int b = dp ? load_d_reg(e, 16, vm) : load_s_reg(e, 16, vm);
+            emit(e, rm_op[vn4 - 8] | ftype | ((uint32_t)b << 5) | 16u);
             if (dp) emit_store_d(e, vd, 16); else emit_store_s(e, vd, 16);
             return 1;
         }
@@ -846,9 +1010,9 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             int sd = (vd4 << 1) | D;
             int is_signed = (int)((w >> 7) & 1); // N bit = op (1=s32, 0=u32)
             static const uint32_t cvt_s[4] = { 0x1E240000u /*A*/, 0x1E200000u /*N*/, 0x1E280000u /*P*/, 0x1E300000u /*M*/ };
-            if (dp) emit_load_d(e, 16, vm); else emit_load_s(e, 16, vm);
+            int b = dp ? load_d_reg(e, 16, vm) : load_s_reg(e, 16, vm);
             uint32_t op = cvt_s[vn4 - 12] | (is_signed ? 0u : 0x00010000u);
-            emit(e, op | ftype | (16u << 5) | (uint32_t)REG_X15);
+            emit(e, op | ftype | ((uint32_t)b << 5) | (uint32_t)REG_X15);
             emit(e, a64_ins_w(sd >> 2, sd & 3, REG_X15));
             return 1;
         }
@@ -874,9 +1038,22 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             else if (type == 2) nregs = 4;
             if (nregs > 0) {
                 emit(e, a64_add_uxtw(REG_X15, REG_BASE, rn));
-                for (int k = 0; k < nregs; k++) {
-                    if (L) { emit(e, a64_ldr_d(16, REG_X15, (uint32_t)k * 8)); emit_store_d(e, (vd + k) & 31, 16); }
-                    else   { emit_load_d(e, 16, (vd + k) & 31); emit(e, a64_str_d(16, REG_X15, (uint32_t)k * 8)); }
+                if ((vd & 1) == 0 && vd + nregs <= 32 && nregs >= 2) {
+                    int q = vd >> 1;
+                    if (nregs == 4) {
+                        emit(e, L ? a64_ldp_q(q, q + 1, REG_X15, 0) : a64_stp_q(q, q + 1, REG_X15, 0));
+                    } else {
+                        emit(e, L ? a64_ldr_q(q, REG_X15, 0) : a64_str_q(q, REG_X15, 0));
+                        if (nregs == 3) {
+                            if (L) { emit(e, a64_ldr_d(16, REG_X15, 16)); emit_store_d(e, vd + 2, 16); }
+                            else   { int a = load_d_reg(e, 16, vd + 2); emit(e, a64_str_d(a, REG_X15, 16)); }
+                        }
+                    }
+                } else {
+                    for (int k = 0; k < nregs; k++) {
+                        if (L) { emit(e, a64_ldr_d(16, REG_X15, (uint32_t)k * 8)); emit_store_d(e, (vd + k) & 31, 16); }
+                        else   { int a = load_d_reg(e, 16, (vd + k) & 31); emit(e, a64_str_d(a, REG_X15, (uint32_t)k * 8)); }
+                    }
                 }
                 if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, (uint32_t)(nregs * 8), 0));
                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
@@ -1000,10 +1177,10 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
         // Helper macro for D-vs-Q execution on AArch64 3-reg / 2-reg NEON instructions
         #define NEON_PREP_NM(a, b) do { \
             if (Q) { a = qn; b = qm; } \
-            else { emit_load_d(e, 16, vn); emit_load_d(e, 17, vm); a = 16; b = 17; } \
+            else { a = load_d_reg(e, 16, vn); b = load_d_reg(e, 17, vm); } \
         } while (0)
         #define NEON_PREP_M(b) do { \
-            if (Q) { b = qm; } else { emit_load_d(e, 17, vm); b = 17; } \
+            if (Q) { b = qm; } else { b = load_d_reg(e, 17, vm); } \
         } while (0)
         #define NEON_FINISH(res_v) do { \
             if (!Q) emit_store_d(e, vd, res_v); \
@@ -1446,6 +1623,287 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
     return 0;
 }
 
+// ---- Conservative forward CPSR flag liveness & Thumb PC lookup ----
+// Flag mask bits: N=8, Z=4, C=2, V=1.
+static inline uint8_t cond_flag_mask(uint32_t cond) {
+    switch (cond & 0xEu) {
+    case 0x0: return 0x4; // EQ/NE: Z
+    case 0x2: return 0x2; // CS/CC: C
+    case 0x4: return 0x8; // MI/PL: N
+    case 0x6: return 0x1; // VS/VC: V
+    case 0x8: return 0x6; // HI/LS: C|Z
+    case 0xA: return 0x9; // GE/LT: N|V
+    case 0xC: return 0xD; // GT/LE: N|Z|V
+    default:  return 0x0; // AL
+    }
+}
+
+static inline int is_uncond_vcmp(uint32_t w) {
+    if ((w >> 28) != 0xEu) return 0;
+    if (((w >> 25) & 7u) != 7u || ((w >> 4) & 1u) != 0) return 0;
+    uint32_t cp = (w >> 8) & 0xFu;
+    if (cp != 10u && cp != 11u) return 0;
+    uint32_t op1_nb = ((w >> 20) & 0xFu) & 0xBu;
+    uint32_t opc2 = (w >> 16) & 0xFu;
+    uint32_t opc3 = (w >> 6) & 3u;
+    return op1_nb == 11u && (opc3 & 1u) == 1u && (opc2 == 4u || opc2 == 5u);
+}
+
+static int thumb_find_rec(const thumb_rec_t *trecs, size_t ntrecs, uint32_t pc_even, size_t *out_idx) {
+    size_t lo = 0, hi = ntrecs;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (trecs[mid].pc < pc_even) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < ntrecs && trecs[lo].pc == pc_even) {
+        if (out_idx) *out_idx = lo;
+        return 1;
+    }
+    return 0;
+}
+
+// Conservative flag read/write classifier for one ARM32 instruction word.
+// Unknown/branch/call/return/SVC instructions conservatively report reads=0xF, writes=0.
+// out_br: 0 = fallthrough, 1 = cond direct Bcc, 2 = uncond direct B.
+static void arm_insn_flags(uint32_t w, uint8_t *out_r, uint8_t *out_w, int *out_br, int32_t *out_bdelta) {
+    *out_r = 0xFu; *out_w = 0; *out_br = 0; *out_bdelta = 0;
+    uint32_t cond = w >> 28;
+    if (cond == 0xFu) {
+        if ((w >> 25) == 0x7du) return; // BLX #imm (call)
+        // VSEL reads NZCV; other uncond VFPv8/NEON/barriers/PLD do not touch NZCV.
+        if ((w >> 24) == 0xFEu && ((w >> 8) & 0xEu) == 0xAu && ((w >> 4) & 1u) == 0) {
+            uint32_t op1 = (w >> 20) & 0xFu;
+            if ((op1 & 8u) == 0) {
+                static const uint32_t cc_map[4] = { 0, 6, 10, 12 };
+                *out_r = cond_flag_mask(cc_map[op1 & 3u]);
+            } else {
+                *out_r = 0;
+            }
+            return;
+        }
+        if ((w & 0xFF100000u) == 0xF4000000u || (w & 0xFE000000u) == 0xF2000000u ||
+            (w & 0xFFFFFFF0u) == 0xF57FF050u || (w & 0xFFFFFFF0u) == 0xF57FF040u ||
+            (w & 0xFFFFFFF0u) == 0xF57FF060u || w == 0xF57FF01Fu ||
+            (w & 0xFD30F000u) == 0xF510F000u || (w & 0xFD70F000u) == 0xF450F000u) {
+            *out_r = 0;
+        }
+        return;
+    }
+
+    uint8_t cr = (cond == 0xEu) ? 0 : cond_flag_mask(cond);
+    uint32_t op1 = (w >> 25) & 7u;
+    if (op1 == 5) { // B / BL
+        if ((w >> 24) & 1u) return; // BL (call)
+        int32_t imm24 = (int32_t)(w & 0xFFFFFFu);
+        if (imm24 & 0x800000) imm24 |= (int32_t)0xFF000000u;
+        *out_r = cr;
+        *out_br = (cond == 0xEu) ? 2 : 1;
+        *out_bdelta = 8 + (int32_t)((uint32_t)imm24 << 2);
+        return;
+    }
+    if (op1 == 7 && ((w >> 24) & 1u)) return; // SVC
+    if (op1 == 6 || op1 == 7) {
+        uint32_t cp = (w >> 8) & 0xFu;
+        if ((w & 0x0FFFFFFFu) == 0x0EF1FA10u) { // VMRS APSR_nzcv, FPSCR
+            *out_r = cr;
+            *out_w = (cond == 0xEu) ? 0xFu : 0;
+            return;
+        }
+        if (cp == 10u || cp == 11u) { *out_r = cr; return; }
+        if (cp == 15u && op1 == 7 && ((w >> 4) & 1u)) {
+            int opc1 = (int)((w >> 21) & 7), crn = (int)((w >> 16) & 15);
+            int crm = (int)(w & 15), opc2 = (int)((w >> 5) & 7);
+            if (opc1 == 0 && ((crn == 13 && crm == 0 && (opc2 == 2 || opc2 == 3)) ||
+                              (crn == 7 && ((crm == 10 && (opc2 == 4 || opc2 == 5)) || (crm == 5 && opc2 == 4))))) {
+                *out_r = cr;
+            }
+        }
+        return;
+    }
+    if (op1 == 4) { // LDM / STM
+        int S = (int)((w >> 22) & 1), L = (int)((w >> 20) & 1), rn = (int)((w >> 16) & 0xF);
+        uint32_t reglist = w & 0xFFFFu;
+        if (S == 0 && reglist != 0 && rn != 15 && !(L && (reglist & (1u << 15)))) *out_r = cr;
+        return;
+    }
+    if (op1 == 2 || (op1 == 3 && ((w >> 4) & 1u) == 0)) { // LDR / STR / LDRB / STRB
+        int P = (int)((w >> 24) & 1), W = (int)((w >> 21) & 1), L = (int)((w >> 20) & 1);
+        int rt = (int)((w >> 12) & 0xF);
+        if ((P == 0 && W == 1) || (L && rt == 15)) return;
+        uint8_t extra = 0;
+        if (op1 == 3 && ((w >> 5) & 3u) == 3u && ((w >> 7) & 0x1Fu) == 0) extra = 0x2; // RRX reads C
+        *out_r = (uint8_t)(cr | extra);
+        return;
+    }
+    if (op1 == 3 && ((w >> 4) & 1u) == 1) { // Media
+        uint32_t mop1 = (w >> 20) & 0x1Fu, mop2 = (w >> 5) & 7u;
+        int rd = (int)((w >> 12) & 0xF);
+        if (((mop1 == 0x11u || mop1 == 0x13u) && mop2 == 0 && rd == 15) ||
+            (mop1 == 7u && (w & 0xff0u) == 0xf90u) ||
+            ((mop1 & 0x1Au) == 0x1Au && (mop2 & 3u) == 2u) ||
+            ((mop1 == 0x1Cu || mop1 == 0x1Du) && (mop2 & 3u) == 0) ||
+            ((mop1 & 0x18u) == 0x08u && mop2 == 3u) ||
+            ((mop1 == 0x0Bu || mop1 == 0x0Fu) && (mop2 == 1u || mop2 == 5u)) ||
+            (mop1 == 0x08u && (mop2 & 1u) == 0) ||
+            (mop1 == 0x15u && ((mop2 & 6u) == 0 || ((mop2 & 6u) == 6u && rd != 15))) ||
+            ((mop1 & 0x1Au) == 0x0Au && (mop2 & 1u) == 0)) {
+            *out_r = cr;
+        }
+        return;
+    }
+    // op1 == 0 or op1 == 1
+    uint32_t b7_4 = (w >> 4) & 0xFu;
+    uint32_t b24_20 = (w >> 20) & 0x1Fu;
+    if (op1 == 1 && (b24_20 == 0x10u || b24_20 == 0x14u)) { *out_r = cr; return; } // MOVW/MOVT
+    if (op1 == 1 && b24_20 == 0x12u && ((w >> 16) & 0xFu) == 0) { *out_r = cr; return; } // NOP/hint
+    if (op1 == 1 && (b24_20 & 0x1Bu) == 0x12u && ((w >> 16) & 0xFu) != 0) { // MSR imm
+        *out_r = cr;
+        if (cond == 0xEu && (((w >> 16) & 0xFu) & 8u)) *out_w = 0xFu;
+        return;
+    }
+    if (op1 == 0 && b7_4 == 9u) { // Multiply / Exclusives
+        uint32_t op = b24_20;
+        if (op <= 3u || (op >= 8u && op <= 15u)) {
+            *out_r = cr;
+            if (cond == 0xEu && (op & 1u)) *out_w = 0xCu; // N|Z
+            return;
+        }
+        if (op == 4u || op == 6u || (op >= 0x18u && op <= 0x1Fu)) { *out_r = cr; return; }
+        return;
+    }
+    if (op1 == 0 && (b7_4 & 9u) == 9u && b7_4 != 9u) { // Extra load/store
+        int P = (int)((w >> 24) & 1), W = (int)((w >> 21) & 1);
+        if (!(P == 0 && W == 1)) *out_r = cr;
+        return;
+    }
+    if (op1 == 0 && (b24_20 & 0x19u) == 0x10u && ((w >> 7) & 1u) == 0) { // Misc
+        uint32_t op = (w >> 21) & 3u, op2 = (w >> 4) & 7u;
+        if ((op == 3u && op2 == 1u) || (op2 == 4u && op < 3u && cond == 0xEu && ((w >> 8) & 0xDu) == 0)) {
+            *out_r = cr; // CLZ, CRC32
+        } else if ((op == 1u || op == 3u) && op2 == 0) { // MSR reg
+            *out_r = cr;
+            if (cond == 0xEu && (((w >> 16) & 0xFu) & 8u)) *out_w = 0xFu;
+        }
+        return; // BX / BLX / MRS remain conservative (reads=0xF)
+    }
+    if (op1 == 0 && (b24_20 & 0x19u) == 0x10u && ((w >> 7) & 1u) == 1 && ((w >> 4) & 1u) == 0) {
+        *out_r = cr; return; // Halfword multiplies
+    }
+    // Standard Data Processing (7h)
+    uint32_t alu = (w >> 21) & 0xFu;
+    int S = (int)((w >> 20) & 1);
+    int rd = (int)((w >> 12) & 0xF);
+    int is_cmp = (alu >= 8u && alu <= 11u);
+    if (is_cmp && S == 0) return;
+    if (!is_cmp && rd == 15) return; // writes PC -> indirect branch
+    uint8_t op_r = 0;
+    if (alu == 5u || alu == 6u || alu == 7u) op_r |= 0x2u; // ADC/SBC/RSC read C
+    int is_reg_sh = (op1 == 0 && ((w >> 4) & 1u) == 1 && ((w >> 7) & 1u) == 0);
+    int is_rrx = (op1 == 0 && !is_reg_sh && ((w >> 5) & 3u) == 3u && ((w >> 7) & 0x1Fu) == 0);
+    if (is_rrx) op_r |= 0x2u; // RRX reads C
+    *out_r = (uint8_t)(cr | op_r);
+    if (cond == 0xEu && S) {
+        int is_log = (alu == 0u || alu == 1u || alu == 8u || alu == 9u ||
+                      alu == 12u || alu == 13u || alu == 14u || alu == 15u);
+        if (!is_log) {
+            *out_w = 0xFu; // ADDS/SUBS/RSBS/ADCS/SBCS/RSCS/CMP/CMN overwrite N,Z,C,V
+        } else {
+            uint8_t wr = 0xCu; // N|Z
+            if (op1 == 1) {
+                if (((w >> 8) & 0xFu) != 0) wr |= 0x2u; // rotated imm sets C
+            } else if (!is_reg_sh) {
+                int sht = (int)((w >> 5) & 3u), sh = (int)((w >> 7) & 0x1Fu);
+                if (!(sht == 0 && sh == 0)) wr |= 0x2u; // non-trivial imm shift sets C
+            }
+            *out_w = wr;
+        }
+    }
+}
+
+static uint8_t arm_live_flags_rec(const uint8_t *text, uint32_t nwords, uint32_t idx, int steps, int br_budget) {
+    uint8_t needed = 0, alive = 0xFu;
+    while (steps > 0 && alive && idx < nwords) {
+        uint32_t w;
+        memcpy(&w, text + idx * 4, 4);
+        uint8_t r, wr; int br; int32_t bdelta;
+        arm_insn_flags(w, &r, &wr, &br, &bdelta);
+        needed |= (uint8_t)(r & alive);
+        alive &= (uint8_t)~wr;
+        if (!alive) return needed;
+        if (br == 2) {
+            int64_t tgt = (int64_t)idx * 4 + bdelta;
+            if (tgt < 0 || tgt >= (int64_t)nwords * 4 || (tgt & 3)) return (uint8_t)(needed | alive);
+            idx = (uint32_t)(tgt >> 2);
+            steps--;
+            continue;
+        }
+        if (br == 1) {
+            if (br_budget <= 0) return (uint8_t)(needed | alive);
+            int64_t tgt = (int64_t)idx * 4 + bdelta;
+            if (tgt < 0 || tgt >= (int64_t)nwords * 4 || (tgt & 3)) return (uint8_t)(needed | alive);
+            uint8_t lf = arm_live_flags_rec(text, nwords, idx + 1, steps - 1, br_budget - 1);
+            uint8_t lt = arm_live_flags_rec(text, nwords, (uint32_t)(tgt >> 2), steps - 1, br_budget - 1);
+            return (uint8_t)(needed | ((lf | lt) & alive));
+        }
+        idx++;
+        steps--;
+    }
+    return (uint8_t)(needed | alive);
+}
+
+static uint8_t arm_live_flags(const uint8_t *text, uint32_t nwords, uint32_t i) {
+    return arm_live_flags_rec(text, nwords, i + 1, 16, 2);
+}
+
+static uint8_t thumb_live_flags_rec(const thumb_rec_t *trecs, size_t ntrecs, size_t idx, int steps, int br_budget) {
+    uint8_t needed = 0, alive = 0xFu;
+    while (steps > 0 && alive && idx < ntrecs) {
+        const thumb_rec_t *t = &trecs[idx];
+        if (t->kind == 0) {
+            uint8_t r, wr; int br; int32_t bdelta;
+            arm_insn_flags(t->w, &r, &wr, &br, &bdelta);
+            needed |= (uint8_t)(r & alive);
+            alive &= (uint8_t)~wr;
+            if (!alive) return needed;
+            if (br != 0) return (uint8_t)(needed | alive);
+        } else if (t->kind == 1) { // B / Bcc (target in t->w, odd)
+            uint8_t cr = (t->arg < 14u) ? cond_flag_mask(t->arg) : 0;
+            needed |= (uint8_t)(cr & alive);
+            size_t ti = 0;
+            if (!(t->w & 1u) || !thumb_find_rec(trecs, ntrecs, t->w & ~1u, &ti)) return (uint8_t)(needed | alive);
+            if (t->arg == 14u) { idx = ti; steps--; continue; }
+            if (br_budget <= 0) return (uint8_t)(needed | alive);
+            uint8_t lf = thumb_live_flags_rec(trecs, ntrecs, idx + 1, steps - 1, br_budget - 1);
+            uint8_t lt = thumb_live_flags_rec(trecs, ntrecs, ti, steps - 1, br_budget - 1);
+            return (uint8_t)(needed | ((lf | lt) & alive));
+        } else if (t->kind == 4) { // CBZ / CBNZ (reads no flags)
+            size_t ti = 0;
+            if (br_budget <= 0 || !(t->w & 1u) || !thumb_find_rec(trecs, ntrecs, t->w & ~1u, &ti))
+                return (uint8_t)(needed | alive);
+            uint8_t lf = thumb_live_flags_rec(trecs, ntrecs, idx + 1, steps - 1, br_budget - 1);
+            uint8_t lt = thumb_live_flags_rec(trecs, ntrecs, ti, steps - 1, br_budget - 1);
+            return (uint8_t)(needed | ((lf | lt) & alive));
+        } else if (t->kind == 6) { // ORN (uncond, no flags)
+            // fallthrough
+        } else {
+            return (uint8_t)(needed | alive); // BL / BLX / TBB / TBH
+        }
+        if (idx + 1 < ntrecs) {
+            uint32_t dpc = trecs[idx + 1].pc - t->pc;
+            if (dpc > 4u) return (uint8_t)(needed | alive); // discontinuity gap
+        }
+        idx++;
+        steps--;
+    }
+    return (uint8_t)(needed | alive);
+}
+
+static uint8_t thumb_live_flags(const thumb_rec_t *trecs, size_t ntrecs, size_t i) {
+    if (i + 1 >= ntrecs || trecs[i + 1].pc - trecs[i].pc > 4u) return 0xFu;
+    return thumb_live_flags_rec(trecs, ntrecs, i + 1, 16, 2);
+}
+
 // ---- Translate one ARM32 instruction ----
 static void translate_insn(emit_t *e, uint32_t w) {
     uint32_t cond = w >> 28;
@@ -1453,14 +1911,48 @@ static void translate_insn(emit_t *e, uint32_t w) {
         if ((w >> 25) == 0x7d) { // BLX immediate: enter Thumb, return to ARM
             uint32_t delta = ((w & 0xffffffu) << 2) | ((w >> 23) & 2);
             if (delta & (1u << 25)) delta |= 0xfc000000u;
+            uint32_t target_even = e->cur_off + 8 + delta;
             emit_load_guest_pc(e, 14, e->cur_off + 4, REG_X15);
-            emit_load_guest_pc(e, REG_X17, (e->cur_off + 8 + delta) | 1, REG_X15);
-            emit(e, a64_br(REG_DISP));
+            size_t adr_idx = emit_ras_push_begin(e);
+            if (target_even < e->text_size && thumb_find_rec(e->trecs, e->ntrecs, target_even, NULL)) {
+                add_fixup_ex(e, (uint32_t)e->len, target_even | 1u, 1);
+                emit(e, a64_bl(0));
+            } else {
+                emit_load_guest_pc(e, REG_X17, target_even | 1u, REG_X15);
+                emit(e, a64_blr(REG_DISP));
+            }
+            emit_ras_push_end(e, adr_idx);
             e->n_lowered++; return;
         }
         if (translate_uncond_simd(e, w)) { e->n_lowered++; return; }
         emit_fallback(e, w);
         return;
+    }
+
+    // Branchless CSEL/CSINC/CSINV for conditional MOVcc / MVNcc (S=0, rd<15)
+    if (cond < 0xEu) {
+        uint32_t b27_20 = (w >> 20) & 0xFFu;
+        int rd = (int)((w >> 12) & 0xF);
+        if (rd < 15) {
+            if ((b27_20 == 0x1Au || b27_20 == 0x1Eu) && (w & 0xFF0u) == 0) { // MOVcc/MVNcc Rd, Rm (no shift)
+                int rm = (int)(w & 0xF);
+                if (rm < 15) {
+                    if (b27_20 == 0x1Au) emit(e, a64_csel(0, rd, rm, rd, (int)cond));
+                    else                 emit(e, a64_csinv(0, rd, rd, rm, (int)(cond ^ 1)));
+                    e->n_lowered++; return;
+                }
+            } else if (b27_20 == 0x3Au || b27_20 == 0x3Eu) { // MOVcc/MVNcc Rd, #imm
+                uint32_t rot = ((w >> 8) & 0xFu) * 2;
+                uint32_t imm8 = w & 0xFFu;
+                uint32_t imm = rot ? ((imm8 >> rot) | (imm8 << (32 - rot))) : imm8;
+                if (b27_20 == 0x3Eu) imm = ~imm;
+                if (imm == 0)             emit(e, a64_csel(0, rd, REG_ZR, rd, (int)cond));
+                else if (imm == 1)        emit(e, a64_csinc(0, rd, rd, REG_ZR, (int)(cond ^ 1)));
+                else if (imm == ~0u)      emit(e, a64_csinv(0, rd, rd, REG_ZR, (int)(cond ^ 1)));
+                else { emit_mov_imm32(e, REG_X16, imm); emit(e, a64_csel(0, rd, REG_X16, rd, (int)cond)); }
+                e->n_lowered++; return;
+            }
+        }
     }
 
     // Conditional skip wrapper: b.<inv_cond> after_insn
@@ -1476,9 +1968,19 @@ static void translate_insn(emit_t *e, uint32_t w) {
         int link = (int)((w >> 24) & 1);
         int32_t imm24 = (int32_t)(w & 0xFFFFFFu);
         if (imm24 & 0x800000) imm24 |= (int32_t)0xFF000000u;
-        int64_t target = (int64_t)e->cur_off + 8 + ((int64_t)imm24 << 2);
-        if (link) emit_load_guest_pc(e, 14, e->cur_off + 4, REG_X15);
-        if (target >= 0 && target < (int64_t)e->text_size && (target & 3) == 0) {
+        int64_t target = (int64_t)e->cur_off + 8 + ((int64_t)imm24 * 4);
+        if (link) {
+            emit_load_guest_pc(e, 14, e->cur_off + 4, REG_X15);
+            size_t adr_idx = emit_ras_push_begin(e);
+            if (target >= 0 && target < (int64_t)e->text_size && (target & 3) == 0) {
+                add_fixup_ex(e, (uint32_t)e->len, (uint32_t)target, 1);
+                emit(e, a64_bl(0));
+            } else {
+                emit_load_guest_pc(e, REG_X17, (uint32_t)target, REG_X15);
+                emit(e, a64_blr(REG_DISP));
+            }
+            emit_ras_push_end(e, adr_idx);
+        } else if (target >= 0 && target < (int64_t)e->text_size && (target & 3) == 0) {
             add_fixup(e, (uint32_t)e->len, (uint32_t)target);
             emit(e, a64_b(0));
         } else {
@@ -1550,26 +2052,34 @@ static void translate_insn(emit_t *e, uint32_t w) {
             emit(e, a64_add_uxtw(REG_X15, REG_BASE, REG_X15));
 
             // For STM with Rn in reglist & W=1: if Rn is lowest, store old Rn before writeback; we compute new Rn after stores!
-            int load_pc = 0;
-            uint32_t off = 0;
+            // Pair adjacent registers into 32-bit LDP/STP (2x fewer memory ops; all mapped regs are strictly distinct).
+            int regs[16], nlist = 0, load_pc = 0;
             for (int r = 0; r < 16; r++) {
                 if (!(reglist & (1u << r))) continue;
                 if (L) {
-                    if (r == 15) { emit(e, a64_ldr_uimm(2, REG_X17, REG_X15, off)); load_pc = 1; }
-                    else if (r == rn) { emit(e, a64_ldr_uimm(2, REG_X16, REG_X15, off)); }
-                    else { emit(e, a64_ldr_uimm(2, r, REG_X15, off)); }
+                    if (r == 15) { regs[nlist++] = REG_X17; load_pc = 1; }
+                    else if (r == rn) regs[nlist++] = REG_X16;
+                    else regs[nlist++] = r;
                 } else {
-                    if (r == 15) { emit_load_guest_pc(e, REG_X16, e->cur_off + 8, REG_X17); emit(e, a64_str_uimm(2, REG_X16, REG_X15, off)); }
-                    else { emit(e, a64_str_uimm(2, r, REG_X15, off)); }
+                    if (r == 15) { emit_load_guest_pc(e, REG_X16, e->cur_off + 8, REG_X17); regs[nlist++] = REG_X16; }
+                    else regs[nlist++] = r;
                 }
-                off += 4;
+            }
+            int k = 0;
+            for (; k + 1 < nlist; k += 2) {
+                emit(e, L ? a64_ldp_w(regs[k], regs[k + 1], REG_X15, k * 4)
+                          : a64_stp_w(regs[k], regs[k + 1], REG_X15, k * 4));
+            }
+            if (k < nlist) {
+                emit(e, L ? a64_ldr_uimm(2, regs[k], REG_X15, (uint32_t)k * 4)
+                          : a64_str_uimm(2, regs[k], REG_X15, (uint32_t)k * 4));
             }
             if (W && !(L && (reglist & (1u << rn)))) {
                 if (U) emit(e, a64_add_imm(0, 0, rn, rn, bytes, 0));
                 else   emit(e, a64_sub_imm(0, 0, rn, rn, bytes, 0));
             }
             if (L && (reglist & (1u << rn))) emit(e, a64_mov_w(rn, REG_X16));
-            if (load_pc) emit_indirect_branch(e, REG_X17);
+            if (load_pc) emit_ras_return(e, REG_X17);
             ok = 1;
         }
     }
@@ -1581,19 +2091,22 @@ static void translate_insn(emit_t *e, uint32_t w) {
         int wb = (!P) || W;
         if (!(P == 0 && W == 1)) { // exclude LDRT/STRT
             int rn_reg = read_reg(e, rn, REG_X15, 8);
+            int addr_reg = REG_X15;
             if (op1 == 2) {
                 uint32_t imm12 = w & 0xFFFu;
                 if (P) {
-                    if (imm12 == 0) emit(e, a64_mov_w(REG_X15, rn_reg));
-                    else if (U) emit(e, a64_add_imm(0, 0, REG_X15, rn_reg, imm12, 0));
-                    else        emit(e, a64_sub_imm(0, 0, REG_X15, rn_reg, imm12, 0));
+                    if (imm12 == 0) {
+                        if (!wb && rn < 15) addr_reg = rn;
+                        else if (rn_reg != REG_X15) emit(e, a64_mov_w(REG_X15, rn_reg));
+                    } else if (U) emit(e, a64_add_imm(0, 0, REG_X15, rn_reg, imm12, 0));
+                    else          emit(e, a64_sub_imm(0, 0, REG_X15, rn_reg, imm12, 0));
                 } else {
                     if (rn_reg != REG_X15) emit(e, a64_mov_w(REG_X15, rn_reg));
                 }
             } else {
                 int rm = (int)(w & 0xF);
                 int sht = (int)((w >> 5) & 3), sh = (int)((w >> 7) & 0x1F);
-                emit_shift_reg(e, rm, sht, 0, sh, 0); // w16 = offset
+                emit_shift_reg(e, rm, sht, 0, sh, 0, 1); // w16 = offset
                 if (P) {
                     if (U) emit(e, a64_add_reg(0, 0, REG_X15, rn_reg, REG_X16, 0, 0));
                     else   emit(e, a64_sub_reg(0, 0, REG_X15, rn_reg, REG_X16, 0, 0));
@@ -1617,12 +2130,15 @@ static void translate_insn(emit_t *e, uint32_t w) {
             int sz = B ? 0 : 2;
             if (L) {
                 int dst = (rt == 15) ? REG_X16 : rt;
-                emit(e, a64_ldr_uxtw(sz, dst, REG_BASE, REG_X15));
+                emit(e, a64_ldr_uxtw(sz, dst, REG_BASE, addr_reg));
                 if (wb && rn != 15 && rn != rt) emit(e, a64_mov_w(rn, REG_X17));
-                if (rt == 15) emit_indirect_branch(e, REG_X16);
+                if (rt == 15) {
+                    if (rn == 13) emit_ras_return(e, REG_X16);
+                    else          emit_indirect_branch(e, REG_X16);
+                }
             } else {
                 int src = (rt == 15) ? (emit_load_guest_pc(e, REG_X16, e->cur_off + 8, REG_X26), REG_X16) : rt;
-                emit(e, a64_str_uxtw(sz, src, REG_BASE, REG_X15));
+                emit(e, a64_str_uxtw(sz, src, REG_BASE, addr_reg));
                 if (wb && rn != 15) emit(e, a64_mov_w(rn, REG_X17));
             }
             ok = 1;
@@ -1744,8 +2260,10 @@ static void translate_insn(emit_t *e, uint32_t w) {
             int sat = (int)((w >> 16) & 0x1F); // SSAT: 1..32 = sat+1; USAT: 0..31 = sat
             int sh_t = (int)((w >> 6) & 1);    // 0=LSL, 1=ASR
             int sh = (int)((w >> 7) & 0x1F);
-            emit(e, a64_mrs_nzcv(REG_X25));
-            emit_shift_reg(e, rm, sh_t ? 2 : 0, 0, sh, 0); // w16 = shifted (signed)
+            int touches_nzcv = is_u || (sat + 1 != 32);
+            int save_nzcv = touches_nzcv && (e->live_flags != 0);
+            if (save_nzcv) emit(e, a64_mrs_nzcv(REG_X25));
+            emit_shift_reg(e, rm, sh_t ? 2 : 0, 0, sh, 0, 0); // w16 = shifted (signed)
             if (is_u) {
                 uint32_t hi = (sat == 31) ? 0x7FFFFFFFu : ((1u << sat) - 1u);
                 emit_mov_imm32(e, REG_X15, hi);
@@ -1768,7 +2286,7 @@ static void translate_insn(emit_t *e, uint32_t w) {
                     emit(e, a64_csel(0, rd, REG_X17, rd, 11 /*lt*/));
                 }
             }
-            emit(e, a64_msr_nzcv(REG_X25));
+            if (save_nzcv) emit(e, a64_msr_nzcv(REG_X25));
             ok = 1;
         }
         // UDF (0xE7F....F): leave ok = 0 so it hits fallback/trap cleanly!
@@ -1805,10 +2323,11 @@ static void translate_insn(emit_t *e, uint32_t w) {
                 int rd = (int)((w >> 16) & 0xF), ra = (int)((w >> 12) & 0xF), rm = (int)((w >> 8) & 0xF), rn = (int)(w & 0xF);
                 int S = (int)(op & 1);
                 emit(e, a64_madd(0, rd, rn, rm, (op >= 2) ? ra : REG_ZR));
-                if (S) {
-                    emit(e, a64_mrs_nzcv(REG_X25));
+                if (S && e->live_flags) {
+                    int keep_cv = (e->live_flags & 3u) != 0;
+                    if (keep_cv) emit(e, a64_mrs_nzcv(REG_X25));
                     emit(e, a64_sub_imm(0, 1, REG_ZR, rd, 0, 0));
-                    emit_merge_nz_with_cv_in_x25(e);
+                    if (keep_cv) emit_merge_nz_with_cv_in_x25(e);
                 }
                 ok = 1;
             } else if (op == 6) { // MLS
@@ -1835,10 +2354,11 @@ static void translate_insn(emit_t *e, uint32_t w) {
                 }
                 emit(e, a64_mov_w(rdlo, REG_X15));
                 emit(e, a64_ubfm(1, rdhi, REG_X15, 32, 63));
-                if (S) {
-                    emit(e, a64_mrs_nzcv(REG_X25));
+                if (S && e->live_flags) {
+                    int keep_cv = (e->live_flags & 3u) != 0;
+                    if (keep_cv) emit(e, a64_mrs_nzcv(REG_X25));
                     emit(e, a64_sub_imm(1, 1, REG_ZR, REG_X15, 0, 0)); // sets N,Z from 64-bit result
-                    emit_merge_nz_with_cv_in_x25(e);
+                    if (keep_cv) emit_merge_nz_with_cv_in_x25(e);
                 }
                 ok = 1;
             } else if (op >= 0x18u && op <= 0x1Fu) { // Exclusives & Acquire/Release (LDREX/STREX/LDAEX/STLEX/LDA/STL)
@@ -1893,11 +2413,14 @@ static void translate_insn(emit_t *e, uint32_t w) {
                 int rn_reg = read_reg(e, rn, REG_X15, 8);
                 uint32_t imm8 = ((w >> 4) & 0xF0u) | (w & 0xFu);
                 int rm = (int)(w & 0xF);
+                int addr_reg = REG_X15;
                 if (P) {
                     if (I) {
-                        if (imm8 == 0) emit(e, a64_mov_w(REG_X15, rn_reg));
-                        else if (U) emit(e, a64_add_imm(0, 0, REG_X15, rn_reg, imm8, 0));
-                        else        emit(e, a64_sub_imm(0, 0, REG_X15, rn_reg, imm8, 0));
+                        if (imm8 == 0) {
+                            if (!wb && rn < 15 && !(L == 0 && (op2 == 2 || op2 == 3))) addr_reg = rn;
+                            else if (rn_reg != REG_X15) emit(e, a64_mov_w(REG_X15, rn_reg));
+                        } else if (U) emit(e, a64_add_imm(0, 0, REG_X15, rn_reg, imm8, 0));
+                        else          emit(e, a64_sub_imm(0, 0, REG_X15, rn_reg, imm8, 0));
                     } else {
                         if (U) emit(e, a64_add_reg(0, 0, REG_X15, rn_reg, rm, 0, 0));
                         else   emit(e, a64_sub_reg(0, 0, REG_X15, rn_reg, rm, 0, 0));
@@ -1919,32 +2442,35 @@ static void translate_insn(emit_t *e, uint32_t w) {
                     }
                 }
                 if (L == 0 && op2 == 1) { // STRH
-                    emit(e, a64_str_uxtw(1, rt, REG_BASE, REG_X15));
+                    emit(e, a64_str_uxtw(1, rt, REG_BASE, addr_reg));
                     if (wb && rn != 15) emit(e, a64_mov_w(rn, REG_X17));
                     ok = 1;
                 } else if (L == 1 && op2 == 1) { // LDRH
-                    emit(e, a64_ldr_uxtw(1, rt, REG_BASE, REG_X15));
+                    emit(e, a64_ldr_uxtw(1, rt, REG_BASE, addr_reg));
                     if (wb && rn != 15 && rn != rt) emit(e, a64_mov_w(rn, REG_X17));
                     ok = 1;
                 } else if (L == 1 && op2 == 2) { // LDRSB
-                    emit(e, a64_ldrsb_uxtw(rt, REG_BASE, REG_X15));
+                    emit(e, a64_ldrsb_uxtw(rt, REG_BASE, addr_reg));
                     if (wb && rn != 15 && rn != rt) emit(e, a64_mov_w(rn, REG_X17));
                     ok = 1;
                 } else if (L == 1 && op2 == 3) { // LDRSH
-                    emit(e, a64_ldrsh_uxtw(rt, REG_BASE, REG_X15));
+                    emit(e, a64_ldrsh_uxtw(rt, REG_BASE, addr_reg));
                     if (wb && rn != 15 && rn != rt) emit(e, a64_mov_w(rn, REG_X17));
                     ok = 1;
                 } else if (L == 0 && op2 == 2) { // LDRD
                     emit(e, a64_add_uxtw(REG_X15, REG_BASE, REG_X15));
-                    emit(e, a64_ldr_uimm(2, REG_X16, REG_X15, 0));
-                    emit(e, a64_ldr_uimm(2, rt + 1, REG_X15, 4));
-                    emit(e, a64_mov_w(rt, REG_X16));
+                    if (rt < 14) {
+                        emit(e, a64_ldp_w(rt, rt + 1, REG_X15, 0));
+                    } else {
+                        emit(e, a64_ldr_uimm(2, REG_X16, REG_X15, 0));
+                        emit(e, a64_ldr_uimm(2, rt + 1, REG_X15, 4));
+                        emit(e, a64_mov_w(rt, REG_X16));
+                    }
                     if (wb && rn != 15 && rn != rt && rn != rt + 1) emit(e, a64_mov_w(rn, REG_X17));
                     ok = 1;
                 } else if (L == 0 && op2 == 3) { // STRD
                     emit(e, a64_add_uxtw(REG_X15, REG_BASE, REG_X15));
-                    emit(e, a64_str_uimm(2, rt, REG_X15, 0));
-                    emit(e, a64_str_uimm(2, rt + 1, REG_X15, 4));
+                    emit(e, a64_stp_w(rt, rt + 1, REG_X15, 0));
                     if (wb && rn != 15) emit(e, a64_mov_w(rn, REG_X17));
                     ok = 1;
                 }
@@ -1957,13 +2483,15 @@ static void translate_insn(emit_t *e, uint32_t w) {
             int rd = (int)((w >> 12) & 0xF), rm = (int)(w & 0xF);
             if (op == 1 && op2 == 1) { // BX Rm
                 int r = read_reg(e, rm, REG_X17, 8);
-                emit_indirect_branch(e, r);
+                emit_ras_return(e, r);
                 ok = 1;
             } else if (op == 1 && op2 == 3) { // BLX Rm
                 int r = read_reg(e, rm, REG_X17, 8);
                 if (r != REG_X17) emit(e, a64_mov_w(REG_X17, r)); // read BEFORE clobbering w14 (in case blx lr!)
                 emit_load_guest_pc(e, 14, e->cur_off + 4, REG_X15);
-                emit_indirect_branch(e, REG_X17);
+                size_t adr_idx = emit_ras_push_begin(e);
+                emit(e, a64_blr(REG_DISP));
+                emit_ras_push_end(e, adr_idx);
                 ok = 1;
             } else if (op == 3 && op2 == 1) { // CLZ Rd, Rm
                 emit(e, a64_clz_w(rd, rm));
@@ -2031,57 +2559,150 @@ static void translate_insn(emit_t *e, uint32_t w) {
             int is_mov = (alu == 13 || alu == 15);
             int is_log = (alu == 0 || alu == 1 || alu == 8 || alu == 9 || alu == 12 || alu == 13 || alu == 14 || alu == 15);
             if (!is_cmp || S == 1) { // tst/teq/cmp/cmn with S==0 were misc ops handled above
-                int want_c = (S && is_log);
-                if (want_c) emit(e, a64_mrs_nzcv(REG_X25));
-
-                int is_reg_sh = (op1 == 0 && ((w >> 4) & 1) == 1 && ((w >> 7) & 1) == 0);
-                // Compute operand2 into REG_X16 (and update x25[29] if want_c)
-                if (op1 == 1) {
-                    uint32_t rot = ((w >> 8) & 0xFu) * 2;
-                    uint32_t imm8 = w & 0xFFu;
-                    uint32_t imm = rot ? ((imm8 >> rot) | (imm8 << (32 - rot))) : imm8;
-                    emit_mov_imm32(e, REG_X16, imm);
-                    if (want_c && rot != 0) {
-                        uint32_t cbit = (imm >> 31) & 1u;
-                        emit(e, a64_movz_w(REG_X15, (uint16_t)cbit, 0));
-                        emit(e, a64_bfm(0, REG_X25, REG_X15, 3, 0));
-                    }
+                uint8_t lf = e->live_flags;
+                if (is_cmp && lf == 0) {
+                    // Dead CMP/CMN/TST/TEQ: no registers written, all flags dead.
+                    if (has_cond) { e->len = cond_br; has_cond = 0; }
+                    ok = 1;
                 } else {
-                    int rm = (int)(w & 0xF);
-                    int sht = (int)((w >> 5) & 3);
-                    int sh = is_reg_sh ? (int)((w >> 8) & 0xF) : (int)((w >> 7) & 0x1F);
-                    emit_shift_reg(e, rm, sht, is_reg_sh, sh, want_c);
-                }
+                    int eff_S = S && (lf != 0);
+                    int want_c = (eff_S && is_log && ((lf & 3u) != 0));
+                    int is_reg_sh = (op1 == 0 && ((w >> 4) & 1) == 1 && ((w >> 7) & 1) == 0);
+                    int rn_reg = is_mov ? REG_ZR : read_reg(e, rn, REG_X15, is_reg_sh ? 12 : 8);
+                    int dst = is_cmp ? REG_ZR : (rd == 15 ? REG_X17 : rd);
+                    int fast_done = 0;
 
-                int rn_reg = is_mov ? REG_ZR : read_reg(e, rn, REG_X15, is_reg_sh ? 12 : 8);
-                int dst = is_cmp ? REG_ZR : (rd == 15 ? REG_X17 : rd);
+                    if (!want_c && op1 == 1) {
+                        uint32_t rot = ((w >> 8) & 0xFu) * 2;
+                        uint32_t imm8 = w & 0xFFu;
+                        uint32_t imm = rot ? ((imm8 >> rot) | (imm8 << (32 - rot))) : imm8;
+                        int immr = 0, imms = 0;
+                        if (alu == 13) { // MOV[S] Rd, #imm
+                            emit_mov_imm32(e, dst, imm);
+                            if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0));
+                            fast_done = 1;
+                        } else if (alu == 15) { // MVN[S] Rd, #imm
+                            emit_mov_imm32(e, dst, ~imm);
+                            if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0));
+                            fast_done = 1;
+                        } else if ((alu == 2 || alu == 4 || alu == 10 || alu == 11) &&
+                                   (imm < 0x1000u || ((imm & 0xFFFu) == 0 && (imm >> 12) < 0x1000u))) {
+                            int sh12 = (imm >= 0x1000u) ? 1 : 0;
+                            uint32_t imm12 = sh12 ? (imm >> 12) : imm;
+                            if (alu == 2)       emit(e, a64_sub_imm(0, eff_S, dst, rn_reg, imm12, sh12));
+                            else if (alu == 4)  emit(e, a64_add_imm(0, eff_S, dst, rn_reg, imm12, sh12));
+                            else if (alu == 10) emit(e, a64_sub_imm(0, 1, REG_ZR, rn_reg, imm12, sh12));
+                            else                emit(e, a64_add_imm(0, 1, REG_ZR, rn_reg, imm12, sh12));
+                            fast_done = 1;
+                        } else if ((alu == 0 || alu == 1 || alu == 8 || alu == 12 || alu == 14) &&
+                                   a64_encode_log_imm32(alu == 14 ? ~imm : imm, &immr, &imms)) {
+                            if (alu == 0 || alu == 14) emit(e, a64_log_imm32(eff_S ? 3u : 0u, dst, rn_reg, immr, imms));
+                            else if (alu == 8)         emit(e, a64_log_imm32(3u, REG_ZR, rn_reg, immr, imms));
+                            else if (alu == 12) {
+                                emit(e, a64_log_imm32(1u, dst, rn_reg, immr, imms));
+                                if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0));
+                            } else { // EOR
+                                emit(e, a64_log_imm32(2u, dst, rn_reg, immr, imms));
+                                if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0));
+                            }
+                            fast_done = 1;
+                        }
+                    } else if (!want_c && op1 == 0 && !is_reg_sh) {
+                        int rm = (int)(w & 0xF);
+                        int sht = (int)((w >> 5) & 3);
+                        int sh = (int)((w >> 7) & 0x1F);
+                        if (rm < 15 && (sht == 0 || ((sht == 1 || sht == 2) && sh > 0))) {
+                            switch (alu) {
+                            case 0:  emit(e, a64_log_reg(0, eff_S ? 3u : 0u, 0, dst, rn_reg, rm, sht, sh)); fast_done = 1; break;
+                            case 1:  emit(e, a64_log_reg(0, 2u, 0, dst, rn_reg, rm, sht, sh));
+                                     if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); fast_done = 1; break;
+                            case 2:  emit(e, a64_sub_reg(0, eff_S, dst, rn_reg, rm, sht, sh)); fast_done = 1; break;
+                            case 3:  if (sh == 0) { emit(e, a64_sub_reg(0, eff_S, dst, rm, rn_reg, 0, 0)); fast_done = 1; } break;
+                            case 4:  emit(e, a64_add_reg(0, eff_S, dst, rn_reg, rm, sht, sh)); fast_done = 1; break;
+                            case 5:  if (sh == 0) { emit(e, a64_adc(0, eff_S, dst, rn_reg, rm)); fast_done = 1; } break;
+                            case 6:  if (sh == 0) { emit(e, a64_sbc(0, eff_S, dst, rn_reg, rm)); fast_done = 1; } break;
+                            case 7:  if (sh == 0) { emit(e, a64_sbc(0, eff_S, dst, rm, rn_reg)); fast_done = 1; } break;
+                            case 8:  emit(e, a64_log_reg(0, 3u, 0, REG_ZR, rn_reg, rm, sht, sh)); fast_done = 1; break;
+                            case 9:  emit(e, a64_log_reg(0, 2u, 0, REG_X16, rn_reg, rm, sht, sh));
+                                     emit(e, a64_sub_imm(0, 1, REG_ZR, REG_X16, 0, 0)); fast_done = 1; break;
+                            case 10: emit(e, a64_sub_reg(0, 1, REG_ZR, rn_reg, rm, sht, sh)); fast_done = 1; break;
+                            case 11: emit(e, a64_add_reg(0, 1, REG_ZR, rn_reg, rm, sht, sh)); fast_done = 1; break;
+                            case 12: emit(e, a64_log_reg(0, 1u, 0, dst, rn_reg, rm, sht, sh));
+                                     if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); fast_done = 1; break;
+                            case 13:
+                                if (sh == 0) {
+                                    if (eff_S) emit(e, a64_add_reg(0, 1, dst, REG_ZR, rm, 0, 0));
+                                    else if (dst != rm) emit(e, a64_mov_w(dst, rm));
+                                } else {
+                                    if (sht == 0)      emit(e, a64_ubfm(0, dst, rm, 32 - sh, 31 - sh));
+                                    else if (sht == 1) emit(e, a64_ubfm(0, dst, rm, sh, 31));
+                                    else               emit(e, a64_sbfm(0, dst, rm, sh, 31));
+                                    if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0));
+                                }
+                                fast_done = 1; break;
+                            case 14: emit(e, a64_log_reg(0, eff_S ? 3u : 0u, 1, dst, rn_reg, rm, sht, sh)); fast_done = 1; break;
+                            case 15: emit(e, a64_log_reg(0, 1u, 1, dst, REG_ZR, rm, sht, sh));
+                                     if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); fast_done = 1; break;
+                            }
+                        }
+                    }
 
-                switch (alu) {
-                case 0:  emit(e, a64_log_reg(0, S ? 3u : 0u, 0, dst, rn_reg, REG_X16, 0, 0)); break; // AND
-                case 1:  emit(e, a64_log_reg(0, 2u, 0, dst, rn_reg, REG_X16, 0, 0));
-                         if (S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // EOR
-                case 2:  emit(e, a64_sub_reg(0, S, dst, rn_reg, REG_X16, 0, 0)); break;              // SUB
-                case 3:  emit(e, a64_sub_reg(0, S, dst, REG_X16, rn_reg, 0, 0)); break;              // RSB
-                case 4:  emit(e, a64_add_reg(0, S, dst, rn_reg, REG_X16, 0, 0)); break;              // ADD
-                case 5:  emit(e, a64_adc(0, S, dst, rn_reg, REG_X16)); break;                        // ADC
-                case 6:  emit(e, a64_sbc(0, S, dst, rn_reg, REG_X16)); break;                        // SBC
-                case 7:  emit(e, a64_sbc(0, S, dst, REG_X16, rn_reg)); break;                        // RSC
-                case 8:  emit(e, a64_log_reg(0, 3u, 0, REG_ZR, rn_reg, REG_X16, 0, 0)); break;       // TST
-                case 9:  emit(e, a64_log_reg(0, 2u, 0, REG_X16, rn_reg, REG_X16, 0, 0));
-                         emit(e, a64_sub_imm(0, 1, REG_ZR, REG_X16, 0, 0)); break;                   // TEQ
-                case 10: emit(e, a64_sub_reg(0, 1, REG_ZR, rn_reg, REG_X16, 0, 0)); break;           // CMP
-                case 11: emit(e, a64_add_reg(0, 1, REG_ZR, rn_reg, REG_X16, 0, 0)); break;           // CMN
-                case 12: emit(e, a64_log_reg(0, 1u, 0, dst, rn_reg, REG_X16, 0, 0));
-                         if (S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // ORR
-                case 13: emit(e, a64_mov_w(dst, REG_X16));
-                         if (S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // MOV
-                case 14: emit(e, a64_log_reg(0, S ? 3u : 0u, 1, dst, rn_reg, REG_X16, 0, 0)); break; // BIC
-                case 15: emit(e, a64_mvn_w(dst, REG_X16));
-                         if (S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // MVN
+                    if (!fast_done) {
+                        if (want_c) emit(e, a64_mrs_nzcv(REG_X25));
+                        int alu_reads_c = (alu == 5 || alu == 6 || alu == 7);
+                        int op_preserve_nzcv = alu_reads_c || (!eff_S && lf != 0) || want_c;
+                        // Compute operand2 into REG_X16 (and update x25[29] if want_c)
+                        if (op1 == 1) {
+                            uint32_t rot = ((w >> 8) & 0xFu) * 2;
+                            uint32_t imm8 = w & 0xFFu;
+                            uint32_t imm = rot ? ((imm8 >> rot) | (imm8 << (32 - rot))) : imm8;
+                            emit_mov_imm32(e, REG_X16, imm);
+                            if (want_c && rot != 0) {
+                                uint32_t cbit = (imm >> 31) & 1u;
+                                emit(e, a64_movz_w(REG_X15, (uint16_t)cbit, 0));
+                                emit(e, a64_bfm(0, REG_X25, REG_X15, 3, 0));
+                            }
+                        } else {
+                            int rm = (int)(w & 0xF);
+                            int sht = (int)((w >> 5) & 3);
+                            int sh = is_reg_sh ? (int)((w >> 8) & 0xF) : (int)((w >> 7) & 0x1F);
+                            emit_shift_reg(e, rm, sht, is_reg_sh, sh, want_c, op_preserve_nzcv);
+                        }
+                        // Re-read rn_reg if rn==15 because emit_shift_reg may have clobbered REG_X15!
+                        if (!is_mov && rn == 15) rn_reg = read_reg(e, rn, REG_X15, is_reg_sh ? 12 : 8);
+
+                        switch (alu) {
+                        case 0:  emit(e, a64_log_reg(0, eff_S ? 3u : 0u, 0, dst, rn_reg, REG_X16, 0, 0)); break; // AND
+                        case 1:  emit(e, a64_log_reg(0, 2u, 0, dst, rn_reg, REG_X16, 0, 0));
+                                 if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // EOR
+                        case 2:  emit(e, a64_sub_reg(0, eff_S, dst, rn_reg, REG_X16, 0, 0)); break;              // SUB
+                        case 3:  emit(e, a64_sub_reg(0, eff_S, dst, REG_X16, rn_reg, 0, 0)); break;              // RSB
+                        case 4:  emit(e, a64_add_reg(0, eff_S, dst, rn_reg, REG_X16, 0, 0)); break;              // ADD
+                        case 5:  emit(e, a64_adc(0, eff_S, dst, rn_reg, REG_X16)); break;                        // ADC
+                        case 6:  emit(e, a64_sbc(0, eff_S, dst, rn_reg, REG_X16)); break;                        // SBC
+                        case 7:  emit(e, a64_sbc(0, eff_S, dst, REG_X16, rn_reg)); break;                        // RSC
+                        case 8:  emit(e, a64_log_reg(0, 3u, 0, REG_ZR, rn_reg, REG_X16, 0, 0)); break;           // TST
+                        case 9:  emit(e, a64_log_reg(0, 2u, 0, REG_X16, rn_reg, REG_X16, 0, 0));
+                                 emit(e, a64_sub_imm(0, 1, REG_ZR, REG_X16, 0, 0)); break;                       // TEQ
+                        case 10: emit(e, a64_sub_reg(0, 1, REG_ZR, rn_reg, REG_X16, 0, 0)); break;               // CMP
+                        case 11: emit(e, a64_add_reg(0, 1, REG_ZR, rn_reg, REG_X16, 0, 0)); break;               // CMN
+                        case 12: emit(e, a64_log_reg(0, 1u, 0, dst, rn_reg, REG_X16, 0, 0));
+                                 if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // ORR
+                        case 13: emit(e, a64_mov_w(dst, REG_X16));
+                                 if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // MOV
+                        case 14: emit(e, a64_log_reg(0, eff_S ? 3u : 0u, 1, dst, rn_reg, REG_X16, 0, 0)); break; // BIC
+                        case 15: emit(e, a64_mvn_w(dst, REG_X16));
+                                 if (eff_S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // MVN
+                        }
+                        if (want_c) emit_merge_nz_with_cv_in_x25(e);
+                    }
+                    if (!is_cmp && rd == 15) {
+                        int is_mov_pc_lr = (alu == 13 && op1 == 0 && !is_reg_sh && ((w & 0xFFFu) == 14u));
+                        if (is_mov_pc_lr) emit_ras_return(e, REG_X17);
+                        else              emit_indirect_branch(e, REG_X17);
+                    }
+                    ok = 1;
                 }
-                if (want_c) emit_merge_nz_with_cv_in_x25(e);
-                if (!is_cmp && rd == 15) emit_indirect_branch(e, REG_X17);
-                ok = 1;
             }
         }
     }
@@ -2148,50 +2769,93 @@ static int thumb_compare(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-static int translate_thumb(emit_t *e, thumb_entry **index, size_t *count) {
+static int read_thumb_recs(uint32_t text_size, thumb_rec_t **out_recs, size_t *out_n) {
+    thumb_rec_t *recs = NULL;
+    size_t n = 0, cap = 0;
     uint32_t rec[4];
+    while (fread(rec, sizeof rec, 1, stdin) == 1) {
+        uint32_t pc = rec[0];
+        if ((pc & 1u) || pc >= text_size || (n && pc < recs[n - 1].pc)) { free(recs); return -1; }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 256;
+            recs = realloc(recs, cap * sizeof(thumb_rec_t));
+            if (!recs) return -1;
+        }
+        recs[n++] = (thumb_rec_t){ rec[0], rec[1], rec[2], rec[3] };
+    }
+    if (ferror(stdin)) { free(recs); return -1; }
+    *out_recs = recs;
+    *out_n = n;
+    return 0;
+}
+
+static int translate_thumb(emit_t *e, const thumb_rec_t *trecs, size_t ntrecs, thumb_entry **index, size_t *count) {
     size_t cap = 0;
-    while (fread(rec, sizeof rec, 1, stdin)) {
-        uint32_t pc = rec[0], kind = rec[1], arg = rec[2], w = rec[3];
-        if ((pc & 1) || pc >= e->text_size || (*count && (pc | 1) < (*index)[*count-1].pc)) return -1;
-        if (!*count || (*index)[*count-1].pc != (pc | 1)) {
+    size_t pending_vcmp_skip = 0;
+    for (size_t i = 0; i < ntrecs; i++) {
+        uint32_t pc = trecs[i].pc, kind = trecs[i].kind, arg = trecs[i].arg, w = trecs[i].w;
+        if (!*count || (*index)[*count - 1].pc != (pc | 1u)) {
             if (*count == cap) {
                 cap = cap ? cap * 2 : 256;
                 *index = realloc(*index, cap * sizeof(thumb_entry));
                 if (!*index) return -1;
             }
-            (*index)[(*count)++] = (thumb_entry){pc | 1, (uint32_t)e->len * 4};
+            (*index)[(*count)++] = (thumb_entry){ pc | 1u, (uint32_t)e->len * 4 };
         }
         if (!kind) {
             // ARM reads PC+8, Thumb PC+4 (aligned down for literals).
             e->cur_off = (arg ? pc & ~3u : pc) - 4;
+            e->live_flags = thumb_live_flags(trecs, ntrecs, i);
+            e->fuse_vcmp_vmrs = (is_uncond_vcmp(w) && i + 1 < ntrecs &&
+                                 trecs[i + 1].kind == 0 && trecs[i + 1].w == 0xEEF1FA10u &&
+                                 trecs[i + 1].pc == pc + 4u);
+            e->vcmp_skip_idx = 0;
             uint32_t before = e->n_fallback;
             translate_insn(e, w);
             if (before != e->n_fallback) fprintf(stderr, "Thumb fallback at %#x: %#x\n", pc, w);
-        } else if (kind == 3) { // BLX register
-            emit(e, a64_mov_w(REG_X17, w));
-            emit_load_guest_pc(e, 14, (pc + arg) | 1, REG_X15);
-            emit(e, a64_br(REG_DISP));
-        } else if (kind == 5) { // TBB/TBH
-            int half = w >> 4;
-            emit_load_guest_pc(e, REG_X17, pc + 4, REG_X16);
-            emit(e, a64_add_reg(0, 0, REG_X15, arg == 15 ? REG_X17 : arg, w & 15, 0, half));
-            emit(e, a64_ldr_uxtw(half, REG_X15, REG_BASE, REG_X15));
-            emit(e, a64_add_reg(0, 0, REG_X17, REG_X17, REG_X15, 0, 1));
-            emit(e, a64_add_imm(0, 0, REG_X17, REG_X17, 1, 0));
-            emit(e, a64_br(REG_DISP));
-        } else if (kind == 6) { // ORN
-            emit(e, 0x2A200000u | ((w >> 4) << 16) | ((w & 15) << 5) | arg);
+            if (pending_vcmp_skip) {
+                e->code[pending_vcmp_skip] = a64_b((int32_t)(e->len - pending_vcmp_skip));
+                pending_vcmp_skip = 0;
+            }
+            if (e->vcmp_skip_idx) pending_vcmp_skip = e->vcmp_skip_idx;
         } else {
-            if (w >= e->text_size) return -1;
-            if (kind == 1 && arg != 14) emit(e, a64_bcond(arg ^ 1, 2));
-            if (kind == 2) emit_load_guest_pc(e, 14, (pc + arg) | 1, REG_X15);
-            if (kind == 4) emit(e, arg & 16 ? a64_cbz(0, arg & 15, 2) : a64_cbnz(0, arg & 15, 2));
-            add_fixup(e, (uint32_t)e->len, w);
-            emit(e, a64_b(0));
+            if (pending_vcmp_skip) {
+                e->code[pending_vcmp_skip] = a64_b((int32_t)(e->len - pending_vcmp_skip));
+                pending_vcmp_skip = 0;
+            }
+            if (kind == 3) { // BLX register
+                emit(e, a64_mov_w(REG_X17, w));
+                emit_load_guest_pc(e, 14, (pc + arg) | 1u, REG_X15);
+                size_t adr_idx = emit_ras_push_begin(e);
+                emit(e, a64_blr(REG_DISP));
+                emit_ras_push_end(e, adr_idx);
+            } else if (kind == 5) { // TBB/TBH
+                int half = w >> 4;
+                emit_load_guest_pc(e, REG_X17, pc + 4, REG_X16);
+                emit(e, a64_add_reg(0, 0, REG_X15, arg == 15 ? REG_X17 : arg, w & 15, 0, half));
+                emit(e, a64_ldr_uxtw(half, REG_X15, REG_BASE, REG_X15));
+                emit(e, a64_add_reg(0, 0, REG_X17, REG_X17, REG_X15, 0, 1));
+                emit(e, a64_add_imm(0, 0, REG_X17, REG_X17, 1, 0));
+                emit(e, a64_br(REG_DISP));
+            } else if (kind == 6) { // ORN
+                emit(e, 0x2A200000u | ((w >> 4) << 16) | ((w & 15) << 5) | arg);
+            } else if (kind == 2) { // BL / BLX immediate
+                if (w >= e->text_size) return -1;
+                emit_load_guest_pc(e, 14, (pc + arg) | 1u, REG_X15);
+                size_t adr_idx = emit_ras_push_begin(e);
+                add_fixup_ex(e, (uint32_t)e->len, w, 1);
+                emit(e, a64_bl(0));
+                emit_ras_push_end(e, adr_idx);
+            } else {
+                if (w >= e->text_size) return -1;
+                if (kind == 1 && arg != 14) emit(e, a64_bcond(arg ^ 1, 2));
+                if (kind == 4) emit(e, arg & 16 ? a64_cbz(0, arg & 15, 2) : a64_cbnz(0, arg & 15, 2));
+                add_fixup(e, (uint32_t)e->len, w);
+                emit(e, a64_b(0));
+            }
         }
     }
-    return ferror(stdin) ? -1 : 0;
+    return 0;
 }
 
 // Level-5 ARM32: the renderer caches an interval, stores interval / 60 seconds
@@ -2234,15 +2898,33 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
     uint32_t *tr_off = malloc((size_t)(nwords + 4) * sizeof(uint32_t));
     if (!tr_off) return -1;
 
+    thumb_rec_t *trecs = NULL;
+    size_t ntrecs = 0;
+    if (thumb && read_thumb_recs(text_size, &trecs, &ntrecs)) { free(tr_off); return -1; }
+
     emit_t e;
     memset(&e, 0, sizeof e);
     e.text_size = text_size;
+    e.live_flags = 0xFu;
+    e.trecs = trecs;
+    e.ntrecs = ntrecs;
 
     // Pass 1: translate every 4-byte word in .text
+    size_t pending_vcmp_skip = 0;
     for (uint32_t i = 0; i < nwords; i++) {
         e.cur_off = i * 4;
         tr_off[i] = (uint32_t)(e.len * 4);
-        translate_insn(&e, rd32(text + i * 4));
+        uint32_t w = rd32(text + i * 4);
+        e.live_flags = arm_live_flags(text, nwords, i);
+        e.fuse_vcmp_vmrs = (is_uncond_vcmp(w) && i + 1 < nwords && rd32(text + (i + 1) * 4) == 0xEEF1FA10u &&
+                            !(interval_site && (e.cur_off == interval_site || e.cur_off + 4 == interval_site)));
+        e.vcmp_skip_idx = 0;
+        translate_insn(&e, w);
+        if (pending_vcmp_skip) {
+            e.code[pending_vcmp_skip] = a64_b((int32_t)(e.len - pending_vcmp_skip));
+            pending_vcmp_skip = 0;
+        }
+        if (e.vcmp_skip_idx) pending_vcmp_skip = e.vcmp_skip_idx;
         if (interval_site && e.cur_off == interval_site) {
             // Only promote two-refresh frames. Preserve zero, other rates and NZCV.
             emit_load_guest_pc(&e, REG_X15, timing_page, REG_X16);
@@ -2256,9 +2938,10 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
 
     thumb_entry *index = NULL;
     size_t count = 0;
-    if (thumb && translate_thumb(&e, &index, &count)) return -1;
+    if (thumb && translate_thumb(&e, trecs, ntrecs, &index, &count)) { free(trecs); free(tr_off); free(e.code); free(e.fix); return -1; }
+    free(trecs);
 
-    // Pass 2: patch intra-module direct B placeholders
+    // Pass 2: patch intra-module direct B / BL placeholders
     for (size_t k = 0; k < e.nfix; k++) {
         uint32_t src_idx = e.fix[k].tr_idx;
         uint32_t dst = e.fix[k].guest_target, dst_byte;
@@ -2273,7 +2956,7 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
             fprintf(stderr, "arm32_xlate: direct branch delta %lld out of range\n", (long long)delta_insns);
             return -1;
         }
-        e.code[src_idx] = a64_b((int32_t)delta_insns);
+        e.code[src_idx] = e.fix[k].is_bl ? a64_bl((int32_t)delta_insns) : a64_b((int32_t)delta_insns);
     }
 
     // Pad translated code to 16 KiB boundary

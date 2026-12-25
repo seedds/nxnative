@@ -6538,6 +6538,15 @@ static void q2_seg_waits(void) {
         uint64_t pp = g_q2_pp; g_q2_pp = 0;
         if (!mtl_fence_done(pp) && pp > v) { v = pp; from_pp = 1; }
     }
+    if (g_alloc_cur_q == 1) {
+        // A segment commits on Q0; if this Q1-pool allocator was shared with an earlier Q1 submission,
+        // wait for that Q1 fence before Q0 runs this segment and stop sharing it with later Q1 submits.
+        if (g_q1_alloc_shared > 1) {
+            uint64_t af = g_q1_alloc_fence[g_q1_alloc_cur];
+            if (af && !mtl_fence_done(af) && af > v) v = af;
+        }
+        g_q1_alloc_used = 0;
+    }
     if (!v || mtl_fence_done(v)) return;
     if (rec_q2_wait(0, 1, v)) {
         atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
@@ -7013,6 +7022,23 @@ uint64_t mtl_sub_commit(void) {
     g_ts_pend = -1;   // nothing after it: the last segment's end is the command buffer's own (rep_ticks)
     cb_seal();   // before routing, fence and the writes it counts: up_flush() sets g_q2_upl_dirty so q2_route() keeps the submission on Q0 behind its upload batch
     q2_route();
+    if (q2_active_sub() && g_alloc_cur_q != g_q2_mq) {
+        // Routing fell back to the other queue: if an earlier submission on g_alloc_cur_q shared this allocator,
+        // order this commit behind it so both queues never execute from one allocator concurrently, and stop sharing it.
+        if (g_alloc_cur_q) {
+            if (g_q1_alloc_shared > 1) {
+                uint64_t af = g_q1_alloc_fence[g_q1_alloc_cur];
+                if (af && !mtl_fence_done(af) && af > g_q2_need[1]) g_q2_need[1] = af;
+            }
+            g_q1_alloc_used = 0;
+        } else {
+            if (g_alloc_shared > 1) {
+                uint64_t af = g_alloc_fence[g_alloc_cur];
+                if (af && !mtl_fence_done(af) && af > g_q2_need[0]) g_q2_need[0] = af;
+            }
+            g_alloc_used = 0;
+        }
+    }
     if (g_q2_mq == 1) { g_last_end_relaxed = g_m0_rel; g_game_barrier = g_m0_gb; g_rp_wrote_buf = g_m0_wb; if (g_m0_rel) g_rpw_all = 1; }
     else { g_m0_rel = g_last_end_relaxed; g_m0_gb = g_game_barrier; g_m0_wb = g_rp_wrote_buf; g_m0_serial = g_cur_serial; }
     g_cut_copy = 0;
@@ -7085,13 +7111,8 @@ uint64_t mtl_sub_commit(void) {
     // sat idle before most of them while the replay waited and then translated the next one (13.6 of 14.8 ms of gaps in a 35 ms frame; docs/reference/rendering.md)
     if (rec_on() && g_rb_started) { uint64_t *q = rec_putn(RO_NOTE, 0, 2); q[0] = (uint64_t)(uintptr_t)&g_sub_cmt; q[1] = fence; rec_publish(); }
     else atomic_store(&g_sub_cmt, fence);
-    if (g_alloc_cur_q) {
-        g_q1_alloc_fence[g_q1_alloc_cur] = fence;
-        if (q2_active_sub() && g_q2_mq == 0) g_q1_alloc_used = 0;   // rare kept fallback onto Q0: stop sharing this allocator with later Q1 submits
-    } else {
-        g_alloc_fence[g_alloc_cur] = fence;
-        if (q2_active_sub() && g_q2_mq == 1) g_alloc_used = 0;      // guard direct callers/tests that route a Q0-hinted submission to Q1
-    }
+    if (g_alloc_cur_q) g_q1_alloc_fence[g_q1_alloc_cur] = fence;
+    else g_alloc_fence[g_alloc_cur] = fence;
     g_cb = nil; g_cb_enc = nil;
     atomic_store(&g_sub_open, 0);   // after ++g_fence and the last encoding: a buffer retired from now on waits for this fence at most
     pend_reset();   // gw_commit(fence) has moved this submission's pending/sbw/hw writes into the fence-tagged tables; clear them so post-commit lookups (pkg_edges_clean) do not see stale submission writes after the fence completes

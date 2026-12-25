@@ -364,6 +364,7 @@ static void test_q1_state_and_sub_merge_and_wait_publish(void) {
         mtl_sub_begin();
         mtl_sub_route(0, zero_need);
         uint64_t f0 = mtl_sub_commit();
+        mtl_sub_alloc_q(1);
         mtl_sub_begin();
         mtl_sub_route(1, zero_need);
         uint64_t f1 = mtl_sub_commit();
@@ -636,6 +637,7 @@ static void test_symmetric_hazard_tracker(void) {
     id<MTLTexture> tex2 = [g_dev newTextureWithDescriptor:td];
     id<MTLBuffer> scratch = [g_dev newBufferWithLength:256 options:MTLResourceStorageModePrivate];
     CHECK(tex != nil && view != nil && tex2 != nil && scratch != nil, "Hazard tracker setup: created test textures and scratch buffer");
+    if (!tex || !view || !tex2 || !scratch) return;
 
     uint64_t zero_need[2] = {0, 0};
     // 1. Q0 writes tex -> stamps w[0] = f0
@@ -860,6 +862,7 @@ static void test_symmetric_hazard_tracker(void) {
     id<MTLTexture> sib_a = [pheap newTextureWithDescriptor:pd offset:0];
     MTLTextureDescriptor *pd2 = [pd copy]; pd2.width = 32; pd2.height = 32;
     id<MTLTexture> sib_b = [pheap newTextureWithDescriptor:pd2 offset:0];
+    if (!pheap || !sib_a || !sib_b) return;
     res_add(pheap); res_add(sib_a); res_add(sib_b);
     CHECK(sib_a != sib_b && q2_haz_root(sib_a) == (uintptr_t)(__bridge void *)pheap && q2_haz_root(sib_b) == q2_haz_root(sib_a),
           "Placement-heap siblings share one q2_haz_root key (the MTLHeap pointer)");
@@ -1715,21 +1718,27 @@ static void test_allocator_fb_gate_and_q1_pool(void) {
         mtl_sub_alloc_q(1);
         mtl_sub_begin();
         id<MTL4CommandAllocator> a1b = cur_alloc4();
+        dispatch_semaphore_t fb_gate = xq_hold();
         mtl_sub_route(1, zero);
         uint64_t fq1b = mtl_sub_commit();
 
         CHECK(a0 != nil && a1 != nil && a0 != a1 && q1_flag == 1 && (allocprof_level() == 2 ? (a1b != a1) : (a1b == a1)),
               "Q0 and Q1 take disjoint MTL4CommandAllocators in the same frame, and consecutive Q1 submits share Q1's allocator");
 
-        // 3. A Q1-hinted submission that falls back to Q0 clears g_q1_alloc_used so it is not shared further on Q1
+        // 3. A Q1-hinted submission that falls back to Q0 while sharing Q1's allocator orders Q0 behind
+        //    the prior Q1 fence on that allocator and clears g_q1_alloc_used so later Q1 submits do not share it
         mtl_sub_alloc_q(1);
         mtl_sub_begin();
         mtl_sub_route(0, zero);
         uint64_t fkept = mtl_sub_commit();
         int used_after_kept = g_q1_alloc_used;
+        uint64_t kept_dep = atomic_load_explicit(&g_q2_dep[fkept % POST_RING], memory_order_acquire);
+        dispatch_semaphore_signal(fb_gate);
 
         CHECK(used_after_kept == 0,
               "Q1-hinted submission routed to Q0 clears g_q1_alloc_used to stop cross-queue allocator sharing");
+        CHECK(allocprof_level() == 2 || kept_dep >= fq1b,
+              "Q1-hinted fallback sharing Q1's allocator orders Q0 behind the prior Q1 submission on that allocator");
         CHECK(mtl_wait_at(fkept, 5000000000ull, WS_ALLOC) && atomic_load(&g_fb_done) >= fkept && fkept > fq1b && fq1b > fq1 && fq1 > fq0,
               "real feedback advances g_fb_done through interleaved Q0/Q1 submissions");
     }

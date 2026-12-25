@@ -475,7 +475,7 @@ static void *nq_worker(void *unused) {
                 nvn_cap_submit(1,&handle);
                 if (nq_q2_async(q)) mtl_q2_activate();
                 if (q->q1_handoff || q->lmq == 1) mtl_q2_force_full_barrier();
-                mtl_sub_alloc_q(nq_q2_async(q) && (!n->cls_any || n->cls_any == (1u << NQC_COMPUTE)));
+                mtl_sub_alloc_q(nq_q2_async(q) && n->cls_any == (1u << NQC_COMPUTE));
                 mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
                 uint64_t sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg);
                 uint64_t pre[2]={q->q2_need[0],q->q2_need[1]};
@@ -498,7 +498,8 @@ static void *nq_worker(void *unused) {
                     }
                     int other_ready = 0;
                     for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && oq->first->first) { other_ready = 1; break; }
-                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
+                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame
+                        && !(nq_q2_async(q) && (((sub_cls | q->first->first->cls_any) == (1u << NQC_COMPUTE)) != (sub_cls == (1u << NQC_COMPUTE))))) {
                         nx = q->first->first; q->first->first = nx->next; if (!q->first->first) q->first->last = NULL;
                         nx->next = NULL; b_tail->next = nx; b_tail = nx;
                     }

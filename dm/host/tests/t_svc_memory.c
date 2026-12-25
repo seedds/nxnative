@@ -711,12 +711,15 @@ static void file_rule(void) {
 
         size_t dirty0 = 0;
         assert(!guest_file_mincore_range(fm, span, pg, &dirty0) && dirty0 == 0);
-        fm[0] = 0x11;
-        fm[GF_MINCORE_SLICE_BYTES - pg] = 0x22;
-        fm[GF_MINCORE_SLICE_BYTES] = 0x33;
-        fm[span - pg] = 0x44;
+        // Wire the 4 pages before dirtying them so background OS sync/pageout cannot flush them and clear MINCORE_MODIFIED mid-scan.
+        const size_t offs[4] = {0, (size_t)GF_MINCORE_SLICE_BYTES - pg, (size_t)GF_MINCORE_SLICE_BYTES, span - pg};
+        for (int i = 0; i < 4; i++) {
+            assert(!mlock(fm + offs[i], pg));
+            fm[offs[i]] = (uint8_t)(0x11 * (i + 1));
+        }
         size_t dirty1 = 0;
         assert(!guest_file_mincore_range(fm, span, pg, &dirty1) && dirty1 == 4);
+        for (int i = 0; i < 4; i++) assert(!munlock(fm + offs[i], pg));
         assert(!msync(fm, span, MS_SYNC));
         size_t dirty2 = 0;
         assert(!guest_file_mincore_range(fm, span, pg, &dirty2) && dirty2 == 0);
@@ -809,14 +812,21 @@ static void file_bss(void) {
     // Fresh sparse file reads all zero (previous anonymous byte 0x33 is replaced).
     assert(bss[0] == 0 && bss[bss_len - 1] == 0);
 
-    // Touch pages in the first and last chunks: guest_file_dirty counts them and msync allocates file blocks.
-    double d0 = guest_file_dirty(pg);
-    assert(d0 >= 0);
+    // Touch pages in the first and last chunks: guest_file_bss_dirty and guest_file_dirty count them and msync allocates file blocks.
+    // Wire the 2 touched pages while checking dirty counts so background OS sync/pageout cannot flush them mid-scan, and check .bss directly
+    // so concurrent flushing or sweeping of earlier g_as dirty pages cannot mask the +2-page delta.
+    size_t bss_dirty0 = 0;
+    assert(!guest_file_bss_dirty(pg, &bss_dirty0) && bss_dirty0 == 0);
+    assert(!mlock(bss, pg) && !mlock(bss + bss_len - pg, pg));
     memset(bss, 0x5a, pg);
     memset(bss + bss_len - pg, 0xa5, pg);
-    double d1 = guest_file_dirty(pg);
-    assert(d1 >= d0 + 2.0 * pg);
+    size_t bss_dirty1 = 0;
+    assert(!guest_file_bss_dirty(pg, &bss_dirty1) && bss_dirty1 == 2);
+    assert(guest_file_dirty(pg) >= 2.0 * pg);
+    assert(!munlock(bss, pg) && !munlock(bss + bss_len - pg, pg));
     assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
+    size_t bss_dirty2 = 0;
+    assert(!guest_file_bss_dirty(pg, &bss_dirty2) && bss_dirty2 == 0);
     double bss_blocks = 0;
     for (int k = 0; k < g_gf_bss[0].nfds; k++) {
         struct stat st;

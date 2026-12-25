@@ -172,6 +172,15 @@ static int guest_file_mincore_range(uint8_t *base, size_t len, size_t pg, size_t
     }
     return 0;
 }
+static int guest_file_bss_dirty(size_t pg, size_t *dirty_pages) {
+    pthread_mutex_lock(&g_gf_bss_mu);
+    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+    for (int b = 0; b < nb; b++) {
+        if (guest_file_mincore_range(g_gf_bss[b].base, g_gf_bss[b].size, pg, dirty_pages)) { pthread_mutex_unlock(&g_gf_bss_mu); return -1; }
+    }
+    pthread_mutex_unlock(&g_gf_bss_mu);
+    return 0;
+}
 static double guest_file_dirty(size_t pg) {
     size_t all = 0;
     if (g_gf_n) {
@@ -187,12 +196,7 @@ static double guest_file_dirty(size_t pg) {
             if (hi > lo && guest_file_mincore_range(g_as + lo * pg, (hi - lo) * pg, pg, &all)) return -1;
         }
     }
-    pthread_mutex_lock(&g_gf_bss_mu);
-    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
-    for (int b = 0; b < nb; b++) {
-        if (guest_file_mincore_range(g_gf_bss[b].base, g_gf_bss[b].size, pg, &all)) { pthread_mutex_unlock(&g_gf_bss_mu); return -1; }
-    }
-    pthread_mutex_unlock(&g_gf_bss_mu);
+    if (guest_file_bss_dirty(pg, &all)) return -1;
     return (double)all * pg;
 }
 static void guest_file_sweep(void);

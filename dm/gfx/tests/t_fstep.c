@@ -707,6 +707,50 @@ int main(void) {
         }
         check(at3 && m.s.k == 1 && m.s.probes >= 1 && m.s.failed == 0, "unpaced hold at hold 3 with GPU 0.75: unpaced probe returns to hold 1");
     }
+    // OoT at 120 Hz: a short-lived return to 60 failed at present 1224. GPU p50 15.3 ms, p95 16.6 ms: every tenth sample here misses
+    // the 15.83 ms fit margin. Neither the full 25 ms hold nor 18–19 ms excluding the acquire wait fits 60 without trying it.
+    for (int c = 0; c < 3; c++) {
+        sim m = {0}; nvn_fgpu g = {0};
+        m.s.t120 = m.s.allow_odd_hold = 1;
+        for (int i = 0; i < 60; i++) gpu_frame_at(&m, &g, 1.83, 2, 2, 6);
+        m.s.cref = 0.77; m.s.probe = 2; m.s.hold = FSTEP_HOLD_MAX;   // 4 s in ticks, doubled to 8 s when this run fails
+        for (int i = 0; i < 3; i++) {
+            m.s.screen = 2; m.s.gpu_on = 1; m.s.gpu = 1.97;
+            gpu_frame_at(&m, &g, m.s.gpu, 2.27, 2, 6);
+        }
+        int at3 = m.s.k == 3 && m.s.failed == 1, first = 0;
+        for (int i = 1; i <= 1200; i++) {
+            m.s.screen = c == 2 ? 0 : 1; m.s.gpu_on = 1; m.s.gpu = i % 10 ? 1.83 : 1.99;
+            double cost = c && m.s.k == 3 ? 2.27 : m.s.k;
+            gpu_frame_at(&m, &g, m.s.gpu, cost, 2, 6);
+            if (!first && m.s.k == 2) first = i;
+        }
+        const char *path[] = {"unpaced", "paced", "paced without screen times"};
+        snprintf(b, sizeof b, "%s 40 fps, GPU 15.3–16.6 ms: one probe back to 60 after the 8 s hold-off (frame %d)", path[c], first);
+        check(at3 && first == 320 && m.s.probes == 1 && m.s.uprobe == 1 && m.s.probe == 2 && m.s.k == 2, b);
+    }
+    for (int c = 0; c < 5; c++) {
+        nvn_fstep s = {.k = 3, .step = 3, .kmin = 2, .t120 = 1, .allow_odd_hold = 1}; nvn_fgpu g = {0};
+        for (int i = 1; i <= 300; i++) {
+            double gpu = c == 0 && (i & 1) ? 2.1 : c == 2 ? 0 : 1.83;
+            int slow = nvn_fstep_gpu_slowed(&g, gpu, &s, 2);
+            s.gpu_on = gpu > 0; s.gpu = gpu; s.settle = c >= 3 && i % FSTEP_RUN == 0;
+            nvn_fstep_next(&s, 3, c == 4 ? 3 : 2.27, 2, 6, 0, c == 1 ? FSTEP_SLOW_NONE : slow);
+        }
+        const char *why[] = {"over-budget GPU mean", "thermal gate", "no GPU samples", "stalls", "unpaced stalls"};
+        snprintf(b, sizeof b, "  %s: no speculative probe at 40 fps", why[c]);
+        check(s.k == 3 && !s.probes, b);
+    }
+    {   // CPU really needs 19 ms even after the probe's grace: it returns to 40 and backs off to a probe a minute.
+        sim m = {0}; nvn_fgpu g = {0};
+        m.s.t120 = m.s.allow_odd_hold = 1;
+        for (int i = 0; i < 6000; i++) {
+            m.s.gpu_on = 1; m.s.gpu = 1.83;
+            gpu_frame_at(&m, &g, m.s.gpu, 2.27, 2, 6);
+        }
+        check(m.s.k == 3 && m.s.failed >= 5 && m.s.uhold == 2 * FSTEP_UHOLD_MAX && !g.ratio_n[2][3],
+              "  CPU-bound at 40 fps despite GPU fit: failed probes back off to 60 s without learning a GPU ratio");
+    }
     {   // Unpaced hold probe on a genuinely CPU-bound game (CPU needs hold 2 even when probed): uhold backs off up to FSTEP_UHOLD_MAX (60 s)
         sim m = {0}; run(&m, 60, 0.5, 1, 3, 0);
         for (int i = 0; i < 10; i++) { m.s.gpu_on = 1; m.s.gpu = 0.5; run(&m, 1, 1.8, 1, 3, 0); }

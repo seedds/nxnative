@@ -78,6 +78,7 @@
 #define FSTEP_SLOW_FAST 1     // GPU slowed and expected to fit kmin (probes under hold: 1–8 s)
 #define FSTEP_SLOW_BACKOFF 2  // GPU slowed and fits kmin, but the last probe failed on CPU/non-GPU (probes under uhold: 1–60 s)
 #define FSTEP_SLOW_RETRY 3    // failed probes' ratio suppresses kmin, but constant-occupancy DVFS can pin cur across lighter scenes (bounded re-probe under rhold: 16–60 s)
+#define FSTEP_SLOW_FIT 4      // at the intermediate 40 fps hold both GPU averages fit 60, but the CPU may not (probe under uhold)
 // A stall is a frame that stayed up longer than any hold could explain: a pause (focus lost, Home), a covered window, a fullscreen switch, a silent display link. What it took
 // is not what the scene costs, and the frames right after it run late for host reasons (GPU clocks fell while idle, display link resettling). So a stall is not counted as late,
 // its pause time does not inflate hold-duration timers or the 30-frame average, and the FSTEP_GRACE frames after it do not count toward a step up, fine mode, or trial completion
@@ -115,7 +116,7 @@ typedef struct {
     int gpu_on; double gpu;   // set by the caller before each call, then cleared: 1 = gpu is the frame's GPU time (the latest finished frame's, in the unit of shown); 0 = not reported
     int gpu_to;               // set by the caller before each call, then cleared: a hold between kmin and k that the GPU's time at kmin's clock fits (nvn_fgpu_between), 0 = none
     int urun;                 // frames in a row at a hold above kmin whose GPU time fits k − 1 and that waited for nothing in the host's pacing (nvn_fstep_unpaced)
-    int ilate_run, uprobe;    // late frames in a row, those with the GPU idle included; 1 = unpaced or CPU-failed-GPU probe (uhold), 2 = intermediate hold gpu_to (uhold), 3 = ratio-suppressed re-probe (rhold)
+    int ilate_run, uprobe;    // late frames in a row, those with the GPU idle included; 1 = unpaced, GPU-fit or CPU-failed-GPU probe (uhold), 2 = intermediate hold gpu_to (uhold), 3 = ratio-suppressed re-probe (rhold)
     int up_idle;              // 1 = the last step up came from FSTEP_RUN late frames with the GPU idle among them (for the caller's log)
     double uhold;             // vsyncs since the last step up before a speculative probe (uprobe 1/2): 1 s, doubled after each one fails up to FSTEP_UHOLD_MAX, back to 1 s when kmin holds or a probe's run lasts
     double rhold;             // vsyncs since the last step up before a ratio-suppressed re-probe (uprobe 3): 16 s (FSTEP_RHOLD0), doubled on failure up to FSTEP_RHOLD_MAX (120 s), back to 16 s when kmin holds 8 s
@@ -246,7 +247,7 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     if (late) { if (!stall) s->late++; s->late_run = grace || sgrace ? 0 : s->late_run + !idle; s->ilate_run = grace || sgrace ? 0 : s->ilate_run + 1; s->fit_run = 0; } else s->late_run = s->ilate_run = 0;
     // The frame waited for nothing in the host's pacing while held longer than kmin, and its GPU time fits a shorter hold: the hold is not what the GPU needs (nvn_fstep_unpaced)
     // (prev hold, not kmin: the GPU clock falls at a longer hold, so a GPU that fits kmin there may read above it; a GPU that really needs the hold fails the probe)
-    s->urun = held > kmin && s->k == held && gpu_on && gpu <= FSTEP_FIT * nvn_fstep_prev_hold(held, q, kmin, s->t120) && cost >= shown - late_by ? s->urun + 1 : 0;
+    s->urun = held > kmin && s->k == held && !sgrace && gpu_on && gpu <= FSTEP_FIT * nvn_fstep_prev_hold(held, q, kmin, s->t120) && cost >= shown - late_by ? s->urun + 1 : 0;
     // The cost of the frames on time (a hitch is not what the scene costs): at kmin, and at the longer hold
     if (kmin != s->ckmin) {   // another cap: its run starts over, and what held it before comes back
         if (s->ckmin >= 1 && s->ckmin <= FSTEP_KMIN_MAX) {
@@ -301,7 +302,8 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     if (s->fit_run >= FSTEP_RUN && s->since >= s->hold && !s->trial) { s->k = nvn_fstep_prev_hold(s->k, q, kmin, s->t120); s->downs++; s->trial = FSTEP_RUN; s->fit_run = 0; s->probe = s->uprobe = 0; }
     else if (s->k > kmin && s->since >= s->hold && !s->trial) {   // probe: straight to kmin, so the controller sees the whole deadline; else to the hold between that the GPU fits
         int fast = slow == FSTEP_SLOW_FAST || nvn_fstep_same(s);
-        int backoff = (slow == FSTEP_SLOW_BACKOFF || nvn_fstep_unpaced(s)) && s->since >= s->uhold;
+        int gpu_fit = slow == FSTEP_SLOW_FIT && s->k == held && gpu_on && !idle && !late && !sgrace && s->cn >= FSTEP_RUN;
+        int backoff = (slow == FSTEP_SLOW_BACKOFF || gpu_fit || nvn_fstep_unpaced(s)) && s->since >= s->uhold;
         int between = gto > kmin && gto < s->k;
         int to = fast || backoff ? kmin : between && s->since >= s->uhold ? gto : slow == FSTEP_SLOW_RETRY && !between && s->since >= s->rhold ? kmin : 0;
         if (to) {
@@ -424,6 +426,11 @@ static inline int nvn_fstep_gpu_slowed(nvn_fgpu *g, double gpu, const nvn_fstep 
         else { nvn_fgpu_learn(g, kmin, k, t); if (g->pre_k) nvn_fgpu_learn(g, kmin, g->pre_k, g->pre); }
         g->fail = 0;
     }
+    // At the intermediate 40 fps hold, cost can still include waits on the frame's own GPU work. A GPU that fits 60 on average is too fast to
+    // count as slowed, and isolated samples over the fit (OoT: 16.6 ms among 15.3 ms frames) defeat the unpaced run. Try the shorter deadline
+    // under the same backoff as an unpaced probe, only once both the short and long means fit. A requested 40 fps cap never takes this path.
+    if (s->allow_odd_hold && kmin == 2 && k == 3 && g->n >= FSTEP_GPU_N && g->cur <= FSTEP_FIT * kmin && g->avg <= FSTEP_FIT * kmin)
+        return FSTEP_SLOW_FIT;
     return nvn_fgpu_slow(g);
 }
 // After nvn_fstep_gpu_slowed: the hold a probe goes to when the ratio says the scene does not fit kmin, the shortest between kmin and the current one that its time at kmin's

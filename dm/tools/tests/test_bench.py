@@ -61,7 +61,18 @@ class Bench(unittest.TestCase):
             self.assertEqual(m['sub_us_draw'], 3.0)
             self.assertEqual(m['sub_minstr_p50'], 60.0)
             self.assertEqual(m['sub_kinstr_draw'], 30.0)
+            self.assertNotIn('step_gap_p50', m)
             self.assertEqual(bench.submit_metrics(f, 20.0, 21.0), {})
+
+    def test_frame_step_uses_paired_samples(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / 'frames.tsv'
+            rows = []
+            for i, (cost, gpu) in enumerate([(10, 4), (19.2, 15.7), (20, 20), (22, -1)]):
+                rows.extend([f'{i}\t@t_s\t{i}', f'{i}\t@fstep_cost_ms\t{cost}', f'{i}\t@fstep_gpu_ms\t{gpu}', f'{i}\t@gpu_ms\t9'])
+            f.write_text('\n'.join(rows) + '\n')
+            self.assertEqual(bench.submit_metrics(f, 0, 4), {'step_cost_p50': 19.2, 'step_gap_p50': 3.5})
+            self.assertEqual(bench.submit_metrics(f, 3, 4), {'step_cost_p50': 22.0})
 
     def test_percentile(self):
         xs = list(range(1, 101))

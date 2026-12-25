@@ -1592,6 +1592,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Fix:** general (`nvn_fstep.h`, `hle_nvn.c` `fstep_tick`): `fstep_tick` passes each frame's GPU time (`gpu_on`, `gpu`). A late frame with an idle GPU (`< FSTEP_GPU_IDLE`, 0.05 vsyncs) does not count toward the 3-late-frame step-up (`FSTEP_RUN` consecutive late frames still step up for a CPU-heavy scene with almost no GPU work). When `FSTEP_RUN` consecutive frames at a hold above `kmin` have GPU time fitting `k − 1` and no host pacing wait (`cost >= shown - FSTEP_LATE`), `nvn_fstep_unpaced` starts a probe with its own hold-off (`uhold`, doubling up to `FSTEP_UHOLD_MAX` = 60 s on failure). `t_fstep` checks both paths.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (via [PR #1971](https://github.com/seedds/nxnative/pull/1971)).
 
+### A 40 fps hold never retried 60 fps
+
+- **Symptom:** after three late frames, the 60 fps target stays at 40 fps while typical GPU times fit the shorter interval.
+- **Cause:** the longer hold includes waits outside host pacing. Its cost can exceed the shorter interval while the GPU is too fast to trigger the clock slowdown probe. Occasional GPU spikes or even a small pacing wait interrupt the [unpaced run](#late-frames-with-an-idle-gpu-stepped-the-hold-up-and-unpaced-holds-did-not-probe).
+- **Fix:** for the automatic three-tick hold at a two-tick target, `nvn_fstep_gpu_slowed` also reports when both GPU averages fit 95% of the target. After 30 samples and 30 on-time cost observations, an on-time frame with active GPU work can trigger a real trial under the existing thermal, power, grace and hold-off rules. Failed trials back off up to a minute. A selected 40 fps target stays at 40. `t_fstep` exercises both pacing paths, stalls, unavailable GPU data and sustained CPU overload.
+- **Check:** in `DM_NVN_TSV`, `@fstep_cpu_ms` is the adjusted acquire interval less host pacing, including the game's waits. `@fstep_gpu_ms` is the latest completed GPU sample available then. `@fstep_cost_ms` is their maximum. `bench.py` takes the median of paired differences for `step_gap_p50`, excluding missing GPU samples.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### Late frames at a 30 fps cap on the 30 Hz display link
 
 - **Symptom:** at a 30 fps cap on iOS (where `DM_PRESENT_DRAIN=0` keeps the automatic 30 Hz display link), frames just over 33.3 ms (~36 ms in Kokiri Forest on an iPhone 17 and at the Deku Tree on an M1 iPad Pro) missed their 30 Hz tick and stayed on screen for 66.7 ms (~23–33 per 300 frames, on-screen p99 66.7 ms).

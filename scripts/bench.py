@@ -107,16 +107,22 @@ def frames(tsv, t0, t1):
 
 
 def submit_metrics(tsv, t0, t1):
-    """Per-frame and per-draw replay/submit CPU and instruction medians over [t0, t1) from @draws, @sub_cpu_ms, @sub_instr."""
+    """Submit and frame-step medians over [t0, t1). Older hosts omit the frame-step rows."""
     sel = frame_rows(tsv, t0, t1)
     draws = [r['@draws'] for r in sel if r.get('@draws', 0) > 0]
     sub_cpu = [r['@sub_cpu_ms'] for r in sel if r.get('@sub_cpu_ms', -1) >= 0]
     sub_minstr = [r['@sub_instr'] / 1e6 for r in sel if r.get('@sub_instr', 0) > 0]
     us_draw = [r['@sub_cpu_ms'] * 1000.0 / r['@draws'] for r in sel if r.get('@draws', 0) > 0 and r.get('@sub_cpu_ms', -1) >= 0]
     kinstr_draw = [r['@sub_instr'] / r['@draws'] / 1e3 for r in sel if r.get('@draws', 0) > 0 and r.get('@sub_instr', 0) > 0]
+    # Pair the cost with the GPU sample the controller actually saw. @gpu_ms arrives later
+    # and can belong to a different decision. The difference includes host and game waits.
+    cost = [r['@fstep_cost_ms'] for r in sel if r.get('@fstep_cost_ms', -1) >= 0]
+    gap = [r['@fstep_cost_ms'] - r['@fstep_gpu_ms'] for r in sel
+           if r.get('@fstep_cost_ms', -1) >= 0 and r.get('@fstep_gpu_ms', -1) >= 0]
     out: dict[str, float | int] = {}
     for k, xs, digits in (('draws_p50', draws, 0), ('sub_cpu_p50', sub_cpu, 2), ('sub_us_draw', us_draw, 2),
-                          ('sub_minstr_p50', sub_minstr, 2), ('sub_kinstr_draw', kinstr_draw, 2)):
+                          ('sub_minstr_p50', sub_minstr, 2), ('sub_kinstr_draw', kinstr_draw, 2),
+                          ('step_cost_p50', cost, 2), ('step_gap_p50', gap, 2)):
         v = pct(xs, 50)
         if v is not None: out[k] = int(round(v)) if digits == 0 else round(v, digits)
     return out
@@ -400,9 +406,13 @@ def run_benchmark():
         keys = ['fps', 'frame_p50', 'frame_p95', 'frame_p99', 'frame_max', 'shown_p99', 'shown_max', 'dropped', 'over_budget', 'gpu_p50', 'gpu_p95']
         sub_keys = ['draws_p50', 'sub_cpu_p50', 'sub_us_draw', 'sub_minstr_p50', 'sub_kinstr_draw']
         if any(r.get(k) is not None for rs_ in results.values() for r in rs_ if run_ok(r) for k in sub_keys): keys += sub_keys
+        step_note = ''
+        if any('step_cost_p50' in r for rs_ in results.values() for r in rs_ if run_ok(r)):
+            keys += ['step_cost_p50', 'step_gap_p50']
+            step_note = ' The step gap is the median of cost minus the GPU sample used at each frame-step decision. It includes waits outside host pacing.'
         keys += ['game_speed', 'red_lines']
         md = (f'{gid}, route `{a.route}` ({route["about"]}), window {route["secs"]:g} s, fps target {a.fps or "profile"}, render scale {a.scale or "profile"}; '
-              f'medians over runs (range); times in ms; over_budget = frames longer than 1.5 frame times\n\n' + table(results, keys) + '\n')
+              f'medians over runs (range); times in ms; over_budget = frames longer than 1.5 frame times.{step_note}\n\n' + table(results, keys) + '\n')
         _write_atomic(out / 'results.md', md)
         _write_atomic(out / 'results.json', json.dumps({'game': gid, 'route': a.route, **{k: v for k, v in vars(a).items() if k != 'build' and k != 'save'}, 'save': str(a.save), 'variants': variants, 'results': results}, indent=1, default=str))
     print('\n' + md)

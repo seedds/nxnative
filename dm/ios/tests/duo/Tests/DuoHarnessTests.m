@@ -1697,6 +1697,52 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [self endTouches:@[rightThirdVideo] onPad:pad cancelled:NO];
 }
 
+- (void)testTouchSlidingOntoThePictureStartsThere {
+    CGRect bounds = CGRectMake(0, 0, 390, 844);
+    DmLayout layout = [self separatedLayout:bounds];
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    CGFloat midX = CGRectGetMidX(layout.game), below = CGRectGetMaxY(layout.game) + 6;
+    DuoFakeTouch *slide = [self touchAt:CGPointMake(midX, below) time:1];
+    [self beginTouches:@[slide] onPad:pad];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
+    [self moveTouch:slide to:CGPointMake(midX + 20, below) onPad:pad];
+    XCTAssertEqual(duo_harness_input().touch_count, 0, @"Still beside the picture");
+    [self moveTouch:slide to:CGPointMake(midX, CGRectGetMaxY(layout.game) - 1) onPad:pad];
+    DuoHarnessInput input = duo_harness_input();
+    XCTAssertEqual(input.touch_count, 1);
+    XCTAssertEqualWithAccuracy(input.touches[0].x, 0.5, 0.001);
+    XCTAssertGreaterThan(input.touches[0].y, 0.98);
+    [self moveTouch:slide to:CGPointMake(midX, CGRectGetMidY(layout.game)) onPad:pad];
+    XCTAssertEqualWithAccuracy(duo_harness_input().touches[0].y, 0.5, 0.001);
+    [self endTouches:@[slide] onPad:pad cancelled:NO];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
+
+    // A finger a layout change released does not come back by moving
+    DuoFakeTouch *released = [self touchAt:CGPointMake(midX, below) time:2];
+    [self beginTouches:@[released] onPad:pad];
+    dm_gamepad_arrange(pad, dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9));
+    dm_gamepad_arrange(pad, layout);
+    [self moveTouch:released to:CGPointMake(midX, CGRectGetMidY(layout.game)) onPad:pad];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
+    [self endTouches:@[released] onPad:pad cancelled:NO];
+}
+
+- (void)testLiftReportsWhereTheFingerLeft {
+    CGRect bounds = CGRectMake(0, 0, 390, 844);
+    DmLayout layout = [self separatedLayout:bounds];
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    CGFloat midY = CGRectGetMidY(layout.game);
+    DuoFakeTouch *flick = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), midY) time:1];
+    [self beginTouches:@[flick] onPad:pad];
+    [self moveTouch:flick to:CGPointMake(CGRectGetMinX(layout.game) + layout.game.size.width * 0.8, midY) onPad:pad];
+    flick.point = CGPointMake(CGRectGetMaxX(layout.game) - 1, midY);   // the lift is past the last move
+    [self endTouches:@[flick] onPad:pad cancelled:NO];
+    DuoHarnessInput input = duo_harness_input();
+    XCTAssertEqual(input.touch_count, 0);
+    XCTAssertEqual(input.last_touch_count, 1);
+    XCTAssertGreaterThan(input.last_touches[0].x, 0.99);
+}
+
 - (void)testNoOpArrangePreservesHeldInputs {
     CGRect bounds = CGRectMake(0, 0, 390, 844);
     DmLayout separated = [self separatedLayout:bounds];

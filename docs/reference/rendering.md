@@ -3795,6 +3795,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** the [Duo harness](../../dm/ios/tests/duo/README.md) tests layout, hit targets, touches, the in-game menu's live settings and the drawable cap in the Simulator with synthetic host state. A physical Duo was tested by the PR #683 author on their fork; full-game tests on a physical iPad and a Duo with this repository's build are open.
 - **Found on:** [Pokémon Brilliant Diamond](../../dm/games/0100000011D90000/README.md).
 
+### Swipes across the picture's edge
+
+- **Symptom:** a swipe that starts beside the picture and crosses it does nothing when the viewport is custom or the layout splits the picture from the controls; a fast swipe off an edge ends short of it.
+- **Cause:** DmGamepad.m decided once, where the finger landed, whether the game saw a touch, so one that landed in a margin was dropped for good. On a console a finger that slides from the bezel onto the screen is a press at the edge. On a lift the game kept the position of the last move, which can be behind where the finger left the glass.
+- **Fix:** general (`DmGamepad.m`): a touch that lands beside the picture and on no control goes to the game when it slides onto the picture (`dm_game_touch_enters`), and a lift first reports the finger's last position. A touch that lands on a control stays the control's: a game that reads swipes in from the edge is played with the Tap layout.
+- **Check:** `testTouchSlidingOntoThePictureStartsThere` and `testLiftReportsWhereTheFingerLeft` in the [Duo harness](../../dm/ios/tests/duo/README.md). Not yet played on devices.
+- **Found on:** [Clubhouse Games: 51 Worldwide Classics](../../dm/games/010047700D540000/README.md).
+
 ### The picture laid out in the shape the game presents
 
 - **Symptom:** when a game presents a non-16:9 sized layer, the picture comes out smaller than expected on iOS with black bars on all four sides, and on the Mac a click lands off the point under the pointer (it was mapped on a 16:9 rectangle of the window).

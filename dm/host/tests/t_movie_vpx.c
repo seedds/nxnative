@@ -45,6 +45,10 @@ void mavc_free(mavc *a) { (void)a; }
 void mavc_set_rgba(mavc *a) { (void)a; }
 void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n; }
 void mavc_avcc(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n; }
+int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t t) { (void)a; (void)p; (void)n; (void)t; abort(); }
+int mavc_ready(const mavc *a) { (void)a; abort(); }
+int mavc_take(mavc *a, int flush, uint8_t *nv12, int w, int h, int64_t *t) { (void)a; (void)flush; (void)nv12; (void)w; (void)h; (void)t; abort(); }
+void dm_host_helper_qos(qos_class_t q) { (void)q; }
 static void playing(void) {
     static mdec_t video = { .type = MD_TYPE_VP9, .nout = MD_NOUT_VIDEO, .started = 1 }, audio = { .type = MD_TYPE_VORBIS, .nout = MD_NOUT, .started = 1 }, other = { .type = MD_TYPE_VP9, .nout = MD_NOUT_VIDEO, .started = 1 };
     pthread_mutex_init(&video.mu, NULL); pthread_mutex_init(&audio.mu, NULL); pthread_mutex_init(&other.mu, NULL);
@@ -137,6 +141,26 @@ static void playing(void) {
 #undef HAND
     puts("movie signal: the rate of the video pictures handed out in the last half second, the fastest decoder's; audio outputs do not count; a lower cap lifts only when starved; a stop ends it");
 }
+
+// End of stream: an output without a picture carries the last picture's time, as from the SDK's decoders, not the end-of-stream packet's (0 here); also after a Flush
+static void eos_time(int type, const uint8_t *packet, int size) {
+    static mdec_t d; d = (mdec_t){ .type = type, .fmt = MD_FMT_NV12, .nout = MD_NOUT_VIDEO, .started = 1, .fmt_sent = 1, .w = 16, .h = 16, .infree = { 0, 1 }, .ninfree = 2 };
+    pthread_mutex_init(&d.mu, NULL); pthread_mutex_init(&d.dmu, NULL); pthread_mutex_init(&d.wmu, NULL); pthread_cond_init(&d.wcv, NULL);
+    d.in[0] = d.in[1] = (uint8_t *)packet;
+    assert(!pthread_create(&d.wk, NULL, md_worker, &d));
+    void *self[2] = { NULL, &d }; int in, idx, left; int64_t pts; uint32_t flags;
+    assert(!h_movie_AcqIn(self, &in, &left) && !h_movie_SendIn(self, in, 0, size, 5000, 0));
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && d.out[idx].pic && pts == 5000 && !flags && md_rel(&d, idx));
+    for (int i = 0; i < 2; i++) {
+        assert(!h_movie_AcqIn(self, &in, &left) && !h_movie_SendIn(self, in, 0, 0, 0, 4));
+        assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && !d.out[idx].pic && pts == 5000 && flags == 4 && !left && md_rel(&d, idx));
+        assert(!h_movie_Flush(self));
+    }
+    md_defer_drop(&d);
+    md_job(&d, MDJ_QUIT); pthread_join(d.wk, NULL);
+    dm_movie_stopped(&d); vpx_codec_destroy(&d.vpx); free(d.out[0].frm);
+}
+
 // A Flush (a seek, or a movie that loops) must not end the movie's Vorbis sound. A synthetic one-channel stream (both block sizes 64, all-zero residue; no game data), made as the demuxer hands it over:
 // the identification and setup headers, then raw audio packets. Before the fix, stb_vorbis_flush_pushdata left the decoder searching for an Ogg page and it gave no sample again
 typedef struct { unsigned char data[1024]; int bits; } vpkt;
@@ -509,6 +533,7 @@ int main(void) {
         decode(3, format, vp9, sizeof vp9);
         decode(2, format, vp8, sizeof vp8);
     }
+    eos_time(MD_TYPE_VP9, vp9, sizeof vp9); eos_time(MD_TYPE_VP8, vp8, sizeof vp8);
     vp9_row_mt_oom_recovery();
     puts("VP8 and VP9 key frames: NV12 and RGBA pixels match");
 }

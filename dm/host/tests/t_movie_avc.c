@@ -553,7 +553,7 @@ static void output_after_flush_reset(void) {
     pthread_mutex_unlock(&flush_mu);
 
     void *self[2] = {NULL, &d}; int idx, left; int64_t pts; uint32_t flags;
-    queue_picture(d.avc);
+    queue_picture(d.avc); d.avc->q[d.avc->nq - 1].pts = 500;
     assert(!h_movie_AcqIn(self, &idx, &left));
     assert(!h_movie_SendIn(self, idx, 0, 0, 777, 4));
     assert(d.noutq == 2 && g_ndfq == 1);
@@ -567,7 +567,7 @@ static void output_after_flush_reset(void) {
     assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && d.out[idx].pic && !flags && left == 1);
     assert(md_rel(&d, idx));
     movie_test_wait(&output);
-    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && pts == 777 && flags == 4 && !left);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && pts == 500 && flags == 4 && !left);
     assert(md_rel(&d, idx));
     assert(!pthread_cancel(signaller) && !pthread_join(signaller, NULL));
     md_defer_drop(&d); G.signal = NULL;
@@ -630,13 +630,14 @@ static void output_notifications(void) {
     puts("movie output events: coalesced batch and EOS drain one per event; empty, stopped and concurrent Flush/Stop stay quiet");
 }
 // End of stream with three pictures held for reordering (POC type 0): an end-of-stream packet without data, nout output slots of which the client
-// returns each one it takes. Every picture comes out without the end-of-stream flag, then one output without a picture carries it with the packet's time
+// returns each one it takes. Every picture comes out without the end-of-stream flag, then one output without a picture carries it with the last picture's time
 static void drain(int nout) {
     static mdec_t d; d = (mdec_t){ .type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .nout = nout, .started = 1, .fmt_sent = 1, .w = 16, .h = 16 };
     pthread_mutex_init(&d.mu, NULL); pthread_mutex_init(&d.dmu, NULL); pthread_mutex_init(&d.wmu, NULL); pthread_cond_init(&d.wcv, NULL);
     assert(!pthread_create(&d.wk, NULL, md_worker, &d));
     md_avc_open(&d); writer w; size_t n = sps(&w, 100, 0, 1, 0); keep_ps(d.avc, w.p, n);
     for (int i = 0; i < 3; i++) queue_picture(d.avc);
+    for (int i = 0; i < 3; i++) d.avc->q[i].pts = 100 + i;
     void *self[2] = { NULL, &d }; int got = 0, idx, left, inputs[MD_NIN]; int64_t pts; uint32_t flags;
     d.ninfree = MD_NIN; for (int i = 0; i < MD_NIN; i++) d.infree[i] = i;
     for (int i = 0; i < MD_NIN; i++) assert(!h_movie_AcqIn(self, &inputs[i], &left));
@@ -655,8 +656,8 @@ static void drain(int nout) {
         assert(g_ndfq == 1 && g_dfq[0].d == &d && g_dfq[0].ev == 1 && g_dfq[0].due == now_ns());
         md_defer_drop(&d);   // the guest consumed this notification before calling AcquireOutputBufferIndex
         assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left));
-        if (++got < 4) assert(d.out[idx].pic && pts == 0 && !(flags & 4));
-        else { assert(!d.out[idx].pic && pts == 777 && flags == 4 && !d.avc_drain && !mavc_queued(d.avc) && !left); break; }
+        if (++got < 4) assert(d.out[idx].pic && pts == 99 + got && !(flags & 4));
+        else { assert(!d.out[idx].pic && pts == 102 && flags == 4 && !d.avc_drain && !mavc_queued(d.avc) && !left); break; }
         assert(md_rel(&d, idx));
     }
     assert(md_rel(&d, idx));
@@ -665,7 +666,7 @@ static void drain(int nout) {
     assert(!h_movie_Flush(self) && !d.in_eos);
     assert(!h_movie_AcqIn(self, &idx, &left));
     assert(!h_movie_SendIn(self, idx, 0, 0, 999, 4));
-    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && pts == 999 && flags == 4 && !left);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && pts == 102 && flags == 4 && !left);   // no picture since the Flush
     assert(md_rel(&d, idx));
     assert(h_movie_AcqOut(self, &idx, &pts, &flags, &left) == MD_NO_OUTPUT);
     md_defer_drop(&d);

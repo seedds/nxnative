@@ -53,10 +53,11 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `engine` | `fixed` | Halley audio output readiness | race | kept: the base game has a different implementation. This cut covers the verified update | checked: Wargroove 2.1.7: failing and successful starts traced through both sides of StartAudioOut | 1 | [Wargroove](../../dm/games/01000F0002BB6000/README.md) | the audio worker relies on its engine-owned started flag. A host audio API cannot publish that flag for the engine |
 | `build` → `game` | `fixed` | 60 fps frame step (112 sites) | frame rate | kept: 1.0.1 (2019) is the last update; a function match would serve no other build of this game | checked: nso_fnmap of its 112 sites into those four mains (2026-11-09) | 1 | [ASTRAL CHAIN](../../dm/games/01007300020FA000/README.md) | the game's own clock and timers (a community 60 fps mod on the host's frame step). PlatinumGames' other games do not share them: none of its 15 functions has an exact match in Bayonetta, Bayonetta 2, Bayonetta 3 or NieR:Automata |
 | `build` → `game` | `fixed` | Hagi coroutine stack region 1 GB → 64 MB | memory | kept: 1.1.4 is the last update; a match over Hagi would serve no other build of this game | checked: the final build 1.1.4 (the only one the profile packs), 2026-11-04 | 1 | [Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md) | a size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot |
+| `build` → `game` | `fixed` | Hogwarts Legacy's scene texture extent at fixed addresses | rendering | kept: 1.0.5's addresses are not known (no copy to look at); a build without a row logs a red line and keeps the game's own size | checked: 1.0.4's main, where the row was found: the extent's readers disassembled, 1920x1080 and 3840x2160 played on an M1 Pro (2026-12-25) | 1 | [Hogwarts Legacy (0100F7E00C70E000)](../../dm/games/0100F7E00C70E000/README.md) | the extent is a constant in the game's read-only data with no name; the screen percentages beside it are found by name (dm_ue_cvar), so only the extent's two addresses are fixed |
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 91 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 91 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -88,6 +89,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Fire Emblem: Three Houses](#fire-emblem-three-houses) | 0 | 0 | 5 | 1 | 0 | `game` | `structural` |
 | [GRIME II](#grime-ii) | 0 | 0 | 2 | 0 | 0 | `game` | `structural` |
 | [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
+| [Hogwarts Legacy (0100F7E00C70E000)](#hogwarts-legacy-0100f7e00c70e000) | 0 | 0 | 0 | 0 | 1 | `build` → `game` | `fixed` |
 | [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 5 | 0 | 0 | `game` | `structural` |
 | [JoJo's Bizarre Adventure: All-Star Battle R](#jojos-bizarre-adventure-all-star-battle-r) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
 | [JUMP FORCE Deluxe Edition](#jump-force-deluxe-edition) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
@@ -480,6 +482,15 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, rendering, at goal, checked: v0 and 1.0.141667 mains: the anchor finds the reviewed site (+0x190, x8) in each, the constant once in main, the stub's registers unused in the function (2026-11-10): render size: 1280x720 times the host's render scale. The game's own size constant, found in the one function that calls nn::vi::CreateLayer on any build whose code there passes the stub's checks (no fingerprint); the game asks no service for a size, and no other game in the repository runs Supergiant's NVN engine (Hades is Vulkan)
 
 - **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): render size from the host's render scale: the one function that calls `_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE`, its sites checked in each build's code; on the reviewed builds `+0x190` in it
+
+### Hogwarts Legacy (0100F7E00C70E000)
+
+[Hogwarts Legacy (0100F7E00C70E000)](../../dm/games/0100F7E00C70E000/README.md), `0100F7E00C70E000`.
+
+- **`build` → `game`**, rendering, kept: 1.0.5's addresses are not known (no copy to look at); a build without a row logs a red line and keeps the game's own size, checked: 1.0.4's main, where the row was found: the extent's readers disassembled, 1920x1080 and 3840x2160 played on an M1 Pro (2026-12-25): Hogwarts Legacy's scene texture extent at fixed addresses. The extent is a constant in the game's read-only data with no name; the screen percentages beside it are found by name (dm_ue_cvar), so only the extent's two addresses are fixed
+
+- **1.0.4 `main`** `2980e59c…`
+  - host [hle_renderres.c:17](../../dm/host/hle_renderres.c#L17): scene texture extent
 
 ### Hyrule Warriors: Age of Calamity
 
@@ -1219,6 +1230,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `programs 1=0100DBD024EF6001 2=0100DBD024EF6002 3=0100DBD024EF6003 4=0100DBD024EF6004 5=0100DBD024EF6005` | [BLUE REFLECTION Quartet (0100DBD024EF6000)](../../dm/games/0100DBD024EF6000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `programs 1=0100DCD01E9EE001 2=0100DCD01E9EE002` | [LUNAR Remastered Collection (0100DCD01E9EE000)](../../dm/games/0100DCD01E9EE000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `programs 1=0400965017338001` | [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
+| `render_res 100` | [Hogwarts Legacy (0100F7E00C70E000)](../../dm/games/0100F7E00C70E000/README.md) | `game`, at goal | the game's own fixed scene size, raised on the Mac |
 | `shader_key_skip 0x770+0x78` | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | `game`, at goal | the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key |
 | `stdalloc_cap 0x38000000` | [World War Z](../../dm/games/010099F013898000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `stdalloc_cap 0x50000000` | [Bluey: The Videogame](../../dm/games/01008C2019598000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |

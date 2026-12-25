@@ -31,6 +31,8 @@ sys_resource	0x1000000
 # ---- Graphics ----
 depth_mode	zero
 fps_target	60
+# The scene renders at 1280x720 docked whatever the output (a fixed extent in main's data); 100 = native 1920x1080 on the Mac (hle_renderres.c; README.md, Render resolution)
+render_res	100
 
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

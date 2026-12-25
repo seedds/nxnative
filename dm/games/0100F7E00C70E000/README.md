@@ -18,6 +18,14 @@ The profile defaults to 60 fps. The launcher offers 30 fps as well. The shared U
 
 On the M4 Pro, the opening sequence from the same copied save held 30 fps at the original interval and 59.8–60.0 fps in settled samples with the 60 fps target. The 99th-percentile display interval went from 33.34 ms to 16.67 ms in those samples. At the first playable scene, the healing action worked and the camera tutorial held 60.0 fps for two consecutive 300-frame samples, with a 16.67 ms display interval at p99 and no dropped frames. The game saved its next checkpoint. Later areas and iOS gameplay at 60 fps remain unverified.
 
+## Render resolution
+
+Docked, the game renders its 3D scene at 1280x720 (or less) and enlarges it to 1920x1080: its scene textures come from a fixed extent, the constant `(1280, 720)` in main's data, and the Switch device profile sets `r.DynamicRes.MaxScreenPercentage` to 66.66. The profile's `render_res 100` makes the host write the extent and both screen percentages for the output's own size on update 1.0.4, so the scene renders at 1920x1080 on the Mac. [A fixed scene size under a screen percentage](../../../docs/reference/rendering.md#a-fixed-scene-size-under-a-screen-percentage).
+
+- On an M1 Pro at 100 %, GPU time was 10.7 ms a frame at 60 fps (8 ms at the game's own size).
+- At 200 % (`DM_RENDER_RES=200`, 3840x2160) the game ran out of memory in the 3285 MB pool; with `DM_APP_POOL_MB=6144` it ran at about 40 fps.
+- Update 1.0.5's extent addresses are not known, so its scene keeps the game's own size.
+
 ## Mac verification
 
 On an Apple M4 Pro with macOS 27.2.1 and Xcode 27.2 (27B52), the visible test with the full shader library reached the WB Games license screen through display language, audio language and accessibility options. Input uses the left stick to move the on-screen cursor, A to select, and Y to continue from accessibility options. The setup screens held 30 fps with 33.34 ms p99 on-screen intervals in settled samples, about 2.5 GiB process footprint and zero audio underruns.
@@ -44,6 +52,7 @@ Xcode 27.2 built an arm64 IPA for iOS 26.0 or later. The archive contains the ga
 - [Server environment queries without nsd](../../../docs/reference/services.md#server-environment-queries-without-nsd).
 - [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name).
 - [Hardware Opus isolated on host libopus (guest libopus symbol collision)](../../../docs/reference/audio.md#hardware-opus-isolated-on-host-libopus-guest-libopus-symbol-collision).
+- [A fixed scene size under a screen percentage](../../../docs/reference/rendering.md#a-fixed-scene-size-under-a-screen-percentage).
 
 ## Open
 

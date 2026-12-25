@@ -41,7 +41,7 @@ ENGINE = REPO / 'dm/tools/engine_patches.py'
 HOST = ['dm/host', 'dm/gfx', 'dm/ios', 'dm/mac']   # tracked files only: dm/host/gen and other build output are git-ignored
 HOST_EXT = ('.c', '.m', '.mm', '.cpp', '.h', '.hpp', '.inc', '.swift')
 # What a build-keyed host table does (the table's name in the source; a row of another table is listed under its own name)
-TABLES = {'k_nier_dr': 'frame interval and dynamic-resolution floor'}
+TABLES = {'k_nier_dr': 'frame interval and dynamic-resolution floor', 'k_res': 'scene texture extent'}
 # Profile keys that are not behaviour switches: per-game data or controls, not something the host does differently
 NOT_SWITCHES = {'pad_layout', 'depth_mode', 'mem_used', 'sys_resource', 'shader_versions', 'shader_covers'}
 
@@ -52,6 +52,10 @@ HOST_BINDING = [
      'why': "the game's own display object; the Asian release's function is the global one's 0x13c0 further on, so the rewriter's function match could give the host both releases' "
             "addresses. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09)",
      'kept': "1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09)"}),
+    ('k_res', '', '', {'what': "Hogwarts Legacy's scene texture extent at fixed addresses", 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'checked': "1.0.4's main, where the row was found: the extent's readers disassembled, 1920x1080 and 3840x2160 played on an M1 Pro (2026-12-25)",
+     'why': "the extent is a constant in the game's read-only data with no name; the screen percentages beside it are found by name (dm_ue_cvar), so only the extent's two addresses are fixed",
+     'kept': "1.0.5's addresses are not known (no copy to look at); a build without a row logs a red line and keeps the game's own size"}),
 ]
 # Translator rules keyed by one shader's code hash: (the start of the rule's comment, entry)
 SHADER_BINDING = [
@@ -97,6 +101,7 @@ SWITCH_BINDING = [
      'why': "the rewriter gates the allocator in any build (snowdrop_pools.py) and hle_svc.c keeps the native 12 GB on Mac and entitled iOS; the compact sizes apply only to an unentitled iPhone's alias region, a platform limit"}),
     ('present_interval', '', {'what': 'one frame per display tick', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'right only for games whose logic does not count frames'}),
     ('fps_hold', '', {'what': 'no frame held past the cap', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's pacing"}),
+    ('render_res', '', {'what': 'internal render resolution', 'now': 'game', 'goal': 'game', 'purpose': 'rendering', 'why': "the game's own fixed scene size, raised on the Mac"}),
     ('fps_target', '', {'what': 'frame rate target', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'a choice per game'}),
     ('fps_max', '', {'what': '120 fps ceiling', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'enabled per game only after verifying its speed at 120 against 60 over the same inputs'}),
     ('ue_fps_cvar', '', {'what': "the game's own Unreal frame-limit variable", 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's own variable, which its settings apply to t.MaxFPS; the rewriter finds it by name (ue_cvar.py)"}),

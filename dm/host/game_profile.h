@@ -47,6 +47,7 @@ typedef struct {
     int fps_target;
     int fps_max;
     int fps_hold;
+    int render_res;
     int ue_texture_pool;
     const char *ue_fps_cvar;
     int present_snap;
@@ -142,6 +143,7 @@ __attribute__((weak)) void dm_game_set_override(const dm_game_t *g) { (void)g; }
 #define DM_GAME_FPS_TARGET          (dm_game_cur()->fps_target)
 #define DM_GAME_FPS_MAX             (dm_game_cur()->fps_max)
 #define DM_GAME_FPS_HOLD            (dm_game_cur()->fps_hold)
+#define DM_GAME_RENDER_RES          (dm_game_cur()->render_res)
 #define DM_GAME_UE_TEXTURE_POOL     (dm_game_cur()->ue_texture_pool)
 #define DM_GAME_UE_FPS_CVAR         (dm_game_cur()->ue_fps_cvar)
 #define DM_GAME_PRESENT_SNAP        (dm_game_cur()->present_snap)

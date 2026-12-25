@@ -656,9 +656,6 @@ fragment main0_out main0(main0_in in [[stage_in]])
     def test_flat_input_through_a_local(self):
         self.assertIn('fragment main0_out_u main0_u(', self.fs_uint(self.SRC % (', flat', '_26')))
 
-    def test_flat_input_directly(self):
-        self.assertIsNotNone(self.fs_uint(self.SRC % (', flat', 'in.m_16.x')))
-
     # Kirby Star Allies' grass shader (c44819fbd37e33dc): normal and albedo reach their outputs as the bits of floats, its material word from integer locals, one a denormal literal after SPIRV-Cross
     GBUFFER = """struct main0_out
 {

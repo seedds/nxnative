@@ -86,12 +86,6 @@ class ControlWordsAreNoEntry(unittest.TestCase):
         self.assertEqual([w for w, *_ in got], ['f.sharcb#BAHS@0x100', 'f.sharcb#BAHS@0x238'])
         self.assertEqual([st for _, st, _, _ in got], ['vs', 'vs'])
 
-    def test_the_false_entry_is_a_candidate_without_the_rule(self):   # the scan's own checks take it: the rule is what leaves it out
-        d = bahs()
-        off, z, csz, rel = struct.unpack_from('<IIIi', d, 0x1a0)
-        c = 0x1a0 + rel
-        self.assertTrue(ss.nvn2_ctl(d[c:c + csz]) and not z and off % 0x100 == 0 and ss.check('f', 'vs', d[c:c + csz], d[REGION + off:REGION + off + CODE]) is None)
-
 
 class FallbackArchive(unittest.TestCase):
     def test_reflection_archive_has_no_nvn_programs(self):

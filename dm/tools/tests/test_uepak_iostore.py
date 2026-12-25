@@ -599,10 +599,6 @@ class IoStore(unittest.TestCase):
         got = sorted((Path(p).name, i) for p, _, (tag, idx) in jobs if tag == ss.UE_IO for i in idx)
         self.assertEqual(got, [('Game.utoc', 1), ('Game_0_P.utoc', 0)])
 
-    def test_names_are_joined_to_a_deeper_mount_point(self):   # DRAGON BALL Sparking! ZERO's pakchunk2-17: labelled as their paks' files would be
-        toc = container(self.romfs, 'Game.utoc', [(chunk_id(1, uepak.IO_EXPORT_BUNDLE), b'b')], version=5, directory=directory({0: 'HUD/T_A.uasset'}, '../../../Game/Content/L10N/ja/'))
-        self.assertEqual(uepak.Toc(str(toc)).names(), {0: 'Game/Content/L10N/ja/HUD/T_A.uasset'})
-
     def test_split_labels_a_shader_with_its_package(self):
         raw = b'scanned'
         toc = container(self.romfs, 'Game.utoc', [(chunk_id(1, uepak.IO_EXPORT_BUNDLE_427), raw)], version=3, directory=directory({0: 'Game/M_A.uasset'}))

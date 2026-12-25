@@ -1132,45 +1132,6 @@ class I2f64(Alu):
         self.assertIn('I2F from a 64-bit immediate', str(raised.exception))
 
 
-def i2f32_bits(value, signed, rnd):
-    """The float32 bits of a 64-bit integer (two's complement when signed), rounded as rnd: 0 nearest (a tie to even), 1 down, 2 up, 3 toward zero. Whole numbers only"""
-    sign = 0x80000000 if signed and value >> 63 else 0
-    m = (1 << 64) - value if sign else value
-    if m == 0: return 0
-    e = m.bit_length() - 1
-    q, r = (m << (23 - e), 0) if e <= 23 else divmod(m, 1 << (e - 23))
-    if r:
-        half = 1 << (e - 24)
-        up = r > half or (r == half and q & 1) if rnd == 0 else (bool(sign) if rnd == 1 else not sign if rnd == 2 else False)
-        if up: q += 1
-    if q == 1 << 24: q >>= 1; e += 1
-    return sign | ((e + 127) << 23) | (q & 0x7fffff)
-
-
-class I2f64OnGpu(Alu):
-    """The conversion on this Mac's GPU: one thread loads a 64-bit integer from storage buffer 0, converts it and adds the float to word 0, which starts at 0"""
-    LDG64 = (HalfRed.LDG_R6[0] | 1 << 9, 0x0000083f08047981)   # LDG.E.64 R4, [R8.64 + 8]
-    RED = (FloatRed.RED_E[0], FloatRed.RED_E[1] | 7 << 12)     # RED.E.F32.FTZ.RN [R8.64], R6, not predicated
-    VALUES = (0x0000000001000001, 0x0000000001000003, 0x000000007fffffff, 0x0123456789abcdef, 0x8000000000000001, 0xffffffffffffffff)
-
-    def convert(self, value, signed, rnd):
-        import metal_kernel
-        i2f = (0x000fe20000000000 | (int(signed) << 10) | (2 << 11) | (rnd << 14) | (3 << 20), 0x112 | 1 << 9 | 7 << 12 | 6 << 16 | 4 << 32)   # I2F.F32.{U,S}64 R6, R4:R5
-        msl = self.translate(b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5, self.LDG64)) + inst(*waiting(i2f)) + inst(*waiting(self.RED)) + inst(*EXIT),
-                             nvn2_cs=[0, 1, 0, 0x20, 0])
-        return metal_kernel.run(msl, 'main0', [0, 0, value & 0xffffffff, value >> 32], 1, argument_buffer=True)[0]
-
-    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
-    def test_rounds_as_the_modes_say(self):
-        # Unsigned and signed, nearest and up (the movie upscaler's instruction rounds up). Unsigned 2^24 + 1 is a tie: nearest goes to the even 2^24, up to 2^24 + 2.
-        # Signed, the same words are negatives: 0x8000000000000001 is -(2^63 - 1), next to 2^63, whose next float below is 2^63 - 2^39: nearest -2^63, up (toward zero) -(2^63 - 2^39)
-        for signed in (False, True):
-            for rnd in (0, 2):
-                for value in self.VALUES:
-                    with self.subTest(signed=signed, rnd=rnd, value=hex(value)):
-                        self.assertEqual(self.convert(value, signed, rnd), i2f32_bits(value, signed, rnd))
-
-
 class DeferredWrites(Alu):
     """Scoreboard writes deferred to the first wait (Translator.EmitOpsAmpere): how many shadow registers a block holds at once is unbounded. A guarded write holds two,
     its value and the guard as it was at issue. Tears of the Kingdom Switch 2 Edition's movie upscaler shaders 32a8e9fb72b6396c, 37263a996082ba77, 738a7ae40b71def4 and

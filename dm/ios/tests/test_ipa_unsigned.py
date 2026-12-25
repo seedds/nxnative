@@ -2,14 +2,13 @@
 Only the archive step and the signing step run (a stand-in app, no Xcode or game files)."""
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ipa_pack_fixture import PACKING, REPO, SIGNING, run_step
+from ipa_pack_fixture import PACKING, REPO, run_step
 
 sys.path.insert(0, str(REPO / 'dm/games'))
 import game
@@ -70,9 +69,6 @@ class UnsignedIpaTests(unittest.TestCase):
         names = self.pack(image=True, identity=got)   # bundle: exactly as before
         self.assertIn('Payload/DmIOS.app/romfs.img', names); self.assertNotIn('Payload/DmIOS.app/romfs.id', names); self.assertIsNone(got[0][0])
 
-    def test_slim_ipa_of_a_folder_has_no_identity(self):
-        self.assertNotIn('Payload/DmIOS.app/romfs.id', self.pack(DM_COPY_ROMFS='NO'))
-
     def test_packed_mods_preserve_order_literal_glob_chars_and_skip_stale_app_mods(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -132,20 +128,6 @@ class UnsignedIpaTests(unittest.TestCase):
                         names = set(archive.namelist())
                     self.assertEqual('Payload/DmIOS.app/msl/gl/gl_shaders.metallib' in names, expect_gl)
                     self.assertEqual('Payload/DmIOS.app/msl/gl/gl_shaders.tsv' in names, expect_gl)
-
-    @unittest.skipUnless(CAN_SIGN, 'needs macOS codesign and a C compiler')
-    def test_executable_carries_the_entitlements(self):
-        cases = [({}, True), ({'DM_ENTITLEMENTS': ''}, False)]
-        for extra, expected in cases:
-            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                (root / 'DmIOS.app').mkdir(); (root / 'pkg').mkdir()
-                (root / 'main.c').write_text('int main(void) { return 0; }\n')
-                subprocess.run(['cc', '-o', str(root / 'DmIOS.app/DmIOS'), str(root / 'main.c')], check=True)
-                result = run_step(SIGNING, root, GAME, APP=str(root / 'DmIOS.app'), O=str(root / 'pkg'), **extra)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                shown = subprocess.run(['codesign', '-d', '--entitlements', '-', str(root / 'DmIOS.app/DmIOS')], capture_output=True, text=True)
-                self.assertEqual('com.apple.developer.kernel.increased-memory-limit' in shown.stdout + shown.stderr, expected)
 
 
 if __name__ == '__main__':

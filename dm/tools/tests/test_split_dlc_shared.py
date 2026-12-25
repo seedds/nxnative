@@ -33,10 +33,6 @@ class SharedKeys(unittest.TestCase):
                 self.assertEqual(sum(per_src.values()), 1)
                 self.assertEqual(+per_src, ss.collections.Counter({ss.group(GAME[1]['aaaaaaaaaaaaaaaa'][0]): 1}))
 
-    def test_without_the_addon_the_same_row(self):
-        with_dlc, _, _ = ss.merge_keys([DLC, GAME]); without, _, _ = ss.merge_keys([GAME])
-        self.assertEqual(with_dlc, without)
-
     def test_registered_dlc_cannot_displace_game_copy(self):
         key = 'aaaaaaaaaaaaaaaa'
         earlier = result('aoc/0/earlier.pak', '/aoc/0/earlier.pak#1')

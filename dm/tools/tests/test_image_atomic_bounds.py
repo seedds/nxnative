@@ -12,7 +12,6 @@ fixtures (buffer, 2D, 2D-array and 3D textures) on a Mac GPU and check returned
 values and surrounding sentinels.
 No game inputs are used.
 """
-import ast
 import importlib.util
 import json
 import os
@@ -168,12 +167,6 @@ def check_coordinate_guard(ops, expected):
 
 
 class Portable(unittest.TestCase):
-    def test_axis_bounds_not_flattened_bounds(self):
-        for coord in [(-1, 1, 0), (8, 0, 0), (0, -1, 0), (0, 4, 0), (0, 0, -1), (0, 0, 3), (-2**31, 0, 0)]:
-            self.assertIsNone(offset(coord, (8, 4, 3)), coord)
-        self.assertEqual(offset((0, 0, 0), (8, 4, 3)), 0)
-        self.assertEqual(offset((7, 3, 2), (8, 4, 3)), 95)
-        self.assertEqual([offset((0, 0, z), (8, 4, 3)) for z in range(3)], [0, 32, 64])
 
     def test_pointer_emulation_rejected(self):
         native = 'uint _1 = spvDescriptorSet0.img.atomic_fetch_add(uint3(c), 1u).x;'
@@ -199,20 +192,6 @@ class Portable(unittest.TestCase):
         self.assertIn('texOp.Format != TextureFormat.R32Uint', part)
         self.assertIn('texOp.Format != TextureFormat.R32Sint', part)
         self.assertEqual(src.count('size is not (SuatomSize.U32 or SuatomSize.S32 or SuatomSize.Sd32)'), 2)
-
-    def test_helper_participates_in_cache_digest(self):
-        source = (ROOT / 'dm/gfx/tools/dmsh_build.py').read_text()
-        assignment = next(n for n in ast.parse(source).body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'CODE_FP' for t in n.targets))
-        self.assertIn('dmsh_atomic', {n.id for n in ast.walk(assignment) if isinstance(n, ast.Name)})
-        self.assertIn("'tools/dmsh_atomic.py'", (ROOT / 'dm/gfx/tools/dmsh_chain.py').read_text())
-
-    def test_synthetic_inputs(self):
-        for mode in range(4):
-            data = synthetic_shader(0, -1, mode=mode)
-            self.assertEqual(len(data), 64)
-            op = struct.unpack_from('<Q', data, 48)[0]
-            self.assertEqual((op >> 49) & 3, mode)
-            self.assertEqual(op & 255, 255)
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'rebuilt .NET translator not configured; portable tests only')

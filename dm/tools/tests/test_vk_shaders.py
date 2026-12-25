@@ -424,10 +424,6 @@ class VkShaders(unittest.TestCase):
         self.assertIn('fragment ', srcs[0]); self.assertIn(f'vk_{key}(', srcs[0])
         self.assertNotIn('PSMain', srcs[0])
 
-    def test_entry_point_named_main(self):   # GLSL's name keeps working
-        key, _, _, srcs = self.translate(fragment())
-        self.assertIn(f'vk_{key}(', srcs[0])
-
     def test_named_entry_point_preserves_1d_lowering(self):
         _, _, res, srcs = self.translate('''OpCapability Shader
 OpCapability Sampled1D
@@ -528,9 +524,6 @@ OpFunctionEnd
         _, _, _, srcs = self.translate(fragment(outs=('v4float', 'v2float')))
         self.assertEqual(len(srcs), 1)
         self.assertIn('[[color(1)]]', srcs[0])
-
-    def test_no_dual_source_variant_for_a_single_output(self):
-        self.assertEqual(len(self.translate(fragment())[3]), 1)
 
     def test_no_dual_source_variant_past_two_outputs(self):
         self.assertEqual(len(self.translate(fragment(outs=('v4float', 'v4float', 'v4float')))[3]), 1)

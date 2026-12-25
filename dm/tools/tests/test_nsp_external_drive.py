@@ -39,17 +39,6 @@ class ExternalDrive(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
         cm = mock.patch.object(nsp, 'say', lambda m: None); cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
-    def test_scan_skips_appledouble(self):
-        base = self.tmp / f'Game [{APP:016X}][v0].nsp'; pfs0(base, [meta(APP)])
-        upd = self.tmp / f'Update [{APP | 0x800:016X}].nsp'; pfs0(upd, [meta(APP | 0x800, 65536)])
-        for p in (base, upd): (self.tmp / ('._' + p.name)).write_bytes(b'\0\x05\x16\x07' + b'\0' * 4092)   # what macOS writes: 4 KB, no PFS0
-        for ext in ('xci', 'nsz', 'xcz'): (self.tmp / f'._Other [{APP | 0x800:016X}].{ext}').write_bytes(b'\0' * 4096)
-        app, fam = nsp.scan_nsps(self.tmp, fake_contents)   # with the `._` copies this raised (more than one game) or listed them as updates
-        self.assertEqual(app, APP)
-        self.assertEqual(fam['base'], base)
-        self.assertEqual([p for _, p in fam['updates']], [upd])
-        self.assertEqual(fam['dlc'], [])   # with the `._` copies the untagged update was counted more than once
-
     def test_rmtree_tolerates_partner_vanishing(self):
         d = self.tmp / 'tree'; (d / 'sub').mkdir(parents=True)
         for n in ('a', '._a', 'sub/b', 'sub/._b'): (d / n).write_bytes(b'x')

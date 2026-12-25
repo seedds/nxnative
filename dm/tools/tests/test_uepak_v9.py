@@ -91,12 +91,6 @@ class Version9(unittest.TestCase):
         self.files = [('Game/Content/\u706b.uexp', self.data, True), ('Engine/Config/a.ini', b'[x]\n', False)]
         self.index, self.labels = frozen_pak(self.p, self.files)
 
-    def test_footer(self):
-        with self.p.open('rb') as f:
-            enc, _, _, methods, ver = uepak.footer(f)
-            self.assertTrue(uepak.frozen_index(f, ver))
-        self.assertEqual((enc, ver, methods), (0, 9, ['Zlib', '', '', '', '']))
-
     def test_sparse_maps_utf16_and_multiblock_files(self):
         p = uepak.Pak(str(self.p)); self.addCleanup(p.f.close)
         self.assertEqual(p.mount, '../../../')

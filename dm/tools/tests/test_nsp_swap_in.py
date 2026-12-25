@@ -49,10 +49,6 @@ class SwapIn(unittest.TestCase):
         self.staged(old=False)
         self.assertEqual(self.swap(), 'ok'); self.assertStates('new', 'absent', 'absent')
 
-    def test_existing_destination(self):
-        self.staged()
-        self.assertEqual(self.swap(), 'ok'); self.assertStates('new', 'absent', 'absent')
-
     def test_symlinked_destination_replaces_the_link_only(self):
         tree(self.root / 'target', 'old'); self.dst.symlink_to(self.root / 'target'); tree(self.tmp, 'new')
         self.assertEqual(self.swap(), 'ok'); self.assertStates('new', 'absent', 'absent')

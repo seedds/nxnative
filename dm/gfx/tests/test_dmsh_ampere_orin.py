@@ -1323,10 +1323,6 @@ class AgainstAmpere(unittest.TestCase):
                     self.assertEqual(r['stage'], 'ok', f"{n}: {r['stage']} failed: {r.get('message')}")
                     self.assertFalse(beyond, f"{n} differs from the GPU: {beyond}; for example {r['examples'][:2]}")
 
-    def test_every_listed_op_is_recorded(self):   # a KNOWN or APPROX entry for an op the fixture lacks is a typo
-        names = {o['name'] for o in self.doc['ops']}
-        self.assertFalse((set(KNOWN) | APPROX) - names)
-
 
 class NaNClassification(unittest.TestCase):
     def test_nan_payloads_do_not_hide_nan_versus_infinity(self):

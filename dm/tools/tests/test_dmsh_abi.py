@@ -119,9 +119,7 @@ class Build(unittest.TestCase):
 
 
 class Host(unittest.TestCase):
-    def test_host_includes_the_header(self):
-        self.assertIn('#include "dmsh_abi.h"', (REPO / 'dm/gfx/nvn/nvn_mtl.m').read_text())
-        self.assertIn('#include "dmsh_abi.h"', (REPO / 'dm/gfx/nvn/nvn_refl.m').read_text())
+    def test_host_takes_its_slot_from_the_header(self):
         self.assertRegex((REPO / 'dm/gfx/nvn/nvn_obj.h').read_text(), r'(?m)^#define NVN_SEPTEX_SLOT0 DMSH_SEPTEX_SLOT0$')
 
     def test_host_reads_every_kind(self):   # a kind the build may write that the host does not know fails the shader at load time

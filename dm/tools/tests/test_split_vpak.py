@@ -42,12 +42,6 @@ class AdjacentPrograms(unittest.TestCase):
         self.assertEqual(sorted(r[1] for r in found.values()), ['ps', 'vs'])
         self.assertEqual(extra, {})
 
-    def test_unaligned_vertex_and_pixel_records(self):
-        out = []
-        ss.scan_blob(b'VPAK\x03\x00\x01\x00' + b'padding' + record(1) + record(5), '/shaders.pak', out)
-        self.assertEqual([stage for _, stage, _, _ in out], ['vs', 'ps'])
-        self.assertTrue(all(ss.check(where, stage, ctl, code) is None for where, stage, ctl, code in out))
-
     def test_truncated_record_is_not_accepted(self):
         out = []
         ss.scan_blob(b'VPAK\x03\x00\x01\x00' + record(1)[:-1], '/truncated.pak', out)

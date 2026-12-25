@@ -24,7 +24,7 @@ Verified on an Apple M6 (`Mac18,5`, macOS 27.3 `26C62`, Apple metal version `320
 
 ## Found on this game
 
-- [CPU-mode video exposes two output indices over 16 internal slots](../../../docs/reference/movies.md#cpu-mode-video-exposes-two-output-indices-over-16-internal-slots) (`#4163`: exposing 16 outputs to CPU-mode clients deadlocked `MovieVideoPolling` ↔ `MovieVideoOutput` at `list.size() = 17 > 7` after ~24–26 frames).
+- [CPU-mode video exposes four output indices over 16 internal slots](../../../docs/reference/movies.md#cpu-mode-video-exposes-four-output-indices-over-16-internal-slots) (`#4163`: exposing 16 outputs to CPU-mode clients deadlocked `MovieVideoPolling` ↔ `MovieVideoOutput` at `list.size() = 17 > 7` after ~24–26 frames).
 - [Empty video end-of-stream output keeps the last picture's timestamp](../../../docs/reference/movies.md#empty-video-end-of-stream-output-keeps-the-last-pictures-timestamp) (`#4163`: forwarding Mega Mix's `0` EOS input timestamp caused `MovieReceiveInput`'s backward list walk at `main+0x6fbdf4` to spin forever on the sentinel's `+0x18 == 1` field).
 
 ## Open

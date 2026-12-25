@@ -53,7 +53,7 @@ HLE_FORCE("_ZN5movie9Extractor13SetDataSourceEPKc", "movie demuxer: the host doe
 #define MD_NOUT 64               // output slots, at most (a Vorbis decoder's count)
 #define MD_NOUT_AAC 32           // an AAC decoder's output slots
 #define MD_NOUT_VIDEO 16         // a video decoder's internal decoded-picture slots
-#define MD_NOUT_VIDEO_CPU 2      // CPU-mode video output port in NintendoSDK_movie (NvxVideoDecoder port 1)
+#define MD_NOUT_VIDEO_CPU 4      // CPU-mode video output port in NintendoSDK_movie (post-PortSettingsChanged low-buffer minimum: nDecodeSurfaces + 3)
 #define MD_NO_INPUT 0x1011       // SDK: no free input
 #define MD_NO_OUTPUT 0x100e      // SDK: no output ready
 #define MD_STALE_NS 250000000ull // how long an input the client held across a flush stays withheld (h_movie_AcqIn)
@@ -956,10 +956,12 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     // offered (16 of 16 video, 59 of 64 audio), so how far its extractor gets ahead of the picture on screen is the video slots plus the 4 queued packets. With 8 that was 0.4 s, and the
     // audio behind the next video packet, whose clock the player follows, ran dry: 86 pictures in 25 s, a black screen with a loading icon. With 16 (or 32) all 1,960 play at 30 fps.
     // A video slot is allocated when first used, so the 8 more cost a greedy player 24 MB of NV12 at 1080p (64 MB as RGBA)
-    // NvxVideoDecoder initializes its output port with 2 buffers in CPU mode (NintendoSDK_movie 8.3.2–20.5.22) and 25 in native-texture mode, while NvxLite keeps 20 internal
-    // decoded surfaces. Exposing all 16 internal slots to a CPU-mode client deadlocks Hatsune Miku: Project DIVA Mega Mix, whose MovieVideoPolling only wakes MovieVideoOutput
-    // when its combined list of ready and un-copied outputs drops to <= 7 (with 16 held un-copied outputs, the list never falls below 17). Keeping 16 internal slots with 2
-    // client-visible CPU output indices matches the SDK contract without starving interleaved extractors (Shantae, Animal Crossing).
+    // NvxVideoDecoder::Init initializes port 1 with 2 placeholder buffers before sequence headers arrive, then NVMMLITE_TVMRDEC::cbBeginSequence + NvxLiteHandleStreamFormatChange
+    // (NintendoSDK_movie 13.3.2 subsdk0+0x6a2f4, 0x2af4c, 0x2b46c, 0x2b7e8) resize port 1 to nDecodeSurfaces + 3 in ACodec's default low-buffer CPU mode (at least 4 buffers) and
+    // fire OMX_EventPortSettingsChanged before delivering frames. Exposing all 16 internal slots directly deadlocks Hatsune Miku: Project DIVA Mega Mix, whose MovieVideoPolling
+    // only wakes MovieVideoOutput when its combined list drops to <= 7 (stuck at 17 with 16 held); exposing only 2 deadlocks Unity 2019.4's Switch VideoPlayer (Unpacking
+    // main+0x8a7808), which holds 2 displayed output indices in a pending-release deque and only calls ReleaseOutputBufferIndex once deque.size() >= 3. Keeping 16 internal slots
+    // with 4 client-visible CPU output indices matches the SDK's low-buffer floor while satisfying both players without starving interleaved extractors (Shantae, Animal Crossing).
     d->nout = !audio ? MD_NOUT_VIDEO : type == MD_TYPE_AAC ? MD_NOUT_AAC : MD_NOUT;
     if (!audio && mode == MD_MODE_CPU) d->nout_cli = MD_NOUT_VIDEO_CPU;
     d->ninfree = md_input_count(d);

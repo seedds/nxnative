@@ -782,7 +782,7 @@ static void sdk3_cpu_output_capacity(void) {
     b.capacity = sizeof dst;
     assert(!h_movie_GetOut(self, 0, &b) && !memcmp(dst, src, sizeof src) && last_range_size == (int)sizeof src);
 }
-// CPU-mode video exposes NintendoSDK_movie's 2-buffer output port (indices 0..1) while keeping 16 internal decoded slots for lookahead.
+// CPU-mode video exposes NintendoSDK_movie's 4-buffer low-buffer output port (indices 0..3) while keeping 16 internal decoded slots for lookahead.
 static void cpu_video_output_port(void) {
     static mdec_t d;
     d = (mdec_t){
@@ -806,9 +806,9 @@ static void cpu_video_output_port(void) {
     uint8_t dst[16 * 16 * 3 / 2]; native_buffer buf = {dst, sizeof dst};
     int idx, left; int64_t pts; uint32_t flags;
 
-    // Decode 6 pictures + EOS (with pts 0, as Mega Mix sends) before starting the signaller:
-    // all 7 queue internally, every input returns, notifications coalesce, and the empty EOS keeps the last picture's timestamp (5000).
-    for (int f = 0; f < 6; f++) {
+    // Decode 8 pictures + EOS (with pts 0, as Mega Mix sends) before starting the signaller:
+    // all 9 queue internally, every input returns, notifications coalesce, and the empty EOS keeps the last picture's timestamp (7000).
+    for (int f = 0; f < 8; f++) {
         assert(!h_movie_AcqIn(self, &idx, &left));
         const uint8_t au[] = {0, 0, 0, 1, 0x65, (uint8_t)(20 + f)};
         memcpy(d.in[idx], au, sizeof au);
@@ -816,44 +816,44 @@ static void cpu_video_output_port(void) {
     }
     assert(!h_movie_AcqIn(self, &idx, &left));
     assert(!h_movie_SendIn(self, idx, 0, 0, 0, 4));
-    assert(d.noutq == 7 && d.ninfree == MD_NIN_AVC);
+    assert(d.noutq == 9 && d.ninfree == MD_NIN_AVC);
 
     pthread_t signaller; assert(!pthread_create(&signaller, NULL, movie_test_signaller, NULL));
 
-    // Client holds both CPU output indices (0 and 1): *left clamps to the remaining free port count, 3rd acquire fails, no spurious output event fires.
-    movie_test_wait(&output);
-    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 0 && pts == 0 && !flags && left == 1);
-    movie_test_wait(&output);
-    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 1 && pts == 1000 && !flags && left == 0);
+    // Client holds all 4 CPU output indices (0..3), covering Unity 2019.4's 3-deep deferred release deque:
+    // *left clamps to the remaining free port count, 5th acquire fails, no spurious output event fires.
+    for (int p = 0; p < MD_NOUT_VIDEO_CPU; p++) {
+        movie_test_wait(&output);
+        assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == p && pts == p * 1000 && !flags && left == MD_NOUT_VIDEO_CPU - 1 - p);
+    }
     assert(h_movie_AcqOut(self, &idx, &pts, &flags, &left) == MD_NO_OUTPUT && idx == -1 && !left);
     md_defer_at(&marker, 3, now_ns()); movie_test_wait(&fence);
-    assert(output.count == 2 && !output.signalled);
+    assert(output.count == MD_NOUT_VIDEO_CPU && !output.signalled);
 
     // Out-of-range client indices are rejected; held indices copy their bound internal pictures.
-    assert(h_movie_GetOut(self, 2, &buf) == 0x100b && h_movie_RelOut(self, 2) == 0x100b);
-    assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 20);
-    assert(!h_movie_GetOut(self, 1, &buf) && dst[0] == 21);
+    assert(h_movie_GetOut(self, MD_NOUT_VIDEO_CPU, &buf) == 0x100b && h_movie_RelOut(self, MD_NOUT_VIDEO_CPU) == 0x100b);
+    for (int p = 0; p < MD_NOUT_VIDEO_CPU; p++) assert(!h_movie_GetOut(self, p, &buf) && dst[0] == 20 + p);
 
-    // Releasing index 0 immediately re-arms output_ready, reuses index 0 for picture 2, and leaves index 1 intact.
+    // Releasing index 0 immediately re-arms output_ready, reuses index 0 for picture 4, and leaves indices 1..3 intact.
     assert(!h_movie_RelOut(self, 0));
     assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 16);   // released index has no picture (black frame)
     movie_test_wait(&output);
-    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 0 && pts == 2000 && !flags && left == 0);
-    assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 22);
-    assert(!h_movie_GetOut(self, 1, &buf) && dst[0] == 21);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 0 && pts == 4000 && !flags && left == 0);
+    assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 24);
+    for (int p = 1; p < MD_NOUT_VIDEO_CPU; p++) assert(!h_movie_GetOut(self, p, &buf) && dst[0] == 20 + p);
 
-    // Drain remaining pictures and EOS alternating releases on indices 0 and 1.
-    int held[2] = {0, 1}, next_rel = 1;
-    for (int f = 3; f <= 6; f++) {
-        int r = held[next_rel]; next_rel ^= 1;
+    // Drain remaining pictures and EOS rotating releases across indices 0..3.
+    int next_rel = 1;
+    for (int f = 5; f <= 8; f++) {
+        int r = next_rel; next_rel = (next_rel + 1) % MD_NOUT_VIDEO_CPU;
         assert(!h_movie_RelOut(self, r));
         movie_test_wait(&output);
-        int64_t want_pts = f < 6 ? f * 1000 : 5000;
+        int64_t want_pts = f < 8 ? f * 1000 : 7000;
         assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == r && pts == want_pts && left == 0);
-        if (f < 6) { assert(!flags && !h_movie_GetOut(self, idx, &buf) && dst[0] == 20 + f); }
+        if (f < 8) { assert(!flags && !h_movie_GetOut(self, idx, &buf) && dst[0] == 20 + f); }
         else { assert(flags == 4 && !h_movie_GetOut(self, idx, &buf) && dst[0] == 16); }
     }
-    assert(!h_movie_RelOut(self, 0) && !h_movie_RelOut(self, 1));
+    for (int p = 0; p < MD_NOUT_VIDEO_CPU; p++) assert(!h_movie_RelOut(self, p));
     assert(h_movie_AcqOut(self, &idx, &pts, &flags, &left) == MD_NO_OUTPUT && !d.ncli && !d.noutq);
 
     // Flush unbinds held indices while preserving the last picture for a post-Flush GetOutputBuffer; Stop clears it.
@@ -876,7 +876,7 @@ static void cpu_video_output_port(void) {
     for (int i = 0; i < MD_NOUT; i++) free(d.out[i].frm);
     pthread_mutex_destroy(&d.mu); pthread_mutex_destroy(&d.dmu);
     pthread_mutex_destroy(&d.wmu); pthread_cond_destroy(&d.wcv);
-    puts("CPU video output port: 2 client-visible indices over 16 internal slots, clamped left, release wake, and Flush/Stop cleanup");
+    puts("CPU video output port: 4 client-visible indices over 16 internal slots, clamped left, release wake, and Flush/Stop cleanup");
 }
 static void save_color_key(void *md, const char *key, int value) {
     if (!strcmp(key, "nv12-colorspace")) *(int *)md = value;

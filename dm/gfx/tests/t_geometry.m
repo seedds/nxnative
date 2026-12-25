@@ -599,7 +599,7 @@ static void replay_local(int mode) {
     if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { EXPECT("geometry run batches consecutive draws",2,g_geo_nrun); EXPECT("geometry run shares depth pass before cover pass",3,g_stat_pass-passes); } }
     if((mode>=1&&mode<=3)||mode>=9) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); EXPECT("static index reads avoid GPU drain",policy&&!strcmp(policy,"always")?(mode>=16?2:1):0,g_mdi_waits-waits); }
     if(mode==7) EXPECT("GPU-copied indices retain drain",1,g_mdi_waits-waits);
-    id<MTLBuffer> b=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];res_add(b);
+    id<MTLBuffer> b=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];if(!b)abort();res_add(b);
     uint32_t *args=NULL;id<MTLBuffer> argsBuffer;
     for(NvArena *a in g_sub_arenas)if(g_geo_args>=a->gpu&&g_geo_args+20<=a->gpu+a->buf.length){argsBuffer=a->buf;args=(uint32_t*)((char*)argsBuffer.contents+g_geo_args-a->gpu);}
     [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:b destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:4096];

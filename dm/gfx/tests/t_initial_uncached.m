@@ -24,7 +24,7 @@ static void expect(id<MTLTexture> image,int first,const char *label){
     NSError *error=nil;
     static id<MTLComputePipelineState> ps;static id<MTLCommandQueue> queue;
     if(!ps){id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;kernel void read_mips(texture2d<float> t[[texture(0)]],device float4 *o[[buffer(0)]],uint lv[[thread_position_in_grid]]){constexpr sampler s(coord::normalized,filter::nearest,mip_filter::nearest);o[lv]=t.sample(s,float2(.5),level(lv));}" options:nil error:&error];
-        ps=[g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"read_mips"] error:&error];queue=[g_dev newCommandQueue];}
+        id<MTLFunction> fn=[lib newFunctionWithName:@"read_mips"];ps=fn?[g_dev newComputePipelineStateWithFunction:fn error:&error]:nil;queue=[g_dev newCommandQueue];}
     CHECK("mip probe compiles",ps!=nil);if(!ps||!image)return;
     id<MTLBuffer> result=[g_dev newBufferWithLength:48 options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLComputeCommandEncoder> ce=[cb computeCommandEncoder];

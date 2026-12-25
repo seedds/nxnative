@@ -43,6 +43,7 @@ int main(void) { @autoreleasepool {
     size_t peak = 0;
     for (int i = 0; i < 64; i++) {
         id<MTLTexture> t = [g_dev newTextureWithDescriptor:d];
+        if (!t) abort();
         [textures addObject:t]; res_add(t);
         upload_one(t, buffers, (uint8_t)(i + 1));
         peak = MAX(peak, live_bytes(buffers));

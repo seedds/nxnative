@@ -20,6 +20,12 @@ Verified on an Apple M6 (`Mac18,5`, macOS 27.3 `26C62`, Apple metal version `320
 - **Audio:** 26,000 device callbacks (48 kHz, 240 frames per callback; `audren` render time 0.02 ms mean / 0.04 ms max) with 0 underruns and 0.0 ms zero-padded.
 - **Memory:** stable at 3,781–3,907 MB resident and 844–921 MB GPU allocated across 7,800 frames, with 0 deferred-release growth.
 - **DLC:** all 26 supplied DLC entries (indices 1–20, 24, and 33–37) were recognized and mounted at startup.
+- **Movies (2026-12-25, Mac headless with `DM_AUDIO=1`):** after fixing the CPU video output port limit and empty-EOS timestamp, the 1920×1080 30 fps SEGA logo movie completed EOS (`136 packets in, 136 frames out`, average `2.10 ms/packet`) and transitioned cleanly into the 1280×720 60 fps *Catch the Wave* opening movie, which decoded and rendered smoothly past 21.8 s (`10.00 s of pictures in 10.00 s (60 pictures a second)`, frame time `p50 16.66–16.68 ms`, 0 movie `[RED]` lines, 0 audio underruns).
+
+## Found on this game
+
+- [CPU-mode video exposes two output indices over 16 internal slots](../../../docs/reference/movies.md#cpu-mode-video-exposes-two-output-indices-over-16-internal-slots) (`#4163`: exposing 16 outputs to CPU-mode clients deadlocked `MovieVideoPolling` ↔ `MovieVideoOutput` at `list.size() = 17 > 7` after ~24–26 frames).
+- [Empty video end-of-stream output keeps the last picture's timestamp](../../../docs/reference/movies.md#empty-video-end-of-stream-output-keeps-the-last-pictures-timestamp) (`#4163`: forwarding Mega Mix's `0` EOS input timestamp caused `MovieReceiveInput`'s backward list walk at `main+0x6fbdf4` to spin forever on the sentinel's `+0x18 == 1` field).
 
 ## Open
 

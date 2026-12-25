@@ -27,5 +27,7 @@ sys_resource	0x5000000
 
 # The boot calls nvnDeviceSetDepthMode with near = 0.
 depth_mode	zero
+# UE4 keeps using the registered skin cache buffers after finalizing their texture objects.
+retired_buffer_owner	alias
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	0400341027E14000 shaders

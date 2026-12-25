@@ -265,6 +265,8 @@ def header_one(g):
     if g.get('tex_dirty_upload', ''): print(f'{g.id}: tex_dirty_upload is ignored: host dirty-page texture upload is on for every game (DM_NVN_DIRTY_UPLOAD=0 turns it off)', file=sys.stderr)
     iw = g.get('invalidate_wait', 'off')   # InvalidateMappedRange waits for overlapping queued GPU writes (nvn_queue.inc; DM_NVN_INVALIDATE_WAIT overrides): on / off
     if iw not in ('on', 'off'): sys.exit(f'{g.id}: invalidate_wait must be on or off: {iw}')
+    rbo = g.get('retired_buffer_owner', 'serial')   # owner checked on a full texture registration resync
+    if rbo not in ('serial', 'alias'): sys.exit(f'{g.id}: retired_buffer_owner must be serial or alias: {rbo}')
     if g.get('tex_dyn_slots', ''): print(f'{g.id}: tex_dyn_slots is ignored: the translator proves dynamic c2 buffer-texture slot arrays per shader', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
     if g.get('vconv_range', ''): print(f'{g.id}: vconv_range is ignored: CPU vertex conversion runs only over the vertices each draw reads for every game (DM_NVN_VCONV_RANGE=0 turns it off)', file=sys.stderr)
     if g.get('mem_map_limit', ''): print(f'{g.id}: mem_map_limit is ignored: MapPhysicalMemory enforces the application pool for every game', file=sys.stderr)
@@ -336,6 +338,7 @@ def header_one(g):
          f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
          f'#define DM_GAME_INVALIDATE_WAIT {int(iw == "on")}',
+         f'#define DM_GAME_RETIRED_BUFFER_ALIAS {int(rbo == "alias")}',
          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
          '']

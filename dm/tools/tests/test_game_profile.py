@@ -32,6 +32,19 @@ def header(rows):
     return rc, out
 
 
+class RetiredBufferOwner(unittest.TestCase):
+    def test_owner_policy(self):
+        for rows, expected in (('', 0), ('retired_buffer_owner\tserial\n', 0), ('retired_buffer_owner\talias\n', 1)):
+            rc, out, text = header_with_text(rows)
+            self.assertEqual((rc, out), (0, ''), rows)
+            self.assertIn(f'#define DM_GAME_RETIRED_BUFFER_ALIAS {expected}\n', text)
+
+    def test_invalid_owner(self):
+        rc, out = header('retired_buffer_owner\tunknown\n')
+        self.assertNotEqual(rc, 0)
+        self.assertIn('retired_buffer_owner must be serial or alias', out)
+
+
 class RetiredPsoKeys(unittest.TestCase):
     def test_without_keys_no_warning_or_macro(self):
         rc, out, text = header_with_text('')

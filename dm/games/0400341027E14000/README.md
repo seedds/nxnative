@@ -29,6 +29,10 @@ After the [retired buffer-texture ownership and TextureBuffer pool-patching fix]
 - The host's normal 1920×1080 DLSS substitute uses temporal MetalFX. It falls back to bilinear scaling for the separate 1920×2048 output for which MetalFX refuses a scaler.
 - **Open.** Native RT execution remains unsupported: all eight stock UE4 global RT modules advertise 64 bytes at module scope and zero per-entry stack bytes, `4852fee9e18ea003` is a kind-5 any-hit callback (`RET.ABS.NODEC R6` at `+0xe0`, whereas the current scheduler's bodies return through `R4:R5`), and both ray-generation shaders load the scene address indirectly via `c[3][0x420]` with nonzero flags/SBT parameters in `R37`. Full shader builds now skip `rt_library_b` with `[RED]` instead of stopping on these modules ([Unsupported ray-tracing modules in full shader builds](../../../docs/reference/shaders.md#unsupported-ray-tracing-modules-in-full-shader-builds)). The opening test covers the selected raster and compute library.
 
+## Character rendering
+
+**Resolved on Mac.** On the beach after Continue, the face and upper arms were missing or displaced. The skin cache compute shaders `e2dfb15644f0ac70` and `8b77de98cdc53799` received changing bone transforms but wrote to the same dummy resource. With `retired_buffer_owner alias`, their R32F output buffers (72,870 and 192,663 elements) have distinct Metal resource IDs and the vertices follow the animation. Verified on M5 Pro at 1920×1080 with a checkpoint copy and chain `db333cfca3b9`. No upscaler or depth override is needed.
+
 ## Driving it on the Mac
 
 Build the development host and the recorded opening shaders with `scripts/build_ipa_from_nsp.py <game folder> --platform mac --seen-shaders`, then use its printed run command. Accept the first-run settings with A and close the reward cards with B where indicated. At the title, choose New Game and a difficulty. Hold ZR when prompted in the pod.
@@ -45,6 +49,7 @@ The shared `ue_region.py` matcher now locates the reservation (`main+0x87cb250` 
 
 - [Unreal's engine address region and its options](../../../docs/reference/memory.md#unreals-engine-address-region-and-its-options) (`dm/tools/ue_region.py` now follows chained `b` linker range-extension thunks in >128 MiB `.text` binaries)
 - [Unreal's FMallocBinned3 replaced by the host allocator](../../../docs/reference/memory.md#unreals-fmallocbinned3-replaced-by-the-host-allocator) (`dm/tools/ue_malloc.py` now scans up to 128 bytes from `add` to `str`, stopping at `ret` / `retaa` / `retab`)
+- [Skinning writes lost after a texture ownership resync](../../../docs/reference/rendering.md#skinning-writes-lost-after-a-texture-ownership-resync)
 - [Retired buffer textures and `MTLTextureTypeTextureBuffer` pool-table churn](../../../docs/reference/frame-rate.md#retired-buffer-textures-and-mtltexturetypetexturebuffer-pool-table-churn)
 - [Opposite-sign and identical-operand FMNMX folded to abs / -abs (AGX3 encode failure)](../../../docs/reference/shaders.md#opposite-sign-and-identical-operand-fmnmx-folded-to-abs---abs-agx3-encode-failure) (`5aff6c9ed93d145c`, `afbc89adfc1c32cd`, `fd957f00ebe9c361` `FDiaphragmDOFGatherCS` kernels on `applegpu_g17g`/`g17s`/`g18p`, verified offline with `metal-tt` `32023.922` and confirmed on M5 Pro in `a98bbe60b`)
 - [Direct Metal 4 archive lookup aborts on concurrent compiler death and compute retry cap](../../../docs/reference/rendering.md#direct-metal-4-archive-lookup-aborts-on-concurrent-compiler-death-and-compute-retry-cap) (confirmed on M5 Pro in `a98bbe60b` with Metal 4 re-enabled)

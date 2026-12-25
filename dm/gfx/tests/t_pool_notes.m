@@ -315,6 +315,14 @@ int main(void) { @autoreleasepool {
         CHECK(bm1 && g_treg[8].retired && own_peek_ref(sb1) == NULL, "retired buffer texture resolves through g_alias without entering g_ghost");
         CHECK(entry(tb0, 8) != dummy_of(tb0) && tbuf_lead_of(tb0, 8) == 0, "buffer pool table holds ID 8 with lead 0");
 
+        if (DM_GAME_RETIRED_BUFFER_ALIAS) {
+            // An unrelated epoch drops the cached view, not its live buffer alias.
+            own_epoch();
+            tb0 = tbuf_table();
+            CHECK(entry(tb0, 8) == bm1.gpuResourceID._impl && entry(tb0, 8) != dummy_of(tb0),
+                  "a whole rebuild keeps the retired buffer's sampled entry");
+        }
+
         // Unrelated 2D registration keeps the TextureBuffer table without rebuilding
         builds = g_stat_pool_builds; kept = g_stat_pool_kept;
         mtl_reg_tex(7, (const tex_t *)&t9, NULL);
@@ -367,6 +375,7 @@ int main(void) { @autoreleasepool {
         table();   // materializes bt4 -> alias_take_over evicts bm2 and emits own_epoch()
         os_unfair_lock_lock(&g_smu); int bm2_shared = own_shared_locked(bm2); os_unfair_lock_unlock(&g_smu);
         CHECK(!bm2_shared && g_treg_ep > ep, "non-buffer texture overlapping a registered retired buffer texture evicts it with own_epoch()");
+        CHECK(g_treg[9].evicted, "an epoch after actual alias removal still marks the retired buffer evicted");
 
         // image_prepare_one on a registered retired buffer image does not insert its serial into g_ghost
         h_nvnTextureBuilderSetStorage(&bb, (NVNmemoryPool *)&epool, 0x30000);
@@ -380,6 +389,25 @@ int main(void) { @autoreleasepool {
         image_prepare_one(8, &rb_img, 0);
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "image_prepare_one submission completed");
         CHECK(own_peek_ref(sb5) == NULL, "image_prepare_one honors retired buffer texture without inserting into g_ghost");
+
+        // A bindless compute write has no sampled read mark to bring a mistaken eviction back.
+        rb_img.kind = NVN_RB_IMGP;
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass) own_epoch();
+            mtl_sub_begin();
+            __unsafe_unretained id<MTLBuffer> images = nil;
+            os_unfair_lock_lock(&g_rmu);
+            (void)treg_ep();
+            img_pool_gpu(&rb_img, 0, &images);
+            os_unfair_lock_unlock(&g_rmu);
+            if (pass && !DM_GAME_RETIRED_BUFFER_ALIAS) {
+                CHECK(images && entry(images, 8) == dummy_of(images), "serial-only profiles keep their original image eviction policy");
+            } else {
+                CHECK(images && entry(images, 8) != dummy_of(images) && entry(images, 8) == g_treg[8].view_rid,
+                      "the retired buffer image resolves to its writable view");
+            }
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "buffer image pool submission completed");
+        }
 
         mtl_reg_tex(7, NULL, NULL); mtl_reg_tex(8, NULL, NULL); mtl_reg_tex(9, NULL, NULL);
         h_nvnTextureFinalize(&bt4);

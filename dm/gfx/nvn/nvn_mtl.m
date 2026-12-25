@@ -15533,6 +15533,12 @@ static void treg_res_check(void) {
     pool_snap_res_check();
     os_unfair_lock_unlock(&g_rmu);
 }
+static int alias_shared(const tex_t *t);
+// Retired buffer views can be held by g_alias alone. A full resync still drops the
+// cached view, but a surviving alias can supply it again to both bindless tables.
+static int treg_buffer_alias(const tex_t *t) {
+    return t->d.target == NVN_TEXTURE_TARGET_BUFFER && alias_shared(t);
+}
 static void treg_drop_transient_all(int force) {   // caller holds g_rmu
     size_t w = 0; int dropped_owned = 0;
     for (size_t i = 0; i < g_ntreg_transient; i++) {
@@ -15542,7 +15548,9 @@ static void treg_drop_transient_all(int force) {   // caller holds g_rmu
         if (force || (r->transient_sub && r->transient_sub == g_sub_serial)) {
             if (!r->transient_sub) {
                 dropped_owned = 1;
-                if (r->t.serial && own_peek_ref(r->t.serial) == NULL) { r->evicted = 1; pool_seen_clear(tid); }
+                if (r->t.serial && !own_peek_ref(r->t.serial) && !(DM_GAME_RETIRED_BUFFER_ALIAS && treg_buffer_alias(&r->t))) {
+                    r->evicted = 1; pool_seen_clear(tid);
+                }
             }
             treg_drop_views(r); r->transient_sub = 0; r->in_transient = 0;
             continue;
@@ -16450,7 +16458,6 @@ static int treg_swizzle(const treg_t *r, MTLPixelFormat base_pf, int in_place, u
     }
     return need_sw;
 }
-static int alias_shared(const tex_t *t);
 // Latch rp->view_rgen safely after treg_pkg_stamp: if the span matches sp0 (captured before the lookup), rg0 is already pre-check;
 // if view_span was newly populated (first resolution or changed pool), capture a fresh generation and verify the texture is still clean before latching.
 static void treg_pkg_rgen_latch(treg_t *rp, const void *sp0, uint64_t rg0) {
@@ -16589,7 +16596,7 @@ static void *tex_by_id_ref(int tid) {
             }
             g_treg_transient[g_ntreg_transient++] = tid; rp->in_transient = 1;
         }
-        if (!own_peek_ref(rp->t.serial) && !(rp->t.d.target == NVN_TEXTURE_TARGET_BUFFER && alias_shared(&rp->t))) { rp->transient_sub = g_sub_serial; g_treg_sub_transient_any = 1; }
+        if (!own_peek_ref(rp->t.serial) && !treg_buffer_alias(&rp->t)) { rp->transient_sub = g_sub_serial; g_treg_sub_transient_any = 1; }
         else rp->transient_sub = 0;
     }
     rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl; rp->view_tt = (uint8_t)v.textureType; rp->view_nl = (uint8_t)v.mipmapLevelCount; rp->view_pf = (uint32_t)v.pixelFormat; rp->view_haz_key = 0; rp->view_haz_rgen = 0;

@@ -139,6 +139,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
   - frame time within noise, because the GPU was the limit.
 - **Found on:** [Yoshi and the Mysterious Book](../../dm/games/0400245021D2C000/README.md), through texture-buffer rows. From an empty save past the menus to the opening dialogue (M6, partial library, 120 s): to frame 5,100, 114,091 row binds of finalized textures made 40,308 rows views, and with the rows kept with the texture, 169,774 made 788; over the whole run, 804,505 binds made 108,882, against 1,095,030 making 9,619. Frame time 16.7 ms either way (the game's 60 fps).
 
+### Skinning writes lost after a texture ownership resync
+
+- **Symptom:** parts of a moving character disappear or float in a fixed pose. The skinning kernels run, but their bindless buffer images all resolve to the write sink.
+- **Cause:** [retired buffer textures](frame-rate.md#retired-buffer-textures-and-mtltexturetypetexturebuffer-pool-table-churn) can have a registered view owned by `g_alias` and no entry in `g_ghost`. On an ownership epoch change or serial note overflow, `treg_drop_transient_all` treated the missing serial alone as eviction. Both sampled and writable pool rebuilds then skipped the descriptor. A bindless write produces no sampled read mark to recover it.
+- **Fix:** with `retired_buffer_owner alias`, use the same live buffer alias test as `tex_by_id_ref` during full resync. Drop the cached view as usual and allow the pool to resolve it again. An alias actually removed by a storage takeover still fails the test. Other profiles keep the serial check.
+- **Check:** run `check_t_pool_notes` with `GAME=0400341027E14000` for the sampled and writable tables across `own_epoch()`, plus the overlapping 2D storage takeover.
+- **Found on:** [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md).
+
 ### Compatible views for a mismatched declared texture type
 
 - **Symptom:** daylight scenes washed out to white (every read of a texture returned one fixed value); `texture type mismatch` red lines, among them `declares slot … as Metal type 6, texture ID … is type 5` (a cube in a cube array slot).

@@ -46,6 +46,7 @@ static inline int dm_player_diagnostic_key(const char *key) {
         "DM_USER", "DM_VIEWPORT_CUSTOM", "DM_VIEWPORT_SCALE", "DM_VIEWPORT_X",
         "DM_VIEWPORT_Y", "DM_VRR", "DM_VSYNC_HZ", "DM_WINDOW",
         "DM_WINDOWLESS_ROLE", "DM_WINDOW_TOP", "DM_XUSB", "DM_YIELD_BACKOFF",
+        "DM_YIELD_PRI",
     };
     size_t lo = 0, hi = sizeof allowed / sizeof *allowed;
     while (lo < hi) {

@@ -2,6 +2,9 @@
 // yield, clock-wait and spin-wait settings after svc_thread_main_init, with a
 // thread-local test clock (no guest code or real sleeps).
 #include "../dm.h"
+#include <mach/mach.h>
+#include <mach/mach_traps.h>
+#include <mach/thread_switch.h>
 #include <assert.h>
 #include <errno.h>
 #include <time.h>
@@ -18,13 +21,16 @@ static int test_nanosleep(const struct timespec *ts, struct timespec *rem) {
     return 0;
 }
 static int test_sched_yield(void) { tick += 500; return 0; }
+static kern_return_t test_thread_switch(mach_port_name_t thread, int option, mach_msg_timeout_t ms) { (void)thread; (void)option; (void)ms; test_sched_yield(); return KERN_SUCCESS; }   // a guest yield (hle_thread.c yield_cpu)
 #define now_ns test_now_ns
 #define nanosleep test_nanosleep
 #define sched_yield test_sched_yield
+#define thread_switch test_thread_switch
 #include "../hle_thread.c"
 #undef now_ns
 #undef nanosleep
 #undef sched_yield
+#undef thread_switch
 
 enum { WORKERS = 8 };
 static pthread_mutex_t start_mu = PTHREAD_MUTEX_INITIALIZER;

@@ -12896,6 +12896,9 @@ static int sw_mode(const char *name, int dflt) {
     return m;
 }
 static inline int sw_on(int m) { return sw_on_at(m, atomic_load_explicit(&g_ab_phase, memory_order_relaxed)); }
+// For a switch of the host outside the graphics layer (hle_thread.c DM_YIELD_PRI): read once before the game's threads run, asked from any thread (the phase is atomic)
+int mtl_sw_mode(const char *name, int dflt) { return sw_mode(name, dflt); }
+int mtl_sw_on(int mode) { return sw_on(mode); }
 // Each phase is reported once its frames' GPU times have arrived (8 frames late) as an [ab] line: the switches on in it, GPU time and whole frame time (p50 / p90 / mean over the phase
 // without its first quarter, while the GPU clock and the frame step settle), and attachment traffic and render passes per frame (the bandwidth ledger)
 enum { AB_MAXF = 4096 };

@@ -113,10 +113,11 @@ def _pack_u4(expr, base, width):
     return f'uint4(uint({expr}), 0u, 0u, 0x3f800000u)'
 
 
-def _prims_for(vbytes, pbytes, nlocs):
+def _prims_for(vbytes, pbytes, nlocs, p_extra=0):
     """Largest P in (32, 16, 8, 4, 2, 1) fitting Metal's mesh output and threadgroup staging budgets."""
+    tg_per_v = 16 * nlocs + 1 + 4 * p_extra   # dm_s{l} + dm_cut + optional dm_slayer / dm_svp
     for p in (32, 16, 8, 4, 2, 1):
-        if 3 * p * vbytes + p * pbytes <= MESH_BYTES and 3 * p * (16 * nlocs + 1) <= TG_BUDGET:
+        if 3 * p * vbytes + p * pbytes <= MESH_BYTES and 3 * p * tg_per_v <= TG_BUDGET:
             return p
     raise ValueError(f'pvm: one triangle ({vbytes}B vert, {pbytes}B prim) exceeds Metal mesh limits')
 
@@ -189,7 +190,7 @@ def variant(vs_src, pv_locs) -> 'tuple[str, dict] | tuple[None, str]':
     v_bytes = sum(m['bytes'] for m in v_members)
     p_bytes = 4 + 4 * p_extra + 48 * len(locs)
     try:
-        P = _prims_for(v_bytes, p_bytes, len(locs))
+        P = _prims_for(v_bytes, p_bytes, len(locs), p_extra)
     except ValueError as e:
         return None, str(e)
 

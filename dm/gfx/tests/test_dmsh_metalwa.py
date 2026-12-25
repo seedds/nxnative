@@ -253,7 +253,7 @@ kernel void main0(device uint* o [[buffer(0)]])
         sh = dmsh_side.shared_body(ps)
         self.assertIn('main0_out dm_body_main0(float4 p, uint gl_SubgroupInvocationID)', sh)
         self.assertIsNotNone(dmsh_side.unit(sh + fu)[0])
-        cs = W.apply(QUEUE, {3, 9})[0]
+        cs = W.apply(QUEUE.replace('_11 < 4', '_11 < 2048'), {3, 9})[0]
         capped, sites = dmsh_rewrite.compute_loops(cs)
         self.assertEqual(len(sites), 1)
         self.assertIn('if ((ulong)simd_active_threads_mask()) break;   // KK_WORKAROUND_9', capped)

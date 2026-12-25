@@ -21,7 +21,7 @@ FILES = ['tools/dmsh_chain.py', 'tools/c1_guard.py', 'tools/dmsh_build.py', 'too
 # This target-specific lowering lives in the vendored translator. Include its
 # sources as well as the rebuilt translator's fingerprint; no old shader cache can bypass it.
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
-    'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitSurface.cs', 'Instructions/InstEmitTexture.cs', 'IntermediateRepresentation/TextureFlags.cs', 'IntermediateRepresentation/TextureOperation.cs',
+    'Instructions/InstEmitAluHelper.cs', 'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitSurface.cs', 'Instructions/InstEmitTexture.cs', 'IntermediateRepresentation/TextureFlags.cs', 'IntermediateRepresentation/TextureOperation.cs',
     'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs', 'Translation/ResourceManager.cs',
     'Translation/Transforms/GeometryToCompute.cs', 'Translation/ResourceReservations.cs', 'Translation/TranslatorContext.cs', 'Translation/Translator.cs', 'Translation/EmitterContext.cs', 'Translation/ShaderDefinitions.cs', 'CodeGen/Spirv/Instructions.cs',
     'StructuredIr/ShaderProperties.cs', 'StructuredIr/AstOperand.cs', 'StructuredIr/AstOptimizer.cs', 'StructuredIr/StructuredProgram.cs', 'StructuredIr/FirstStoreHoist.cs',
@@ -33,6 +33,7 @@ FILES += ['../tools/decomp.py']
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
     'IGpuAccessor.cs', 'Decoders/DecoderAmpere.cs', 'Instructions/InstEmitAmpere.cs',
     'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereMem.cs',
+    'Instructions/InstEmitAmpereTensor.cs', 'Instructions/InstEmitFloatArithmetic.cs',
     'IntermediateRepresentation/Instruction.cs', 'StructuredIr/InstructionInfo.cs',
     'StructuredIr/GotoElimination.cs', 'CodeGen/Spirv/CodeGenContext.cs', 'CodeGen/Spirv/Declarations.cs',
     'CodeGen/Spirv/RayQuery.cs', 'Translation/NativeFunctionState.cs',

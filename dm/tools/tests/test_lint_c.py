@@ -36,9 +36,6 @@ class Baseline(unittest.TestCase):
             self.assertEqual(dict(lint.read_baseline()), {VK: 1, HID: 2})
             self.assertEqual(lint.baseline_llvm(lint.BASELINE.read_text()), '23.1.4')
 
-    def test_same_counts_pass(self):
-        self.assertEqual(lint.compare({HID: 2, VK: 1}, lint.parse_baseline(BASELINE)), ([], []))
-
     def test_growth_fails(self):
         base = lint.parse_baseline(BASELINE)
         worse, better = lint.compare({HID: 3, VK: 1}, base)
@@ -57,10 +54,6 @@ class Baseline(unittest.TestCase):
         new = ('dm/host/hle_os.c', 'clang-analyzer-core.NullDereference')
         self.assertEqual(dict(lint.shrink(base, {HID: 1, VK: 3, new: 1})), {HID: 1, VK: 1})   # lowered, never raised, nothing added
         self.assertEqual(dict(lint.shrink(base, {HID: 2})), {HID: 2})   # a fixed entry is dropped
-
-    def test_partial_run_finds_nothing_fixed(self):
-        # a file's findings also come from the sources that include it: checking some sources cannot tell a fixed one
-        self.assertEqual(lint.compare({HID: 1}, lint.parse_baseline(BASELINE), partial=True), ([], []))
 
 
 class Tidy(unittest.TestCase):

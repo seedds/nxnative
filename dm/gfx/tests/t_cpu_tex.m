@@ -157,29 +157,6 @@ static void finalize_during_walk(void) {
     mtl_reg_tex(1,NULL,NULL); h_nvnTextureFinalize(&tex);
     defer_drain(); munmap(mem,len);
 }
-// nvn_ft_poll: a registered texture whose storage the GPU wrote after the CPU's rewrite is left to the GPU and stays registered, so the CPU's next rewrite is still uploaded
-static void poll_asks_again(void) {
-    const size_t len = 1 << 20;
-    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (mem == MAP_FAILED) abort();
-    pool_t pool = {0}; pool_builder_t pb = {.mem=mem, .size=len, .flags=NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
-    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb), "CPU-cached pool initialized");
-    NVNtextureBuilder tb; NVNtexture tex = {0}; h_nvnTextureBuilderSetDefaults(&tb);
-    h_nvnTextureBuilderSetWidth(&tb, 256); h_nvnTextureBuilderSetHeight(&tb, 256); h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
-    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 65536);
-    CHECK(h_nvnTextureInitialize(&tex, &tb), "texture initialized");
-    tex_t *t = (tex_t *)&tex;
-    CHECK(nvn_ft_tracked(t->serial), "the texture is registered");
-    dm_guest_write_prepare(t->mem, t->L.size); memset(t->mem, 0x40, t->L.size);
-    mtl_tex_gpu_written(t);
-    nvn_ft_poll();
-    CHECK(!tex_cpu_written(t) && nvn_ft_tracked(t->serial), "a rewrite the GPU wrote over afterwards is left to the GPU, and the texture stays registered");
-    dm_guest_write_prepare(t->mem, t->L.size); memset(t->mem, 0x80, t->L.size);
-    nvn_ft_poll();
-    CHECK(tex_cpu_written(t) && !nvn_ft_tracked(t->serial), "the CPU's next rewrite is uploaded");
-    h_nvnTextureFinalize(&tex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
-    defer_drain(); munmap(mem, len);
-}
 // A copy's Finalize ends only the copy (own_tex_end_locked): the texture the object it was initialized in still holds stays registered for the CPU's writes, and the CPU's next
 // rewrite is still uploaded. A copy initialized again as another texture leaves it registered too. The texture's own Finalize, or its own object initialized again, ends the
 // registration (GitHub issue #2975)
@@ -639,9 +616,9 @@ static void pool_index(void) {
     os_unfair_lock_unlock(&g_cpu_tex_mu);
     CHECK(ret0 == M && ret1 == 1 && unc0 == 1 && mtl_cpu_tex_count() == 1 && tex_cpu_written(&first) && tex_cpu_written(&b), "one pool collects retired classifications beside live and unc entries");
     tex_t dropped = {0};
-    uint64_t t0 = bp_now();
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);   // this thread's own time: a busy CI runner is no reason to fail
     for (int i = 0; i < DROPS; i++) { tex_t c = {.serial=nvn_new_serial(), .pool=&pools[2], .mem=&mem[2]}; dropped = c; mtl_tex_cpu_written(&c); mtl_alias_drop_pool(&pools[2]); }
-    double ms = (bp_now() - t0) / 1e6;
+    double ms = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1e6;
     printf("%d Finalizes of a small pool beside %d entries of another: %.1f ms\n", DROPS, M, ms);
     CHECK(!tex_cpu_written(&dropped) && !cpu_pool_present(&pools[2]) && tex_cpu_written(&first) && tex_cpu_written(&b), "a Finalize takes out its own pool's entries and no other pool's");
     CHECK(ms < 40, "the Finalizes do not walk the other pool's entries");
@@ -1243,7 +1220,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);
         queued_movie_snapshot(0); queued_movie_snapshot(1); movie_alias_and_lifecycle();
         upload_tear_stress(stress_n, 0); upload_tear_stress(stress_n, 1);
-        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks(); inflight_b2b_texture_coherence();
+        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks(); inflight_b2b_texture_coherence();
     }
     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

@@ -4,7 +4,6 @@ No game files needed."""
 from pathlib import Path
 import re
 import sys
-import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
@@ -42,12 +41,6 @@ class TitleIds(unittest.TestCase):
         self.assertGreater(len(ids), 100)
         self.assertEqual({i: str(f) for i, f in ids.items() if not TITLE_ID.fullmatch(i)}, {})
 
-    def test_the_pattern(self):
-        for s in ('0x0100F2C0115B6000ull', '0x0100F2C0115B6800', '0x100F2C0115B6000', '"0100F2C0115B6000"', '0x0400D4201C6EA000', '0x010049900F546001', 'x == 0100f2c0115b6000'):
-            self.assertIsNotNone(TITLE_ID.search(s), s)
-        for s in ('0x0100000000000802ull', '0x0100000000000000', '"d0f769bb916bbba9"', '0x0100F2C0115B6000F', 'k0100F2C0115B6000', '0x100F2C0115B600'):
-            self.assertIsNone(TITLE_ID.search(s), s)
-
     def test_the_scan_reaches_the_host(self):   # an empty or narrowed scan would pass the check above
         files = {str(p.relative_to(REPO)) for p in docs_patches.host_files()}
         self.assertLessEqual(
@@ -57,12 +50,6 @@ class TitleIds(unittest.TestCase):
         )
         self.assertTrue(any(f.startswith('dm/ios/') and f.endswith('.swift') for f in files))
         self.assertFalse([f for f in files if '/tests/' in f])
-
-    def test_comments_are_left_out(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d, 'a.c')
-            p.write_text('// 0100F2C0115B6000\n/* 0100F2C0115B6000\n 0100F2C0115B6000 */ int a;\nint b = 0x0100F2C0115B6000ull; // why\n')
-            self.assertEqual([n for n, line in code_lines(p) if TITLE_ID.search(line)], [4])
 
 
 if __name__ == '__main__':

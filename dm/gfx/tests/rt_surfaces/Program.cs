@@ -11,7 +11,7 @@ using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
-static class Program
+static class RtSurfacesFixture
 {
     static int checks;
     static void Check(bool condition, string message)
@@ -167,7 +167,7 @@ static class Program
             $"Non-RT formatted stores retain the existing format query and single-store path (queries={ordinary.FormatQueries}, stores={emission.GetOperations().Count(x => x.Inst == Instruction.ImageStore)}).");
     }
 
-    static int Main(string[] args)
+    internal static int Main(string[] args)
     {
         try { DispatchProof(); SlotProof(); TranslationProof(args.FirstOrDefault()); Console.WriteLine($"RT formatted surfaces: {checks} checks passed"); return 0; }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }

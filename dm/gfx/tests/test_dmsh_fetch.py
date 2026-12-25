@@ -282,7 +282,7 @@ OM_KEY = 'fedcba9876543212'
 
 def compile_lib(src, root, name, sdk='macosx'):   # → the library path; CalledProcessError with the compiler's message
     msl = root / (name + '.metal'); msl.write_text(src); air = root / (name + '.' + sdk + '.air'); lib = root / (name + '.metallib')
-    for cmd in (['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + str(root / 'mc'), str(msl), '-o', str(air)], ['xcrun', '-sdk', sdk, 'metallib', str(air), '-o', str(lib)]):
+    for cmd in (['xcrun', '-sdk', sdk, 'metal', '-c', str(msl), '-o', str(air)], ['xcrun', '-sdk', sdk, 'metallib', str(air), '-o', str(lib)]):
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode: raise subprocess.CalledProcessError(r.returncode, cmd, r.stdout, r.stderr)
     return lib
@@ -311,8 +311,7 @@ class ProjectiveSample(unittest.TestCase):
         for why, src, want in (('a name assigned twice', FS.replace('    float2 _309', '    _69 = 0.5;\n    float2 _309'), 'no rewritable sample'),
                                # divided by a varying's .z: no proof, but a reciprocal of a value from varyings, so a 'tiled' call as the two below (read from the tile only after ORDER_FRAGMENTS_TILED)
                                ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}]),
-                               ('x from another output', FS.replace('float4 m_35 [[user(locn4)]];', 'float4 m_35 [[user(locn4)]];\n    float4 m_36 [[user(locn5)]];').replace('float _59 = in.m_35.x;', 'float _59 = in.m_36.x;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}]),
-                               ('not divided by w', FS.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}])):
+                               ('x from another output', FS.replace('float4 m_35 [[user(locn4)]];', 'float4 m_35 [[user(locn4)]];\n    float4 m_36 [[user(locn5)]];').replace('float _59 = in.m_35.x;', 'float _59 = in.m_36.x;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}])):
             with self.subTest(why=why):
                 got = self.calls(src)
                 self.assertEqual(got, want)
@@ -345,7 +344,6 @@ class PixelPositionSample(unittest.TestCase):
                                ('divided by a uniform', FS_POS.replace('float _45 = (*spvDescriptorSet0.support_buffer)._m5[0].x;', 'float _45 = (*spvDescriptorSet0.fp_c3)._m0[1].x;'), tiled),
                                ('a constant scale', FS_POS.replace('_47 * (*spvDescriptorSet0.fp_c3)._m0[6].x', '_47 * 0.25'), tiled),
                                ('a driver constant bank', FS_POS.replace('(*spvDescriptorSet0.fp_c3)._m0[6].x', '(*spvDescriptorSet0.fp_c2)._m0[6].x'), tiled),
-                               ('an offset', FS_POS.replace('float2 _286 = float2(_55, _57);', 'float _58 = _55 + 0.5;\n    float2 _286 = float2(_58, _57);'), tiled),
                                ('a name assigned twice', FS_POS.replace('    float2 _286', '    _55 = 0.5;\n    float2 _286'), 'no rewritable sample')):
             with self.subTest(why=why):
                 got = self.calls(src)

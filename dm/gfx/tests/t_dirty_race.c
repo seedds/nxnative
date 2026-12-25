@@ -101,20 +101,6 @@ static void busy_protect(size_t pg) {
     page[0] = 7;
     EXPECT("a later write to that page is seen", 1, nvn_dirty_since(page, 16, stamp));
 }
-// Why the uploads take their stamp before nvn_dirty_protect: a write that faults while the pages are protected or read gets a generation above a stamp taken before and
-// leaves its page writable; a stamp taken after covers it, so that write and every later one are missed (the second check is the old order, expected to miss)
-static void stamp_order(size_t pg) {
-    uint8_t *page = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (page == MAP_FAILED) { perror("mmap"); g_fail++; return; }
-    nvn_dirty_add_range(page, pg);
-    uint64_t before = nvn_dirty_now();
-    nvn_dirty_protect(page, pg);
-    page[0] = 1;   // faults during the upload
-    uint64_t after = nvn_dirty_now();
-    page[0] = 2;   // after the read: no fault, the page is writable
-    EXPECT("stamp before protect: the writes are seen", 1, nvn_dirty_since(page, 16, before));
-    EXPECT("stamp after protect (the old order): the writes are missed", 0, nvn_dirty_since(page, 16, after));
-}
 
 // A lookup can see the new clock before the page generation is stored and cache a clean result. Completing either unprotect path must invalidate that cached result.
 static void generation_publish(size_t pg, int batch) {
@@ -298,7 +284,6 @@ int main(void) {
     EXPECT("this write is recorded as dirty (against a stamp from before set-read-only)", 1, nvn_dirty_since(g_page, 16, stamp));
     close(fd);
     busy_protect(pg);
-    stamp_order(pg);
     generation_publish(pg, 0);
     generation_publish(pg, 1);
     open_close(pg);

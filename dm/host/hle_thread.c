@@ -1599,15 +1599,9 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
 #else
 #define CV_TEST_HOOK()
 #endif
-#ifndef DM_TEST_CV_OLD_ORDER
         st32(key, 1);
         t->wkey = key; t->waddr = addr; t->wtag = (uint32_t)regs[2];
         lock_handoff(addr); CV_TEST_HOOK();
-#else   // Negative control for the unit test t_condvar only: restores the pre-fix order "release the lock first, set the key after"
-        lock_handoff(addr); CV_TEST_HOOK();
-        st32(key, 1);
-        t->wkey = key; t->waddr = addr; t->wtag = (uint32_t)regs[2];
-#endif
         int64_t r = block(t, 2, poll_wait_begin(t, (int64_t)regs[3]));   // Timeout: the lock is not re-acquired (user mode takes it itself)
         g_unlock();
         uint64_t wsig = !regs[3] && r == R_TIMEOUT ? fnv_mix(fnv_mix(fnv_mix(0x1c, addr), key), regs[30]) : 0;

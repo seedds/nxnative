@@ -14,7 +14,7 @@ using Ryujinx.Graphics.Shader.Translation.Optimizations;
 using Ryujinx.Graphics.Shader.Translation.Transforms;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
-static class Program
+static class NativeFunctionsFixture
 {
     sealed class Accessor : IGpuAccessor
     {
@@ -168,7 +168,7 @@ static class Program
         Console.WriteLine("Native resource inputs: module AS slots and 6 unsupported forms checked");
     }
 
-    static int Main(string[] args)
+    internal static int Main(string[] args)
     {
         try
         {

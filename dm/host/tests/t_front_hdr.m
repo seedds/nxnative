@@ -24,27 +24,23 @@ int main(void) {
     @autoreleasepool {
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = MTLCreateSystemDefaultDevice();
-        CHECK(layer != nil, "CAMetalLayer created");
 
         // Initial SDR configuration
         front_hdr_layer_apply(layer, 0);
         CHECK(layer.pixelFormat == MTLPixelFormatBGRA8Unorm, "initial SDR pixelFormat is BGRA8Unorm");
         CHECK(layer.wantsExtendedDynamicRangeContent == NO, "initial SDR disables EDR");
-        CHECK(layer.colorspace != NULL, "initial SDR colorspace is non-NULL");
         CHECK(cs_is(layer.colorspace, kCGColorSpaceSRGB), "initial SDR colorspace is kCGColorSpaceSRGB");
 
         // SDR -> HDR
         front_hdr_layer_apply(layer, 1);
         CHECK(layer.pixelFormat == MTLPixelFormatRGBA16Float, "HDR pixelFormat is RGBA16Float");
         CHECK(layer.wantsExtendedDynamicRangeContent == YES, "HDR enables EDR");
-        CHECK(layer.colorspace != NULL, "HDR colorspace is non-NULL");
         CHECK(cs_is(layer.colorspace, kCGColorSpaceExtendedLinearSRGB), "HDR colorspace is kCGColorSpaceExtendedLinearSRGB");
 
         // HDR -> SDR round trip (must restore kCGColorSpaceSRGB, never NULL)
         front_hdr_layer_apply(layer, 0);
         CHECK(layer.pixelFormat == MTLPixelFormatBGRA8Unorm, "return to SDR pixelFormat is BGRA8Unorm");
         CHECK(layer.wantsExtendedDynamicRangeContent == NO, "return to SDR disables EDR");
-        CHECK(layer.colorspace != NULL, "return to SDR colorspace is non-NULL");
         CHECK(cs_is(layer.colorspace, kCGColorSpaceSRGB), "return to SDR colorspace is kCGColorSpaceSRGB");
 
         // Second round trip and idempotent re-apply

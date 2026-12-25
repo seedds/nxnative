@@ -24,7 +24,9 @@ env:
   # dm/tools/tests/test_ci_toolchain.py keeps this version, the image and README's in step
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
   GAME: 010015100B514000   # Super Mario Bros. Wonder: the profile the host and gfx tests are built for (any profile does; the tests are about code, not the game)
-  CCACHE_MAXSIZE: 2G
+  # A full build needs about 0.5 GB. At 2 GB the rest was old objects, and as every run saves two of these, GitHub's 10 GB per repository held the caches of the last two or three
+  # runs only: a pull request often found none
+  CCACHE_MAXSIZE: 700M
   CCACHE_COMPILERCHECK: content
 
 defaults:
@@ -210,15 +212,18 @@ jobs:
         run: |
           mkdir -p logs
           cd dm/gfx/tests
-          make GAME="$GAME" -j3 CCACHE=ccache t_perf_order
+          make GAME="$GAME" -j3 CCACHE=ccache OPT=-O0 t_perf_order
           ./t_perf_order --cpu 2>&1 | tee ../../../logs/t_perf_order.log
           make check_t_gpuarchiver 2>&1 | tee ../../../logs/t_gpuarchiver.log
-          make GAME="$GAME" -j3 CCACHE=ccache perf-order-tsan 2>&1 | tee ../../../logs/t_perf_order-tsan.log
+          make GAME="$GAME" -j3 CCACHE=ccache OPT=-O0 perf-order-tsan 2>&1 | tee ../../../logs/t_perf_order-tsan.log
           make GAME="$GAME" -j3 CCACHE=ccache tsan-dirty-init tsan-dirty-reuse 2>&1 | tee ../../../logs/t_dirty-tsan.log
           make GAME="$GAME" -j3 CCACHE=ccache present-history-tsan 2>&1 | tee ../../../logs/t_present_history-tsan.log
           # Each name is a test target in dm/gfx/tests/Makefile that runs without a GPU, listed by hand: a test removed there is removed here too
           tests="t_gfx_suspend t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0"
-          make GAME="$GAME" -j3 CCACHE=ccache $tests 2>&1 | tee ../../../logs/gfx-build.log
+          # The tests that include the renderer are built at -O0: compiling it was most of this step. The rest, races and timing among them, keep -O1
+          big=$(for t in $tests; do grep -qsE '^#include "\.\./(nvn/nvn_mtl|vk/hle_vk|gl/hle_gl)\.m"' "$t.m" "$t.c" && echo "$t"; done || true)
+          make GAME="$GAME" -j3 CCACHE=ccache OPT=-O0 $big 2>&1 | tee ../../../logs/gfx-build.log
+          make GAME="$GAME" -j3 CCACHE=ccache $(comm -23 <(printf '%s\n' $tests | sort) <(printf '%s\n' $big | sort)) 2>&1 | tee -a ../../../logs/gfx-build.log
           python3 - $tests <<'PY'
           import concurrent.futures as cf, pathlib, subprocess, sys, time
           tests = sys.argv[1:]
@@ -418,7 +423,7 @@ jobs:
           cache: pip
           cache-dependency-path: .github/workflows/tests.yml
       - name: Install the Python packages the tools import
-        run: python -m pip install lz4 "capstone>=5,<6" fonttools
+        run: python -m pip install lz4 "capstone>=5,<6" fonttools unicorn   # unicorn runs the rewriter's ARM64 stubs: without it 27 tests skip themselves
       - name: Run portable Python test files
         env:
           DM_GAME: ${{ env.GAME }}
@@ -450,7 +455,7 @@ jobs:
           cache: pip
           cache-dependency-path: .github/workflows/tests.yml   # no requirements file: the packages are listed in the step below
       - name: Install the Python packages the tools import
-        run: python -m pip install lz4 "capstone>=5,<6" fonttools   # backports.zstd is for Python before 3.14 only
+        run: python -m pip install lz4 "capstone>=5,<6" fonttools unicorn   # backports.zstd is for Python before 3.14 only
       # The shader translator's tests (test_image_atomic_bounds, test_dmsh_geometry) run the committed translator on synthetic Maxwell shaders, then spirv-val and the committed spirv-cross:
       # one translation chain serves every game, so these are what checks a translator change on games its author does not own (GitHub issue #272). Compiling their MSL with
       # Metal (DMSH_TEST_METAL=1) and running it on the GPU (DMSH_TEST_GPU=1) stay local.
@@ -461,6 +466,8 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
         run: brew install spirv-tools glslang
+      - name: Build the C# translator fixtures (five test files share the program; without this step the first of them builds it while the others wait)
+        run: python dm/gfx/tests/translator_fixtures.py
       - name: Run macOS and native-tool test files
         env:
           DM_GAME: ${{ env.GAME }}   # test_tbdr_budget runs a tool that needs a profile
@@ -536,12 +543,12 @@ jobs:
         run: |
           mkdir -p logs
           cd dm/gfx/tests
-          # Skip targets already compiled and run by host-tests/sanitizers; compile without -g since these binaries are not run or debugged.
+          # Skip targets already compiled and run by host-tests/sanitizers; compile at -O0 and without -g since these binaries are not run or debugged.
           covered="t_gfx_suspend t_capture t_dirty_slots t_dirty_race t_dirty_retire_race t_dirty_init t_dirty_reuse t_tex_layout t_pace t_fstep t_link_drain t_link_latch t_gpu_keep t_link_ticks t_present_history t_cpu_tex t_pkg_share t_hmap t_pso_skey t_refl t_present_rescue t_gpuprof t_gpu_timing t_sparse_layout t_timestamp t_counter_clock t_ub t_pso_pending t_vk_desc t_rec_draws t_ubc_wait t_thread_rt t_rt_comp t_rt_stall t_pend_index t_bind_stages t_prog_bind_identity t_missing_keys t_yaz0 t_perf_order t_perf_order_tsan t_thermal t_thermal_tsan t_gpuarchiver t_gl_imports t_dirty_init_tsan t_dirty_reuse_tsan t_present_history_tsan t_registration_asan t_registration_asan_host t_yaz0_asan"
           all_tests=$(sed -n 's/^\(t_[a-z0-9_]*\):.*/\1/p' Makefile | LC_ALL=C sort -u)
           rem_tests=$(LC_ALL=C comm -23 <(printf '%s\n' $all_tests | LC_ALL=C sort -u) <(printf '%s\n' $covered | LC_ALL=C sort -u))
           echo "$rem_tests" | tr '\n' ' '; echo
-          make GAME="$GAME" -j3 CCACHE=ccache DEBUG= $rem_tests 2>&1 | tee ../../../logs/gfx-tests-build.log
+          make GAME="$GAME" -j3 CCACHE=ccache DEBUG= OPT=-O0 $rem_tests 2>&1 | tee ../../../logs/gfx-tests-build.log
       - name: ccache stats
         if: always()
         run: ccache -s || true

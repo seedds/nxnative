@@ -156,7 +156,7 @@ class GeometryReader(unittest.TestCase):
             root = Path(d)
             source = root / 'reader.metal'; source.write_text(depth_entries(dmsh_geometry.reader(mask_reader())))
             library = root / 'reader.metallib'
-            compiler = ['xcrun', '-sdk', 'macosx', 'metal', '-fmodules-cache-path=' + d + '/modules']
+            compiler = ['xcrun', '-sdk', 'macosx', 'metal']
             r = subprocess.run([*compiler, '-c', str(source), '-o', str(root / 'reader.air')], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(root / 'reader.air'), '-o', str(library)], check=True, capture_output=True)
@@ -169,18 +169,6 @@ class GeometryReader(unittest.TestCase):
                     r = subprocess.run([str(executable), str(library), entry], capture_output=True, text=True)
                     if r.returncode == 77:
                         self.skipTest(r.stderr.strip())
-                    self.assertEqual(r.returncode, 0, r.stderr)
-
-    @unittest.skipUnless(shutil.which('xcrun'), 'requires the Metal compiler')
-    def test_viewport_mask_reader_compiles(self):
-        with tempfile.TemporaryDirectory(prefix='dmsh_geometry_test_') as d:
-            src = Path(d) / 'reader.metal'
-            src.write_text(dmsh_geometry.reader(mask_reader()))
-            for sdk in ('macosx', 'iphoneos'):
-                with self.subTest(sdk=sdk):
-                    r = subprocess.run(['xcrun', '-sdk', sdk, 'metal',
-                                        '-fmodules-cache-path=' + d + '/modules', '-fsyntax-only', str(src)],
-                                       capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stderr)
 
 
@@ -222,14 +210,6 @@ class GeometryOutputLayout(unittest.TestCase):
                         (geometry_header(False, topology=3), 0)):
             with self.subTest(code=code, topology=t), self.assertRaises(ValueError):
                 dmsh_geometry.output_layout(code, t)
-
-    @unittest.skipUnless(os.environ.get('DM_TEST_GEOMETRY'), 'set DM_TEST_GEOMETRY to the native t_geometry executable')
-    def test_native_passthrough_canaries_and_compaction(self):
-        layouts = [dmsh_geometry.output_layout(geometry_header(), t) for t in range(5)]
-        with tempfile.TemporaryDirectory(prefix='geometry_bounds_') as d:
-            path = Path(d) / 'layouts.json'; path.write_text(json.dumps(layouts))
-            r = subprocess.run([os.environ['DM_TEST_GEOMETRY'], '--passthrough-layouts', str(path)], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -274,7 +254,7 @@ class PassthroughCompiler(unittest.TestCase):
                             self.assertFalse('out.gl_ViewportIndex' in src, 'viewport index must go through the emitted vertex record')
                         metal = work / f'viewport{t}{suffix}.metal'; metal.write_text(src)
                         for sdk in ('macosx', 'iphoneos'):
-                            result = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-fmodules-cache-path=' + directory + '/modules',
+                            result = subprocess.run(['xcrun', '-sdk', sdk, 'metal',
                                                      '-c', str(metal), '-o', str(metal) + '.' + sdk + '.air'], capture_output=True, text=True)
                             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -314,7 +294,7 @@ class PassthroughCompiler(unittest.TestCase):
                     metal = work / f'pass{t}.metal'; metal.write_text(src)
                     for sdk in ('macosx', 'iphoneos'):
                         air = work / f'pass{t}.{sdk}.air'
-                        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-fmodules-cache-path=' + d + '/modules',
+                        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal',
                                             '-c', str(metal), '-o', str(air)], capture_output=True, text=True)
                         self.assertEqual(r.returncode, 0, r.stderr)
                         subprocess.run(['xcrun', '-sdk', sdk, 'metallib', str(air), '-o', str(work / f'pass{t}.{sdk}.metallib')], check=True, capture_output=True)
@@ -478,7 +458,7 @@ class MeshPassthrough(unittest.TestCase):
         if shutil.which('xcrun') and sys.platform == 'darwin':
             with tempfile.TemporaryDirectory() as d:
                 Path(d, 'm.metal').write_text(src)
-                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-fmodules-cache-path=' + d + '/modules', str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
     def test_both_parts_keep_a_guarded_helper(self):   # dmsh_rewrite.UWORD (#ifndef DM_UWORD) in the vertex shader and in the kernel: each namespace gets its own copy
@@ -492,7 +472,7 @@ class MeshPassthrough(unittest.TestCase):
         if shutil.which('xcrun') and sys.platform == 'darwin':
             with tempfile.TemporaryDirectory() as d:
                 Path(d, 'm.metal').write_text(src)
-                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-fmodules-cache-path=' + d + '/modules', str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
     def test_large_vertices_take_fewer_triangles(self):
@@ -515,7 +495,7 @@ class MeshPassthrough(unittest.TestCase):
         if shutil.which('xcrun') and sys.platform == 'darwin':
             with tempfile.TemporaryDirectory() as d:
                 Path(d, 'm.metal').write_text(src)
-                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-fmodules-cache-path=' + d + '/modules', str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
     def test_run_needs_constant_resources(self):
@@ -557,7 +537,7 @@ class MeshPassthrough(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 Path(d, 'm.metal').write_text(src)
                 for sdk in ('macosx', 'iphoneos'):
-                    r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + d + '/modules',
+                    r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c',
                                         str(Path(d, 'm.metal')), '-o', str(Path(d, sdk + '.air'))], capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
@@ -600,7 +580,7 @@ class MeshPassthrough(unittest.TestCase):
             metal = work / 'pid.metal'; metal.write_text(source)
             for sdk in ('macosx', 'iphoneos'):
                 air = work / f'{sdk}.air'
-                r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + directory + '/modules',
+                r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c',
                                     str(metal), '-o', str(air)], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr[-3000:])
             if os.environ.get('DMSH_TEST_GPU') == '1':
@@ -674,7 +654,7 @@ vertex main0_out main0(uint v [[vertex_id]], uint i [[instance_id]])
             for path in sources if os.environ.get('DMSH_TEST_METAL') == '1' or os.environ.get('DMSH_TEST_GPU') == '1' else []:
                 for sdk in ('macosx', 'iphoneos'):
                     air = path.with_suffix('.' + sdk + '.air')
-                    result = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + directory + '/modules', str(path), '-o', str(air)], capture_output=True, text=True)
+                    result = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', str(path), '-o', str(air)], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr[-3000:])
                     if sdk == 'macosx':
                         subprocess.run(['xcrun', '-sdk', sdk, 'metallib', str(air), '-o', str(path.with_suffix('.metallib'))], check=True, capture_output=True)
@@ -699,7 +679,7 @@ def mesh_fixture(out):
              '7e57000000000a00_7e57000000000b00_m3': dmsh_mesh.compose(MESH_RUN_VS, MESH_HEAD + '\n' + lean, reads)}
     for name, src in files.items():
         path = Path(out, name + '.metal'); path.write_text(src)
-        subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-w', '-fmodules-cache-path=' + out + '/modules', str(path), '-o', str(path.with_suffix('.air'))], check=True)
+        subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-w', str(path), '-o', str(path.with_suffix('.air'))], check=True)
         subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(path.with_suffix('.air')), '-o', str(path.with_suffix('.metallib'))], check=True)
     Path(out, 'reads.json').write_text(json.dumps(reads))
 

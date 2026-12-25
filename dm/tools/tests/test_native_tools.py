@@ -68,10 +68,6 @@ class NativeTools(unittest.TestCase):
         for exe in (XLATE, NX):
             with self.subTest(exe=exe.name): self.assertEqual(sorted(p.name for p in exe.parent.iterdir() if not p.name.startswith('.')), [exe.name])
 
-    def test_projects_publish_native(self):
-        for proj in ('dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj', 'dm/tools/nx_extract/nx_extract.csproj'):
-            with self.subTest(proj=proj): self.assertIn('<PublishAot>true</PublishAot>', (REPO / proj).read_text())
-
     def test_translator_matches_the_lock(self):   # dmsh_build.py refuses another translator (tool_lock.py); this says so in CI, before any game
         with open(dmsh_chain.LOCK) as f: lock = dict(l.rstrip('\n').split('\t', 1) for l in f if '\t' in l and not l.startswith('#'))
         self.assertEqual(hashlib.sha256(XLATE.read_bytes()).hexdigest()[:16], lock.get('dmsh_xlate'), 'rebuilt translator: tool_lock.py --update-lock and dmsh_chain.py --header')

@@ -196,7 +196,7 @@ kernel void main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]], device uint
         with tempfile.TemporaryDirectory(prefix='dm-pool-atomic-') as temporary:
             src = Path(temporary) / 'atomic.metal'; src.write_text(out)
             r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.2',
-                                f'-fmodules-cache-path={temporary}', '-c', str(src), '-o', str(src.with_suffix('.air'))],
+                                '-c', str(src), '-o', str(src.with_suffix('.air'))],
                                capture_output=True, text=True)
             if 'unable to find utility' in r.stderr: return
             self.assertEqual(r.returncode, 0, r.stderr)

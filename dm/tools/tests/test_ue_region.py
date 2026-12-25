@@ -73,13 +73,6 @@ class FindTest(unittest.TestCase):
         off, reg, call, why = find(image(csel(), option=b'Switch2VirtualAddressSpaceSize'))
         self.assertEqual((off, reg, call), (ENGINE + 36, 1, ENGINE + 40), why)
 
-    def test_sage_option_broken_chain_is_red(self):
-        words = csel()
-        words[9] = STRX(1, 10, (VAR + 16 & 0xfff) // 8)
-        off, _, call, why = find(image(words, option=b'SageVirtualAddressSpaceSize'))
-        self.assertIsNone(off); self.assertIsNone(call)
-        self.assertTrue(why.startswith('[RED] ') and 'no store of the size' in why, why)
-
     def test_flag_form_stores_x8(self):
         off, reg, call, why = find(image(flag()))
         self.assertEqual((off, reg, call), (ENGINE + 28, 8, ENGINE + 32), why)

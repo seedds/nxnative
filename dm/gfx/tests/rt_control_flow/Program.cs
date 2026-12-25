@@ -10,7 +10,7 @@ using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
-static class Program
+static class ControlFlowFixture
 {
     sealed class Accessor(byte[] code) : IGpuAccessor
     {
@@ -114,7 +114,7 @@ static class Program
         }
     }
 
-    static int Main()
+    internal static int Main()
     {
         try
         {

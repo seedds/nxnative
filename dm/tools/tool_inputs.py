@@ -1,5 +1,14 @@
 """Repository Python files used to fingerprint a build tool and its imports."""
 import ast
+import functools
+
+
+@functools.lru_cache(maxsize=None)
+def _imported(p, mtime_ns, size):   # the top-level names of the modules a file imports, read again only when the file changed
+    out = []
+    for n in ast.walk(ast.parse(p.read_bytes())):
+        out += [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module] if isinstance(n, ast.ImportFrom) and n.module else []
+    return tuple(m.split('.')[0] for m in out)
 
 
 def python_tool_files(repo, entry, roots):   # transitive repository imports, including imports inside reader functions; unrelated tools are not inputs
@@ -8,9 +17,8 @@ def python_tool_files(repo, entry, roots):   # transitive repository imports, in
         p = todo.pop()
         if p in seen or not p.is_file(): continue
         seen.add(p)
-        for n in ast.walk(ast.parse(p.read_bytes())):
-            mods = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module] if isinstance(n, ast.ImportFrom) and n.module else []
-            todo += [d / f'{m.split(".")[0]}.py' for m in mods for d in dirs]
+        st = p.stat()
+        todo += [d / f'{m}.py' for m in _imported(p, st.st_mtime_ns, st.st_size) for d in dirs]
     return sorted(seen)
 
 

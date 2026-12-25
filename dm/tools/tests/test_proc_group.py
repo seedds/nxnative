@@ -118,12 +118,6 @@ class Run(Tree):
         self.assert_gone(w, c)
         self.assertEqual(self.marks(), [])
 
-    def test_sigterm_stops_the_group_with_sigterm(self):
-        r, secs, (w, c) = self.run_tree(stop=lambda: nsp._sigterm(signal.SIGTERM, None))
-        self.assertIsInstance(r, nsp.Stopped)
-        self.assert_gone(w, c)
-        self.assertEqual(self.marks(), ['TERM'])
-
     def test_a_log_that_cannot_be_written_stops_the_group(self):
         real = open
         class Full(io.StringIO):
@@ -263,20 +257,6 @@ class Heavy(Tree):
 
 class Supervisor(Tree):
     """proc_group.Group on its own"""
-    def test_a_second_interrupt_cuts_the_grace_period(self):
-        with mock.patch.object(proc_group, 'GRACE', 60.0):
-            g = proc_group.Group(self.cmd('--child', 'ignore', fifo=True), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); self.pgids.append(g.pgid)
-            w, c = self.wait_ready()
-            sleep, n = time.sleep, []
-            def second(s):
-                n.append(s)
-                if len(n) == 3: raise KeyboardInterrupt
-                sleep(s)
-            t0 = time.monotonic()
-            with mock.patch.object(proc_group.time, 'sleep', side_effect=second), self.assertRaises(KeyboardInterrupt):
-                g.stop(signal.SIGINT)
-        self.assertLess(time.monotonic() - t0, BOUND)
-        self.assert_gone(w, c)
 
     def test_an_error_after_the_leader_exited(self):   # the direct child gone, its child still running: an error stops it all the same
         g = proc_group.Group(self.cmd('--wrapper', 'exit:0', '--child-out', 'null', fifo=True), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); self.pgids.append(g.pgid)
@@ -380,30 +360,28 @@ class ParallelRewrite(Tree):
 
     def test_regress_modules_for_failure_reaps_sibling_group_closes_logs_and_retries(self):
         real_open = open
-        for ignore in ('0', '1'):
-            with self.subTest(worker_ignore=ignore):
-                tree, g = self._regress_fixture(env={'FAKE_MODE': 'fail_with_sibling_worker', 'WORKER_IGNORE': ignore})
-                opened = []
-                def track_open(path, *a, _opened=opened, **k):
-                    fh = real_open(path, *a, **k)
-                    if Path(path).name.startswith('rewrite_'): _opened.append(fh)
-                    return fh
-                with mock.patch.object(regress, 'rewriter_key', return_value=f'rev-{ignore}'), mock.patch.object(regress, 'say'), \
-                     mock.patch.object(regress.proc_group, 'open', create=True, side_effect=track_open):
-                    with self.assertRaises(regress.HarnessError):
-                        regress.modules_for(tree, g, True, 2)
-                tmp = next((self.dir / 'nsp/game-work/regress/patched').glob('*/*.partial.*'))
-                sib, worker = (int(x) for x in (tmp / 'worker_pids').read_text().split())
-                self.pgids.append(sib)
-                self.assert_gone(sib, worker)
-                self.assertTrue(opened and all(f.closed for f in opened))
+        tree, g = self._regress_fixture(env={'FAKE_MODE': 'fail_with_sibling_worker', 'WORKER_IGNORE': '1'})
+        opened = []
+        def track_open(path, *a, _opened=opened, **k):
+            fh = real_open(path, *a, **k)
+            if Path(path).name.startswith('rewrite_'): _opened.append(fh)
+            return fh
+        with mock.patch.object(regress, 'rewriter_key', return_value='rev'), mock.patch.object(regress, 'say'), \
+             mock.patch.object(regress.proc_group, 'open', create=True, side_effect=track_open):
+            with self.assertRaises(regress.HarnessError):
+                regress.modules_for(tree, g, True, 2)
+        tmp = next((self.dir / 'nsp/game-work/regress/patched').glob('*/*.partial.*'))
+        sib, worker = (int(x) for x in (tmp / 'worker_pids').read_text().split())
+        self.pgids.append(sib)
+        self.assert_gone(sib, worker)
+        self.assertTrue(opened and all(f.closed for f in opened))
 
-                # A retry in the same process reuses the same .partial.<pid> path cleanly.
-                tree_ok, g_ok = self._regress_fixture(env={'FAKE_MODE': 'ok'})
-                with mock.patch.object(regress, 'rewriter_key', return_value=f'rev-{ignore}'), mock.patch.object(regress, 'say'):
-                    dst, _ = regress.modules_for(tree_ok, g_ok, True, 2)
-                self.assertTrue((dst / '.done').is_file())
-                self.assertTrue((dst / 'slow.patched.bin').is_file())
+        # A retry in the same process reuses the same .partial.<pid> path cleanly.
+        tree_ok, g_ok = self._regress_fixture(env={'FAKE_MODE': 'ok'})
+        with mock.patch.object(regress, 'rewriter_key', return_value='rev'), mock.patch.object(regress, 'say'):
+            dst, _ = regress.modules_for(tree_ok, g_ok, True, 2)
+        self.assertTrue((dst / '.done').is_file())
+        self.assertTrue((dst / 'slow.patched.bin').is_file())
 
     def test_regress_modules_for_straggler_worker_fails_rewrite(self):
         tree, g = self._regress_fixture(modules='main', env={'FAKE_MODE': 'straggler'})

@@ -107,6 +107,9 @@ def swift_sources():   # the settings window, with shared settings and services
     return [HERE / 'Launcher.swift', *(ios / name for name in ('LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift'))]
 
 
+SWIFT_MODULES = None   # the folder swiftc keeps the system frameworks' compiled modules in; None: one in the pack's own temporary folder. The tests share one: filling it is slow
+
+
 def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the host's cloud-save / session-event code and LAN discovery, linked by swiftc with the settings window (no Swift main: -parse-as-library)
     units = [src for src in launcher_sources() if src.suffix in ('.c', '.m')]
     with tempfile.TemporaryDirectory(dir=out.parents[3], prefix='.nxnative-') as t:
@@ -114,7 +117,7 @@ def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the h
         for obj, src in zip(objs, units):
             extra = ['-fobjc-arc'] if src.suffix == '.m' else []
             run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', *extra, '-I', HERE.parent / 'host', '-c', '-o', obj, src])
-        run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '5', '-parse-as-library', '-module-cache-path', Path(t) / 'module-cache',
+        run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '5', '-parse-as-library', '-module-cache-path', SWIFT_MODULES or Path(t) / 'module-cache',
              '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network'])
 
 

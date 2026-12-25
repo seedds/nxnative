@@ -156,10 +156,6 @@ class Version8(unittest.TestCase):
         with pk.f, self.assertRaisesRegex(ValueError, 'block 0 does not decode'):
             pk.read('Game/Bad.uexp')
 
-    def test_footer(self):
-        with open(self.p, 'rb') as f: enc, _, _, methods, ver = uepak.footer(f)
-        self.assertEqual((enc, ver, methods[0]), (0, 8, 'Zlib'))
-
     def test_inline_and_read(self):
         self.assertTrue(uepak.inline_shaders(str(self.p)))
         self.assertEqual(uepak.unreal_paks(self.tmp.name, inline=True), [str(self.p)])

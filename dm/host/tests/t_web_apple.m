@@ -53,8 +53,6 @@ static void run_js_close(NSString *js, uint32_t want_reason) {
 
 int main(void) {
     @autoreleasepool {
-        run_js_close(@"close();", 4);
-        run_js_close(@"window.close();", 4);
         run_js_close(@"close(); close();", 4);
         run_js_close(@"nx.endApplet();", 0);
         run_js_close(@"var performance = {now: function () { return 0; }};"

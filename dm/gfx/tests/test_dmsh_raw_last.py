@@ -176,19 +176,18 @@ class RawLast(Translated):
                   f'kernel void k(const device {m.group(2)}& map [[buffer(0)]], const device uint2* addr [[buffer(1)]], device int* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n'
                   f'{{\n{HDR_LOAD_MSL}    for (int s = 0; s < 26; s++)\n    {{\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
                   f'        out[id * 26 + s] = {m.group(1)}(lo, hi, {HDR_ARGS_MSL}, map);\n    }}\n}}\n')
-        rewritten = raw_noinline(kernel)
-        self.assertIn('static inline __attribute__((always_inline))\nint dmsh_raw_find(', rewritten)
-        for form, src in (('inline', kernel), ('rewritten', rewritten)):
-            with tempfile.TemporaryDirectory() as w:
-                w = Path(w)
-                (w / 'k.metal').write_text(src)
-                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-                subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
-                (w / 'r.m').write_text(RUNNER)
-                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
-                out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
-                self.assertIn('bad 0 of 1664', out.stdout, form + ': ' + out.stdout + out.stderr)
+        src = raw_noinline(kernel)
+        self.assertIn('static inline __attribute__((always_inline))\nint dmsh_raw_find(', src)
+        with tempfile.TemporaryDirectory() as w:
+            w = Path(w)
+            (w / 'k.metal').write_text(src)
+            r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
+            (w / 'r.m').write_text(RUNNER)
+            subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
+            self.assertIn('bad 0 of 1664', out.stdout, out.stdout + out.stderr)
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_wide_va_radix_fallback_on_gpu(self):
@@ -232,18 +231,18 @@ int main(int ac, char **av) { @autoreleasepool {
     return ok ? 0 : 1;
 } }
 '''
-        for form, src in (('inline', kernel), ('rewritten', rewritten)):
-            with tempfile.TemporaryDirectory() as w:
-                w = Path(w)
-                (w / 'k.metal').write_text(src)
-                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-                subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
-                (w / 'r.m').write_text(wide_runner)
-                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
-                out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
-                self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
-                self.assertIn('wide_ok=1', out.stdout, form + ': ' + out.stdout)
+        src = rewritten
+        with tempfile.TemporaryDirectory() as w:
+            w = Path(w)
+            (w / 'k.metal').write_text(src)
+            r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
+            (w / 'r.m').write_text(wide_runner)
+            subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn('wide_ok=1', out.stdout, out.stdout)
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_read_and_write_log_pool_bits_on_gpu(self):
@@ -307,18 +306,18 @@ int main(int ac, char **av) { @autoreleasepool {
     return ok ? 0 : 1;
 } }
 '''
-        for form, src in (('inline', kernel), ('rewritten', raw_noinline(kernel))):
-            with tempfile.TemporaryDirectory() as w:
-                w = Path(w)
-                (w / 'k.metal').write_text(src)
-                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-                subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
-                (w / 'r.m').write_text(rw_runner)
-                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
-                out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
-                self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
-                self.assertIn('ok=1 bits=0xe', out.stdout, form + ': ' + out.stdout)
+        src = raw_noinline(kernel)
+        with tempfile.TemporaryDirectory() as w:
+            w = Path(w)
+            (w / 'k.metal').write_text(src)
+            r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
+            (w / 'r.m').write_text(rw_runner)
+            subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn('ok=1 bits=0xe', out.stdout, out.stdout)
 
 
 LDG128 = ((LDG[0] & ~(7 << 9)) | 6 << 9, (LDG[1] & ~(0xff << 16)) | 12 << 16)   # LDG.E.128 R12, [R5.64 + UR4]: size bits 73..75 = 6 (B128), R12..R15
@@ -378,18 +377,17 @@ class RawVector(Translated):
                   f'{{\n{HDR_LOAD_MSL}    spvUnsafeArray<uint, 3> vec;\n    for (int s = 0; s < 26; s++)\n    {{\n        int lo = int(addr[id * 26 + s].x), hi = int(addr[id * 26 + s].y);\n'
                   f'        vec[0] = vec[1] = vec[2] = 0xdeadu; int w = {m.group(1)}(lo, hi, {HDR_ARGS_MSL}, map, vec);\n'   # a miss must not leave them as they were
                   '        out[id * 26 + s] = (w == 0 && vec[0] == 0u && vec[1] == 0u && vec[2] == 0u) || (vec[0] == uint(w) + 1u && vec[1] == uint(w) + 2u && vec[2] == uint(w) + 3u) ? w : int(0xdead);\n    }\n}\n')
-        rewritten = raw_noinline(kernel)
-        for form, src in (('inline', kernel), ('rewritten', rewritten)):
-            with tempfile.TemporaryDirectory() as w:
-                w = Path(w)
-                (w / 'k.metal').write_text(src)
-                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-                subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
-                (w / 'r.m').write_text(RUNNER)
-                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
-                out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
-                self.assertIn('bad 0 of 1664', out.stdout, form + ': ' + out.stdout + out.stderr)
+        src = raw_noinline(kernel)
+        with tempfile.TemporaryDirectory() as w:
+            w = Path(w)
+            (w / 'k.metal').write_text(src)
+            r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
+            (w / 'r.m').write_text(RUNNER)
+            subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
+            self.assertIn('bad 0 of 1664', out.stdout, out.stdout + out.stderr)
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -506,18 +504,18 @@ class RawCoalesced(Translated):
                   '        for (int j = 0; j < 4; j++)\n'
                   f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), int(h1lo), int(h1hi), int(sp), offs[j], h0, h1);\n'
                   '    }\n}\n')
-        for form, src in (('inline', kernel), ('rewritten', raw_noinline(kernel))):
-            with tempfile.TemporaryDirectory() as w:
-                w = Path(w)
-                (w / 'k.metal').write_text(src)
-                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-                subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
-                (w / 'r.m').write_text(COALESCE_RUNNER)
-                subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
-                out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
-                self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
-                self.assertIn('bad 0 of 32', out.stdout, form + ': ' + out.stdout)
+        src = raw_noinline(kernel)
+        with tempfile.TemporaryDirectory() as w:
+            w = Path(w)
+            (w / 'k.metal').write_text(src)
+            r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True)
+            (w / 'r.m').write_text(COALESCE_RUNNER)
+            subprocess.run(['clang', '-fobjc-arc', f'-I{NVN_DIR}', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn('bad 0 of 32', out.stdout, out.stdout)
 
 
 class BindlessCbCoalesced(Translated):

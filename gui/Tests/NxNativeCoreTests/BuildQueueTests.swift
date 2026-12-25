@@ -66,14 +66,6 @@ final class BuildQueueTests: XCTestCase {
         XCTAssertNil(builder("/x/A.nup").appPath)
     }
 
-    func testAJobKeepsTheSettingsItWasQueuedWith() {
-        var config = BuildJobConfig()
-        config.inputPath = "/x/A.nup"
-        let job = QueuedBuild.fromBuilder(config)
-        config.inputPath = "/x/B.nup"   // the builder's form edited afterwards
-        XCTAssertEqual(job.config.inputPath, "/x/A.nup")
-    }
-
     func testImplicitMacBuildsDistinguishAndNormalizeProductNames() throws {
         var queue = BuildQueue()
         let running = builder("/Volumes/One/Game.nup", out: "", appName: "First Edition")

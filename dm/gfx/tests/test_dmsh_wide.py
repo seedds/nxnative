@@ -179,7 +179,7 @@ class WideLoads(unittest.TestCase):
             for name, src in (('before', LIGHT), ('after', plain), ('promoted', promoted),
                               ('bounded', BOUNDED), ('bounded_after', bounded), ('bounded_promoted', bounded_promoted)):
                 m = os.path.join(d, name + '.metal'); Path(m).write_text(src)
-                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1', '-fpreserve-invariance', f'-fmodules-cache-path={d}',
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1', '-fpreserve-invariance',
                                     m, '-o', os.path.join(d, name + '.air')],
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)

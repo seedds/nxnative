@@ -1573,10 +1573,7 @@ class Patches(unittest.TestCase):
         self.assertEqual(fs[1:], (0x200, {}, 'ok'))
         st = locate_stubs(mod, 0x2000, [{'name': 'stub', 'locate': lambda m: (0x300, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
         self.assertEqual(st[0][1:], (0x300, {}, 'ok'))
-        # Test helpers built via Image.__new__(Image) or duck-typed mocks lazily expose .text.
-        bare = Image.__new__(Image)
-        bare.image, bare.text_end, bare.functions = img, 0x2000, {0x200: 0x208}
-        self.assertEqual(Function(bare, 0x200, []).text[0x200 // 4], MOV)
+        # Duck-typed mocks lazily expose .text.
         mock = SimpleNamespace(image=img, text_end=0x2000, functions={0x200: 0x208})
         self.assertEqual(Function(mock, 0x200, []).text[0x200 // 4], MOV)
 

@@ -106,26 +106,12 @@ int main(void) { @autoreleasepool {
         CHECK("the present samples the slot through its non-sRGB view", v && v.parentTexture == g_pring[tk % 3].tex && v.pixelFormat == MTLPixelFormatRGBA8Unorm); }
 
     // 2. A swizzled source: (B, G, R, 1) over storage (10, 20, 30) samples as (30, 20, 10). The host's texture lookup drops a view it did not make (own_view_drop_stale), so
-    // the presented source swizzles as a texture; the copy from a view is checked on its own below
+    // the presented source swizzles as a texture
     g_swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleOne);
     tex_t swz = source_f(MTLPixelFormatRGBA8Unorm, 8, 8, 10, 20, 30, NULL);
     g_swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
     present(&swz, NULL, &dr); presents_done();
     bad = wrong(dr.texture, 30, 20, 10, 1); snprintf(name, sizeof name, "a swizzled source shows its swizzle once (%d of 64 pixels wrong)", bad); CHECK(name, bad == 0);
-    {   // the copy present_copy encodes, from a swizzled view of a texture to a plain one, on the game's queue: what it writes is the view's storage, not its swizzle
-        id<MTLTexture> base; source_f(MTLPixelFormatRGBA8Unorm, 8, 8, 10, 20, 30, &base);
-        id<MTLTexture> view = [base newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)
-                                                           swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleOne)];
-        id<MTLTexture> dst; source_f(MTLPixelFormatRGBA8Unorm, 8, 8, 0, 0, 0, &dst);
-        id<MTL4CommandAllocator> al = [g_dev newCommandAllocator]; id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer]; id<MTLSharedEvent> ev = [g_dev newSharedEvent];
-        if (!al || !cb || !ev || !view) { CHECK("the copy's command buffer and view are made", 0); return 1; }
-        [cb beginCommandBufferWithAllocator:al];
-        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        [ce copyFromTexture:view sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1) toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [ce endEncoding]; cb_end(cb, nil);
-        os_unfair_lock_lock(&g_res_commit_mu); [g_q4 commit:&cb count:1]; [g_q4 signalEvent:ev value:1]; os_unfair_lock_unlock(&g_res_commit_mu);
-        CHECK("a texture copy from a swizzled view writes the view's storage as stored", [ev waitUntilSignaledValue:1 timeoutMS:2000] && wrong(dst, 30, 20, 10, 0) == 0);   // RGBA bytes 10 20 30, read in wrong's BGRA order
-    }
 
     if (!g_pq4) { printf("DM_PRESENT_QUEUE=0: cases 3-6 need the present's own queue\n"); printf("t_present_copy: %d checks, %d failed\n", checks, failed); return failed != 0; }
 

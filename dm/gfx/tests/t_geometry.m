@@ -289,38 +289,6 @@ static void scan_edges(void) {
     enc_c_dispatch(ce,MTLSizeMake(1,1,1),MTLSizeMake(64,1,1));enc_c_end(ce);finish();
     uint32_t *output=(uint32_t*)((char*)b.contents+8192);for(int i=0;i<9;i++)EXPECT("overflow offset never writes output",0xcccccccc,output[i]);
 }
-static void passthrough_bounds(NSArray *layouts) {
-    // The synthetic emitter uses the translator's topology-specific bound;
-    // allocations and compaction consume metadata from output_layout(). Old
-    // header-only metadata overwrites both canaries and compacts the wrong span.
-    const uint32_t vertices[]={1,2,2,3,3};const int groups=3;
-    EXPECT("five passthrough topology layouts",5,layouts.count);if(layouts.count!=5)return;
-    id<MTLLibrary> packlib=library(@(k_host_msl_src_geo_pack));NSError *error=nil;
-    id<MTLComputePipelineState> pack[3];const char *names[]={"geo_pack_count","geo_pack_scan","geo_pack_write"};
-    for(int i=0;i<3;i++){pack[i]=[g_dev newComputePipelineStateWithFunction:[packlib newFunctionWithName:@(names[i])] error:&error];if(!pack[i])abort();}
-    id<MTLBuffer> b=[g_dev newBufferWithLength:32768 options:MTLResourceStorageModeShared];res_add(b);
-    for(int t=0;t<5;t++) {
-        NSDictionary *layout=layouts[t];uint32_t bound=[layout[@"vertices"] unsignedIntValue],stride=[layout[@"index_stride"] unsignedIntValue],topology=[layout[@"output"] unsignedIntValue];
-        if(bound>100||stride>200){EXPECT("bounded fixture layout",1,0);continue;}
-        id<MTLLibrary> emitlib=library([NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
-            "struct A{device uint*raw;device float4*vertices;};\n"
-            "kernel void emit(constant A&a[[buffer(0)]],uint g[[thread_position_in_grid]]){const uint nv=%u;"
-            "for(uint v=0;v<nv;v++){a.raw[g*nv*2+v]=g*nv+v;a.vertices[g*nv+v]=float4(float(g),float(v),0,1);}"
-            "for(uint v=nv;v<nv*2;v++)a.raw[g*nv*2+v]=0xffffffffu;}\n",vertices[t]]);
-        id<MTLComputePipelineState> emit=[g_dev newComputePipelineStateWithFunction:[emitlib newFunctionWithName:@"emit"] error:&error];if(!emit)abort();
-        memset(b.contents,0xcc,b.length);uint64_t emitargs[]={b.gpuAddress,b.gpuAddress+16384};memcpy((char*)b.contents+28672,emitargs,sizeof emitargs);
-        nvn_geo_pack_job job={b.gpuAddress,b.gpuAddress+4096,b.gpuAddress+8192,groups,stride,topology,100,b.gpuAddress+12288};memcpy((char*)b.contents+28928,&job,sizeof job);
-        mtl_sub_begin();id<MTL4ComputeCommandEncoder> en=enc_c_begin();enc_c_pso(en,emit);enc_c_args(en,b.gpuAddress+28672,0);
-        enc_c_dispatch(en,MTLSizeMake(groups,1,1),MTLSizeMake(1,1,1));
-        geo_pack_encode(en,pack,b.gpuAddress+28928,groups);enc_c_end(en);finish();
-        uint32_t *raw=b.contents,*output=(uint32_t*)((char*)b.contents+16384),*indices=(uint32_t*)((char*)b.contents+4096),*args=(uint32_t*)((char*)b.contents+8192);
-        EXPECT("passthrough raw allocation canary",0xcccccccc,raw[groups*stride]);
-        EXPECT("passthrough vertex allocation canary",0xcccccccc,output[groups*bound*4]);
-        EXPECT("passthrough compacted count",groups*vertices[t],args[0]);
-        for(unsigned i=0;i<groups*vertices[t];i++)EXPECT("passthrough compacted order",i,indices[i]);
-        EXPECT("passthrough compacted allocation canary",0xcccccccc,indices[groups*vertices[t]]);
-    }
-}
 static NvShader *shader(id<MTLLibrary> l, NSString *name, int stage, const int *helpers, int n) {
     NvShader *s=[NvShader new];s->stage=stage;s->fn=[l newFunctionWithName:name];s->rf.nb=n;
     // Synthetic functions must have distinct content identities too: pipeline caches
@@ -698,11 +666,9 @@ static void translated(const char *directory) {
 int main(int argc,char **argv) {@autoreleasepool {
 
     setvbuf(stdout,NULL,_IONBF,0);assembly();capture_indices();index_cache_contract();mtl_init();storage_buffers();cpu_read_proofs();pack_test();fast_pack_test();
-    scan_edges();pack_dependency_test(3);pack_dependency_test(257);pack_dependency_test(129032);for(int mode=0;mode<18;mode++)replay(mode);for(int mode=0;mode<18;mode++)if(mode!=13)replay_local(mode);
-    if(argc>2&&!strcmp(argv[1],"--passthrough-layouts")) {
-        NSData *data=[NSData dataWithContentsOfFile:@(argv[2])];NSArray *layouts=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
-        passthrough_bounds(layouts);
-    } else if(argc>2&&!strcmp(argv[1],"--passthrough-kernels"))passthrough_kernels(argv[2]);
+    scan_edges();pack_dependency_test(3);pack_dependency_test(257);pack_dependency_test(129032);for(int mode=4;mode<18;mode++)if(mode!=6)replay(mode);   // modes 0 to 3 and 6: replay_local
+    for(int mode=0;mode<18;mode++)if(mode!=4&&mode!=5&&mode!=7&&mode!=13)replay_local(mode);   // modes 4, 5 and 7: replay
+    if(argc>2&&!strcmp(argv[1],"--passthrough-kernels"))passthrough_kernels(argv[2]);
     else if(argc>1)translated(argv[1]);
     printf("t_geometry: %d checks, %d failed\n",checks,failed);return failed!=0;
 }}

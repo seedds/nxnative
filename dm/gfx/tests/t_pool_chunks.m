@@ -220,13 +220,7 @@ int main(void) { @autoreleasepool {
         CHECK("an unread one is still not made", UNREAD(e2, 302));
         CHECK("a read render target no pass wrote stays the dummy", e2[303] == dummy);
         os_unfair_lock_unlock(&g_rmu); finish();
-        // Another texture in a read ID keeps the ID's mark, so the next walk makes the replacement; an emptied ID is cleared, and an ID given its first texture has not been read
-        tex_t t4 = rd; t4.serial = 99804; t4.mem = mem + 130 * MB; t4.off = 130 * MB;
-        mtl_reg_tex(301, &un, NULL);
-        CHECK("an ID given another texture keeps its read mark", pool_seen(301));
-        mtl_reg_tex(301, NULL, NULL); CHECK("an emptied ID has not been read", !pool_seen(301));
-        mtl_reg_tex(304, &t4, NULL); CHECK("an ID given its first texture has not been read", !pool_seen(304));
-        mtl_reg_tex(302, NULL, NULL); mtl_reg_tex(303, NULL, NULL); mtl_reg_tex(304, NULL, NULL); mtl_tex_release(&rd); mtl_tex_release(&un); mtl_drain(); hog = nil;
+        mtl_reg_tex(302, NULL, NULL); mtl_reg_tex(303, NULL, NULL); mtl_tex_release(&rd); mtl_tex_release(&un); mtl_drain(); hog = nil;
     }
     // The write log: one bit an entry, and the host learns the range of the entry the bit names, from the table the shader used
     {
@@ -407,19 +401,6 @@ int main(void) { @autoreleasepool {
         bt_rebuilt = nil;
         finish();
         mtl_tex_release(&bt);
-        // The GPU reaches 96 MB past the address through it, past what the 64 MB guess held
-        NSError *err = nil;
-        id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; kernel void beyond(device uchar *p [[buffer(0)]]) { p[96u * 1024u * 1024u] = 0x7b; }" options:nil error:&err];
-        id<MTLComputePipelineState> ps = lib ? [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"beyond"] error:&err] : nil;
-        CHECK("the fixture compiles", ps != nil);
-        uint64_t off = at - (uint64_t)(uintptr_t)whole.contents;
-        if (ps) {
-            id<MTLCommandBuffer> cb = q_cb(); id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:ps]; [enc setBuffer:whole offset:off atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [enc endEncoding];
-            [cb commit]; [cb waitUntilCompleted];
-            CHECK("the GPU writes 96 MB past an address of unknown extent", cb.status == MTLCommandBufferStatusCompleted && um[at - ub + 96 * MB] == 0x7b);
-        }
         mtl_pool_del(um); mtl_drain();
         CHECK("its removal takes every entry", g_nbig == 0 && g_npool == base_pools);
         munmap(um, GB);

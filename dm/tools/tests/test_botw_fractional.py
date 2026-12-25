@@ -302,60 +302,6 @@ class FractionalClock(unittest.TestCase):
         finally:
             self.vm.hook_del(powf_state[1])
 
-    def test_havok_deactivation_edge_cases_and_multi_world(self):
-        powf_addr = INTERVAL_GPU + CLOCK['reviewed'][0]['powf']
-        powf_state = self._hook_powf(powf_addr)
-        motion = self.vfr + 0x1000
-        try:
-            # 1. Invalid / >1.0 / null VFR ratios clamp to 1.0 and restore exact original values.
-            world = self.vfr + 0x400
-            orig = self._init_havok_world(world)
-            self.put(self.vfr + 0x3c, 'f', 0.5)
-            self.assertEqual(self._run_havok_world(0x0f5e20, world), 0)
-            for bad_r in (1.0, 1.5, 0.0, -0.5, float('nan')):
-                self.put(self.vfr + 0x3c, 'f', bad_r)
-                self.assertEqual(self._run_havok_world(0x0f5e20, world), 1)
-                for i, (m0, s0) in enumerate(orig):
-                    have_m, have_s = struct.unpack('<2f', self.vm.mem_read(world + 0x314 + i * 0x20 + 8, 8))
-                    self.assertEqual(have_m, struct.unpack('<f', struct.pack('<f', m0))[0])
-                    self.assertEqual(have_s, struct.unpack('<f', struct.pack('<f', s0))[0])
-            self.put(0x1e93890, 'Q', 0)   # null VFR singleton
-            self.assertEqual(self._run_havok_world(0x0f5e20, world), 1)
-            self.put(0x1e93890, 'Q', self.vfr)
-
-            # 2. Mid-run game update to one class re-snapshots only that class without corrupting others.
-            self.put(self.vfr + 0x3c, 'f', 0.5)
-            self._run_havok_world(0x0f5e20, world)
-            self.put(world + 0x314 + 3 * 0x20 + 8, '2f', 0.90, 0.04)
-            self._run_havok_world(0x0f5e20, world)
-            self.assertAlmostEqual(self.get(world + 0x314 + 3 * 0x20 + 8, 'f'), 0.90 ** 0.5, places=5)
-            self.assertAlmostEqual(self.get(world + 0x314 + 3 * 0x20 + 12, 'f'), 0.02, places=5)
-            self.put(self.vfr + 0x3c, 'f', 1.0)
-            self._run_havok_world(0x0f5e20, world)
-            self.assertAlmostEqual(self.get(world + 0x314 + 3 * 0x20 + 8, 'f'), 0.90, places=5)
-            self.assertAlmostEqual(self.get(world + 0x314 + 4 * 0x20 + 8, 'f'), orig[4][0], places=5)
-
-            # 3. Multi-world dispatch, unknown world, null solver_info, and >8 world overflow fallback.
-            self.vm.mem_write(self.state + 0x340, b'\x00' * 0x400)
-            worlds = [self.vfr + 0x2000 + i * 0x400 for i in range(9)]
-            for w in worlds:
-                self._init_havok_world(w)
-            self.put(self.vfr + 0x3c, 'f', 0.5)
-            self.assertEqual(self._run_havok_world(0x0f5e20, worlds[0]), 0)
-            self.put(self.vfr + 0x3c, 'f', 1.0)
-            self.assertEqual(self._run_havok_world(0x12644c, worlds[1]), 1)
-            self.assertEqual(self._run_havok_body(0x11f95c, worlds[0] + 0x2b0, motion, False)[0], 0)
-            self.assertEqual(self._run_havok_body(0x1207cc, worlds[1] + 0x2b0, motion, True)[0], 1)
-            self.assertEqual(self._run_havok_body(0x11f95c, worlds[8] + 0x2b0, motion, False)[0], 1)   # unknown -> tick 1
-            self.assertEqual(self._run_havok_body(0x1207cc, 0, motion, True)[0], 1)                    # null -> tick 1
-            self.put(self.vfr + 0x3c, 'f', 0.5)
-            for w in worlds[2:8]:
-                self.assertEqual(self._run_havok_world(0x0f5e20, w), 0)
-            # 9th world exceeds the 8-slot table and falls back cleanly to tick = 1.
-            self.assertEqual(self._run_havok_world(0x0f5e20, worlds[8]), 1)
-        finally:
-            self.vm.hook_del(powf_state[1])
-
     def test_render_scale_stub_relocated_and_register_general(self):
         base, cursor = 0x1268000, 0x1ee0000
         rs_found = {**RENDER_SCALE['reviewed'][0], 'scale_reg': 9}

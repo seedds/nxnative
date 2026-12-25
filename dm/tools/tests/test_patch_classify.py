@@ -290,8 +290,7 @@ class PatchClassification(unittest.TestCase):
         self.assertEqual(r_mod['fns'], 1)
         self.assertEqual(r_mod['variants'], 3)
 
-    def test_repo_inventory_and_audit(self):
-        self.assertEqual(patch_classify.audit(), [])
+    def test_repo_inventory(self):   # the audit of the same records: test_patches.py
         recs = patch_classify.inventory(include_host_and_switches=True)
         tables = {r['table'] for r in recs}
         self.assertLessEqual({'MATCH_CUTS', 'MATCH_STUBS', 'MATCH_FRAME_STEP', 'CUTS', 'FRAME_STEP', 'host_table', 'shader_rule', 'profile_switch'}, tables)

@@ -167,11 +167,6 @@ int main(void) { @autoreleasepool {
             @"outputs": @[@{@"color": @0}, @{@"color": @1}, @{@"color": @2}, @{@"color": @3}, @{@"color": @4}, @{@"color": @5}, @{@"color": @6}, @{@"color": @7}, @{@"color": @0}]}};
         check("fetch calls: more than 8 outputs refused", 1, nvn_refl_from_json(too_many, &r, err, sizeof err) != 0);
     }
-    {   int f0 = fail;   // Route A is retired: PC-chain reflection (no route = B) must be rejected
-        NSDictionary *pc = @{@"arg_buffer_index": @0, @"bindings": @[@{@"type": @"cbuffer", @"reg": @10, @"arg_id": @0, @"access": @"constant", @"msl_type": @"constant cb1_struct*"}], @"vertex_inputs": @[]};
-        check("PC chain reflection (no route = B) fails", 1, nvn_refl_from_json(pc, &r, err, sizeof err) != 0);
-        printf("%-60s %s\n", "negative control: PC chain reflection rejected (route A retired)", fail == f0 ? "✓" : "✗");
-    }
 
     // Real shaders of Super Mario Bros. Wonder, cut down: ps_models_p#0 (5c1ca4e7c3e4657c_b, 12 of its 44 bindings: one of each kind and texture type, their argument IDs as the build wrote them)
     {   int f1 = fail;

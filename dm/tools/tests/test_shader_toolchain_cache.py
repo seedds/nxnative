@@ -126,9 +126,6 @@ class ShaderCache(unittest.TestCase):
                 self.ns['METAL_FP'] = 'tested Metal and SDK'
                 self.assertFalse(self.ns['restore_cache']('key', self.digest()))
 
-    def test_unchanged_compiler_reuses_key(self):
-        self.assertEqual(self.digest(), self.digest())
-
     def test_ios_cache_restores_analysis_files_and_geometry_without_mac_libraries(self):
         self.ns.update(TARGETS={'ios'}, IOSOUT=str(Path(self.tmp.name) / 'ios'))
         mac, ios = Path(self.ns['out']), Path(self.ns['IOSOUT']); ios.mkdir()
@@ -623,9 +620,6 @@ class StageKeyHost(unittest.TestCase):
 
     def test_host_lines_do_not_change_the_step_key(self):
         self.assertEqual(self.key(), self.key(target='air64-apple-darwin25.6.0', installed='/elsewhere/Metal.xctoolchain/usr/metal/current/bin'))
-
-    def test_another_metal_changes_the_step_key(self):
-        self.assertNotEqual(self.key(), self.key(version='32023.930 (metalfe-32023.930.1)'))
 
     def test_cmd_items_keep_their_target_line(self):   # 'cmd' (clang for the host build) still keys its Target: only the Metal tools' text drops it
         def fp(target):

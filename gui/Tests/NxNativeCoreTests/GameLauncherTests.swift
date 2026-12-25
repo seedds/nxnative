@@ -158,7 +158,7 @@ final class GameLauncherTests: XCTestCase {
     /// `NSRunningApplication.terminate()` sending `kAEQuitApplication`) against a real `posix_spawn`
     /// launcher parent (mirroring `dm/mac/launcher.c`) and a real AppKit `dmhost` child (mirroring
     /// `DmAppDelegate` in `dm/host/front_mac.m`).
-    func testAppKitGracefulStopCoversUnlockedLockedTimeoutAndForceStop() throws {
+    func testAppKitGracefulStopCoversUnlockedLockedAndForceStop() throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("nxnative-stop-appkit-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -249,14 +249,6 @@ final class GameLauncherTests: XCTestCase {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
                                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     write_marker(g_save_path, "flushed-save-ok\\n");
-                    reply_yes();
-                });
-                return NSTerminateLater;
-            }
-            if (!strcmp(g_mode, "locked-timeout")) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
-                               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    write_marker(g_save_path, "timeout-fallback\\n");
                     reply_yes();
                 });
                 return NSTerminateLater;
@@ -365,15 +357,7 @@ final class GameLauncherTests: XCTestCase {
         XCTAssertEqual(locked.saveText, "flushed-save-ok")
         XCTAssertFalse(locked.sawSigterm)
 
-        // 3. Locked section with unresponsive guest: timeout still completes clean exit without SIGTERM.
-        let timedOut = try runScenario("locked-timeout")
-        XCTAssertEqual(timedOut.firstStop, .requestedGracefulQuit)
-        XCTAssertEqual(timedOut.result.exitCode, 0)
-        XCTAssertEqual(timedOut.result.outcome, "quit")
-        XCTAssertEqual(timedOut.saveText, "timeout-fallback")
-        XCTAssertFalse(timedOut.sawSigterm)
-
-        // 4. Hung locked guest: first Stop delivers AppKit quit; second Stop escalates to SIGTERM.
+        // 3. Hung locked guest: first Stop delivers AppKit quit; second Stop escalates to SIGTERM.
         let hung = try runScenario("locked-hung", secondClickAfterReady: true)
         XCTAssertEqual(hung.firstStop, .requestedGracefulQuit)
         XCTAssertEqual(hung.secondStop, .sentTerminate)

@@ -15,21 +15,12 @@ void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 static int g_layer_crop[4];   // what the vi layer crop (hle_vi.c) answers: x, y, w, h, all 0 = none
 void dm_vi_layer_crop(int c[4]) { memcpy(c, g_layer_crop, sizeof g_layer_crop); }
-#ifdef CROP_LEGACY_HEADER
-#include CROP_LEGACY_HEADER
-#define ENCODE legacy_present_encode
-#else
-#define ENCODE present_encode
-#endif
 static int failed, cases;
 #define EXPECT(n, w, v) do { int a=(w),b=(v); cases++; printf("%s expected %d → got %d %s\n",n,a,b,a==b?"✓":"✗");failed+=a!=b; } while(0)
 static const uint8_t colors[4][4]={{255,0,0,255},{0,255,0,255},{0,0,255,255},{255,255,0,255}};
-#ifndef CROP_LEGACY_HEADER
 extern int g_shape_w,g_shape_h;   // t_host_stubs.c: the last shape the present reported to the front end
 extern int g_layer_hdr,g_layer_hdr_calls;   // t_host_stubs.c: the HDR layer the present asked for (front_layer_hdr)
-#endif
 
-#ifndef CROP_LEGACY_HEADER
 // Exercise the persistent scaler used by real presents, completing each command buffer before its allocator and output leave scope.
 static int check_present_resize(id<MTLTexture> src, int w, int h) {
     MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
@@ -262,13 +253,12 @@ static void hdr_checks(void) {
     unsetenv("DM_HDR");hdr_layer_update(MTLPixelFormatRGBA8Unorm);hdr_layer_update(MTLPixelFormatRGBA8Unorm);atomic_store(&g_hdr_game_native,-1);
     atomic_store(&g_hdr_vi_on,0);res_remove(pqw);res_remove(cw);res_remove(rw);res_remove(gw);res_remove(ww);res_remove(g8w);
 }
-#endif
 
 static void check(id<MTLTexture> src, const char *name, const int crop[4], int w, int h, int color) {
     MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
     d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageRenderTarget;
     id<MTLTexture> dst=[g_dev newTextureWithDescriptor:d];id<MTLCommandBuffer> cb=[g_q commandBuffer];
-    EXPECT("encode succeeds",1,ENCODE(cb,src,dst,crop));[cb commit];[cb waitUntilCompleted];
+    EXPECT("encode succeeds",1,present_encode(cb,src,dst,crop));[cb commit];[cb waitUntilCompleted];
     EXPECT("GPU done",MTLCommandBufferStatusCompleted,cb.status);
     uint8_t *out=malloc(w*h*4);[dst getBytes:out bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
     int bad=0;
@@ -288,7 +278,6 @@ static void check(id<MTLTexture> src, const char *name, const int crop[4], int w
     EXPECT(name,0,bad);free(out);
 }
 
-#ifndef CROP_LEGACY_HEADER
 // Minification (present.metal): each minified axis is filtered by an exact radius-1 tent kernel stretched by min(step, 3),
 // while a non-minified axis takes one bilinear sample. The CPU model evaluates each texel directly (no pairing shortcut) so
 // the test checks that the GPU's bilinear-paired implementation matches the exact mathematical tent filter.
@@ -349,7 +338,7 @@ static void check_minify_ex(const char *name, int w, int h, const int crop[4], i
         res_remove(s); res_remove(dst);
     } else {
         id<MTLCommandBuffer> cb=[g_q commandBuffer];
-        EXPECT(name,1,ENCODE(cb,s,dst,crop));[cb commit];[cb waitUntilCompleted];
+        EXPECT(name,1,present_encode(cb,s,dst,crop));[cb commit];[cb waitUntilCompleted];
     }
     uint8_t *o=malloc((size_t)ow*oh*4); assert(o);
     [dst getBytes:o bytesPerRow:ow*4 fromRegion:MTLRegionMake2D(0,0,ow,oh) mipmapLevel:0];
@@ -362,7 +351,6 @@ static void check_minify(const char *name, int w, int h, int ow, int oh, uint8_t
 }
 static uint8_t stripes(int x, int y) { (void)y; return x & 1 ? 255 : 0; }   // the finest detail a picture holds: one texel on, one off
 static uint8_t ramp(int x, int y) { return (uint8_t)((x * 37 + y * 91) & 255); }
-#endif
 
 // This fixture is the only present producer. A window now holds a logical queue receipt;
 // wait for replay, then for the display ticket (snapshots do not return that ticket).
@@ -377,7 +365,6 @@ static uint64_t display_ticket(uint64_t receipt, uint64_t before) {
     return queued;
 }
 
-#ifndef CROP_LEGACY_HEADER
 static void check_external_png(const char *path) {
     NSURL *url = [NSURL fileURLWithPath:@(path)];
     CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
@@ -443,7 +430,6 @@ static void check_external_screenshots(void) {
     unlink(queued);
     rmdir(dir);
 }
-#endif
 
 typedef struct { dispatch_semaphore_t sem; int calls; int w, h; uint8_t rgb[3]; } cap_box;
 static void cap_test_cb(void *cgimage, void *ctx) {
@@ -465,13 +451,11 @@ static void cap_test_cb(void *cgimage, void *ctx) {
 
 int main(int argc, char **argv) { @autoreleasepool {
     mtl_init();
-#ifndef CROP_LEGACY_HEADER
     if (argc == 2 && !strcmp(argv[1], "--external-screenshots")) {
         check_external_screenshots();
         return failed != 0;
     }
     mtl_present_layer(1,1);   // square fixtures: a sized square layer, so the checks below see the crop's texels and the bars of that shape; the display's own shape is checked at the end
-#endif
     MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageShaderRead;
     id<MTLTexture> src=[g_dev newTextureWithDescriptor:d];uint8_t px[8*8*4];
     for(int y=0;y<8;y++)for(int x=0;x<8;x++)memcpy(px+4*(y*8+x),colors[(x>=4)+2*(y>=4)],4);
@@ -486,7 +470,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     check(src,"single texel scaled up without crossing edges, 256 pixels all red",one,16,16,0);
     check(src,"non-zero x and y offset, 16 pixels byte-identical to a hand-written sub-rectangle",inset,4,4,-2);
     check(src,"aspect of the valid area kept, 128 pixels red in the middle / black on both sides",tl,16,8,4);
-#ifndef CROP_LEGACY_HEADER
     {   // Minification: 3:2, 4:3 (2560x1440 -> 1920x1080), 2:1 (1280x720 window), 5:1 (width capped at 3:1), 1:1, lower-left origin,
         // anisotropic (X upscaled, Y minified), cropped minification (no bleed from outside the crop) and Metal 4 present
         int md,sp;
@@ -522,13 +505,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         [s8 replaceRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0 withBytes:g bytesPerRow:32];
         MTLTextureDescriptor *od=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];od.storageMode=MTLStorageModeShared;od.usage=MTLTextureUsageRenderTarget;
         id<MTLTexture> dst=[g_dev newTextureWithDescriptor:od];id<MTLCommandBuffer> cb=[g_q commandBuffer];
-        EXPECT("sRGB source encode succeeds",1,ENCODE(cb,s8,dst,zero));[cb commit];[cb waitUntilCompleted];
+        EXPECT("sRGB source encode succeeds",1,present_encode(cb,s8,dst,zero));[cb commit];[cb waitUntilCompleted];
         uint8_t o[8*8*4];[dst getBytes:o bytesPerRow:32 fromRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0];
         int bad=0;for(int i=0;i<64;i++)bad+=abs(o[4*i]-128)>1||abs(o[4*i+1]-64)>1||abs(o[4*i+2]-200)>1;
         EXPECT("sRGB swapchain present sends raw bytes, 64 pixels",0,bad);
     }
-#endif
-#ifndef CROP_LEGACY_HEADER
     {   // DM_PRESENT_UPSCALE: which content MetalFX scales, and to which size (the picture's rectangle on the canvas)
         const struct { unsigned cw,ch,dw,dh,w,h; int upscale; } sizes[] = {
             {1280,720,2868,1320,2347,1320,1},   // handheld, letterboxed on an iPhone
@@ -665,12 +646,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         res_remove(big);g_fx_mode=0;
     } else printf("no Metal 4 MetalFX spatial scaler on this GPU: the MetalFX present is not checked\n");
     hdr_checks();
-#endif
     int invalid[4][4]={{-1,0,4,4},{0,-1,4,4},{0,0,0,4},{7,0,4,4}};
     for(int i=0;i<4;i++) {
         MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];dd.usage=MTLTextureUsageRenderTarget;dd.storageMode=MTLStorageModeShared;
         id<MTLTexture> dst=[g_dev newTextureWithDescriptor:dd];
-        EXPECT("invalid crop is not encoded and does not fake success by stretching the whole image",0,ENCODE([g_q commandBuffer],src,dst,invalid[i]));
+        EXPECT("invalid crop is not encoded and does not fake success by stretching the whole image",0,present_encode([g_q commandBuffer],src,dst,invalid[i]));
     }
     // Real QueuePresent entry: set crop and enqueue first, then immediately change the window; the present ticket must keep that frame's copy.
     PFNNVNDEVICEGETPROCADDRESSPROC get=(PFNNVNDEVICEGETPROCADDRESSPROC)h_nvnBootstrapLoader("nvnDeviceGetProcAddress");
@@ -706,9 +686,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     nvn_queue_test_hold(0);
     uint64_t tk=display_ticket(win->ticket[0],before);
-#ifdef CROP_LEGACY_HEADER
-    EXPECT("old queue struct has no room for a four-value copy (struct check)",1,sizeof(pq_item)>=sizeof(tex_t)+sizeof(double)+sizeof(uint64_t)+sizeof br);
-#else
     pthread_mutex_lock(&g_pq_mu);
     int saved=tk && memcmp(g_pq[(tk-1)%PQ].crop,br,sizeof br)==0;
     int upper=tk && !(g_pq[(tk-1)%PQ].flags & PRESENT_ORIGIN_LL);
@@ -732,9 +709,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     int lower=tk && (g_pq[(tk-1)%PQ].flags & PRESENT_ORIGIN_LL);
     pthread_mutex_unlock(&g_pq_mu);
     EXPECT("real QueuePresent: the new window captures the lower-left origin",1,lower);
-#endif
     h_nvnWindowFinalize(&window);
-#ifndef CROP_LEGACY_HEADER
     {   // A window without a crop of its own presents by the vi layer crop (Link's Awakening in handheld mode: 1280x720 of its 1920x1080 window textures, cropped through vi::SetLayerCrop)
         int none[4]={0},lay[4]={0,4,4,4},over[4]={0,0,16,16},lc[4];
         memset(g_layer_crop,0,sizeof g_layer_crop);EXPECT("no window or layer crop: the whole texture",1,present_crop(none,8,8,lc)==none);
@@ -877,7 +852,6 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("native capture reads the cropped landscape pixels, not outside",1,abs((int)box3.rgb[0]-180)<=2 && abs((int)box3.rgb[1]-90)<=2 && abs((int)box3.rgb[2]-45)<=2);
         res_remove(union_tex);
     }
-#endif
     h_nvnQueueFinalize(&queue);
     printf("== %d checks, %d failed ==\n",cases,failed);return failed!=0;
 } }

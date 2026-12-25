@@ -395,6 +395,7 @@ class Compute(unittest.TestCase):
 class BuildCase(unittest.TestCase):
     """A profile, its libraries and a fake metal-tt for main (Build, Prewarm)"""
     def setUp(self):
+        free = mock.patch.object(po.vol_space, 'free_bytes', return_value=100 << 30); free.start(); self.addCleanup(free.stop)   # not this Mac's: asking macOS is slow, and a full disk is no reason to fail
         self.t = Path(tempfile.mkdtemp()).resolve(); self.addCleanup(shutil.rmtree, self.t)
         self.lib = self.t / f'b-{CHAIN}'; self.lib.mkdir()
         for k, j, funcs in (('v', {'pull': {}, 'entry_z': 'main0_z'}, [('main0', False), ('main0_z', False)]), ('f', {}, [('main0', False)]), ('c', {}, [('main0', True)])):

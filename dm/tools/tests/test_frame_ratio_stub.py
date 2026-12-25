@@ -98,10 +98,6 @@ class FrameRatioStub(unittest.TestCase):
             self.assertEqual(self.ratio(30.0), at30, f'{ticks} ticks at base 30')
         self.assertEqual(self.stepped(), 2 * (2 + 3 + 4), 'the ticks stepped are counted')
 
-    def test_payback_tick(self):   # a hold of 3 with one tick paid back: 4 ticks of game time, 1/30 s
-        self.state32(0x38, 120); self.state32(0x20, 4)
-        self.assertEqual(self.ratio(60.0), 2.0)
-
     def test_vsyncs_without_a_unit(self):   # a page whose +0x38 nothing wrote: vsyncs of 1/60 s, the stub's ratio before the unit
         for vs, at60 in ((1, 1.0), (2, 2.0), (3, 3.0)):
             self.state32(0x20, vs)

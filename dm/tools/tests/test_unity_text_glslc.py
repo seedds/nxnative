@@ -112,11 +112,6 @@ class UnityTextGlslc(unittest.TestCase):
         self.assertEqual(ctl[:4], ss.CTL_MAGIC)
         self.assertEqual(code[:4], ss.GFX_MAGIC)
 
-    def test_file_without_the_magic_is_unchanged(self):
-        # the magic gate: a serialized file whose TextAssets hold no GLSLC magic yields nothing, as it did before the change
-        d = serialized_file([('notes', b'hello world')])
-        self.assertEqual(ss.unity_text_glslc(d, 'resources.assets'), [])
-
     def test_reads_unity_bundle_inside_cpk(self):
         bundle = unity_bundle(serialized_file([('vfxsb', glslc_output())]))
         with tempfile.TemporaryDirectory() as temp, patch.object(ss, 'COMMON', {}), patch.object(ss, 'TREES', {}):

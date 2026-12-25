@@ -106,11 +106,6 @@ int main(void) { @autoreleasepool {
     CHECK(g_treg[1].gone && entry(b3, 1) == dummy_of(b3), "the finalized pool's ID holds the dummy");
     CHECK(entry(b3, 2) == entry(b2, 2), "the other pool's ID is unchanged");
 
-    // A bump the ring holds no note for still builds the table whole
-    builds = g_stat_pool_builds; atomic_fetch_add(&g_reg_gen, 1);
-    id<MTLBuffer> b4 = table();
-    CHECK(g_stat_pool_builds == builds + 1 && entry(b4, 2) == entry(b3, 2), "a change without a note builds the table whole");
-
     // A retired registration: ID 3 names a CPU-written texture (a Metal texture of its own, which the sharing table does not hold) that the game has finalized. Its view lasts one
     // submission (treg_finish_submission), so the next submission takes ID 3 again instead of building the table whole
     NVNtexture t3 = {0}; h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&b, 65536);

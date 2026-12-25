@@ -151,7 +151,7 @@ class FeedbackTests(unittest.TestCase):
                 source.write_text(fixture(geometry))
                 for sdk in ('macosx', 'iphoneos'):
                     with self.subTest(geometry=geometry, sdk=sdk):
-                        result = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + str(root / sdk), str(source), '-o', str(root / (sdk + '.air'))], capture_output=True, text=True)
+                        result = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', str(source), '-o', str(root / (sdk + '.air'))], capture_output=True, text=True)
                         self.assertEqual(result.returncode, 0, result.stderr)
 
 

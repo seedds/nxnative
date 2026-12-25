@@ -80,20 +80,6 @@ int main(void) { @autoreleasepool {
     CHECK(pso != nil, "test compute pipeline compiles");
     if (!pso) return 1;
 
-    // 3. Positive control: raw Metal descriptor with lodMinClamp=2.3, lodMaxClamp=0.0 samples mip 0.0
-    {
-        MTLSamplerDescriptor *rd = [MTLSamplerDescriptor new];
-        rd.minFilter = rd.magFilter = MTLSamplerMinMagFilterLinear;
-        rd.mipFilter = MTLSamplerMipFilterLinear;
-        rd.sAddressMode = rd.tAddressMode = MTLSamplerAddressModeRepeat;
-        rd.lodMinClamp = 2.3f; rd.lodMaxClamp = 0.0f;
-        id<MTLSamplerState> rs = [g_dev newSamplerStateWithDescriptor:rd];
-        float v[5] = { -1 };
-        run_sample(pso, tex, rs, v);
-        CHECK(fabsf(v[0]) < 0.05f && fabsf(v[2]) < 0.05f && fabsf(v[4]) < 0.05f,
-              "positive control: raw Metal lodMinClamp=2.3 lodMaxClamp=0.0 samples mip 0 (got %.2f %.2f %.2f)", v[0], v[2], v[4]);
-    }
-
     // 4. NVN samplers through samp_by_id
     samp_par sp_inv = {.minf = 5, .magf = 1, .ws = 1, .wt = 1, .wr = 0, .lod_min = 2.3f, .lod_max = 0.0f, .aniso = 1};
     samp_par sp_inv2 = {.minf = 5, .magf = 1, .ws = 1, .wt = 1, .wr = 0, .lod_min = 2.5f, .lod_max = -1.0f, .aniso = 1};

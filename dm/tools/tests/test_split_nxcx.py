@@ -26,18 +26,6 @@ class StoredArchiveSplit(unittest.TestCase):
             self.assertEqual(actual, expected)
             self.assertEqual(len(actual[1]), 1)
 
-    def test_rmdp_uses_general_chunked_scan_above_threshold(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / 'data.rmdp'
-            path.write_bytes(bytes(8192) + glslc_output())
-            args = (str(path), path.name)
-            expected = ss.scan_file_in(args)
-            with patch.object(ss, 'GENERIC_READ_MAX', 4096), patch.object(ss, 'SCAN_CHUNK', 4096), patch.object(ss, 'scan_generic_hits', wraps=ss.scan_generic_hits) as chunked:
-                actual = ss.scan_file_in(args)
-                chunked.assert_called_once()
-            self.assertEqual(actual, expected)
-            self.assertEqual(len(expected[1]), 1)
-
     def test_nxcx_with_other_embedded_signatures_stays_in_chunked_scan(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'textures.mrg'

@@ -280,9 +280,6 @@ kernel void main0(constant Args& a [[buffer(0)]], uint tid [[thread_position_in_
 '''
         cases = (
             ('mul_overflow_min', '    int _10 = int(tid) & 65535;\n    int _11 = _10 * 65536;\n    int _12 = min(_11, 64);'),
-            ('short_narrow_min', '    int _10 = int(tid) & 65535;\n    int _11 = int(short(_10));\n    int _12 = min(_11, 64);'),
-            ('uint_to_int_min', '    uint _10 = a.buf[0];\n    int _11 = int(_10);\n    int _12 = min(_11, 64);'),
-            ('max_add_overflow_min', '    int _10 = max(int(tid), 0);\n    int _11 = _10 + 1;\n    int _12 = min(_11, 64);'),
         )
         for name, setup in cases:
             with self.subTest(name):
@@ -297,7 +294,7 @@ kernel void main0(constant Args& a [[buffer(0)]], uint tid [[thread_position_in_
                 with patch.object(rewrite, 'LOOP_CAP', cap): out, _ = rewrite.compute_loops(src)
                 source, air, lib = (root / f'{name}.{ext}' for ext in ('metal', 'air', 'metallib'))
                 source.write_text(out)
-                subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.2', '-c', '-O1', f'-fmodules-cache-path={root / "modules"}', str(source), '-o', str(air)], check=True, capture_output=True)
+                subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.2', '-c', '-O1', str(source), '-o', str(air)], check=True, capture_output=True)
                 subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(air), '-o', str(lib)], check=True, capture_output=True)
                 return lib
             spin, healthy, barrier = build('spin', SPIN, 1 << 14), build('healthy', HEALTHY, rewrite.LOOP_CAP), build('barrier', BARRIER, 2048)

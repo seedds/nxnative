@@ -239,7 +239,7 @@ def is_docs_path(path: str) -> bool:
 
 def is_c_host_or_gfx_path(path: str) -> bool:
     """True for C/ObjC/Metal/Makefile/sanitizer files that do not alter the shader-chain ABI/headers."""
-    if path.endswith('.py') or path in CHAIN_C_HEADERS or path.startswith('dm/gfx/tests/rt_control_flow/'):
+    if path.endswith('.py') or path in CHAIN_C_HEADERS or path.startswith('dm/gfx/tests/') and path.endswith(('.cs', '.csproj')):
         return False
     if path.startswith(('dm/host/', 'dm/sanitizers/', 'dm/gfx/nvn/', 'dm/gfx/vk/', 'dm/gfx/gl/', 'dm/gfx/tex/', 'dm/gfx/msl/')):
         return True
@@ -876,7 +876,7 @@ def build_job_steps(
     if job == 'lint-c':
         tidy_cmd = [sys.executable, 'dm/tools/lint_c.py', 'tidy', '--cache-dir', 'dm/host/gen/lint-c-cache', '-j', str(parallel)]
         if base and not partial_c_files:
-            tidy_cmd += ['--against', base]
+            tidy_cmd += ['--against', base, '--changed-since', base]
         if partial_c_files:
             tidy_cmd += partial_c_files
         label = f'clang-tidy (fast: {len(partial_c_files)} changed sources)' if partial_c_files else 'clang-tidy ratchet (cached)'
@@ -923,12 +923,12 @@ def build_job_steps(
             steps.append(Step(f'Build Mac dmhost ({g})', ['make', '-C', 'dm/host', f'GAME={g}', j, *ccache_args, 'dmhost']))
         if covered_gfx_targets and {'host-tests', 'sanitizers'} <= jobs_set:
             gfx_targets = [t for t in all_gfx_targets if t not in covered_gfx_targets]
-            gfx_label = f'Compile {len(gfx_targets)} remaining gfx tests (no -g)'
+            gfx_label = f'Compile {len(gfx_targets)} remaining gfx tests (-O0, no -g)'
         else:
             gfx_targets = list(all_gfx_targets)
-            gfx_label = f'Compile all {len(gfx_targets)} gfx tests (no -g)'
+            gfx_label = f'Compile all {len(gfx_targets)} gfx tests (-O0, no -g)'
         if gfx_targets:
-            steps.append(Step(gfx_label, ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'DEBUG=', *gfx_targets]))
+            steps.append(Step(gfx_label, ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'DEBUG=', 'OPT=-O0', *gfx_targets]))
         if 'ios-build' not in jobs_set:
             steps.append(Step('iOS host sources compile check', [sys.executable, 'dm/ios/tools/compile_check.py'], env={'GAME': game}))
         return steps

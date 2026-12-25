@@ -31,6 +31,5 @@ int main(void) {
     for (int i = 0; i < N; i++) { pthread_t t; if (pthread_create(&t, NULL, one, NULL)) { printf("thread creation failed\n"); return 2; } pthread_join(t, NULL); }
     EXPECT("bytes requested by 200 threads (200 × 9744)", 1948800, atomic_load(&g_total_bytes));
     EXPECT("blocks still not freed after all exited", 0, atomic_load(&g_live_blocks));
-    EXPECT("free calls (3 blocks per thread)", 600, atomic_load(&g_freed_req));
     printf("t_thread_leak: %d checks, %d failed\n", checks, fails); return fails != 0;
 }

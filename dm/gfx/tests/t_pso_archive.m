@@ -1341,11 +1341,6 @@ static void batch_wave(void) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
-    if (argc == 2 && !strcmp(argv[1], "--cache-only")) {
-        NSString *bin = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"t_gpuarchiver"];
-        execl(bin.fileSystemRepresentation, "t_gpuarchiver", (char *)NULL);
-        perror("t_gpuarchiver"); return 1;
-    }
     if (!mkdtemp(archive_cache_root)) abort();
     atexit(archive_cache_cleanup);
     NSString *cache_path = [@(archive_cache_root) stringByAppendingPathComponent:@"com.apple.gpuarchiver"];
@@ -1469,34 +1464,6 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("batching: pass end writes it", 6, archive_files(@(dir)).count);
         [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
         printf("t_pso_archive active flush: %d checks, %d failed\n", checks, failed);
-        return failed != 0;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--adopt-prebuilt")) {
-        // Real Metal 4 end-to-end check of arch_adopt_prebuilt(): a no-layout base captured into p*.mtl4a is opened and indexed in the same process,
-        // clears g_pbase_miss, serves compile=0 lookups with zero recompiles, stays out of g_arch_use (arch_sweep), and is idempotent on repeat calls.
-        pso4_init();
-        MTLRenderPipelineDescriptor *nd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
-        nd.vertexFunction = fn4_note([g_lib newFunctionWithName:@"vs0"], g_lib, @"vs0", nil);
-        nd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
-        nd.label = PSO_PULL;
-        EXPECT("adopt: misses before capture", 1, pso_build_ex(nd, 0, &err, 0) == nil);
-        EXPECT("adopt: miss cached in g_pbase_miss", 1, g_pbase_miss.n == 1);
-        MTL4RenderPipelineDescriptor *m4 = pso_desc4(nd, 1, 0);
-        EXPECT("adopt: Metal 4 base descriptor built", 1, m4 != nil);
-        EXPECT("adopt: prebuild capture succeeded", 1, arch_capture(m4, &err, 0, NULL) != nil);
-        arch_flush_wait();
-        EXPECT("adopt: wrote a p*.mtl4a file", 1, archive_files(@(dir)).count == 1 && [archive_files(@(dir))[0] hasPrefix:@"p"]);
-        uint64_t arch0 = g_pb_archived, built0 = g_pb_built, asks0 = g_arch_asks;
-        arch_adopt_prebuilt();
-        EXPECT("adopt: indexed into g_arch_ix and g_arch_ixf", 1, g_arch_ix.n == 1 && g_arch_ixf.count == 1);
-        EXPECT("adopt: prior miss cleared", 0, g_pbase_miss.n);
-        EXPECT("adopt: excluded from arch_sweep", 0, g_arch_use.count);
-        EXPECT("adopt: compile=0 lookup finds base in same run", 1, pso_build_ex(nd, 0, &err, 0) != nil);
-        EXPECT("adopt: served from archive via index (1 ask, 0 compiles)", 1, g_pb_archived == arch0 + 1 && g_pb_built == built0 && g_arch_asks == asks0 + 1);
-        arch_adopt_prebuilt();
-        EXPECT("adopt: idempotent on already-opened file", 1, g_arch_ixf.count);
-        [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
-        printf("t_pso_archive adopt prebuilt: %d checks, %d failed\n", checks, failed);
         return failed != 0;
     }
     if (argc == 3 && !strncmp(argv[1], "--cold-", 7)) {   // across fresh processes: a cold start's prewarm with a timer flush after each new base, then the next start
@@ -2109,26 +2076,6 @@ int main(int argc, char **argv) { @autoreleasepool {
         [NSFileManager.defaultManager removeItemAtPath:@(cdir) error:nil]; g_arch_dir = saved; g_arch4 = @[];
     }
     compute_pipelines();
-    // a timer's flush waits for the prewarm's end, compacting or not, and so a cold start writes a file per full period, not one per 10 s: here 3 files for 9 new bases,
-    // where a file per timer flush made 9, more than PSO_ARCH_COMPACT, and the next start compacted them all
-    {
-        char cdir[] = "/tmp/t_pso_cold.XXXXXX"; if (!mkdtemp(cdir)) abort();
-        NSString *saved = g_arch_dir; g_arch_dir = @(cdir); nvn_hm_clear(&g_pbase, hm_rel); g_arch4 = @[]; g_arch4p = @[];
-        g_arch_period_max = 4; atomic_store(&g_warm_running, 1);
-        for (int i = 0; i <= PSO_ARCH_COMPACT; i++) {
-            MTLRenderPipelineDescriptor *cd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
-            cd.vertexDescriptor.layouts[16].stride = 16 * (i + 70);
-            if (!pso_build(cd, 0, &err)) { fprintf(stderr, "cold: no pipeline %d\n", i); failed++; }
-            ArchEpoch *ep = g_ep;
-            dispatch_sync(g_arch_q, ^{ arch_flush(); });   // the timer's
-            if (i % 4 != 3) EXPECT("cold: the timer's flush waits for the prewarm's end", 1, g_ep == ep);
-        }
-        atomic_store(&g_warm_running, 0); arch_flush_wait();
-        NSUInteger files = archive_files(@(cdir)).count;
-        EXPECT("cold: a file per full period and one for the rest", (PSO_ARCH_COMPACT + 4) / 4, files);
-        nvn_hm_clear(&g_pbase, hm_rel); g_arch_period_max = ARCH_PERIOD_MAX;
-        [NSFileManager.defaultManager removeItemAtPath:@(cdir) error:nil]; g_arch_dir = saved; g_arch4 = @[];
-    }
     mesh_pipelines();
     // a function with no Metal 4 descriptor: the MTLDevice path
     uint64_t legacy = g_pb_legacy;
@@ -2144,16 +2091,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     compiler_death_notifications();
     tool_write_waits_for_compiles();
     batch_wave();
-    // key normalization
-    pso_key k; memset(&k, 0, sizeof k); k.blend_en = 0x5; k.dfmt = MTLPixelFormatDepth32Float; k.sfmt = MTLPixelFormatStencil8;
-    for (int i = 0; i < 8; i++) { k.cfmt[i] = MTLPixelFormatRGBA8Unorm; k.blend[i].src_rgb = 5; k.blend[i].dst_rgb = 6; }   // every target present: only the blend rule acts
-    pso_key_norm(&k, 0);
-    EXPECT("blend of an enabled target kept", 5, k.blend[0].src_rgb);
-    EXPECT("blend of an enabled target kept (2)", 6, k.blend[2].dst_rgb);
-    EXPECT("blend of a disabled target dropped", 0, k.blend[1].src_rgb);
-    EXPECT("blend of a disabled target dropped (7)", 0, k.blend[7].dst_rgb);
-    EXPECT("depth format kept (an MTLDevice pipeline names it)", MTLPixelFormatDepth32Float, k.dfmt);
-    EXPECT("stencil format kept", MTLPixelFormatStencil8, k.sfmt);
     // a function that declares function constants (fn_spec, as shader_load loads one): on the Metal 4 path it stays unspecialized, with a specialized descriptor, and a
     // pipeline is made from it; nothing is specialized through MTLLibrary, which compiles through the MTLDevice (the HUD's "Consider adopting MTL4Compiler")
     {

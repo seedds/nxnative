@@ -3,15 +3,17 @@
 
 No game assets or GPU required. Needs .NET SDK 10+, spirv-val and SPIRV-Cross.
 """
-import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import translator_fixtures   # noqa: E402
 
 
 class RayTracingSurfaces(unittest.TestCase):
@@ -24,28 +26,18 @@ class RayTracingSurfaces(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.dotnet = shutil.which(os.environ.get('DMSH_TEST_DOTNET', 'dotnet'))
+        translator_fixtures.dotnet()   # skips without the .NET SDK
         cls.validator = shutil.which('spirv-val')
         cls.cross = shutil.which('spirv-cross')
         bundled = HERE.parent / 'tools/spirv_cross_bin/spirv-cross'
         if not cls.cross and platform.system() == 'Darwin' and bundled.is_file():
             cls.cross = str(bundled)
-        if not all((cls.dotnet, cls.validator, cls.cross)):
-            raise unittest.SkipTest('needs .NET SDK 10+, spirv-val and SPIRV-Cross')
-        version = cls.run_checked([cls.dotnet, '--version'])
-        major = version.strip().split('.')[0]
-        if not major.isdigit() or int(major) < 10:
-            raise unittest.SkipTest('needs .NET SDK 10 or newer')
+        if not all((cls.validator, cls.cross)):
+            raise unittest.SkipTest('needs spirv-val and SPIRV-Cross')
         cls.tmp = tempfile.TemporaryDirectory(prefix='dm-rt-surfaces-')
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.work = Path(cls.tmp.name)
-        command = [cls.dotnet, 'build', str(HERE / 'rt_surfaces/RtSurfaces.csproj'), '-c', 'Release',
-                   '--disable-build-servers', '-p:UseSharedCompilation=false',
-                   '--artifacts-path', str(cls.work / 'artifacts'), '-o', str(cls.work / 'bin')]
-        if os.environ.get('DMSH_TEST_RYU_SRC'):
-            command.append('-p:RyuSrc=' + str(Path(os.environ['DMSH_TEST_RYU_SRC']).resolve()))
-        cls.run_checked(command)
-        cls.validation = cls.run_checked([cls.dotnet, str(cls.work / 'bin/RtSurfaces.dll'), str(cls.work)])
+        cls.validation = cls.run_checked([*translator_fixtures.program(), 'rt_surfaces', str(cls.work)])
 
     def test_class_control_flow_native_surface_forms_and_slot_bounds(self):
         self.assertIn('checks passed', self.validation)

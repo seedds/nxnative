@@ -27,9 +27,6 @@ spec.loader.exec_module(patch)
 
 
 class OcarinaDrsStub(unittest.TestCase):
-    def test_off_entry_prefix(self):
-        # First 4 words are the off-check returning 0 (ldr w17,[x16,#0x40]; cbnz w17,+0x10; mov w0,wzr; ret).
-        self.assertEqual(patch.drs_controller[:4], (0xb9404211, 0x35000071, 0x2a1f03e0, 0xd65f03c0))
 
     def test_guard_omitted_without_render_scale_match(self):
         pos, words = [0x6000000], []

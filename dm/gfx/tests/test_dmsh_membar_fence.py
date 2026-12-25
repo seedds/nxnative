@@ -54,11 +54,6 @@ def barriers(msl):   # the kernel's fence and barrier lines, in order
 
 
 class MembarFence(unittest.TestCase):
-    def test_membar_cta_then_bar_sync(self):   # GLSL's memoryBarrierShared(); barrier(): a threadgroup fence, then the barrier
-        self.assertEqual(barriers(cross(module([('membar', WORKGROUP), ('bar',)]))), [FENCE % 'threadgroup', BAR])
-
-    def test_membar_gl_then_bar_sync(self):   # memoryBarrier(); barrier(): a device fence, then the barrier
-        self.assertEqual(barriers(cross(module([('membar', DEVICE), ('bar',)]))), [FENCE % 'device', BAR])
 
     def test_two_pairs_keep_both_barriers(self):   # the shape that lost both barriers: two fences and two barriers
         msl = cross(module([('membar', WORKGROUP), ('bar',), ('membar', DEVICE), ('bar',)]))

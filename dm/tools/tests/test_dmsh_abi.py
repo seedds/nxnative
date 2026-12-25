@@ -1,7 +1,6 @@
 """The shader library ABI (dm/gfx/nvn/dmsh_abi.h): the one definition of the NVN driver segment layout and the binding kinds that the shader build (dmsh_build.py, through
 dm/gfx/tools/dmsh_abi.py) and the host (nvn_mtl.m, nvn_refl.m) share. The header parses, its tables fit together, the build takes its values from it, the host handles every kind
-it names, the translator's own copy of the c2 layout (Program.cs) agrees, and a ratchet keeps the numbers and kind names from coming back as literals in the files that use them."""
-import ast
+it names, the translator's own copy of the c2 layout (Program.cs) agrees, and a ratchet keeps the numbers from coming back as literals in the files that use them."""
 import collections
 import io
 from pathlib import Path
@@ -15,17 +14,17 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
 import dmsh_abi as abi   # noqa: E402
 
-# Literals of the ABI still written in each file (outside comments), counted as the ratchet below does: the value, or the kind string (repr). These stay for other reasons:
-# a json key spelled like a kind ('c1', 'geometry', 'tex', 'img' in the facts and reflection json), an NVN stage name ("geometry"), and 0x100
-# where it is not the push constant block's size (DMSH_PUSH_SIZE): a viewport swizzle value in nvn_mtl.m, the start of compute code in a package record in dmsh_build.py.
+# Numbers of the ABI still written in each file (outside comments), counted as the ratchet below does. The kind names are not counted: they are ordinary words ("geometry", "img"),
+# and every failure they gave was a log label or a json key; a kind the host cannot read fails test_host_reads_every_kind. These stay for other reasons:
+# 0x100 where it is not the push constant block's size (DMSH_PUSH_SIZE): a viewport swizzle value in nvn_mtl.m, the start of compute code in a package record in dmsh_build.py.
 # 0x1000 where it is not the pool table's entry count (DMSH_GMEM_MAP_ENTRIES): the 4 KB page step of nvn_mtl.m's sparse residency map.
 # A count may only go down; when it does, lower it here.
 BASELINE = {
-    'dm/gfx/nvn/nvn_mtl.m': {"'geometry'": 3, '0x100': 2, '0x1000': 2},
-    'dm/gfx/nvn/nvn_refl.m': {"'c1'": 1},
+    'dm/gfx/nvn/nvn_mtl.m': {'0x100': 2, '0x1000': 2},
+    'dm/gfx/nvn/nvn_refl.m': {},
     'dm/gfx/nvn/nvn_refl.h': {},
     'dm/gfx/nvn/nvn_obj.h': {},
-    'dm/gfx/tools/dmsh_build.py': {"'c1'": 4, "'geometry'": 3, "'img'": 1, "'tex'": 1, '0x100': 2},
+    'dm/gfx/tools/dmsh_build.py': {'0x100': 2},
     'dm/gfx/tools/dmsh_fetch.py': {},
     'dm/gfx/tools/dmsh_rewrite.py': {},
     'dm/gfx/tools/dmsh_reflect.py': {},
@@ -33,30 +32,24 @@ BASELINE = {
     'dm/gfx/tools/cb_extent.py': {},
 }
 NUMBERS = {v for v in abi.VALUES.values() if isinstance(v, int) and v >= 0x100}   # the offsets and sizes distinctive enough to find as literals (not 8, 16, 0x20 or 128)
-KINDS = {k for k in abi.KINDS if len(k) > 1}   # the kind strings, likewise: not DMSH_KIND_UNKNOWN's "?", every log line's placeholder for a missing name (nvn_mtl.m has three)
 C_TOKEN = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/|\b0[xX][0-9A-Fa-f]+\b', re.S)
 
 
-def c_literals(text):   # (kind, value) of the string literals and hex numbers of C / Objective-C source outside comments
+def c_literals(text):   # the hex numbers of C / Objective-C source outside comments and strings
     for m in C_TOKEN.finditer(text):
         t = m.group(0)
-        if t.startswith(('//', '/*', "'")): continue
-        yield ('str', t[1:-1]) if t.startswith('"') else ('int', int(t, 16))
+        if not t.startswith(('//', '/*', "'", '"')): yield int(t, 16)
 
 
 def py_literals(text):   # the same for Python source
     for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-        if tok.type == tokenize.NUMBER and tok.string.lower().startswith('0x'): yield ('int', int(tok.string, 16))
-        elif tok.type == tokenize.STRING:
-            try: v = ast.literal_eval(tok.string)
-            except (ValueError, SyntaxError): continue
-            if isinstance(v, str): yield ('str', v)
+        if tok.type == tokenize.NUMBER and tok.string.lower().startswith('0x'): yield int(tok.string, 16)
 
 
 def abi_literals(path):
     text = (REPO / path).read_text()
     lits = py_literals(text) if path.endswith('.py') else c_literals(text)
-    return collections.Counter(f'{v:#x}' if k == 'int' else repr(v) for k, v in lits if (k == 'int' and v in NUMBERS) or (k == 'str' and v in KINDS))
+    return collections.Counter(f'{v:#x}' for v in lits if v in NUMBERS)
 
 
 class Header(unittest.TestCase):
@@ -119,9 +112,7 @@ class Build(unittest.TestCase):
 
 
 class Host(unittest.TestCase):
-    def test_host_includes_the_header(self):
-        self.assertIn('#include "dmsh_abi.h"', (REPO / 'dm/gfx/nvn/nvn_mtl.m').read_text())
-        self.assertIn('#include "dmsh_abi.h"', (REPO / 'dm/gfx/nvn/nvn_refl.m').read_text())
+    def test_host_takes_its_slot_from_the_header(self):
         self.assertRegex((REPO / 'dm/gfx/nvn/nvn_obj.h').read_text(), r'(?m)^#define NVN_SEPTEX_SLOT0 DMSH_SEPTEX_SLOT0$')
 
     def test_host_reads_every_kind(self):   # a kind the build may write that the host does not know fails the shader at load time

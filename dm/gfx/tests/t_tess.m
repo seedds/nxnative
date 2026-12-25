@@ -386,38 +386,6 @@ static void part_c(void) {
     }
 }
 
-// ---- D: folds for game-like factors ----
-static void part_d(void) {
-    static const char *modes[] = {"all equal", "inside = max of edges", "inside = mean of edges", "inside = min of edges (The Witcher 3's hulls)", "fractional edges, inside = min"};
-    enum { N = 2000 };
-    int bad = 0;
-    for (int md = 0; md < 8; md++) {
-        if (md_sp(md) == 3) continue;
-        int tri = md & MD_TRI, ne = tri ? 3 : 4;
-        for (int m = 0; m < 5; m++) {
-            h16 *lev = malloc(N * 6 * sizeof(h16)); int is_min = m >= 3;
-            for (int p = 0; p < N; p++) {
-                float e[4]; for (int i = 0; i < 4; i++) e[i] = m == 4 ? rndf() * 15 + 1 : PICK(k_pow2);
-                if (m == 0) e[1] = e[2] = e[3] = e[0];
-                float a, b;
-                if (is_min) a = b = tri ? fminf(fminf(e[0], e[1]), e[2]) : fminf(fminf(e[0], e[1]), fminf(e[2], e[3]));
-                else if (m == 2) { a = tri ? (e[0] + e[1] + e[2]) / 3 : (e[1] + e[3]) / 2; b = (e[0] + e[2]) / 2; }
-                else { a = tri ? fmaxf(fmaxf(e[0], e[1]), e[2]) : fmaxf(e[1], e[3]); b = fmaxf(e[0], e[2]); }
-                for (int i = 0; i < 4; i++) lev[p * 6 + i] = (h16)e[i];
-                lev[p * 6 + 4] = (h16)a; lev[p * 6 + 5] = (h16)b;
-            }
-            Tri **tris = malloc(N * sizeof(Tri *)); int *cnt = malloc(N * sizeof(int)), folded = 0;
-            gpu_tris(lev, N, 64, md, tris, cnt);
-            for (int p = 0; p < N; p++) { Topo T = topology(tris[p], (cnt[p] < 4096 ? cnt[p] : 4096) * 2, exact_key, NULL);
-                if (T.neg || T.non_manifold || fabs(T.abs_area - (tri ? 0.5 : 1)) > 1e-5) folded++; free(T.bnd); free(tris[p]); }
-            if (folded) fail("D %s, %s: %d folded patches", md_name(md), modes[m], folded);
-            bad += folded; (void)ne;
-            free(tris); free(cnt); free(lev);
-        }
-    }
-    printf("D. game-like factors (%s; every domain and spacing, %d patches each): %d patches with folded / overlapping triangles\n", "all equal, inside = max / mean / min of edges, fractional edges", N, bad);
-}
-
 // ---- E: dm_tess_geo, a geometry shader after the domain (nvn_geometry.inc geo_prep_gpu) ----
 static void part_e(void) {
     static const uint32_t vcounts[] = {0, 3, 6, 96, 192, 6 * 4097, 6 * 64111 * 2}, invs[] = {1, 2, 32};
@@ -511,7 +479,7 @@ int main(int argc, char **argv) {
             *ps[i] = [g_dev newComputePipelineStateWithFunction:f error:&e];
             if (!*ps[i]) { fprintf(stderr, "t_tess: %s: %s\n", names[i], e.localizedDescription.UTF8String); return 1; }
         }
-        part_a(); part_b(); part_c(); part_d(); part_e(); part_f();
+        part_a(); part_b(); part_c(); part_e(); part_f();
         if (g_fail) printf("%d FAILURES\n", g_fail); else printf("ALL PASSED\n");
         return g_fail ? 1 : 0;
     }

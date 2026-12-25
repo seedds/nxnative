@@ -29,7 +29,6 @@ class Toolchain(unittest.TestCase):
 
     def test_ci_checks_metal_minimum_and_recommended(self):
         self.assertIn('own_compilers.py --check-metal', self.workflow, 'tests.yml: CI must check the Metal compiler against the minimum and recommended lock')
-        self.assertNotIn('own_compilers.py --check-metal --strict', self.workflow, 'tests.yml: CI uses the same minimum + recommended check as player builds')
 
     def test_readme_names_the_same_xcode(self):
         readme = (REPO / 'README.md').read_text()

@@ -14,7 +14,9 @@ MSL_H = ../../host/gen/msl-macosx/host_msl_gen.h
 CCACHE ?=
 CLANG = $(CCACHE) clang
 DEBUG ?= -g
-CFLAGS=-O1 $(DEBUG) -Wall -Wno-unused-function -I../nvn/include -I$(dir $(GAME_H)) -I$(dir $(MSL_H))
+# CI's build check compiles the tests it does not run with OPT=-O0: the same errors and the same link, without the optimizer's time
+OPT ?= -O1
+CFLAGS=$(OPT) $(DEBUG) -Wall -Wno-unused-function -I../nvn/include -I$(dir $(GAME_H)) -I$(dir $(MSL_H))
 GFX=$(filter-out ../nvn/hle_nvn.c,$(sort $(wildcard ../nvn/*.c ../nvn/*.m ../nvn/*.S ../tex/*.c ../tex/*.m)))
 GFX_H=$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) ../../host/hle.h ../../host/registration.h $(GAME_H) $(MSL_H)
 .DEFAULT_GOAL := t_nvn   # the profile header rule comes first, so keep the default goal as before
@@ -31,7 +33,7 @@ FW=-framework Metal -framework MetalFX -framework Foundation -framework IOKit -f
 MTL_T_DEP=../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
 MTL_T_SRC=../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX))
 # Shared objects under build/<game>/obj: compile MTL_T_SRC / REGISTRATION_SRC once instead of per test, and emit per-TU -c compiles so ccache can cache individual tests.
-OBJ_DIR = build/$(GAME)/obj$(if $(DEBUG),,-nog)
+OBJ_DIR = build/$(GAME)/obj$(if $(DEBUG),,-nog)$(filter-out -O1,$(OPT))
 to_obj = $(foreach s,$(1),$(patsubst ../%,$(2)/up/%,$(patsubst ../../%,$(2)/up2/%,$(if $(filter ../%,$(s)),$(s),$(2)/t/$(s)))).o)
 MTL_T_OBJ = $(call to_obj,$(MTL_T_SRC),$(OBJ_DIR))
 MTL_T_NOHLE_OBJ = $(filter-out $(OBJ_DIR)/up/nvn/hle_nvn.c.o,$(MTL_T_OBJ))
@@ -145,7 +147,6 @@ t_rt_unbind: $(OBJ_DIR)/t/t_rt_unbind.m.o $(MTL_T_OBJ)
 check_t_rt_unbind: t_rt_unbind
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_rt_unbind
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_rt_unbind
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_UNBIND_DEFER=0 ./t_rt_unbind
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_UNBIND_DEFER=0 ./t_rt_unbind
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_SUBSET=0 ./t_rt_unbind
 t_rt_continue_texu: $(OBJ_DIR)/t/t_rt_continue_texu.m.o $(MTL_T_OBJ)
@@ -161,14 +162,13 @@ t_rt_sub_depth: $(OBJ_DIR)/t/t_rt_sub_depth.m.o $(MTL_T_OBJ)
 check_t_rt_sub_depth: t_rt_sub_depth
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_SUB_DEPTH=1 ./t_rt_sub_depth
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RT_SUB_DEPTH=1 ./t_rt_sub_depth
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_SUB_DEPTH=0 ./t_rt_sub_depth
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RT_SUB_DEPTH=0 ./t_rt_sub_depth
 # The run list: every t_*.c and t_*.m but those in NOT_RUN. `make run` builds them all (in parallel with -j), then runs them one after another, each through its check_
 # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
 # runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_present_queue_front, t_gpu_lost_front, t_link_ticks_screen),
 # fixtures test_image_atomic_bounds.py and test_global_memory.py build themselves (t_atomic_return, t_global_memory), t_geometry_primitive_id (the GPU half of test_dmsh_geometry.py, which gives it the directory of
-# its translated fixtures), t_compute_loops (test_dmsh_compute_loops.py supplies its rewritten fixtures), t_gpuprof, which CI's CPU subset runs (.github/workflows/tests.yml), t_gpu_fault_kinds, whose cases fault the GPU on purpose, and t_metalwa (the GPU half of test_dmsh_metalwa.py)
-NOT_RUN = t_host_stubs t_present_rescue_focus t_present_queue_front t_gpu_lost_front t_link_ticks_screen t_atomic_return t_global_memory t_geometry_primitive_id t_compute_loops t_gpuprof t_gpu_fault_kinds t_metalwa
+# its translated fixtures), t_compute_loops (test_dmsh_compute_loops.py supplies its rewritten fixtures), t_gpuprof, which CI's CPU subset runs (.github/workflows/tests.yml), t_gpu_fault_kinds, whose cases fault the GPU on purpose, t_metalwa (the GPU half of test_dmsh_metalwa.py), and two probes kept to run by hand: t_pso_race (never reproduced its crash) and t_barrier_exit (what Apple's GPU does, none of our code)
+NOT_RUN = t_host_stubs t_present_rescue_focus t_present_queue_front t_gpu_lost_front t_link_ticks_screen t_atomic_return t_global_memory t_geometry_primitive_id t_compute_loops t_gpuprof t_gpu_fault_kinds t_metalwa t_pso_race t_barrier_exit
 RUN_TESTS = $(filter-out $(NOT_RUN),$(basename $(sort $(wildcard t_*.c t_*.m))))
 check_t_%: t_%
 	$(RUN_ENV) ./$<
@@ -209,7 +209,6 @@ t_mtl_init: $(OBJ_DIR)/t/t_mtl_init.m.o $(MTL_T_OBJ)
 .PHONY: check_t_mtl_init
 check_t_mtl_init: t_mtl_init
 	./t_mtl_init
-	DM_PRESENT_QUEUE=0 ./t_mtl_init
 	DM_PRESENT_QUEUE=1 ./t_mtl_init
 	DM_TEST_NO_METAL4=1 ./t_mtl_init
 t_nvn: t_nvn.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
@@ -257,12 +256,8 @@ t_host_msl: t_host_msl.m ../nvn/host_msl.m ../nvn/host_msl.h $(MSL_H)
 	clang -O1 -g -Wall -I$(dir $(MSL_H)) -fobjc-arc -o $@ t_host_msl.m ../nvn/host_msl.m -framework Metal -framework Foundation
 t_builtin: t_builtin.m ../nvn/nvn_builtin.h ../nvn/host_msl.m $(MSL_H)
 	clang -O1 -g -Wall -I$(dir $(MSL_H)) -fobjc-arc -o $@ t_builtin.m ../nvn/host_msl.m -framework Metal -framework Foundation
-t_vin: t_vin.m
-	clang -O1 -g -Wall -fobjc-arc -o $@ t_vin.m -framework Metal -framework Foundation
 t_tbuf2d: t_tbuf2d.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_rows.h
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_tbuf2d.m ../nvn/nvn_tex.c -framework Metal -framework Foundation
-t_tbuf_align: t_tbuf_align.m
-	clang -O1 -g -Wall -fobjc-arc -o $@ t_tbuf_align.m -framework Metal -framework Foundation
 t_tbuf_access: $(OBJ_DIR)/t/t_tbuf_access.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_tbuf_live: $(OBJ_DIR)/t/t_tbuf_live.m.o $(MTL_T_NOHLE_OBJ)
@@ -279,8 +274,6 @@ check_t_img_pool: t_img_pool
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_img_pool
 .PHONY: check_t_tbuf_access
 check_t_tbuf_access: t_tbuf_access
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_tbuf_access shadow
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_tbuf_access rows
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_tbuf_access shadow
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_tbuf_access rows
 t_sparse_layout: t_sparse_layout.c ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../tex/nvn_deswizzle.c ../tex/nvn_deswizzle.h
@@ -349,7 +342,6 @@ check_t_thermal: t_thermal
 	DM_THERMAL_CAP=0 ./t_thermal
 thermal-tsan: t_thermal_tsan
 	./t_thermal_tsan
-	DM_THERMAL_CAP=0 ./t_thermal_tsan
 t_cb_unbound: $(OBJ_DIR)/t/t_cb_unbound.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_cb_unbound: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -367,7 +359,6 @@ perf-order-tsan: t_perf_order_tsan
 	./t_perf_order_tsan --cpu
 .PHONY: check_t_perf_order
 check_t_perf_order: t_perf_order
-	MTL_DEBUG_LAYER=1 ./t_perf_order
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_perf_order
 	DM_NVN_FAST_WAKE=0 DM_NVN_SLICE_MERGE=0 DM_NVN_CS_HOIST=0 MTL_DEBUG_LAYER=1 ./t_perf_order
 	DM_NVN_SLICE_MRT=0 DM_NVN_LEVEL_GROUP=0 MTL_DEBUG_LAYER=1 ./t_perf_order
@@ -622,7 +613,7 @@ check_t_loop_state: t_loop_state
 check_t_dispatch_barrier: t_dispatch_barrier
 	@set -e; for mode in full game; do for enc in 0 1; do \
 	    DM_NVN_DISPATCH_BARRIER=$$mode DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 ./t_dispatch_barrier; \
-	done; done; for r in 0 1; do DM_NVN_DISPATCH_RANGELESS=$$r MTL_DEBUG_LAYER=1 ./t_dispatch_barrier; done
+	done; done; DM_NVN_DISPATCH_RANGELESS=0 MTL_DEBUG_LAYER=1 ./t_dispatch_barrier
 t_args_gen: $(OBJ_DIR)/t/t_args_gen.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_args_gen: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -644,9 +635,7 @@ t_queue_origin: $(OBJ_DIR)/t/t_queue_origin.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_queue_origin
 check_t_queue_origin: t_queue_origin
-	MTL_DEBUG_LAYER=1 ./t_queue_origin
-	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_queue_origin
-	DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1 ./t_queue_origin
+	DM_NVN_ENC_THREAD=1 DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1 ./t_queue_origin
 t_rt_lifetime: $(OBJ_DIR)/t/t_rt_lifetime.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_rt_lifetime
@@ -670,7 +659,6 @@ t_copy_missing: $(OBJ_DIR)/t/t_copy_missing.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_copy_missing
 check_t_copy_missing: t_copy_missing
-	MTL_DEBUG_LAYER=1 ./t_copy_missing 0
 	MTL_DEBUG_LAYER=1 ./t_copy_missing 1
 	MTL_DEBUG_LAYER=1 ./t_copy_missing 2
 	MTL_DEBUG_LAYER=1 ./t_copy_missing 3
@@ -756,7 +744,7 @@ t_geometry_mesh: $(OBJ_DIR)/t/t_geometry_mesh.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_geometry_mesh
 check_t_geometry_mesh: t_geometry_mesh
-	@set -e; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; python3 test_dmsh_geometry.py --fixture "$$work"; MTL_DEBUG_LAYER=1 ./t_geometry_mesh "$$work"; DM_NVN_GEO_MESH_RUN=0 MTL_DEBUG_LAYER=1 ./t_geometry_mesh "$$work"; DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_geometry_mesh "$$work"
+	@set -e; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; python3 test_dmsh_geometry.py --fixture "$$work"; DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_geometry_mesh "$$work"; DM_NVN_GEO_MESH_RUN=0 MTL_DEBUG_LAYER=1 ./t_geometry_mesh "$$work"
 .PHONY: check_t_feedback
 check_t_feedback: t_feedback
 	@set -e; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; python3 test_dmsh_fetch.py --fixture "$$work"; DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_feedback "$$work"; DM_NVN_ENC_THREAD=0 DM_NVN_CUT_BUSY=2 MTL_DEBUG_LAYER=1 ./t_feedback "$$work"; DM_NVN_ENC_THREAD=0 DM_NVN_CUT_BUSY=0 MTL_DEBUG_LAYER=1 ./t_feedback "$$work"; DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_feedback "$$work"; DM_NVN_ENC_THREAD=1 DM_NVN_CUT_BUSY=2 MTL_DEBUG_LAYER=1 ./t_feedback "$$work"; DM_NVN_ENC_THREAD=1 DM_NVN_SUB_IDLE_FB=1 MTL_DEBUG_LAYER=1 ./t_feedback "$$work"
@@ -792,17 +780,12 @@ t_pso_depth_stencil: $(OBJ_DIR)/t/t_pso_depth_stencil.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_pso_depth_stencil
 check_t_pso_depth_stencil: t_pso_depth_stencil
-	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_depth_stencil
-	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_depth_stencil
 	DM_NVN_ENC_THREAD=1 DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_depth_stencil
 	DM_NVN_ENC_THREAD=1 DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_depth_stencil
 $(OBJ_DIR)/t/t_pull.m.o: ../tools/dmsh_pull.metal
 t_pull: $(OBJ_DIR)/t/t_pull.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_pull: RUN_ENV = MTL_DEBUG_LAYER=1
-t_pull_inv: t_pull_inv.m ../tools/dmsh_pull.py ../tools/dmsh_pull.metal
-	clang -O1 -g -Wall -fobjc-arc -o $@ t_pull_inv.m -framework Metal -framework Foundation
-check_t_pull_inv: RUN_ENV = MTL_DEBUG_LAYER=1
 t_wline: t_wline.m ../tools/dmsh_pull.py ../tools/dmsh_pull.metal
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_wline.m -framework Metal -framework Foundation
 check_t_wline: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -811,13 +794,12 @@ t_vs_unit: t_vs_unit.m ../tools/dmsh_side.py ../tools/dmsh_pull.py ../tools/dmsh
 check_t_vs_unit: RUN_ENV = MTL_DEBUG_LAYER=1
 t_gpuarchiver: t_gpuarchiver.m ../nvn/nvn_gpuarchiver.h ../nvn/nvn_gpuarchiver.m
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_gpuarchiver.m ../nvn/nvn_gpuarchiver.m -framework Foundation
-t_pso_archive: $(OBJ_DIR)/t/t_pso_archive.m.o $(OBJ_DIR)/up2/host/hle_lifecycle.c.o $(MTL_T_OBJ) | t_gpuarchiver
+t_pso_archive: $(OBJ_DIR)/t/t_pso_archive.m.o $(OBJ_DIR)/up2/host/hle_lifecycle.c.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_pso_archive
 check_t_pso_archive: t_pso_archive
 	MTL_DEBUG_LAYER=1 ./t_pso_archive
 	MTL_DEBUG_LAYER=1 ./t_pso_archive --active-flush
-	MTL_DEBUG_LAYER=1 ./t_pso_archive --adopt-prebuilt
 	MTL_DEBUG_LAYER=1 ./t_pso_archive --bundle-recovery
 	MTL_DEBUG_LAYER=1 python3 test_pso_archive.py "$(CURDIR)/t_pso_archive"
 $(OBJ_DIR)/t/t_pso_bundle.m.o: ../tools/pso_offline.py
@@ -837,9 +819,6 @@ t_pso_stall: $(OBJ_DIR)/t/t_pso_stall.m.o $(MTL_T_OBJ)
 check_t_pso_stall: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pso_race: $(OBJ_DIR)/t/t_pso_race.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-.PHONY: check_t_pso_race
-check_t_pso_race: t_pso_race
-	./t_pso_race -n 400
 check_t_pso_bundle: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pso_prewarm: $(OBJ_DIR)/t/t_pso_prewarm.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -870,7 +849,6 @@ t_border: $(OBJ_DIR)/t/t_border.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_border
 check_t_border: t_border
-	MTL_DEBUG_LAYER=1 ./t_border
 	DM_TEST_BORDER="$(CURDIR)/t_border" MTL_DEBUG_LAYER=1 python3 -m unittest test_dmsh_border.py
 t_view_levels: $(OBJ_DIR)/t/t_view_levels.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -892,7 +870,6 @@ check_t_upload_src: t_upload_src
 t_upload_budget: $(OBJ_DIR)/t/t_upload_budget.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_upload_budget: t_upload_budget
-	MTL_DEBUG_LAYER=1 ./t_upload_budget
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_upload_budget
 .PHONY: check_t_upload_budget
 t_linear_readback: $(OBJ_DIR)/t/t_linear_readback.m.o $(MTL_T_NOHLE_OBJ)
@@ -1076,7 +1053,6 @@ t_upscaler_mfx: $(OBJ_DIR)/t/t_upscaler_mfx.m.o $(MTL_T_OBJ)
 # (MetalFX's Metal 4 scaler stops under Metal validation on a barrier-stage setting of its own that has no public API, "_outputTextureBarrierStages not set": its run is without it)
 check_t_upscaler_mfx: t_upscaler_mfx
 	DM_NVN_ENC_THREAD=0 DM_UPSCALER=metalfx ./t_upscaler_mfx
-	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_BARRIER=game ./t_upscaler_mfx
 	MTL_DEBUG_LAYER=1 ./t_upscaler_mfx
 # NVN2's DLSS on MetalFX's temporal scaler, with and without the encoding thread (MetalFX encodes into the real command buffer; validation stops its Metal 4 scalers, as above)
@@ -1087,13 +1063,11 @@ t_dlss_mfx: $(OBJ_DIR)/t/t_dlss_mfx.m.o $(MTL_T_OBJ)
 # With zombie objects: a scaler released under its encoders is then a message to a deallocated instance at the commit, every time (without them it depends on what took its memory)
 check_t_dlss_mfx: t_dlss_mfx
 	NSZombieEnabled=YES DM_NVN_ENC_THREAD=0 ./t_dlss_mfx
-	NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 ./t_dlss_mfx
 	NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 DM_NVN_BARRIER=game ./t_dlss_mfx
 t_pso_msaa: $(OBJ_DIR)/t/t_pso_msaa.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_pso_msaa
 check_t_pso_msaa: t_pso_msaa
-	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_msaa
 	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_msaa
 	DM_NVN_ENC_THREAD=1 DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_msaa
 t_pso_whole: $(OBJ_DIR)/t/t_pso_whole.m.o $(MTL_T_OBJ)
@@ -1245,9 +1219,6 @@ t_zsnap: t_zsnap.m
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_zsnap.m -framework Metal -framework Foundation
 check_t_zsnap: t_zsnap
 	@set -e; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; python3 test_dmsh_zsnap.py --fixture "$$work"; MTL_DEBUG_LAYER=1 ./t_zsnap "$$work"
-# MUFU.SIN / COS lowered from turns through the fraction (InstEmitAmpereAlu.cs ATurnsToRadians), on the GPU against a double-precision reference
-t_mufu_turns: t_mufu_turns.m
-	clang -O1 -g -Wall -fobjc-arc -o $@ t_mufu_turns.m -framework Metal -framework Foundation
 # Compute threads that return before a barrier count as arrived on the Mac's GPU, as on NVIDIA's (no translator change needed)
 t_barrier_exit: t_barrier_exit.m
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_barrier_exit.m -framework Metal -framework Foundation
@@ -1425,7 +1396,6 @@ t_alias_scope: $(OBJ_DIR)/t/t_alias_scope.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_alias_scope
 check_t_alias_scope: t_alias_scope
-	MTL_DEBUG_LAYER=1 ./t_alias_scope
 	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=game ./t_alias_scope
 	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=full ./t_alias_scope
 

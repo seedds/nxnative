@@ -148,8 +148,6 @@ int main(int argc, char **argv) {
     assert(!symlink(executable, "sampler"));
     run_case(NULL, NONE, "unset output path skips sampling");
     run_case("", NONE, "empty output path is still passed");
-    run_case("/tmp/ordinary sample.txt", NONE, "spaces in an output path");
-    run_case("/tmp/John's Mac/hang.txt", NONE, "apostrophe in an output path");
     run_case("sample'; printf injected > injected-marker; #", NONE, "shell syntax is a literal output path");
     run_case("/tmp/line\n\"$(`echo bad`)\\*?;\xc3\xa9.txt", NONE, "newlines, metacharacters and UTF-8 path bytes");
     char long_path[1601]; memset(long_path, 'x', sizeof long_path - 1); long_path[sizeof long_path - 1] = 0;

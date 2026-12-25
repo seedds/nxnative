@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Ordinary CFG entry-condition definedness, paths, SPIR-V and Metal diagnostics."""
-import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import translator_fixtures   # noqa: E402
 
 
 class GotoConditions(unittest.TestCase):
@@ -21,27 +23,18 @@ class GotoConditions(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.dotnet = shutil.which(os.environ.get('DMSH_TEST_DOTNET', 'dotnet'))
+        translator_fixtures.dotnet()   # skips without the .NET SDK
         cls.validator = shutil.which('spirv-val')
         cls.cross = shutil.which('spirv-cross')
         bundled = HERE.parent / 'tools/spirv_cross_bin/spirv-cross'
         if not cls.cross and platform.system() == 'Darwin' and bundled.is_file():
             cls.cross = str(bundled)
-        if not all((cls.dotnet, cls.validator, cls.cross)):
-            raise unittest.SkipTest('needs .NET SDK10+, spirv-val and SPIRV-Cross')
-        major = cls.run_checked([cls.dotnet, '--version']).strip().split('.')[0]
-        if not major.isdigit() or int(major) < 10:
-            raise unittest.SkipTest('needs .NET SDK10 or newer')
+        if not all((cls.validator, cls.cross)):
+            raise unittest.SkipTest('needs spirv-val and SPIRV-Cross')
         cls.tmp = tempfile.TemporaryDirectory(prefix='dm-goto-conditions-')
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.work = Path(cls.tmp.name)
-        command = [cls.dotnet, 'build', str(HERE / 'goto_conditions/Conditions.csproj'), '-c', 'Release',
-                   '--disable-build-servers', '-p:UseSharedCompilation=false',
-                   '--artifacts-path', str(cls.work / 'artifacts'), '-o', str(cls.work / 'bin')]
-        if os.environ.get('DMSH_TEST_RYU_SRC'):
-            command.append('-p:RyuSrc=' + str(Path(os.environ['DMSH_TEST_RYU_SRC']).resolve()))
-        cls.run_checked(command)
-        cls.validation = cls.run_checked([cls.dotnet, str(cls.work / 'bin/Conditions.dll'), str(cls.work)])
+        cls.validation = cls.run_checked([*translator_fixtures.program(), 'goto_conditions', str(cls.work)])
         for mode in ('optimized', 'debug'):
             source = cls.work / f'{mode}.spv'
             cls.run_checked([cls.validator, str(source)])

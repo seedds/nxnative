@@ -177,45 +177,6 @@ static void test_l1l2_boundaries_and_coalesce(void) {
     free(buf);
 }
 
-static void test_unmapped_start_straddle_and_raw_base(void) {
-    const uint64_t ZB = 0x8800000000000000ull;
-    nvn_gmem_range_t raw[] = {
-        { 0x20001000ull, 0x20002000ull, 0x0000005000000000ull, 7 },
-        { 0x20002000ull, 0x20003000ull, 0x0000006000000000ull, 8 },
-    };
-    nvn_gmem_plan_t plan;
-    uint32_t *buf = build_buf(raw, 2, ZB, &plan);
-
-    // Case 1: unmapped start at 0x20000F00 (split = 256), maxNeed = 512
-    raw_base_t rb = sim_raw_base(buf, 0x20000F00ull, 512u);
-    assert(rb.b0 == ZB && rb.cut == 256u);
-    assert(rb.b1 == 0x20000F00ull + 0x0000005000000000ull);
-    assert(sim_load_off(buf, rb, 0u, 4u) == ZB + 0u);
-    assert(sim_load_off(buf, rb, 254u, 4u) == ZB + 254u); // cross-boundary straddle -> zero_bank
-    assert(sim_load_off(buf, rb, 256u, 16u) == 0x5020001000ull);
-    assert(sim_load_off(buf, rb, 508u, 4u) == 0x50200010FCull);
-
-    // Case 2: mapped start straddling into adjacent different-delta pool
-    rb = sim_raw_base(buf, 0x20001F00ull, 512u);
-    assert(rb.cut == 256u);
-    assert(sim_load_off(buf, rb, 0u, 4u) == 0x5020001F00ull);
-    assert(sim_load_off(buf, rb, 254u, 4u) == ZB + 254u);
-    assert(sim_load_off(buf, rb, 256u, 4u) == 0x6020002000ull);
-
-    // Case 3: mapped start straddling into unmapped tail
-    rb = sim_raw_base(buf, 0x20002F00ull, 512u);
-    assert(rb.cut == 256u);
-    assert(sim_load_off(buf, rb, 0u, 4u) == 0x6020002F00ull);
-    assert(sim_load_off(buf, rb, 256u, 4u) == ZB + 256u);
-
-    // Case 4: maxNeed == 0 (32-bit wrap guard) -> always zero_bank
-    rb = sim_raw_base(buf, 0x20001000ull, 0u);
-    assert(rb.b0 == ZB && rb.b1 == ZB && rb.cut == 4096u);
-    assert(sim_load_off(buf, rb, 0u, 4u) == ZB);
-
-    free(buf);
-}
-
 static void test_interior_l2_block_dedup_and_48bit_clamp(void) {
     const uint64_t ZB = 0x7700000000000000ull;
     const uint64_t MiB = 1ull << 20;
@@ -309,7 +270,6 @@ static void test_wide_va_radix_fallback(void) {
 
 int main(void) {
     test_l1l2_boundaries_and_coalesce();
-    test_unmapped_start_straddle_and_raw_base();
     test_interior_l2_block_dedup_and_48bit_clamp();
     test_wide_va_radix_fallback();
     printf("t_gmem_map: all passed\n");

@@ -11,7 +11,7 @@ using Ryujinx.Graphics.Shader.StructuredIr;
 using Ryujinx.Graphics.Shader.Translation;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
-static class Program
+static class GotoConditionsFixture
 {
     const int Variants = 64, Blocks = 12, Output = 1024;
     static long checks;
@@ -154,7 +154,7 @@ static class Program
         HostCapabilities capabilities = new(false, false, false, false, false, false, false, false, false, false, false);
         return SpirvGenerator.Generate(info, new CodeGenParameters(usage, definitions, resources.Properties, capabilities, accessor, TargetApi.Vulkan));
     }
-    static int Main(string[] args)
+    internal static int Main(string[] args)
     {
         try
         {

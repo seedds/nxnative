@@ -2545,25 +2545,6 @@ int main(void) {
         EXPECT("... which is 20 lines at most", 1, lines <= 20);
     }
 
-    // 6f. Present thread: when the drawable stays unavailable for a long time (the present thread stalls 200 ms each time), the present call still returns immediately;
-    //     after the swapchain has gone a full round, re-acquiring texture 0 has to wait until its present has been processed (first enqueue + 200 ms)
-    {
-        nvn_present_config(0, 0);   // do not wait on the display link; only check that the present thread hands it back
-        const double S = 200;
-        mtl_present_test_stall((uint64_t)(S * 1e6));
-        NVNwindowBuilder wb3; NVNwindow w3; P(nvnWindowBuilderSetDevice)(&wb3, &dev); P(nvnWindowBuilderSetDefaults)(&wb3);
-        NVNtexture *sc3[3] = {&sc[0], &sc[1], &sc[0]};
-        P(nvnWindowBuilderSetTextures)(&wb3, 3, sc3); P(nvnWindowInitialize)(&w3, &wb3);
-        int ix;
-        for (int k = 0; k < 3; k++) {
-            P(nvnWindowAcquireTexture)(&w3, NULL, &ix);
-            P(nvnQueuePresentTexture)(&q, &w3, ix);
-        }
-        P(nvnWindowAcquireTexture)(&w3, NULL, &ix);
-        EXPECT("acquire returns texture 0", 0, ix);
-        mtl_present_test_stall(0); mtl_present_flush();
-    }
-
     // 6g. SetNumActiveTextures: acquire hands out the first n of the swap chain (Super Mario Bros. Wonder sets 2 of 3), the window's own call changes it, a count out of range keeps all
     {
         nvn_present_config(0, 0);

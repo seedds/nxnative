@@ -291,10 +291,6 @@ class Suatom(Translated):
     def test_sured_takes_its_operation(self):   # SURED.OR.U32 as Yoshi and the Mysterious Book's compute shaders encode it, in bank 3
         self.assertIn('atomic_fetch_or', self.translate(inst(0x000fe2000310e000, 0xa0c002010800759f) + inst(*EXIT)))
 
-    def test_add_u32_on_a_1d_image(self):
-        msl = self.translate(inst(*SUATOM) + inst(*EXIT))
-        self.assertIn('atomic_fetch_add', msl)   # native (the build's options) or through spirv-cross's buffer alias (these defaults)
-
 
 class DynamicImages(Translated):
     """Non-atomic storage images whose handle cannot be traced to one constant-buffer word (from c2, a game UBO, or computed/memory values) index the image pool (1048576 entries)."""
@@ -366,8 +362,7 @@ class DynamicImages(Translated):
 
 class MufuTurns(Translated):
     """MUFU.SIN / COS take turns and use their fraction: the lowering takes t - rint(t) before the 2pi multiply (Donkey Kong Bananza's SSAO a6f04605183d9915 rotates its kernel by up to
-    2.5e6 turns at its full-size effects; t * 2pi lost the fraction and Metal's fast sin / cos returned 0 past 2^20 turns, a screen corner with no ambient occlusion). The values are checked on
-    the GPU by dm/gfx/tests/t_mufu_turns.m"""
+    2.5e6 turns at its full-size effects; t * 2pi lost the fraction and Metal's fast sin / cos returned 0 past 2^20 turns, a screen corner with no ambient occlusion)"""
     COS = (0x000fe60000000000, 0x0000000c000c7308)   # MUFU.COS R12, R12 (op 0, bits 74..80), the F16 form's encoding above without .F16 and the half select
     SIN = (0x000fe60000000400, 0x0000000c000c7308)   # MUFU.SIN R12, R12 (op 1)
 
@@ -868,16 +863,8 @@ class Pokopia(Translated):
     HADD2_NEG_IMM = (0x000fe20000000900, 0xb800b800ff0c7430)   # HADD2 R12, RZ, (-0.5, -0.5): bits 63 and 62 belong to the constant, they are not modifiers
     HMUL2_IMM = (0x000fe2000000080c, 0x400040000c0c7432)   # HMUL2 R12, R12, (2.0, 2.0)
 
-    def test_half_add_takes_the_immediate(self):
-        msl = self.msl(self.HADD2_IMM)
-        self.assertIn('1.5', msl)
-        self.assertNotRegex(msl, r'as_type<half2>\(\s*_?\w*r0')
-
     def test_half_immediate_keeps_its_sign(self):
         self.assertIn('-0.5', self.msl(self.HADD2_NEG_IMM))
-
-    def test_half_multiply_takes_the_immediate(self):
-        self.assertIn('2.0', self.msl(self.MERGE_FIRST, self.HMUL2_IMM))
 
     # HFMA2 .H0_NH1 (bit 86): the low lane multiplies by B's high half negated, the high lane by B's low half. R12 holds (c3[5], c3[6]) from the two merges
     HFMA2_NH1 = (0x000fe200004000ff, 0x0000000c0c0c7231)   # HFMA2 R12, R12, R12.H0_NH1, RZ

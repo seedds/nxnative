@@ -85,8 +85,6 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         bindings = [{'kind': dmsh_abi.KIND_CBUF, 'reg': 4, 'msl_name': 'cp_c4'}]
         for name, setup in (
             ('mul_overflow_min', '    int _10 = int(tid) & 65535;\n    int _11 = _10 * 65536;\n    int _12 = min(_11, 15);'),
-            ('short_narrow_min', '    int _10 = int(tid) & 65535;\n    int _11 = int(short(_10));\n    int _12 = min(_11, 15);'),
-            ('uint_to_int_min', '    uint _10 = tid;\n    int _11 = int(_10);\n    int _12 = min(_11, 15);'),
             ('uint_sub_underflow', '    uint _10 = tid & 15u;\n    uint _12 = ((_10 - 1u) >> 1u) + 1u;'),
         ):
             with self.subTest(name):

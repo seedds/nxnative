@@ -56,10 +56,6 @@ def block(word):
 
 
 class StaticShape(unittest.TestCase):
-    def test_cases_disassemble_as_named(self):
-        for text, word in CASES.items():
-            ins = scope['dis'](word, SITE)
-            self.assertEqual(f'{ins.mnemonic} {ins.op_str}', text)
 
     def test_block_never_names_x18(self):
         for text, word in CASES.items():

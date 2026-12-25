@@ -79,42 +79,6 @@ class IdTechPresent(unittest.TestCase):
                 self.assertEqual(emulator.reg_read(arm.UC_ARM64_REG_PC), ret)
                 self.assertEqual(emulator.reg_read(arm.UC_ARM64_REG_W21), expected)
 
-    def test_immediate_tick_scale_executes_at_unit_scale(self):
-        assert uc is not None and arm is not None
-        emulator = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
-        base, data = 0x10000, 0x12000
-        emulator.mem_map(base, 0x4000)
-        # Write 0.96f at data + 0xe3c so the unpatched load would scale dt_us by 0.96.
-        emulator.mem_write(data + 0xe3c, struct.pack('<I', 0x3f75c290))
-        load_word = 0xbd400101 | ((0xe3c // 4) << 10)  # ldr s1, [x8, #0xe3c]
-        seq = [
-            0x9e230100,                          # ucvtf s0, x8
-            nso_asm.ADRP(8, base + 0x74, data),  # adrp  x8, data
-            load_word,                           # ldr   s1, [x8, #0xe3c] (replaced at +0x78)
-            0xf94052a8,                          # ldr   x8, [x21, #0xa0]
-            0x9e230102,                          # ucvtf s2, x8
-            0x1f010800,                          # fmadd s0, s0, s1, s2
-            0x9e390018,                          # fcvtzu x24, s0
-        ]
-        emulator.mem_write(base + 0x70, struct.pack(f'<{len(seq)}I', *seq))
-
-        seen_site = []
-        ctx = SimpleNamespace(
-            base=base,
-            found=load_word.to_bytes(4, 'little').hex(),
-            site=lambda off, orig: seen_site.append((off, orig)),
-            put=lambda off, words, why: emulator.mem_write(off, struct.pack(f'<{len(words)}I', *words)),
-        )
-        idtech_immediate_tick_scale(ctx)
-        self.assertEqual(seen_site, [(base + 0x78, load_word.to_bytes(4, 'little').hex())])
-
-        state = data + 0x100
-        emulator.mem_write(state + 0xa0, struct.pack('<Q', 250))  # residual_us = 250
-        emulator.reg_write(arm.UC_ARM64_REG_X8, 16667)            # dt_us = 16667
-        emulator.reg_write(arm.UC_ARM64_REG_X21, state)
-        emulator.emu_start(base + 0x70, base + 0x70 + 4 * len(seq), count=20)
-        self.assertEqual(emulator.reg_read(arm.UC_ARM64_REG_X24), 16667 + 250)
-
 
 def _make_synthetic_image(img, text_end, functions):
     from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs

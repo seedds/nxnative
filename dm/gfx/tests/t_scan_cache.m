@@ -325,6 +325,13 @@ static void test_ubd_caches(void) {
     CHECK(ubd_conflict_cs(cs_sbufu, 0) == 1 && cs_sbufu->ubsc_ver == 0, "NVN_RB_SBUFU pointing over upd_lo conflicts even when UBO slot does not");
     bind_ubo_slot(5, 0, other_lo, 256);
     CHECK(ubd_conflict_cs(cs_sbufu, 0) == 0, "rebinding NVN_RB_SBUFU to non-overlapping target clears conflict");
+    // The same through a draw's inline check, for a buffer the shader only reads.
+    NvShader *vs_sbufu = [NvShader new]; vs_sbufu->rf.nb = 1; vs_sbufu->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .reg = 0, .off = 0};
+    NvProg *pr_sbufu = [NvProg new]; pr_sbufu->sh[0] = vs_sbufu;
+    bind_ubo_slot(0, 0, other_lo, 256);
+    CHECK(ubd_conflict(pr_sbufu, &dw, NULL) == 0 && vs_sbufu->ubsc_ver == g_ubd_ver, "a draw's read-only NVN_RB_SBUFU pointing outside upd_lo has no conflict");
+    bind_ubo_slot(0, 0, other2_lo, 256);
+    CHECK(ubd_conflict(pr_sbufu, &dw, NULL) == 1 && vs_sbufu->ubsc_ver == 0, "a draw's read-only NVN_RB_SBUFU pointing over upd_lo conflicts even when UBO slot does not");
     // Deferred OP_UPDATE_UB writing the pointer inside a dedicated UBO slot so it now points to upd_lo.
     uint64_t ptr_lo = base + 40960;
     *(uint64_t *)(uintptr_t)ptr_lo = tbuf2_lo;

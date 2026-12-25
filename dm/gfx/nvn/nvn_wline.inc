@@ -25,15 +25,19 @@ static int wl_wanted(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
 // pass gives it (g_pso_lmap, g_pso_fsfn, as pso_get); built on first need, then kept
 static id<MTLRenderPipelineState> wl_pso(NvProg *pr) {
     NvShader *vs = pr->sh[0], *fs = pr->sh[1];
-    if (!vs || !vs->wlfn) return nil;
+    if (!vs) return nil;
+    nvn_shader_pin_t pin; sh_pin_2(&pin, vs, fs);
+    (void)pull_fn(vs);
+    if (!vs->wlfn) { sh_pin_end(&pin); return nil; }
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, g_pso_lmap != NULL);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);   // the pipeline pulls its streams: no vertex layout in it
     if (g_pso_lmap) { memcpy(k.lmap, g_pso_lmap, 8); k.fsfn = (__bridge void *)g_pso_fsfn; }
     id<MTLRenderPipelineState> h = hm_get_id(&g_pso_wl, &k);
-    if (h || hm_get_id(&g_pso_wl_fail, &k)) return h;
+    if (h || hm_get_id(&g_pso_wl_fail, &k)) { sh_pin_end(&pin); return h; }
     MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, g_pso_fsfn, g_pso_lmap != NULL);
     d.vertexFunction = vs->wlfn; d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
     NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(d, !k.border, &e);
+    sh_pin_end(&pin);
     if (!ps) { hm_put_id(&g_pso_wl_fail, &k, NSNull.null); MLOG("[RED] wide-line pipeline (vertex %s fragment %s): %s", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String); return nil; }
     hm_put_id(&g_pso_wl, &k, ps);
     return ps;
@@ -43,7 +47,8 @@ static int wl_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     NvShader *vs = pr->sh[0];
     static int red;
     #define WL_NO(why) do { if (red++ < 6) MLOG("[RED] wide line (width %.2f, vertex %s) drawn 1 pixel wide: %s", S.line_width, vs->key, why); return 0; } while (0)
-    (void)pull_fn(vs); if (!vs->wlfn) WL_NO("its vertex shader has no wide-line entry (pulling library)");
+    { nvn_shader_pin_t pin; sh_pin_1(&pin, vs); (void)pull_fn(vs); int has_wl = vs->wlfn != nil; sh_pin_end(&pin);
+      if (!has_wl) WL_NO("its vertex shader has no wide-line entry (pulling library)"); }
     if ((dw0 && dw0->mdi_cnt && !mdi_live(dw0->mdi_cnt, dw0->mdi_i)) || (di0 && di0->mdi_cnt && !mdi_live(di0->mdi_cnt, di0->mdi_i))) return 1;   // past a multi-draw's count
     p_draw dwl = dw0 ? *dw0 : (p_draw){0}; p_draw_idx dil = di0 ? *di0 : (p_draw_idx){0};   // an indirect draw's arguments go into these copies
     const p_draw *dw = dw0 ? &dwl : NULL; const p_draw_idx *di = di0 ? &dil : NULL;

@@ -434,10 +434,10 @@ static void tile_case(const char *dir) {
     for (NSNumber *k in facts[@"screen"]) vs->rf.scr_locn |= 1u << k.intValue;
     fs->stage = 1; strcpy(fs->key, "fedcba9876543210_b"); fs->fn = [fl newFunctionWithName:@"main0"];
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
-    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fs->rf.fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.fc_locn[i] = (uint8_t)[c[@"varying_locn"] intValue]; if ([c[@"proj"] intValue]) fs->rf.fc_proj |= 1u << i; }
-    for (NSDictionary *o in facts[@"outputs"]) fs->rf.fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
+    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fs->rf.bf->fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.bf->fc_locn[i] = (uint8_t)[c[@"varying_locn"] intValue]; if ([c[@"proj"] intValue]) fs->rf.fc_proj |= 1u << i; }
+    for (NSDictionary *o in facts[@"outputs"]) fs->rf.bf->fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
     fs->rf.color_known = 1; fs->rf.color_mask = 1;
-    CHECK((vs->rf.scr_locn >> 4 & 1) && fs->rf.nfc == 1 && fs->rf.fc_proj == 1 && fs->rf.fc_locn[0] == 4, "the fixture's facts: screen varying 4 (and 5), one projective sample of 4");
+    CHECK((vs->rf.scr_locn >> 4 & 1) && fs->rf.nfc == 1 && fs->rf.fc_proj == 1 && fs->rf.bf->fc_locn[0] == 4, "the fixture's facts: screen varying 4 (and 5), one projective sample of 4");
     NSError *e = nil;
     id<MTLLibrary> gl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 v(uint i[[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
@@ -569,8 +569,8 @@ static void int_tile_case(void) {
     fs->stage = 1; strcpy(fs->key, "fedcba9876543219_b"); fs->fn = [lib newFunctionWithName:@"fs"];
     fs->bflib = lib; fs->bflib_state = 1;
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
-    fs->rf.nfc = 1; fs->rf.fc_reg[0] = 0; fs->rf.fc_locn[0] = 4; fs->rf.fc_proj = 1;
-    fs->rf.nfo = 2; fs->rf.fo_color[0] = 0; fs->rf.fo_color[1] = 1;
+    fs->rf.nfc = 1; fs->rf.bf->fc_reg[0] = 0; fs->rf.bf->fc_locn[0] = 4; fs->rf.fc_proj = 1;
+    fs->rf.nfo = 2; fs->rf.bf->fo_color[0] = 0; fs->rf.bf->fo_color[1] = 1;
     fs->rf.color_known = 1; fs->rf.color_mask = 0x3;
     tex_t flt, u32;
     target(&flt, 99796);
@@ -634,11 +634,11 @@ static void fpos_case(const char *dir) {
     vs->stage = 0; strcpy(vs->key, "0123456789abcdee_b"); vs->fn = [vl newFunctionWithName:@"main0"]; vs->rf.pos_attr = -1;
     fs->stage = 1; strcpy(fs->key, "fedcba9876543211_b"); fs->fn = [fl newFunctionWithName:@"main0"];
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
-    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; NSArray *f = c[@"frag_pos"]; fs->rf.fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.fc_locn[i] = 0xff;
-        if (f.count == 2) { fs->rf.fc_fpos |= 1u << i; for (int q = 0; q < 2; q++) fs->rf.fc_scale[i][q] = (uint32_t)([f[q][0] intValue] << 16 | [f[q][1] intValue] << 2 | [f[q][2] intValue]); } }
-    for (NSDictionary *o in facts[@"outputs"]) fs->rf.fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
+    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; NSArray *f = c[@"frag_pos"]; fs->rf.bf->fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.bf->fc_locn[i] = 0xff;
+        if (f.count == 2) { fs->rf.fc_fpos |= 1u << i; for (int q = 0; q < 2; q++) fs->rf.bf->fc_scale[i][q] = (uint32_t)([f[q][0] intValue] << 16 | [f[q][1] intValue] << 2 | [f[q][2] intValue]); } }
+    for (NSDictionary *o in facts[@"outputs"]) fs->rf.bf->fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
     fs->rf.color_known = 1; fs->rf.color_mask = 1;
-    CHECK(fs->rf.nfc == 1 && fs->rf.fc_fpos == 1 && fs->rf.fc_scale[0][0] == (6 << 2) && fs->rf.fc_scale[0][1] == (6 << 2 | 1), "the fixture's facts: one sample at the pixel position times c[6].xy");
+    CHECK(fs->rf.nfc == 1 && fs->rf.fc_fpos == 1 && fs->rf.bf->fc_scale[0][0] == (6 << 2) && fs->rf.bf->fc_scale[0][1] == (6 << 2 | 1), "the fixture's facts: one sample at the pixel position times c[6].xy");
     NSError *e = nil;
     id<MTLLibrary> gl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 v(uint i[[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
@@ -717,9 +717,9 @@ static void tiled_case(const char *dir) {
     vs->stage = 0; strcpy(vs->key, "0123456789abcde0_b"); vs->fn = [vl newFunctionWithName:@"main0"]; vs->rf.pos_attr = -1;
     fs->stage = 1; strcpy(fs->key, "fedcba9876543213_b"); fs->fn = [fl newFunctionWithName:@"main0"];
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
-    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fs->rf.fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue];
-        if ([c[@"tiled"] intValue]) { fs->rf.fc_tiled |= 1u << i; fs->rf.fc_locn[i] = 0xfe; } }
-    for (NSDictionary *o in facts[@"outputs"]) fs->rf.fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
+    for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; fs->rf.bf->fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue];
+        if ([c[@"tiled"] intValue]) { fs->rf.fc_tiled |= 1u << i; fs->rf.bf->fc_locn[i] = 0xfe; } }
+    for (NSDictionary *o in facts[@"outputs"]) fs->rf.bf->fo_color[fs->rf.nfo++] = (uint8_t)[o[@"color"] intValue];
     fs->rf.color_known = 1; fs->rf.color_mask = 1;
     CHECK(fs->rf.nfc == 1 && fs->rf.fc_tiled == 1 && !fs->rf.fc_proj && !fs->rf.fc_fpos, "the tiled fixture's facts: one tiled sample on slot 0");
     NSError *e = nil;
@@ -798,7 +798,7 @@ static void tiled_case(const char *dir) {
     CHECK(g_fb_n == 1 && g_fb_tseq != g_draw_seq, "DM_NVN_FB_TILED=0 disables tiled reads");
     g_fb_tiled_mode = saved_mode;
     // Plain varying_locn and unproven proj calls also read from the tile only under ORDER_FRAGMENTS_TILED
-    fs->rf.fc_tiled = 0; fs->rf.fc_proj = 0; fs->rf.fc_locn[0] = 4;
+    fs->rf.fc_tiled = 0; fs->rf.fc_proj = 0; fs->rf.bf->fc_locn[0] = 4;
     clear(MTLClearColorMake(1, 0, 0, 1));
     exec_barrier(NVN_BARRIER_ORDER_FRAGMENTS_BIT);
     fb_prepare(pr);
@@ -821,7 +821,7 @@ static void tiled_case(const char *dir) {
       op_hdr ch = {OP_CLEAR_COLOR, 8 + sizeof(p_clear_color)}, eh = {OP_END, 8};
       memcpy(ops, &ch, 8); memcpy(ops + 8, &cc, sizeof(p_clear_color)); memcpy(ops + ch.size, &eh, 8); mtl_exec(ops); }
     CHECK(g_fb_tiled_bar == 0, "OP_CLEAR_COLOR clears g_fb_tiled_bar");
-    fs->rf.fc_proj = 0; fs->rf.fc_tiled = 1; fs->rf.fc_locn[0] = 0xfe;
+    fs->rf.fc_proj = 0; fs->rf.fc_tiled = 1; fs->rf.bf->fc_locn[0] = 0xfe;
     // Geometry stage refuses tiled reads
     clear(MTLClearColorMake(1, 0, 0, 1));
     exec_barrier(NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);

@@ -92,7 +92,7 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < ZA_SHOW + 3; i++) za_check(0, "compute table slot", i);
     l = cbs_take(); CHECK(l && l->nz == ZA_SHOW + 3 && strstr(l->z[ZA_SHOW - 1], "compute table slot 3 = 0"), "past ZA_SHOW they are counted, the first kept"); free(l);
     {   // Mesh borrows compute reflection: only vb_info remains device-backed among the geometry helpers.
-        nvn_refl rf = {.nb = 6}; uint64_t slots[6] = {0};
+        nvn_rbind _b[6] = {0}; nvn_refl rf = {.nb = 6, .b = _b}; uint64_t slots[6] = {0};
         for (int i = 0; i < 5; i++) rf.b[i] = (nvn_rbind){.kind = NVN_RB_GEOMETRY, .reg = i, .aid = i};
         rf.b[5] = (nvn_rbind){.kind = NVN_RB_SBUFP, .aid = 5};
         g_args_mesh = GEO_MESH_GS_SLOT; za0 = g_za_total;

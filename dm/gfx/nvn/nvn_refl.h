@@ -6,6 +6,8 @@
 // Unit test tests/t_refl.m computes the expectations by hand from real reflection.
 #pragma once
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 enum { NVN_RB_CBUF = 1, NVN_RB_SAMP, NVN_RB_TEX, NVN_RB_IMG, NVN_RB_TBUF,
        NVN_RB_SBUFP, NVN_RB_SUPPORT, NVN_RB_C1, NVN_RB_DRV0, NVN_RB_DRV2, NVN_RB_SAMPT, NVN_RB_UBOP, NVN_RB_TEXU, NVN_RB_SAMPU, NVN_RB_SAMPI, NVN_RB_SBUFU, NVN_RB_TEXD, NVN_RB_SAMPD, NVN_RB_TEXA, NVN_RB_SAMPA, NVN_RB_GEOMETRY, NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_TEXH, NVN_RB_SAMPH, NVN_RB_BORDER, NVN_RB_PUSH, NVN_RB_GMEM, NVN_RB_GMEML, NVN_RB_IMGU, NVN_RB_TBUFU, NVN_RB_CBSIZE, NVN_RB_SBUFQ, NVN_RB_TBIAS, NVN_RB_SBLEN,
@@ -55,7 +57,8 @@ typedef struct {
 } nvn_rbind;
 typedef struct {
     int nb, abi, nv;         // Binding count, argument buffer slot, vertex input count
-    nvn_rbind b[NVN_REFL_MAXB];
+    nvn_rbind *b;            // nb bindings (allocated to nb by nvn_refl_from_json, or NVN_REFL_MAXB / borrowed in tests)
+    uint8_t b_owned;         // 1 when b is heap-owned by this struct and freed by nvn_refl_free
     struct { uint8_t loc, ct, nvn, sh[3]; } v[NVN_REFL_MAXV];   // loc: Metal vertex attribute slot (DXBC input register); nvn: NVN vertex attribute number (the n of HLSL semantic ATTRn);
                                                                 // sh[ct]: Metal attribute index of the input's shadow of that component type in the <key>_bv library (0xff = none; dmsh_vin.py)
     uint8_t has_vin;         // has a shadow-input library <key>_bv (nvn_mtl.m vin_fn)
@@ -88,23 +91,40 @@ typedef struct {
     uint32_t omap; uint8_t omap_known;
     // Merge B step 2 (readable-tile version <key>_bf, dmsh_fetch.py): fragment - nfc redirectable samples (the i-th: texture slot fc_reg, interpolated output fc_locn),
     // bitmap fc_mixed of texture slots with mixed use (these slots must not be redirected to read the tile), nfo outputs (each with color number fo_color); vertex - .xy of interpolated output locn is taken as-is from attribute uv_attr[locn] (-1 = no)
-    uint8_t nfc, fc_reg[32], fc_locn[32], nfo, fo_color[8]; uint64_t fc_mixed[4]; int8_t uv_attr[32];   // fc_mixed: a bit per texture slot 0-255 (slots 128+ are separate texture binds, NVN_SEPTEX_SLOT0)
-    // Vertex - .x / .y of interpolated output locn = fma(.x / .y of attribute uv_aff_attr[locn], scale, offset), where scale / offset reference a uniform: (slot << 16) | (vector 0..4095 << 2) | component
-    int8_t uv_aff_attr[32]; uint32_t uv_aff[32][4];   // [sx, ox, sy, oy]
-    // Projective samples (dmsh_fetch.py 'proj'): fragment - bit i: the i-th redirectable sample reads at in.m_X.xy / in.m_X.w (X = fc_locn[i]); vertex - bit K: interpolated output K is the
-    // clip → screen varying ((x + w) / 2, (w − y) / 2, ·, w) of gl_Position in every entry point (dmsh_fetch.py screen_varyings)
-    uint32_t fc_proj, scr_locn;
-    // Pixel-position samples (dmsh_fetch.py 'frag_pos'): bit i: the i-th redirectable sample reads at (gl_FragCoord.x * U, gl_FragCoord.y * V), fc_scale[i] = {U, V} as uniform references
-    // (slot << 16) | (vector 0..4095 << 2) | component; its fc_locn is 0xff
-    uint32_t fc_fpos; uint32_t fc_scale[32][2];
-    uint32_t fc_tiled;   // calls read from the tile only after a barrier with ORDER_FRAGMENTS_TILED (dmsh_fetch.py 'tiled', nvn_mtl.m fb_tile_plan)
+    uint8_t nfc, nfo;
+    uint32_t fc_proj, scr_locn, fc_fpos, fc_tiled;
+    // Out-of-line Merge-B fetch/affine arrays (~928 B), allocated only when needed.
+    struct nvn_refl_bf {
+        uint8_t fc_reg[32], fc_locn[32], fo_color[8];
+        uint64_t fc_mixed[4];
+        int8_t uv_attr[32], uv_aff_attr[32];
+        uint32_t uv_aff[32][4];   // [sx, ox, sy, oy]
+        uint32_t fc_scale[32][2];
+    } *bf;
     // gmem_map's fixed pointer sources, read before argument-block reuse as well as a fresh encode (nvn_mtl.m gmem_discover).
-    uint8_t ngptr; struct { uint8_t reg; uint16_t off; } gptr[64];   // DMSH_GPTR_MAX, checked in nvn_refl.m
+    uint8_t ngptr;
+    struct nvn_gptr { uint8_t reg; uint16_t off; } *gptr;   // up to DMSH_GPTR_MAX entries when ngptr > 0
     // Ampere LDTRAM per-vertex attributes (dmsh_rewrite.py / dmsh_pvm.py): fragment - bitmask of attribute locations L read per-vertex (pv_mask), and whether <key>_bpv exists (pv_lib);
     // vertex - pre-Apple10 mesh wrapper <key>_bm covering pvm_mask locations, pvm_prims triangles per mesh threadgroup, pvm_pull (1 = reads vertex streams via dmsh_pull slot 16).
     uint32_t pv_mask, pvm_mask; uint8_t pv_lib, pvm_prims, pvm_pull;
     uint8_t *c1;             // c1 constant segment as-is (B): c1_len bytes, malloc'd by nvn_refl_from_json (NULL without one). It was a 4 KB array; Hyrule Warriors: Age of Calamity has 6 KB segments (its soldiers' vertex shaders)
 } nvn_refl;
+
+static inline void nvn_refl_free(nvn_refl *r) {
+    if (!r) return;
+    if (r->b_owned) { free(r->b); r->b = NULL; free(r->bf); r->bf = NULL; free(r->gptr); r->gptr = NULL; r->b_owned = 0; }
+    free(r->c1); r->c1 = NULL;
+}
+static inline void nvn_refl_reset(nvn_refl *r) {
+    if (!r) return;
+    nvn_rbind *b = r->b; struct nvn_refl_bf *bf = r->bf; struct nvn_gptr *gptr = r->gptr; uint8_t owned = r->b_owned;
+    free(r->c1);
+    memset(r, 0, sizeof *r);
+    if (owned && b) memset(b, 0, (size_t)NVN_REFL_MAXB * sizeof *b);
+    if (owned && bf) memset(bf, 0, sizeof *bf);
+    if (owned && gptr) memset(gptr, 0, 64u * sizeof *gptr);
+    r->b = b; r->bf = bf; r->gptr = gptr; r->b_owned = owned;
+}
 
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>

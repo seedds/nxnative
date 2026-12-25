@@ -150,7 +150,7 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("warm_parse reads gzipped manifest rows", 1, gz_lines == 2 && gz_tasks.count == 2);
     NSString *user_tsv = [dir stringByAppendingPathComponent:@"pso_user.tsv"];
     setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t3333333333333333_b\n");   // already in pso_manifest.tsv.gz
     pso_user_record("C\t4444444444444444_b\n");   // new row
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
@@ -178,7 +178,7 @@ int main(void) { @autoreleasepool {
     wp = warm_paths(NULL);
     EXPECT_EQ("warm_paths uses the downloaded manifest without a shader map path", 1, wp.count == 1 && [wp[0] isEqualToString:dl_gz]);
     NSString *dl_user = [dl_root stringByAppendingPathComponent:@"pso_user.tsv"];
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t5555555555555555_b\n");   // already in downloaded manifest
     pso_user_record("C\t6666666666666666_b\n");   // new row
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
@@ -232,7 +232,7 @@ int main(void) { @autoreleasepool {
               [cap_tasks[2]->key isEqualToString:@"3333333333333333_b"]);
 
     // When capped, a skipped seed row built on demand is recorded into pso_user.tsv so the next launch warms it first, while existing user rows stay deduplicated.
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t4444444444444444_b\n");   // already in pso_user.tsv
     pso_user_record("C\t8888888888888888_b\n");   // in seed past cap -> must be promoted into pso_user.tsv
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }

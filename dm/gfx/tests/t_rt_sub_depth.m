@@ -512,7 +512,7 @@ int main(void) { @autoreleasepool {
                 R.rt = rt_c; R.has_rt = 1;
                 S.prog = &test_pg;
                 S.bst[0] = S.bst[1] = &test_pg;
-                memset(&test_fs->rf, 0, sizeof test_fs->rf);
+                nvn_refl_reset(&test_fs->rf);
                 test_fs->rf.color_known = 1; test_fs->rf.color_mask = 1;
                 test_fs->rf.bindless = (uint8_t)bindless;
                 test_fs->rf.nb = 1;
@@ -537,7 +537,7 @@ int main(void) { @autoreleasepool {
                 R.rt = rt_c; R.has_rt = 1;
                 S.prog = &test_pg;
                 S.bst[0] = S.bst[1] = &test_pg;
-                memset(&test_fs->rf, 0, sizeof test_fs->rf);
+                nvn_refl_reset(&test_fs->rf);
                 test_fs->rf.color_known = 1; test_fs->rf.color_mask = 1;
                 test_fs->rf.nb = 1;
                 uint64_t addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf);

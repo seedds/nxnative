@@ -78,7 +78,16 @@ static void make_program(NVNprogram *prog, id<MTLLibrary> lib, NSString *fn_name
     require(sh->ae != nil, "argument encoder builds");
     sh->arg_len = sh->ae.encodedLength;
     strlcpy(sh->key, key, sizeof sh->key);
+    nvn_refl_free(&sh->rf);
     sh->rf = rf;
+    if (rf.nb && rf.b) {
+        sh->rf.b = calloc((size_t)rf.nb, sizeof(nvn_rbind));
+        memcpy(sh->rf.b, rf.b, (size_t)rf.nb * sizeof(nvn_rbind));
+        sh->rf.b_owned = 1;
+    } else {
+        sh->rf.b = NULL;
+        sh->rf.b_owned = 0;
+    }
     NvProg *np = [NvProg new];
     np->sh[5] = sh;
     prog_t *p = (prog_t *)prog;
@@ -202,7 +211,7 @@ int main(void) { @autoreleasepool {
     }
     NVNprogram prog3d;
     {
-        nvn_refl rf = {0}; rf.nb = 2; rf.bindless = 1; rf.pool = 1; rf.tg[0] = rf.tg[1] = rf.tg[2] = 1;
+        nvn_rbind _b[2] = {0}; nvn_refl rf = {.b = _b}; rf.nb = 2; rf.bindless = 1; rf.pool = 1; rf.tg[0] = rf.tg[1] = rf.tg[2] = 1;
         rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMGP, .rw = 1, .dtt = MTLTextureType3D, .dpf = NVN_DPF_UINT, .aid = 0};
         rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1};
         make_program(&prog3d, lib, @"write_3d_from_ssbo", "imgp3d0000000001", rf);
@@ -249,7 +258,7 @@ int main(void) { @autoreleasepool {
     }
     NVNprogram prog2d;
     {
-        nvn_refl rf = {0}; rf.nb = 2; rf.bindless = 1; rf.pool = 1; rf.drv_read[2] = 1; rf.tg[0] = 2; rf.tg[1] = rf.tg[2] = 1;
+        nvn_rbind _b[2] = {0}; nvn_refl rf = {.b = _b}; rf.nb = 2; rf.bindless = 1; rf.pool = 1; rf.drv_read[2] = 1; rf.tg[0] = 2; rf.tg[1] = rf.tg[2] = 1;
         rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMGP, .rw = 1, .dtt = MTLTextureType2D, .dpf = NVN_DPF_UINT, .aid = 0};
         rf.b[1] = (nvn_rbind){.kind = NVN_RB_DRV2, .aid = 1};
         make_program(&prog2d, lib, @"write_2d_from_c2", "imgp2d0000000002", rf);
@@ -281,7 +290,7 @@ int main(void) { @autoreleasepool {
     }
     NVNprogram progbuf;
     {
-        nvn_refl rf = {0}; rf.nb = 2; rf.bindless = 1; rf.pool = 1; rf.tg[0] = 8; rf.tg[1] = rf.tg[2] = 1;
+        nvn_rbind _b[2] = {0}; nvn_refl rf = {.b = _b}; rf.nb = 2; rf.bindless = 1; rf.pool = 1; rf.tg[0] = 8; rf.tg[1] = rf.tg[2] = 1;
         rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMGP, .rw = 1, .dtt = MTLTextureTypeTextureBuffer, .dpf = NVN_DPF_UINT, .aid = 0};
         rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1, .rw = 1};
         make_program(&progbuf, lib, @"rw_buf_from_ssbo", "imgpbf0000000003", rf);
@@ -378,7 +387,7 @@ int main(void) { @autoreleasepool {
     }
     NVNprogram prog_r8, prog_atomic;
     {
-        nvn_refl rf = {0}; rf.nb = 2; rf.bindless = 1; rf.pool = 1; rf.tg[0] = 2; rf.tg[1] = rf.tg[2] = 1;
+        nvn_rbind _b[2] = {0}; nvn_refl rf = {.b = _b}; rf.nb = 2; rf.bindless = 1; rf.pool = 1; rf.tg[0] = 2; rf.tg[1] = rf.tg[2] = 1;
         rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMGP, .rw = 1, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .aid = 0};
         rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1};
         make_program(&prog_r8, lib, @"write_implicit_r8", "imgp2d0000000005", rf);
@@ -468,7 +477,7 @@ int main(void) { @autoreleasepool {
         require(P(nvnTextureInitialize)(&texbuf_rgba32f, &tb), "RGBA32F buffer texture initializes");
         P(nvnTexturePoolRegisterImage)(&textures, 322, &texbuf_rgba32f, NULL);
 
-        nvn_refl rf = {0}; rf.nb = 3; rf.tbias_n = 1; rf.tg[0] = rf.tg[1] = rf.tg[2] = 1;
+        nvn_rbind _b[3] = {0}; nvn_refl rf = {.b = _b}; rf.nb = 3; rf.tbias_n = 1; rf.tg[0] = rf.tg[1] = rf.tg[2] = 1;
         rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 0, .rw = 1, .atom = 1, .dtt = MTLTextureTypeTextureBuffer, .dpf = NVN_DPF_UINT, .aid = 0, .tbx = 1};
         rf.b[1] = (nvn_rbind){.kind = NVN_RB_TBIAS, .aid = 1};
         rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .rw = 1, .aid = 2};
@@ -733,7 +742,7 @@ int main(void) { @autoreleasepool {
         // must upgrade both siblings via fam_decompress preserving offset-0 aliasing, without latching the 2D/FLOAT class.
         NVNprogram prog_dir_2d = {0};
         {
-            nvn_refl rf = {0}; rf.nb = 1; rf.tg[0] = rf.tg[1] = rf.tg[2] = 1;
+            nvn_rbind _b[1] = {0}; nvn_refl rf = {.b = _b}; rf.nb = 1; rf.tg[0] = rf.tg[1] = rf.tg[2] = 1;
             rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 0, .rw = 1, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .aid = 0};
             make_program(&prog_dir_2d, lib, @"write_direct_2d", "imgp2d0000000008", rf);
 

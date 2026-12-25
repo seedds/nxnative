@@ -786,6 +786,33 @@ int main(void) { @autoreleasepool {
               "own_alias_take_over_range evicts idle unheld shared textures in the overwritten range");
         step("alias takeover > 16 and range takeover");
     }
+    {   // Active finalized (ghost) textures touched via own_resolve_ref / own_ghost_touch_batch must be spared by alias_take_over even after g_alias_seen is > ALIAS_IDLE frames old
+        enum { PG = 0xc000 };
+        alias_key kg = akey(PG, 0, NVN_FORMAT_RGBA8); kg.d.width = 64; kg.d.height = 64;
+        alias_key ko = akey(PG, 0, NVN_FORMAT_R32F);  ko.d.width = 64; ko.d.height = 64;
+        id go = [NSObject new];
+        tex_t sg = texture(98901); tex_live(&sg);
+        own_alias_publish(sg.serial, &kg, go);
+        tex_end(&sg);
+        // Re-resolve finalized serial into g_ghost
+        CHECK(own_alias_take(sg.serial, &kg) == go && ghost(sg.serial), "finalized serial enters g_ghost");
+        // Advance ALIAS_IDLE frames so g_alias_seen is stale, then actively use via own_resolve_ref
+        g_frame += ALIAS_IDLE;
+        CHECK(own_resolve_ref(sg.serial) == (__bridge const void *)go, "own_resolve_ref touches g_ghost_use");
+        os_unfair_lock_lock(&g_smu); uint32_t took = own_alias_take_over_locked(&ko); os_unfair_lock_unlock(&g_smu);
+        CHECK(took == 0 && has(&kg) && ghost(sg.serial), "active ghost touched by own_resolve_ref is spared by alias_take_over");
+        // Advance ALIAS_IDLE - 1 frames and touch via own_ghost_touch_batch
+        g_frame += ALIAS_IDLE - 1;
+        uint64_t batch[1] = {sg.serial}; own_ghost_touch_batch(batch, 1);
+        g_frame += ALIAS_IDLE - 1;
+        os_unfair_lock_lock(&g_smu); took = own_alias_take_over_locked(&ko); os_unfair_lock_unlock(&g_smu);
+        CHECK(took == 0 && has(&kg) && ghost(sg.serial), "active ghost touched by own_ghost_touch_batch is spared by alias_take_over");
+        // Once ALIAS_IDLE frames pass with no ghost use, takeover evicts it as before
+        g_frame += ALIAS_IDLE;
+        os_unfair_lock_lock(&g_smu); took = own_alias_take_over_locked(&ko); os_unfair_lock_unlock(&g_smu);
+        CHECK(took == 1 && !has(&kg) && !ghost(sg.serial), "idle ghost past ALIAS_IDLE without use is evicted by alias_take_over");
+        step("active ghost spared by alias_take_over");
+    }
 
     printf("serial owner: %d checks, %d failed\n", checks, failed);
     return failed != 0;

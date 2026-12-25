@@ -30,7 +30,7 @@ static void queue_encoded(void) {
     CHECK("queued present reaches physical encoding", result == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || result == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
     h_nvnSyncFinalize(&sync);
 }
-static tex_t source_n(unsigned i, int n) {   // n x n texels of 73 + i (n at most 16)
+static tex_t source_pending(unsigned i, int n) {   // n x n texels of 73 + i (n at most 16)
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:n height:n mipmapped:NO];
     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d]; uint8_t bytes[1024]; memset(bytes, 73 + i, sizeof bytes);
@@ -38,8 +38,9 @@ static tex_t source_n(unsigned i, int n) {   // n x n texels of 73 + i (n at mos
     tex_t t = {.magic=MAGIC('T','E','X',0), .serial=90001+i};
     t.d.width = t.d.height = n; t.d.depth = t.d.levels = t.d.samples = 1;
     t.d.target = NVN_TEXTURE_TARGET_2D; t.d.format = NVN_FORMAT_RGBA8;
-    serial_put(t.serial, mt); res_add(mt); res_commit(); return t;
+    serial_put(t.serial, mt); res_add(mt); return t;
 }
+static tex_t source_n(unsigned i, int n) { tex_t t = source_pending(i, n); res_commit(); return t; }
 static tex_t source(unsigned i) { return source_n(i, 8); }
 static void pixels(id<MTLTexture> t, int value) {
     id<MTLBuffer> out = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
@@ -131,19 +132,28 @@ static void pacing_case(void) {
     h_nvnWindowFinalize((NVNwindow *)&win);
 }
 static void pending_copy_case(void) {
+    id<MTLBuffer> spare = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    res_add(spare);
     tex_t t = source(0);
     id<MTLSharedEvent> gpu_gate = [g_dev newSharedEvent]; if (!gpu_gate) abort(); [g_q4 waitForEvent:gpu_gate value:1];
     pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = 1; pthread_mutex_unlock(&g_pq_mu);
     uint64_t v0 = g_snap_v;   // a snapshot keeps its present ticket (LNPANDY/NX2Apple#1117): the copy count tells a snapshot from a fallback
+    res_remove(spare);
     CHECK("first snapshot queued", present_enqueue(&t, 1. / 60, NULL, 0, 0, NULL) != 0 && g_snap_v == v0 + 1);
-    CHECK("second snapshot queued", present_enqueue(&t, 1. / 60, NULL, 0, 0, NULL) != 0 && g_snap_v == v0 + 2);
+    CHECK("snapshot leaves a small removal queued", res_pending() && [g_res containsAllocation:spare]);
+    tex_t fresh = source_pending(1, 8);
+    id<MTLTexture> src = serial_get(fresh.serial);
+    CHECK("second source has never been resident", ![g_res containsAllocation:src]);
+    CHECK("second snapshot queued", present_enqueue(&fresh, 1. / 60, NULL, 0, 0, NULL) != 0 && g_snap_v == v0 + 2);
+    CHECK("snapshot commits its new source and the pending removal before the GPU runs",
+          [g_res containsAllocation:src] && ![g_res containsAllocation:spare]);
     present_drop_for_suspend();   // Tickets are free, but the GPU still owns both allocators.
     uint64_t v = g_snap_v, start = now_ns(), ticket = present_enqueue(&t, 1. / 60, NULL, 0, 0, NULL);
     CHECK("pending copy falls back without waiting", ticket != 0 && now_ns() - start < 50000000);
     CHECK("pending copy's allocator was not reused", g_snap_v == v);
     gpu_gate.signaledValue = 1; mtl_drain();
     CHECK("discarded copies finish before drain returns", g_snap_ev.signaledValue >= v);
-    pixels(g_snap[0].tex, 73); pixels(g_snap[1].tex, 73);
+    pixels(g_snap[0].tex, 73); pixels(g_snap[1].tex, 74);
 }
 static void snap_present(const tex_t *t) { present_enqueue(t, 1. / 60, NULL, 0, 0, NULL); mtl_present_flush(); snap_commit_wait(g_snap_v); }
 // A new presented size replaces the ring slot's texture while a present that sampled the old one may still be queued on the GPU (a gate holds the queue): the old texture stays

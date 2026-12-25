@@ -42,10 +42,11 @@ static int census_run(const char *why, unsigned long long *named, unsigned long 
 }
 static int is_ghost(uint64_t k) { __block int r = 0; os_unfair_lock_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); os_unfair_lock_unlock(&g_smu); return r; }
 static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
+static uint64_t res_commits(void) { os_unfair_lock_lock(&g_res_mu); uint64_t n = g_rs_commits; os_unfair_lock_unlock(&g_res_mu); return n; }
 static unsigned waiting(void) { os_unfair_lock_lock(&g_rh_lk); unsigned n = g_rh_n; os_unfair_lock_unlock(&g_rh_lk); return n; }
 static void settle(void) {   // the released textures' fences pass and the deferred releases run (as in t_image_alias)
     mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); mtl_sub_commit(); mtl_drain();
-    dispatch_sync(g_feedback_q, ^{}); defer_drain(); mtl_sub_begin();
+    dispatch_sync(g_feedback_q, ^{}); defer_drain_wait(); res_commit(); mtl_sub_begin();
 }
 static void fill(id<MTLTexture> t, uint8_t v) {
     NSUInteger row = t.width * 8, bytes = row * t.height;
@@ -62,10 +63,33 @@ static int all_zero(id<MTLTexture> t) {
     return 1;
 }
 
+static void check_cap_victim(void) {
+    uint64_t now = 1000000000;
+    rh_desc_key hot = {.width = 731, .height = 411};
+    for (unsigned f = 1; f <= 3; f++) rh_hot_note_locked(&hot, f);
+    for (unsigned i = 0; i < 2 * RH_HOT_N; i++)
+        rh_hot_note_locked(&(rh_desc_key){.width = 100 + i}, 4);
+    CHECK(rh_hot_key_locked(&hot, 4), "one-off descriptions do not flush a frequently requested size");
+    rh_ent e[] = {{.has_tex = 1, .key = hot, .t = now - 20}, {.t = now + 1}, {.has_tex = 1, .t = now - 10}};
+    CHECK(rh_age(&e[1], now) == 0, "a concurrent release cannot look older than the idle timeout");
+    CHECK(rh_cap_victim_locked(e, 3, 0, now, 4) == 2, "evict the oldest cold entry at the cap");
+    e[2].key = hot;
+    CHECK(rh_cap_victim_locked(e, 3, 0, now, 4) == 1, "evict a bare heap before a recent exact match");
+    e[1].key = hot; e[1].has_tex = 1;
+    CHECK(rh_cap_victim_locked(e, 3, 0, now, 4) == 0, "an all-hot cache still gives up the oldest entry");
+    e[1].has_tex = 0;
+    CHECK(rh_cap_victim_locked(e, 3, 0, now + 250000000, 4) == 0, "protection expires even for a frequent descriptor");
+    CHECK(rh_cap_victim_locked(e, 3, 0, now, 34) == 0, "an old burst does not buy permanent protection");
+    memset(g_rh_hot, 0, sizeof g_rh_hot);
+}
+
 int main(void) { @autoreleasepool {
+    check_cap_victim();
     mtl_init(); void *mem = NULL; posix_memalign(&mem, 16384, 64 << 20); memset(mem, 0, 64 << 20);
-    CHECK(rh_cap_bytes(5ull << 30) == RH_CAP_SMALL && rh_cap_bytes(6ull << 30) == RH_CAP && rh_cap_bytes(0) == RH_CAP,
-          "recycled heap cap uses 64 MiB under 6 GiB working set and 256 MiB otherwise");
+    CHECK(rh_cap_bytes(5ull << 30) == RH_CAP_SMALL && rh_cap_bytes(6ull << 30) == RH_CAP && rh_cap_bytes(0) == RH_CAP && rh_cap_bytes(12ull << 30) == RH_CAP_LARGE && rh_cap_bytes(16ull << 30) == RH_CAP_XLARGE,
+          "recycled heap cap uses 64 MiB under 6 GiB, 384 MiB at 12 GiB, 512 MiB at >= 16 GiB, and 256 MiB otherwise");
+    CHECK(rh_idle_ns(6ull << 30) == RH_IDLE_NS && rh_idle_ns(12ull << 30) == RH_IDLE_LARGE_NS,
+          "recycled heap idle window extends on >= 12 GiB working sets");
     CHECK(rh_new_heap_size(8u << 20, 1, 5ull << 30) == (8u << 20) &&
           rh_new_heap_size(8u << 20, 1, 6ull << 30) == (9u << 20) &&
           rh_new_heap_size(64u << 20, 1, 6ull << 30) == (68u << 20) &&
@@ -91,6 +115,7 @@ int main(void) { @autoreleasepool {
         id<MTLTexture> ta = tex_mtl(&a);
         CHECK(ta && ta.heap && ta.width == 640 && ta.height == 360, "a GPU-only pool's target is placed in a heap of its own, at its own size");
         CHECK(resident(ta.heap) && resident(ta), "both the placed texture and its heap are resident");
+        CHECK(res_own_bytes(ta) == 0 && res_own_bytes(ta.heap) > 0, "res_own_bytes counts placement heap once and 0 extra bytes for placed texture");
         CHECK(g_rh_made == 1 && g_rh_reused == 0, "a new heap is counted as made");
         MTLSizeAndAlign need = [g_dev heapTextureSizeAndAlignWithDescriptor:tex_desc(&a, 0)];
         CHECK(ta.heap.size >= rh_new_heap_size(need.size, 1, g_dev.recommendedMaxWorkingSetSize), "the heap meets the working-set-appropriate size");
@@ -100,8 +125,8 @@ int main(void) { @autoreleasepool {
         settle();
     }
     CHECK(first_heap && waiting() == 1, "once its texture is freed the heap waits");
-    CHECK(!first_tex || !resident(first_tex), "the retired placed texture leaves the residency set");
     CHECK(first_heap && resident(first_heap), "and its heap stays resident while it waits");
+    CHECK(!first_tex || !resident(first_tex), "on pool finalization the placed texture itself is no longer resident");
     {
         tex_t b = target(&pool, 95002, 8 << 20, 632, 356); mtl_tex_init(&b);   // another place, a slightly smaller size
         id<MTLTexture> tb = tex_mtl(&b);
@@ -134,7 +159,7 @@ int main(void) { @autoreleasepool {
     {   // memory pressure (mem_pressure_event, mem_trim): a warn does nothing on the Mac, a critical frees every waiting heap at the next submission's start, however fresh,
         // and the idle upload slots' staging blocks
         tex_t g = target(&pool, 95007, 0, 640, 360); mtl_tex_init(&g); id<MTLTexture> tg = tex_mtl(&g);
-        __weak id<MTLHeap> gh = tg.heap; tg = nil; mtl_tex_release(&g); mtl_alias_drop_pool(&pool); settle();
+        __weak id<MTLHeap> gh = tg.heap; __weak id<MTLTexture> gt = tg; tg = nil; mtl_tex_release(&g); mtl_alias_drop_pool(&pool); settle();
         unsigned w0 = waiting(); uint64_t t0 = g_rh_trimmed;
         CHECK(w0 == 3, "three heaps wait, one of them just freed (its target took a waiting heap and gave it back)");
         size_t off; up_begin(); (void)up_alloc(1 << 20, &off); up_flush(); mtl_sub_commit(); mtl_drain(); dispatch_sync(g_feedback_q, ^{});   // a slot's staging block, its batch done
@@ -143,9 +168,12 @@ int main(void) { @autoreleasepool {
         mem_pressure_event(1); mtl_sub_begin();
         CHECK(TARGET_OS_IPHONE || waiting() == w0, "a warn leaves the Mac's waiting heaps alone");
         mtl_sub_commit(); mtl_drain(); mem_pressure_event(2); mtl_sub_begin();
+        mp_census_drain();
+        res_commit();
         slot_blocks = 0; for (int i = 0; i < 3; i++) slot_blocks += g_up_slot_blk[i] != nil;
         CHECK(waiting() == 0 && g_rh_trimmed == t0 + w0 && g_rh_bytes == 0, "a critical frees every waiting heap at the next submission's start");
         CHECK(!gh || !resident(gh), "the fresh heap leaves the residency set too");
+        CHECK(!gt || !resident(gt), "critical mem_trim evicts cached placed texture from residency");
         CHECK(slot_blocks == 0, "the idle upload slots give back their staging blocks");
         CHECK(atomic_load(&g_mp_trims) == 1 && atomic_load(&g_mp_n[2]) == 1, "the trim is counted");
         mtl_sub_commit(); mtl_drain(); mtl_sub_begin();
@@ -159,7 +187,7 @@ int main(void) { @autoreleasepool {
     }
     unsigned before = waiting(); uint64_t trimmed0 = g_rh_trimmed;
     CHECK(before == 3, "three heaps wait");
-    os_unfair_lock_lock(&g_rh_lk); for (unsigned i = 0; i < g_rh_n; i++) g_rh[i].t -= RH_IDLE_NS; os_unfair_lock_unlock(&g_rh_lk);
+    os_unfair_lock_lock(&g_rh_lk); for (unsigned i = 0; i < g_rh_n; i++) g_rh[i].t -= rh_idle_ns(g_dev.recommendedMaxWorkingSetSize); os_unfair_lock_unlock(&g_rh_lk);
     mtl_sub_commit(); mtl_drain(); mtl_sub_begin();   // rh_trim
     CHECK(waiting() == 0 && g_rh_trimmed == trimmed0 + before && g_rh_bytes == 0, "heaps that waited too long are freed when a submission begins");
     CHECK(!first_heap || !resident(first_heap), "and leave the residency set");
@@ -206,6 +234,52 @@ int main(void) { @autoreleasepool {
         id<MTLTexture> tbig = tex_mtl(&big); MTLSizeAndAlign nb = [g_dev heapTextureSizeAndAlignWithDescriptor:tex_desc(&big, 0)];
         CHECK(tbig && tbig.heap && tbig.heap.size >= nb.size && tbig.heap.size <= nb.size + RH_SLACK + 65536, "a large target's new heap is at most RH_SLACK larger than it");
         tbig = nil; mtl_tex_release(&big); mtl_alias_drop_pool(&pool); settle();
+    }
+    {   // Live-pool storage takeover parks (MTLTexture, MTLHeap) resident in g_rh:
+        // (a) exact-descriptor re-creation reuses the resident texture with 0 residency commits,
+        // (b) mismatched-descriptor allocation on the recycled heap evicts the parked texture cleanly.
+        mtl_sub_commit(); mtl_drain(); mem_pressure_event(2); mtl_sub_begin(); mp_census_drain(); res_commit();
+        mem_pressure_event(0);   // restore normal memory pressure before verifying resident parking
+        atomic_store(&g_cur_frame, 1);
+        tex_t s1 = target(&pool, 950010, 0, 640, 360); mtl_tex_init(&s1);
+        id<MTLTexture> ts1 = tex_mtl(&s1);
+        fill(ts1, 0x77);
+        __weak id<MTLHeap> sh1 = ts1.heap;
+        __weak id<MTLTexture> st1 = ts1;
+        ts1 = nil; mtl_tex_release(&s1);
+        atomic_store(&g_cur_frame, 80);
+        tex_t ov = target(&pool, 950011, 0, 1280, 720); mtl_tex_init(&ov);
+        id<MTLTexture> tov = tex_mtl(&ov);
+        CHECK(tov != nil, "overlapping target triggers live-pool storage takeover");
+        settle();
+        CHECK(st1 && resident(st1) && sh1 && resident(sh1), "live-pool takeover keeps placed texture and heap resident while waiting");
+
+        uint64_t c0 = res_commits(), tr0 = g_rh_tex_reused;
+        tex_t s2 = target(&pool, 950012, 8 << 20, 640, 360); mtl_tex_init(&s2);
+        id<MTLTexture> ts2 = tex_mtl(&s2);
+        res_commit();
+        CHECK(ts2 && st1 && ts2 == st1 && ts2.heap == sh1 && g_rh_tex_reused == tr0 + 1 && res_commits() == c0,
+              "same-descriptor rh_texture reuses resident placed texture with 0 residency commits");
+        CHECK(all_zero(ts2), "reused resident placed texture is zero-cleared");
+
+        ts2 = nil; mtl_tex_release(&s2);
+        atomic_store(&g_cur_frame, 160);
+        tex_t ov2 = target(&pool, 950013, 8 << 20, 1280, 720); mtl_tex_init(&ov2);
+        (void)tex_mtl(&ov2);
+        settle();
+
+        tex_t s3 = target(&pool, 950014, 16 << 20, 632, 356); mtl_tex_init(&s3);
+        id<MTLTexture> ts3 = tex_mtl(&s3);
+        res_commit();
+        CHECK(ts3 && ts3.heap == sh1, "mismatched-descriptor target reuses the parked heap");
+        CHECK(!st1 || !resident(st1), "mismatched-descriptor allocation evicts parked texture from residency");
+        CHECK(all_zero(ts3), "mismatched-descriptor allocation is zero-cleared");
+
+        tov = nil; ts3 = nil;
+        mtl_tex_release(&ov); mtl_tex_release(&ov2); mtl_tex_release(&s3);
+        mtl_alias_drop_pool(&pool);
+        settle();
+        atomic_store(&g_cur_frame, 0);
     }
     mtl_sub_commit(); mtl_drain(); free(mem);
     printf("t_rt_recycle: %d checks, %d failed\n", checks, failed); return failed != 0;

@@ -294,6 +294,31 @@ static void test_compact_ops_and_chain(void) {
     free(mem);
 }
 
+static void test_q1_residency(void) {
+    uint64_t need[2] = {0, 0};
+    id<MTLBuffer> spare = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> dst = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    mtl_sub_begin();
+    res_add(spare); res_commit(); res_remove(spare);
+    mtl_sub_route(1, need);
+    mtl_sub_commit();
+    CHECK(mtl_sub_mq() == 1 && res_pending() && [g_res containsAllocation:spare],
+          "Q1 leaves a small removal resident until the next addition");
+
+    mtl_sub_begin();
+    res_add(dst);
+    id<MTL4ComputeCommandEncoder> ce = [g_cb computeCommandEncoder];
+    [ce fillBuffer:dst range:NSMakeRange(0, dst.length) value:0x5a];
+    m4_end(ce);
+    mtl_sub_route(1, need);
+    uint64_t fence = mtl_sub_commit();
+    CHECK(mtl_sub_mq() == 1 && [g_res containsAllocation:dst] && ![g_res containsAllocation:spare],
+          "Q1 commits its new destination together with the pending removal");
+    CHECK(mtl_wait(fence, 2000000000ull) && !mtl_last_commit_error() && *(uint32_t *)dst.contents == 0x5a5a5a5au,
+          "the first Q1 fill reaches the new destination");
+    res_remove(dst); res_commit();
+}
+
 static void test_q1_state_and_sub_merge_and_wait_publish(void) {
     printf("=== test_q1_state_and_sub_merge_and_wait_publish ===\n");
     // Drain prior real submissions (e.g. test_compact_ops_and_chain) before resetting synthetic state
@@ -1764,6 +1789,7 @@ int main(void) {
     }
     CHECK(q2_active() && g_q4b != nil && g_evq[0].signaledValue >= f_pre && g_evq[1].signaledValue >= f_pre && atomic_load(&g_qdone[0]) >= f_pre && atomic_load(&g_qdone[1]) >= f_pre,
           "mtl_q2_activate drains prior Q0 work and initializes g_evq/g_qdone to pre-activation fence");
+    test_q1_residency();
     test_waitsync_intervening_q0_and_barrier();
     test_cross_queue_completion();
     test_qf2_and_sync();

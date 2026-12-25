@@ -94,12 +94,19 @@ void own_ghost_touch_batch(const uint64_t *serials, size_t n);   // refresh ghos
 typedef struct { uint64_t pool; int64_t off; nvn_texdesc d; } alias_key;
 enum { ALIAS_CELL = 16,          // the index's cells: 64 KB of a pool
        ALIAS_IDLE = 8,           // frames without a lookup that make a shared entry idle to a takeover (frames: a game makes many submissions a frame, Ocarina of Time about 25)
-       ALIAS_IDLE_SUBS = 512 };  // or submissions without one, so a stretch with no present (the frame stands still) still lets a takeover reclaim scratch storage
+       ALIAS_IDLE_SUBS = 512,    // or submissions without one, so a stretch with no present (the frame stands still) still lets a takeover reclaim scratch storage
+       ALIAS_IDLE_SCRATCH = 60,  // extended grace (frames, ~1 s) for small COMPRESSIBLE GPU-only scratch RTs on >= 12 GiB working sets when unheld scratch bytes stay under budget
+       ALIAS_SCRATCH_MAX_BYTES = 5u << 20 };  // <= 5 MiB texture size (covers 960x540 RGBA16F tile alignment while excluding >= 8 MiB 1080p targets)
 // Resolution: each takes g_smu, and a texture it publishes under a serial is published in the same hold as the lookup or the check (borrowed, as a serial lookup)
 id own_alias_take(uint64_t serial, const alias_key *k);                 // k's shared texture, marked looked up and published under serial (tex_put); nil (nothing changed) when k has none
 id own_alias_publish(uint64_t serial, const alias_key *k, id o);        // registration: o takes k's bytes over (the entries of the pool it overlaps under another description go, unless a
                                                                         // live entry or a pin holds them or a lookup found them lately), goes in under k and is published under serial.
                                                                         // → what serial resolves to now: o, or the texture another thread registered under k first (o is then the caller's to retire)
+id own_alias_publish_ex(uint64_t serial, const alias_key *k, id o, uint8_t scratch_rt, uint32_t approx_bytes);   // own_alias_publish with optional small COMPRESSIBLE GPU-only scratch-RT tag & byte accounting
+void own_alias_set_scratch_budget(uint64_t cap_bytes, uint32_t idle_frames);   // configure working-set-aware scratch-RT grace cap (0 B / ALIAS_IDLE on < 6 GiB or under memory pressure)
+uint64_t own_alias_scratch_bytes(void);                                        // lock-free read of unheld tagged scratch-RT bytes currently in g_alias
+uint32_t own_alias_trim_scratch_locked(uint64_t target_bytes, uint64_t *bytes_freed);   // reclaim unheld tagged scratch-RT entries (caller holds g_smu; e.g. on mem_trim)
+uint32_t own_alias_trim_scratch(uint64_t target_bytes, uint64_t *bytes_freed);          // lock-acquiring wrapper for submit-thread periodic cap enforcement
 id own_alias_take_retired(const alias_key *k);                          // k's shared texture, marked looked up without a g_ghost entry (retired buffer textures live in g_alias alone)
 id own_alias_publish_retired(const alias_key *k, id o);                 // same as own_alias_publish without a g_ghost entry (retired buffer textures live in g_alias alone)
 uint32_t own_alias_take_over_range(const void *pool, int64_t lo, int64_t hi);   // evict idle unheld shared textures in pool overlapping [lo, hi) (e.g. overwritten by an NvPkg CPU upload)

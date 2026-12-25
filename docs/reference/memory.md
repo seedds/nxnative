@@ -967,6 +967,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Check:** `t_serial_owner` (a pool's live object holding a packaged texture and a finalized serial holding the package's texture both lose their entries, each noted, another pool's texture keeps its own, and the object's later Finalize ends nothing; `own_check_locked` checks the pool index against the live texture objects; it fails without the index), `t_rt_recycle` (a 32 MB target whose pool is finalized while its texture object is live is freed, its heap waits in the recycled list, a lookup makes nothing; 3 checks fail without the fix), `t_readback` (`stale_pools`: a live packaged or sparse texture of a finalized pool reads as an empty slot and nothing is uploaded).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) ([PR #2775](https://github.com/seedds/nxnative/pull/2775), which found the holder with a trace of every texture of 256 MB or more). On the Mac with the iPhone's settings, Kakariko Village to Hyrule Field and back from the 2026-11-13 save (2026-11-15, the PR's version of the fix, which treats this shared target the same way): the old heap was let go about 330 submissions after the pool's Finalize, the set in the field was 3,850 MB against 4,211 MB, and the peak after a commit at the village load 4,142 MB against 4,375 MB. Whether the iPhone 17 now survives the castle-grounds load is **open**: no phone run has had the fix.
 
+### Recycled heaps lost frequently reused texture descriptors at the byte cap
+
+- **Symptom:** Repeated target sizes require new Metal texture descriptors and residency changes despite the presence of reusable heaps.
+- **Cause:** A burst of unique sizes displaced recurring descriptors from the history. At capacity, trimming also discarded the oldest entry even when a bare heap or cold texture was available. A concurrent release after the clock sample could look expired through unsigned subtraction.
+- **Fix:** Retain recent repeated descriptions ahead of one-off ones. At the existing byte cap and without memory pressure, prefer the oldest unprotected entry. Protection expires after 250 ms and cannot prevent eviction when all entries are hot. Compare timestamps before subtracting them. `t_rt_recycle` checks these decisions and exact texture reuse.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#memory).
+
 ### Large render targets over-allocate recycled heaps
 
 - **Symptom:** the Ocarina of Time residency census in [PR #2566](https://github.com/seedds/nxnative/pull/2566) found a 296 MB shadow target in a 333 MB Metal heap.

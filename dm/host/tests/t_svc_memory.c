@@ -721,8 +721,10 @@ static void file_rule(void) {
         assert(!guest_file_mincore_range(fm, span, pg, &dirty1) && dirty1 == 4);
         for (int i = 0; i < 4; i++) assert(!munlock(fm + offs[i], pg));
         assert(!msync(fm, span, MS_SYNC));
+        // Only the written pages have to be clean: a sync can also fill the sparse file's holes, and those pages of zeros, never written here, can still be dirty when msync returns.
         size_t dirty2 = 0;
-        assert(!guest_file_mincore_range(fm, span, pg, &dirty2) && dirty2 == 0);
+        for (int i = 0; i < 4; i++) assert(!guest_file_mincore_range(fm + offs[i], pg, pg, &dirty2));
+        assert(dirty2 == 0);
         assert(!munmap(fm, span));
         close(mfd);
     }
@@ -825,8 +827,8 @@ static void file_bss(void) {
     assert(guest_file_dirty(pg) >= 2.0 * pg);
     assert(!munlock(bss, pg) && !munlock(bss + bss_len - pg, pg));
     assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
-    size_t bss_dirty2 = 0;
-    assert(!guest_file_bss_dirty(pg, &bss_dirty2) && bss_dirty2 == 0);
+    size_t bss_dirty2 = 0;   // of the written pages alone: these files are sparse too (file_rule)
+    assert(!guest_file_mincore_range(bss, pg, pg, &bss_dirty2) && !guest_file_mincore_range(bss + bss_len - pg, pg, pg, &bss_dirty2) && bss_dirty2 == 0);
     double bss_blocks = 0;
     for (int k = 0; k < g_gf_bss[0].nfds; k++) {
         struct stat st;

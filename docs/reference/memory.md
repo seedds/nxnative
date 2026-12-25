@@ -468,6 +468,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Fix:** `ue_malloc.py` matches the two stores at the end of the constructor and resolves the second destination through its relocation. The rewriter replays both stores after the observation gate installs the host vtable. Constructors without the matched sequence retain their existing rewrite.
 - **Found on:** [Bluey's Happy Snaps](../../dm/games/01005970258FE000/README.md) 1.0.6. The stores are at `main+0xaa704` and `main+0xaa714`.
 
+### An allocator constructor that returns with `retab`
+
+- **Symptom:** a null read (`CRASH sig=11 addr=0`) in Unreal's allocation path right after the add-ons mount, before the first frame (`main+0x148f30`, reading the base allocator from its global), although the log says `Unreal's allocator (FMallocBinned3 at …) runs on a host malloc zone` and the rewrite log names the constructor without `publishes the allocator`.
+- **Cause:** the publication matcher above looks for the constructor's end at its first `ret`. A main built with pointer authentication returns with `retab`, so the scan found no end and matched no stores; the global stayed null once the constructor call was cut.
+- **Fix:** `ue_malloc.py` takes `ret`, `retaa` and `retab` as the constructor's end.
+- **Check:** `test_ue_malloc.py` matches the publication before a `retab`. Without the fix that test finds none.
+- **Found on:** BRIGANDINE ABYSS (`040010002804A000`, 1.0.2, Unreal Engine 5.5, getter slot 26): the constructor `main+0xaaae0`, called at `main+0x134b0`, stores the object at `main+0xab020` into `main+0x6f898f8` and returns with `retab` at `main+0xab054`.
+
 ### Devirtualized FMallocBinned3 thread-local allocator callbacks
 
 - **Symptom:** `CRASH sig=11 addr=0` during `sdk: DT_INIT` right after `nninitStartup` replaces `FMallocBinned3` with the host malloc zone (`main+0x92214`, called from `main+0x8fbd8` with `x20` holding the static `FMallocBinned3` object whose vtable is already `g_vtable+0x10`).

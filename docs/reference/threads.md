@@ -216,6 +216,14 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 - **Check:** the host unit tests and `tsan-threads` (the thread tests use the wrappers too; with `DM_WAKE_UNLOCKED=0` as well). Breath of the Wild 1.9.0, M4 Max, three alternating A/B pairs ([PR #1466](https://github.com/seedds/nxnative/pull/1466)): lock-slow samples in the main thread 51–70 → 18, guest threads 503–512 → 494–498 ms/s, CPU energy 1.21 → 1.18 W, 59.8 fps on both. Octopath Traveler II (Unreal, route `battle`, M4 Pro, two runs each of main, this, and this with `DM_WAKE_UNLOCKED=0`): no change beyond run-to-run noise; process CPU 500–552 → 503–542 ms/s (300–440 s), CPU energy 1.45–1.50 → 1.46 W, 59.75 fps and frame p99 18.3 → 18.2 ms, screenshots alike.
 - **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#found-on-this-game).
 
+### A thread that found the scheduler lock taken slept for it
+
+- **Symptom:** `_pthread_mutex_firstfit_lock_wait` under `svc_thread` on every job thread in a `sample` of the host; thread SVCs that do a few hundred nanoseconds of work take microseconds (`SignalToAddress` 2 µs at the median, 7 µs at the 90th percentile).
+- **Cause:** every thread SVC takes `G`, the one scheduler lock, for well under a microsecond, and a job system's dozen threads take it thousands of times a frame. A pthread mutex puts a thread that finds it taken to sleep in the kernel, and coming back takes longer than the hold it waited for, so the threads' next SVCs queue up behind sleeps.
+- **Fix:** `g_lock` (`hle_thread.c`) tries again for 100 passes of about 15 ns before it sleeps. The lock, its holders and what they do under it are unchanged, and Darwin's mutex is first-fit already, so a thread that takes it while others sleep on it is nothing new. `DM_SCHED_LOCK_SPIN=<passes>` sets the count, `0` sleeps at once.
+- **Check:** `t_sched_lock`: a caller that finds the lock held gets it within its tries and does not sleep; with no tries, or a hold longer than them, it sleeps; many threads at the default count lose no update. `tsan-threads`.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game): Hyrule Field at 60 fps on an M3 Max, host against host, three runs each in turn: from the end of a present to the frame's first submit 4.96 → 4.81 ms, the process's CPU 30.4 → 30.0 ms a frame.
+
 ### `SignalToAddress` type 2 with count ≤ 0
 
 - **Symptom:** none seen; found while investigating [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md)'s demo crash, which it did not change (that was the address-space shortage, [Size-aligned regions exhaust the alias address space](memory.md#size-aligned-regions-exhaust-the-alias-address-space)).

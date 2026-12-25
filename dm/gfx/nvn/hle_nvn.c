@@ -922,11 +922,16 @@ static void ft_poll_hit_push(ft_poll_hit **hit, size_t *nhit, size_t *chit, cons
 // falling back to a bounded FT_POLL_BYTES scan on ring overflow.
 void nvn_ft_poll(void) {
     if (!dirty_upload_on() || !atomic_load_explicit(&g_ft_n, memory_order_acquire)) return;
-    static uint64_t checked_dirty, dlog_cur, poll_seq;
+    static uint64_t checked_dirty, dlog_cur, poll_seq, hot_last_ns;
     static size_t full_cur, full_left, hot_cur;
     uint64_t dirty = nvn_dirty_now(), log_now = nvn_dirty_log_now();
     int need_dirty = dirty != checked_dirty || log_now != dlog_cur || full_left != 0;
     int need_hot = atomic_load_explicit(&g_ft_hot_n, memory_order_acquire) != 0;
+    if (need_hot && dm_nvn_frame_count() > 0) {
+        uint64_t now = now_ns();
+        if (hot_last_ns && now - hot_last_ns < 8000000ull) need_hot = 0;
+        else hot_last_ns = now;
+    }
     int need_pend = atomic_load_explicit(&g_ft_pend_n, memory_order_acquire) != 0;
     if (!need_dirty && !need_hot && !need_pend) return;
     static ft_poll_hit *hit; static size_t chit; size_t nhit = 0;

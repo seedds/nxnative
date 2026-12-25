@@ -92,7 +92,7 @@ void own_ghost_touch_batch(const uint64_t *serials, size_t n);   // refresh ghos
 
 // The sharing table. A key's padding is zero (it is hashed): build one with memset or a zeroed initializer, and change a copy's fields
 typedef struct { uint64_t pool; int64_t off; nvn_texdesc d; } alias_key;
-enum { ALIAS_CELL = 16,          // the index's cells: 64 KB of a pool
+enum { ALIAS_CELL = 19,          // the index's cells: 512 KB of a pool (8x fewer cells per multi-MB RT than 64 KB)
        ALIAS_IDLE = 8,           // frames without a lookup that make a shared entry idle to a takeover (frames: a game makes many submissions a frame, Ocarina of Time about 25)
        ALIAS_IDLE_SUBS = 512 };  // or submissions without one, so a stretch with no present (the frame stands still) still lets a takeover reclaim scratch storage
 // Resolution: each takes g_smu, and a texture it publishes under a serial is published in the same hold as the lookup or the check (borrowed, as a serial lookup)

@@ -599,9 +599,10 @@ memory-ounce: $(B)/t_svc_memory_ounce
 memory-16k: $(B)/t_svc_memory_16k
 	$(B)/t_svc_memory_16k
 memory: memory-base memory-unlimited memory-ounce memory-16k
+# A 256 MB alias region instead of 64 GB: every QueryMemory walks the region's page bits, and TSan instruments each read (145 s on GitHub's runner). memory-base has the full size
 memory-tsan: $(B)/t_svc_memory_tsan
-	$(B)/t_svc_memory_tsan
-	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_tsan --stack-probe
+	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_tsan
+	DM_ALIAS_SIZE=0x10000000 DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_tsan --stack-probe
 memory-dirty: $(B)/t_svc_memory_dirty
 	$(B)/t_svc_memory_dirty
 memory-profile: $(B)/t_svc_memory
@@ -654,7 +655,7 @@ tsan-threads:
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
 tsan-run-save-sync: $(B)/t_save_sync | $(B)
 	@mkdir -p "$(abspath $(B))/tmp-save-sync"
-	TMPDIR="$(abspath $(B))/tmp-save-sync" $(B)/t_save_sync
+	TSAN_OPTIONS="$$TSAN_OPTIONS:atexit_sleep_ms=0" TMPDIR="$(abspath $(B))/tmp-save-sync" $(B)/t_save_sync   # its many children would each sleep TSan's second at exit
 tsan-run-net: $(B)/t_net_eventfd $(B)/t_net_loopback $(B)/t_net $(B)/t_net_resolve $(B)/t_ssl $(B)/t_ldn
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback

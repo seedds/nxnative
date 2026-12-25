@@ -1039,6 +1039,39 @@ static void reuse_tables_case(void) {
     CHECK(d != a && d.length == 0x20000, "a larger table is its own buffer");
     pool_table_give(b, -1, 0); pool_table_give(c, -1, 0); pool_table_give(d, -1, 0);
 }
+// A tiny first segment can finish well before replay reaches the coarse threshold.
+static void adaptive_cut_case(void) {
+    if (cut_draws() != 64 || g_cut_explicit || !cut_adapt_on()) return;
+    tex_t colour; target(&colour, 99809);
+    rec_drain();
+    for (int i = 0; i < 20000 && rx_work_pending(); i++) usleep(100);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour;
+    clear(MTLClearColorMake(0, 0, 1, 1));
+    uint64_t frame = atomic_exchange(&g_cur_frame, 123), prev = g_frame_cut_f, cuts = g_frame_cuts;
+    g_frame_cut_f = 123; g_frame_cuts = 1;
+    g_stat_draw = g_cut_draw0 + 64;
+    CHECK(g_enc && !sub_cut_ready(), "adaptive cut: leave a small open pass intact");
+    rp_end();
+    atomic_fetch_add(&g_rx_queued, 1);
+    CHECK(!sub_cut_ready(), "adaptive cut: the encode thread still has a segment");
+    atomic_fetch_sub(&g_rx_queued, 1);
+    atomic_fetch_add(&g_rx_busy_hold, 1);
+    CHECK(!sub_cut_ready(), "adaptive cut: the GPU is busy");
+    g_cut_copy = 1;
+    CHECK(sub_cut_ready(), "adaptive cut: copies still bypass coarsening");
+    g_cut_copy = 0;
+    g_stat_draw = g_cut_draw0 + 1024;
+    CHECK(sub_cut_ready(), "adaptive cut: a full segment still reaches the busy policy");
+    atomic_fetch_sub(&g_rx_busy_hold, 1);
+    g_stat_draw = g_cut_draw0 + 63;
+    CHECK(!sub_cut_ready(), "adaptive cut: keep the minimum size when idle");
+    g_stat_draw++;
+    sub_cut();
+    CHECK(g_frame_cuts == 2 && g_cut_draw0 == g_stat_draw, "adaptive cut: submit the next completed pass to an idle GPU");
+    atomic_store(&g_cur_frame, frame); g_frame_cut_f = prev; g_frame_cuts = cuts;
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "adaptive cut: both segments completed");
+}
 // A cut with earlier work up to cut_busy_limit() stays a boundary for the game's timestamps and does not commit until the GPU has room (read from g_q4's shared event, not stale
 // commit feedback); a report after it takes that boundary's time. With the encode thread on, the segment is split on the submit thread and held on the encode thread until the GPU has room
 static void cut_boundary_case(void) {
@@ -2047,6 +2080,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     pool_depth_case();
     reuse_tables_case();
     pool_depth_snapshot_case();
+    adaptive_cut_case();
     cut_boundary_case();
     report_value_bracket_case();
     merge_case();

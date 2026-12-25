@@ -1188,6 +1188,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Note:** with the encode thread (`DM_NVN_ENC_THREAD`) a segment's commit record is handed to it at once (`rec_publish` in `sub_cut`), not when its block of records fills. Breath of the Wild on an M2 Max (encode thread and snapshots, `DM_FPS_TARGET=120`): the frame's wait on its newest fence 12.5 ms with `DM_NVN_CUT=0`, 5.6 ms with 64, 5.35 ms with 16.
 - **Note:** MacNativeGames moved its cut to 30 draws for the first segment and 40 after (`2fa27d7`; uncapped Tears of the Kingdom in a shrine, 10.77 → 10.60 ms a frame). At this repository's 60 fps cap the size changes nothing where the GPU finishes inside the frame: Breath of the Wild outdoors on an M4 Pro (2026-10-26, the outdoor seed of the [BotW Mac routes](../../dm/games/01007EF00011E000/README.md#mac-routes), frames 3,001–5,700, cut 64) waited on its fence 0.02 ms a frame on average (`@sync_ms`), with GPU span 10.8 ms. The default stays 64; a GPU-bound device (an iPhone) is where a smaller cut could show, through `DM_NVN_CUT`.
 
+### The GPU finishes a short first segment and waits for replay
+
+- **Symptom:** Metal timestamps show a short first pass, a gap, then several expensive passes in one segment.
+- **Cause:** after one cut, replay required 1,024 more draws even when the encode thread and the GPU had already finished the first segment. A completed pass could sit on the CPU while the next one was translated.
+- **Fix:** with the default adaptive policy (`DM_NVN_CUT_ADAPT=1`), `sub_cut_ready` returns to the 64-draw threshold at a pass boundary when both the deferred commit count and the queue's shared event show no pending work. Keep the 1,024-draw threshold inside a pass or while busy. Explicit `DM_NVN_CUT`, copies, merging, timestamps and the final fence follow the existing [segment rules](#submissions-handed-to-the-gpu-in-segments). `t_feedback` covers queued, executing and idle segments.
+- **Check:** `DM_NVN_GPUPROF` reports CPU start and duration for each encoder on the submit thread, in addition to Metal's GPU start and duration. Compare intervals within each timeline. Their zero points differ.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### A submission copied whole before its first commands could start
 
 - **Symptom:** The GPU finishes the previous frame and waits while the game thread copies the first submission of the next frame.

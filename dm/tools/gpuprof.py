@@ -8,7 +8,7 @@ line per phase. This tool reads both:
   gpuprof.py log.txt                       per-frame totals, then the mean per frame of each pass shape (size, colours, depth, formats), by GPU time
   gpuprof.py log.txt --by class            the same by size class relative to the frame's largest colour pass (full, half, quarter ... per axis: the same for every game)
   gpuprof.py log.txt --frames 600 1200     only those frames
-  gpuprof.py log.txt --timeline 600        every encoder of frame 600 in GPU order, with the idle gaps between them
+  gpuprof.py log.txt --timeline 600        every encoder in GPU order, with gaps and submit-thread times when available
   gpuprof.py log.txt --ab                  the [ab] phases: medians per configuration and the difference from the base
 
 Times are GPU timestamps taken where each encoder begins and ends (relaxed: encoders may overlap), so the sum over encoders is not the frame's GPU time; the frame line's
@@ -19,6 +19,7 @@ import argparse, collections, re, statistics, sys
 ENC = re.compile(r'\[gpuprof\] F(\d+)\s+(\d+)\s+([\d.]+) us (render pass|compute / copy)(.*)')
 RP = re.compile(r'^ (\d+) (\d+)x(\d+) colors (\d+) depth (\d+) loads (\d+) draws (\d+) start ([+-][\d.]+) seg (\d+)(?: load (\d+) KB store (\d+) KB)?(?: fmt (\d+)/(\d+))?')
 CP = re.compile(r'^ after pass (\d+) start ([+-][\d.]+) seg (\d+) copies (\d+) \(uniform updates (\d+)\) dispatches (\d+)')
+CPU = re.compile(r' cpu start ([+-][\d.]+) duration ([\d.]+) us')
 FRAME = re.compile(r'\[gpuprof\] frame (\d+): render ([\d.]+) ms, compute / copy ([\d.]+) ms over (\d+) encoders.*?first start to last end ([\d.]+) ms')
 AB = re.compile(r'\[ab\] phase (\d+) (\S+): (\d+) frames, GPU p50 ([\d.]+) / p90 ([\d.]+) / mean ([\d.]+) ms, frame p50 ([\d.]+) / p90 ([\d.]+) / mean ([\d.]+) ms'
                 r'(?:; per frame: attachments load ([\d.]+) MB store ([\d.]+) MB, passes ([\d.]+))?')
@@ -39,7 +40,8 @@ def fmt_name(v):
     return MTL_FORMATS.get(v, str(v)) if v else '-'
 
 
-Enc = collections.namedtuple('Enc', 'frame idx us kind pass_ w h colors depth loads draws start seg load_kb store_kb cfmt dfmt copies ubd dispatches')
+Enc = collections.namedtuple('Enc', 'frame idx us kind pass_ w h colors depth loads draws start seg load_kb store_kb cfmt dfmt copies ubd dispatches cpu_start cpu_us',
+                             defaults=(None, None))
 
 
 def parse(lines):
@@ -61,6 +63,8 @@ def parse(lines):
                 if not c: continue
                 e = Enc(f, idx, us, 'C', int(c.group(1)), 0, 0, 0, 0, 0, 0, float(c.group(2)), int(c.group(3)), 0, 0, 0, 0,
                         int(c.group(4)), int(c.group(5)), int(c.group(6)))
+            cpu = CPU.search(rest)
+            if cpu: e = e._replace(cpu_start=float(cpu.group(1)), cpu_us=float(cpu.group(2)))
             frames.setdefault(f, []).append(e)
             continue
         m = FRAME.search(line)
@@ -147,6 +151,29 @@ def ab_summary(phases, skip=1):
     return res
 
 
+def timeline(frame, encoders):
+    # A snapshot can produce another report with the same frame number and its own
+    # zero point. Combining the two would put its last passes in the first GPU gap.
+    groups = []
+    for enc in encoders:
+        if not groups or enc.idx <= groups[-1][-1].idx: groups.append([])
+        groups[-1].append(enc)
+    for es in groups:
+        es = sorted(es, key=lambda e: e.start); end = es[0].start
+        print(f'Frame {frame} has {len(es)} encoders in GPU order. Start, duration and gaps are in us.')
+        if any(e.cpu_start is not None for e in es):
+            print('Submit-thread CPU and GPU starts are relative to the first encoder on each timeline.')
+        for e in es:
+            gap = max(0.0, e.start - end); end = max(end, e.start + e.us)
+            if e.kind == 'R':
+                what = (f'pass {e.pass_} {e.w}x{e.h} {e.colors}c{"+d" if e.depth else ""} draws {e.draws} loads {e.loads} '
+                        f'load {e.load_kb} KB store {e.store_kb} KB {fmt_name(e.cfmt)}/{fmt_name(e.dfmt)}')
+            else:
+                what = f'compute / copy after pass {e.pass_}: copies {e.copies} (uniform updates {e.ubd}) dispatches {e.dispatches}'
+            cpu = f'  CPU {e.cpu_start:+8.1f} {e.cpu_us:7.1f}' if e.cpu_start is not None else ''
+            print(f'  {e.idx:4d} {e.start:+10.1f} {e.us:8.1f}{"  gap %.1f" % gap if gap >= 1 else "":>12s}{cpu}  {what}')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('log', help='the run log or Documents/log.txt')
@@ -182,16 +209,7 @@ def main(argv=None):
     if a.timeline is not None:
         es = frames.get(a.timeline)
         if not es: print(f'frame {a.timeline} was not profiled; profiled: {" ".join(map(str, list(frames)[:20]))}', file=sys.stderr); return 1
-        es = sorted(es, key=lambda e: e.start); end = es[0].start
-        print(f'frame {a.timeline}: {len(es)} encoders in GPU order (start and duration in us; gap = idle before it)')
-        for e in es:
-            gap = max(0.0, e.start - end); end = max(end, e.start + e.us)
-            if e.kind == 'R':
-                what = (f'pass {e.pass_} {e.w}x{e.h} {e.colors}c{"+d" if e.depth else ""} draws {e.draws} loads {e.loads} '
-                        f'load {e.load_kb} KB store {e.store_kb} KB {fmt_name(e.cfmt)}/{fmt_name(e.dfmt)}')
-            else:
-                what = f'compute / copy after pass {e.pass_}: copies {e.copies} (uniform updates {e.ubd}) dispatches {e.dispatches}'
-            print(f'  {e.idx:4d} +{e.start:9.1f} {e.us:8.1f}{"  gap %.1f" % gap if gap >= 1 else "":>12s}  {what}')
+        timeline(a.timeline, es)
         return 0
 
     for f, es in frames.items():

@@ -16,11 +16,11 @@ def rp(f, i, us, pas, w, h, nc, d, draws, start, ld, st, cf, df, seg=0):
 LOG = [
     'boot: env DM_NVN_GPUPROF=every:600 (Documents/env.txt)',
     # frame 600: a G-buffer (4 colours + depth), a full-size lighting pass, a shadow map, a tiny pass and a copy; 20 us idle before the lighting pass
-    rp(600, 0, 400.0, 10, 1600, 900, 4, 1, 300, 0.0, 0, 28125, 70, 260),
+    rp(600, 0, 400.0, 10, 1600, 900, 4, 1, 300, 0.0, 0, 28125, 70, 260) + ' cpu start +0.0 duration 230.5 us',
     rp(600, 1, 100.0, 11, 1600, 900, 1, 0, 1, 420.0, 5625, 5625, 115, 0),
     rp(600, 2, 200.0, 12, 2048, 2048, 0, 1, 500, 520.0, 0, 16384, 0, 252),
     rp(600, 3, 10.0, 13, 32, 32, 1, 0, 1, 720.0, 4, 4, 70, 0),
-    f'{P}F600    4     30.0 us compute / copy after pass 13 start +730.0 seg 1 copies 3 (uniform updates 2) dispatches 1',
+    f'{P}F600    4     30.0 us compute / copy after pass 13 start +730.0 seg 1 copies 3 (uniform updates 2) dispatches 1 cpu start +590.0 duration 5.2 us',
     f'{P}frame 600: render 0.71 ms, compute / copy 0.03 ms over 5 encoders (4 render passes, attachments load 5.5 MB store 49.0 MB), first start to last end 0.76 ms; clock proxy: x',
     'an unrelated line [gpuprof] that matches nothing',
     # frame 1200: the same with a slower G-buffer and no copy
@@ -51,6 +51,9 @@ class GpuProf(unittest.TestCase):
         c = self.frames[600][4]
         self.assertEqual((c.kind, c.pass_, c.copies, c.ubd, c.dispatches, c.seg), ('C', 13, 3, 2, 1, 1))
         old = self.frames[1800][0]
+        self.assertEqual((g.cpu_start, g.cpu_us, c.cpu_start, c.cpu_us), (0.0, 230.5, 590.0, 5.2))
+        self.assertIsNone(old.cpu_start)
+        self.assertIsNone(old.cpu_us)
         self.assertEqual((old.load_kb, old.store_kb, old.cfmt), (0, 0, 0))
         self.assertEqual(self.flines[600], {'render_ms': 0.71, 'compute_ms': 0.03, 'encoders': 5, 'span_ms': 0.76})
         self.assertEqual(self.flines[1200]['span_ms'], 0.91)
@@ -89,11 +92,19 @@ class GpuProf(unittest.TestCase):
         self.assertEqual(r['base']['phases'], 2); self.assertAlmostEqual(r['base']['gpu_p50'], 7.1); self.assertAlmostEqual(r['BARRIER']['gpu_p50'], 7.25)
         self.assertEqual(r['base']['passes'], 150.0)
 
+    def test_timeline_separates_restarted_encoder_numbers(self):
+        a, b = self.frames[600][:2]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gpuprof.timeline(600, [a, b, a._replace(us=600.0)])
+        self.assertIn('gap 20.0', out.getvalue())
+        self.assertEqual(out.getvalue().count('Frame 600'), 2)
+
     def test_cli(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'log.txt'; p.write_text('\n'.join(LOG) + '\n')
             for args, want in ((['--by', 'class'], 'full, 4 colours + depth'), (['--timeline', '600'], 'gap 20.0'), (['--ab'], 'BARRIER - base: GPU p50 +0.15 ms'),
-                               (['--frames', '600', '--top', '2'], 'other (3 groups)')):
+                               (['--timeline', '600'], '230.5'), (['--frames', '600', '--top', '2'], 'other (3 groups)')):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out): rc = gpuprof.main([str(p)] + args)
                 self.assertEqual(rc, 0, args); self.assertIn(want, out.getvalue(), args)

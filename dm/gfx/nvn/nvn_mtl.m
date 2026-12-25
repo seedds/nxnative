@@ -520,7 +520,7 @@ static void q4_commit_slow(uint64_t dt, const char *site) {
 // Ends a Metal 4 command buffer, naming the residency sets first (see res_name). A recorded one (DM_NVN_ENC_THREAD) records its end, and the encode thread names them at RO_CB_END.
 // Nothing else calls endCommandBuffer (dm/tools/tests/test_residency_naming.py)
 static void cb_end(id cb, id<MTLResidencySet> also) {
-    if (![cb isKindOfClass:[DmRecCB class]]) res_name(cb, also);
+    if (!g_rec_cb_singleton || cb != (id)g_rec_cb_singleton) res_name(cb, also);
     [(id<MTL4CommandBuffer>)cb endCommandBuffer];
 }
 // A classic command buffer on g_q, the sets named (nothing else calls commandBuffer on g_q: the same test)
@@ -4079,19 +4079,59 @@ static inline void enc_r_end_pass(id e) {
 }
 static inline id<MTL4RenderCommandEncoder> enc_r_begin(MTL4RenderPassDescriptor *d) { if (g_tf_enc) tf_pass_end(); g_q2_used_render = 1; g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 0); id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; g_cb_enc = e; cm_enc_mark(0); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_ft atStages:MTLRenderStageFragment]; gp_begin(e, 'R', d); return e; }
 static inline void enc_r_end(id e) { m4_end(e); }
-static inline void enc_r_pso(__unsafe_unretained id<MTL4RenderCommandEncoder> e, __unsafe_unretained id<MTLRenderPipelineState> p) { [e setRenderPipelineState:p]; }   // the caller holds both: no retain and release a draw
-static inline void enc_r_dss(id<MTL4RenderCommandEncoder> e, id<MTLDepthStencilState> s) { [e setDepthStencilState:s]; }
-static inline void enc_r_viewport(id<MTL4RenderCommandEncoder> e, MTLViewport v) { [e setViewport:v]; }
-static inline void enc_r_scissor(id<MTL4RenderCommandEncoder> e, MTLScissorRect r) { [e setScissorRect:r]; }
-static inline void enc_r_cull(id<MTL4RenderCommandEncoder> e, MTLCullMode m) { [e setCullMode:m]; }
-static inline void enc_r_winding(id<MTL4RenderCommandEncoder> e, MTLWinding w) { [e setFrontFacingWinding:w]; }
-static inline void enc_r_fill(id<MTL4RenderCommandEncoder> e, MTLTriangleFillMode m) { [e setTriangleFillMode:m]; }
-static inline void enc_r_depth_bias(id<MTL4RenderCommandEncoder> e, float u, float s, float c) { [e setDepthBias:u slopeScale:s clamp:c]; }
-static inline void enc_r_depth_clip(id<MTL4RenderCommandEncoder> e, BOOL v) { [e setDepthClipMode:v ? MTLDepthClipModeClip : MTLDepthClipModeClamp]; }
-static inline void enc_r_depth_bounds(id<MTL4RenderCommandEncoder> e, float lo, float hi) { [e setDepthTestMinBound:lo maxBound:hi]; }   // Apple10 GPUs and later (dbnd_hw)
-static inline void enc_r_stencil_ref(id<MTL4RenderCommandEncoder> e, uint32_t f, uint32_t b) { [e setStencilFrontReferenceValue:f backReferenceValue:b]; }
-static inline void enc_r_blend_color(id<MTL4RenderCommandEncoder> e, float r, float g, float b, float a) { [e setBlendColorRed:r green:g blue:b alpha:a]; }
-static inline void enc_r_visibility(id<MTL4RenderCommandEncoder> e, MTLVisibilityResultMode m, NSUInteger o) { [e setVisibilityResultMode:m offset:o]; }
+static inline __attribute__((always_inline)) void enc_r_pso(__unsafe_unretained id<MTL4RenderCommandEncoder> e, __unsafe_unretained id<MTLRenderPipelineState> p) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { rec_putn(RO_R_PSO, 1, 1)[0] = rec_obj(p); return; }
+    [e setRenderPipelineState:p];
+}
+static inline __attribute__((always_inline)) void enc_r_dss(__unsafe_unretained id<MTL4RenderCommandEncoder> e, __unsafe_unretained id<MTLDepthStencilState> s) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { rec_putn(RO_R_DSS, 1, 1)[0] = rec_obj(s); return; }
+    [e setDepthStencilState:s];
+}
+static inline __attribute__((always_inline)) void enc_r_viewport(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLViewport v) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { memcpy(rec_putn(RO_R_VIEWPORT, 0, 6), &v, sizeof v); return; }
+    [e setViewport:v];
+}
+static inline __attribute__((always_inline)) void enc_r_scissor(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLScissorRect sr) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { memcpy(rec_putn(RO_R_SCISSOR, 0, 4), &sr, sizeof sr); return; }
+    [e setScissorRect:sr];
+}
+static inline __attribute__((always_inline)) void enc_r_cull(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLCullMode m) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { rec_putn(RO_R_CULL, 0, 1)[0] = m; return; }
+    [e setCullMode:m];
+}
+static inline __attribute__((always_inline)) void enc_r_winding(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLWinding w) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { rec_putn(RO_R_WINDING, 0, 1)[0] = w; return; }
+    [e setFrontFacingWinding:w];
+}
+static inline __attribute__((always_inline)) void enc_r_fill(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLTriangleFillMode m) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { rec_putn(RO_R_FILL, 0, 1)[0] = m; return; }
+    [e setTriangleFillMode:m];
+}
+static inline __attribute__((always_inline)) void enc_r_depth_bias(__unsafe_unretained id<MTL4RenderCommandEncoder> e, float u, float s, float c) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_BIAS, 0, 3); q[0] = rec_f(u); q[1] = rec_f(s); q[2] = rec_f(c); return; }
+    [e setDepthBias:u slopeScale:s clamp:c];
+}
+static inline __attribute__((always_inline)) void enc_r_depth_clip(__unsafe_unretained id<MTL4RenderCommandEncoder> e, BOOL v) {
+    MTLDepthClipMode cm = v ? MTLDepthClipModeClip : MTLDepthClipModeClamp;
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { rec_putn(RO_R_CLIP, 0, 1)[0] = cm; return; }
+    [e setDepthClipMode:cm];
+}
+static inline __attribute__((always_inline)) void enc_r_depth_bounds(__unsafe_unretained id<MTL4RenderCommandEncoder> e, float lo, float hi) {   // Apple10 GPUs and later (dbnd_hw)
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_DBND, 0, 2); q[0] = rec_f(lo); q[1] = rec_f(hi); return; }
+    [e setDepthTestMinBound:lo maxBound:hi];
+}
+static inline __attribute__((always_inline)) void enc_r_stencil_ref(__unsafe_unretained id<MTL4RenderCommandEncoder> e, uint32_t f, uint32_t b) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_SREF, 0, 2); q[0] = f; q[1] = b; return; }
+    [e setStencilFrontReferenceValue:f backReferenceValue:b];
+}
+static inline __attribute__((always_inline)) void enc_r_blend_color(__unsafe_unretained id<MTL4RenderCommandEncoder> e, float r_, float g_, float b_, float a_) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_BLEND, 0, 4); q[0] = rec_f(r_); q[1] = rec_f(g_); q[2] = rec_f(b_); q[3] = rec_f(a_); return; }
+    [e setBlendColorRed:r_ green:g_ blue:b_ alpha:a_];
+}
+static inline __attribute__((always_inline)) void enc_r_visibility(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLVisibilityResultMode m, NSUInteger o) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_VIS, 0, 2); q[0] = m; q[1] = o; return; }
+    [e setVisibilityResultMode:m offset:o];
+}
 // A GPU address below ZA_LOW handed to Metal by the host: an argument table's slot, an index buffer, an indirect record, an address slot of a shader's argument block (encode_args).
 // No Metal allocation lies that low, so the GPU reads through a base of 0. The M4 Pro and the M6 read 0 there with no error (dm/gfx/tests/t_gpu_fault_kinds), but the M5s of
 // issue #1289 page-faulted at GPU addresses 0 and 0x40, and DM_RES_CHECK cannot see it, as no object is bound. The first ZA_LOG are printed as they come; each command buffer
@@ -4123,48 +4163,78 @@ static inline void at_addr(id t, uint64_t gpu, NSUInteger i, const char *where, 
 // transform feedback and shader arguments; helper passes with their own tables do not change this state.
 // Streams 0..13 map to slots 16..29 and streams 14..15 to slots 14..15 (VB_SLOT). Any non-bind_vbufs write
 // into slots 14..29 (e.g. PULL_SLOT = 16, tessellation slots 14..15) marks that stream dirty in g_vbuf_dirty.
-static inline void enc_r_vbuf_vb(id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu) {
+static inline __attribute__((always_inline)) void enc_r_vbuf_vb(__unsafe_unretained id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu) {
     (void)e; uint32_t bit = 1u << i; za_check(gpu, "vertex table slot", (long)i);
     if ((g_vt_valid & bit) && g_vt_addr[i] == gpu) { g_vbuf_skip++; return; }
-    if (rec_on()) rec_table_op(RO_T_ADDR, g_vt, gpu, i); else [g_vt setAddress:gpu atIndex:i];
+    if (__builtin_expect(rec_on(), 1)) rec_table_op(RO_T_ADDR, g_vt, gpu, i); else [g_vt setAddress:gpu atIndex:i];
     g_vt_addr[i] = gpu; g_vt_valid |= bit; g_vt_stride_valid &= ~bit; g_vbuf_set++;
 }
-static inline void enc_r_vbuf_vb_s(id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu, uint32_t stride) {
+static inline __attribute__((always_inline)) void enc_r_vbuf_vb_s(__unsafe_unretained id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu, uint32_t stride) {
     (void)e; uint32_t bit = 1u << i; za_check(gpu, "vertex table slot", (long)i);
     if ((g_vt_valid & bit) && (g_vt_stride_valid & bit) && g_vt_addr[i] == gpu && g_vt_stride[i] == stride) { g_vbuf_skip++; return; }
-    if (rec_on()) rec_table_addr_stride(g_vt, gpu, stride, i); else [g_vt setAddress:gpu attributeStride:stride atIndex:i];
+    if (__builtin_expect(rec_on(), 1)) rec_table_addr_stride(g_vt, gpu, stride, i); else [g_vt setAddress:gpu attributeStride:stride atIndex:i];
     g_vt_addr[i] = gpu; g_vt_stride[i] = stride; g_vt_valid |= bit; g_vt_stride_valid |= bit; g_vbuf_set++;
 }
-static inline void enc_r_vbuf(id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu) {
+static inline __attribute__((always_inline)) void enc_r_vbuf(__unsafe_unretained id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu) {
     if (i >= 14 && i <= 29) g_vbuf_dirty |= 1u << (i < 16 ? i : i - 16);
     enc_r_vbuf_vb(e, i, gpu);
 }
-static inline void enc_r_args(id<MTL4RenderCommandEncoder> e, MTLRenderStages s, uint64_t gpu, NSUInteger i) {
+static inline __attribute__((always_inline)) void enc_r_args(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLRenderStages s, uint64_t gpu, NSUInteger i) {
     if (s == MTLRenderStageVertex) { enc_r_vbuf(e, i, gpu); return; }
     // A run of mesh draws is drawn with the fragment table as it is when the run is drawn: the run is drawn before the table changes, with the addresses its draws had
     za_check(gpu, "fragment table slot", (long)i);
     uint32_t bit = 1u << i;
     if ((g_ft_valid & bit) && g_ft_addr[i] == gpu) return;
     geo_mesh_ft_change(); g_ft_addr[i] = gpu; g_ft_valid |= bit;
-    if (rec_on()) rec_table_op(RO_T_ADDR, g_ft, gpu, i); else [g_ft setAddress:gpu atIndex:i];
+    if (__builtin_expect(rec_on(), 1)) rec_table_op(RO_T_ADDR, g_ft, gpu, i); else [g_ft setAddress:gpu atIndex:i];
 }
 static inline void enc_r_mesh_table(id<MTL4RenderCommandEncoder> e) {
     if (g_pass_mesh_table) return;
     [e setArgumentTable:g_vt atStages:MTLRenderStageMesh];
     g_pass_mesh_table = 1;
 }
-static inline void enc_r_draw(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n) { g_cm_mdraws++; [e drawPrimitives:p vertexStart:v vertexCount:n]; }
-static inline void enc_r_draw_instanced(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n, NSUInteger i, NSUInteger b) { g_cm_mdraws++; [e drawPrimitives:p vertexStart:v vertexCount:n instanceCount:i baseInstance:b]; }
-static inline void enc_r_draw_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, uint64_t gpu) { za_check(gpu, "indirect draw record", -1); g_cm_mdraws++; [e drawPrimitives:p indirectBuffer:gpu]; }
-static inline void enc_r_draw_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) { za_check(gpu, "index buffer", -1); g_cm_mdraws++; [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; }
-static inline void enc_r_draw_indexed_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) { za_check(gpu, "index buffer", -1); za_check(ind, "indexed indirect draw record", -1); g_cm_mdraws++; [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind]; }
+static inline __attribute__((always_inline)) void enc_r_draw(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n) {
+    g_cm_mdraws++;
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_DRAW, 0, 3); q[0] = p; q[1] = v; q[2] = n; return; }
+    [e drawPrimitives:p vertexStart:v vertexCount:n];
+}
+static inline __attribute__((always_inline)) void enc_r_draw_instanced(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n, NSUInteger i, NSUInteger b) {
+    g_cm_mdraws++;
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_DRAW_INST, 0, 5); q[0] = p; q[1] = v; q[2] = n; q[3] = i; q[4] = b; return; }
+    [e drawPrimitives:p vertexStart:v vertexCount:n instanceCount:i baseInstance:b];
+}
+static inline __attribute__((always_inline)) void enc_r_draw_indirect(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, uint64_t gpu) {
+    za_check(gpu, "indirect draw record", -1); g_cm_mdraws++;
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_DRAW_IND, 0, 2); q[0] = p; q[1] = gpu; return; }
+    [e drawPrimitives:p indirectBuffer:gpu];
+}
+static inline __attribute__((always_inline)) void enc_r_draw_indexed(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) {
+    za_check(gpu, "index buffer", -1); g_cm_mdraws++;
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_DRAW_IDX, 0, 8); q[0] = p; q[1] = n; q[2] = t; q[3] = gpu; q[4] = len; q[5] = i; q[6] = (uint64_t)bv; q[7] = bi; return; }
+    [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi];
+}
+static inline __attribute__((always_inline)) void enc_r_draw_indexed_indirect(__unsafe_unretained id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) {
+    za_check(gpu, "index buffer", -1); za_check(ind, "indexed indirect draw record", -1); g_cm_mdraws++;
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_DRAW_IDX_IND, 0, 5); q[0] = p; q[1] = t; q[2] = gpu; q[3] = len; q[4] = ind; return; }
+    [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind];
+}
 static void ubd_land_compute(void);
 static inline id<MTL4ComputeCommandEncoder> enc_c_begin(void) { if (g_tf_enc) tf_pass_end(); g_cm_enc++; ubd_land_compute(); cm_enc_mark(3); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; g_cb_enc = e; cm_enc_mark(1); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_ct]; gp_begin(e, 'C', nil); return e; }
 static inline void enc_c_end(id e) { m4_end(e); }
-static inline void enc_c_pso(id e, id<MTLComputePipelineState> p) { [e setComputePipelineState:p]; }
-static inline void enc_c_args(id e, uint64_t gpu, NSUInteger i) { (void)e; za_check(gpu, "compute table slot", (long)i); if (rec_on()) rec_table_op(RO_T_ADDR, g_ct, gpu, i); else [g_ct setAddress:gpu atIndex:i]; }
-static inline void enc_c_dispatch(id e, MTLSize n, MTLSize t) { [e dispatchThreadgroups:n threadsPerThreadgroup:t]; }
-static inline void enc_c_dispatch_indirect(id e, uint64_t ind, MTLSize t) { za_check(ind, "indirect dispatch record", -1); [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:ind threadsPerThreadgroup:t]; }
+static inline __attribute__((always_inline)) void enc_c_pso(__unsafe_unretained id e, __unsafe_unretained id<MTLComputePipelineState> p) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { rec_putn(RO_C_PSO, 1, 1)[0] = rec_obj(p); return; }
+    [e setComputePipelineState:p];
+}
+static inline __attribute__((always_inline)) void enc_c_args(__unsafe_unretained id e, uint64_t gpu, NSUInteger i) { (void)e; za_check(gpu, "compute table slot", (long)i); if (__builtin_expect(rec_on(), 1)) rec_table_op(RO_T_ADDR, g_ct, gpu, i); else [g_ct setAddress:gpu atIndex:i]; }
+static inline __attribute__((always_inline)) void enc_c_dispatch(__unsafe_unretained id e, MTLSize n, MTLSize t) {
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_C_DISPATCH, 0, 6); q[0] = n.width; q[1] = n.height; q[2] = n.depth; q[3] = t.width; q[4] = t.height; q[5] = t.depth; return; }
+    [e dispatchThreadgroups:n threadsPerThreadgroup:t];
+}
+static inline __attribute__((always_inline)) void enc_c_dispatch_indirect(__unsafe_unretained id e, uint64_t ind, MTLSize t) {
+    za_check(ind, "indirect dispatch record", -1);
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_C_DISPATCH_IND, 0, 4); q[0] = ind; q[1] = t.width; q[2] = t.height; q[3] = t.depth; return; }
+    [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:ind threadsPerThreadgroup:t];
+}
 static inline id enc_b_begin(id cb) {
     if (cb == g_cb) { g_cm_enc++; cm_enc_mark(3); }
     id e = [cb respondsToSelector:@selector(beginCommandBufferWithAllocator:)] ? [cb computeCommandEncoder] : [cb blitCommandEncoder];
@@ -6404,9 +6474,9 @@ void mtl_q2_wait_q0(uint64_t fence) {
     if (rec_q2_wait(0, 1, fence)) atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
     if (rec_on() && g_rb_started) {
         uint64_t seq = ++g_q2_wait_seq;
-        rec_t *r = rec_put(RO_NOTE, 0);
-        r->a[0] = (uint64_t)(uintptr_t)&g_q2_wait_cmt;
-        r->a[1] = seq;
+        uint64_t *q = rec_putn(RO_NOTE, 0, 2);
+        q[0] = (uint64_t)(uintptr_t)&g_q2_wait_cmt;
+        q[1] = seq;
         rec_publish();
     }
 }
@@ -6858,11 +6928,11 @@ static void q2_commit(DmCommitFB *o, uint64_t fence, int lost_test) {
         else atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q1], 1);
     }
     q2_dep_note(1, fence);
-    if ([g_cb isKindOfClass:[DmRecCB class]]) {
+    if (g_rec_cb_singleton && g_cb == (id)g_rec_cb_singleton) {
         atomic_fetch_add_explicit(&g_rx_queued, 1, memory_order_release);
-        rec_t *r = rec_put(RO_Q2_COMMIT, 1);
-        r->a[0] = rec_obj(o); r->a[1] = fence; r->a[2] = ubc_head();
-        r->a[3] = 1; r->a[4] = wait_v; r->a[5] = (uint64_t)lost_test;
+        uint64_t *q = rec_putn(RO_Q2_COMMIT, 1, 6);
+        q[0] = rec_obj(o); q[1] = fence; q[2] = ubc_head();
+        q[3] = 1; q[4] = wait_v; q[5] = (uint64_t)lost_test;
         if (!lost_test) atomic_store_explicit(&g_q2_sig[1], fence, memory_order_release);
     } else {
         ubc_wait(ubc_head());
@@ -6955,7 +7025,7 @@ uint64_t mtl_sub_commit(void) {
     // upload batches, snapshot copies), a CPU wait for the GPU waits for the fence's signal behind this commit, and a present of the game's own texture waits for this note
     // (sub_commit_wait). The replay used to wait for the encode thread here: Ocarina of Time makes about 30 submissions a frame (one at each event signal), and on the iPhone the GPU
     // sat idle before most of them while the replay waited and then translated the next one (13.6 of 14.8 ms of gaps in a 35 ms frame; docs/reference/rendering.md)
-    if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&g_sub_cmt; r->a[1] = fence; rec_publish(); }
+    if (rec_on() && g_rb_started) { uint64_t *q = rec_putn(RO_NOTE, 0, 2); q[0] = (uint64_t)(uintptr_t)&g_sub_cmt; q[1] = fence; rec_publish(); }
     else atomic_store(&g_sub_cmt, fence);
     g_alloc_fence[g_alloc_cur] = fence;
     g_cb = nil; g_cb_enc = nil;
@@ -42739,11 +42809,11 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
     if (rec_on() && g_rb_started) {   // a block of the encode thread's queue, behind the frame's work (see above)
         if (on_sub_thread()) rec_publish();   // what the submitting thread recorded outside a submission goes first
         rec_blk *b = rec_own_begin();
-        rec_t *r;
-        if (pwait) { id<MTLSharedEvent> pe = g_pres_ev; r = rec_own_put(b, RO_Q_BLOCK, 1); r->a[0] = rec_obj([^{ os_unfair_lock_lock(&g_res_commit_mu); [g_q4 waitForEvent:pe value:pt]; os_unfair_lock_unlock(&g_res_commit_mu); } copy]); }
-        r = rec_own_put(b, RO_COMMIT_REAL, 2); r->a[0] = o ? rec_obj(o) : 0; r->a[1] = rec_obj(cb); r->a[2] = (uintptr_t)"encode thread (snapshot copy)";
-        r = rec_own_put(b, RO_SIGNAL, 1); r->a[0] = rec_obj(g_snap_ev); r->a[1] = v;
-        r = rec_own_put(b, RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&g_snap_cmt; r->a[1] = v;
+        uint64_t *q;
+        if (pwait) { id<MTLSharedEvent> pe = g_pres_ev; q = rec_own_putn(b, RO_Q_BLOCK, 1, 1); q[0] = rec_obj([^{ os_unfair_lock_lock(&g_res_commit_mu); [g_q4 waitForEvent:pe value:pt]; os_unfair_lock_unlock(&g_res_commit_mu); } copy]); }
+        q = rec_own_putn(b, RO_COMMIT_REAL, 2, 3); q[0] = o ? rec_obj(o) : 0; q[1] = rec_obj(cb); q[2] = (uintptr_t)"encode thread (snapshot copy)";
+        q = rec_own_putn(b, RO_SIGNAL, 1, 2); q[0] = rec_obj(g_snap_ev); q[1] = v;
+        q = rec_own_putn(b, RO_NOTE, 0, 2); q[0] = (uint64_t)(uintptr_t)&g_snap_cmt; q[1] = v;
         rec_own_push(b);
     } else {
         os_unfair_lock_lock(&g_res_commit_mu);

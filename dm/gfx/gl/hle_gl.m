@@ -230,6 +230,8 @@ static uint64_t g_serial = 1;                    // serial of the command buffer
 static _Atomic uint64_t g_done;                  // highest serial whose command buffer has completed
 static id<MTLCommandBuffer> g_cb;
 static NSMutableSet<id<MTLSamplerState>> *g_cb_samplers;   // argument buffers do not retain the sampler states they reference
+static __unsafe_unretained id g_cb_smp_fast[16];
+static int g_cb_smp_n;
 static id<MTLRenderCommandEncoder> g_enc;
 static _Atomic uint64_t g_n_draw, g_n_pass, g_n_up, g_n_blit, g_n_pso, g_n_cb;
 static _Atomic uint64_t g_sk_prog, g_sk_pass, g_sk_attr, g_sk_pso;   // draws dropped in draw_setup, by reason
@@ -443,8 +445,10 @@ static id<MTLBuffer> arena_alloc(size_t n, size_t *off) {
 static id<MTLCommandBuffer> g_last_cb; static pthread_mutex_t g_last_mu = PTHREAD_MUTEX_INITIALIZER;
 static void cb_commit_one(id<MTLCommandBuffer> cb) {
     if (cb == g_cb && g_cb_samplers.count) {
-        NSSet *samplers = g_cb_samplers; g_cb_samplers = nil;
+        NSSet *samplers = g_cb_samplers; g_cb_samplers = nil; g_cb_smp_n = 0;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; (void)samplers.count; }];
+    } else if (cb == g_cb) {
+        g_cb_smp_n = 0;
     }
     pthread_mutex_lock(&g_last_mu); [cb commit]; g_last_cb = cb; pthread_mutex_unlock(&g_last_mu); g_n_cb++;
 }
@@ -1699,8 +1703,21 @@ static id<MTLBuffer> blk_buffer(const pblk_t *b, size_t *mo) {
     if (len) memcpy((uint8_t *)mb.contents + *mo, (const uint8_t *)x->mb.contents + off, len);
     return mb;
 }
+static inline void cb_keep_sampler(__unsafe_unretained id<MTLSamplerState> sm) {
+    for (int i = 0; i < g_cb_smp_n; i++) if (g_cb_smp_fast[i] == sm) return;
+    if (g_cb_smp_n < 16) g_cb_smp_fast[g_cb_smp_n++] = sm;
+    if (!g_cb_samplers) g_cb_samplers = [NSMutableSet new];
+    [g_cb_samplers addObject:sm];
+}
+static inline void res_batch_push(id<MTLRenderCommandEncoder> e, __unsafe_unretained id<MTLResource> buf[64], int *n, __unsafe_unretained id<MTLResource> r, int st) {
+    for (int i = 0; i < *n; i++) if (buf[i] == r) return;
+    if (*n == 64) { [e useResources:buf count:64 usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex]; *n = 0; }
+    buf[(*n)++] = r;
+}
 static void bind_uniforms_textures(prog_t *p) {
     id<MTLRenderCommandEncoder> e = g_enc;
+    __unsafe_unretained id<MTLResource> rbuf[2][64];
+    int rn[2] = {0, 0};
     for (int st = 0; st < 2; st++) {
         const shinfo *si = p->si[st];
         id<MTLArgumentEncoder> ae = p->ae[st];
@@ -1716,14 +1733,14 @@ static void bind_uniforms_textures(prog_t *p) {
                 p->ub_serial[st] = g_serial; p->ub_written_gen[st] = p->ub_gen[st];
             }
             [ae setBuffer:p->ub_buf[st] offset:p->ub_off[st] atIndex:si->ub_slot];
-            [e useResource:p->ub_buf[st] usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex];
+            res_batch_push(e, rbuf[st], &rn[st], p->ub_buf[st], st);
         }
     }
     for (int i = 0; i < p->nblk; i++) {
         const pblk_t *b = &p->blk[i]; size_t mo; id<MTLBuffer> mb = blk_buffer(b, &mo);
         for (int st = 0; st < 2; st++) if (b->slot[st] >= 0) {
             [p->ae[st] setBuffer:mb offset:mo atIndex:b->slot[st]];
-            [e useResource:mb usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex];
+            res_batch_push(e, rbuf[st], &rn[st], mb, st);
         }
     }
     for (int i = 0; i < p->nu; i++) {
@@ -1752,13 +1769,14 @@ static void bind_uniforms_textures(prog_t *p) {
                 [p->ae[st] setTexture:tx atIndex:u->slot[st] + k];
                 if (u->sampler[st] >= 0 && sm) {
                     [p->ae[st] setSamplerState:sm atIndex:u->sampler[st] + k];
-                    if (!g_cb_samplers) g_cb_samplers = [NSMutableSet new];
-                    [g_cb_samplers addObject:sm];
+                    cb_keep_sampler(sm);
                 }
-                [e useResource:tx usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex];
+                res_batch_push(e, rbuf[st], &rn[st], tx, st);
             }
         }
     }
+    for (int st = 0; st < 2; st++)
+        if (rn[st]) [e useResources:rbuf[st] count:(NSUInteger)rn[st] usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex];
 }
 static int g_dl_mode, g_dl_n, g_dl_inst, g_dl_elems;   // the draw call being set up, for the DM_GL_DRAWLOG line
 // The vertex range copied from client memory: draw_arrays' first..first+count, or the range of an indexed draw's indices plus its base vertex.
@@ -1992,14 +2010,24 @@ static void clear_quad(int bits, const GLfloat *color, unsigned cmask) {
             if (nc < 16) { ck[nc] = key; cache[nc++] = pso; }
         }
         if (!pso) return;
-        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
-        if ((bits & GL_DEPTH_BUFFER_BIT) && P.dpf) { dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; }
-        if ((bits & GL_STENCIL_BUFFER_BIT) && P.spf) {
-            MTLStencilDescriptor *s = [MTLStencilDescriptor new]; s.stencilCompareFunction = MTLCompareFunctionAlways; s.depthStencilPassOperation = MTLStencilOperationReplace;
-            s.writeMask = S.st[0].wmask & 0xff; dd.frontFaceStencil = s; dd.backFaceStencil = s;
+        int d_clr = ((bits & GL_DEPTH_BUFFER_BIT) && P.dpf) != 0;
+        int s_clr = ((bits & GL_STENCIL_BUFFER_BIT) && P.spf) != 0;
+        uint32_t dkey = ((uint32_t)d_clr << 10) | ((uint32_t)s_clr << 9) | (s_clr ? (uint32_t)(S.st[0].wmask & 0xff) : 0u);
+        static __strong id<MTLDepthStencilState> dcache[32]; static uint32_t dck[32]; static int ndc;
+        id<MTLDepthStencilState> dss = nil;
+        for (int i = 0; i < ndc; i++) if (dck[i] == dkey) { dss = dcache[i]; break; }
+        if (!dss) {
+            MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+            if (d_clr) { dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; }
+            if (s_clr) {
+                MTLStencilDescriptor *s = [MTLStencilDescriptor new]; s.stencilCompareFunction = MTLCompareFunctionAlways; s.depthStencilPassOperation = MTLStencilOperationReplace;
+                s.writeMask = S.st[0].wmask & 0xff; dd.frontFaceStencil = s; dd.backFaceStencil = s;
+            }
+            dss = [g_dev newDepthStencilStateWithDescriptor:dd];
+            if (ndc < 32) { dck[ndc] = dkey; dcache[ndc++] = dss; }
         }
         id<MTLRenderCommandEncoder> e = g_enc;
-        [e setRenderPipelineState:pso]; [e setDepthStencilState:[g_dev newDepthStencilStateWithDescriptor:dd]];
+        [e setRenderPipelineState:pso]; [e setDepthStencilState:dss];
         [e setCullMode:MTLCullModeNone]; [e setTriangleFillMode:MTLTriangleFillModeFill]; [e setStencilReferenceValue:S.clear_s & 0xff];
         [e setViewport:(MTLViewport){0, 0, P.w, P.h, 0, 1}];
         int sc[4] = {0, 0, (int)P.w, (int)P.h};

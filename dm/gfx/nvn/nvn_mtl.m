@@ -3542,8 +3542,7 @@ static void gml_sub_reset(void);
 static void pend_reset(void) { g_nhw_sub = 0; g_npend = g_pend_over = g_nupd = g_npnode = g_nsbw = g_sbw_over = 0; gwi_clear(&g_sbw_w); g_pend_lv = 0; g_pend_min_lo = g_pend_max_hi = 0; gml_sub_reset(); g_ubo_rc_gen++; g_hu_gen++; if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); if (g_sbwp) memset(g_sbwp, 0, (size_t)g_sbw_cap * sizeof *g_sbwp); g_pend_gen = 1; } }
 static void vc_gpu_write(uint64_t dst, uint64_t n);   // kept index ranges under the written range are not trusted again (ix_range)
 static void trst_note_write(uint64_t dst, uint64_t n, int advance);
-static int pend_add(uint64_t dst, uint64_t n, int kind) {
-    vc_gpu_write(dst, n); drw_note(dst, n ? n : 1); trst_note_write(dst, n, 0);
+static int pend_put(uint64_t dst, uint64_t n, int kind) {   // the entry alone: pend_backing runs under the sparse pools' lock, which trst_note_write can take
     if (g_pend_over) return -1;
     uint64_t last = dst + (n ? n : 1) - 1; int lv = 0;
     while (lv < PEND_LV && (last >> pend_shift(lv)) - (dst >> pend_shift(lv)) >= PEND_SPAN) lv++;
@@ -3559,6 +3558,16 @@ static int pend_add(uint64_t dst, uint64_t n, int kind) {
     if (!e || dst < g_pend_min_lo) g_pend_min_lo = dst;
     if (!e || hi > g_pend_max_hi) g_pend_max_hi = hi;
     g_pend_kind[e] = (uint8_t)kind; g_pend_upd[e] = 0; if (kind != 1) g_hu_gen++; return g_npend++;
+}
+static int pend_add(uint64_t dst, uint64_t n, int kind) {
+    vc_gpu_write(dst, n); drw_note(dst, n ? n : 1); trst_note_write(dst, n, 0);
+    return pend_put(dst, n, kind);
+}
+// The copy or fill queued last also writes the physical range [lo, lo + n). A write through a virtual mapping is queued under its virtual address, which a lookup by the ordinary address
+// of the same bytes (pkg_edges_clean) does not meet: queue the range under that address too, as a copy (a deferred copy's bytes sit in the update ring for its own address only)
+static void pend_backing(uint64_t lo, uint64_t n) {
+    int e = g_npend - 1;
+    if (e >= 0 && !(g_pend_lo[e] <= lo && lo + n <= g_pend_hi[e])) { vc_gpu_write(lo, n); pend_put(lo, n, MAX(g_pend_kind[e], 2)); }
 }
 // Whether a lookup of [a, last] walks chains: it touches at most PEND_SPAN granules of every size in use (the finest decides). A wider one scans every entry instead
 static int pend_chains(uint64_t a, uint64_t last) { if (!g_pend_lv) return 1; unsigned s = pend_shift(__builtin_ctz(g_pend_lv)); return (last >> s) - (a >> s) < PEND_SPAN; }
@@ -4435,6 +4444,7 @@ static uint64_t g_b2b_cuts, g_b2b_runs, g_b2b_bytes;
 static void b2b_note(uint64_t dst, uint64_t n) {
     if (!n) return;
     uint64_t hi = dst + n;
+    pend_backing(dst, n);
     if (g_b2b_pending_gen != g_cbgen) {
         g_b2b_pending_gen = g_cbgen;
         g_b2b_pending_lo = UINT64_MAX;

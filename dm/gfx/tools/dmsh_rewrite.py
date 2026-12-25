@@ -369,22 +369,29 @@ def bounded_uniform_reads(msl):
     out = BIT0_BODY.sub(body, msl)
     return (out, extra) if out != msl else (msl, {})
 
-# Bounded storage-buffer length-table tests behind one function constant (abi.SB_FITS_FC). Each length-table comparison, (uint(i) + before) < total (from the translator
-# or dmsh_wide.wide_loads) or _word + before < total (from storage_subword_msl), becomes (dm_sb_fits_on || test), including helper-function ref parameters (e.g. fp_c27._m0[...]).
-# Emitted for shaders with bounded storage buffers (SBUFP / UBOP / SBUFU / SBUFQ; dmsh_build.py finish): the host specializes dm_sb_fits = true (nvn_mtl.m sb_note / sb_note_addr,
-# FN_OFF_SB) while every bounded binding fits inside its direct Metal buffer or ordinary whole pool (sparse page-table lookup is guarded separately by DMSH_SPARSE_OFF_FC).
-# Undefined or false, every access is tested as before (docs/reference/shaders.md, Storage bounds in shaders whose bindings fit).
-SB_FITS_FC = (f'constant bool dm_sb_fits [[function_constant({abi.SB_FITS_FC})]];\n'
-              'constant bool dm_sb_fits_on = is_function_constant_defined(dm_sb_fits) && dm_sb_fits;\n')
+# Bounded storage-buffer length-table tests behind a per-binding bitmask function constant (abi.SB_FITS_FC). Each length-table comparison, (uint(i) + before) < total (from the translator
+# or dmsh_wide.wide_loads) or _word + before < total (from storage_subword_msl), becomes (((dm_sb_fits_mask & bit) != 0u) || test), including helper-function ref parameters (e.g. fp_c27._m0[...]).
+# Bit `min(slot, 31)` corresponds to length-table slot `slot = 2 * vec + (comp == 'w')` (0-based, matching `b->sbx - 1` in nvn_mtl.m sblen_put_len); slots >= 31 share bit 31.
+# Emitted for shaders with bounded storage buffers (SBUFP / UBOP / SBUFU / SBUFQ; dmsh_build.py finish): the host specializes dm_sb_fits = ~sb_live (0xFFFFFFFFu when all bounded bindings
+# fit; individual bits cleared in nvn_mtl.m sb_note / sb_note_addr for any binding that is non-fitting or partially-mapped sparse so other fully-backed bindings still drop their checks).
+# Undefined or 0u, every access is tested as before (docs/reference/shaders.md, Storage bounds in shaders whose bindings fit).
+SB_FITS_FC = (f'constant uint dm_sb_fits [[function_constant({abi.SB_FITS_FC})]];\n'
+              'constant uint dm_sb_fits_mask = is_function_constant_defined(dm_sb_fits) ? dm_sb_fits : 0u;\n')
 _STABLE_ANY = r'(?:\(\*spvDescriptorSet0\.[a-z]+_c%d\)|\b[a-z]+_c%d)\._m0\[\d+\]\.[xyzw]' % (abi.SBLEN_BANK, abi.SBLEN_BANK)
-_SBTEST = re.compile(r'(?:\(uint\([^()\n]+\) \+ %s\)|_\d+ \+ %s) < %s' % (_STABLE_ANY, _STABLE_ANY, _STABLE_ANY))
+_STABLE_TOTAL = r'(?:\(\*spvDescriptorSet0\.[a-z]+_c%d\)|\b[a-z]+_c%d)\._m0\[(\d+)\]\.([yw])' % (abi.SBLEN_BANK, abi.SBLEN_BANK)
+_SBTEST = re.compile(r'(?:\(uint\([^()\n]+\) \+ %s\)|_\d+ \+ %s) < %s' % (_STABLE_ANY, _STABLE_ANY, _STABLE_TOTAL))
+
+def _sb_fits_wrap(m):
+    slot = int(m.group(1)) * 2 + (1 if m.group(2) == 'w' else 0)
+    bit = 1 << min(slot, 31)
+    return f'(((dm_sb_fits_mask & 0x{bit:x}u) != 0u) || {m.group(0)})'
 
 def sb_fits(msl):
-    """Gate DMSH_SBLEN_BANK length-table tests behind dm_sb_fits (see SB_FITS_FC); unchanged MSL for a shader without them."""
+    """Gate DMSH_SBLEN_BANK length-table tests behind per-binding dm_sb_fits bitmask (see SB_FITS_FC); unchanged MSL for a shader without them."""
     m_desc, m_ref = '_c%d)._m0[' % abi.SBLEN_BANK, '_c%d._m0[' % abi.SBLEN_BANK
-    if (m_desc not in msl and m_ref not in msl) or 'dm_sb_fits_on' in msl: return msl
+    if (m_desc not in msl and m_ref not in msl) or 'dm_sb_fits_mask' in msl: return msl
     tests = len(re.findall(r' < ' + _STABLE_ANY, msl))
-    out, n = _SBTEST.subn(lambda m: '(dm_sb_fits_on || %s)' % m.group(0), msl)
+    out, n = _SBTEST.subn(_sb_fits_wrap, msl)
     if n != tests: raise ValueError(f'storage bounds specialization: {tests - n} of {tests} length-table tests not in a recognized form')
     if not n: return msl
     head = re.search(r'^using namespace metal;\n', out, re.M)

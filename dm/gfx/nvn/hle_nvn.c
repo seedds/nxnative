@@ -14,6 +14,7 @@
 #include "nvn_tex.h"
 #include "../tex/nvn_deswizzle.h"
 #include "nvn_mtl.h"
+#include "nvn_purgeable.h"
 #include "nvn_pace.h"
 #include "nvn_fstep.h"
 #include "nvn_rt.h"
@@ -362,18 +363,29 @@ NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, 
 }
 // A GPU address exists only once the driver has given one: here, by a buffer (nvnBufferInitialize) or by a texture (nvnTextureGetTextureAddress). Raw global memory can reach only what these name (mtl_pool_addressed)
 static _Atomic uint64_t g_unaddr_gen;   // bumped when a virtual reservation is munmapped and removed from g_addr, so reused VA space is never skipped by the per-thread cache below
-static void pool_mark_addressed(const pool_t *o) {
+static void pool_mark_addressed_ex(const pool_t *o, int allow_cand, uint8_t cand_kind) {
+    int use_cand = allow_cand && nvn_gmem_prune_on();
     if (!(o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
         if (__atomic_load_n(&o->addr_whole, __ATOMIC_ACQUIRE)) return;
         __atomic_store_n(&((pool_t *)o)->asked, 1, __ATOMIC_RELAXED);
-        if (o->mem) mtl_pool_addressed(o->mem, o->size);
+        if (o->mem) {
+            if (use_cand) mtl_pool_addr_cand(o->mem, o->size, cand_kind);
+            else mtl_pool_addressed(o->mem, o->size);
+        }
         __atomic_store_n(&((pool_t *)o)->addr_whole, 1, __ATOMIC_RELEASE);
         return;
     }
     vpool_taken(o); ((pool_t *)o)->asked = 1;
     uint64_t gen = atomic_load_explicit(&g_unaddr_gen, memory_order_relaxed);
     static __thread const uint8_t *last; static __thread uint64_t last_gen;
-    if (o->mem && (o->mem != last || gen != last_gen)) { last = o->mem; last_gen = gen; mtl_pool_addressed(o->mem, o->size); }
+    if (o->mem && (o->mem != last || gen != last_gen)) {
+        last = o->mem; last_gen = gen;
+        if (use_cand) mtl_pool_addr_cand(o->mem, o->size, cand_kind);
+        else mtl_pool_addressed(o->mem, o->size);
+    }
+}
+static void pool_mark_addressed(const pool_t *o) {
+    pool_mark_addressed_ex(o, 0, 0);
 }
 // A shader-code pool's own address (NVN_MEMORY_POOL_FLAGS_SHADER_CODE, 0x40; neither virtual nor compressible) is asked for to place programs: nvnProgramSetShaders takes code addresses. The GPU never reads that code,
 // as the shaders run translated and their constants are copied into the host's buffers, so it does not put the pool into the raw pool table, where it would be resident and its pages wired.
@@ -382,7 +394,7 @@ static void pool_mark_addressed(const pool_t *o) {
 // its unified GPU pools with 0xe2 (CPU_UNCACHED | GPU_CACHED | SHADER_CODE | COMPRESSIBLE) and sub-allocates GPUScene buffers via nvnMemoryPoolGetBufferAddress without nvnBufferInitialize
 NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
     const pool_t *o = (const pool_t *)p;
-    if ((o->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_SHADER_CODE | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE)) != NVN_MEMORY_POOL_FLAGS_SHADER_CODE) pool_mark_addressed(o);
+    if ((o->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_SHADER_CODE | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE)) != NVN_MEMORY_POOL_FLAGS_SHADER_CODE) pool_mark_addressed_ex(o, 1, NVN_GMEM_CAND_GETBUFADDR);
     return (NVNbufferAddress)o->mem;
 }
 
@@ -4360,15 +4372,16 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
     *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .in_vbuf = in_vbuf, .pool = bb->pool, .off = bb->off, .size = bb->size};
     if (in_vbuf == 1) {
         mtl_vbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);
+        pool_mark_addressed(bb->pool);
     } else {
         if (in_vbuf == 2) mtl_bbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);
         if (bb->size && !__atomic_load_n(&bb->pool->has_buf, __ATOMIC_ACQUIRE)) {
-            // Ordinary pools stay out of g_vbuf (no g_mu lock per buffer init/finalize, issue #4217); mark the pool once in g_vtouch so gmem_map stops skipping it.
-            mtl_vtouch_add(bb->pool->mem, bb->pool->size);
+            if (nvn_gmem_prune_on()) mtl_pool_addr_cand(bb->pool->mem, bb->pool->size, NVN_GMEM_CAND_BUFINITORD);
+            else mtl_vtouch_add(bb->pool->mem, bb->pool->size);
             __atomic_store_n(&((pool_t *)bb->pool)->has_buf, 1, __ATOMIC_RELEASE);
         }
+        pool_mark_addressed_ex(bb->pool, 1, NVN_GMEM_CAND_BUFINITORD);
     }
-    pool_mark_addressed(bb->pool);
     OLOG("BufferInitialize %p pool=%p off=%#llx size=%#llx", (void *)buf, (const void *)bb->pool, (unsigned long long)bb->off, (unsigned long long)bb->size);
     return 1;
 }
@@ -5349,7 +5362,10 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
         o->mem = base;
         // An address may have been given out before it had storage (in the pool's own reserved range). Where none was and the CPU cannot reach the pool, it holds only textures whose
         // content Metal keeps apart (tex_bytes_elsewhere), so the mapping does not put the physical pool into the raw pool table; a buffer or the pool's address given out later does.
-        if (o->asked || !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) mtl_pool_addressed(o->mem, o->size);
+        if (o->asked || !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) {
+            if (nvn_gmem_prune_on()) mtl_pool_addr_cand(o->mem, o->size, NVN_GMEM_CAND_MAPVIRT);
+            else mtl_pool_addressed(o->mem, o->size);
+        }
     }
     return 1;
 }

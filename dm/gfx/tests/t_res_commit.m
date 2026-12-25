@@ -47,6 +47,33 @@ static id<MTLBuffer> buf(size_t n) {
     return b;
 }
 
+static void lazy_race_case(void) {
+    // Stand in for a commit that has already taken the additions out of g_res_q. A later
+    // small removal can wait, but must not hide that commit from the submitting thread.
+    id<MTLBuffer> spare = buf(4096);
+    res_add(spare); res_commit();
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
+    os_unfair_lock_lock(&g_res_commit_mu);
+    atomic_store_explicit(&g_res_committing, 1, memory_order_release);
+    res_remove(spare);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dispatch_semaphore_signal(started);
+        res_commit_lazy();
+        dispatch_semaphore_signal(done);
+    });
+    int ran = wait_signal(started);
+    int early = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0;
+    atomic_store_explicit(&g_res_committing, 0, memory_order_release);
+    os_unfair_lock_unlock(&g_res_commit_mu);
+    CHECK("a small removal cannot hide an in-progress residency commit", ran && !early && wait_signal(done));
+    CHECK("waiting for the active commit leaves the small removal queued", res_pending() && [g_res containsAllocation:spare]);
+    os_unfair_lock_lock(&g_res_mu);
+    g_res_last_commit_ns = commit_now() - 250000000ull;
+    os_unfair_lock_unlock(&g_res_mu);
+    res_commit_lazy();
+    CHECK("a pending removal commits at the age limit without any addition", !res_pending() && ![g_res containsAllocation:spare]);
+}
+
 int main(void) { @autoreleasepool {
     alarm(120); setvbuf(stdout, NULL, _IONBF, 0);
     { char path[] = "/tmp/t_res_commit.XXXXXX"; g_logfd = mkstemp(path); if (g_logfd >= 0) { unlink(path); fflush(stderr); dup2(g_logfd, 2); } }
@@ -59,6 +86,7 @@ int main(void) { @autoreleasepool {
     id<MTLBuffer> a = buf(1u << 20);
     res_add(a); res_commit();
     CHECK("an allocation added and committed is in the set", [g_res containsAllocation:a]);
+    lazy_race_case();
 
     // Removed: alive until its commit, gone after it
     __weak id<MTLBuffer> weak_r = nil;

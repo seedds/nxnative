@@ -1184,9 +1184,16 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** with present snapshots on (`DM_PRESENT_SNAP`, the iOS launcher's **Frame buffering**), a frozen, corrupted picture from the first presents; the first error is already `kIOGPUCommandBufferCallbackErrorSubmissionsIgnored` ("Ignored (for causing prior/excessive GPU errors)") on the display command buffer, then on every upload, segment and submission command buffer, and `[RED] present snapshots: the previous copy into a ring slot did not finish within 2 s`. With snapshots off the same game runs.
 - **Cause:** the case of [the entry above](#the-residency-set-committed-before-a-present), on the snapshot path: `snap_take` resolves the presented texture and copies it into a ring slot on the game's queue before `present_now` runs, and only `present_now` committed the residency set. A window texture presented before any submission had used it was outside the committed set when the copy read it. The copy's command buffer has no error handler, so its fault shows only as the ignored command buffers after it.
-- **Fix:** `snap_take` commits the residency set after resolving the source (`res_commit`, free when nothing changed), for every game.
+- **Fix:** `snap_take` publishes additions after resolving the source, including the first swapchain texture. [Small removal batches](#small-residency-removals-triggered-immediate-commits) can wait.
 - **Found on:** [DRAGON QUEST XI S](../../dm/games/01006C300E9F0000/README.md) 1.0.4 on an iPad mini 7 (A17 Pro), which presents three times before its first submission ([GitHub issue #626](https://github.com/seedds/nxnative/issues/626)). The reporter's Apple M4 test did not fault without the fix.
 - **Not checked:** the iPad with the fix.
+
+### Small residency removals triggered immediate commits
+
+- **Symptom:** repeated residency commits during frames using both Metal queues and present snapshots.
+- **Cause:** the second queue and the snapshot copy flushed even small removal batches that the main queue had deferred. A removal arriving during another thread's commit could also hide an addition that was still being published.
+- **Fix:** all three paths use `res_commit_lazy`. Additions, memory pressure and urgent heap reclamation still force a commit. An empty or deferred queue waits for any in-progress commit after releasing the queue lock. `t_res_commit`, `t_mtlq2` and `t_present_snap` cover concurrent publication, queue execution and first use of a snapshot source.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
 
 ### A residency commit stays blocked in the iPhone kernel
 

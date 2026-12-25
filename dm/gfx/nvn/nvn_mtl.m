@@ -531,7 +531,34 @@ static void cb_end(id cb, id<MTLResidencySet> also) {
 // A classic command buffer on g_q, the sets named (nothing else calls commandBuffer on g_q: the same test)
 static id<MTLCommandBuffer> cl_cb(void) { id<MTLCommandBuffer> cb = [g_q commandBuffer]; res_name(cb, nil); return cb; }
 static NSHashTable *g_res_objects;
-static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n, g_pair_n, g_sparse_n, g_rows_alias_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN); g_pair_n: storage pairs (pair_texture); g_sparse_n: sparse virtual pools whose runs alias physical pools and replaced run buffers; g_rows_alias_n: second mappings of buffer-texture rows (nvn_rows_alias)
+static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n, g_pair_n, g_sparse_n, g_rows_alias_n, g_buftex_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN); g_pair_n: storage pairs (pair_texture); g_sparse_n: sparse virtual pools whose runs alias physical pools and replaced run buffers; g_rows_alias_n: second mappings of buffer-texture rows (nvn_rows_alias); g_buftex_n: live buffer-backed textures
+enum { BUFTEX_MAX = 512 };
+typedef struct { const void *tex, *buf; uint64_t lo, hi; } buftex_ent;
+static os_unfair_lock g_buftex_lk = OS_UNFAIR_LOCK_INIT;
+static buftex_ent g_buftex[BUFTEX_MAX]; static int g_nbuftex, g_buftex_over;
+static inline void buftex_note_add(id<MTLAllocation> r) {
+    if (![(id)r conformsToProtocol:@protocol(MTLTexture)]) return;
+    id<MTLTexture> t = (id<MTLTexture>)r; id<MTLBuffer> b = t.buffer;
+    if (!b) return;
+    uint64_t lo = (uint64_t)t.bufferOffset;
+    uint64_t span = t.bufferBytesPerRow ? (uint64_t)t.bufferBytesPerRow * (t.height ? (uint64_t)t.height : 1ull) : ((uint64_t)b.length > lo ? (uint64_t)b.length - lo : 0);
+    os_unfair_lock_lock(&g_buftex_lk);
+    if (g_nbuftex < BUFTEX_MAX) g_buftex[g_nbuftex++] = (buftex_ent){(__bridge const void *)t, (__bridge const void *)b, lo, lo + span};
+    else g_buftex_over = 1;
+    atomic_store_explicit(&g_buftex_n, (unsigned)(g_nbuftex + g_buftex_over), memory_order_release);
+    os_unfair_lock_unlock(&g_buftex_lk);
+}
+static inline void buftex_note_rm(id<MTLAllocation> r) {
+    if (!atomic_load_explicit(&g_buftex_n, memory_order_relaxed)) return;
+    if (![(id)r conformsToProtocol:@protocol(MTLTexture)]) return;
+    const void *tp = (__bridge const void *)r;
+    os_unfair_lock_lock(&g_buftex_lk);
+    for (int i = 0; i < g_nbuftex; i++) {
+        if (g_buftex[i].tex == tp) { g_buftex[i] = g_buftex[--g_nbuftex]; break; }
+    }
+    atomic_store_explicit(&g_buftex_n, (unsigned)(g_nbuftex + g_buftex_over), memory_order_release);
+    os_unfair_lock_unlock(&g_buftex_lk);
+}
 static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n || g_pair_n || g_sparse_n || g_rows_alias_n ? MTL4VisibilityOptionResourceAlias : 0); }
 void mtl_sparse_alias_delta(int delta) {
     if (delta > 0) atomic_fetch_add(&g_sparse_n, (unsigned)delta);
@@ -623,6 +650,7 @@ static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepoo
     res_q_put(r, 1);
     [g_res_objects addObject:r];
     os_unfair_lock_unlock(&g_res_mu);
+    buftex_note_add(r);
 } }
 static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
     if (!r) return;
@@ -632,6 +660,7 @@ static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
     [g_res_objects removeObject:r];
     g_rs_rm++;
     os_unfair_lock_unlock(&g_res_mu);
+    buftex_note_rm(r);
 } }
 // Recycled texture memory (GitHub issues #1831, #1823). An engine that keeps its render targets in a GPU-only pool and moves or resizes them with its dynamic resolution names new
 // storage or a new size every few frames, and each (pool, offset, description) gets a Metal texture of its own: Ocarina of Time's 305 MB target pool made 3,468 textures in about
@@ -4302,11 +4331,27 @@ enum { BW_MAX = 64 };
 static uint64_t g_bw_lo[BW_MAX], g_bw_hi[BW_MAX], g_br_lo[BW_MAX], g_br_hi[BW_MAX]; static int g_bw_n, g_br_n, g_blit_ops; static uint64_t g_blit_barriers;
 enum { DW_MAX = 256 };
 static uint64_t g_dw_lo[DW_MAX], g_dw_hi[DW_MAX], g_dr_lo[DW_MAX], g_dr_hi[DW_MAX]; static int g_dw_n, g_dr_n, g_dsp_game_bar;   // what dispatches ordered by the game's barriers wrote and read since the last barrier (dispatch_enc_cs), apart from the copies' sets: copies are ordered after them, dispatches only when the game asked (g_dsp_game_bar). Emptied by every barrier and by a new copy encoder; empty with DM_NVN_DISPATCH_BARRIER=full
+static int g_blit_tex_rw, g_disp_tex_rw;   // bit 0 = texture/image read, bit 1 = texture/image write since the last barrier (non-buffer textures/images cannot conflict with plain buffer-to-buffer copies whose ranges do not overlap g_buftex)
 static uint64_t g_blit_splits;   // copies / buffer updates / fills that ended an open draw pass (the residency set line; a pass ended this way stores and the next one reloads its attachments)
 uint64_t mtl_blit_splits(void) { return g_blit_splits; }
 static int enc_open(void);
 static int g_blit_ct;   // the open copy encoder has the compute argument table set (dispatches share it, dispatch_enc)
-static id<MTL4ComputeCommandEncoder> blit_open(void) { if (g_tf_enc) tf_pass_end(); if (!g_blit) { g_blit = enc_b_begin(g_cb); [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:blit_vis()]; gp_begin(g_blit, 'C', nil); g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_ct = 0; } return g_blit; }
+static int buftex_overlaps(uint64_t lo, uint64_t hi) {
+    if (hi <= lo || !atomic_load_explicit(&g_buftex_n, memory_order_acquire)) return 0;
+    if (g_buftex_over) return 1;
+    void *mb = NULL; uint64_t mo = 0;
+    if (!mtl_addr(lo, hi - lo, &mb, &mo)) return 1;
+    uint64_t mhi = mo + (hi - lo);
+    int hit = 0;
+    os_unfair_lock_lock(&g_buftex_lk);
+    if (g_buftex_over) hit = 1;
+    else for (int i = 0; i < g_nbuftex; i++) {
+        if (g_buftex[i].buf == mb && mo < g_buftex[i].hi && g_buftex[i].lo < mhi) { hit = 1; break; }
+    }
+    os_unfair_lock_unlock(&g_buftex_lk);
+    return hit;
+}
+static id<MTL4ComputeCommandEncoder> blit_open(void) { if (g_tf_enc) tf_pass_end(); if (!g_blit) { g_blit = enc_b_begin(g_cb); [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:blit_vis()]; gp_begin(g_blit, 'C', nil); g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_ct = 0; g_blit_tex_rw = 0; g_disp_tex_rw = 0; } return g_blit; }
 static void ubd_flush(void); static int g_nubd;   // the inline updates deferred (see mtl_sub_update)
 static int g_ubd_landing;
 static id<MTL4ComputeCommandEncoder> blit_raw(void) {
@@ -4320,7 +4365,7 @@ static void ubd_land_compute(void) { if (g_nubd && !g_ubd_landing) { ubd_land();
 static void blit_barrier(void) {
     // Only the stages a compute encoder has: MTLStageAll here fails Metal validation (macOS 27: "must be a valid combination of MTLStages for the current encoder type")
     [g_blit barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
-    g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_barriers++;
+    g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_tex_rw = 0; g_disp_tex_rw = 0; g_blit_barriers++; g_dsp_game_bar = 0;
 }
 uint64_t mtl_blit_barriers(void) { return g_blit_barriers; }
 static int bw_hit(uint64_t lo, uint64_t hi) { for (int i = 0; i < g_bw_n; i++) if (lo < g_bw_hi[i] && g_bw_lo[i] < hi) return 1; return 0; }
@@ -4366,16 +4411,21 @@ static id<MTL4ComputeCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64
     // their operations with everything before and after. Ordinary pools keep the
     // range-based batching, including separate Metal buffers over one CPU range.
     if (nvn_sparse_alias(rlo, rhi) || nvn_sparse_alias(wlo, whi)) { wlo = 0; whi = ~0ull; }
-    if (g_blit_ops && (g_bw_n == BW_MAX || g_br_n == BW_MAX || (rhi > rlo && (bw_hit(rlo, rhi) || dw_hit(rlo, rhi))) || bw_hit(wlo, whi) || br_hit(wlo, whi) || dw_hit(wlo, whi) || dr_hit(wlo, whi))) blit_barrier();
+    int r_bt = rhi > rlo && buftex_overlaps(rlo, rhi);
+    int w_bt = (wlo == 0 && whi == ~0ull) || buftex_overlaps(wlo, whi);
+    int tex_hit = (w_bt && (g_disp_tex_rw & 3)) || (r_bt && (g_disp_tex_rw & 2));
+    if (g_blit_ops && (tex_hit || g_bw_n == BW_MAX || g_br_n == BW_MAX || (rhi > rlo && (bw_hit(rlo, rhi) || dw_hit(rlo, rhi))) || bw_hit(wlo, whi) || br_hit(wlo, whi) || dw_hit(wlo, whi) || dr_hit(wlo, whi))) blit_barrier();
     g_bw_lo[g_bw_n] = wlo; g_bw_hi[g_bw_n++] = whi; g_blit_ops++; g_gp_copies++;
     if (rhi > rlo) { g_br_lo[g_br_n] = rlo; g_br_hi[g_br_n++] = rhi; }
+    if (w_bt) g_blit_tex_rw |= 2;
+    if (r_bt) g_blit_tex_rw |= 1;
     return e;
 }
 // texture copies / readbacks: barrier if anything came before, and later operations must wait for it too
 static id<MTL4ComputeCommandEncoder> blit(void) {
     id<MTL4ComputeCommandEncoder> e = blit_raw();
     if (g_blit_ops) blit_barrier();
-    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // record as "everything written": the next operation always gets a barrier
+    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1; g_blit_tex_rw = 3;   // record as "everything written": the next operation always gets a barrier
     return e;
 }
 
@@ -36466,7 +36516,7 @@ void mtl_prog_prefetch(const prog_t *cp) {
 static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
     id<MTL4ComputeCommandEncoder> e = blit_open(); g_gp_disp++;
     if (g_blit_ops) blit_barrier();
-    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // recorded as "everything written": the next copy or dispatch gets a barrier
+    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1; g_blit_tex_rw = 3;   // recorded as "everything written": the next copy or dispatch gets a barrier
     if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
     args_dirty_all();
     return e;
@@ -36490,7 +36540,7 @@ static void bufsnap_after(NvShader *cs, id ce) {
     res_add(dst); res_commit();
     [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
     [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)mb sourceOffset:mo toBuffer:dst destinationOffset:0 size:n];
-    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // recorded as "everything written", as blit() does: the next copy or dispatch is ordered after it (a dispatch ordered by the game's barriers would otherwise overwrite what the copy still reads)
+    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1; g_blit_tex_rw = 3;   // recorded as "everything written", as blit() does: the next copy or dispatch is ordered after it (a dispatch ordered by the game's barriers would otherwise overwrite what the copy still reads)
     NSString *key = @(cs->key);
     [g_commit_blocks addObject:^{
         BOOL ok = [[NSData dataWithBytes:dst.contents length:n] writeToFile:path atomically:NO];
@@ -36513,22 +36563,74 @@ static int dbar_game(void) {
         if (!v) MLOG("DM_NVN_DISPATCH_BARRIER=full: every compute dispatch is ordered after everything before it in its encoder (diagnostic)"); }
     return sw_on(v);
 }
-static geo_access cs_access_of(NvShader *sh, uint64_t ind) {   // the guest memory a dispatch reads and writes through its bindings and its indirect record; unknown when a binding's reach is no range
+static geo_access cs_access_of(NvShader *sh, uint64_t ind, int *tex_rw_out, int *unk_wr_out) {   // the guest memory a dispatch reads and writes through its bindings and its indirect record; non-buffer textures/images track separately in *tex_rw_out (bit 0 read, bit 1 write), read-only gmem_map sets unknown with *unk_wr_out == 0
     geo_access a = {0};
-    if (ind) geo_access_add(&a, ind, 12, 0);
-    for (int i = 0; i < sh->rf.nb && !a.unknown; i++) {
+    int tex_rw = 0, unk_wr = 0;
+    if (ind) {
+        int prev_unk = a.unknown;
+        geo_access_add(&a, ind, 12, 0);
+        if (a.unknown && !prev_unk && a.n == 64) unk_wr = 1;
+    }
+    for (int i = 0; i < sh->rf.nb; i++) {
         const nvn_rbind *b = &sh->rf.b[i];
         switch (b->kind) {
         case NVN_RB_CBUF: case NVN_RB_UBOP: case NVN_RB_SBUFP: {
-            if (b->reg >= 16) { a.unknown = 1; break; }
+            int wr = b->kind == NVN_RB_SBUFP && b->rw && !(sh->sb_ro >> b->reg & 1);
+            if (b->reg >= 16) { a.unknown = 1; if (wr) unk_wr = 1; break; }
             const p_bind_buf *u = b->kind == NVN_RB_SBUFP ? &S.ssbo[5][b->reg] : &S.ubo[5][b->reg];
-            geo_access_add(&a, u->addr, b->kind == NVN_RB_CBUF ? cb_len(sh, b->reg, u->size) : u->size, b->kind == NVN_RB_SBUFP && b->rw && !(sh->sb_ro >> b->reg & 1));
+            int prev_unk = a.unknown;
+            geo_access_add(&a, u->addr, b->kind == NVN_RB_CBUF ? cb_len(sh, b->reg, u->size) : u->size, wr);
+            if (a.unknown && !prev_unk && (wr || a.n == 64)) unk_wr = 1;
             break; }
         case NVN_RB_SUPPORT: case NVN_RB_C1: case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_CBSIZE: case NVN_RB_TBIAS: case NVN_RB_SBLEN:
-        case NVN_RB_BORDER: case NVN_RB_SAMP: case NVN_RB_SAMPT: break;
-        default: a.unknown = 1;
+        case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI: case NVN_RB_SAMPD: case NVN_RB_SAMPA: case NVN_RB_SAMPP:
+        case NVN_RB_BORDER: case NVN_RB_PUSH: case NVN_RB_TEXMETA: case NVN_RB_TEXQUERY:
+            break;
+        case NVN_RB_SAMPU: case NVN_RB_SAMPH: {
+            if (b->reg >= 16) { a.unknown = 1; break; }
+            geo_access_add(&a, S.ubo[5][b->reg].addr, S.ubo[5][b->reg].size, 0);
+            if (b->soff && b->sreg != DMSH_SREG_C2) {
+                if (b->sreg >= 16) a.unknown = 1;
+                else geo_access_add(&a, S.ubo[5][b->sreg].addr, S.ubo[5][b->sreg].size, 0);
+            }
+            break; }
+        case NVN_RB_TEX: case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_TEXP: case NVN_RB_TEXU: case NVN_RB_TEXH: {
+            if (b->dtt == MTLTextureTypeTextureBuffer || b->f1d) { a.unknown = 1; break; }
+            if (b->kind == NVN_RB_TEXU || b->kind == NVN_RB_TEXH) {
+                if (b->reg >= 16) { a.unknown = 1; break; }
+                geo_access_add(&a, S.ubo[5][b->reg].addr, S.ubo[5][b->reg].size, 0);
+                if (b->soff && b->sreg != DMSH_SREG_C2) {
+                    if (b->sreg >= 16) a.unknown = 1;
+                    else geo_access_add(&a, S.ubo[5][b->sreg].addr, S.ubo[5][b->sreg].size, 0);
+                }
+            }
+            tex_rw |= 1;
+            break; }
+        case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_IMGQ: case NVN_RB_IMGP: {
+            if (b->dtt == MTLTextureTypeTextureBuffer || b->f1d) { a.unknown = 1; if (b->rw) unk_wr = 1; break; }
+            if (b->kind == NVN_RB_IMGU) {
+                if (b->reg >= 16) { a.unknown = 1; if (b->rw) unk_wr = 1; break; }
+                geo_access_add(&a, S.ubo[5][b->reg].addr, S.ubo[5][b->reg].size, 0);
+                if (b->soff && b->sreg != DMSH_SREG_C2) {
+                    if (b->sreg >= 16) { a.unknown = 1; if (b->rw) unk_wr = 1; }
+                    else geo_access_add(&a, S.ubo[5][b->sreg].addr, S.ubo[5][b->sreg].size, 0);
+                }
+            }
+            if (b->rw) tex_rw |= 2;
+            if (b->img_rd || !b->rw) tex_rw |= 1;
+            break; }
+        case NVN_RB_GMEM:
+            a.unknown = 1;
+            if (b->rw) unk_wr = 1;
+            break;
+        default:
+            a.unknown = 1; unk_wr = 1;
+            break;
         }
+        if (a.unknown && unk_wr) break;
     }
+    if (tex_rw_out) *tex_rw_out = tex_rw;
+    if (unk_wr_out) *unk_wr_out = unk_wr;
     return a;
 }
 // NVN barriers order guest dispatches. Without known ranges, treat the
@@ -36544,20 +36646,44 @@ void mtl_dispatch_barrier_stats(uint64_t *game, uint64_t *copy, uint64_t *unknow
     *game = g_dbar_game; *copy = g_dbar_copy; *unknown = g_dbar_unknown; *none = g_dbar_free + g_dbar_ufree; }
 static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind) {
     if (!dbar_game()) { g_dsp_game_bar = 0; return dispatch_enc(); }
-    geo_access a = cs_access_of(cs, ind);
+    int tex_rw = 0, unk_wr = 0;
+    geo_access a = cs_access_of(cs, ind, &tex_rw, &unk_wr);
     if (a.unknown && !dbar_unknown_game()) { g_dbar_unknown++; g_dsp_game_bar = 0; return dispatch_enc(); }
     if (a.unknown) {
         id<MTL4ComputeCommandEncoder> e = blit_open(); g_gp_disp++;
-        if (g_blit_ops && (g_dsp_game_bar || g_bw_n || g_br_n)) { g_dbar_unknown++; blit_barrier(); } else g_dbar_ufree++;   // after the game's barrier or a copy: as before
-        g_dsp_game_bar = 0;
-        g_dw_lo[0] = 0; g_dw_hi[0] = ~0ull; g_dw_n = 1; g_dr_lo[0] = 0; g_dr_hi[0] = ~0ull; g_dr_n = 1;   // read and written everything, for the copies after it (blit_buf, blit)
+        if (unk_wr) {
+            if (g_blit_ops && (g_dsp_game_bar || g_bw_n || g_br_n)) { g_dbar_unknown++; blit_barrier(); } else g_dbar_ufree++;   // after the game's barrier or a copy: as before
+            g_dsp_game_bar = 0;
+            g_dw_lo[0] = 0; g_dw_hi[0] = ~0ull; g_dw_n = 1; g_dr_lo[0] = 0; g_dr_hi[0] = ~0ull; g_dr_n = 1; g_disp_tex_rw = 3;   // read and written everything, for the copies after it (blit_buf, blit)
+        } else {
+            // Read-only unknown address source (e.g. read-only gmem_map or buffer texture): reads may hit any prior buffer write,
+            // but writes are limited to known ranges in a (and tex_rw bit 1 for images).
+            int nwr = 0, copy = g_bw_n > 0 || ((tex_rw & 2) && (g_blit_tex_rw & 3));
+            for (int i = 0; i < a.n; i++) if (a.r[i].write) {
+                nwr++;
+                if (br_hit(a.r[i].lo, a.r[i].hi)) copy = 1;
+            }
+            if (g_dw_n + nwr > DW_MAX) copy = 1;
+            if (g_blit_ops && (g_dsp_game_bar || copy)) { g_dbar_unknown++; blit_barrier(); } else g_dbar_ufree++;
+            g_dsp_game_bar = 0;
+            g_dr_lo[0] = 0; g_dr_hi[0] = ~0ull; g_dr_n = 1;
+            for (int i = 0; i < a.n; i++) {
+                if (!a.r[i].write) continue;
+                int have = 0;
+                for (int k = 0; k < g_dw_n && !have; k++) have = g_dw_lo[k] == a.r[i].lo && g_dw_hi[k] == a.r[i].hi;
+                if (!have) { g_dw_lo[g_dw_n] = a.r[i].lo; g_dw_hi[g_dw_n++] = a.r[i].hi; }
+            }
+            g_disp_tex_rw |= tex_rw;
+        }
         g_blit_ops++;
         if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
         args_dirty_all();
         return e;
     }
     id<MTL4ComputeCommandEncoder> e = blit_open(); g_gp_disp++;
-    int copy = g_dr_n + a.n > DW_MAX || g_dw_n + a.n > DW_MAX;
+    int tex_hit = ((tex_rw & 1) && (g_blit_tex_rw & 2)) || ((tex_rw & 2) && (g_blit_tex_rw & 3));
+    int full_bw = g_bw_n == 1 && g_bw_lo[0] == 0 && g_bw_hi[0] == ~0ull;
+    int copy = tex_hit || full_bw || g_dr_n + a.n > DW_MAX || g_dw_n + a.n > DW_MAX;
     for (int i = 0; i < a.n && !copy; i++) copy = bw_hit(a.r[i].lo, a.r[i].hi) || (a.r[i].write && br_hit(a.r[i].lo, a.r[i].hi));
     if (g_blit_ops && (g_dsp_game_bar || copy)) { if (g_dsp_game_bar) g_dbar_game++; else g_dbar_copy++; blit_barrier(); } else g_dbar_free++;
     g_dsp_game_bar = 0;
@@ -36566,6 +36692,7 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind)
         for (int k = 0; k < *n && !have; k++) have = lo[k] == a.r[i].lo && hi[k] == a.r[i].hi;
         if (!have) { lo[*n] = a.r[i].lo; hi[(*n)++] = a.r[i].hi; }
     }
+    g_disp_tex_rw |= tex_rw;
     g_blit_ops++;
     if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
     args_dirty_all();

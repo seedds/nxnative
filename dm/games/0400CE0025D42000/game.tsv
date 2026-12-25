@@ -1,0 +1,44 @@
+# EA SPORTS FC 27, Nintendo Switch 2, Frostbite 2025.1.2, SDK 22.2.0 (Ounce), NVN2 in Engine.Render.Core2.PlatformNvn2.nro.
+
+# ---- Identity ----
+title_id	0400CE0025D42000
+program_id	0400CE0025D42000
+
+# ---- App ----
+name	EA SPORTS FC 27
+ipa	EaSportsFc27Switch2.ipa
+app_category	public.app-category.sports-games
+
+# ---- Versions ----
+build	v0	1.8f.d0b6	main=59f0c969e2d73b5afdb899d5d4b7789d	sdk=5b1602f3a2965f44ab13124cadbdf148
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (NintendoSDK_DLSS), subsdk1 (C / libc).
+# The NVN2 renderer is a registered NRO in the RomFS (Engine.Render.Core2.PlatformNvn2.nro).
+modules	main sdk
+romfs_marker	Data/Sprout/superbundlelayout/installpackage_06/cas_03.cas
+zip_store	.cas:.nro:.nrs:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resource (virtual address memory) and main asks for a 1.77 GiB heap (1.875 GiB heap region).
+# Keep 11 GiB for Frostbite's alias regions, 256 MiB for stacks, and 256 MiB for the prefix (13.375 GiB total; Mac uses a 128 GiB alias region).
+mem_reserve	0x358000000
+mem_alias	0x2c0000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Graphics ----
+# The renderer selects near = 0 during startup (nvnDeviceSetDepthMode); offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data /Patch/=patch
+shader_note	EA SPORTS FC 27 Switch 2 shaders: Frostbite CompiledBytecode resources (frostbite.py)
+
+# ---- Frame rate ----
+# 60 fps: the host sets Frostbite's SimulationTimeSettings (ForceSimRate, MaxSimFps), found dynamically on any build (hle_fpslock.c);
+# the host's engine-limiter present cap governs the interval. DM_FPS_TARGET=0 runs the game's native 30 fps.
+fps_target	60

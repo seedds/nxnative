@@ -1611,12 +1611,13 @@ SPLIT_TABLES = ('shader_facts_manual.tsv', 'shader_map.tsv', 'shader_facts.tsv',
 
 def dlc_inputs(dlc_roms):
     """Fingerprint inputs for optional DLC roots: DLC has no registered module build to pin its contents,
-    so include each root's name, entry stats, and (for packed .img files) its file identity even when file sizes stay the same."""
+    so include each root's name, entry stats, and (for packed .img files) its size and modification time: not its inode or change time, which a copy that kept its times has afresh."""
     out = []
     for r in dlc_roms:
         out.extend((('dlc', Path(r).name), ('stat', r)))
         if os.path.isfile(r):
-            out.append(('dlc-image', romfs_image.file_identity(r)))
+            st = os.stat(r)
+            out.append(('dlc-image', [st.st_size, st.st_mtime_ns]))
     return out
 
 

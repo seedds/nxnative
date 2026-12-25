@@ -182,7 +182,7 @@ int main(void) {
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTLTexture> view = [upgraded newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
     id<MTLBuffer> dst = [g_dev newBufferWithLength:sizeof bytes options:MTLResourceStorageModeShared];
-    if (!dst) abort();
+    if (!view || !dst) abort();
     res_add(dst);
     id read = blit();
     [read copyFromTexture:view sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 1, 1)

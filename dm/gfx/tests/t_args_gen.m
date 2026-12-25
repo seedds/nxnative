@@ -62,7 +62,7 @@ int main(void) { @autoreleasepool {
     u1[0] = 1; u2[0] = 16;
     NSError *e = nil;
     id<MTLComputePipelineState> pa = [g_dev newComputePipelineStateWithFunction:a->fn error:&e], pb = [g_dev newComputePipelineStateWithFunction:b->fn error:&e];
-    CHECK(pa && pb, "pipelines");
+    CHECK(pa && pb, "pipelines"); if (!pa || !pb) return 1;
     mtl_sub_begin(); state_reset();
     id<MTL4ComputeCommandEncoder> en = enc_c_begin(); args_dirty_all();
     #define RUN(sh, ps) do { CHECK(encode_args((id<MTLCommandEncoder>)en, sh, 2, 0), #sh " encoded"); enc_c_pso(en, ps); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1)); \
@@ -111,7 +111,7 @@ int main(void) { @autoreleasepool {
         vc->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
         vc->rf.b[2] = (nvn_rbind){.kind = NVN_RB_CBSIZE, .reg = 0, .aid = 2};
         id<MTLComputePipelineState> pvc = [g_dev newComputePipelineStateWithFunction:vc->fn error:&e];
-        CHECK(pvc != nil, "cbsize pipeline");
+        CHECK(pvc != nil, "cbsize pipeline"); if (!pvc) return 1;
 
         x[0] = 0;
         mtl_sub_begin(); state_reset();
@@ -155,7 +155,7 @@ int main(void) { @autoreleasepool {
         vd->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
         vd->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1, .fixw = 80};
         id<MTLComputePipelineState> pvd = [g_dev newComputePipelineStateWithFunction:vd->fn error:&e];
-        CHECK(pvd != nil, "ub_padded pipeline");
+        CHECK(pvd != nil, "ub_padded pipeline"); if (!pvd) return 1;
 
         x[0] = 0; u3[0] = 7; u3[1] = 0;
         mtl_sub_begin(); state_reset();
@@ -204,7 +204,7 @@ int main(void) { @autoreleasepool {
         NvProg *npc = [NvProg new]; npc->sh[5] = vp2; serial_put(pc.serial, npc);
         id<MTLComputePipelineState> pvp = [g_dev newComputePipelineStateWithFunction:vp->fn error:&e];
         id<MTLComputePipelineState> pvp2 = [g_dev newComputePipelineStateWithFunction:vp2->fn error:&e];
-        CHECK(pvp && pvp2, "bindless-pool pipelines");
+        CHECK(pvp && pvp2, "bindless-pool pipelines"); if (!pvp || !pvp2) return 1;
 
         // Verify SAMPP, IMGP, TEXQUERY, and TEXMETA are accepted with empty ab_hu_mask, while handle tables / push / RW bindless kinds stay excluded
         static const uint8_t ok_kinds[] = {NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_IMGP, NVN_RB_TEXQUERY, NVN_RB_TEXMETA};
@@ -314,7 +314,7 @@ int main(void) { @autoreleasepool {
         vbl->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
         vbl->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 0, .reg = 1, .off = 0, .aid = 2};
         id<MTLComputePipelineState> pvbl = [g_dev newComputePipelineStateWithFunction:vbl->fn error:&e];
-        CHECK(pvbl != nil, "bindless SBUFU pipeline");
+        CHECK(pvbl != nil, "bindless SBUFU pipeline"); if (!pvbl) return 1;
 
         uint32_t *sb1 = (uint32_t *)(data + 20480), *sb2 = (uint32_t *)(data + 24576);
         uint64_t *h1 = (uint64_t *)(data + 28672), *h2 = (uint64_t *)(data + 28928);
@@ -491,7 +491,7 @@ int main(void) { @autoreleasepool {
         sm->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEXMETA, .reg = 131, .aid = 2};
         sm->rf.b[3] = (nvn_rbind){.kind = NVN_RB_TEXMETA, .reg = 32, .aid = 3};
         id<MTLComputePipelineState> psm = [g_dev newComputePipelineStateWithFunction:sm->fn error:&e];
-        CHECK(psm != nil, "texmeta pipeline");
+        CHECK(psm != nil, "texmeta pipeline"); if (!psm) return 1;
 
         tex_t vol = {.d = {.target = NVN_TEXTURE_TARGET_3D, .width = 256, .height = 256, .depth = 32, .levels = 4}};
         tex_t img0 = {.d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .width = 64, .height = 48, .depth = 6, .levels = 2}, .L = {.layers = 6}};
@@ -559,7 +559,7 @@ int main(void) { @autoreleasepool {
         sp->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
         sp->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEXP, .reg = 0, .aid = 2, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
         id<MTLComputePipelineState> psp = [g_dev newComputePipelineStateWithFunction:sp->fn error:&e];
-        CHECK(psp != nil, "pool patch pipeline");
+        CHECK(psp != nil, "pool patch pipeline"); if (!psp) return 1;
 
         tex_t pt1 = {.magic = MAGIC('T','E','X',0), .serial = 93501, .mem = data}, pt2 = {.magic = MAGIC('T','E','X',0), .serial = 93502, .mem = data + 4096};
         pt1.d = pt2.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 4, .height = 4, .depth = 1, .levels = 1, .samples = 1};

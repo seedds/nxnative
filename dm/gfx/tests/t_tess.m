@@ -340,7 +340,7 @@ static uint32_t expand(h16 *lev, int np, int cap, int lmax, int md, int fix, id<
     uint32_t *lp = b.contents; for (int i = 0; i < cap + GUARD; i++) lp[i] = 0xDEADBEEF;
     uint32_t ka[12] = {0, 1, 0, 7, 0, (uint32_t)cap, (uint32_t)np, (uint32_t)lmax, (uint32_t)md, (uint32_t)fix, 0};
     id<MTLBuffer> ba = buf(ka, 48), bs = buf(NULL, 256); memset(bs.contents, 0, 256);
-    run1(g_expand, @[bl, b, ba, bs], NULL, 0, NULL, 0, MTLSizeMake(np, 1, 1), MTLSizeMake(64, 1, 1), 1);
+    run1(g_expand, @[bl, b, ba, bs], NULL, 0, NULL, 0, MTLSizeMake((np + 31) / 32, 1, 1), MTLSizeMake(32, 1, 1), 1);
     memcpy(st, bs.contents, 256); *guard_ok = 1;
     for (int i = cap; i < cap + GUARD; i++) if (lp[i] != 0xDEADBEEF) { *guard_ok = 0; break; }
     memcpy(lev, bl.contents, np * 6 * sizeof(h16));   // a fixed level is written into the factors, for the domain

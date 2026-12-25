@@ -116,6 +116,31 @@ static _Atomic uint64_t g_preempt_n, g_preempt_ns;   // same-core handoffs: coun
 static int g_core_preempt;   // also check already-runnable peers after every thread SVC (profile / DM_PREEMPT)
 
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
+// G is held for well under a microsecond at a time (a wake, a registration on a wait list, a handle lookup), by every guest thread, thousands of times a frame. A thread that
+// finds a pthread mutex taken goes to sleep in the kernel, and coming back takes longer than the hold it waited for, so the next thread SVCs of a job system's workers queue up
+// behind sleeps. So g_lock tries again for g_sched_spin passes of about 15 ns each before it sleeps. The lock, its holders and what they do under it are unchanged; Darwin's
+// mutex is first-fit already, so a thread that takes it while others sleep on it is nothing new.
+// DM_SCHED_LOCK_SPIN=<passes> sets the count (default 100, about 1.5 µs); 0 sleeps at once, as before. Read once in svc_thread_main_init
+static int g_sched_spin = 100;
+static void sched_spin_init(void) {
+    const char *e = getenv("DM_SCHED_LOCK_SPIN"); if (!e || !*e) return;
+    long n = strtol(e, 0, 10); g_sched_spin = n < 0 ? 0 : n > 100000 ? 100000 : (int)n;
+    if (g_sched_spin) LOG("DM_SCHED_LOCK_SPIN: a thread that finds the scheduler lock taken tries %d more times before it sleeps", g_sched_spin);
+    else LOG("DM_SCHED_LOCK_SPIN=0: a thread that finds the scheduler lock taken sleeps at once");
+}
+static inline void sched_relax(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("isb");
+#else
+    __asm__ volatile("pause");
+#endif
+}
+#ifdef DM_TEST_SCHED_LOCK
+static uint64_t g_sched_tried, g_sched_slept;   // unit test: G found taken and got within the tries, or slept for (written holding G)
+#define SCHED_COUNT(c) ((c)++)
+#else
+#define SCHED_COUNT(c) ((void)0)
+#endif
 // G is taken, let go and waited on only through g_lock, g_unlock and g_cond_wait. A wake is signalled with G let go: signalled while the waker held G, the woken thread woke
 // into G still held and slept again on it (Breath of the Wild's main thread on the Mac: _pthread_mutex_firstfit_lock_slow under its cond_wait, 5-7% of its busy time).
 // wake() queues the thread on its waker's short list (t_wdef; past WDEF it signals at once), g_unlock signals the list after the unlock, and g_cond_wait, which can only let
@@ -124,7 +149,11 @@ enum { WDEF = 8 };
 static __thread struct thr *t_wdef[WDEF]; static __thread int t_nwdef;
 static inline void wake_signal(struct thr *t) { pthread_cond_signal(&t->cv); atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_release); }
 static inline void g_lock(void) {
-    pthread_mutex_lock(&G);
+    if (pthread_mutex_trylock(&G)) {
+        int got = 0;
+        for (int i = 0; i < g_sched_spin && !got; i++) { sched_relax(); got = !pthread_mutex_trylock(&G); }
+        if (got) SCHED_COUNT(g_sched_tried); else { pthread_mutex_lock(&G); SCHED_COUNT(g_sched_slept); }
+    }
     if (t_nwdef) die("thread lock: %d wakes still queued from an earlier hold (G let go without g_unlock)", t_nwdef);
 }
 static inline void g_unlock(void) {
@@ -748,6 +777,7 @@ uint32_t svc_thread_main_init(void) {
     pthread_key_create(&g_keythr, NULL);
     qos_map_init();
     yield_spin_init();
+    sched_spin_init();
     { const char *e = getenv("DM_PREEMPT"); g_core_preempt = e ? atoi(e) != 0 : DM_GAME_CORE_PREEMPT; }
     pause_install();
     hitch_init();

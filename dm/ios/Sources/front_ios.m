@@ -11,9 +11,12 @@
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
 #include <unistd.h>
 #include "front.h"
+#include "audio_input.h"
+#include "ios_audio_session.h"
 #include "session_events.h"
 #import "front_hdr_apple.h"
 #include "hle.h"
@@ -102,6 +105,7 @@ static void tv_attach(void);
 @property (nonatomic, strong) UIView *pad;
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
+@property (nonatomic) BOOL starting;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
 @property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
 @property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
@@ -171,6 +175,37 @@ static void launcher_done(void) { [g_root startGame]; }
 #endif
 // The game view, the pad and the frame-rate counter are made once the launcher has set the switches they read (DM_SHOW_FPS, DM_METAL_HUD); the host's loading began at app launch (main.m)
 - (void)startGame {
+    if (self.game || self.starting) return;
+    self.starting = YES;
+    const char *mic = getenv("DM_MIC");
+    if (mic && !strcmp(mic, "1")) {
+        // Guard against TCC SIGABRT in custom front ends or harnesses that omit NSMicrophoneUsageDescription.
+        id usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
+        if (![usage isKindOfClass:NSString.class] || ![usage length]) {
+            LOG("front end: microphone disabled (NSMicrophoneUsageDescription missing from Info.plist)");
+            setenv("DM_MIC", "0", 1);
+        } else {
+            AVAudioApplicationRecordPermission perm = AVAudioApplication.sharedInstance.recordPermission;
+            if (perm == AVAudioApplicationRecordPermissionUndetermined) {
+                __weak DmRootVC *weakSelf = self;
+                [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        LOG("front end: microphone permission %s", granted ? "allowed" : "denied");
+                        if (!granted) setenv("DM_MIC", "0", 1);
+                        [weakSelf finishStartGame];
+                    });
+                }];
+                return;
+            }
+            if (perm != AVAudioApplicationRecordPermissionGranted) {
+                LOG("front end: microphone permission denied; starting without microphone input");
+                setenv("DM_MIC", "0", 1);
+            }
+        }
+    }
+    [self finishStartGame];
+}
+- (void)finishStartGame {
     if (self.game) return;
     const char *net = getenv("DM_NETWORK");
     if (net && !strcmp(net, "lan")) {
@@ -901,7 +936,10 @@ void front_save_failed(int err) {
 // so every callback came up 1.3 ms short and was zero-filled, about 47 gaps per second (crackling; reproducible on the Mac by forcing 1024-frame callbacks: 1999 underruns in 2000 callbacks). Ask for 5 ms and the system picks the nearest it supports;
 // the category is Playback, as a game's or media app's: the ring / silent switch does not mute it (the default SoloAmbient follows the switch, which silenced the game whenever the phone was on silent) and it still interrupts other apps' audio.
 // Set once at boot and again on return to the foreground (the system may reset it after an interruption)
-static int g_session_off;   // the last activation failed (another app or a call still held the session): tried again when the app becomes active
+static pthread_mutex_t g_session_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_session_off;   // under g_session_lock: the last activation failed (another app or a call still held the session): tried again when the app becomes active
+static int g_audio_mic_active;   // under g_session_lock: 1 while live microphone capture needs PlayAndRecord
+static _Atomic int g_audio_bg, g_audio_intr;
 // Default to stereo (2 channels, clamped to the route's maximum on mono routes): unlike macOS, iOS has no HDMI speaker-layout setting or API
 // (AVAudioSession.supportedOutputChannelLayouts is empty for HDMI), and many USB-C HDMI adapters and TVs advertise 6-8 channels in EDID while only playing 2-ch LPCM.
 // Set DM_AUDIO_CHANNELS=6 (or 0 / auto) for 5.1 on routes with maximumOutputNumberOfChannels >= 6. Asked at activation and on each route change (front_ios_audio_watch),
@@ -919,17 +957,63 @@ static void front_ios_audio_channels(AVAudioSession *s) {
         LOG("[RED] audio session: %ld output channels could not be set: %s", (long)plan.want, e.localizedDescription.UTF8String);
     LOG("audio session: route %s, output channels %ld (route maximum %ld)", s.currentRoute.outputs.firstObject.portType.UTF8String ?: "(none)", (long)s.outputNumberOfChannels, (long)most);
 }
-void front_ios_audio_session(void) {
+static AVAudioSessionCategoryOptions front_ios_session_options(unsigned mask) {
+    AVAudioSessionCategoryOptions opts = 0;
+    if (mask & DM_IOS_AUDIO_OPT_MIX) opts |= AVAudioSessionCategoryOptionMixWithOthers;
+    if (mask & DM_IOS_AUDIO_OPT_DEFAULT_SPEAKER) opts |= AVAudioSessionCategoryOptionDefaultToSpeaker;
+    if (mask & DM_IOS_AUDIO_OPT_ALLOW_BT_A2DP) opts |= AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+    if (mask & DM_IOS_AUDIO_OPT_ALLOW_AIRPLAY) opts |= AVAudioSessionCategoryOptionAllowAirPlay;
+    if (mask & DM_IOS_AUDIO_OPT_OVERRIDE_MUTED_MIC) opts |= AVAudioSessionCategoryOptionOverrideMutedMicrophoneInterruption;
+    return opts;
+}
+static int front_ios_audio_session_locked(void) {
     AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
-    // Mix with other apps while muted so music or podcasts keep playing; otherwise keep exclusive Playback so the ring/silent switch does not mute the game.
-    AVAudioSessionCategoryOptions opts = dm_audio_muted() ? AVAudioSessionCategoryOptionMixWithOthers : 0;
-    if (![s setCategory:AVAudioSessionCategoryPlayback withOptions:opts error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
+    // Stay in Playback whenever mic capture is inactive (default), mixing with other apps only while muted.
+    // Under PlayAndRecord, default to the main speaker, preserve Bluetooth A2DP stereo output and AirPlay,
+    // and keep audio playing if a hardware mute (e.g. closed iPad Smart Folio) silences the built-in mic.
+    dm_ios_audio_session_plan plan = dm_ios_audio_session_plan_for(g_audio_mic_active, dm_audio_muted());
+    AVAudioSessionCategory cat = plan.play_and_record ? AVAudioSessionCategoryPlayAndRecord : AVAudioSessionCategoryPlayback;
+    AVAudioSessionCategoryOptions opts = front_ios_session_options(plan.options);
+    if (![s setCategory:cat mode:AVAudioSessionModeDefault options:opts error:&e]) {
+        LOG("[RED] audio session category (%s) could not be set: %s", plan.play_and_record ? "PlayAndRecord" : "Playback", e.localizedDescription.UTF8String);
+        if (plan.play_and_record) return -1;
+    }
     [s setPreferredSampleRate:48000 error:nil];
     if (![s setPreferredIOBufferDuration:0.005 error:&e]) LOG("[RED] audio session I/O buffer duration could not be set: %s", e.localizedDescription.UTF8String);
     g_session_off = ![s setActive:YES error:&e];
     if (g_session_off) LOG("[RED] audio session activation failed: %s", e.localizedDescription.UTF8String);
-    LOG("audio session: sample rate %.0f Hz, I/O buffer %.2f ms (asked for 5 ms)", s.sampleRate, s.IOBufferDuration * 1000);
+    LOG("audio session: %s, sample rate %.0f Hz, I/O buffer %.2f ms (asked for 5 ms)", plan.play_and_record ? "PlayAndRecord" : "Playback", s.sampleRate, s.IOBufferDuration * 1000);
     front_ios_audio_channels(s);
+    return g_session_off ? -1 : 0;
+}
+void front_ios_audio_session(void) {
+    pthread_mutex_lock(&g_session_lock);
+    (void)front_ios_audio_session_locked();
+    pthread_mutex_unlock(&g_session_lock);
+}
+int dm_ios_audio_session_set_input(int active) {
+    int want = active ? 1 : 0;
+    pthread_mutex_lock(&g_session_lock);
+    if (atomic_load_explicit(&g_audio_bg, memory_order_acquire) || atomic_load_explicit(&g_audio_intr, memory_order_acquire)) {
+        g_audio_mic_active = want;
+        pthread_mutex_unlock(&g_session_lock);
+        return want ? -1 : 0;
+    }
+    if (g_audio_mic_active == want && !g_session_off) {
+        pthread_mutex_unlock(&g_session_lock);
+        return 0;
+    }
+    int prev = g_audio_mic_active;
+    g_audio_mic_active = want;
+    int rc = front_ios_audio_session_locked();
+    if (rc != 0 && want) g_audio_mic_active = prev;
+    pthread_mutex_unlock(&g_session_lock);
+    return rc;
+}
+static void front_ios_audio_session_retry(int force) {
+    pthread_mutex_lock(&g_session_lock);
+    if (force || g_session_off) (void)front_ios_audio_session_locked();
+    pthread_mutex_unlock(&g_session_lock);
 }
 // The channels the route takes now (hle_audio.c decides the output from it: six only when the session has six)
 int dm_ios_output_channels(void) { return (int)AVAudioSession.sharedInstance.outputNumberOfChannels; }
@@ -937,9 +1021,14 @@ int dm_ios_output_channels(void) { return (int)AVAudioSession.sharedInstance.out
 // Real audio output is suspended (the silent sink paces the game) while the app is in the background or another audio session has interrupted ours (Siri, an alarm, a call).
 // Without the interruption observer the AudioUnits stayed "started" while iOS no longer called them, and a game waiting for its buffers back lost its sound until restart.
 // All of this runs on the main queue, like the scene callbacks
-static int g_audio_bg, g_audio_intr;
-static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr); }
-static void front_ios_audio_mute_changed(void) { if (!g_audio_bg && !g_audio_intr) front_ios_audio_session(); }
+static void front_ios_audio_apply(void) {
+    int suspended = atomic_load_explicit(&g_audio_bg, memory_order_acquire) || atomic_load_explicit(&g_audio_intr, memory_order_acquire);
+    dm_audio_suspend(suspended);
+    dm_audio_input_suspend(suspended);
+}
+static void front_ios_audio_mute_changed(void) {
+    if (!atomic_load_explicit(&g_audio_bg, memory_order_acquire) && !atomic_load_explicit(&g_audio_intr, memory_order_acquire)) front_ios_audio_session();
+}
 static BOOL front_ios_same_outputs(NSArray<AVAudioSessionPortDescription *> *previous, NSArray<AVAudioSessionPortDescription *> *current) {
     if (previous.count != current.count) return NO;
     for (NSUInteger i = 0; i < current.count; i++) {
@@ -952,10 +1041,10 @@ static void front_ios_audio_watch(void) {
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         NSUInteger type = [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue], reason = [n.userInfo[AVAudioSessionInterruptionReasonKey] unsignedIntegerValue];
-        if (type == AVAudioSessionInterruptionTypeBegan) { LOG("audio session: interrupted (reason %lu)", (unsigned long)reason); g_audio_intr = 1; }
+        if (type == AVAudioSessionInterruptionTypeBegan) { LOG("audio session: interrupted (reason %lu)", (unsigned long)reason); atomic_store_explicit(&g_audio_intr, 1, memory_order_release); }
         else {
-            LOG("audio session: interruption ended"); g_audio_intr = 0;
-            if (!g_audio_bg) front_ios_audio_session();
+            LOG("audio session: interruption ended"); atomic_store_explicit(&g_audio_intr, 0, memory_order_release);
+            if (!atomic_load_explicit(&g_audio_bg, memory_order_acquire)) front_ios_audio_session();
         }
         front_ios_audio_apply();
     }];
@@ -976,7 +1065,7 @@ static void front_ios_audio_watch(void) {
     }];
     [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n; LOG("audio session: the media services were reset; setting the session and the outputs up again");
-        front_ios_audio_session(); dm_audio_reset();
+        front_ios_audio_session(); dm_audio_reset(); dm_audio_input_reset();
     }];
 }
 
@@ -1001,17 +1090,21 @@ void front_ios_focus_event(int ev) {
         case 1:
             UIApplication.sharedApplication.idleTimerDisabled = NO;
             dm_focus_set(3);
-            g_audio_bg = 1;
+            atomic_store_explicit(&g_audio_bg, 1, memory_order_release);
             front_ios_audio_apply();
             guest_clock_freeze_for(1, 1);
             save_sync_background();
             dm_gfx_suspend(1);
             break;
-        case 2: dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;
+        case 2: dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); atomic_store_explicit(&g_audio_bg, 0, memory_order_release); front_ios_audio_apply(); dm_focus_set(2); break;
         case 3:   // Becoming active again also ends an interruption whose "ended" never came (not every one sends it), and retries a session that would not activate on the way back
             UIApplication.sharedApplication.idleTimerDisabled = YES;
-            if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
-            if (g_session_off) front_ios_audio_session();
+            if (atomic_exchange_explicit(&g_audio_intr, 0, memory_order_acq_rel)) {
+                LOG("audio session: active again with no interruption-ended notice; resuming");
+                front_ios_audio_session_retry(1);
+            } else {
+                front_ios_audio_session_retry(0);
+            }
             front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_movie_active(1);
             dm_prewarm_upload_schedule();
             break;

@@ -30,26 +30,29 @@ typedef struct nq_write { uint64_t lo, hi; nq_receipt *receipt; } nq_write;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 // An empty open job stays at the head of its queue until more nodes arrive.
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, submitted;
-    nq_node *staged_first, *staged_last; int open, waits; nq_cs *cs; nq_range *writes; unsigned nwrites, cwrites; } nq_job;
+    nq_node *staged_first, *staged_last; int open, waits; nq_cs *cs; nq_range *writes; unsigned nwrites, cwrites;
+    uint64_t last_obj_ptr; int last_obj_kind; nq_owned *last_obj; } nq_job;
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
     free(j->writes); free(j->objects.keys); free(j->objects.vals); free(j);
 }
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
 static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payload,uint32_t size) {
-    (void)payload;(void)size; nq_job *j=ctx; if(!*field || (kind!=CAP_K_PROG && kind!=CAP_K_TEX)) return 1;
-    uint64_t key[2]={*field,(unsigned)kind}; nq_owned *o=nvn_hm_get(&j->objects,key);
+    (void)payload;(void)size; nq_job *j=ctx; uint64_t ptr=*field; if(!ptr || (kind!=CAP_K_PROG && kind!=CAP_K_TEX)) return 1;
+    if(__builtin_expect(j->last_obj_ptr==ptr && j->last_obj_kind==kind && j->last_obj, 1)) { *field=(uintptr_t)j->last_obj->data; return 1; }
+    uint64_t key[2]={ptr,(unsigned)kind}; nq_owned *o=nvn_hm_get(&j->objects,key);
     if(!o) {
         size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=calloc(1,sizeof *o+bytes); if(!o) die("queue descriptor allocation failed");
         o->kind=kind; o->next=j->owned; j->owned=o;
         if(kind==CAP_K_PROG) {
             prog_t *copy=(prog_t *)o->data;
-            const prog_t *source=(const prog_t *)(uintptr_t)*field;
+            const prog_t *source=(const prog_t *)(uintptr_t)ptr;
             if(j->open) mtl_prog_snapshot_pin(copy,source);
             else mtl_prog_snapshot(copy,source);
-        } else { memcpy(o->data,(const void *)(uintptr_t)*field,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }
+        } else { memcpy(o->data,(const void *)(uintptr_t)ptr,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }
         nvn_hm_put(&j->objects,key,o);
     }
+    j->last_obj_ptr=ptr; j->last_obj_kind=kind; j->last_obj=o;
     *field=(uintptr_t)o->data;return 1;
 }
 static const cap_ops nq_snapshot_ops={nq_snapshot_address,nq_snapshot_object};
@@ -303,17 +306,56 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
         if(nx) { n->next_receipt=(nq_receipt *)(uintptr_t)nx; n->next_receipt->refs++; }
     }
 }
-typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
+static _Atomic int nq_prepared;
+typedef struct { uint64_t wall, cpu, instr, cycles; int detailed; } nq_cost;
 static nq_cost nq_cost_begin(void) {
-    nq_cost c={.wall=now_ns(),.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),.sys=thr_sys_ns()};
-    thr_counts(&c.instr,&c.cycles); return c;
+    nq_cost c = {.wall = now_ns(), .detailed = frame_rec()};
+    if (__builtin_expect(c.detailed, 0)) {
+        c.cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        thr_counts(&c.instr, &c.cycles);
+    }
+    return c;
 }
 static void nq_cost_end(nq_cost c) {
-    uint64_t dw=now_ns()-c.wall, dc=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-c.cpu, ins, cyc; thr_counts(&ins,&cyc);
-    atomic_fetch_add(&g_nvn_ns,dw); atomic_fetch_add(&g_sub_wall_ns,dw); atomic_fetch_add(&g_cum_sub_wall_ns,dw);
-    atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
-    atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
-    atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
+    uint64_t dw = now_ns() - c.wall;
+    atomic_fetch_add_explicit(&g_nvn_ns, dw, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_sub_wall_ns, dw, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_cum_sub_wall_ns, dw, memory_order_relaxed);
+    if (__builtin_expect(c.detailed, 0)) {
+        uint64_t dc = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c.cpu, ins, cyc;
+        thr_counts(&ins, &cyc);
+        atomic_fetch_add_explicit(&g_sub_cpu_ns, dc, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_cum_sub_cpu_ns, dc, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_sub_instr, ins - c.instr, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_cum_sub_instr, ins - c.instr, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_cum_sub_cyc, cyc - c.cycles, memory_order_relaxed);
+    }
+}
+// Sample the dedicated replay thread's cumulative CPU/instructions/cycles/kernel-time once per frame
+// instead of calling Mach thread_info + thread_selfcounts twice on every submission.
+static void nq_worker_sample_frame(int detailed) {
+    static int init;
+    static uint64_t p_cpu, p_ins, p_cyc, p_sys;
+    uint64_t sys = thr_sys_ns();
+    uint64_t cpu = detailed ? 0 : clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    uint64_t ins = 0, cyc = 0;
+    if (!detailed) thr_counts(&ins, &cyc);
+    if (!init) {
+        init = 1;
+        p_sys = sys; p_cpu = cpu; p_ins = ins; p_cyc = cyc;
+        return;
+    }
+    if (sys > p_sys) atomic_fetch_add_explicit(&g_cum_sub_sys_ns, sys - p_sys, memory_order_relaxed);
+    p_sys = sys;
+    if (!detailed) {
+        if (cpu > p_cpu) atomic_fetch_add_explicit(&g_cum_sub_cpu_ns, cpu - p_cpu, memory_order_relaxed);
+        if (ins > p_ins) atomic_fetch_add_explicit(&g_cum_sub_instr, ins - p_ins, memory_order_relaxed);
+        if (cyc > p_cyc) atomic_fetch_add_explicit(&g_cum_sub_cyc, cyc - p_cyc, memory_order_relaxed);
+        p_cpu = cpu; p_ins = ins; p_cyc = cyc;
+    } else {
+        p_cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        thr_counts(&p_ins, &p_cyc);
+    }
 }
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay"); { void mtl_pc_claim(void); mtl_pc_claim(); }   // its address-to-pool cache needs no thread-local lookup (nvn_mtl.m pc_tab)
@@ -413,9 +455,9 @@ static void *nq_worker(void *unused) {
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT || wait_gl) {
             nvn_rt_tick(rt);
             dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
-            dm_host_work++; mtl_prepare(); dm_host_work--;
+            if(!atomic_load_explicit(&nq_prepared,memory_order_acquire)) { dm_host_work++; mtl_prepare(); dm_host_work--; atomic_store_explicit(&nq_prepared,1,memory_order_release); }
             gfx_enter(); nq_cost cost=nq_cost_begin();
-            if(frame!=j->frame) { frame=j->frame; mtl_set_frame(frame); }
+            if(frame!=j->frame) { frame=j->frame; mtl_set_frame(frame); nq_worker_sample_frame(cost.detailed); }
             mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
             if (wait_gl) {
                 mtl_wait_gl_event(dm_gl_event(), n->wait_fence);
@@ -650,10 +692,22 @@ static void nq_write_add(nq_job *j, nq_node *n, uint64_t addr, uint64_t size) {
     }
     if (hi <= lo) return;
     if (!n->wreceipt) n->wreceipt = nq_new();
-    for (unsigned i = 0; i < j->nwrites; i++) {
-        if (j->writes[i].r != n->wreceipt) continue;
+    if (j->nwrites) {
+        nq_range *last = &j->writes[j->nwrites - 1];
+        if (last->r == n->wreceipt && lo <= last->hi && last->lo <= hi) {
+            if (lo < last->lo) last->lo = lo;
+            if (hi > last->hi) last->hi = hi;
+            return;
+        }
+    }
+    for (unsigned i = j->nwrites; i-- > 0; ) {
+        if (j->writes[i].r != n->wreceipt) break;   // earlier entries belong to previous closed nodes' receipts
         if (j->writes[i].lo <= lo && j->writes[i].hi >= hi) return;
-        if (lo <= j->writes[i].lo && hi >= j->writes[i].hi) { j->writes[i].lo = lo; j->writes[i].hi = hi; return; }
+        if (lo <= j->writes[i].hi && j->writes[i].lo <= hi) {
+            if (lo < j->writes[i].lo) j->writes[i].lo = lo;
+            if (hi > j->writes[i].hi) j->writes[i].hi = hi;
+            return;
+        }
     }
     if (j->nwrites == j->cwrites) {
         unsigned nc = j->cwrites ? j->cwrites * 2 : 8;
@@ -891,13 +945,18 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
     if (atomic_load_explicit(&nq_pending_events, memory_order_acquire)) j->waits = 1;   // an unresolved WaitEvent / GL sync ahead lets CPU/GL write uniforms before signaling
-    // No scheduler lock while copying descriptors or resolving shader libraries.
-    dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
+    // Once mtl_prepare() has completed, streaming submissions (DM_NVN_SUB_STREAM=1) skip g_sub_mu so the game thread
+    // can enqueue and flatten commands concurrently with nq_worker instead of stalling behind Metal encoding.
     int stream=mtl_sub_stream_on();
+    int need_lock=!stream || !atomic_load_explicit(&nq_prepared,memory_order_acquire);
+    if(need_lock) dm_host_mutex_lock(&g_sub_mu);
+    void *pool=objc_autoreleasePoolPush();
+    if(need_lock) { dm_host_work++; mtl_prepare(); dm_host_work--; atomic_store_explicit(&nq_prepared,1,memory_order_release); }
+    nq_cost cost=nq_cost_begin();
     if(stream) {
         j->open=1;
         pthread_mutex_lock(&nq_mu); nq_queue *nq=nq_get(q); j->cs=&nq->cs; nq_enqueue(nq,j); pthread_mutex_unlock(&nq_mu);
-        pthread_mutex_unlock(&g_sub_mu);
+        if(need_lock) pthread_mutex_unlock(&g_sub_mu);
     } else {
         pthread_mutex_lock(&nq_mu); j->cs=&nq_get(q)->cs; pthread_mutex_unlock(&nq_mu);
     }

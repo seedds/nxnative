@@ -1934,11 +1934,29 @@ static void cmd_emit_sync(cmd_t *o, uint32_t op, const NVNsync *s) {
 // memory may be given out again at once). It takes no command memory
 NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
     cmd_t *o = CB(c);
-    if (!o->recording) { LOG("[RED] CallCommands outside a recording"); return; }
+    if (__builtin_expect(!o->recording, 0)) { LOG("[RED] CallCommands outside a recording"); return; }
+    if (n <= 0) return;
+    ctl_chunk_close(o);
     for (int i = 0; i < n; i++) {
-        if (!ctl_handle_ok(h[i])) continue;
-        ctl_chunk_close(o);
-        ctl_iter it = { (const uint8_t *)(uintptr_t)h[i], 0 }; uint64_t v;
+        NVNcommandHandle hi = h[i];
+        if (__builtin_expect(!hi || (hi & 7) || (hi >> 47), 0)) { ctl_handle_ok(hi); continue; }
+        uint64_t v0; memcpy(&v0, (const uint8_t *)(uintptr_t)hi, 8);
+        if (__builtin_expect((v0 & CTL_LAST) && ctl_kind(v0) == CTL_CHUNK, 1)) {
+            uint64_t e = v0 & ~CTL_LAST;
+            if (ctl_len(e)) {
+                if (__builtin_expect(o->ctl_q[0] && !o->ctl_q[1] && o->ctl_mem && o->ctl_size - o->ctl_used >= 16, 1)) {
+                    uint8_t *dst = o->ctl_mem + o->ctl_used;
+                    memcpy(dst, &o->ctl_q[0], 8);
+                    o->ctl_used += 8;
+                    if (!o->ctl_list) o->ctl_list = dst;
+                    o->ctl_q[0] = e;
+                } else {
+                    ctl_push(o, e); ctl_flush(o);
+                }
+            }
+            continue;
+        }
+        ctl_iter it = { (const uint8_t *)(uintptr_t)hi, 0 }; uint64_t v;
         while (ctl_next(&it, &v)) if (ctl_kind(v) == CTL_SYNC || ctl_len(v)) { ctl_push(o, v); ctl_flush(o); }
     }
 }
@@ -4673,6 +4691,7 @@ void nvn_vpool_note(uint64_t a, char *note, size_t n) {
 // An address in a sparse pool's reservation whose page nothing is mapped to: the GPU reads such a page as 0 and drops stores to it (a buffer bound there is the zero buffer, nvn_mtl.m)
 int nvn_vpool_unmapped(uint64_t a) {
     if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    if (a < UINT64_MAX && vpool_outside_bbox(a, a + 1)) return 0;
     int r = 0; os_unfair_lock_lock(&g_vp_mu);
     if (!g_nvp_oversized) {
         const struct vpool *v = vpool_find_locked(a);
@@ -5907,6 +5926,7 @@ int nvn_sparse_read_alias(uint64_t lo, uint64_t hi) {
 uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size) {
     if (!addr || !size || size > UINT64_MAX - addr) return 0;
     if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return addr;
+    if (vpool_outside_bbox(addr, addr + size)) return addr;
     uint64_t result = addr;
     os_unfair_lock_lock(&g_vp_mu);
     int i = vpool_first_ending_after(addr);

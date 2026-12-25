@@ -1369,6 +1369,96 @@ def find_katana_fps_mode(img, text_end, ro_off, data_off, data_end=None):
     return addr, f'Katana MaxFPSType enum at main+{addr:#x} (setter {setter_pc:#x})'
 
 
+def find_katana_fps_table_mode(img, text_end, ro_off, data_off, data_end=None):
+    """Locate Koei Tecmo Katana Engine's int32 FPS mode global indexing its 20-byte rodata table.
+
+    The table rows are {uint32 fps, float dt, uint32 present_interval, uint32 u3, float max_dt}:
+    [0]=60, [1]=30, [2]=60, [3]=120, ... Cross-checks that a single writable int32 global is both
+    read (ldrsw + stride-20 multiply into that table, >=4 sites) and written (str in a table setter).
+    """
+    end_limit = len(img) if data_end is None else data_end
+    pat = struct.pack('<IfIIfIfIIfIfIIfIfIIf',
+                      60, 1.0 / 60.0, 1, 1, 1.0 / 15.0,
+                      30, 1.0 / 30.0, 2, 2, 1.0 / 15.0,
+                      60, 1.0 / 60.0, 1, 1, 1.0 / 15.0,
+                      120, 1.0 / 120.0, 1, 1, 1.0 / 15.0)
+    tpos = img.find(pat, ro_off, data_off)
+    if tpos < 0:
+        return None, ''
+    if img.find(pat, tpos + 1, data_off) >= 0:
+        return None, '[RED] multiple Katana 20-byte FPS tables qualify'
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    rel = relocated(img)
+
+    def resolve_global_addr(lo, k, reg, off=0):
+        r, extra = reg, off
+        for j in range(k - 4, lo - 4, -4):
+            u = word(j)
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + extra
+            if (u & 0xffc00000) == 0x91000000 and (u & 31) == r and extra == off:
+                extra += (u >> 10) & 0xfff
+                r = (u >> 5) & 31
+                continue
+            if (u & 0xffc00000) == 0xf9400000 and (u & 31) == r and extra == 0:
+                got_off = ((u >> 10) & 0xfff) * 8
+                b = (u >> 5) & 31
+                for j2 in range(j - 4, lo - 4, -4):
+                    v = word(j2)
+                    if is_adrp(v) and (v & 31) == b:
+                        return rel.get(adrp_page(v, j2) + got_off)
+                    if writes(v) == b:
+                        return None
+                return None
+            if writes(u) == r:
+                return None
+        return None
+
+    tpage, tlo = tpos & ~0xfff, tpos & 0xfff
+    readers, writers = {}, {}
+    for pc in range(0, text_end - 4, 4):
+        w = word(pc)
+        if not is_adrp(w) or adrp_page(w, pc) != tpage:
+            continue
+        tr = w & 31
+        add_pc = None
+        for k in range(pc + 4, min(text_end, pc + 24), 4):
+            u = word(k)
+            if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == tr and ((u >> 10) & 0xfff) == tlo:
+                add_pc = k
+                break
+            if writes(u) == tr:
+                break
+        if add_pc is None:
+            continue
+        win_lo, win_hi = max(0, pc - 0x30), min(text_end, add_pc + 0x30)
+        has_20 = any((z := movz_w(word(k))) and z[1] == 20 for k in range(win_lo, win_hi, 4))
+        has_mul = any((word(k) & 0xffe00000) == 0x9b200000 for k in range(win_lo, win_hi, 4))
+        if not (has_20 and has_mul):
+            continue
+        for k in range(win_lo, win_hi, 4):
+            u = word(k)
+            if (u & 0xffc00000) == 0xb9800000:   # ldrsw xT, [xB, #imm*4]
+                imm = ((u >> 10) & 0xfff) * 4
+                g = resolve_global_addr(max(0, k - 0x30), k, (u >> 5) & 31, imm)
+                if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
+                    readers.setdefault(g, set()).add(pc)
+            elif (u & 0xffc00000) == 0xb9000000:   # str wT, [xB, #imm*4]
+                imm = ((u >> 10) & 0xfff) * 4
+                g = resolve_global_addr(max(0, k - 0x30), k, (u >> 5) & 31, imm)
+                if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
+                    writers.setdefault(g, set()).add(pc)
+
+    cands = [g for g, rs in readers.items() if len(rs) >= 4 and g in writers]
+    if len(cands) > 1:
+        return None, '[RED] multiple Katana int32 FPS mode globals qualify'
+    if not cands:
+        return None, ''
+    g = cands[0]
+    return g, f'Katana int32 FPS mode at main+{g:#x} ({len(readers[g])} readers, {len(writers[g])} writers of table main+{tpos:#x})'
+
+
 def find_cryengine_fps(img, text_end, ro_off, data_off, data_end=None):
     """Locate CryEngine's sys_MaxFPS CVar int32 and Saber's render-thread minimum period float.
 
@@ -1621,12 +1711,15 @@ if __name__ == '__main__':
                 km, km_why = find_katana_fps_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
                 if km_why: why = km_why
                 else:
-                    cr, cr_why = find_cryengine_fps(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
-                    if cr_why: why = cr_why
+                    kt, kt_why = find_katana_fps_table_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                    if kt_why: why = kt_why
                     else:
-                        t, t_why = find_nlg_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0])
-                        if t_why: why = t_why
+                        cr, cr_why = find_cryengine_fps(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                        if cr_why: why = cr_why
                         else:
-                            c, c_why = find_criterion_timing(img, m.text_end, m.segments[2][0], len(img) + m.bss)
-                            if c_why: why = c_why
+                            t, t_why = find_nlg_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0])
+                            if t_why: why = t_why
+                            else:
+                                c, c_why = find_criterion_timing(img, m.text_end, m.segments[2][0], len(img) + m.bss)
+                                if c_why: why = c_why
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

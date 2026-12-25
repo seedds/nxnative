@@ -725,6 +725,89 @@ class KatanaFpsModeTest(unittest.TestCase):
         self.assertTrue(why.startswith('[RED] '), why)
 
 
+class KatanaFpsTableModeTest(unittest.TestCase):
+    def make_image(self, mode_addr=0xa600, got_slot=0xa080, use_got=False,
+                   readers=4, with_writer=True, duplicate=False):
+        img = bytearray(END)
+        struct.pack_into('<I', img, 4, MOD0)
+        img[MOD0:MOD0 + 4] = b'MOD0'
+        struct.pack_into('<i', img, MOD0 + 4, DYN - MOD0)
+        struct.pack_into('<qQqQqQ', img, DYN, 7, RELA, 8, 24, 0, 0)
+        struct.pack_into('<QQq', img, RELA, got_slot, 1027, mode_addr)
+
+        tab = RO + 0x200
+        rows = (
+            (60, 1.0 / 60.0, 1, 1, 1.0 / 15.0),
+            (30, 1.0 / 30.0, 2, 2, 1.0 / 15.0),
+            (60, 1.0 / 60.0, 1, 1, 1.0 / 15.0),
+            (120, 1.0 / 120.0, 1, 1, 1.0 / 15.0),
+        )
+        for i, r in enumerate(rows):
+            struct.pack_into('<IfIIf', img, tab + i * 20, *r)
+
+        def emit_reader(at, addr, via_got=False):
+            words = []
+            if via_got:
+                words.append(ADRP(8, at, got_slot))
+                words.append(LDRX(8, 8, (got_slot & 0xfff) // 8))
+                words.append(0xb9800108)                                          # ldrsw x8, [x8]
+            else:
+                words.append(ADRP(8, at, addr))
+                words.append(0xb9800108 | (((addr & 0xfff) // 4) << 10))          # ldrsw x8, [x8, #lo]
+            p_tab = at + len(words) * 4
+            words.extend([
+                ADRP(10, p_tab, tab),
+                0x9100014a | ((tab & 0xfff) << 10),                               # add x10, x10, #tab_lo
+                0x52800289,                                                        # mov w9, #0x14
+                0x9b292908,                                                        # smaddl x8, w8, w9, x10
+                RET,
+            ])
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        def emit_writer(at, addr):
+            words = [
+                ADRP(8, at, addr),
+                ADRP(9, at + 4, tab),
+                0x91000129 | ((tab & 0xfff) << 10),                               # add x9, x9, #tab_lo
+                0xb9000101 | (((addr & 0xfff) // 4) << 10),                       # str w1, [x8, #lo]
+                0x52800288,                                                        # mov w8, #0x14
+                0x9b282428,                                                        # smaddl x8, w1, w8, x9
+                RET,
+            ]
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        for i in range(readers):
+            emit_reader(0x1000 + i * 0x40, mode_addr, via_got=(use_got and i % 2 == 1))
+        if with_writer:
+            emit_writer(0x1800, mode_addr)
+        if duplicate:
+            for i in range(4):
+                emit_reader(0x2000 + i * 0x40, mode_addr + 8, via_got=False)
+            emit_writer(0x2800, mode_addr + 8)
+        return bytes(img)
+
+    def test_finds_direct_and_got_readers(self):
+        got, why = fps_target.find_katana_fps_table_mode(self.make_image(use_got=False), TEXT, RO, DATA, END)
+        self.assertEqual(got, 0xa600, why)
+        got2, why2 = fps_target.find_katana_fps_table_mode(self.make_image(use_got=True), TEXT, RO, DATA, END)
+        self.assertEqual(got2, 0xa600, why2)
+
+    def test_requires_enough_readers_and_writer(self):
+        self.assertEqual(
+            fps_target.find_katana_fps_table_mode(self.make_image(readers=2), TEXT, RO, DATA, END),
+            (None, ''),
+        )
+        self.assertEqual(
+            fps_target.find_katana_fps_table_mode(self.make_image(with_writer=False), TEXT, RO, DATA, END),
+            (None, ''),
+        )
+
+    def test_multiple_candidates_fail_closed(self):
+        got, why = fps_target.find_katana_fps_table_mode(self.make_image(duplicate=True), TEXT, RO, DATA, END)
+        self.assertIsNone(got)
+        self.assertTrue(why.startswith('[RED] '), why)
+
+
 class CryEngineFpsTest(unittest.TestCase):
     SLEEP = 0x7000
     UNLOCK = 0x7040

@@ -159,6 +159,40 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 96) {
+        // 96..101: Katana int32 FPS table mode enum (1=30, 2=60, 3=120 fps, guard cur <= 8):
+        // 96 = 60 fps (1 -> 2, re-applied if game resets to 1); 97 = 30 fps (2 -> 1);
+        // 98 = 120 fps (2 -> 3, follows hold 60 -> 2 and 120 -> 3); 99 = 0 (untouched);
+        // 100 = invalid (>8) untouched; 101 = out-of-range offset ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].fps_mode_i32 = which == 101 ? len : 0x6020;
+        int32_t *m = (int32_t *)(base + 0x6020);
+        m[-1] = 0x55555555; m[1] = (int32_t)0xaaaaaaaa;
+        *m = which == 96 ? 1 : which == 100 ? 9 : 2;
+        if (which == 97) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 98) setenv("DM_FPS_TARGET", "120", 1);
+        else if (which == 99) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 101));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 96) {
+            assert(*m == 2 && writes == 1);
+            *m = 1; dm_fps_lock_tick();
+            assert(*m == 2 && writes == 2);
+        } else if (which == 97) {
+            assert(*m == 1 && writes == 1);
+        } else if (which == 98) {
+            assert(*m == 3 && writes == 1);
+            test_high = 60; dm_fps_lock_tick(); assert(*m == 2 && writes == 2);
+            test_high = 120; dm_fps_lock_tick(); assert(*m == 3 && writes == 3);
+        } else if (which == 99 || which == 101) {
+            assert(*m == 2 && writes == 0);
+        } else {
+            assert(*m == 9 && writes == 0);
+        }
+        assert(m[-1] == 0x55555555 && m[1] == (int32_t)0xaaaaaaaa);
+        munmap(base, len); return;
+    }
     if (which >= 91) {
         // 91..95: CryEngine sys_MaxFPS (int32) + Saber render-thread minimum period (float s, CAP_SECS_F32):
         // 91 = 60 fps (30 -> 60, 0.022 -> 16.167 ms; re-applies if cutscene resets sys_MaxFPS to 30);
@@ -615,7 +649,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 96; i++) {
+    for (int i = 0; i < 102; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

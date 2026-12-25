@@ -125,6 +125,7 @@ typedef struct {
     uint64_t lanoire_render_skip;   // native render-skip flag; the target field then holds L.A. Noire's clock in ticks/s
     uint64_t fps_interval_u8;   // live frame interval byte in main's writable data (fps_target.py); 0 = none
     uint64_t fps_mode_u8;       // live 0/1/2 (30/60/120 fps) mode enum byte in main's writable data (Katana, fps_target.py); 0 = none
+    uint64_t fps_mode_i32;      // live 1/2/3 (30/60/120 fps) mode enum int32 in main's writable data (Katana 20-byte FPS table, fps_target.py); 0 = none
     uint64_t fromsoft_flipper_table;   // FromSoftware CSFlipper target frame-time table in main's rodata (fps_target.py); 0 = none
     uint32_t fromsoft_flipper_count;
     uint64_t nlg_limit_ms;     // Next Level Games' 33.333 ms frame-limiter target float in main's rodata (fps_target.py); 0 = none

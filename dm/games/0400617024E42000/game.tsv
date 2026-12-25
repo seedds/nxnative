@@ -36,6 +36,11 @@ sys_resource	0x0
 # ---- Graphics ----
 # the game calls nvnDeviceSetDepthMode with near = 0
 depth_mode	zero
+# Katana 20-byte FPS table mode enum (FPS_MODE_I32: 1=30, 2=60, 3=120); 120 fps speed verified equal to 60 fps by a 3.0 s timed walk.
+# fps_hold off: real-time delta-time stepping, so a frame over 8.33 ms presents on the next refresh instead of stepping down to 60 fps.
+fps_target	60
+fps_max	120
+fps_hold	off
 
 # ---- Shader split (shader_split.py) ----
 shader_groups	/File/ASSET/FDataPackage/Dev/=rdb /LinkData/=linkdata

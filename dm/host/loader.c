@@ -592,6 +592,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_LOW_RATE_FLAG")) m->fps_low_rate_flag = v;
         else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
         else if (!strcmp(key, "FPS_MODE_U8")) m->fps_mode_u8 = v;
+        else if (!strcmp(key, "FPS_MODE_I32")) m->fps_mode_i32 = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
         else if (!strcmp(key, "NLG_LIMIT_MS")) m->nlg_limit_ms = v;

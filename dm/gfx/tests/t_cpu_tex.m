@@ -451,7 +451,7 @@ static void excluded_and_large_dlog(void) {
     defer_drain(); munmap(mem, len);
 }
 static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
-static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain(); } }   // the GPU passed every fence
+static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain_wait(); } }   // the GPU passed every fence, and no completion handler's drain is still releasing
 // The GPU's first write over a texture taken from its storage (cpu_unc_drop): every serial that held the package now holds its texture, the package goes, and the serials go one by
 // one, the last through the ghost table. The texture stays resident while any serial entry, live or finalized, holds it, and leaves the residency set with the last. Ocarina of Time's
 // 260x260 terrain tiles handed over this way left the set with the package, or with the first holder a ghost eviction dropped, while still drawn: GPU address faults (#1326)
@@ -496,19 +496,22 @@ static void handover_holders(void) {
 // Retirement's two conditions, one after the other: the queue waits for the fence of the submission in flight at the retirement (completion), then asks the owner (eligibility,
 // own_retire_locked). An object an entry holds waits in the owner; its last count going hands it back behind the submission then in flight, so the entry's last encodings complete
 // before it leaves the residency set. The entry here holds a view of the texture (an sRGB / linear twin's): the entry's own drop retires the view, and only the owner's hand-back
-// retires the texture. One step of the GPU: fence() passes one fence
+// retires the texture. commit_one() puts a submission in flight (without one the retirement waits for nothing: defer_fence_now); one step of the GPU, fence(), completes all committed
+static void commit_one(void) { g_fence++; }
 static void fence(void) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain(); }
 static void retire_after_completion(void) {
     id<MTLTexture> x = [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]];
     res_add(x); res_commit();
     uint64_t k = (1ull << 62) + 990001; tex_put(k, [x newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm]);   // a serial's entry holds a view of it
     os_unfair_lock_lock(&g_smu); uint32_t w0 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
+    commit_one();
     defer_obj_release(x);   // retired: behind the submission now in flight
     defer_drain();
     CHECK(resident(x), "retire: before its fence passes, a retired texture stays resident (the queue does not ask the owner yet)");
     fence();
     os_unfair_lock_lock(&g_smu); uint32_t w1 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
     CHECK(resident(x) && w1 == w0 + 1, "retire: its fence passed, an entry still holds it: it stays resident and waits in the owner");
+    commit_one();
     serial_del(k);   // the last entry goes: handed back behind the submission in flight
     os_unfair_lock_lock(&g_smu); uint32_t w2 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
     defer_drain();
@@ -546,7 +549,7 @@ static void retire_across_threads(void) {
     CHECK(!atomic_load(&g_lost_residency) && resident(x), "across threads: held by a live entry's view, the texture never left the residency set");
     atomic_fetch_add(&g_cur_frame, GHOST_IDLE);   // idle, the ghost entry goes as newer ones come
     for (uint64_t i = 0; i < NGHOST; i++) tex_put((1ull << 61) + 1000 + i, [NSObject new]);
-    serial_del(hold); defer_drain(); fence(); fence(); res_commit();
+    serial_del(hold); settle(); res_commit();
     os_unfair_lock_lock(&g_smu); uint32_t waiting = own_stats_locked().retire_wait; char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
     CHECK(!resident(x) && !waiting, "across threads: its last entry gone, it is handed back and leaves the residency set");
     if (!ok) fprintf(stderr, "owner: %s\n", why);

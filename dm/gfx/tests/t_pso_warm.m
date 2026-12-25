@@ -263,10 +263,10 @@ static void scenario(NSString *dir, int merged) {
     NSString *user = [NSString stringWithFormat:@"%@%@%@%@", r1, r0, row(&keys[2], merged), row(&keys[3], merged)];
     EXPECT("seed manifest written", 1, [seed writeToFile:a atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     EXPECT("user manifest written", 1, [user writeToFile:b atomically:YES encoding:NSUTF8StringEncoding error:nil]);
-    uint64_t before = g_pb_spec + g_pb_legacy; g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+    uint64_t before = g_pb_built + g_pb_reused + g_pb_archived + g_pb_legacy; g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
     long lines = 0; for (WarmTask *t in warm_parse(@[a, b], &lines)) warm_task(t);
     warm_finish();
-    EXPECT("only three effective pipelines compiled across both manifests", 3, g_pb_spec + g_pb_legacy - before);
+    EXPECT("only three effective pipelines compiled across both manifests", 3, g_pb_built + g_pb_reused + g_pb_archived + g_pb_legacy - before);   // one of them for each pipeline built, whole or from a base
     EXPECT("only three render pipelines enqueued", 3, g_warm_rps);
     warm_claim();
     EXPECT("three warmed pipelines claimed into cache", 3, g_warm_claim_rps);
@@ -586,13 +586,13 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         warm_start();
         EXPECT("cold compile-only: active", 1, atomic_load(&g_warm_compile_only));
         EXPECT("cold compile-only: ignores DM_PSO_WARM_MAX", 0, atomic_load(&g_warm_capped));
-        EXPECT("cold compile-only: compiles 1 R base + 1 C + 2 M (incl. depth-only mtk_nop_fragment; deduping 2 R color variants)", 4, atomic_load(&g_warm_compiled));
+        EXPECT("cold compile-only: compiles 2 R (a whole pipeline for each color variant) + 1 C + 2 M (incl. depth-only mtk_nop_fragment)", 5, atomic_load(&g_warm_compiled));
         EXPECT("cold compile-only: 0 initial archive hits", 0, atomic_load(&g_warm_arch_hits));
         EXPECT("cold compile-only: 0 specializations during prepare", 0, g_pb_spec);
         EXPECT("cold compile-only: retains no bases/compute/mesh in RAM", 1, g_pbase.n == 0 && g_cps.n == 0 && g_pso_mtk.n == 0);
         warm_claim();
         EXPECT("cold compile-only: hydrates only the non-archiveable depth-only R row", 1, g_pso.n == 1 && g_warm_claim_rps == 1 && g_warm_claim_cps == 0);
-        EXPECT("cold compile-only: adopts newly written files into g_arch_ix before frame 1", 1, g_arch_ix.n >= 4);
+        EXPECT("cold compile-only: adopts newly written files into g_arch_ix before frame 1", 1, g_arch_ix.n >= 5);
         EXPECT("cold compile-only: writes warm_keys.bin cache (including depth-only M row)", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
         // Same-session draws must hit the adopted archive with 0 recompiles and 0 draws-that-waited.
         uint64_t pb_built0 = g_pb_built, cps_built0 = g_cps_built, mtk_built0 = g_mtk_built;
@@ -721,13 +721,13 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         }
     } else if (!strcmp(mode, "--compile-only-miss")) {
         // Delete all .mtl4a/.keys files while leaving warm_keys.bin intact: warm_keys_verify_hit must detect the
-        // missing archive entries, fall back to full warm_prepare, and recompile all 3 unique bases/compute/mesh (#4007).
+        // missing archive entries, fall back to full warm_prepare, and recompile every render, compute and mesh pipeline (#4007).
         for (NSString *n in [NSFileManager.defaultManager contentsOfDirectoryAtPath:arch error:nil])
             if ([n hasSuffix:@".mtl4a"] || [n hasSuffix:@".keys"])
                 [NSFileManager.defaultManager removeItemAtPath:[arch stringByAppendingPathComponent:n] error:nil];
         EXPECT("miss compile-only: warm_keys.bin still present", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
         warm_start();
-        EXPECT("miss compile-only: fell back to full scan and recompiled all 4", 4, atomic_load(&g_warm_compiled));
+        EXPECT("miss compile-only: fell back to full scan and recompiled all 5", 5, atomic_load(&g_warm_compiled));
         EXPECT("miss compile-only: 0 cached hits on missing archives", 0, atomic_load(&g_warm_arch_hits));
     } else if (!strcmp(mode, "--compile-only-busy")) {
         // Under fn_claim contention longer than g_fn_wait_ms, compile-only warm_prepare must defer and capture rather than
@@ -740,7 +740,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; g_pass.samples = 1; S.chmask.mask = 15;
             pso_key k0; pso_key_fill(&k0, vs, fs, g_pass.cfmt, 0, 0, 1, 0);
             MTLRenderPipelineDescriptor *rd = pso_desc(&k0, vs, fs, nil, 0);
-            MTL4RenderPipelineDescriptor *b4 = pso_desc4(rd, 1, pso_off(&k0, fs, 0));
+            MTL4RenderPipelineDescriptor *b4 = pso_desc4(rd, !pso_whole_direct(rd), pso_off(&k0, fs, 0));
             uint64_t fk[3], *fkp = fk; int fn = fn_ids(b4, fk);
             EXPECT("busy compile-only: vertex fn claimed", 1, fn == 1 && fn_claim(fk, fn, 0));
             int saved_wait = g_fn_wait_ms; g_fn_wait_ms = 50;
@@ -978,7 +978,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             EXPECT("dedup cold: wrote overlapping user", 1, [user_txt writeToFile:user_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
             warm_start();
             EXPECT("dedup cold: prepares 4 unique rows across 3 lists (not 9)", 4, atomic_load(&g_warm_done));
-            EXPECT("dedup cold: compiles 1 R base + 1 M", 2, atomic_load(&g_warm_compiled));
+            EXPECT("dedup cold: compiles 2 R (a whole pipeline for each color variant) + 1 M", 3, atomic_load(&g_warm_compiled));
             warm_claim();
             EXPECT("dedup cold: hydrates depth-only R row once", 1, g_pso.n == 1 && g_warm_claim_rps == 1);
             EXPECT("dedup cold: saves 2 warm_keys records (identical dl skipped)", 2, (int)warm_keys_load().count);
@@ -1022,10 +1022,10 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             NSString *dl_txt = [seed_txt stringByAppendingString:row(&k2, 0)];
             EXPECT("dedup prior-changed: rewrote dl without compute row", 1, [dl_txt writeToFile:dl_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
             warm_start();
-            EXPECT("dedup prior-changed: 0 compiles (already archived)", 0, atomic_load(&g_warm_compiled));
+            EXPECT("dedup prior-changed: compiles only the new color variant", 1, atomic_load(&g_warm_compiled));
             EXPECT("dedup prior-changed: invalidated user record and prepared compute row", 1, g_warm_cps);
             EXPECT("dedup prior-changed: counts 5 unique rows", 5, atomic_load(&g_warm_done));
-            EXPECT("dedup prior-changed: counts 4 unique arch_hits", 4, atomic_load(&g_warm_arch_hits));
+            EXPECT("dedup prior-changed: counts 3 unique arch_hits", 3, atomic_load(&g_warm_arch_hits));
         }
     }
     printf("t_pso_warm %s: %d checks, %d failed\n", mode, checks, failed);

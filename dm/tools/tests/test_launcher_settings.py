@@ -247,6 +247,40 @@ class LauncherSettingsTests(unittest.TestCase):
                 self.assertEqual((ios['DM_PSO_MTL4']['default'], ios['DM_NVN_ENC_THREAD']['default']), ('1', '1'))
                 self.assertEqual((mac['DM_PSO_MTL4']['default'], mac['DM_NVN_ENC_THREAD']['default']), ('1', '1'))
 
+    def test_microphone_rows_appear_on_ios_and_mac_for_audio_input_imports(self):
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        supported = (
+            '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi',
+            '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEii',
+            '_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE',
+            '_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInERKNS0_16AudioInParameterE',
+        )
+        for platform in ('ios', 'mac'):
+            with self.subTest(case='no imports', platform=platform):
+                rows = build(BOTW, 'nvn', platform)
+                self.assertNotIn('DM_MIC', rows)
+                self.assertNotIn('DM_MIC_GAIN', rows)
+            for sym in supported:
+                with self.subTest(sym=sym, platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                        patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                        patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                    (Path(tmp) / 'main.patched.bin').write_bytes(module(sym))
+                    listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
+                    rows = {r['env']: r for r in listed['settings']}
+                    self.assertEqual((rows['DM_MIC']['kind'], rows['DM_MIC']['default'], rows['DM_MIC']['level']), ('toggle', '0', 'basic'))
+                    self.assertEqual((rows['DM_MIC_GAIN']['kind'], rows['DM_MIC_GAIN']['default'], rows['DM_MIC_GAIN']['needs']), ('range', '1', 'DM_MIC=1'))
+                    self.assertEqual(conforms(listed, schema, schema), [])
+            with self.subTest(case='other program', platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                    patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                p0, p1 = Path(tmp) / 'p0', Path(tmp) / 'p1'
+                p0.mkdir(); p1.mkdir()
+                (p0 / 'main.patched.bin').write_bytes(module('x'))
+                (p1 / 'main.patched.bin').write_bytes(module(supported[0]))
+                rows = {r['env']: r for r in settings.build(BOTW, p0, p0 / 'control.nacp', other_programs=[p1])['settings']}
+                self.assertIn('DM_MIC', rows)
+                self.assertIn('DM_MIC_GAIN', rows)
+
     def test_unknown_platform_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, 'SETTINGS_PLATFORM must be ios or mac'):
             build(WONDER, 'nvn', 'mca')

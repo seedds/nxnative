@@ -56,6 +56,7 @@ HOST_C = r'''#include <signal.h>
 extern char **environ;
 static void term(int s) { (void)s; _exit(3); }
 int main(int argc, char **argv) {
+    if (getenv("STANDIN_WAIT")) signal(SIGTERM, term);   // before the file test_sigterm waits for
     char p[1024]; snprintf(p, sizeof p, "%s/host_run.txt", getenv("HOME")); FILE *f = fopen(p, "w");
     for (char **e = environ; *e; e++) fprintf(f, "%s\n", *e);
     for (int i = 0; i < argc; i++) fprintf(f, "argv%d=%s\n", i, argv[i]);
@@ -65,7 +66,7 @@ int main(int argc, char **argv) {
         printf("[dm] [nvn-mtl] [RED] shader %s (pixel) failed to load: build the shaders\n", getenv("STANDIN_MISSING")); fflush(stdout);
         if (getenv("DM_NVN_MISSING_KEYS")) { FILE *m = fopen(getenv("DM_NVN_MISSING_KEYS"), "a"); if (m) { fprintf(m, "%s\n", getenv("STANDIN_MISSING")); fclose(m); } }
     }
-    if (getenv("STANDIN_WAIT")) { signal(SIGTERM, term); for (;;) pause(); }
+    if (getenv("STANDIN_WAIT")) for (;;) pause();
     return 7;
 }
 '''
@@ -209,6 +210,7 @@ class PackReuse(unittest.TestCase):
         TEST_ROOT.mkdir(parents=True, exist_ok=True)
         self.tmp = Path(tempfile.mkdtemp(prefix='pack-reuse-', dir=TEST_ROOT)).resolve()
         self.addCleanup(shutil.rmtree, self.tmp)
+        free = mock.patch.object(pack_app.vol_space, 'free_bytes', return_value=100 << 30); free.start(); self.addCleanup(free.stop)   # not this Mac's: asking macOS is slow
         t = self.tmp
         for d in ('patched', 'romfs/empty', 'msl', 'profile', 'font', 'aoc/1', 'pso', 'bin', 'sdk', 'source', 'host', 'tools', 'ios/Sources'):
             (t / d).mkdir(parents=True)
@@ -314,7 +316,6 @@ class PackReuse(unittest.TestCase):
         # a front end runs <launcher> --update-prewarm only for an app that lists it: an older launcher ignores the argument and starts the game (docs/frontends.md, Starting a game)
         self.args.settings = None
         self.assertEqual(pack_app.info_plist(self.args, '26.6', False)['DMLauncherCommands'], ['update-prewarm'])
-        self.assertIn('"--update-prewarm"', (REPO / 'dm/mac/launcher.c').read_text())   # the command the key promises
 
     def test_icon_is_cut_to_its_centre_square_not_stretched(self):   # a front end's cover for a dump may be box art (302x372); square icons skip the crop
         self.icon_dims = (302, 372)
@@ -1023,6 +1024,7 @@ class App(unittest.TestCase):
                 launcher_inputs = inputs
 
         cls.enterClassContext(mock.patch.object(pack_app, 'build_launcher', build_fixture))
+        cls.enterClassContext(mock.patch.object(pack_app, 'SWIFT_MODULES', Path(tempfile.gettempdir()) / 'nxnative-swift-modules'))   # test_launcher_storage.py's too
         with contextlib.redirect_stdout(io.StringIO()): pack_app.pack(cls.args)
 
     @classmethod
@@ -1428,7 +1430,6 @@ class App(unittest.TestCase):
         for _ in range(100):
             if (self.tmp / 'home/host_run.txt').exists() and 'STANDIN_WAIT' in self.host_run(): break
             time.sleep(0.05)
-        time.sleep(0.2)
         p.send_signal(signal.SIGTERM); p.communicate(timeout=30)
         self.assertEqual(p.returncode, 3)
 

@@ -9,7 +9,7 @@ using Ryujinx.Graphics.Shader.StructuredIr;
 using Ryujinx.Graphics.Shader.Translation;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
-static class Program
+static class AstOptimizerFixture
 {
     sealed class Accessor : IGpuAccessor
     {
@@ -79,7 +79,7 @@ static class Program
             capabilities, accessor, TargetApi.Vulkan));
     }
 
-    static int Main(string[] args)
+    internal static int Main(string[] args)
     {
         try
         {

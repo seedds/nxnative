@@ -461,6 +461,8 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
         run: brew install spirv-tools glslang
+      - name: Build the C# translator fixtures (five test files share the program; without this step the first of them builds it while the others wait)
+        run: python dm/gfx/tests/translator_fixtures.py
       - name: Run macOS and native-tool test files
         env:
           DM_GAME: ${{ env.GAME }}   # test_tbdr_budget runs a tool that needs a profile

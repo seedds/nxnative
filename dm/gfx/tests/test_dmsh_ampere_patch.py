@@ -126,7 +126,7 @@ class IndexedPatchStore(unittest.TestCase):
             for immediate, components in [(0, 1), (0x10, 4), (0x1f8, 4)]:
                 with self.subTest(immediate=immediate, components=components):
                     self.build(work, immediate, components)
-                    r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal4.0', '-fmodules-cache-path=' + str(work / 'modules'), '-c', str(work / 'shader.metal'),
+                    r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal4.0', '-c', str(work / 'shader.metal'),
                                         '-o', str(work / 'shader.air')], capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(work / 'shader.air'), '-o', str(work / 'shader.metallib')], check=True)

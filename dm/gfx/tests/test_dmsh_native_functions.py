@@ -9,10 +9,13 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import translator_fixtures   # noqa: E402
 FIXTURE = HERE / 'native_functions'
 
 
@@ -26,28 +29,18 @@ class NativeFunctions(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.dotnet = shutil.which(os.environ.get('DMSH_TEST_DOTNET', 'dotnet'))
+        translator_fixtures.dotnet()   # skips without the .NET SDK
         cls.validator = shutil.which('spirv-val')
         cls.cross = shutil.which('spirv-cross')
         bundled = HERE.parent / 'tools/spirv_cross_bin/spirv-cross'
         if not cls.cross and platform.system() == 'Darwin' and bundled.is_file():
             cls.cross = str(bundled)
-        if not all((cls.dotnet, cls.validator, cls.cross)):
-            raise unittest.SkipTest('needs .NET SDK 10+, spirv-val and SPIRV-Cross')
-        version = subprocess.run([cls.dotnet, '--version'], capture_output=True, text=True)
-        major = version.stdout.strip().split('.')[0]
-        if version.returncode or not major.isdigit() or int(major) < 10:
-            raise unittest.SkipTest('needs .NET SDK 10 or newer')
+        if not all((cls.validator, cls.cross)):
+            raise unittest.SkipTest('needs spirv-val and SPIRV-Cross')
         cls.tmp = tempfile.TemporaryDirectory(prefix='dm-native-functions-')
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.work = Path(cls.tmp.name)
-        command = [cls.dotnet, 'build', str(FIXTURE / 'NativeFunctions.csproj'), '-c', 'Release',
-                   '--disable-build-servers', '-p:UseSharedCompilation=false',
-                   '--artifacts-path', str(cls.work / 'artifacts'), '-o', str(cls.work / 'bin')]
-        if os.environ.get('DMSH_TEST_RYU_SRC'):
-            command.append('-p:RyuSrc=' + str(Path(os.environ['DMSH_TEST_RYU_SRC']).resolve()))
-        cls.run_checked(command)
-        cls.validation = cls.run_checked([cls.dotnet, str(cls.work / 'bin/NativeFunctions.dll'), str(cls.work)])
+        cls.validation = cls.run_checked([*translator_fixtures.program(), 'native_functions', str(cls.work)])
         for kind in ('state', 'trace'):
             for mode in ('optimized', 'debug'):
                 source = cls.work / f'{kind}-{mode}.spv'

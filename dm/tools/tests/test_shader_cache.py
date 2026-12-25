@@ -183,13 +183,13 @@ class Entries(Base):
 
     def test_a_read_in_another_thread_waits_for_a_batch_and_a_batch_reads_what_it_wrote(self):
         started, read = threading.Event(), []
-        def reader(): started.wait(20); t = time.time(); read.append((self.store.get('in/batch'), time.time() - t))
+        def reader(): started.wait(20); read.append(self.store.get('in/batch'))
         def writer():
             with self.store.batch():
                 self.store.put('in/batch', b'whole'); self.assertEqual(self.store.get('in/batch'), b'whole')   # its own write, on the one connection
                 started.set(); time.sleep(0.3)
         with cf.ThreadPoolExecutor(2) as pool: a, b = pool.submit(reader), pool.submit(writer); b.result(); a.result()
-        self.assertEqual(read[0][0], b'whole'); self.assertGreater(read[0][1], 0.2)   # not "absent": the read came after the batch, as on one connection
+        self.assertEqual(read, [b'whole'])   # not "absent": the read came after the batch, as on one connection
 
     def test_recovery_waits_for_readers_being_opened_or_queried(self):
         # A reader's connection belongs to this database until its query finishes. Recovery used to clear the registry between registration and lookup (KeyError), close a

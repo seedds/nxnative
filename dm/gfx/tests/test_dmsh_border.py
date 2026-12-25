@@ -165,7 +165,7 @@ class Rewrite(unittest.TestCase):
                 msl = root / (name + '.metal'); msl.write_text(border_emu(src))
                 for sdk in ('macosx', 'iphoneos'):
                     with self.subTest(shader=name, sdk=sdk):
-                        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + str(root / sdk), str(msl), '-o', str(root / f'{name}_{sdk}.air')], capture_output=True, text=True)
+                        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', str(msl), '-o', str(root / f'{name}_{sdk}.air')], capture_output=True, text=True)
                         self.assertEqual(r.returncode, 0, r.stderr)
 
     @unittest.skipUnless(os.environ.get('DM_TEST_BORDER'), 'set DM_TEST_BORDER to the native t_border executable')

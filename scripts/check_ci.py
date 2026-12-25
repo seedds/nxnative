@@ -239,7 +239,7 @@ def is_docs_path(path: str) -> bool:
 
 def is_c_host_or_gfx_path(path: str) -> bool:
     """True for C/ObjC/Metal/Makefile/sanitizer files that do not alter the shader-chain ABI/headers."""
-    if path.endswith('.py') or path in CHAIN_C_HEADERS or path.startswith('dm/gfx/tests/rt_control_flow/'):
+    if path.endswith('.py') or path in CHAIN_C_HEADERS or path.startswith('dm/gfx/tests/') and path.endswith(('.cs', '.csproj')):
         return False
     if path.startswith(('dm/host/', 'dm/sanitizers/', 'dm/gfx/nvn/', 'dm/gfx/vk/', 'dm/gfx/gl/', 'dm/gfx/tex/', 'dm/gfx/msl/')):
         return True

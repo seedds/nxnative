@@ -46,7 +46,7 @@ class DiscardTests(unittest.TestCase):
             root = Path(directory); msl = root / 'discard.metal'; msl.write_text(src)
             for sdk in ('macosx', 'iphoneos'):
                 with self.subTest(sdk=sdk):
-                    r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + str(root / sdk), str(msl), '-o', str(root / (sdk + '.air'))], capture_output=True, text=True)
+                    r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', str(msl), '-o', str(root / (sdk + '.air'))], capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stderr)
 
 

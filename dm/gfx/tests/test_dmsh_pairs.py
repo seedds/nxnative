@@ -164,7 +164,7 @@ class Pairing(unittest.TestCase):
             msl, air, lib = [self.root / (name + ext) for ext in ('.metal', '.air', '.metallib')]
             msl.write_text(text)
             for sdk in ('iphoneos', 'macosx'):
-                r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fpreserve-invariance', '-fmodules-cache-path=' + str(self.root / 'modules'), msl, '-o', air], capture_output=True, text=True)
+                r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fpreserve-invariance', msl, '-o', air], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
             # The archive below consumes the Mac libraries.
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', air, '-o', lib], check=True, capture_output=True)

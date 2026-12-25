@@ -4432,9 +4432,7 @@ static void post_buffer_copy(uint64_t dst, uint64_t n) {
 // upload batch normally precedes that command buffer, so an upload that
 // depends on a copy must submit the copy's prefix before joining the batch.
 static uint64_t g_b2b_cuts, g_b2b_runs, g_b2b_bytes;
-static void b2b_note(uint64_t dst, uint64_t n) {
-    if (!n) return;
-    uint64_t hi = dst + n;
+static void b2b_pend(uint64_t dst, uint64_t hi) {   // the open command buffer writes [dst, hi)
     if (g_b2b_pending_gen != g_cbgen) {
         g_b2b_pending_gen = g_cbgen;
         g_b2b_pending_lo = UINT64_MAX;
@@ -4454,6 +4452,11 @@ static void b2b_note(uint64_t dst, uint64_t n) {
         unsigned i = g_b2b_pending_n++;
         if (i < B2B_PENDING_MAX) { g_b2b_pending[i].lo = lo; g_b2b_pending[i].hi = end; }
     }
+}
+static void b2b_note(uint64_t dst, uint64_t n) {
+    if (!n) return;
+    uint64_t hi = dst + n;
+    b2b_pend(dst, hi);
     if (g_b2b_n && dst <= g_b2b_hi[g_b2b_n - 1] && g_b2b_lo[g_b2b_n - 1] <= hi) { g_b2b_lo[g_b2b_n - 1] = MIN(g_b2b_lo[g_b2b_n - 1], dst); g_b2b_hi[g_b2b_n - 1] = MAX(g_b2b_hi[g_b2b_n - 1], hi); return; }
     if (g_b2b_n == B2B_MAX) { g_b2b_over = 1; g_b2b_lo[B2B_MAX - 1] = MIN(g_b2b_lo[B2B_MAX - 1], dst); g_b2b_hi[B2B_MAX - 1] = MAX(g_b2b_hi[B2B_MAX - 1], hi); return; }   // the last range widens: more pages stamped, none missed
     g_b2b_lo[g_b2b_n] = dst; g_b2b_hi[g_b2b_n++] = hi;
@@ -4468,20 +4471,47 @@ static int b2b_range_dep(uint64_t lo, uint64_t n) {
         if (lo < g_b2b_pending[i].hi && g_b2b_pending[i].lo < hi) return 1;
     return 0;
 }
-static int b2b_texture_dep(const tex_t *t) {
-    if (!g_cb || g_b2b_pending_gen != g_cbgen || !g_b2b_pending_hi || !t->mem || !t->L.size) return 0;
+// A small copy inside a pass waits in the update ring (sub_copy_defer_ub), also past the end of its
+// command buffer, where the list above no longer holds it. Its destination stays here until the ring lands
+// (ubd_flush), which adds it to the list above again: the command buffer that is open then writes it.
+enum { RING_COPY_MAX = 512 };   // the ring's UBD_MAX; a copy into a virtual pool can take more than one range, and the last one widens
+static struct { uint64_t lo, hi; } g_ring_copy[RING_COPY_MAX];
+static int g_nring_copy;
+static void ring_copy_note(uint64_t dst, uint64_t n) {
+    buffer_copy_note(dst, n);
+    uint64_t lo = dst, hi = dst + n; int i = 0;
+    for (int j = 0; j < g_nring_copy; j++) if (!(lo <= g_ring_copy[j].lo && g_ring_copy[j].hi <= hi)) g_ring_copy[i++] = g_ring_copy[j];   // as the ring drops an update that a later one covers
+    if (i && (i == RING_COPY_MAX || (lo <= g_ring_copy[i - 1].hi && g_ring_copy[i - 1].lo <= hi))) {
+        i--; lo = MIN(lo, g_ring_copy[i].lo); hi = MAX(hi, g_ring_copy[i].hi);
+    }
+    g_ring_copy[i].lo = lo; g_ring_copy[i].hi = hi; g_nring_copy = i + 1;
+}
+static int ring_copy_dep(uint64_t lo, uint64_t n) {
+    for (int i = 0; i < g_nring_copy; i++) if (lo < g_ring_copy[i].hi && g_ring_copy[i].lo < lo + n) return 1;
+    return 0;
+}
+static int texture_range_dep(const tex_t *t, nvn_buffer_range_test dep) {
     uint64_t lo = (uint64_t)(uintptr_t)t->mem;
-    if (nvn_sparse_pool(t->pool)) return nvn_sparse_backing_hits(t->pool, lo, t->L.size, b2b_range_dep);
-    return b2b_range_dep(lo, t->L.size);
+    if (nvn_sparse_pool(t->pool)) return nvn_sparse_backing_hits(t->pool, lo, t->L.size, dep);
+    return dep(lo, t->L.size);
+}
+// Whether t's storage waits for a copy: 2 for one still in the update ring, 1 for one in the open command buffer
+static int b2b_texture_dep(const tex_t *t) {
+    if (!g_cb || !t->mem || !t->L.size) return 0;
+    if (g_nring_copy && texture_range_dep(t, ring_copy_dep)) return 2;
+    return g_b2b_pending_gen == g_cbgen && g_b2b_pending_hi && texture_range_dep(t, b2b_range_dep);
 }
 static void b2b_before_texture_upload(const tex_t *t) {
-    if (!b2b_texture_dep(t)) return;
+    int dep = b2b_texture_dep(t);
+    if (!dep) return;
     // A texture binding can discover the dependency in an open render
     // pass. The draw reopens the pass, as it does after a texture upgrade.
     rp_end();
+    if (dep == 2) ubd_land();   // into the prefix
+    uint64_t gen = g_cbgen;
     g_cut_copy = 1;
     sub_cut();
-    g_b2b_cuts += g_cbgen != g_b2b_pending_gen;
+    g_b2b_cuts += g_cbgen != gen;
 }
 // Geometry uploads in an open pass can feed vertex/index fetch from the source. Keep
 // the actual copies, in order, until the pass ends. Retain the resolved buffers
@@ -4687,7 +4717,8 @@ static uint64_t ubd_shadow_(uint64_t lo, uint64_t hi) {
 }
 // Encode the deferred copies in order (rp_end, once the pass has ended)
 static void ubd_flush(void) {
-    ubd_pf_reset(); int n = g_nubd; g_nubd = 0; g_ubd_ver++; g_ubo_rc_gen++; g_hu_gen++;
+    for (int i = 0; i < g_nring_copy; i++) b2b_pend(g_ring_copy[i].lo, g_ring_copy[i].hi);   // they land in this command buffer
+    ubd_pf_reset(); int n = g_nubd; g_nubd = g_nring_copy = 0; g_ubd_ver++; g_ubo_rc_gen++; g_hu_gen++;
     for (int i = 0; i < n; i++) { const ubd_ent *e = &g_ubd[i]; void *db; uint64_t dof;
         if (!mtl_addr(e->lo, e->hi - e->lo, &db, &dof)) continue;
         enc_b_copy_buffer(blit_buf(0, 0, e->lo, e->hi), e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); g_gp_ubd++; }
@@ -39606,7 +39637,7 @@ static int sub_copy_defer_ub(uint64_t src, uint64_t dst, uint64_t n) {
     }
     g_mdx_epoch++;
     mtl_sub_update((const uint8_t *)sbuf.contents + so, dst, n);
-    nvn_buffer_write_ranges(dst, n, buffer_copy_note);
+    nvn_buffer_write_ranges(dst, n, ring_copy_note);
     return 1;
 }
 // Only directly bound, read-only resources can cross the postponed writes.

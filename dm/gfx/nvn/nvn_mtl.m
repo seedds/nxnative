@@ -12383,6 +12383,12 @@ int mtl_tex_release(tex_t *t) {
     os_unfair_lock_lock(&g_smu);
     int was_live = own_tex_end_locked(t);   // -1: a copy's Finalize, the texture's own object still holds it (nvn_owner.m)
     if (was_live < 0) { os_unfair_lock_unlock(&g_smu); return 0; }
+    // A live texture resolved via g_by_serial leaves g_alias_seen stuck at its creation frame; refresh it here so a texture
+    // finalized after >= ALIAS_IDLE frames still gets its ALIAS_IDLE grace window instead of immediate eviction on the same frame.
+    if (was_live) {
+        alias_key ak = tex_alias_key(t);   // uses t->pool pointer value only (never dereferences t->pool)
+        own_alias_touch_serial_locked(t->serial, &ak, srgb_twins(ak.d.format));
+    }
     image_desc_del_locked(t->serial);
     os_unfair_lock_lock(&g_cpu_tex_mu);
     cpu_pool *cp = cpu_pool_get(t->pool, 0);

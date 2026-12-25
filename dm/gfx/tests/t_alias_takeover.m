@@ -196,6 +196,84 @@ int main(void) { @autoreleasepool {
         CHECK(consistent(), "ghost index agrees with g_ghost after bulk takeovers");
         os_unfair_lock_unlock(&g_smu);
     }
+    {   // Active ghost textures (touched via own_resolve_ref / own_ghost_touch_batch, directly or through a view) are spared by takeover until ALIAS_IDLE frames after their last touch
+        static pool_t pl; const void *G = &pl;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> gp = [g_dev newTextureWithDescriptor:td];
+        id<MTLTexture> gv = [gp newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+        CHECK(gp && gv, "shared texture and view for active-ghost protection check");
+        if (gp && gv) {
+            alias_key kg = akey(G, 0, NVN_FORMAT_RGBA8, 16), knew = akey(G, 0, NVN_FORMAT_R32F, 16);
+            uint64_t sa = 94001, sv = 94002;
+            os_unfair_lock_lock(&g_smu); seen_put(&kg, gp); os_unfair_lock_unlock(&g_smu);
+            tex_put(sa, gp); tex_put(sv, gv);
+            atomic_fetch_add(&g_cur_frame, ALIAS_IDLE + 2);
+            CHECK(own_resolve_ref(sa) == (__bridge const void *)gp, "active ghost direct lookup succeeds");
+            os_unfair_lock_lock(&g_smu);
+            CHECK(own_alias_take_over_locked(&knew) == 0 && has(&kg), "takeover spares an actively resolved ghost texture past ALIAS_IDLE");
+            os_unfair_lock_unlock(&g_smu);
+            atomic_fetch_add(&g_cur_frame, ALIAS_IDLE + 2);
+            own_ghost_touch_batch(&sv, 1);
+            os_unfair_lock_lock(&g_smu);
+            CHECK(own_alias_take_over_locked(&knew) == 0 && has(&kg), "takeover spares a shared texture whose ghost view was touched via batch");
+            os_unfair_lock_unlock(&g_smu);
+            atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+            os_unfair_lock_lock(&g_smu);
+            CHECK(own_alias_take_over_locked(&knew) == 1 && !has(&kg), "once idle for ALIAS_IDLE frames, the ghost texture is evicted");
+            CHECK(!own_ghost_ref_locked(sa) && !own_ghost_ref_locked(sv), "and its ghost serials are dropped");
+            CHECK(consistent(), "owner invariants hold after active-ghost test");
+            os_unfair_lock_unlock(&g_smu);
+        }
+    }
+    {   // Finalizing a live texture that lived >= ALIAS_IDLE frames refreshes g_alias_seen so it gets its ALIAS_IDLE grace window
+        static pool_t pl = {.magic = MAGIC('P', 'O', 'O', 'L')};
+        tex_t la = tex(94101, NVN_FORMAT_RGBA8, 64), ov1 = tex(94102, NVN_FORMAT_R32F, 64), ov2 = tex(94103, NVN_FORMAT_RG16F, 64);
+        la.pool = ov1.pool = ov2.pool = &pl;
+        mtl_tex_init(&la); mtl_tex_init(&ov1); mtl_tex_init(&ov2);
+        id<MTLTexture> tla = tex_mtl(&la);
+        CHECK(tla && shared(tla) && held(tla), "live texture created for finalize-grace check");
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE + 2);
+        mtl_tex_release(&la);
+        id<MTLTexture> tov1 = tex_mtl(&ov1);
+        CHECK(tov1 && shared(tla), "overlapping creation on the finalize frame spares the freshly finalized texture");
+        // Finalizing a never-materialized live descriptor at the same key must not refresh an unrelated stale entry
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+        tex_t never = tex(94104, NVN_FORMAT_RGBA8, 64); never.pool = &pl;
+        mtl_tex_init(&never); mtl_tex_release(&never);
+        id<MTLTexture> tov2 = tex_mtl(&ov2);
+        CHECK(tov2 && !shared(tla), "after ALIAS_IDLE frames without use (despite an unrelated unmaterialized finalize), the finalized texture is evicted");
+        mtl_tex_release(&ov1); mtl_tex_release(&ov2);
+        mtl_alias_drop_pool(&pl);
+    }
+    {   // Same-MTLHeap siblings (image_texture / pair_texture) do not evict each other on takeover, while an unrelated heap still evicts idle entries
+        static pool_t pl; const void *H = &pl;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        MTLSizeAndAlign sa = [g_dev heapTextureSizeAndAlignWithDescriptor:td];
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.storageMode = MTLStorageModePrivate; hd.type = MTLHeapTypePlacement; hd.size = sa.size;
+        id<MTLHeap> h1 = [g_dev newHeapWithDescriptor:hd], h2 = [g_dev newHeapWithDescriptor:hd];
+        id<MTLTexture> t1 = [h1 newTextureWithDescriptor:td offset:0];
+        id<MTLTexture> t2 = [h1 newTextureWithDescriptor:td offset:0];
+        id<MTLTexture> t3 = [h2 newTextureWithDescriptor:td offset:0];
+        CHECK(h1 && h2 && t1 && t2 && t3 && t1.heap == h1 && t2.heap == h1 && t3.heap == h2, "placement-heap siblings created");
+        if (t1 && t2 && t3) {
+            alias_key k1 = akey(H, 0, NVN_FORMAT_RGBA8, 64), k2 = akey(H, 0, NVN_FORMAT_R32F, 64), k3 = akey(H, 0, NVN_FORMAT_RG16F, 64);
+            own_alias_publish_retired(&k1, t1);
+            atomic_fetch_add(&g_cur_frame, ALIAS_IDLE + 2);
+            own_alias_publish_retired(&k2, t2);
+            os_unfair_lock_lock(&g_smu);
+            CHECK(has(&k1) && has(&k2), "same-MTLHeap sibling publish spares idle sibling on the same heap");
+            os_unfair_lock_unlock(&g_smu);
+            own_alias_publish_retired(&k3, t3);
+            os_unfair_lock_lock(&g_smu);
+            CHECK(!has(&k1) && has(&k2) && has(&k3), "different-MTLHeap publish still evicts the idle entry while sparing the recent one");
+            CHECK(consistent(), "owner invariants hold after same-heap sibling test");
+            os_unfair_lock_unlock(&g_smu);
+        }
+        mtl_alias_drop_pool(H);
+    }
     mtl_tex_release(&b); mtl_tex_release(&c);
     next_submission(); defer_drain();
     printf("t_alias_takeover: %d checks, %d failed\n", checks, failed); return failed != 0;

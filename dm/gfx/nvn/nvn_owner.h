@@ -103,6 +103,7 @@ id own_alias_publish(uint64_t serial, const alias_key *k, id o);        // regis
 id own_alias_take_retired(const alias_key *k);                          // k's shared texture, marked looked up without a g_ghost entry (retired buffer textures live in g_alias alone)
 id own_alias_publish_retired(const alias_key *k, id o);                 // same as own_alias_publish without a g_ghost entry (retired buffer textures live in g_alias alone)
 uint32_t own_alias_take_over_range(const void *pool, int64_t lo, int64_t hi);   // evict idle unheld shared textures in pool overlapping [lo, hi) (e.g. overwritten by an NvPkg CPU upload)
+int own_alias_touch_serial_locked(uint64_t serial, const alias_key *k, const uint8_t *twins);   // refresh g_alias_seen for k (or a twin) when live serial names it or a view of it (caller holds g_smu)
 void own_treg_hold(const void *obj, int delta);                         // refcount of active g_treg buffer-texture roots (leaf lock, safe under g_rmu)
 id own_alias_peek(const alias_key *k);                                  // k's shared texture (not marked looked up)
 int own_alias_has_any(const alias_key *k, const uint8_t *twins);        // whether k or any of its sRGB/linear twin formats (up to 4, zero-terminated) has a shared texture

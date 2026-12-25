@@ -105,11 +105,22 @@ def merge_entries(es):
 # ---------- clang-tidy ----------
 DIAG = re.compile(r'^(.+?):(\d+):(\d+): (warning|error): (.*?) \[([^\]]+)\]$')
 
+def is_compile_error(diag):
+    # parse_diags keeps clang-diagnostic-* only for severity == 'error'
+    return diag[3].startswith('clang-diagnostic-')
+
 def tidy_one(tool, f):
     r = subprocess.run([tool, '-p', str(DB_DIR), '--quiet', f], capture_output=True, text=True, cwd=REPO)
     if r.returncode < 0 or 'PLEASE submit a bug report' in r.stderr:   # a crash would otherwise read as a file without findings
         sys.exit(f'[RED] lint_c: clang-tidy crashed on {rel(f)} (exit {r.returncode}):\n{r.stderr[-4000:]}')
-    return f, parse_diags(r.stdout)
+    out = parse_diags(r.stdout)
+    if r.returncode != 0 and not any(is_compile_error(o) for o in out):
+        # e.g. a compile error in an unlinted header (dm/host/gen/, SDK) or a driver error without file:line:col:
+        detail = (next((line.strip() for line in r.stdout.splitlines() if ': error:' in line or ': fatal error:' in line or line.startswith(('error:', 'fatal error:'))), '')
+                  or next((line.strip() for line in r.stderr.splitlines() if line.strip()), '')
+                  or f'clang-tidy exited {r.returncode}')
+        out.append((rel(f) or f, 1, 1, 'clang-diagnostic-error', detail))
+    return f, out
 
 
 def parse_depfile(text):
@@ -226,12 +237,12 @@ def parse_diags(text):
     for line in text.split('\n'):
         m = DIAG.match(line)
         if not m: continue
-        path, ln, col, _, msg, checks = m.groups()
+        path, ln, col, severity, msg, checks = m.groups()
         r = rel(path)
         if not linted(r): continue
         for check in checks.split(','):
-            # the compiler's own warnings are the build's to report; a parse error is kept (the file was not fully checked)
-            if check.startswith('clang-diagnostic-') and check != 'clang-diagnostic-error': continue
+            # the compiler's own warnings are the build's to report; an error is kept, whatever its name: the static analyzer skips a source that does not compile
+            if check.startswith('clang-diagnostic-') and severity != 'error': continue
             out.append((r, int(ln), int(col), check, msg))
     return out
 
@@ -334,7 +345,7 @@ def tidy(args):
 
     def run_and_cache(f):
         f, out = tidy_one(tool, f)
-        if cache_dir and f in meta_by_file and f in entry_by_file:
+        if cache_dir and f in meta_by_file and f in entry_by_file and not any(is_compile_error(o) for o in out):
             cache_save(cache_dir, f, entry_by_file[f], meta_by_file[f], out, {})
         return f, out
 
@@ -347,20 +358,26 @@ def tidy(args):
             print(f'[{done}/{len(files)}] {rel(f)}: {sum(1 for o in out if o[0] == rel(f))} findings', flush=True)
     found = sorted(found)
     counts = collections.Counter((f, c) for f, _, _, c, _ in found)
+    compile_errors = any(is_compile_error(o) for o in found)
     if args.report:
         pathlib.Path(args.report).write_text(''.join(f'{f}:{l}:{c}: {msg} [{chk}]\n' for f, l, c, chk, msg in found))
     print(f'{version}: {len(found)} findings in {len({f for f, _ in counts})} files, {len(counts)} file/check pairs')
     if args.rebaseline:
-        write_baseline(counts, version); print(f'wrote {BASELINE.relative_to(REPO)}'); return 0
+        if not compile_errors:
+            write_baseline(counts, version); print(f'wrote {BASELINE.relative_to(REPO)}'); return 0
+        print('lint_c: refusing --rebaseline because some sources failed to compile')
     base = read_baseline()
     made = baseline_llvm(BASELINE.read_text()) if BASELINE.exists() else None
     if made and made.split('.')[0] != version.removeprefix('LLVM ').split('.')[0]:
         print(f'::warning::the baseline was made with LLVM {made}, this is {version}: another major version finds other things')
     if args.update:
-        shrunk = shrink(base, counts)
-        write_baseline(shrunk, f'LLVM {made}' if made else version)
-        print(f'lint_c: baseline {sum(base.values())} -> {sum(shrunk.values())} findings'); base = shrunk
-    worse, better = compare(counts, base, partial=bool(args.files))
+        if not compile_errors:
+            shrunk = shrink(base, counts)
+            write_baseline(shrunk, f'LLVM {made}' if made else version)
+            print(f'lint_c: baseline {sum(base.values())} -> {sum(shrunk.values())} findings'); base = shrunk
+        else:
+            print('lint_c: refusing --update because some sources failed to compile')
+    worse, better = compare(counts, base, partial=bool(args.files) or compile_errors)
     md = []
     for (f, c), n, b in worse:
         print(f'{f}: {c}: {n} findings, the baseline has {b}')
@@ -374,7 +391,7 @@ def tidy(args):
     summary(f'### clang-tidy ({version})\n\n{len(found)} findings, {line}.'
             + ('\n\nNew findings (fix them, or silence a false positive on its line with `// NOLINT(<check>)` and a reason):\n\n' + '\n'.join(md) if worse else '')
             + (f'\n\n{len(better)} file/check pairs are below the baseline: `python3 dm/tools/lint_c.py tidy --update` shrinks it.' if better else ''))
-    rc = 1 if worse or better else 0
+    rc = 1 if worse or better or compile_errors else 0
     if args.against: rc |= against(args.against, base)
     return rc
 

@@ -65,41 +65,59 @@ class Baseline(unittest.TestCase):
 
 class Tidy(unittest.TestCase):
     """tidy's exit status and messages, with clang-tidy's output stubbed."""
-    def run_tidy(self, findings, files=()):
+    def run_tidy(self, findings, files=(), update=False, rebaseline=False):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / 'compile_commands.json').write_text(json.dumps([{'file': str(REPO / 'dm/host/hle_hid.c')}, {'file': str(REPO / 'dm/gfx/vk/hle_vk.m')}]))
             (d / 'b.tsv').write_text(BASELINE)
             version = mock.Mock(stdout='LLVM version 23.1.4\n')
-            args = mock.Mock(files=list(files), update=False, rebaseline=False, against=None, report=None, jobs=2)
+            args = mock.Mock(files=list(files), update=update, rebaseline=rebaseline, against=None, report=None, jobs=2)
             with mock.patch.multiple(lint, DB_DIR=d, BASELINE=d / 'b.tsv', llvm_tool=lambda name: name, tidy_one=lambda tool, f: (f, findings.get(lint.rel(f), []))), \
                  mock.patch.object(lint.subprocess, 'run', return_value=version), mock.patch.dict(lint.os.environ, {'GITHUB_STEP_SUMMARY': ''}), \
                  contextlib.redirect_stdout(io.StringIO()) as out:
-                return lint.tidy(args), out.getvalue()
+                rc = lint.tidy(args)
+                return rc, out.getvalue(), (d / 'b.tsv').read_text()
 
     def hid(self, n):
         return [('dm/host/hle_hid.c', 230 + i, 5, HID[1], 'Right operand is negative in left shift') for i in range(n)]
 
     def test_baseline_counts_pass(self):
-        rc, out = self.run_tidy({'dm/host/hle_hid.c': self.hid(2), 'dm/gfx/vk/hle_vk.m': [('dm/gfx/vk/hle_vk.m', 991, 137, VK[1], 'Use of memory after it is released')]})
+        rc, out, _ = self.run_tidy({'dm/host/hle_hid.c': self.hid(2), 'dm/gfx/vk/hle_vk.m': [('dm/gfx/vk/hle_vk.m', 991, 137, VK[1], 'Use of memory after it is released')]})
         self.assertEqual(rc, 0, out)
         self.assertIn('0 file/check pairs above it, 0 below it', out)
 
     def test_new_finding_fails_and_is_listed_with_its_line(self):
-        rc, out = self.run_tidy({'dm/host/hle_hid.c': self.hid(3), 'dm/gfx/vk/hle_vk.m': [('dm/gfx/vk/hle_vk.m', 991, 137, VK[1], 'Use of memory after it is released')]})
+        rc, out, _ = self.run_tidy({'dm/host/hle_hid.c': self.hid(3), 'dm/gfx/vk/hle_vk.m': [('dm/gfx/vk/hle_vk.m', 991, 137, VK[1], 'Use of memory after it is released')]})
         self.assertEqual(rc, 1)
         self.assertIn(f'dm/host/hle_hid.c: {HID[1]}: 3 findings, the baseline has 2', out)
         self.assertIn(f'::error file=dm/host/hle_hid.c,line=232,col=5::Right operand is negative in left shift [{HID[1]}] (3 in this file, the baseline has 2)', out)
 
     def test_fixed_finding_still_listed_fails(self):
-        rc, out = self.run_tidy({'dm/host/hle_hid.c': self.hid(2)})
+        rc, out, _ = self.run_tidy({'dm/host/hle_hid.c': self.hid(2)})
         self.assertEqual(rc, 1)
         self.assertIn(f'::error file=dm/gfx/vk/hle_vk.m::{VK[1]}: 0 findings, the baseline still has 1: shrink it', out)
 
     def test_named_sources_report_nothing_fixed(self):
-        rc, out = self.run_tidy({'dm/host/hle_hid.c': self.hid(1)}, files=['dm/host/hle_hid.c'])
+        rc, out, _ = self.run_tidy({'dm/host/hle_hid.c': self.hid(1)}, files=['dm/host/hle_hid.c'])
         self.assertEqual(rc, 0)
         self.assertNotIn('baseline still has', out)
+
+    def test_compile_error_suppresses_fixed_and_refuses_baseline_writes(self):
+        err = [('dm/gfx/vk/hle_vk.m', 29, 18, 'clang-diagnostic-incompatible-pointer-types', "incompatible pointer types passing 'os_unfair_lock *'")]
+        rc, out, _ = self.run_tidy({'dm/host/hle_hid.c': self.hid(2), 'dm/gfx/vk/hle_vk.m': err})
+        self.assertEqual(rc, 1)
+        self.assertIn('clang-diagnostic-incompatible-pointer-types', out)
+        self.assertNotIn('baseline still has', out)
+
+        rc, out, written = self.run_tidy({'dm/host/hle_hid.c': self.hid(2), 'dm/gfx/vk/hle_vk.m': err}, update=True)
+        self.assertEqual(rc, 1)
+        self.assertIn('refusing --update', out)
+        self.assertEqual(written, BASELINE)
+
+        rc, out, written = self.run_tidy({'dm/host/hle_hid.c': self.hid(2), 'dm/gfx/vk/hle_vk.m': err}, rebaseline=True)
+        self.assertEqual(rc, 1)
+        self.assertIn('refusing --rebaseline', out)
+        self.assertEqual(written, BASELINE)
 
 
 class ClangTidyOutput(unittest.TestCase):
@@ -119,6 +137,28 @@ class ClangTidyOutput(unittest.TestCase):
             ('dm/host/hle_hid.c', 303, 54, 'cert-str34-c', "'signed char' to 'int' conversion"),
             ('dm/host/hle_hid.c', 11, 1, 'clang-diagnostic-error', "unknown type name 'foo'"),   # a parse error stays: the file was not fully checked
         ])
+
+    def test_a_compile_error_with_a_flag_of_its_own_stays(self):
+        line = f"{REPO}/dm/gfx/nvn/nvn_mtl.m:29:18: {{}}: incompatible pointer types passing 'os_unfair_lock *' [clang-diagnostic-incompatible-pointer-types]"
+        self.assertEqual([f[3] for f in lint.parse_diags(line.format('error'))], ['clang-diagnostic-incompatible-pointer-types'])
+        self.assertEqual(lint.parse_diags(line.format('warning')), [])
+
+    def test_tidy_one_reports_nonzero_exit_without_linted_error(self):
+        src = str(REPO / 'dm/host/hle_hid.c')
+        unlinted_err = f"{REPO}/dm/host/gen/game_profile.h:3:1: error: unknown type name 'bad' [clang-diagnostic-error]\n"
+        with mock.patch.object(lint.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout=unlinted_err, stderr='Error while processing.\n')):
+            _, out = lint.tidy_one('clang-tidy', src)
+        self.assertEqual(out, [('dm/host/hle_hid.c', 1, 1, 'clang-diagnostic-error', unlinted_err.strip())])
+
+        driver_err = "error: unknown argument: '-fbad' [clang-diagnostic-error]\n"
+        with mock.patch.object(lint.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout=driver_err, stderr='Error while processing.\n')):
+            _, out = lint.tidy_one('clang-tidy', src)
+        self.assertEqual(out, [('dm/host/hle_hid.c', 1, 1, 'clang-diagnostic-error', driver_err.strip())])
+
+        linted_err = f"{REPO}/dm/host/hle_hid.c:9:2: error: bad ptr [clang-diagnostic-incompatible-pointer-types]\n"
+        with mock.patch.object(lint.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout=linted_err, stderr='Error while processing.\n')):
+            _, out = lint.tidy_one('clang-tidy', src)
+        self.assertEqual(out, [('dm/host/hle_hid.c', 9, 2, 'clang-diagnostic-incompatible-pointer-types', 'bad ptr')])
 
 
 class CompileDatabase(unittest.TestCase):
@@ -245,6 +285,40 @@ class Cache(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertEqual(len(calls), 3)
             self.assertIn('0 hits, 1 misses', out)
+
+    def test_compile_error_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            src = d / 'foo.c'
+            src.write_text('bad x;\n')
+            cache_dir = d / 'cache'
+            (d / '.clang-tidy').write_text('Checks: -*,bugprone-*\n')
+            (d / 'b.tsv').write_text('# Made with LLVM 23.1.4.\n')
+            entry = {'directory': str(d), 'file': str(src), 'arguments': ['clang', '-c', str(src)]}
+            (d / 'compile_commands.json').write_text(json.dumps([entry]))
+            calls = []
+
+            def fake_tidy(tool, f):
+                calls.append(f)
+                return f, [('foo.c', 1, 1, 'clang-diagnostic-error', "unknown type name 'bad'")]
+
+            def run_once():
+                args = mock.Mock(files=[], update=False, rebaseline=False, against=None, report=None, cache_dir=str(cache_dir), jobs=1)
+                version = mock.Mock(stdout='LLVM version 23.1.4\n')
+                with mock.patch.multiple(lint, REPO=d, DB_DIR=d, BASELINE=d / 'b.tsv',
+                                         llvm_tool=lambda name: name, tidy_one=fake_tidy,
+                                         tu_deps=lambda e: [str(src.resolve())],
+                                         sdk_identity=lambda: 'sdk-1'), \
+                     mock.patch.object(lint.subprocess, 'run', return_value=version), \
+                     mock.patch.dict(lint.os.environ, {'GITHUB_STEP_SUMMARY': ''}), \
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    return lint.tidy(args), out.getvalue()
+
+            rc, _ = run_once()
+            self.assertEqual(rc, 1)
+            rc, _ = run_once()
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(calls), 2)
 
 
 if __name__ == '__main__':

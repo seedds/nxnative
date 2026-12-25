@@ -1,0 +1,37 @@
+# SnowRunner Nintendo Switch 2 Edition, 1.45.1 (Saber Interactive's engine, Havok, SDK 20.5.15 Ounce, NVN2). Plays on the Mac: see README.md
+
+# ---- Identity ----
+title_id	0400B3E026C64000
+program_id	0400B3E026C64000
+
+# ---- App ----
+name	SnowRunner
+ipa	SnowRunner.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.45.1	main=c98974bf91f49c892457aafa3e467e0e	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# main imports only from sdk
+modules	main sdk
+romfs_marker	paks/shared_textures.pak
+zip_store	.bfsar:.bin:.load_list:.opus:.pak:.ttc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 256 MiB of system resource. The Mac heap check measured an 8.94 GB heap request, inside the 9 GiB Switch 2 application pool.
+sys_resource	0x10000000
+mem_reserve	0x378000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+
+# ---- Graphics ----
+# The game sets NVN2's near depth to zero before its first pipelines; the offline pipeline bases use the same convention.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Media/=media /paks/=paks
+shader_note	SnowRunner shaders

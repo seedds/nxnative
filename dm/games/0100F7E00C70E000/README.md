@@ -23,7 +23,8 @@ On the M4 Pro, the opening sequence from the same copied save held 30 fps at the
 Docked, the game renders its 3D scene at 1280x720 (or less) and enlarges it to 1920x1080: its scene textures come from a fixed extent, the constant `(1280, 720)` in main's data, and the Switch device profile sets `r.DynamicRes.MaxScreenPercentage` to 66.66. The profile's `render_res 100` makes the host write the extent and both screen percentages for the output's own size on update 1.0.4, so the scene renders at 1920x1080 on the Mac. [A fixed scene size under a screen percentage](../../../docs/reference/rendering.md#a-fixed-scene-size-under-a-screen-percentage).
 
 - On an M1 Pro at 100 %, GPU time was 10.7 ms a frame at 60 fps (8 ms at the game's own size).
-- At 200 % (`DM_RENDER_RES=200`, 3840x2160) the game ran out of memory in the 3285 MB pool; with `DM_APP_POOL_MB=6144` it ran at about 40 fps.
+- At 200 % (`DM_RENDER_RES=200`, 3840x2160) the game ran out of memory in the 3285 MB pool; with `DM_APP_POOL_MB=6144` it ran at about 40 fps. The game resets the percentages when it applies its settings after load; the host writes them back on the next present.
+- Both sizes were played on the current host (2026-12-25): 1080p looked sharp and smooth, and at 200 % several outfits, long robes included, showed no cloth jitter. An older host had shown robe vertices jumping at 200 % only.
 - Update 1.0.5's extent addresses are not known, so its scene keeps the game's own size.
 
 ## Mac verification
@@ -57,3 +58,8 @@ Xcode 27.2 built an arm64 IPA for iOS 26.0 or later. The archive contains the ga
 ## Open
 
 - iOS device gameplay, later areas and standalone base-game startup remain unverified. The first Mac gameplay check did not reach the storage-binding shader or the cube shadow comparisons.
+- Seen on 1.0.4 with an older host (an independent port of November 2026, before this profile) and not yet checked on the current one:
+  - White flashes near goblins, sometimes the whole screen: one or two pixels at 65504 (the half-float maximum) in the RGBA16F translucency target, written by indirect GPU-particle draws of pixel shader `61c8c4c8ccb08c30` (vertex `09ed0b0a21f9db7d`) and probably `a047bc1753f1ff8d` (vertex `e90afd1da7ba14b4`). The pixel shader only scales the particle's vertex colour, so the value likely comes from the particle simulation's buffers or their ordering, not the shader. Open.
+  - An Unreal fatal error (`main+0x577cb14`) twice after long sessions with the game's time dilation at 2 (a speed cheat), and when teleporting into Hogwarts' sub-levels. The message text was not logged. Open; unknown whether it happens at normal speed.
+  - Destruction smoke very opaque and bright white in dark rooms. Open.
+  - Faces blurry for a moment after cutscene cuts while texture streaming catches up (`r.Streaming.FramesForFullUpdate`). Open.

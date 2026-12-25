@@ -82,6 +82,11 @@ int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);   // libproc.h,
 static int g_gf_tab[GF_MAX];       // the files, open for reading and writing
 static int g_gf_n;                 // how many, or 0 for anonymous memory. Set before mem_init returns and before guest_file_thread starts
 int dm_guest_file_active(void) { return g_gf_n != 0; }
+int dm_guest_file_contains(uint64_t addr, uint64_t len) {
+    if (!g_gf_n || !g_as || !len) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)g_as, hi = lo + g_reserve;
+    return addr >= lo && addr < hi && len <= hi - addr;
+}
 static size_t g_gf_chunk;          // each file's size; the last one holds the rest of the block
 static uint64_t g_gf_min_free;     // DM_GUEST_FILE_MIN_FREE in bytes: the free space on the files' disk, less what the dirty pages may still take, under which the game is stopped; 0 = never
 static int g_gf_punch = 1;         // DM_GUEST_FILE_PUNCH=0: what the game gives back keeps its disk blocks (only PROT_NONE), as before
@@ -107,15 +112,23 @@ static void guest_file_punch(uintptr_t lo, uintptr_t hi) {
 // it needs the room (0 GB allocated after 30 minutes of Zelda), so there this is what the files hold in effect; the iPad wrote 4 GB out within 10 s of the game touching them.
 // mincore costs about 20 ms a gigabyte of address space on an M4 Mac, touched or not (259 ms for 12.5 GB), so only what the game has opened is asked: the block up to the largest heap
 // so far, the stack region and the alias region up to its high-water mark; the rest of vec reads 0. vec: one byte per host page of the block. -1 when mincore fails
-static double guest_file_dirty(char *vec, size_t pg) {
-    size_t np = g_reserve / pg, all = 0;
+static double guest_file_dirty(char *vec, size_t pg, int keep_vec) {
+    size_t np = g_reserve / pg, all = 0, prev_hi = 0;
+    const size_t slice = (64u << 20) / pg;   // 64 MiB slices so mincore holds XNU's vm_map lock for ~1.5 ms at a time instead of 250-350 ms
     struct { uint8_t *a; size_t n; } r[3] = {{g_as, (size_t)(g_heap - g_as) + g_heap_seen}, {g_stack, g_stack_cap}, {g_alias, (size_t)atomic_load(&g_alias_hw)}};
-    memset(vec, 0, np);
+    if (keep_vec) memset(vec, 0, np);
     for (int i = 0; i < 3; i++) {
-        size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg; if (hi > np) hi = np;
-        if (hi > lo && mincore(g_as + lo * pg, (hi - lo) * pg, vec + lo)) return -1;
+        size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg;
+        if (hi > np) hi = np;
+        if (lo < prev_hi) lo = prev_hi;
+        if (hi <= lo) continue;
+        prev_hi = hi;
+        for (size_t p = lo; p < hi; p += slice) {
+            size_t cnt = hi - p < slice ? hi - p : slice;
+            if (mincore(g_as + p * pg, cnt * pg, vec + p)) return -1;
+            for (size_t k = p, end = p + cnt; k < end; k++) all += (vec[k] & MINCORE_MODIFIED) != 0;
+        }
     }
-    for (size_t i = 0; i < np; i++) all += (vec[i] & MINCORE_MODIFIED) != 0;
     return (double)all * pg;
 }
 // DM_GUEST_FILE_SCAN=1 (a diagnostic): every 30 s, the dirty pages by region and how many of them read all 0 (read with pread from the files, so a PROT_NONE page needs no access): a zero page
@@ -170,13 +183,16 @@ static void *guest_file_thread(void *arg) {
         sleep(1);
         struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
         if (sec % 10 == 0) guest_file_sweep();
-        if (sec % 10 == 1) {   // every 10 s, from the first second (a burst of new dirty pages between two counts is what the margin's other half is for)
+        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1;
+        // Skip the expensive mincore() sweep (300-950 ms holding kernel VM locks) from 10 s to 60 s whenever free disk space has > 6 GB headroom above the floor.
+        int plenty_disk = fs_ok && (!g_gf_min_free || avail >= (double)g_gf_min_free + 6.0 * G);
+        unsigned dirty_cadence = plenty_disk ? 60u : 10u;
+        if (sec == 1 || (sec % dirty_cadence == 1)) {   // first second, then every 10 s (or 60 s when disk headroom is ample)
             clock_gettime(CLOCK_MONOTONIC, &t0);
-            dirty = vec ? guest_file_dirty(vec, pg) : -1;
+            dirty = vec ? guest_file_dirty(vec, pg, scan) : -1;
             clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         }
-        double need = dirty > 0 ? dirty : 0, held = 0;
-        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1, room = avail - need;
+        double need = dirty > 0 ? dirty : 0, held = 0, room = avail - need;
         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
             if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
             if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
@@ -194,9 +210,9 @@ static void *guest_file_thread(void *arg) {
         for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
         int ru_ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) memset(&vi, 0, sizeof vi);
-        LOG("%s[mem] guest file: %.2f GB allocated on disk, %.2f GB dirty in memory (%.0f ms to count, every 10 s), %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
+        LOG("%s[mem] guest file: %.2f GB allocated on disk, %.2f GB dirty in memory (%.0f ms to count, every %u s), %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
             "footprint %.2f GB (internal %.2f, compressed %.2f, peak so far %.2f), file pages mapped (external) %.2f GB; %.1f GB free on its disk (%.1f with what the system can purge)",
-            g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, dirty / G, count_ms, atomic_load(&g_gf_punched) / G,
+            g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, dirty / G, count_ms, dirty_cadence, atomic_load(&g_gf_punched) / G,
             ru_ok ? ru.ri_diskio_bytesread / G : -1, ru_ok ? (unsigned long long)ru.ri_pageins : 0ull,
             ru_ok ? ru.ri_logical_writes / G : -1, vi.phys_footprint / G, vi.internal / G, vi.compressed / G, ru_ok ? ru.ri_lifetime_max_phys_footprint / G : -1, vi.external / G, avail / G, imp / G);
     }

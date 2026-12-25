@@ -12,6 +12,7 @@ int g_layer_hdr = -1, g_layer_hdr_calls; void front_layer_hdr(int mode) { g_laye
 __attribute__((weak)) void dm_vi_layer_crop(int c[4]) { c[0] = c[1] = c[2] = c[3] = 0; }   // no vi layer crop (hle_vi.c), read by hle_nvn's present
 __attribute__((weak)) void dm_device_share(const void *p, uint64_t size, int share) { (void)p; (void)size; (void)share; }   // no SVC layer (hle_svc.c), told of each memory pool's storage by hle_nvn
 __attribute__((weak)) int dm_guest_file_active(void) { return 1; }   // no SVC layer (hle_svc.c); standalone graphics tests may still map file-backed buffers (t_file_wire)
+__attribute__((weak)) int dm_guest_file_contains(uint64_t addr, uint64_t len) { (void)addr; (void)len; return 0; }
 __attribute__((weak)) void dm_vi_frame_queued(uint64_t frame, uint64_t at, uint64_t grid, uint64_t tick) { (void)frame; (void)at; (void)grid; (void)tick; }   // no vi layer frame history (hle_vi.c), told of each present by hle_nvn
 __attribute__((weak)) void dm_vi_frame_ticket(uint64_t frame, uint64_t ticket) { (void)frame; (void)ticket; }   // no vi layer frame history (hle_vi.c), told of each physical ticket by nvn_queue.inc
 __attribute__((weak)) int dm_native_window_offscreen(const void *native) { (void)native; return 0; }   // no off-screen native window (hle_misc.c), read by hle_nvn WindowInitialize

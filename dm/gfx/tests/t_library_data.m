@@ -33,7 +33,7 @@ static void *library_map(void *p, size_t n, int prot, int flags, int fd, off_t o
     size_t need = pages(n);
     if (need > map_budget || live_bytes > map_budget - need) { errno = ENOMEM; return MAP_FAILED; }
     void *v = mmap(p, n, prot, flags, fd, off);
-    if (v != MAP_FAILED) { live_maps++; live_bytes += need; peak_bytes = MAX(peak_bytes, (size_t)live_bytes); source_fd = fd; }
+    if (v != MAP_FAILED) { live_maps++; live_bytes += need; peak_bytes = MAX(peak_bytes, (size_t)live_bytes); if (fd != g_lib_arena_fd) source_fd = fd; }
     return v;
 }
 static int library_unmap(void *p, size_t n) {
@@ -56,10 +56,10 @@ static kern_return_t library_task_info(task_name_t task, task_flavor_t flavor, t
 @end
 @implementation LibraryDevice
 - (id)newLibraryWithData:(dispatch_data_t)d error:(NSError **)error {
-    int sliced = !loose && atomic_load(&g_msl_img_whole_state) == 1;
+    int sliced = (!loose && atomic_load(&g_msl_img_whole_state) == 1) || atomic_load(&g_lib_arena_state) == 1;
     if (sliced || lib_borrow()) EXPECT("mapped or sliced backing still live when Metal takes the data", 1, live_maps > 0);
     else EXPECT("source mapping gone before Metal retains the data", 0, live_maps);
-    if (loose) EXPECT("loose descriptor closed before entering Metal", -1, fcntl(source_fd, F_GETFD));
+    if (loose) EXPECT("loose descriptor closed before entering Metal", 1, source_fd == g_lib_arena_fd || fcntl(source_fd, F_GETFD) == -1);
     if (!data) data = [NSMutableArray array]; [data addObject:d];
     if (reject_library) { if (error) *error = [NSError errorWithDomain:@"fixture" code:1 userInfo:nil]; return nil; }
     return [NSObject new];
@@ -252,6 +252,44 @@ int main(void) { @autoreleasepool {
 
     EXPECT("library data count includes all succeeded loads", 206, atomic_load(&g_lib_data_n));
     EXPECT("library data bytes include all succeeded loads", 206 * bytes.length, atomic_load(&g_lib_data_bytes));
+
+    // iOS loose-file sparse arena mode (!lib_borrow && !lib_copy_forced): packs loose .metallib loads into ONE
+    // unlinked file-backed MAP_SHARED mapping, unmapping each loose source file before entering Metal, and falling
+    // back seamlessly to owned malloc copies once the arena cap is reached.
+    [NSFileManager.defaultManager removeItemAtPath:imgPath error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    EXPECT("arena loose fixture 1 written", 1, [bytes writeToFile:file atomically:YES]);
+    EXPECT("arena loose fixture 2 written", 1, [bytes2 writeToFile:file2 atomically:YES]);
+    g_lib_copy_mode = 3;   // neither forced copy (1) nor borrow (2 or 0 on macOS), matching iOS default mode
+    g_lib_arena_mode = 1;
+    g_lib_arena_min_free = 0;
+    size_t arenaCap = 4 * pages(bytes.length);   // room for 3 aligned 65537-byte slices; 4th overflows cleanly to malloc fallback
+    g_lib_arena_cap = arenaCap;
+    map_budget = arenaCap + pages(bytes.length);
+    peak_bytes = 0; loose = 1;
+    @autoreleasepool {
+        for (int i = 0; i < 6; i++) {
+            id l = lib_from_file((i & 1) ? file2 : file, NULL);
+            NSData *want = (i & 1) ? bytes2 : bytes;
+            EXPECT("arena-backed or overflow loose library loads", 1, l != nil);
+            EXPECT("arena-backed or overflow loose library keeps digest", 1, [objc_getAssociatedObject(l, &g_lib_tag) isEqual:lib_digest(want.bytes, want.length)]);
+        }
+    }
+    int arenaFd = g_lib_arena_fd;
+    EXPECT("sparse file arena active", 1, atomic_load(&g_lib_arena_state));
+    EXPECT("only ONE live mapping backs all arena-sliced loose libraries", 1, live_maps);
+    EXPECT("peak mappings bounded to arena + one temporary source file", arenaCap + pages(bytes.length), peak_bytes);
+    for (NSUInteger i = 0; i < dev->data.count; i++) {
+        const void *p = NULL; size_t n = 0; dispatch_data_t mapped = dispatch_data_create_map(dev->data[i], &p, &n);
+        NSData *want = (i & 1) ? bytes2 : bytes;
+        EXPECT("arena-sliced and overflow loose libraries hold exact bytes", 1, mapped && n == want.length && !memcmp(p, want.bytes, n));
+    }
+    lib_arena_reset();
+    EXPECT("arena mapping stays alive while Metal retains subrange slices", 1, live_maps);
+    dev->data = nil;
+    for (int i = 0; i < 200 && live_maps; i++) usleep(10000);
+    EXPECT("arena mapping released once Metal drops all slices", 0, live_maps);
+    EXPECT("arena descriptor closed once Metal drops all slices", -1, fcntl(arenaFd, F_GETFD));
 
     [NSFileManager.defaultManager removeItemAtPath:root error:nil];
     printf("t_library_data: %d checks, %d failed\n", checks, failed); return failed != 0;

@@ -288,6 +288,61 @@ static void test_overlapping_and_shared_page_protect(void) {
     munmap(blk, map_sz);
 }
 
+// Ranges and queries crossing 8 MiB spatial-index bucket boundaries: TLS lookup bounds
+// must not skip an earlier narrow slot in an adjacent bucket, and multi-bucket protect,
+// open/close, GPU-written and host pre-write operations must visit each range cleanly.
+static void test_multi_bucket_spatial_index(void) {
+    size_t pg = (size_t)getpagesize();
+    size_t bkt = (size_t)1 << 23;   // 8 MiB spatial bucket size
+    size_t map_sz = 3 * bkt;
+    uint8_t *blk = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (blk == MAP_FAILED) { perror("mmap"); exit(2); }
+
+    // Align inside blk to an exact 8 MiB boundary so pool_narrow sits purely in the next bucket.
+    uintptr_t aligned = ((uintptr_t)blk + bkt - 1) & ~(uintptr_t)(bkt - 1);
+    uint8_t *b0 = (uint8_t *)aligned;
+    if (b0 + 2 * bkt > blk + map_sz) b0 = blk;
+    uint8_t *narrow = b0 + bkt + 2 * pg;
+
+    // Earlier slot: narrow pool in the second 8 MiB bucket.
+    // Later slot: wide 2-bucket pool covering both buckets.
+    nvn_dirty_add_range(narrow, 2 * pg);
+    nvn_dirty_add_range(b0, 2 * bkt - pg);
+    const void *narrow_span = nvn_dirty_span(narrow, CACHE_PROBE_SIZE);
+    const void *wide_span = nvn_dirty_span(b0 + pg, CACHE_PROBE_SIZE);
+    EXPECT("multi-bucket: wide and narrow slots are distinct", 1, narrow_span != wide_span);
+    // After warming TLS cache in bucket 0 on wide_span, querying narrow in bucket 1 must pick narrow_span (earlier slot).
+    EXPECT("multi-bucket: TLS cache in bucket 0 does not shadow earlier slot in bucket 1", 1,
+           nvn_dirty_span(narrow, CACHE_PROBE_SIZE) == narrow_span);
+    // Querying across the bucket boundary is only contained by wide_span.
+    EXPECT("multi-bucket: cross-boundary span selects wide pool", 1,
+           nvn_dirty_span(b0 + bkt - pg, 2 * pg) == wide_span);
+
+    uint64_t stamp = nvn_dirty_now();
+    nvn_dirty_protect(b0 + bkt - 2 * pg, 6 * pg);   // crosses bucket boundary and overlaps narrow
+    EXPECT("multi-bucket: cross-boundary protect starts clean on wide", 0,
+           nvn_dirty_since_span(wide_span, b0 + bkt - pg, 2 * pg, stamp));
+    EXPECT("multi-bucket: cross-boundary protect starts clean on narrow", 0,
+           nvn_dirty_since_span(narrow_span, narrow, pg, stamp));
+
+    nvn_dirty_gpu_written((uintptr_t)(b0 + bkt + pg), 2 * pg);   // hits wide and narrow[0]
+    EXPECT("multi-bucket: GPU write across buckets marks narrow dirty", 1,
+           nvn_dirty_since_span(narrow_span, narrow, pg, stamp));
+
+    stamp = nvn_dirty_now();
+    nvn_dirty_protect(b0 + bkt - 2 * pg, 6 * pg);
+    dm_guest_write_prepare(b0 + bkt - pg, 4 * pg);   // crosses bucket boundary into narrow
+    b0[bkt - pg] = 0x12;
+    narrow[0] = 0x34;
+    EXPECT("multi-bucket: cross-boundary prep_write marks both ranges dirty", 1,
+           nvn_dirty_since_span(wide_span, b0 + bkt - pg, pg, stamp) &&
+           nvn_dirty_since_span(narrow_span, narrow, pg, stamp));
+
+    nvn_dirty_remove_range(narrow);
+    nvn_dirty_remove_range(b0);
+    munmap(blk, map_sz);
+}
+
 int main(void) {
     crash_install();
 
@@ -434,5 +489,6 @@ int main(void) {
     test_cache_slot_reuse();
     test_adjacent_multi_range_span();
     test_overlapping_and_shared_page_protect();
+    test_multi_bucket_spatial_index();
     return g_fail != 0;
 }

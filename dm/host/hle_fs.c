@@ -211,17 +211,29 @@ static const char *normalize_rest(const char *rest, char *out, size_t n);
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n);
 // A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
 static int img_path(const char *p, int *mi, int64_t *k) {
-    PATH_LOCK(); char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = p ? strchr(p, ':') : NULL; if (!c) return 0;
-    size_t ln = c - p;
-    for (int i = 0; i < g_nmnt; i++) {
-        if (!mnt_is(&g_mnt[i], p, ln)) continue;
-        if (!g_mnt[i].img) return 0;
-        char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed); *mi = i;
-        if (!rest) { *k = -1; return 1; }
-        char ov[1024]; if (g_mnt[i].overlay[0] && rom_overlay_path(&g_mnt[i], rest, ov, sizeof ov)) return 0;
-        *k = img_find(g_mnt[i].img, rest); return 1;
+    char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = p ? strchr(p, ':') : NULL; if (!c) return 0;
+    size_t ln = (size_t)(c - p);
+    char normed[1024]; const char *rest = NULL; int norm_done = 0;
+    const romfs_img *img = NULL;
+    {
+        PATH_LOCK();
+        for (int i = 0; i < g_nmnt; i++) {
+            if (!mnt_is(&g_mnt[i], p, ln)) continue;
+            if (!g_mnt[i].img) return 0;
+            *mi = i;
+            rest = normalize_rest(c + 1, normed, sizeof normed);
+            norm_done = 1;
+            if (!rest) { *k = -1; return 1; }
+            char ov[1024]; if (g_mnt[i].overlay[0] && rom_overlay_path(&g_mnt[i], rest, ov, sizeof ov)) return 0;
+            img = g_mnt[i].img;
+            break;
+        }
     }
-    return 0;
+    if (!img) return 0;
+    if (!norm_done) return 0;
+    // g_mnt[mi].img and its index are immutable for the lifetime of the process: search lock-free across worker threads.
+    *k = img_find(img, rest);
+    return 1;
 }
 static void save_old_names(const char *from, const char *to);
 static void vf_invalidate_mount(int mi);

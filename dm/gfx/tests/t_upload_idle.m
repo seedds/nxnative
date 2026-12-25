@@ -109,6 +109,29 @@ int main(void) { @autoreleasepool {
         while (j < EDGE && bytes[i * EDGE + j] == i + 1) j++;
         CHECK(j == EDGE, "every upload reads back its data");
     }
+
+    // Exercise dynamic 4 -> 8 -> 16 MiB growth and idle retirement of g_up_slot_sblk (iOS DM_GUEST_FILE shared source ring).
+    mtl_sub_begin();
+    up_begin();
+    unsigned sslot = g_up_cur_slot;
+    size_t soff = 0;
+    id<MTLBuffer> sblk4 = up_src_shared_alloc(1u << 20, &soff);
+    CHECK(sblk4 && sblk4 == g_up_slot_sblk[sslot] && sblk4.length == UP_SBLK_MIN && soff == 0, "shared upload source starts at 4 MiB");
+    id<MTLBuffer> sblk8 = up_src_shared_alloc(3500u << 10, &soff);
+    CHECK(sblk8 && sblk8 != sblk4 && sblk8 == g_up_slot_sblk[sslot] && sblk8.length == (8u << 20) && soff == 0, "shared upload source grows to 8 MiB on batch overflow");
+    id<MTLBuffer> sblk16 = up_src_shared_alloc(6u << 20, &soff);
+    CHECK(sblk16 && sblk16 != sblk8 && sblk16 == g_up_slot_sblk[sslot] && sblk16.length == UP_SBLK_MAX && soff == 0, "shared upload source grows to 16 MiB cap");
+    up_flush();
+    finish();
+    CHECK(![g_res containsAllocation:sblk4] && ![g_res containsAllocation:sblk8] && [g_res containsAllocation:sblk16],
+          "outgrown 4/8 MiB shared source blocks retire on batch completion while 16 MiB stays resident");
+    if (idle) {
+        g_up_idle_slot[sslot].used_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - MAX(idle, 2000000000ull);
+        mtl_sub_begin();
+        CHECK(!g_up_slot_sblk[sslot] && ![g_res containsAllocation:sblk16], "expired shared source block is trimmed and uncommitted from residency");
+        finish();
+    }
+
     printf("t_upload_idle: %d checks, %d failed; %llu blocks trimmed\n", checks, failed, (unsigned long long)g_up_idle_n);
     return failed != 0;
 } }

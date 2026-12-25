@@ -176,6 +176,7 @@ static void alias_index(const alias_key *k, int add) {
 }
 static nvn_hmap g_alias_seen = {.klen = sizeof(alias_key)};   // key → the submission of its last lookup or creation (own_hook_submission; alias_take_over spares entries looked up lately)
 static CFMutableSetRef g_alias_set;                           // the textures in the sharing table (non-owning; "is this shared")
+static nvn_hmap g_alias_pool_n = {.klen = 8};                 // (uint64_t)pool -> count of live g_alias entries on that pool (own_pool_finalize_locked fast skip / early exit)
 static uint64_t g_alias_evicted, g_alias_taken, g_alias_pool_entries, g_alias_looks;   // shared textures evicted on pool Finalize / when another texture took over their storage, serial entries that went with their pool, and entries takeovers looked at, in total (the memory report)
 static _Atomic uint64_t g_alias_takeover_gen;
 uint64_t own_alias_takeover_gen(void) { return atomic_load_explicit(&g_alias_takeover_gen, memory_order_acquire); }
@@ -185,9 +186,16 @@ static void obj_drop(id o) { own_hook_drop(o, own_keeps_locked(o)); }   // calle
 static void alias_seen(const alias_key *k, uint64_t now) { nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)now); }
 // The sharing table's two writers: an entry goes in and out with its cells (alias_index), its place in g_alias_set and its last lookup (g_alias_seen), so none of them can be left out.
 // A removed texture is retired (deferred release, own_hook_drop). Caller holds g_smu
+static void alias_pool_delta(uint64_t pool, int delta) {
+    uintptr_t c = (uintptr_t)nvn_hm_get(&g_alias_pool_n, &pool);
+    if (delta > 0) nvn_hm_put(&g_alias_pool_n, &pool, (void *)(c + (uintptr_t)delta));
+    else if (c > 1) nvn_hm_put(&g_alias_pool_n, &pool, (void *)(c - 1));
+    else nvn_hm_del(&g_alias_pool_n, &pool);
+}
 static int alias_del(const alias_key *k) {
     void *old = nvn_hm_del(&g_alias, k);
     if (!old) return 0;
+    alias_pool_delta(k->pool, -1);
     alias_index(k, 0); nvn_hm_del(&g_alias_seen, k);
     id o = CFBridgingRelease(old);
     if (g_alias_set) CFSetRemoveValue(g_alias_set, (__bridge const void *)o);
@@ -198,7 +206,7 @@ static int alias_del(const alias_key *k) {
 static void alias_put(const alias_key *k, id o, uint64_t seen) {   // an entry k had is retired first: replaced in the map alone, it stayed in g_alias_set and was released at once
     if (nvn_hm_get(&g_alias, k)) alias_del(k);
     if (!g_alias_set) g_alias_set = CFSetCreateMutable(NULL, 0, NULL);
-    hm_put_id(&g_alias, k, o); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); if (seen) alias_seen(k, seen);
+    hm_put_id(&g_alias, k, o); alias_pool_delta(k->pool, 1); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); if (seen) alias_seen(k, seen);
 }
 id own_alias_get_locked(const alias_key *k) { return hm_get_id(&g_alias, k); }
 id own_alias_peek(const alias_key *k) { pthread_mutex_lock(&g_smu); id o = hm_get_id(&g_alias, k); pthread_mutex_unlock(&g_smu); return o; }
@@ -534,12 +542,16 @@ static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint6
 // tex_mtl_: a texture of a pool that is gone makes nothing). → how many sharing-table entries went. Caller holds g_smu
 static void gone_add(CFMutableSetRef gone, id o) { if (!o) return; CFSetAddValue(gone, (__bridge const void *)o); own_hook_parts(o, ^(id part) { if (part) CFSetAddValue(gone, (__bridge const void *)part); }); }
 uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also) {
+    uint64_t pkey64 = (uint64_t)(uintptr_t)pool;
+    uintptr_t want = (uintptr_t)nvn_hm_get(&g_alias_pool_n, &pkey64);
     uint32_t n = 0; alias_key *ks = NULL;
-    for (uint32_t i = 0; i < g_alias.cap; i++) {
-        if (!g_alias.vals[i]) continue;
-        alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
-        if (k.pool != (uint64_t)(uintptr_t)pool) continue;
-        alias_key *nk = realloc(ks, (n + 1) * sizeof *ks); if (!nk) ODIE("the finalized pool's shared textures"); ks = nk; ks[n++] = k;
+    if (want) {
+        for (uint32_t i = 0; i < g_alias.cap && n < want; i++) {
+            if (!g_alias.vals[i]) continue;
+            alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
+            if (k.pool != pkey64) continue;
+            alias_key *nk = realloc(ks, (n + 1) * sizeof *ks); if (!nk) ODIE("the finalized pool's shared textures"); ks = nk; ks[n++] = k;
+        }
     }
     CFMutableSetRef gone = CFSetCreateMutable(NULL, 0, NULL); if (!gone) ODIE("the finalized pool's textures");
     for (uint32_t j = 0; j < n; j++) gone_add(gone, hm_get_id(&g_alias, &ks[j]));
@@ -580,7 +592,9 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use
         for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !over; c++) {   // the entries whose bytes reach into its cells (alias_index)
             uint64_t ck[2] = {k->pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
             for (uint32_t j = 0; v && j < v->n && !over; j++) {
-                if (!memcmp(&v->e[j].k, k, sizeof *k) || v->e[j].k.off >= hi || v->e[j].end <= lo) continue;
+                if (v->e[j].k.off >= hi || v->e[j].end <= lo) continue;
+                if (c != (v->e[j].k.off > lo ? v->e[j].k.off : lo) >> ALIAS_CELL) continue;   // check multi-cell overlap only once at its first overlapping cell
+                if (!memcmp(&v->e[j].k, k, sizeof *k)) continue;
                 void *x = nvn_hm_get(&g_alias, &v->e[j].k); own_use xu;
                 over = x && x != val && use_of((__bridge id)x, &xu) && xu.wr > u.use;
             }

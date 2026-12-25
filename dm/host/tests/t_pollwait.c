@@ -370,6 +370,38 @@ int main(void) {
     }
     puts("PASS: zero-timeout tries across distinct targets or call sites never back off, while alternating wait+yield with identical registers still does");
 
+    {
+        // High-rate moving-register yields (>=200 in 10 ms) back off periodically; low-rate moving-register yields (<20k/s) never back off; DM_YIELD_BACKOFF=0 disables it
+        uint64_t b0 = backoffs();
+        for (int i = 0; i < 300; i++) {
+            uint64_t yr[32] = {0}; yr[28] = (uint64_t)i + 1;
+            svc_thread(0x0B, yr);
+            atomic_fetch_add(&poll_clock, 10000);   // 10 us apart -> 300 yields in 3 ms (>200 threshold in 10 ms window)
+        }
+        assert(backoffs() > b0);
+
+        atomic_fetch_add(&poll_clock, YIELD_MOVE_WIN_NS + 10000);   // start a fresh 10 ms window
+        b0 = backoffs();
+        for (int i = 0; i < 300; i++) {
+            uint64_t yr[32] = {0}; yr[28] = (uint64_t)i + 1000;
+            svc_thread(0x0B, yr);
+            atomic_fetch_add(&poll_clock, 400000);   // 400 us apart (2.5k/s, e.g. ACNH SaveProc) -> never exceeds threshold
+        }
+        assert(backoffs() == b0);
+
+        g_bo_cap = 0;
+        atomic_fetch_add(&poll_clock, YIELD_MOVE_WIN_NS + 10000);
+        b0 = backoffs();
+        for (int i = 0; i < 300; i++) {
+            uint64_t yr[32] = {0}; yr[28] = (uint64_t)i + 2000;
+            svc_thread(0x0B, yr);
+            atomic_fetch_add(&poll_clock, 10000);
+        }
+        assert(backoffs() == b0);
+        g_bo_cap = 250000;
+    }
+    puts("PASS: high-rate moving-register yields back off while low-rate moving-register yields and DM_YIELD_BACKOFF=0 do not");
+
     r[0] = ev_w; svc_thread(0x16, r); r[0] = ev_r; svc_thread(0x16, r);
     return 0;
 }

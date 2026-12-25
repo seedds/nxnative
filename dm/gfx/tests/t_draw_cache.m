@@ -230,7 +230,7 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     state_op(OP_BIND_PROGRAM, &bpA);
     draw_(&tri, NULL);
     CHECK(g_enc != nil, "render pass opened");
-    CHECK(prA->pso_c_ps != NULL && prA->pso_c_pass == g_pass.serial && prA->pso_c_stgen == g_pso_st_sgen && prA->pso_c_flags == 0, "prA populated pso_c_* cache");
+    CHECK(prA->pso_c_ps != NULL && prA->pso_c_fmt == g_pass.fmt_id && g_pass.fmt_id != 0 && prA->pso_c_stgen == g_pso_st_sgen && prA->pso_c_flags == 0, "prA populated pso_c_* cache");
     CHECK(g_ed_dirty == 0 && (g_ed.ok & ED_ALL_DYN) == ED_ALL_DYN, "draw_ initialized all dynamic state and cleared g_ed_dirty");
     CHECK(g_ed.bias[0] == 0.0f && g_ed.clip == 1 && g_ed.pos_far == 0, "prA has no pos_far bias");
 
@@ -273,12 +273,19 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     draw_(&tri, NULL);
     CHECK(g_stat_draw == d0 + 1 && g_ed.sc.x == 1 && g_ed.sc.y == 1 && g_ed.sc.width == 2 && g_ed.sc.height == 2 && g_ed_dirty == 0, "valid scissor updated g_ed.sc and drew");
 
-    // 6. Front+back cull skips draw without clearing g_ed_dirty; restoring NONE draws.
+    // 6. Front+back cull skips draw without clearing g_ed_dirty or invalidating PSO caches; chmask bumps PSO gens; restoring NONE draws.
     p_bind_state st_poly = {.kind = 4};
     poly_st ps_fb = {.cull = NVN_FACE_FRONT_AND_BACK, .front = NVN_FRONT_FACE_CCW, .mode = NVN_POLYGON_MODE_FILL};
     memcpy(st_poly.bytes, &ps_fb, sizeof ps_fb);
     state_op(OP_BIND_STATE, &st_poly);
-    CHECK(g_pso_st_sgen > stgen0 && g_mpso_sgen > mgen0, "OP_BIND_STATE(poly) bumps g_pso_st_sgen and g_mpso_sgen");
+    CHECK(g_pso_st_sgen == stgen0 && g_mpso_sgen == mgen0, "OP_BIND_STATE(poly) preserves g_pso_st_sgen and g_mpso_sgen");
+    p_bind_state st_cm = {.kind = 2};
+    chmask_st cm_rgb = {.mask = 0x7u}, cm_rgba = {.mask = 0xfu};
+    memcpy(st_cm.bytes, &cm_rgb, sizeof cm_rgb);
+    state_op(OP_BIND_STATE, &st_cm);
+    CHECK(g_pso_st_sgen > stgen0 && g_mpso_sgen > mgen0, "OP_BIND_STATE(chmask) bumps g_pso_st_sgen and g_mpso_sgen");
+    memcpy(st_cm.bytes, &cm_rgba, sizeof cm_rgba);
+    state_op(OP_BIND_STATE, &st_cm);
     d0 = g_stat_draw;
     draw_(&tri, NULL);
     CHECK(g_stat_draw == d0 && g_ed_dirty != 0, "front+back cull skipped draw without clearing g_ed_dirty");
@@ -386,9 +393,27 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     CHECK(vsa->vc_vgen != g_vattr_gen, "OP_BIND_VATTR invalidated vconv_bind negative memo");
 
     // udc_note_draw cleared pending color bit once written, and sd_finish resets g_sd_pend.
+    uint64_t pass1_serial = g_pass.serial;
+    uint32_t pass1_fmt = g_pass.fmt_id;
     CHECK((g_sd_pend & 1u) == 0, "udc_note_draw cleared color-0 pending bit after raster draw");
     rp_end();
     CHECK(g_sd_pend == 0 && g_sd_dup_mask == 0, "sd_finish cleared g_sd_pend and g_sd_dup_mask");
+
+    // New render pass with identical attachment formats interns the same fmt_id and reuses per-program PSO cache.
+    vsa->rf = (nvn_refl){0};
+    p_bind_vattr va_none = {.n = 0};
+    state_op(OP_BIND_VATTR, &va_none);
+    R.clear_c[0] = 0; R.clear_d = 0; g_setrt_n++;
+    state_op(OP_BIND_PROGRAM, &bpA);
+    draw_(&tri, NULL);
+    void *psA_pass2 = prA->pso_c_ps;
+    CHECK(g_pass.serial > pass1_serial && g_pass.fmt_id == pass1_fmt && prA->pso_c_fmt == pass1_fmt && psA_pass2 != NULL,
+          "second pass with identical attachment formats interned same fmt_id");
+    rp_end();
+    R.clear_c[0] = 0; R.clear_d = 0; g_setrt_n++;
+    draw_(&tri, NULL);
+    CHECK(g_pass.fmt_id == pass1_fmt && prA->pso_c_ps == psA_pass2, "third pass reused per-program PSO across rp_end without rebuild");
+    rp_end();
 
     // 12. state_restore_caches invalidates every Slice 4 cache together.
     uint64_t r_stgen = g_pso_st_sgen, r_mgen = g_mpso_sgen, r_vagen = g_vattr_gen, r_vsgen = g_vstream_gen, r_cgen = g_cbsize_gen[0];

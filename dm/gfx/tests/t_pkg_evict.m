@@ -21,6 +21,8 @@ static uint64_t entry(int id_, uint64_t *dummy) {   // the pool table's entry fo
     os_unfair_lock_unlock(&g_rmu); finish();
     return v;
 }
+static uint64_t g_test_avail;
+static uint64_t test_avail_fn(void) { return g_test_avail; }
 int main(void) { @autoreleasepool {
     mtl_init();
     g_tu_manual = 1; g_tu_now = 1000;
@@ -126,6 +128,23 @@ int main(void) { @autoreleasepool {
     g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
     was_n = g_evict_n; mtl_sub_begin(); finish();
     CHECK("return to normal stops sustained pressure sweep", g_evict_n == was_n && tex_get(t[0].serial));
+    // Working-set headroom threshold check and sweep on >= 6 GB macOS without OS memory-pressure events
+    CHECK("mac_headroom_low_for classifies warn/critical/ok",
+          mac_headroom_low_for(12124ull << 20, 2000ull << 20) == 0 &&
+          mac_headroom_low_for(12124ull << 20, 1000ull << 20) == 1 &&
+          mac_headroom_low_for(12124ull << 20, 256ull << 20) == 2 &&
+          mac_headroom_low_for(12124ull << 20, 0) == 0);
+#if !TARGET_OS_IPHONE
+    g_test_avail = 1000ull << 20;
+    g_warm_avail_fn = test_avail_fn;
+    g_tu_now += PKG_SWEEP_DS;
+    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    was_n = g_evict_n; mp_trims0 = atomic_load(&g_mp_trims); mp_freed0 = atomic_load(&g_mp_freed);
+    mtl_sub_begin(); finish();
+    CHECK("low working-set headroom evicts idle texture without OS pressure event", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil);
+    CHECK("low headroom sweep credits pressure counters", atomic_load(&g_mp_trims) == mp_trims0 + 1 && atomic_load(&g_mp_freed) > mp_freed0);
+    g_warm_avail_fn = NULL;
+#endif
     pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
     CHECK("resource owner invariants hold", ok);
     if (!ok) fprintf(stderr, "own_check_locked: %s\n", why);

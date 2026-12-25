@@ -82,8 +82,9 @@ typedef struct thr {
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
-    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sig, yrun_sig2, poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and the step signature at the last two steps (a run lasts while no other SVC comes between two steps and the signature matches one of the last two); when the last yield or short timed-out wait returned (poll_wait_begin)
+    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sig, yrun_sig2, poll_ret, ymove_t0;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and the step signature at the last two steps (a run lasts while no other SVC comes between two steps and the signature matches one of the last two); when the last yield or short timed-out wait returned (poll_wait_begin); start of the current 10 ms moving-register yield window
     uint64_t yrun_clk;                        // dm_clock_reads at the last yield: a pass that read the clock since makes the yield a clock wait (thr_yield)
+    uint32_t ymove_n, ymove_skip;             // Yields in the current 10 ms window, and moving-register yields left before the next periodic back-off sleep
     uint64_t cw_sig, cw_run, cw_last, cw_end, cw_per, cw_per2, cw_wake, ncwpred, ncwpred_seen;   // The clock wait followed (clock_wait): its x19–x28, the run it was last seen in, when its last yield returned,
     int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run, yields after it, waits in a row that ended at the first poll after it
     mach_port_t mport;         // Host thread port (to get CPU time)
@@ -978,15 +979,27 @@ static uint64_t yield_sig(const uint64_t *regs) {
     return sig;
 }
 static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
+#define YIELD_MOVE_WIN_NS 2000000ull
+#define YIELD_MOVE_THRESH 40u
 static void thr_yield(thr_t *me, const uint64_t *regs) {
     if (!me) { sched_yield(); return; }
     uint64_t y0 = now_ns(), sig = yield_sig(regs);
     int same = me->yrun_svc + 1 == me->nsvc;   // no other SVC since the thread's last step
     int moved = same && me->yrun_sig != sig && me->yrun_sig2 != sig;   // the loop moved on since its last two steps
     int clock = g_yield_clock && me->yrun_yield && me->yrun_yield == me->nsvc && !moved && dm_clock_reads != me->yrun_clk;   // consecutive yields whose pass read the clock
+    int cont_spin = same && moved && me->ymove_n >= YIELD_MOVE_THRESH && me->poll_ret && y0 >= me->poll_ret && (y0 - me->poll_ret) < 100000ull;
+    if (!same || (!cont_spin && (!me->ymove_t0 || y0 < me->ymove_t0 || y0 - me->ymove_t0 >= YIELD_MOVE_WIN_NS))) {
+        me->ymove_t0 = y0; me->ymove_n = 0; me->ymove_skip = 0;
+    }
+    if (me->ymove_n < UINT32_MAX) me->ymove_n++;
     me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1; me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig; me->yrun_clk = dm_clock_reads;
     if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
     else if (!moved) yield_for(me, y0 - me->yrun_t0, 0);
+    else if (g_bo_cap && me->ymove_n >= YIELD_MOVE_THRESH) {
+        // High-rate (>20k/s) moving-register yield spin (e.g. MKW WorkerMgr atomic index polling): stay backed off while continuously spinning without slowing low-rate loops (ACNH SaveProc ~2.6k/s).
+        if (!me->ymove_skip) { backoff_sleep(me, (uint64_t)g_bo_cap); me->ymove_skip = 1; }
+        else me->ymove_skip--;
+    }
     me->poll_ret = now_ns();
     if (clock && sig == me->cw_sig) me->cw_last = me->poll_ret;
     if (me->handle == 0x1001) { g_main_yield_ns += me->poll_ret - y0; g_main_yield_n++; }

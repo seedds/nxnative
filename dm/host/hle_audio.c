@@ -396,7 +396,13 @@ static void route_listen(void) {
     if (st) LOG("[RED] audio: cannot listen for the default output device (status %d)", (int)st);
 }
 #endif
+static int real_audio(void);
 static int audio_output_channels(int *moved) {
+    if (!real_audio()) {
+        if (moved) *moved = 0;
+        atomic_store(&g_route, 2);
+        return 2;
+    }
     pthread_mutex_lock(&g_route_mu);
     int device_changed = 0;
 #if TARGET_OS_IPHONE

@@ -3283,6 +3283,12 @@ static const char *fps40_refused(void) {
     if (hz < 120 || hz % 120) return "the screen does not run at a multiple of 120 Hz";
     return NULL;
 }
+static int fps_strict(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_FPS_STRICT"); v = e && !strcmp(e, "1");
+        if (v) LOG("[nvn] DM_FPS_STRICT=1: frame step never rises above DM_FPS_TARGET (movies included)"); }
+    return v;
+}
 static int fps_step_cap(void) {
     if (!dm_fps_state) return fps_high() ? atomic_load(&g_high_cap) : 0;
     float t = nvn_fstep_target(dm_fps_state);
@@ -3294,6 +3300,10 @@ static int fps_step_cap(void) {
         const char *why = fps40_refused(); static _Atomic(const char *) why_was;
         if (why != atomic_exchange(&why_was, why) && why) LOG("[nvn] 40 fps: %s, so the frame step holds 30", why);
         if (why) c = 30;
+    }
+    if (fps_strict()) {
+        int ti = (int)(t + 0.5f);
+        if (ti > 0 && (c <= 0 || c > ti)) c = ti;
     }
     return c;
 }
@@ -3975,6 +3985,54 @@ static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range
 static _Atomic int g_nvp_count;   // mirror of g_nvp for lockless fast-path checks when no sparse virtual pools exist
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
+// Lock-free seqlock bounding box [g_vp_bbox_lo, g_vp_bbox_hi) and range list of active vpools (mutated under g_vp_mu).
+enum { VP_FAST = 32 };
+static _Atomic uint64_t g_vp_bbox_seq;
+static uint64_t g_vp_bbox_lo = UINT64_MAX, g_vp_bbox_hi = 0;
+static struct { uint64_t lo, hi; } g_vp_fast[VP_FAST];
+static int g_vp_fast_n;
+static void vp_bbox_update_locked(void) {
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < g_nvp; i++) {
+        uint64_t b = (uint64_t)(uintptr_t)g_vp[i]->base;
+        uint64_t e = b + g_vp[i]->len;
+        if (b < lo) lo = b;
+        if (e > hi) hi = e;
+    }
+    uint64_t seq = atomic_load_explicit(&g_vp_bbox_seq, memory_order_relaxed);
+    atomic_store_explicit(&g_vp_bbox_seq, seq + 1, memory_order_release);
+    g_vp_bbox_lo = lo; g_vp_bbox_hi = hi;
+    g_vp_fast_n = g_nvp;
+    if (g_nvp <= VP_FAST) {
+        for (int i = 0; i < g_nvp; i++) {
+            uint64_t b = (uint64_t)(uintptr_t)g_vp[i]->base;
+            g_vp_fast[i].lo = b;
+            g_vp_fast[i].hi = b + g_vp[i]->len;
+        }
+    }
+    atomic_store_explicit(&g_vp_bbox_seq, seq + 2, memory_order_release);
+}
+static inline int vp_fast_overlaps(uint64_t lo, uint64_t hi, int *overlaps) {
+    uint64_t s1 = atomic_load_explicit(&g_vp_bbox_seq, memory_order_acquire);
+    if (s1 & 1) return 0;
+    uint64_t vlo = g_vp_bbox_lo, vhi = g_vp_bbox_hi;
+    int n = g_vp_fast_n;
+    if (vlo >= vhi || hi <= vlo || lo >= vhi) {
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&g_vp_bbox_seq, memory_order_relaxed) != s1) return 0;
+        *overlaps = 0;
+        return 1;
+    }
+    if (n > VP_FAST) return 0;
+    int hit = 0;
+    for (int i = 0; i < n; i++) {
+        if (g_vp_fast[i].hi > lo && g_vp_fast[i].lo < hi) { hit = 1; break; }
+    }
+    atomic_thread_fence(memory_order_acquire);
+    if (atomic_load_explicit(&g_vp_bbox_seq, memory_order_relaxed) != s1) return 0;
+    *overlaps = hit;
+    return 1;
+}
 // Every mapping request's host range [lo, hi), by its generation: the replay turns the requests since its last look into notes for the textures they overlap (nvn_sparse_notes)
 enum { VNOTE_N = 8192 };
 static struct { uint64_t gen, lo, hi; } g_vnote[VNOTE_N];   // under g_vp_mu
@@ -4001,6 +4059,7 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     pthread_mutex_lock(&g_vp_mu);
     if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
     g_vp[g_nvp++] = v; o->vp = v;
+    vp_bbox_update_locked();
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     pthread_mutex_unlock(&g_vp_mu);
@@ -4016,6 +4075,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     munmap(v->base, v->len);
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
     for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { g_vp[i] = g_vp[--g_nvp]; break; }
+    vp_bbox_update_locked();
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     for (size_t k = 0; k < v->nsh; k++) { atomic_fetch_sub(&g_sh_bytes, v->sh[k].size); vshadow_free(&v->sh[k]); }
     free(v->pt); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;
@@ -5017,6 +5077,8 @@ NVN(nvnCommandBufferMultiDrawArraysIndirectCount, void, NVNcommandBuffer *c, NVN
 // Whether the host can read n bytes at a guest address: outside a sparse virtual pool always; inside one only where pages are mapped (nvn_mtl.m reads multi-draw counts there)
 int nvn_host_readable(uint64_t a, uint64_t n) {
     if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 1;
+    int hit = 1;
+    if (n <= UINT64_MAX - a && vp_fast_overlaps(a, a + n, &hit) && !hit) return 1;
     int ok = 1; pthread_mutex_lock(&g_vp_mu);
     for (int k = 0; k < g_nvp; k++) { struct vpool *v = g_vp[k]; if (a < (uint64_t)(uintptr_t)v->base || a >= (uint64_t)(uintptr_t)v->base + v->len) continue;
         uint64_t o = a - (uint64_t)(uintptr_t)v->base; ok = 0;
@@ -5028,6 +5090,8 @@ int nvn_host_readable(uint64_t a, uint64_t n) {
 // prove copy independence.
 int nvn_sparse_alias(uint64_t lo, uint64_t hi) {
     if (hi <= lo || !atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    int hit = 0;
+    if (vp_fast_overlaps(lo, hi, &hit)) return hit;
     int r = 0; pthread_mutex_lock(&g_vp_mu);
     for (int k = 0; k < g_nvp && !r; k++) { const struct vpool *v = g_vp[k];
         uint64_t base = (uint64_t)(uintptr_t)v->base;
@@ -5043,7 +5107,7 @@ static struct vpool *vpool_at(const void *pool, uint64_t a) {   // caller holds 
     return v && a >= (uint64_t)(uintptr_t)v->base && a < (uint64_t)(uintptr_t)v->base + v->size ? v : NULL;
 }
 int nvn_sparse_pool(const void *pool) { return pool && ((const pool_t *)pool)->vp; }   // no lock: set at Initialize, cleared at the first mapping (an aliased pool) or Finalize; called per texture lookup
-uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
+uint64_t nvn_sparse_gen(void) { return atomic_load_explicit(&g_vp_gen, memory_order_acquire); }
 // The host ranges of the mapping requests after generation *seen, up to the current one, which *seen moves on to: → their count, or -1 when there are more than max or the record
 // no longer holds them all (the caller then takes every sparse texture as changed). Under g_vp_mu, as a request's generation and range are written together
 int nvn_sparse_notes(uint64_t *seen, uint64_t (*out)[2], int max) {

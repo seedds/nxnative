@@ -46,6 +46,13 @@ static void screen_refresh(void);
 static void front_ios_audio_watch(void);
 static UILabel *front_ios_fps_label(void);
 
+// Enable Apple GPU lossless display framebuffer compression unless SDR present-time MetalFX writes directly into the drawable.
+static BOOL front_ios_layer_fb_only(int hdr_mode) {
+    if (hdr_mode) return YES;   // HDR route always renders through present_encode_m4's render pass
+    const char *pu = getenv("DM_PRESENT_UPSCALE");
+    return !pu || !*pu || !strcmp(pu, "0") || !strcmp(pu, "off");
+}
+
 @interface DmGameView : UIView
 @property (nonatomic) CGFloat maxPixelWidth;   // 0: the screen's own pixels; a TV caps the drawable at 1920 across (tv_attach)
 @end
@@ -59,7 +66,7 @@ static UILabel *front_ios_fps_label(void);
         CAMetalLayer *l = (CAMetalLayer *)self.layer;
         l.device = MTLCreateSystemDefaultDevice();
         front_hdr_layer_apply(l, 0);   // the game's sRGB bytes, labelled as such (HDR output, below)
-        l.contentsScale = MAX(self.traitCollection.displayScale, 1); l.framebufferOnly = NO; l.opaque = YES;
+        l.contentsScale = MAX(self.traitCollection.displayScale, 1); l.framebufferOnly = front_ios_layer_fb_only(0); l.opaque = YES;
         self.backgroundColor = UIColor.blackColor;
     }
     return self;
@@ -504,6 +511,7 @@ void front_layer_hdr(int mode) {
         if (m == g_hdr_mode || !g_layer) return;
         g_hdr_mode = m;
         front_hdr_layer_apply(g_layer, m);
+        g_layer.framebufferOnly = front_ios_layer_fb_only(m);
         char b[96];
         LOG("front end: %s, in %s", m ? "HDR layer (RGBA16Float, extended linear)" : "SDR layer (BGRA8Unorm)", front_hdr_space_name(g_layer.colorspace, b, sizeof b));
         hdr_screen();

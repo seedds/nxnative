@@ -245,5 +245,70 @@ int main(void) { @autoreleasepool {
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bindless pool patch submission completed"); mtl_drain();
         serial_del(p1.serial); serial_del(p2.serial); serial_del(pc.serial);
     }
+    // Cross-pass reuse, submission-epoch ab_tmpl cloning, disjoint/used texture slot patching, lookahead cache preservation, and DRV0 base_instance patching
+    {
+        id<MTLLibrary> lib5 = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct ArgsT { texture2d<float> t0 [[id(0)]]; sampler s0 [[id(1)]]; constant uint *c [[id(2)]]; const device uint *drv0 [[id(3)]]; };\n"
+            "kernel void vt(constant ArgsT &a [[buffer(0)]]) { (void)a.t0.get_width(); }\n" options:nil error:&error];
+        CHECK(lib5 != nil, "synthetic tex/samp/drv0 shader compiles");
+        NvShader *vt = [NvShader new]; vt->stage = 2; vt->fn = [lib5 newFunctionWithName:@"vt"];
+        vt->rf.nb = 4; vt->rf.drv_read[0] = 1;
+        snprintf(vt->key, sizeof vt->key, "72000000000000fe_t");
+        vt->ae = [vt->fn newArgumentEncoderWithBufferIndex:0]; vt->arg_len = vt->ae.encodedLength;
+        vt->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .aid = 0};
+        vt->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SAMP, .reg = 0, .ptex = 1, .aid = 1};
+        vt->rf.b[2] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 2};
+        vt->rf.b[3] = (nvn_rbind){.kind = NVN_RB_DRV0, .aid = 3};
+
+        mtl_sub_begin(); state_reset();
+        id<MTL4ComputeCommandEncoder> en5 = enc_c_begin();
+        bind_ubo(u1);
+        g_draw_binst = 7;
+        uint64_t et0 = enc_n(), rt0 = reuse_n(), pt0 = patch_n();
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, vt, 2, 0), "vt initial encode");
+        CHECK(enc_n() == et0 + 1 && vt->ab_tmpl_valid == 1, "vt builds ab_tmpl and ab_drv0_tmpl");
+
+        // (a) Cross-pass reuse without hard invalidation
+        g_pass.serial++;
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, vt, 2, 0), "vt across pass");
+        CHECK(enc_n() == et0 + 1 && reuse_n() == rt0 + 1, "cross-pass reuses block without re-encoding");
+
+        // (b) Disjoint vs used texture slot update (stage 2 slot 1 unused, slot 0 used)
+        p_bind_tex1 tx1 = {.stage = 2, .slot = 1, .h = 0x100000u};
+        state_op(OP_BIND_TEX1, &tx1);
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, vt, 2, 0), "vt after disjoint OP_BIND_TEX1");
+        CHECK(enc_n() == et0 + 1 && reuse_n() == rt0 + 2 && patch_n() == pt0, "disjoint texture slot change reuses block");
+
+        p_bind_tex1 tx0 = {.stage = 2, .slot = 0, .h = 0x200000u};
+        state_op(OP_BIND_TEX1, &tx0);
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, vt, 2, 0), "vt after used OP_BIND_TEX1");
+        CHECK(enc_n() == et0 + 1 && patch_n() == pt0 + 1, "used texture slot change patches without full encode");
+
+        // (c) Lookahead state save/restore preserves reuse
+        typeof(S) Ssave = S;
+        args_la_save la = args_lookahead_save();
+        p_bind_tex1 tx0_la = {.stage = 2, .slot = 0, .h = 0x300000u};
+        state_op(OP_BIND_TEX1, &tx0_la);
+        S = Ssave;
+        state_restore_lookahead(&la, 0);
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, vt, 2, 0), "vt after lookahead restore");
+        CHECK(enc_n() == et0 + 1 && reuse_n() == rt0 + 3, "lookahead state restore preserves block reuse");
+
+        // (d) DRV0 base_instance change patches via ab_drv0_tmpl instead of full encode
+        g_draw_binst = 42;
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, vt, 2, 0), "vt after binst change");
+        CHECK(enc_n() == et0 + 1 && patch_n() == pt0 + 2, "base_instance change patches DRV0 without full encode");
+
+        // (e) Submission boundary rollover clones ab_tmpl cleanly (zero enc_n)
+        enc_c_end(en5);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "epoch rollover pre-sub completed"); mtl_drain();
+        mtl_sub_begin();
+        id<MTL4ComputeCommandEncoder> en6 = enc_c_begin();
+        CHECK(encode_args((id<MTLCommandEncoder>)en6, vt, 2, 0), "vt after mtl_sub_commit epoch rollover");
+        CHECK(enc_n() == et0 + 1, "submission rollover clones ab_tmpl with zero full encodes");
+        enc_c_end(en6);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "epoch rollover post-sub completed"); mtl_drain();
+        g_draw_binst = 0;
+    }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

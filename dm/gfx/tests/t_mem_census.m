@@ -183,6 +183,13 @@ int main(void) { @autoreleasepool {
            &he_rh_n, &he_rh_b, &he_sp_n, &he_sp_b, &he_up_b);
     CHECK(nlines >= 7 && he_sp_n == 0 && he_up_b == 0.0, "trimmed spares and upload staging slots drop to 0 in host extras");
 
+    // Routine warn pressure (lv == 1) trims without running synchronous res_top / mem_census on the submit thread
+    mtl_sub_commit(); mtl_drain();
+    atomic_store(&g_mp_want, 1);
+    int warn_lines = census_capture("[mem] memory pressure", ^{ mtl_sub_begin(); });
+    CHECK(warn_lines == 0 && !g_restop_line[0] && !g_census_dh[0], "routine warn trim skips synchronous res_top and mem_census");
+    settle();
+
     // Clean up all textures and pools; verify census drops back to 0
     mtl_tex_release(&na_pkg); mtl_tex_release(&na_fill); mtl_tex_release(&cv_pkg1);
     mtl_tex_release(&cv_pkg2); mtl_tex_release(&na_d24); mtl_tex_release(&cv_lin);

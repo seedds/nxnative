@@ -32,3 +32,8 @@ sys_resource	0x0
 # ---- Shader split ----
 shader_groups	/NVNKits/=nvnkits /NVN/=nvn
 shader_note	Unravel TWO shaders
+
+# ---- Frame rate ----
+present_interval	display
+fps_target	60
+fps_max	120

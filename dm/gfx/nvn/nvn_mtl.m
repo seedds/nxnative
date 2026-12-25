@@ -4571,7 +4571,7 @@ static id<MTLBuffer> g_ubs_buf; static size_t g_ubs_off, g_ubs_size;
 static size_t arena_alloc(size_t n, __strong id<MTLBuffer> *buf); static inline void args_dirty_all(void); static int ubd_dirty(uint64_t lo, uint64_t hi);
 typedef struct { uint64_t lo, hi, gpu; size_t off; __unsafe_unretained id<MTLBuffer> buf; } ubd_ent;   // data at buf + off (the ubs ring; a ring block replaced meanwhile lives until this submission completes)
 enum { UBD_MAX = 512 };
-static ubd_ent g_ubd[UBD_MAX]; static int g_nubd;
+static ubd_ent g_ubd[UBD_MAX]; static int g_nubd, g_ubd_has_copy;   // g_ubd_has_copy: at least one entry came from sub_copy_defer_ub (landed before sub_cut commits g_cb so it stays in the g_cbgen b2b_note recorded)
 static uint64_t g_ubd_deferred, g_ubd_conflicts;   // updates deferred, passes ended before a draw that needed more (the residency set line)
 static int ubd_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UB_DEFER"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_UB_DEFER=0: uniform updates inside a pass end the pass as before"); } return v; }
 void mtl_ubd_stats(uint64_t *deferred, uint64_t *conflicts) { *deferred = g_ubd_deferred; *conflicts = g_ubd_conflicts; }
@@ -4709,7 +4709,7 @@ static uint64_t ubd_shadow_(uint64_t lo, uint64_t hi) {
 }
 // Encode the deferred copies in order (rp_end, once the pass has ended)
 static void ubd_flush(void) {
-    ubd_pf_reset(); int n = g_nubd; g_nubd = 0; g_ubd_ver++; g_ubo_rc_gen++; g_hu_gen++;
+    ubd_pf_reset(); int n = g_nubd; g_nubd = g_ubd_has_copy = 0; g_ubd_ver++; g_ubo_rc_gen++; g_hu_gen++;
     for (int i = 0; i < n; i++) { const ubd_ent *e = &g_ubd[i]; void *db; uint64_t dof;
         if (!mtl_addr(e->lo, e->hi - e->lo, &db, &dof)) continue;
         enc_b_copy_buffer(blit_buf(0, 0, e->lo, e->hi), e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); g_gp_ubd++; }
@@ -6946,6 +6946,7 @@ static void b2b_flush(void);
 static void cb_seal(void) {
     if (g_tf_enc) tf_pass_end();
     if (g_nrtmd) rt_mirror_drain();
+    if (g_ubd_has_copy) ubd_land();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     if (g_b2b_n) b2b_flush();
     up_flush();
@@ -39434,6 +39435,7 @@ static void sub_cut_(int force) {
         g_cut_draw0 = g_stat_draw; return; }
     if (g_tf_enc) tf_pass_end();
     if (g_nrtmd) rt_mirror_drain();
+    if (g_ubd_has_copy) ubd_land();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     if (ts_on()) ts_boundary();
     if (g_cut_copy) g_copy_cuts++;
@@ -39730,6 +39732,7 @@ static int sub_copy_defer_ub(uint64_t src, uint64_t dst, uint64_t n) {
     }
     g_mdx_epoch++;
     mtl_sub_update((const uint8_t *)sbuf.contents + so, dst, n);
+    g_ubd_has_copy = 1;
     nvn_buffer_write_ranges(dst, n, buffer_copy_note);
     return 1;
 }

@@ -1,4 +1,4 @@
-// Successive indexed draws upload different vertices and indices to the same guest buffers.
+// Successive indexed draws upload different vertices and indices to the same guest buffers. Small copies inside a pass reach the uniform buffers and the textures over them.
 #include "../nvn/nvn_mtl.m"
 
 void *front_metal_layer(void) { return NULL; }
@@ -7,7 +7,7 @@ module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 
-static uint8_t commands[1024] __attribute__((aligned(8)));
+static uint8_t commands[8192] __attribute__((aligned(8)));
 static size_t used;
 static void record(uint32_t op, const void *data, size_t n) {
     op_hdr header = {op, (uint32_t)((8 + n + 7) & ~(size_t)7)};
@@ -18,6 +18,113 @@ static void record(uint32_t op, const void *data, size_t n) {
 }
 static void copy(uint64_t src, uint64_t dst, uint64_t n) {
     record(OP_COPY_B2B, (uint64_t[]){src, dst, n}, 24);
+}
+
+static tex_t texture(pool_t *pool, int off, int id, uint32_t texel) {   // 32x32 RGBA8, 4 KB of one color
+    tex_t t = {.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = 730 + (uint64_t)id};
+    t.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=32, .height=32, .depth=1, .levels=1, .samples=1};
+    nvn_tex_layout(&t.d, &t.L); assert(t.L.size == 4096);
+    t.pool = pool; t.off = off; t.mem = pool->mem + off;
+    memset_pattern4(t.mem, &texel, 4096);
+    mtl_reg_tex(id, &t, NULL);
+    return t;
+}
+static void targets(const tex_t *t) { p_set_rt rt = {.n = 1, .color = {t}}; record(OP_SET_RT, &rt, sizeof rt); }
+static void sample(const prog_t *prog, int id, int x) {   // draws texture id over two columns of the target
+    record(OP_BIND_PROGRAM, &(p_bind_program){.prog=prog, .stages=3}, sizeof(p_bind_program));
+    record(OP_BIND_TEX1, &(p_bind_tex1){.stage=1, .slot=2, .h=(uint64_t)id}, sizeof(p_bind_tex1));
+    record(OP_SCISSOR, &(p_scissor){x,0,2,2}, sizeof(p_scissor));
+    record(OP_DRAW, &(p_draw){.prim=4, .count=3}, sizeof(p_draw));
+}
+static void finish(void) {
+    record(OP_END, NULL, 0); mtl_exec(commands); used = 0;
+    assert(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
+}
+// A small copy inside a pass waits in the update ring until a segment cut (sub_cut) commits its command buffer,
+// so any texture upload over its destination (same pass, later pass, or behind a cut) sees the new bytes.
+// Unrelated texture uploads do not split the pass or land the ring, and ordinary inline uniform updates stay deferred across cuts.
+static void copies_over_textures(const tex_t *target, id<MTLTexture> out, NvShader *vs) {
+    enum { OLD = 0xff0000ffu, NEW = 0xff00ff00u, SIZE = 1 << 20 };
+    uint8_t *mem = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    assert(mem != MAP_FAILED); mtl_pool_add(mem, SIZE); nvn_dirty_add_range(mem, SIZE);
+    static pool_t pool; pool = (pool_t){.magic = MAGIC('P','O','O','L'), .mem = mem, .size = SIZE, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct A { texture2d<float> t [[id(0)]]; };\n"
+         "fragment float4 f(constant A &a [[buffer(0)]]) { return a.t.read(uint2(0)); }" options:nil error:nil];
+    assert(lib);
+    NvShader *fs = [NvShader new]; NvProg *pr = [NvProg new];
+    fs->fn = [lib newFunctionWithName:@"f"]; fs->stage = 1; fs->rf.color_known = fs->rf.color_mask = 1;
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 2, .dtt = MTLTextureType2D};
+    fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;
+    pr->sh[0] = vs; pr->sh[1] = fs;
+    prog_t prog = {.magic = MAGIC('P','R','O','G'), .serial = 724}; serial_put(prog.serial, pr);
+    tex_t other = *target; other.serial = 725; other.off = 1 << 30;
+    id<MTLTexture> made = [g_dev newTextureWithDescriptor:tex_desc(&other, 0)]; assert(made);
+    res_add(made); mtl_tex_init(&other); serial_put(other.serial, made);
+    uint64_t src = (uintptr_t)mem + 0xf0000, ubo = src + 8192; uint32_t color = NEW, px[8];
+    memset_pattern4((void *)src, &color, 4096);
+    tex_t t[7]; for (int i = 0; i < 7; i++) t[i] = texture(&pool, i << 16, 10 + i, OLD);
+
+    enum { SAME_PASS, LATER_PASS, BEHIND_CUT, LANDED_BEHIND_CUT, CASES };
+    static const char *const names[] = {"the same pass", "a later pass", "a later pass behind a cut", "a later pass, landed behind a cut"};
+    int bad = 0; used = 0;
+    for (int k = 0; k < CASES; k++) {
+        uint64_t passes = g_stat_pass, landed = g_gp_ubd, cuts = g_b2b_cuts;
+        mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+        targets(target); sample(&prog, 10 + k, 0);
+        if (k >= BEHIND_CUT) {   // a buffer-to-texture copy cuts at the next target change
+            p_copy_b2t b2t = {.src = src, .tex = &other, .r = {0,0,0,4,2,1}}; record(OP_COPY_B2T, &b2t, sizeof b2t);
+            sample(&prog, 10 + k, 0);
+        }
+        copy(src, (uintptr_t)t[k].mem, 4096);
+        if (k != SAME_PASS) { targets(&other); sample(&prog, 15, 0); targets(target); }
+        if (k == LANDED_BEHIND_CUT) copy(src, ubo, 256);   // made outside a pass
+        sample(&prog, 10 + k, 2);
+        finish();
+        [out getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
+        uint32_t before = px[0], after = px[2];
+        passes = g_stat_pass - passes; landed = g_gp_ubd - landed; cuts = g_b2b_cuts - cuts;
+        mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+        targets(target); sample(&prog, 10 + k, 0); finish();
+        [out getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
+        printf("t_draw_upload texture, copy read in %s: %08x then %08x, next submission %08x, passes=%llu landed=%llu b2b_cuts=%llu\n",
+               names[k], before, after, px[0], (unsigned long long)passes, (unsigned long long)landed, (unsigned long long)cuts);
+        bad += before != OLD || after != NEW || px[0] != NEW || landed != 1 || (k >= BEHIND_CUT && cuts != 0);
+    }
+    assert(!bad);
+
+    // A copy to other memory waits through the first upload of an unrelated texture (no pass ends),
+    // and lands with the segment when a later cut commits it.
+    mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+    copy(src, (uintptr_t)t[6].mem, 4096);
+    targets(target); sample(&prog, 15, 0);
+    copy(src, ubo, 256);
+    uint64_t passes = g_stat_pass, cuts = g_b2b_cuts, landed = g_gp_ubd;
+    sample(&prog, 14, 0);
+    record(OP_END, NULL, 0); mtl_exec(commands); used = 0;
+    assert(g_stat_pass - passes == 1 && g_b2b_cuts == cuts && g_nubd == 1 && g_ubd_has_copy == 1 && g_gp_ubd == landed);
+    sample(&prog, 16, 2);
+    record(OP_END, NULL, 0); mtl_exec(commands); used = 0;
+    assert(g_stat_pass - passes == 2 && g_b2b_cuts == cuts + 1 && g_nubd == 0 && g_ubd_has_copy == 0 && g_gp_ubd == landed + 1);
+    finish();
+    [out getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
+    assert(px[0] == OLD && px[2] == NEW && g_gp_ubd == landed + 1 && !memcmp((void *)ubo, (void *)src, 256));
+
+    // Ordinary inline uniform updates (OP_UPDATE_UB, not sub_copy_defer_ub) stay deferred across sub_cut when lazy.
+    mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+    targets(target); sample(&prog, 15, 0);
+    p_copy_b2t b2t = {.src = src, .tex = &other, .r = {0,0,0,4,2,1}}; record(OP_COPY_B2T, &b2t, sizeof b2t);
+    sample(&prog, 15, 0);
+    struct { uint64_t dst, n; uint32_t v; } upd = {ubo, 4, 0x12345678u};
+    record(OP_UPDATE_UB, &upd, 2 * sizeof(uint64_t) + 4);
+    landed = g_gp_ubd;
+    targets(&other); sample(&prog, 15, 0);
+    record(OP_END, NULL, 0); mtl_exec(commands); used = 0;
+    if (ubd_lazy()) assert(g_nubd == 1 && g_ubd_has_copy == 0 && g_gp_ubd == landed);
+    else assert(g_nubd == 0 && g_ubd_has_copy == 0 && g_gp_ubd == landed + 1);
+    finish();
+    assert(*(uint32_t *)ubo == 0x12345678u && g_gp_ubd == landed + 1);
 }
 
 int main(void) { @autoreleasepool {
@@ -158,5 +265,6 @@ int main(void) { @autoreleasepool {
     assert(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
     [tex getBytes:pixels bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
     assert(g_stat_pass - before == 2 && pixels[0] == 64 && pixels[1] == 128 && pixels[2] == 191);
+    copies_over_textures(&target, tex, uvs);
     return 0;
 } }

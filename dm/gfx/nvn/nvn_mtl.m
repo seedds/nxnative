@@ -36255,6 +36255,12 @@ static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0,
         if (!(part = malloc(t->L.size ? t->L.size : 1))) MDIE("sparse texture copy of %llu bytes failed", (unsigned long long)t->L.size);
         nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); mem = part;
     }
+    // Only the region: SnowRunner's Switch 2 Edition reads back small parts of a texture over and over while it loads, and decoding the whole level for each read held one frame
+    // for 33 s. The whole level as before when the region does not fit it
+    int part_ok = 1;
+    if (is3d) part_ok = !nvn_deswizzle_region(&t->d, level, 0, mem, (uint32_t)x0, (uint32_t)y0, r->zoffset, (uint32_t)wb, (uint32_t)hb, (uint32_t)nz, dst, row, img);
+    else for (int z = 0; z < nz && part_ok; z++) part_ok = !nvn_deswizzle_region(&t->d, level, layer0 + r->zoffset + z, mem, (uint32_t)x0, (uint32_t)y0, 0, (uint32_t)wb, (uint32_t)hb, 1, dst + z * img, row, 0);
+    if (part_ok) { free(part); return; }
     uint32_t lw = MAX(t->d.width >> level, 1u), lh = MAX(t->d.height >> level, 1u), lz = is3d ? MAX(t->d.depth >> level, 1u) : 1;
     size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
     uint8_t *lin = malloc(lp * lr * lz);

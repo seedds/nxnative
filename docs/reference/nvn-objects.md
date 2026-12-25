@@ -1161,6 +1161,14 @@ Games read this count as a position in their own command memory and size their h
 - **Check:** `t_readback` reads a sparse texture over mapped and over unmapped pages, first on another thread and then on the submit thread. Before the fix, a profile without `tex_dirty_upload` aborted in `up_begin`, and TOTK's profile crashed with SIGBUS on the unmapped texture.
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) on an iPad Pro (M5), GitHub issue #471: an abort a few seconds after the app came back from the background (switching between Stage Manager and full screen triggers it), on thread `bake::ModuleMgr`. The reporter traced it to `mtl_read_texels`.
 
+### `ReadTexels` of a small region decoded the whole level
+
+- **Symptom:** the game stops on a loading or warning screen for tens of seconds while it keeps presenting, with no red line; one `[longframe]` line reports a frame of 30 s or more. A thread dump or `sample` of the host shows the main guest thread in `read_texels_storage` → `move` (`nvn_deswizzle.c`).
+- **Cause:** `read_texels_storage` decoded the whole level and layer out of the block-linear storage for every `nvnTextureReadTexels`, then copied the requested rectangle from it. A game that reads back small parts of a large texture many times paid for the whole level on each call.
+- **Fix:** `nvn_deswizzle_region` decodes only the rectangle: per block row and slice, the 16-byte GOB pieces it covers, the first and last cut to the rectangle, in either GOB order. `read_texels_storage` uses it and keeps the whole-level decode for a region outside the level.
+- **Check:** `t_sparse_layout` compares region reads against the same rectangle of a whole-level decode (R8 2017×2017 with one texel and an unaligned cut, an RGBA8 level 1, a BC1 array layer, 3D slices, a sparse BC6H level with padded rows; both GOB orders), checks that bytes past the rectangle stay untouched, and that rectangles past the level are refused.
+- **Found on:** SnowRunner Nintendo Switch 2 Edition (`0400B3E026C64000`) 1.45.1, at the photosensitivity warning: one frame of 33.05 s before the title on an M4 Pro. With the fix the longest start-up frame was 1.74 s (pipeline creation on the first level load).
+
 ### `ReadTexels` while another thread reclassifies the texture
 
 - **Symptom:** the same abort as [above](#readtexels-on-a-texture-of-a-sparse-pool), `[RED] upload batches belong to the submit thread only: up_begin called on thread '…'` with `pkg_upload` ← `tex_mtl_` ← `mtl_read_texels`, on a texture of an ordinary pool; at random, from minutes to hours into a session (after a shrine, loading a save, entering a sky island), more often with less memory.

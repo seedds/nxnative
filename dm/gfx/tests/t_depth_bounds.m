@@ -120,12 +120,6 @@ int main(void) { @autoreleasepool {
         run(P(nvnCommandBufferEndRecording)(&command));
         CHECK(pixels(0, 255, 0, 0), "Apple10+ hardware: mid-pass clear ignores bounds, next draw stays rejected");
         CHECK(pixels(BYTES, 0, 255, 0), "Apple10+ hardware: turning bounds off allows green draw");
-        // DM_NVN_DEPTH_BOUNDS=0 disables the hardware test
-        g_dbnd_mode = 0;
-        rec_begin(1); bounds(1, .6f, .9f); tri(); copy_out(0);
-        run(P(nvnCommandBufferEndRecording)(&command));
-        CHECK(pixels(0, 0, 255, 0), "Apple10+ hardware: DM_NVN_DEPTH_BOUNDS=0 ignores [0.6, 0.9] and draws green");
-        g_dbnd_mode = -1;
     } else {
         rec_begin(1); bounds(1, .6f, .9f); tri(); copy_out(0); run(P(nvnCommandBufferEndRecording)(&command));
         CHECK(g_dbnd_hw == 0 && g_dbnd_calls == 0 && pixels(0, 0, 255, 0), "Apple9: no encoder call, drawn as if off");

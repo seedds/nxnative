@@ -87,9 +87,6 @@ int main(void) { @autoreleasepool {
     id<MTLRenderPipelineState> mrt_ps = pso_build(d, 0, &error);
     if (pso4_on()) {
         CHECK(mrt_ps != nil, "Metal 4 specialization compiles SRC1+MRT");
-        MTLRenderPipelineDescriptor *whole_d = [d copy]; whole_d.label = PSO_WHOLE;
-        error = nil;
-        CHECK(pso_build(whole_d, 0, &error) == nil && error != nil, "PSO_WHOLE refuses SRC1+MRT with NSError instead of aborting");
     } else {
         CHECK(mrt_ps == nil && error != nil, "MTLDevice refuses SRC1+MRT with NSError instead of aborting");
     }

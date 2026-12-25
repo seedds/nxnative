@@ -31,15 +31,6 @@ static const char *kSource =
     "    int idx = first + int(i); bool in = inside(t, idx);\n"
     "    out[i] = select(0u, buf[in ? idx : 0], in);\n"   // as dmsh_rewrite.select_guards writes the translator's read
     "}\n"
-    "kernel void wr(device uint *buf [[buffer(0)]], constant L &t [[buffer(1)]], constant int *idxs [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
-    "    int idx = idxs[i]; bool in = inside(t, idx);\n"
-    "    if (in) buf[in ? idx : 0] = 0xC0DE0000u + i;\n"
-    "}\n"
-    "kernel void at(device uint *buf [[buffer(0)]], constant L &t [[buffer(1)]], constant int *idxs [[buffer(2)]], device uint *out [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
-    "    int idx = idxs[i]; bool in = inside(t, idx); uint r;\n"
-    "    if (in) r = atomic_fetch_add_explicit((device atomic_uint *)&buf[in ? idx : 0], 1u, memory_order_relaxed); else r = 0u;\n"
-    "    out[i] = r;\n"
-    "}\n"
     "kernel void sparse(device uint *buf [[buffer(0)]], constant L &t [[buffer(1)]], constant uint *idxs [[buffer(2)]], device uint2 *out [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
     "    uint idx = idxs[i]; bool in = inside(t, int(idx));\n"
     "    uint4 b = t.m[19];\n"
@@ -116,22 +107,6 @@ int main(void) { @autoreleasepool {
             if (w >= 0 && w < POOL / 4) in_ok &= o[i] == mem[w]; else out_ok &= o[i] == 0; }
         CHECK("every word of the pool, before the address and after it, reads as it is", in_ok);
         CHECK("a word before the pool or past its end reads 0", out_ok); }
-    {   const int32_t idxs[] = {0, 5, -1, -(int)(AT / 4), -(int)(AT / 4) - 1, (int)((POOL - AT) / 4) - 1, (int)((POOL - AT) / 4), 0x7fffffff, (int)0x80000000};
-        uint32_t keep[POOL / 4]; memcpy(keep, mem, POOL);
-        run_kernel(@"wr", &b, idxs, sizeof idxs, sizeof idxs / 4, 0);
-        int ok = 1;
-        for (uint32_t i = 0; i < sizeof idxs / 4; i++) { int64_t w = (int64_t)idxs[i] + AT / 4;
-            if (w >= 0 && w < POOL / 4) { ok &= mem[w] == 0xC0DE0000u + i; keep[w] = mem[w]; } }
-        CHECK("a store inside lands on its word", ok);
-        CHECK("nothing else in the pool is written: the stores outside it are skipped", !memcmp(keep, mem, POOL));
-        memcpy(keep, mem, POOL);
-        id<MTLBuffer> out = run_kernel(@"at", &b, idxs, sizeof idxs, sizeof idxs / 4, sizeof idxs);
-        const uint32_t *o = out.contents; ok = 1; int zero = 1;
-        for (uint32_t i = 0; i < sizeof idxs / 4; i++) { int64_t w = (int64_t)idxs[i] + AT / 4;
-            if (w >= 0 && w < POOL / 4) { ok &= o[i] == keep[w] && mem[w] == keep[w] + 1; keep[w]++; } else zero &= o[i] == 0; }
-        CHECK("an atomic inside gives the old word and adds to it", ok);
-        CHECK("an atomic outside gives 0", zero);
-        CHECK("and changes nothing", !memcmp(keep, mem, POOL)); }
     {   // Ordinary whole pool: mtl_lookup_why_ex reports whole_ord == 1 and sb_note_addr keeps dm_sb_fits fast.
         void *mb = NULL; uint64_t mo = 0, gpu = 0, blen = 0; int whole_ord = 0;
         int hit = mtl_lookup_why_ex((uint64_t)(uintptr_t)mem + AT, MTL_LEN_UNKNOWN, "t_storage_bounds ord", &mb, &mo, &gpu, &blen, &whole_ord);

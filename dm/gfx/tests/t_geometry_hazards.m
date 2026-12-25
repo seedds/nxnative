@@ -85,27 +85,6 @@ static void drain_contract(void) {
     EXPECT("a new submission has no drain",0,drw_valid());
     pend_reset();
 }
-static int access_benchmark(void) {
-    // the shape of Donkey Kong Bananza's runs: shared reads, one private write each, no conflict
-    static geo_access jobs[GEO_RUN];for(int i=0;i<GEO_RUN;i++) {
-        for(int j=0;j<32;j++)geo_access_add(&jobs[i],0x1000+j*64,32,0);
-        geo_access_add(&jobs[i],0x100000+i*4096,32,1);
-    }
-    volatile unsigned sink=0;
-    for(int trial=0;trial<12;trial++) {
-        double times[2];for(int turn=0;turn<2;turn++) {
-            int mode=(trial&1)?1-turn:turn;
-            uint64_t t=bp_now();unsigned sum=0;
-            for(int k=0;k<200;k++) {   // one whole run, each job checked against the jobs before it
-                if(mode){run_u.w.n=run_u.r.n=run_u.unknown=0;geo_run_note(&run_u,&jobs[0]);for(int i=1;i<GEO_RUN;i++){sum+=geo_run_conflict(&run_u,&jobs[i]);geo_run_note(&run_u,&jobs[i]);}}
-                else for(int i=1;i<GEO_RUN;i++)sum+=run_reference(jobs,i,&jobs[i]);
-            }
-            times[mode]=(bp_now()-t)/1e6;sink+=sum;
-        }
-        printf("ACCESS_BENCH %d reference_ms %.6f candidate_ms %.6f\n",trial,times[0],times[1]);
-    }
-    return sink!=0;
-}
 // A stream bound with size 0 reads no guest memory, wherever it points: it is in no list of what a draw reads
 static void empty_stream_contract(void) {
     NvProg *pr=[NvProg new];state_reset();
@@ -336,8 +315,7 @@ static void geo_big_fits_contract(void) {
     geo_big_trim(0, NULL);
     res_commit();
 }
-int main(int argc,char **argv){@autoreleasepool{
-    if(argc>1&&!strcmp(argv[1],"--access-bench"))return access_benchmark();
+int main(void){@autoreleasepool{
     access_contract();drain_contract();mtl_init();empty_stream_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
     for(int m=GGPU_IND_ARRAYS;m<=GGPU_OFF;m++)gpu_setup_case(m);
     geo_big_fits_contract();

@@ -3,7 +3,7 @@
 // shadow-input variants (dmsh_pull.py, dmsh_vin.py) and the unit; each is compiled offline with the chain's Mac flags (dmsh_chain.MAC_METAL), and the unit's library is cut
 // (dmsh_side.cut). 2,000 random triangles (half positions, snorm normals, 8-bit integers) then go through every entry point:
 //   · the unit's own entry point, its pulling and its shadow-input version, in both depth conventions: one draws depth, another draws with depth test EQUAL, every ordered pair,
-//     and every covered pixel must pass (the hybrid swaps a pair's pipelines between passes, t_pull_inv.m; the body is inlined in all of them);
+//     and every covered pixel must pass (the hybrid swaps a pair's pipelines between passes; the body is inlined in all of them);
 //   · each of the six against the entry point it replaces: the same depth, both ways round, and the same colour image bit for bit;
 //   · the wide-line entries main0_wl / main0_z_wl, which run the body's out-of-line copy: the same depth and colour as the pulling library's own;
 //   · the capture entry main0_gs, which calls the out-of-line copy and writes its capture epilogue once: every word of every record written, and each the plain source's to

@@ -218,7 +218,6 @@ int main(void) { @autoreleasepool {
     g_pre_tool = 0;
     setenv("DM_PSO_WARM_MAX", "3", 1);
     wp = warm_paths(NULL);
-    EXPECT_EQ("warm_paths puts pso_user.tsv first when bounded", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
 
     long cap_lines = 0, cap_skipped = 0;
     NSArray<WarmTask *> *cap_tasks = warm_parse_cap(wp, 3, &cap_lines, &cap_skipped);

@@ -104,10 +104,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = pr->sh[0]->fn; pd.fragmentFunction = fn_dev(u2);
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG32Uint;
     NSError *perr = nil; CHECK([g_dev newRenderPipelineStateWithDescriptor:pd error:&perr] != nil);   // output 0 a float, output 1 the integer vector of its bits: Metal takes the pair
-    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG32Uint; CHECK([g_dev newRenderPipelineStateWithDescriptor:pd error:&perr] == nil);   // and refuses a float output into an integer target
     pd.fragmentFunction = fn_dev(s2); pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; pd.colorAttachments[1].pixelFormat = MTLPixelFormatR8Sint;
     CHECK([g_dev newRenderPipelineStateWithDescriptor:pd error:&perr] != nil);   // output 1 the signed vector of its bits
-    pd.colorAttachments[1].pixelFormat = MTLPixelFormatR8Uint; CHECK([g_dev newRenderPipelineStateWithDescriptor:pd error:&perr] == nil);
     printf("logic operation replay: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

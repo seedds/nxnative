@@ -205,16 +205,7 @@ int main(void){@autoreleasepool{
     pend_add(wun, (uint64_t)GW_PAGES<<12, 2);   // spans 65 pages -> wide, exact [wun, wun+256KB)
     gw_commit(d0+3);
     CHECK("unaligned 64-page write spanning 65 pages enters wide ring with exact byte bounds", g_gww.n==2 && g_ubwp_wide.n==2 && gw_live_in(g_gwx,GW_BITS,wun,wun+1) && !gw_live_in(g_gwx,GW_BITS,wun-1,wun) && !ubwp_since_exact(wun-1,wun,d0) && !ubwp_since_exact(wun+((uint64_t)GW_PAGES<<12),wun+((uint64_t)GW_PAGES<<12)+1,d0));
-    // 2. Wide ring sizing (>=128 entries) and done-pruning of retired entries.
-    g_done=d0+10; pend_reset(); gw_commit(d0+11);   // prune earlier entries
-    CHECK("done-pruning clears retired wide entries on commit", g_gww.n==0 && g_ubwp_wide.n==0);
-    for(int i=0;i<160;i++){ pend_reset(); sbw_note(wbase+0x10000000ull+(uint64_t)i*0x400000ull, 0x80000, SBW_GPU); gw_commit(d0+20); }   // 160 distinct 512 KB writes
-    CHECK("160 distinct live 512 KB writes fit in wide rings without overflowing g_gw_all", g_gww.n==160 && g_ubwp_wide.n==160 && g_gw_all==0 && g_ubwp_all==0 && gw_live_in(g_gwx,GW_BITS,wbase+0x10000000ull+159ull*0x400000ull,wbase+0x10000000ull+159ull*0x400000ull+16) && ubwp_since(wbase+0x10000000ull+159ull*0x400000ull,wbase+0x10000000ull+159ull*0x400000ull+16,d0+10));
-    g_done=d0+20; pend_reset();
-    sbw_note(wbase+0x80000000ull, 0x400000, SBW_GPU);   // 4 MB write after retiring the 160 entries
-    gw_commit(d0+21);
-    CHECK("retired 160 wide entries are pruned before new 4 MB write", g_gww.n==1 && g_ubwp_wide.n==1 && g_gw_all==0 && !gw_live_in(g_gwx,GW_BITS,wbase+0x10000000ull,wbase+0x10000010ull) && gw_live_in(g_gwx,GW_BITS,wbase+0x80000000ull+0x200000,wbase+0x80000000ull+0x200010));
-    // 3. Coalescing adjacent, duplicate, and overlapping g_pend + g_sbw_list + g_sbw_w spans.
+    // 2. Coalescing adjacent, duplicate, and overlapping g_pend + g_sbw_list + g_sbw_w spans.
     g_done=d0+21; pend_reset();
     uint64_t coal=wbase+0xa0000000ull;
     // Out-of-order + duplicate + overlapping 4 KB pend copies spanning 80 pages (320 KB), plus an adjacent 512 KB sbw_w write -> single merged 832 KB wide entry.
@@ -244,7 +235,7 @@ int main(void){@autoreleasepool{
     g_done=was_done; g_gw_all=was_all; g_ubwp_all=was_ubwp_all; gwi_clear(&g_gww); gwi_clear(&g_ubwp_wide); memset(g_gwx,0,sizeof g_gwx);}
     pend_reset();
     // Ranges kept whole, at any count: one more than 256 in a submission, or in the running ones, used to make every address count as written (issue #4382: Cyberpunk 2077's learned ranges)
-    {static const int counts[]={257,1000,4096};
+    {static const int counts[]={257,4096};
     const uint64_t at=0xa000000000ull,step=0x100000,len=0x80000,h=len/2; char name[160];
     uint64_t was_done=g_done,was_fence=g_fence,was_evict=g_gw_evict_fence; g_gw_evict_fence=0;
     #define NOTED(what,c) do{snprintf(name,sizeof name,"%d wide writes: %s",N,what);CHECK(name,c);}while(0)

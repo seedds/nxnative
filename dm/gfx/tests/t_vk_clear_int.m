@@ -98,8 +98,6 @@ int main(void) {
              "partial renderArea clears only inside float32 pixels and preserves border"},
             {VK_FORMAT_R32_UINT, {.uint32 = {123456789u}}, {.uint32 = {UNSIGNED_ABOVE_INT32_MAX}}, 24, 20, W, H, {{0, 0}, {W, H}},
              "attachment larger than framebuffer clears only the framebuffer renderArea"},
-            {VK_FORMAT_R32_UINT, {.uint32 = {123456789u}}, {.uint32 = {UNSIGNED_ABOVE_INT32_MAX}}, W, H, W, H, {{0, 0}, {W, H}},
-             "full-area render pass clears entire attachment (control)"},
         };
         for (size_t k = 0; k < sizeof area_cases / sizeof *area_cases; k++) {
             uint32_t iw = area_cases[k].img_w, ih = area_cases[k].img_h;

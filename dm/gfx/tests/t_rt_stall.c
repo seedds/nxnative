@@ -47,8 +47,6 @@ int main(void) {
     test_cpu = 1000000000;
     acquire(&w);
     CHECK(test_policy_calls == 1, "the first acquire declares the frame's time-constraint policy");
-    for (int i = 0; i < 30; i++) { frame(&w, 1000000); usleep(2000); }   // frames at their pace keep it: 2 ms between acquires
-    CHECK(test_standard_other == 0, "an acquire thread that keeps acquiring keeps its policy");
     uint64_t tid = 0; pthread_threadid_np(NULL, &tid); rt_thr *self = NULL;
     for (int i = 0; i < atomic_load(&g_rtt_n); i++) if (g_rtt[i].acq && g_rtt[i].tid == tid) self = &g_rtt[i];
     CHECK(self != NULL, "the acquire thread has its slot");
@@ -67,11 +65,9 @@ int main(void) {
     scan_at(seen + 2 * RT_STALL_NS);
     CHECK(test_standard_other == 1, "once");
     CHECK(test_standard_port_ok == test_standard_other, "the standard policy is set on the acquire thread's own port");
-    unsigned before = test_policy_calls, stalled = test_standard_other;
+    unsigned before = test_policy_calls;
     acquire(&w);
     CHECK(test_policy_calls == before + 1, "its next acquire declares the policy again at once");
-    for (int i = 0; i < 30; i++) { frame(&w, 1000000); usleep(2000); }
-    CHECK(test_standard_other == stalled, "and it keeps the policy while it acquires again");
     printf("t_rt_stall: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

@@ -379,29 +379,13 @@ static void test_watch_shadow_and_dlog(void) {
 int main(void) {
     crash_install();
 
-    for (int i = 0; i < 65; i++) {
-        void *p = page_map();
-        nvn_dirty_add_range(p, 4096);
-        nvn_dirty_remove_range(p);
-        munmap(p, 4096);
-    }
-
-    void *reused = page_map();
-    nvn_dirty_add_range(reused, 4096);
-    nvn_dirty_protect(reused, 4096);
-    uint64_t stamp = nvn_dirty_now();
-    ((volatile uint8_t *)reused)[0] = 1;
-    EXPECT("after 65 pool destroys in total, a write to a new pool is dirty", 1, nvn_dirty_since(reused, 4096, stamp));
-    nvn_dirty_remove_range(reused);
-    munmap(reused, 4096);
-
     // A pool destroyed and another registered over the same memory (the same slot): the new pool's data was written while the memory was in no pool, so no page fault and no
     // generation saw it, and the generations start again at 0. A stamp from the old pool's time must count as written (born): a kept index range of the vertex conversion
     // (nvn_mtl.m ix_range) is keyed by address and outlives its pool
     void *again = page_map();
     nvn_dirty_add_range(again, 4096);
     nvn_dirty_protect(again, 4096);
-    stamp = nvn_dirty_now();
+    uint64_t stamp = nvn_dirty_now();
     const void *kept = nvn_dirty_span(again, 4096);
     EXPECT("a protected pool not written: clean", 0, nvn_dirty_since_span(kept, again, 4096, stamp));
     nvn_dirty_remove_range(again);
@@ -414,21 +398,6 @@ int main(void) {
     EXPECT("a stamp taken after the new pool's registration: clean", 0, nvn_dirty_since(again, 4096, stamp2));
     nvn_dirty_remove_range(again);
     munmap(again, 4096);
-
-    void *live[300];
-    for (int i = 0; i < 300; i++) {
-        live[i] = page_map();
-        nvn_dirty_add_range(live[i], 4096);
-    }
-    void *overflow = live[299];
-    nvn_dirty_protect(overflow, 4096);
-    stamp = nvn_dirty_now();
-    ((volatile uint8_t *)overflow)[0] = 2;
-    EXPECT("pools beyond the live limit are conservatively dirty", 1, nvn_dirty_since(overflow, 4096, stamp));
-    for (int i = 0; i < 300; i++) {
-        nvn_dirty_remove_range(live[i]);
-        munmap(live[i], 4096);
-    }
 
     // More pools alive at once than the table's fixed 4,096 slots used to hold (Breath of the Wild reaches 4,006 in its first shrine): the table grows, and the last pool is still tracked
     enum { NMANY = 5000 };

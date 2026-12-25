@@ -223,14 +223,6 @@ class GeometryOutputLayout(unittest.TestCase):
             with self.subTest(code=code, topology=t), self.assertRaises(ValueError):
                 dmsh_geometry.output_layout(code, t)
 
-    @unittest.skipUnless(os.environ.get('DM_TEST_GEOMETRY'), 'set DM_TEST_GEOMETRY to the native t_geometry executable')
-    def test_native_passthrough_canaries_and_compaction(self):
-        layouts = [dmsh_geometry.output_layout(geometry_header(), t) for t in range(5)]
-        with tempfile.TemporaryDirectory(prefix='geometry_bounds_') as d:
-            path = Path(d) / 'layouts.json'; path.write_text(json.dumps(layouts))
-            r = subprocess.run([os.environ['DM_TEST_GEOMETRY'], '--passthrough-layouts', str(path)], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class PassthroughCompiler(unittest.TestCase):

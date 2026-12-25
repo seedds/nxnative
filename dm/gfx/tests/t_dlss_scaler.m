@@ -161,10 +161,6 @@ int main(void) { @autoreleasepool {
         check(dev_get_f(&dev) == 0x400, "nvnDeviceGetFlags returns the flags set on the device builder");
         dev_fin(&dev);
     }
-    if (cb_dilate && cb_subpix) {
-        cb_dilate(NULL, 0.0f);
-        cb_subpix(NULL, 0, 0);
-    }
 
     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
     return fails != 0;

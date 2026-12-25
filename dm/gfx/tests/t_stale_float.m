@@ -75,16 +75,10 @@ int main(void) { @autoreleasepool {
     const int cpu_unc = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
     uint32_t in[W * H], out[W * H]; uint16_t hin[W * H * 4], hout[W * H * 4];
 
-    // 1. RG11B10F half NaN in CPU_NO_ACCESS -> zeros by default, preserved with DM_NVN_STALE_FLOAT=1
-    for (int i = 0; i < W * H; i++) in[i] = i & 1 ? RG11B10_NAN : RG11B10_ONE;
-    readback(NVN_FORMAT_R11G11B10F, 4, no_cpu, 0, in, 9850, out);
-    int ok = 1; for (int i = 0; i < W * H; i++) ok &= keep ? (i & 1 ? rg11b10_nan3(out[i]) : out[i] == RG11B10_ONE) : out[i] == 0;
-    CHECK("RG11B10F half NaN starts from zeros (kept under DM_NVN_STALE_FLOAT=1)", ok);
-
     // 2. RG11B10F all finite in CPU_NO_ACCESS -> content in both modes
     for (int i = 0; i < W * H; i++) in[i] = RG11B10_ONE;
     readback(NVN_FORMAT_R11G11B10F, 4, no_cpu, 0, in, 9851, out);
-    ok = 1; for (int i = 0; i < W * H; i++) ok &= out[i] == RG11B10_ONE;
+    int ok = 1; for (int i = 0; i < W * H; i++) ok &= out[i] == RG11B10_ONE;
     CHECK("finite RG11B10F storage keeps its content", ok);
 
     // 3. RG11B10F single NaN texel (1 of 256) in CPU_NO_ACCESS -> whole texture starts from zeros

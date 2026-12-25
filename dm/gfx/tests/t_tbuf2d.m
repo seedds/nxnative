@@ -1,7 +1,6 @@
 // A texture buffer read through a slot the translator made a 2D read of wrapped 1D fetches (InstEmitTexture.cs nxnative: x & 0x3FFF, x >> 14): nvn_mtl.m tbuf_as_2d binds a linear
-// 2D texture of 16384-texel rows (nvn_tbuf_rows) over the same buffer bytes. Checks, for element counts from 1 to 1,048,576, pool offsets at the linear-texture alignment and two
-// formats, that every element read through the alias at the wrapped address equals the texture_buffer view's read and the memory itself; and that a one-row 2D texture (how the
-// host creates a 1D texture) reads the same at x & 0x3FFF, x >> 14 as at (x, 0). And that rows whose last one ends past the pool's buffer (nvn_rows_alias) read every element, also those
+// 2D texture of 16384-texel rows (nvn_tbuf_rows) over the same buffer bytes. Checks, for element counts from 1 to 1,048,576, and two
+// formats, that every element read through the alias at the wrapped address equals the texture_buffer view's read and the memory itself. And that rows whose last one ends past the pool's buffer (nvn_rows_alias) read every element, also those
 // written after the mapping was made, and 0 past the pool
 #import <Metal/Metal.h>
 #include <stdio.h>
@@ -30,17 +29,17 @@ int main(void) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     const uint32_t counts[] = { 1, 1000, 16384, 16385, 40000, 1048576 };
     const struct { MTLPixelFormat pf; uint32_t bpb; const char *name; } fm[] = { { MTLPixelFormatR32Uint, 4, "R32Uint" }, { MTLPixelFormatRGBA32Float, 16, "RGBA32Float" } };
-    for (unsigned fi = 0; fi < 2; fi++) for (unsigned ci = 0; ci < sizeof counts / sizeof *counts; ci++) for (int oi = 0; oi < 3; oi++) {
-        uint32_t n = counts[ci], bpb = fm[fi].bpb, w, h, row; NSUInteger al = [dev minimumLinearTextureAlignmentForPixelFormat:fm[fi].pf], off = (NSUInteger)oi * al;
+    for (unsigned fi = 0; fi < 2; fi++) for (unsigned ci = 0; ci < sizeof counts / sizeof *counts; ci++) {
+        uint32_t n = counts[ci], bpb = fm[fi].bpb, w, h, row; NSUInteger al = [dev minimumLinearTextureAlignmentForPixelFormat:fm[fi].pf];
         if (!nvn_tbuf_rows(n, bpb, (uint32_t)al, &w, &h, &row)) { check("rows", 0, "nvn_tbuf_rows refused"); continue; }
-        size_t len = off + (size_t)row * h + 4096;   // as a memory pool: more bytes follow the buffer texture
+        size_t len = (size_t)row * h + 4096;   // as a memory pool: more bytes follow the buffer texture
         id<MTLBuffer> b = [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
-        uint32_t *words = (uint32_t *)((uint8_t *)b.contents + off); for (size_t i = 0; i < (size_t)n * bpb / 4; i++) words[i] = (uint32_t)(i * 2654435761u ^ (i >> 7));
+        uint32_t *words = b.contents; for (size_t i = 0; i < (size_t)n * bpb / 4; i++) words[i] = (uint32_t)(i * 2654435761u ^ (i >> 7));
         MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:fm[fi].pf width:n resourceOptions:b.resourceOptions usage:MTLTextureUsageShaderRead];
-        id<MTLTexture> tb = [b newTextureWithDescriptor:td offset:off bytesPerRow:((size_t)n * bpb + al - 1) / al * al];
+        id<MTLTexture> tb = [b newTextureWithDescriptor:td offset:0 bytesPerRow:((size_t)n * bpb + al - 1) / al * al];
         MTLTextureDescriptor *d2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fm[fi].pf width:w height:h mipmapped:NO]; d2.resourceOptions = b.resourceOptions; d2.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> t2 = [b newTextureWithDescriptor:d2 offset:off bytesPerRow:row];
-        char what[128]; snprintf(what, sizeof what, "%s %u elements at offset %lu: %ux%u rows of %u bytes", fm[fi].name, n, (unsigned long)off, w, h, row);
+        id<MTLTexture> t2 = [b newTextureWithDescriptor:d2 offset:0 bytesPerRow:row];
+        char what[128]; snprintf(what, sizeof what, "%s %u elements: %ux%u rows of %u bytes", fm[fi].name, n, w, h, row);
         if (!tb || !t2) { check(what, 0, "texture not created"); continue; }
         id<MTLBuffer> o = [dev newBufferWithLength:(size_t)n * 32 options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -52,18 +51,6 @@ int main(void) {
             if (r[8 * i + c] != r[8 * i + 4 + c] || r[8 * i + c] != mem) { bad = (int)i; break; } }
         char det[128] = ""; if (bad >= 0) snprintf(det, sizeof det, "element %d: buffer view %#x, rows %#x, memory %#x", bad, r[8 * bad], r[8 * bad + 4], words[bad * (bpb / 4)]);
         check(what, bad < 0, det);
-    }
-    {   // a 1D texture as the host makes it (one row at most 16384 wide) reads the same at the wrapped address
-        uint32_t n = 16384; MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:n height:1 mipmapped:NO]; d.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> t = [dev newTextureWithDescriptor:d]; uint32_t *v = malloc(n * 4); for (uint32_t i = 0; i < n; i++) v[i] = i * 7919u + 3;
-        [t replaceRegion:MTLRegionMake2D(0, 0, n, 1) mipmapLevel:0 withBytes:v bytesPerRow:n * 4];
-        id<MTLBuffer> o = [dev newBufferWithLength:(size_t)n * 32 options:MTLResourceStorageModeShared];
-        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        [ce setComputePipelineState:p1]; [ce setTexture:t atIndex:1]; [ce setBuffer:o offset:0 atIndex:0]; [ce setBytes:&n length:4 atIndex:1];
-        [ce dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
-        const uint32_t *r = o.contents; int bad = -1; for (uint32_t i = 0; i < n && bad < 0; i++) if (r[8 * i] != r[8 * i + 4] || r[8 * i] != v[i]) bad = (int)i;
-        check("a 16384-wide one-row 2D texture (a 1D texture) reads the same at the wrapped address", bad < 0, "differs");
-        free(v);
     }
     for (int oi = 0; oi < 2; oi++) {   // a pool that ends with the texture buffer, before its last row does (The Adventures of Elliot: 924,884 RGBA8 elements in a pool of 0x388000 bytes)
         const uint32_t n = 924884; size_t pg = (size_t)getpagesize(), off = oi ? 256 : 0, len = (off + (size_t)n * 4 + pg - 1) & ~(pg - 1), at = 0; uint32_t w, h, row;

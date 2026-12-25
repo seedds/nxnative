@@ -44,10 +44,32 @@ void *objmap_del(const void *k) {
     pthread_mutex_unlock(&g_om_lock);
     return r;
 }
+static _Atomic int g_tb_mode;   // 0=uninit, 1=1:1, 2=125/3 (Apple Silicon 24 MHz), 3=general
+static uint32_t g_tb_numer, g_tb_denom;
+static pthread_once_t g_tb_once = PTHREAD_ONCE_INIT;
+static void tb_init_once(void) {
+    mach_timebase_info_data_t tb = {0, 0};
+    mach_timebase_info(&tb);
+    g_tb_numer = tb.numer; g_tb_denom = tb.denom ? tb.denom : 1;
+    int m = g_tb_numer == g_tb_denom ? 1 : (g_tb_numer == 125 && g_tb_denom == 3) ? 2 : 3;
+    atomic_store_explicit(&g_tb_mode, m, memory_order_release);
+}
+static inline uint64_t ticks_to_ns(uint64_t t, int mode) {
+    if (__builtin_expect(mode == 2, 1)) {
+        // Exact division by 3 for every 64-bit unsigned x = t * 125: ceil(2^65 / 3) = 0xAAAAAAAAAAAAAAAB.
+        uint64_t x = t * 125u;
+        return (uint64_t)(((__uint128_t)x * 0xAAAAAAAAAAAAAAABull) >> 65);
+    }
+    if (mode == 1) return t;
+    return t * g_tb_numer / g_tb_denom;
+}
 uint64_t now_ns(void) {
-    static mach_timebase_info_data_t tb;
-    if (!tb.denom) mach_timebase_info(&tb);
-    return mach_absolute_time() * tb.numer / tb.denom;
+    int mode = atomic_load_explicit(&g_tb_mode, memory_order_acquire);
+    if (__builtin_expect(!mode, 0)) {
+        pthread_once(&g_tb_once, tb_init_once);
+        mode = atomic_load_explicit(&g_tb_mode, memory_order_acquire);
+    }
+    return ticks_to_ns(mach_absolute_time(), mode);
 }
 // Guest clock: the system counters the guest can read (mrs cntpct gate, svc GetSystemTick) all go through here. Default = now_ns().
 // Freeze (only for the test driver DM_TICK_HOLD): while frozen the guest clock does not advance ⇒ the game's next tick never comes due; after unfreezing the frozen duration is subtracted, the guest clock is continuous with no jump
@@ -197,6 +219,7 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
 //   Past the title screen the first allocation from it returned 0, which operator new's null check skipped, and the next returned 0x200; its constructor (main+0x5a3224 via main+0x4c754) wrote to 0x268.
 //   Allocations of 64 KB or more are always aligned to 64 KB (Allocate(size, 0x10000)), putting pool storage on a 64 KB boundary for every game under the host's GPU = CPU address space.
 static void *(*g_sa_alloc)(void *, size_t), *(*g_sa_alloc_al)(void *, size_t, size_t);
+static _Atomic int g_sa_ready;
 static pthread_once_t g_sa_once = PTHREAD_ONCE_INIT;
 static void sa_init(void) {
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);   // sdk, else the subsdk module that defines it
@@ -205,8 +228,11 @@ static void sa_init(void) {
         if (!g_sa_alloc_al) g_sa_alloc_al = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEmm");
     }
     if (!g_sa_alloc || !g_sa_alloc_al) die("StandardAllocator::Allocate not found in the SDK");
+    atomic_store_explicit(&g_sa_ready, 1, memory_order_release);
 }
-HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK; allocations ≥ 64 KB are 64 KB aligned (memory pool start on the single address space)", void *, h_mem_SAAllocate, void *self, size_t size) {
-    pthread_once(&g_sa_once, sa_init);
+// Direct tail-call into the SDK's own StandardAllocator::Allocate on the caller's stack: avoids a big-stack switch on every allocation.
+HLE_FORCE_DIRECT("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK; allocations ≥ 64 KB are 64 KB aligned (memory pool start on the single address space)", void *, h_mem_SAAllocate, void *self, size_t size) {
+    if (__builtin_expect(!atomic_load_explicit(&g_sa_ready, memory_order_acquire), 0))
+        pthread_once(&g_sa_once, sa_init);
     return size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
 }

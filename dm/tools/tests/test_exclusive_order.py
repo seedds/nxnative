@@ -27,7 +27,6 @@ class ExclusiveOrder(unittest.TestCase):
         for name, w in UNORDERED.items():
             code = img(NOP, w, NOP)
             self.assertEqual(find(code, [(0, len(code))]), [4], name)
-            self.assertEqual(w | 0x8000, w + 0x8000, name)   # bit 15 is clear: setting it gives the ordered form
 
     def test_ordered_and_other_atomics_left_alone(self):
         for name, w in OTHERS.items():

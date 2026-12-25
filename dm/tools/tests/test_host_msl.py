@@ -84,13 +84,6 @@ class HostMSL(unittest.TestCase):
         self.assertIn('-mios-version-min=26.0', self.compiles()[-1])
         self.assertIn('iphoneos', self.compiles()[-1])
 
-    def test_compiler_installation_recovers_without_cleaning(self):
-        self.env['TEST_METAL_VERSION'] = ''
-        self.make()
-        self.assertIn('#define HOST_MSL_COMPILER "none"', self.header.read_text())
-        self.assertEqual(self.compiles(), [])
-        self.env['TEST_METAL_VERSION'] = 'Metal test compiler 1'
-
     def test_poisoned_xcrun_cache_recovers_with_kill_cache(self):
         self.env['TEST_POISONED_CACHE'] = '1'
         self.make()

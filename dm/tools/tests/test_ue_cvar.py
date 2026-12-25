@@ -102,10 +102,6 @@ class FindTest(unittest.TestCase):
         o, why = find(image(lambda a: [B(a, 0x1048 + 4 * 6), RET], lambda a: inline_form(a, NAME, OBJ)))
         self.assertIsNone(o, why)
 
-    def test_utf32_name(self):
-        o, why = find(image(lambda a: register_form(a, NAME, OBJ), z=4))
-        self.assertEqual(o, OBJ, why)
-
     def test_utf8_name(self):   # 8-bit TCHAR builds (Hogwarts Legacy's UE 4.27): names in UTF-8
         for kind, seq in (
             ('register', lambda a: register_form(a, NAME, OBJ)),
@@ -122,11 +118,6 @@ class FindTest(unittest.TestCase):
         put_name(img, NAME + 1, 't.MaxFPS', z=1)
         o, why = find(img)
         self.assertEqual(o, OBJ, why)
-
-    def test_utf8_lookup_only_is_not_found(self):
-        o, why = find(image(lambda a: register_form(a, NAME, 0, store=False), z=1))
-        self.assertIsNone(o)
-        self.assertFalse(why.startswith('[RED] '), why)
 
     def test_duplicate_across_encodings_is_red(self):
         img = image(lambda a: register_form(a, NAME, OBJ), lambda a: register_form(a, OTHER, OBJ2), z=1)

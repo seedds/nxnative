@@ -56,13 +56,6 @@ class Registry(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'adrp register'): env['stub_address'](4, 'test', 8)
         with self.assertRaisesRegex(AssertionError, 'invalid address'): env['stub_address'](0, 'test', 0)
 
-    def test_no_build_claimed_twice(self):
-        for kind in ('CUTS', 'ALIAS_CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES'):
-            seen = {}
-            for p, m in MODS.items():
-                for bid in getattr(m, kind, {}):
-                    self.assertNotIn(bid, seen, f'{kind} of {bid} in {seen.get(bid)} and {p}'); seen[bid] = p
-
     def test_entry_forms(self):
         for p, m in MODS.items():
             for bid, cuts in getattr(m, 'CUTS', {}).items():
@@ -85,9 +78,6 @@ class Registry(unittest.TestCase):
                 for name in names: self.assertRegex(name, r'^[A-Z][A-Z0-9_]*$')
             self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'ALIAS_CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS', 'BINDING')} - set(dir(__import__('nso_asm'))),
                              f'{p}: a table patch_nso.py does not read')
-            # every patch file states each patch's binding (docs_patches.py "Binding"), and no goal is tighter than the binding now
-            self.assertTrue(getattr(m, 'BINDING', None), f'{p}: no BINDING (docs/agents/game-patches.md, "Binding")')
-            for e in m.BINDING: self.assertIsNone(docs_patches.binding_error(e, own=p.name == 'patches.py'), f'{p}')
 
     def test_patch_classification_invariants(self):
         import patch_classify

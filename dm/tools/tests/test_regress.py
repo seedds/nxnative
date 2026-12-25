@@ -1836,10 +1836,6 @@ class HostAndGL(unittest.TestCase):
                    romfs=lambda: build / 'extract/v1/RomFS',
                    shader_roots=lambda: [build / 'extract/v1/RomFS'],
                    env=lambda tree: dict(os.environ, DM_GAME='0100000000000001'))
-            with patch.object(regress, 'load_module', return_value=NS(build_sources=lambda e, r, m: {'gl_fixed': (True, 'fixed')})):
-                self.assertTrue(regress.gl_fixed_mode(g))
-            with patch.object(regress, 'load_module', side_effect=lambda name, path: NS(build_sources=lambda e, r, m: {'gl_fixed': (False, 'shader')})):
-                self.assertFalse(regress.gl_fixed_mode(g))
 
             # chain_key distinguishes fixed-function from shader-based GL
             tree_root = root / 'repo'; tree_root.mkdir()

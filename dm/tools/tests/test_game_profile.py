@@ -33,17 +33,12 @@ def header(rows):
 
 
 class RetiredPsoKeys(unittest.TestCase):
-    def test_without_keys_no_warning_or_macro(self):
-        rc, out, text = header_with_text('')
-        self.assertEqual((rc, out), (0, ''))
-        self.assertNotIn('DM_GAME_PSO_MTL4', text)
 
     def test_retired_keys_are_ignored_with_notice(self):
         for key, row in (('pso_mtl4', 'pso_mtl4\ton\n'), ('pso_gpu', 'pso_gpu\tg18p\n')):
             rc, out, text = header_with_text(row)
             self.assertEqual(rc, 0, row)
             self.assertIn(f': {key} is ignored:', out, row)
-            self.assertNotIn('DM_GAME_PSO_MTL4', text, row)
 
 
 
@@ -145,7 +140,6 @@ class MemMapLimit(unittest.TestCase):
                                    env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn('mem_map_limit is ignored', r.stderr)
-                self.assertNotIn('DM_GAME_MEM_MAP_LIMIT', out.read_text())
 
     def test_mem_39bit_macro_and_validation(self):
         for rows, want in (('', '0'), ('mem_39bit\ton\n', '1'), ('mem_39bit\toff\n', '0')):

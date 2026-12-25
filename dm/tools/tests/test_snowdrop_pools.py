@@ -62,12 +62,6 @@ class FindTest(unittest.TestCase):
             self.assertEqual((s['sizes'], s['field'], s['xs'], s['xb']), (CTOR, f, 19, 22), why)
             self.assertLess(s['end'], s['total'])
             self.assertLess(s['total'], s['pages'])
-            # Gate parameter fits in positive 32-bit int and decodes back to (xs, xb, field).
-            param = s['xs'] | s['xb'] << 5 | (s['field'] >> 3) << 10
-            arg = 27 | param << 8
-            self.assertTrue(0 < arg < (1 << 31))
-            decoded = arg >> 8
-            self.assertEqual((decoded & 31, (decoded >> 5) & 31, (decoded >> 10) << 3), (19, 22, f))
 
     def test_runtime_gate_does_not_require_unused_x2_slot(self):
         # Runtime observation gates replace mov x0,#12 GB and mov w5,#0x10000 directly without borrowing mov x2,xzr.

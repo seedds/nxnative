@@ -4,7 +4,7 @@
 // staging splits the batches (UP_BATCH_BYTES). A buffer copy over a texture's storage: after it completes, only that texture is uploaded again (its pages stamped at completion,
 // post_run); in the same submission, a texture already uploaded and one not yet uploaded both show the copied texels. Only an upload that depends on the copy submits its
 // prefix. A CPU upload waits for the copy before reading
-// its storage; a queue event keeps the copy pending until after the lookup starts.
+// its storage; a queue event keeps the copy pending until after the lookup starts. A buffer clear over a texture's storage behaves as a copy does.
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -106,6 +106,50 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin();
     CHECK("next submission keeps copy-updated textures without re-uploading", tex_mtl(&small[1].t) == kept && tex_mtl(&late.t) == fresh && g_pkg_reuploads == reups_after_copy);
     CHECK("clean follow-up submission completes", mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error());
+
+    // A buffer clear writes the storage as a copy does: textures show it after it completes and later in its own submission. Copies and clears in a row are one run.
+    upl clr[3];   // cleared, its neighbour, and one not uploaded yet
+    for (int i = 0; i < 3; i++) make(&clr[i], mem, &pool, (size_t)(240 + i) << 20, small[1].t.d.width, small[1].t.d.height, 600 + i);
+    upload_all(clr, 2, &made, &batches);
+    const uint32_t v0 = 0xff302010u, v1 = 0xff605040u, v2 = 0x7f7f7f7fu;   // a pattern copy (v0, v1) and a fillBuffer (v2)
+    struct { op_hdr f; p_clear_buf a; op_hdr end; } clear = {
+        .f = {OP_CLEAR_BUF, sizeof(op_hdr) + sizeof(p_clear_buf)}, .a = {(uintptr_t)clr[0].t.mem, clr[0].t.L.size, v0, 0}, .end = {OP_END, sizeof(op_hdr)}};
+    mtl_sub_begin(); mtl_exec((const uint8_t *)&clear);
+    CHECK("buffer clear completes", mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error());
+    memset_pattern4(clr[0].ref, &v0, clr[0].bytes);
+    upload_all(clr, 2, &made, &batches);
+    CHECK("only the cleared texture was uploaded", made == 1);
+    struct { op_hdr c; uint64_t b[3]; op_hdr f0; p_clear_buf a0; op_hdr f1; p_clear_buf a1; op_hdr bc; p_blend_color col; op_hdr end; } run = {
+        .c = {OP_COPY_B2B, sizeof(op_hdr) + 24}, .b = {(uintptr_t)moved[0].t.mem, (uintptr_t)clr[1].t.mem, clr[1].t.L.size},
+        .f0 = {OP_CLEAR_BUF, sizeof(op_hdr) + sizeof(p_clear_buf)}, .a0 = {(uintptr_t)clr[0].t.mem, clr[0].t.L.size, v1, 0},
+        .f1 = {OP_CLEAR_BUF, sizeof(op_hdr) + sizeof(p_clear_buf)}, .a1 = {(uintptr_t)clr[2].t.mem, clr[2].t.L.size, v2, 0},
+        .bc = {OP_BLEND_COLOR, sizeof(op_hdr) + sizeof(p_blend_color)}, .end = {OP_END, sizeof(op_hdr)}};
+    mtl_sub_begin();
+    CHECK("the texture is accessed before its storage is cleared in the same submission", tex_mtl(&clr[0].t) != nil);
+    uint64_t clear_gen = g_cbgen, clear_runs = g_b2b_runs;
+    mtl_exec((const uint8_t *)&run);
+    CHECK("a copy and two clears are one run in the main command buffer", g_b2b_runs == clear_runs + 1 && g_cbgen == clear_gen);
+    kept = tex_mtl(&clr[0].t); fresh = tex_mtl(&clr[2].t);
+    uint64_t reups_after_clear = g_pkg_reuploads;
+    CHECK("uploads that depend on a clear submit one prefix", g_cbgen == clear_gen + 1);
+    CHECK("same-submission clear completes", mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error());
+    memset_pattern4(clr[0].ref, &v1, clr[0].bytes); memset_pattern4(clr[2].ref, &v2, clr[2].bytes);
+    CHECK("an uploaded texture read after a clear over it in the same submission shows the clear", kept && same_texels(kept, &clr[0]));
+    CHECK("a new texture read after a clear over it in the same submission shows the clear", fresh && same_texels(fresh, &clr[2]));
+    mtl_sub_begin();
+    CHECK("next submission keeps the cleared textures without re-uploading", tex_mtl(&clr[0].t) == kept && tex_mtl(&clr[2].t) == fresh && g_pkg_reuploads == reups_after_clear);
+    CHECK("follow-up submission after the clear completes", mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error());
+    upl beside;   // a clear of other data in the host page it shares: its bytes are compared, not uploaded
+    make(&beside, mem, &pool, 243u << 20, 32, 32, 603);
+    CHECK("the small texture shares its host page", beside.t.L.size + 256 <= (size_t)getpagesize());
+    upload_all(&beside, 1, &made, &batches);
+    clear.a = (p_clear_buf){(uintptr_t)beside.t.mem + beside.t.L.size, 256, v0, 0};
+    mtl_sub_begin(); mtl_exec((const uint8_t *)&clear);
+    CHECK("a clear beside a texture completes", mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error());
+    upload_all(&beside, 1, &made, &batches);
+    CHECK("a clear beside a texture in its host page uploads nothing", made == 0);
+    mtl_tex_release(&beside.t); free(beside.ref);
+    for (int i = 0; i < 3; i++) { mtl_tex_release(&clr[i].t); free(clr[i].ref); }
 
     // Force the CPU fallback while the GPU is held behind an event. Committing the copy alone is insufficient: the CPU must wait before snapshotting its destination.
     upl cpu;

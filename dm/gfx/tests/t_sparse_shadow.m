@@ -422,6 +422,8 @@ int main(void) {
         nvn_dirty_protect(p1_mem, pg);
         mtl_sub_begin();
         mtl_sub_fill((uint64_t)(uintptr_t)(vbase + 2 * pg), 64, 0x42424242u);
+        CHECK("a fill of shadow A is new to a texture over it in the same submission, and to none beside its guest page",
+              nvn_sparse_since(&virt, (uint64_t)(uintptr_t)(vbase + 2 * pg), 0x1000, ~0ull, st_phys) && !nvn_sparse_since(&virt, (uint64_t)(uintptr_t)(vbase + 2 * pg) + 0x1000, 0x1000, ~0ull, st_phys));
         CHECK("GPU fill to shadow A completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
         CHECK("wb_locked wrote back to physical memory and dirtied physical page",
               p1_mem[0] == 0x42 && nvn_dirty_since(p1_mem, pg, st_phys) == 1);

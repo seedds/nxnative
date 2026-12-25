@@ -216,6 +216,12 @@ static void buffer_alias(pool_t *virt, pool_t *phys, uint8_t *pmem, uint8_t *cme
     CHECK(tx_pk && nvn_sparse_dirty_info(virt, (uint64_t)(uintptr_t)((const tex_t *)&tx)->mem, n, tx_pk->vgen, tx_pk->stamp, sp_info)
           && sp_info[0] == (n >> 12) && !sp_info[1] && !sp_info[2] && !sp_info[3] && !sp_info[4],
           "sparse dirty diagnostic reports clean mapped pages after upload");
+    const uint32_t filled = 0xff334455;
+    mtl_sub_fill((uintptr_t)(virt->mem + vo), n, filled);
+    next_sub();
+    CHECK(words_not(pmem + po, n, filled) == 0, "buffer clear writes the physical pages");
+    CHECK(host_not(&physical, 0, 128, filled) == 0, "completed sparse buffer clear invalidates the physical texture");
+    CHECK(host_not((const tex_t *)&tx, 0, 128, filled) == 0, "completed sparse buffer clear invalidates the sparse texture");
     for (uint64_t i = 0; i < n; i += 4) *(uint32_t *)(cmem + 0x40000 + i) = copied;
     mtl_sub_copy((uintptr_t)(cmem + 0x40000), (uintptr_t)(virt->mem + vo), n);
     CHECK(map(virt, NULL, vo, 0, n), "destination unmapped before the copy completes");

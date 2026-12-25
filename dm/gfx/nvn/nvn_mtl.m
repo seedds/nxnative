@@ -5913,6 +5913,7 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     void *db; uint64_t dof;
     if (!mtl_addr(dst, n, &db, &dof)) MDIE("buffer fill address is in no memory pool dst=%#llx n=%#llx", (unsigned long long)dst, (unsigned long long)n);
     sub_fill_buffer(dst, n, value, db, dof);
+    nvn_buffer_write_ranges(dst, n, b2b_note);   // no CPU fault tells the textures over it, as with a copy; sub_fill_buffer posts the shadow writeback
 }
 
 static void post(post_op o) {
@@ -39779,7 +39780,7 @@ matched:
 #include "nvn_accel.inc"
 #include "nvn_raytrace_dispatch.inc"
 
-// A run of copies ends. Stamp its pages before any later operation checks
+// A run of copies and clears ends. Stamp its pages before any later operation checks
 // cached texture data. The upload path decides whether to submit the prefix.
 static void b2b_flush(void) {
     if (!g_b2b_n) return;
@@ -39809,8 +39810,9 @@ void mtl_exec(const uint8_t *p) {
             if (g_unb && !unb_keeps(h.op) && !(h.op == OP_END && g_ret_n)) { PD("M %llu unbound targets land before op %u", g_stat_pass, (unsigned)h.op); rp_flush(); }   // see g_unb
             if (g_nlc && !lc_keeps(h.op) && !(h.op == OP_END && g_ret_n)) lc_land();   // see lc_keeps (a sub-list's end returns to its caller)
             if (g_mrun.n && !geo_mesh_keeps(h.op) && !(h.op == OP_END && g_ret_n)) geo_mesh_flush();   // see geo_mesh_keeps
-            if (g_b2b_n && h.op != OP_COPY_B2B && !(h.op == OP_END && g_ret_n)) b2b_flush();
-            if (g_b2b_notes_pend && h.op != OP_COPY_B2B && !(h.op == OP_END && g_ret_n)) { g_b2b_notes_pend = 0; treg_sparse_notes(); treg_sampled_pkg_notes(0); }
+            int run = h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || (h.op == OP_END && g_ret_n);   // the run of buffer copies and clears goes on
+            if (g_b2b_n && !run) b2b_flush();
+            if (g_b2b_notes_pend && !run) { g_b2b_notes_pend = 0; treg_sparse_notes(); treg_sampled_pkg_notes(0); }
             if (g_ndraw_copy && h.op != OP_COPY_B2B && h.op != OP_DRAW_IDX) {
                 int keep = draw_binding_op(h.op);
                 if (h.op == OP_UPDATE_UB) { uint64_t range[2]; memcpy(range, a, sizeof range); keep = !draw_copy_hit(range[0], range[1], 1); }

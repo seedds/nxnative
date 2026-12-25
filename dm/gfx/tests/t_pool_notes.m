@@ -490,6 +490,12 @@ int main(void) { @autoreleasepool {
                   "intra-submission OP_COPY_B2B leaves untouched bindless texture IDs unchanged");
             CHECK(g_pkg_reuploads == reups_before + 1 && g_b2b_cuts > cuts_before,
                   "intra-submission OP_COPY_B2B triggers dependent upload prefix cut and re-upload");
+            struct { op_hdr h; p_clear_buf c; op_hdr end; } clear = {
+                .h = {OP_CLEAR_BUF, sizeof(op_hdr) + sizeof(p_clear_buf)}, .c = {copy_dst, copy_len, 0x77777777u, 0}, .end = {OP_END, sizeof(op_hdr)}};
+            mtl_exec((const uint8_t *)&clear);
+            id<MTLBuffer> after_clear = table_current();
+            CHECK(after_clear != after_b2b && entry(after_clear, 1) != entry(after_b2b, 1) && entry(after_clear, 2) == entry(after_b2b, 2),
+                  "intra-submission OP_CLEAR_BUF updates only the cleared texture's entry in the bindless pool table");
             CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "b2b submission completed");
             h_nvnMemoryPoolFinalize((NVNmemoryPool *)&spool);
             munmap(src_mem, LEN);

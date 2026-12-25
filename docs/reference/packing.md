@@ -598,6 +598,15 @@
 - **Fix:** count uncompressed bytes as they are read and compare them with the listed size before completing either streamed method. A mismatch stops the pack and removes the partial archive, preserving the previous IPA and its reuse index. Regression tests cover growth and shrinkage with both deflate and store.
 - **Found on:** synthetic IPA inputs while reviewing [PR #279](https://github.com/seedds/nxnative/pull/279); no game files required.
 
+### Packing the game image into an IPA takes minutes on one core
+
+- **Symptom:** the first pack of an IPA with bundled game files sits in `pack IPA` for minutes with one core busy, also when the game's files hardly shrink.
+- **Cause:** `pack_ipa.py` deflated each file over 256 MB on its writer thread. The RomFS image, the shader library image and the bundled pipeline archive are such files. The profile's `zip_store` suffixes do not reach files inside the RomFS image, so the packer spent the same time on data that was compressed already.
+- **Fix:** `Zip.stream` cuts such a file into 4 MB blocks that the packer's thread pool deflates. Each block is primed with the 32 KB before it and ends with a sync flush, so the entry stays one deflate stream. A block whose sample (16 pieces of 16 KB) does not shrink by 1/64 is written as stored deflate blocks. At most two blocks a core are in memory, input and output (16 MB a core, plus the zlib state). An entry whose whole deflate is not smaller is still stored. `.img` does not belong in `zip_store`: it would also store the shader library, which deflate cuts by 45%.
+- **Measured** on an M5 Pro with 6 workers, two interleaved rounds, load average 15 to 32: Skyward Sword HD's whole image (7.55 GB) 189 and 333 s to 40 and 67 s, 0.002% larger. 4.56 GB of Ocarina of Time's image 74 and 76 s to 4.2 and 5.4 s, 0.15% larger. With the fix only, Ocarina's whole image (26.2 GB) took 48 s and its Mac app's shader library (5.43 GB) 24 s. A repeat pack of unchanged files, a `--romfs separate` build's image and a Mac app never paid this cost.
+- **Check:** `test_pack_ipa.py`. For all four files, `unzip -t` and Python's `zipfile` pass, and what `bsdtar` extracts has the source's SHA-256. An install on a device has not been run.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) and [Skyward Sword HD](../../dm/games/01002DA013484000/README.md#found-on-this-game). Applies to every IPA with a file over 256 MB.
+
 ### An empty icon file gives the app a blank icon and the log names it as the icon
 
 - **Symptom:** the build logs `app icon: <file>` and succeeds, but the app's home-screen icon is blank.

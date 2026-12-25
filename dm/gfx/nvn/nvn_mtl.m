@@ -42866,6 +42866,7 @@ int mtl_snap_on(void) {
     if (v) MLOG("present snapshots (DM_PRESENT_SNAP=%d): each present is copied into a ring of %d host textures, so the screen never samples the game's texture", n, g_snap_n);
     return v;
 }
+unsigned mtl_snap_capacity(void) { return mtl_snap_on() && !atomic_load(&g_present_discard) ? (unsigned)g_snap_n : 0; }
 static void snap_commit_wait(uint64_t v) { if (v) rec_note_wait(&g_snap_cmt, v); }
 static void snap_drain(int strict) {
     // Display tickets may have been dropped during suspend, but their copies still belong to the Metal 4 queue.

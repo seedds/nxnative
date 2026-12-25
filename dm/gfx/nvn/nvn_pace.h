@@ -6,6 +6,20 @@
 
 typedef struct { uint64_t target; } nvn_pacer;
 
+// Guest texture indices can jump when the game changes its active count. Snapshot slots
+// rotate in present order, independently of those indices. Pace against both resources:
+// allowing a third guest image to borrow an extra period from a two-slot ring makes the
+// next contraction spend it all at once. The actual GPU and display tickets still apply.
+typedef struct { uint64_t release[4]; } nvn_pace_history;
+static inline void nvn_pace_record(nvn_pace_history *h, uint64_t release) {
+    for (unsigned i = 3; i; i--) h->release[i] = h->release[i - 1];
+    h->release[0] = release;
+}
+static inline uint64_t nvn_pace_acquire(const nvn_pace_history *h, unsigned slots, uint64_t texture_at) {
+    if (slots >= 2 && slots <= 4 && h->release[slots - 1] > texture_at) return h->release[slots - 1];
+    return texture_at;
+}
+
 // now: monotonic clock (ns); period: this frame's period (ns, 0 = no wait). Returns the ns to wait (0 = present immediately) and updates the internal target time.
 static inline uint64_t nvn_pace(nvn_pacer *p, uint64_t now, uint64_t period) {
     if (!period || !p->target) { p->target = now; return 0; }

@@ -34,6 +34,36 @@ int main(void) {
             double fps = 1000.0 / ((t - t100) / 1e9); int ok = fps > 59.9 && fps < 60.1; n++; fail += !ok;
             printf("%d textures, the beat paces, 1 ms of work             %6.2f fps (60) %s\n", ntex, fps, ok ? "✓" : "✗");
         }
+        // A two-slot snapshot ring and a guest alternating 2 and 3 active images. The third
+        // image comes back first when enabled. Without the ring's deadline the clock gains
+        // a period during the expansion, then the first two-image acquire repays it at once.
+        for (int snaps = 0; snaps <= 2; snaps += 2) {
+            nvn_pacer q = {0}; nvn_pace_history history = {0};
+            uint64_t avail[3] = {0}, t = 1000 * MS, t100 = 0, worst = 0;
+            for (int k = 0; k < 1100; k++) {
+                int j = k % 80, idx = j < 20 ? j % 2 : (2 + j - 20) % 3;
+                uint64_t at = nvn_pace_acquire(&history, snaps, avail[idx]), prev = t;
+                if (at > t) t = at;
+                t += 15 * MS;
+                if (k == 99) t100 = t;
+                if (k >= 100 && t - prev > worst) worst = t - prev;
+                avail[idx] = t + nvn_pace(&q, t, P) + P;
+                nvn_pace_record(&history, avail[idx]);
+            }
+            double fps = 1000.0 / ((t - t100) / 1e9);
+            int ok = snaps ? worst == P && fps > 59.99 && fps < 60.01 : worst == 2 * P;
+            n++; fail += !ok;
+            printf("2/3 active images, %d snapshots, worst interval %.3f ms, %.2f fps %s\n", snaps, worst / 1e6, fps, ok ? "✓" : "✗");
+        }
+        {
+            nvn_pace_history h = {0};
+            nvn_pace_record(&h, 11); nvn_pace_record(&h, 29); nvn_pace_record(&h, 43);
+            int ok = nvn_pace_acquire(&h, 2, 0) == 29 && nvn_pace_acquire(&h, 3, 0) == 11 &&
+                     nvn_pace_acquire(&h, 4, 0) == 0 && nvn_pace_acquire(&h, 2, 50) == 50 &&
+                     nvn_pace_acquire(&h, 0, 7) == 7;
+            n++; fail += !ok;
+            printf("snapshot deadlines preserve later texture releases and ring depth %s\n", ok ? "✓" : "✗");
+        }
         // The display link paces 18,000 frames 12.5 ms apart (Ocarina of Time on a 120 Hz variable-refresh link), then goes silent and the beat takes over: the first wait
         // for a slot is within one period of the last present (stepping the beat for the link's frames left it 75 s ahead), and the beat then runs at the period
         for (int ntex = 2; ntex <= 3; ntex++) {

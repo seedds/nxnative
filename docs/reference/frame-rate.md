@@ -670,6 +670,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) on Mac during recovery from 30 fps. [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) also acquired the same image twice in a row when entering four-player split screen ([PR #4290](https://github.com/seedds/nxnative/pull/4290)).
 - **Check:** `t_nvn` covers `2 → 3`, `3 → 2` after both `0 1 2` and `0 1 2 0 1`, `1 → 2`, recurring count changes, and brief and sustained `2 → 3` expansions.
 
+### A third guest texture borrowed a period from a two-slot snapshot ring
+
+- **Symptom:** With host-clock pacing and two snapshots, switching between two and three active guest images caused an occasional 33 ms frame at 60 fps. The GPU and the frame-step controller still reported work inside the budget.
+- **Cause:** The acquire's clock deadline followed the guest texture index alone. Enabling another texture let the guest submit up to a period early. Disabling it later made the next acquire repay the accumulated lead. The host's snapshot ring still rotated in present order throughout.
+- **Fix:** Each window records the last four release deadlines in present order. When there are fewer snapshot slots than guest textures, acquire respects both the guest texture deadline and the corresponding snapshot slot deadline. The display link, real GPU tickets and snapshot availability checks keep their existing roles. `t_pace` reproduces the expansion and contraction with 15 ms of work per frame.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate).
+
 ### Odd present intervals on the 30 Hz display link
 
 - **Symptom:** Donkey Kong Bananza ran its heavy areas at 15 fps where its GPU took about 46 ms a frame: the frames came every 66.7 ms, and the presentation thread spent 85% of its time in `nvnWindowAcquireTexture` waiting for display-link ticks.

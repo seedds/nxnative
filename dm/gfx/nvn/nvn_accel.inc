@@ -573,6 +573,6 @@ static void as_exec_bind(const p_bind_as *p) {
     if(p->stage>=9 || p->index>=32)MDIE("[RED] invalid acceleration-structure binding stage %u slot %u",p->stage,p->index);
     if(S.acceleration[p->stage][p->index]!=p->address) {
         S.acceleration[p->stage][p->index]=p->address;
-        if(p->stage<NVN_RESOURCE_STAGES) g_args_gen[p->stage]++;
+        if(p->stage<NVN_RESOURCE_STAGES) args_dirty(p->stage);  // the AS address table in c0 changes too
     }
 }

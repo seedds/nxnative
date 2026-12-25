@@ -876,7 +876,7 @@ def build_job_steps(
     if job == 'lint-c':
         tidy_cmd = [sys.executable, 'dm/tools/lint_c.py', 'tidy', '--cache-dir', 'dm/host/gen/lint-c-cache', '-j', str(parallel)]
         if base and not partial_c_files:
-            tidy_cmd += ['--against', base]
+            tidy_cmd += ['--against', base, '--changed-since', base]
         if partial_c_files:
             tidy_cmd += partial_c_files
         label = f'clang-tidy (fast: {len(partial_c_files)} changed sources)' if partial_c_files else 'clang-tidy ratchet (cached)'

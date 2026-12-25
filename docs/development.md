@@ -308,7 +308,10 @@ is a ratchet like the Python one: `dm/tools/lint_c_baseline.tsv` counts the
 findings per file and check (no line numbers, so moving code changes nothing),
 and the job fails when a file has more findings of a check than listed, when it
 has fewer (a fixed finding still listed), and when a pull request's baseline
-grew over its base's. So the baseline only shrinks: a new finding is fixed, or,
+grew over its base's. On a pull request it leaves out the tests the change does
+not touch (`--changed-since`): most graphics tests include the renderer, so a
+change to it had clang-tidy read it again some 220 times. The renderer itself is
+checked, and the push to main checks every source, fixed findings included. So the baseline only shrinks: a new finding is fixed, or,
 when it is a false positive, silenced on its line with `// NOLINT(<check>)` and
 a reason. Apple's toolchain has no clang-tidy: use the LLVM release CI
 downloads (`LLVM_VERSION` in the workflow, from

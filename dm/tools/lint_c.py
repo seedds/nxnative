@@ -10,13 +10,16 @@
 #                           on its line with `// NOLINT(<check>)` and a reason)
 #             --rebaseline  writes every current finding: only with a raised LLVM_VERSION in .github/workflows/lint-c.yml, whose findings change with it
 #             --against REV fails when the baseline has an entry or a count that REV's has not, unless LLVM_VERSION increased since REV (CI uses the pull request's base)
+#             --changed-since REV leaves out the test sources that are as at REV and have no current result in the cache. Most GPU tests include the renderer they test,
+#                           so one line in nvn_mtl.m re-checked it some 220 times over, a quarter of an hour on GitHub's runner. The renderer itself is always checked, and a
+#                           run that left sources out does not report fixed findings. CI uses it on pull requests; a push to main checks every source
 #           --report FILE writes every finding with its line. Sources named on the command line are checked alone: quicker while fixing, but such a run does not report fixed
 #           findings (a file's findings also come from the sources including it).
 # Under GitHub Actions, tidy also writes to the job summary.
 # LLVM's clang-tidy is needed (Apple's toolchain has none): LLVM=<folder with bin/> (a release from github.com/llvm/llvm-project), else Homebrew's llvm@23 or llvm, else PATH.
 # The baseline names the LLVM it was made with, the release CI downloads (LLVM_VERSION in .github/workflows/lint-c.yml; test_lint_c.py keeps the two in step); another major
 # version finds other things, and tidy says so.
-# Usage: lint_c.py compdb [--game ID] | tidy [--update | --rebaseline] [--against REV] [--report FILE] [--cache-dir DIR] [-j N] [FILE...]
+# Usage: lint_c.py compdb [--game ID] | tidy [--update | --rebaseline] [--against REV] [--changed-since REV] [--report FILE] [--cache-dir DIR] [-j N] [FILE...]
 import argparse, collections, concurrent.futures, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -294,13 +297,25 @@ def against(rev, base):
     if grown: print(f'lint_c: the baseline gained {len(grown)} entries over {rev}: fix the new findings instead, or silence a false positive with // NOLINT(<check>) (it only shrinks)')
     return 1 if grown else 0
 
+TEST_DIRS = ('dm/gfx/tests/', 'dm/gfx/tex/tests/', 'dm/host/tests/')
+
+def untouched_tests(rev):
+    # a function telling whether a source is a test this checkout has as REV has it; None when the change can move the findings of any source, or git cannot tell
+    r = git('diff', '--name-only', rev)
+    if r.returncode: print(f'lint_c: no diff against {rev}: checking every source'); return None
+    changed = set(r.stdout.split('\n'))
+    if changed & {'.clang-tidy', 'dm/tools/lint_c.py', BASELINE.relative_to(REPO).as_posix(), WORKFLOW}: return None
+    shared = tuple(d for d in TEST_DIRS if any(c.startswith(d) and not c.endswith((*SOURCES, '.py', '/Makefile')) for c in changed))   # a header the folder's tests share
+    return lambda f: (r := rel(f) or '').startswith(TEST_DIRS) and r not in changed and not (shared and r.startswith(shared))
+
 def tidy(args):
     tool = llvm_tool('clang-tidy')
     version = re.search(r'LLVM version (\S+)', subprocess.run([tool, '--version'], capture_output=True, text=True).stdout)
     version = f'LLVM {version.group(1)}' if version else 'an unknown LLVM'
     dbf = DB_DIR / 'compile_commands.json'
     if not dbf.exists(): sys.exit(f'{dbf.relative_to(REPO)} is missing: run lint_c.py compdb first')
-    if (args.update or args.rebaseline) and args.files: sys.exit('--update and --rebaseline write the whole baseline: run them without files')
+    if (args.update or args.rebaseline) and (args.files or isinstance(getattr(args, 'changed_since', None), str)):
+        sys.exit('--update and --rebaseline write the whole baseline: run them without files and without --changed-since')
     db_entries = json.loads(dbf.read_text())
     entry_by_file = {e['file']: e for e in db_entries}
     files = [e['file'] for e in db_entries]
@@ -328,6 +343,12 @@ def tidy(args):
             to_run.append(f)
     else:
         to_run = list(files)
+    since = getattr(args, 'changed_since', None)
+    untouched = untouched_tests(since) if isinstance(since, str) else None
+    skipped = [f for f in to_run if untouched(f)] if untouched else []
+    if skipped:
+        left_out = set(skipped); to_run = [f for f in to_run if f not in left_out]
+        print(f'lint_c: left out {len(skipped)} test sources unchanged since {since}', flush=True)
     done = hits
     if cache_dir:
         print(f'lint_c cache: {hits} hits, {len(to_run)} misses (of {len(files)} sources)', flush=True)
@@ -360,7 +381,7 @@ def tidy(args):
         shrunk = shrink(base, counts)
         write_baseline(shrunk, f'LLVM {made}' if made else version)
         print(f'lint_c: baseline {sum(base.values())} -> {sum(shrunk.values())} findings'); base = shrunk
-    worse, better = compare(counts, base, partial=bool(args.files))
+    worse, better = compare(counts, base, partial=bool(args.files or skipped))
     md = []
     for (f, c), n, b in worse:
         print(f'{f}: {c}: {n} findings, the baseline has {b}')
@@ -387,6 +408,7 @@ def main():
     g.add_argument('--update', action='store_true', help='shrink the baseline to the findings the code still has')
     g.add_argument('--rebaseline', action='store_true', help='write every current finding (only after raising LLVM_VERSION)')
     p.add_argument('--against', metavar='REV', help='also fail when the baseline grew over the one at REV')
+    p.add_argument('--changed-since', metavar='REV', help='leave out the test sources unchanged since REV that the cache does not cover')
     p.add_argument('--report'); p.add_argument('--cache-dir', help='directory for per-TU clang-tidy cache')
     p.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
     p.add_argument('files', nargs='*')

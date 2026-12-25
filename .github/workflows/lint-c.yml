@@ -81,10 +81,11 @@ jobs:
             lint-c-${{ env.LLVM_VERSION }}-${{ hashFiles('.clang-tidy', '.github/workflows/lint-c.yml') }}-
       - name: Compile database (dry runs of the Makefiles)
         run: python3 dm/tools/lint_c.py compdb
+      # A pull request leaves out the tests it does not touch (most include the renderer, so a change to it would check it again some 220 times); a push to main checks them all
       - name: clang-tidy against the baseline
         run: |
           mkdir -p logs
-          python3 dm/tools/lint_c.py tidy --cache-dir "$HOME/.cache/nxnative-lint-c" -j "$(sysctl -n hw.ncpu)" --report logs/clang-tidy.txt ${{ github.event_name == 'pull_request' && '--against HEAD^1' || '' }}
+          python3 dm/tools/lint_c.py tidy --cache-dir "$HOME/.cache/nxnative-lint-c" -j "$(sysctl -n hw.ncpu)" --report logs/clang-tidy.txt ${{ github.event_name == 'pull_request' && '--against HEAD^1 --changed-since HEAD^1' || '' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

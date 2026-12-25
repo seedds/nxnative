@@ -307,6 +307,20 @@ int main(void) {
     nvn_gpu_keep_cap(&k, T2); feed(&k, 2 * T2, 1, &t);
     CHECK(nvn_gpu_keep_step(&k, t, 25, 1) == GPU_KEEP_EV_SUSTAIN_END && !nvn_gpu_keep_spin(&k) && k.fails == 0 && !k.armed, "cap change with a slow frame still ends sustain cleanly without counting a failure");
 
+    // 40 fps (3/120 s = 25 ms) against 60 fps (2/120 s = 16.67 ms) is exactly 1.5x: must count as a longer hold and probe (DM_FPS_40_STEP),
+    // and 30 fps (4/120 s = 33.3 ms) against a 40 fps cap (3/120 s = 25 ms, 1.33x) must also count as a longer hold and probe.
+    const double T40 = 3.0 / 120.0;
+    k = (nvn_gpu_keep){0}; t = 0;
+    feed(&k, T1, 60, &t); feed(&k, T40, 1, &t);
+    CHECK(nvn_gpu_keep_longer(&k) && !nvn_gpu_keep_scripted(&k) && nvn_gpu_keep_step(&k, t, 14.5, 1) == GPU_KEEP_EV_START && nvn_gpu_keep_spin(&k),
+          "60 -> 40 fps (1.5x hold 3) counts as longer hold and starts GPU clock probe");
+    t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 13.0, 1) == GPU_KEEP_EV_WON && !nvn_gpu_keep_spin(&k), "40 -> 60 fps return wins probe");
+    k = (nvn_gpu_keep){0}; t = 0;
+    nvn_gpu_keep_cap(&k, T40); feed(&k, T40, 60, &t); feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_longer(&k) && !nvn_gpu_keep_scripted(&k) && nvn_gpu_keep_step(&k, t, 20.0, 1) == GPU_KEEP_EV_START,
+          "40 -> 30 fps (1.33x hold 4 vs 3) counts as longer hold and starts GPU clock probe");
+
     printf("t_gpu_keep: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

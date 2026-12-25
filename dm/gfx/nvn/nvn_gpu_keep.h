@@ -34,7 +34,7 @@
 #pragma once
 #include <stdint.h>
 
-#define GPU_KEEP_LONGER 1.5                 // a present period above this many times the shortest one seen is a longer hold (2 vsyncs against 1, 3 against 2)
+#define GPU_KEEP_LONGER 1.25                // a present period above this many times the shortest one seen is a longer hold (2 vsyncs against 1, 3 against 2 = 1.5x, 4 against 3 = 1.33x)
 #define GPU_KEEP_SCRIPTED 2.5               // and at this many times or more, a hold the game chose: not probed (3 vsyncs against 1)
 #define GPU_KEEP_SETTLE 30                  // presents in a row at one period before it can be the shortest hold (half a second at 60 fps)
 #define GPU_KEEP_HOLD_NS 4000000000ull      // time (with >= GPU_KEEP_SETTLE presents) a shorter hold must last before clearing losses / DONE (longer than nvn_fstep's 3 s FSTEP_PROBE_MAX)

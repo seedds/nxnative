@@ -12609,8 +12609,17 @@ void mtl_dbnd_stats(uint64_t *ops, uint64_t *draws, uint64_t *calls, uint64_t *e
 static int g_enc_vis, g_enc_has_vis;   // This encoder's current visibility count mode (0 off / slot number + 1), and whether a visibility buffer is attached
 static int g_pso_dirty = 1, g_dss_dirty = 1;   // Pipeline / depth-stencil related state was changed during replay
 static uint64_t g_pso_st_sgen = 1, g_mpso_sgen = 1;   // g_pso_st_sgen: pipeline non-program state (including vertex layout); g_mpso_sgen: non-vertex pipeline state (mesh pipelines & bz_bind)
-#define PSO_DIRTY()      do { g_pso_dirty = 1; g_pso_st_sgen++; g_mpso_sgen++; } while (0)
-#define PSO_DIRTY_V()    do { g_pso_dirty = 1; g_pso_st_sgen++; } while (0)
+// g_pso_xgen: bumped when a pipeline may have left the pipeline tables (pso_cache_rotate_all) and by every PSO_DIRTY whose reason is not the content of the blend, colour, channel mask
+// and multisample state (PSO_DIRTY_S) or of the vertex layout (PSO_DIRTY_V), and that is not PSO_DIRTY_R's: the next draw fetches its pipeline again, and nothing a kept
+// pipeline is made from has changed (the rasterizer discard switch, under which no pipeline is kept or found by its state; a texture copy or DrawTexture that drew in an encoder
+// of its own with its own pipeline, and left S as it was). A program's pipelines kept by what they were made from (pso_keyed_find) are good while g_pso_xgen stands.
+// g_pso_bs_stale / g_pso_vl_stale: that content changed since its number was taken (pso_keyed_sync)
+static uint64_t g_pso_xgen = 1; static uint8_t g_pso_bs_stale = 1, g_pso_vl_stale = 1;
+static uint64_t g_pso_keyed_hit, g_pso_keyed_miss;   // draws that found their program's pipeline by its numbers (pso_keyed_find), and that asked pso_get_
+#define PSO_DIRTY()      do { g_pso_dirty = 1; g_pso_st_sgen++; g_mpso_sgen++; g_pso_xgen++; g_pso_bs_stale = g_pso_vl_stale = 1; } while (0)
+#define PSO_DIRTY_S()    do { g_pso_dirty = 1; g_pso_st_sgen++; g_mpso_sgen++; g_pso_bs_stale = 1; } while (0)
+#define PSO_DIRTY_R()    do { g_pso_dirty = 1; g_pso_st_sgen++; g_mpso_sgen++; } while (0)
+#define PSO_DIRTY_V()    do { g_pso_dirty = 1; g_pso_st_sgen++; g_pso_vl_stale = 1; } while (0)
 #define PSO_DIRTY_PROG() do { g_pso_dirty = 1; } while (0)
 static uint64_t g_stat_args_enc, g_stat_args_reuse, g_stat_args_patch;   // Argument buffer: new-encode / reuse / patched (only CBUF slots written again) counts
 static uint64_t g_stat_draw, g_stat_pass, g_bw_load, g_bw_store, g_pass_full_rw, g_udc_saved_bytes;   // Bandwidth ledger: attachment load / store bytes, number of full load-store passes
@@ -14129,7 +14138,7 @@ static void shmap_read(void) {
     MLOG("shader route B (translated Switch originals): shader map %lu entries (%s), metallib directory %s", (unsigned long)g_shmap.count, path.UTF8String, g_msl_dir.UTF8String);
 }
 
-@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn; NSString *u_name; id<MTLLibrary> ulib; NSMutableDictionary *ufn; int u_side, ulib_state, u_alpha, u_logic, u_dual, u_depth;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
+@interface NvShader : NSObject { @public uint64_t vlp_of, vlp_id;   /* pso_keyed_vl: the number of what this vertex shader reads of the vertex layout numbered vlp_of */ id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn; NSString *u_name; id<MTLLibrary> ulib; NSMutableDictionary *ufn; int u_side, ulib_state, u_alpha, u_logic, u_dual, u_depth;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     int early_read_only;   // the early depth entry can discard and requires a read-only test
     int sb_live;   // an eligible c[0] bounded storage binding did not fit its direct Metal buffer (sb_note): its pipelines keep the length-table tests from then on
@@ -14191,7 +14200,11 @@ typedef struct { int8_t fx[32]; uint8_t fbmask, lmap[8]; } bf_key;
 #include "nvn_feedback.h"
 @class NvRayProgram;
 enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved
-@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub, ad_built, ad_lw, ad_lbl; uint16_t ad_ltex; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags; } @end   // c_sw / c_iw / c_img / ad_*: prog_swrites, udc_note_draw's image write, image_prepare's written image slots, ad_draw's writer/reader masks (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
+// A pipeline of a program with the numbers of what it was made from (pso_keyed_find): g_pso_xgen, the numbers of what its vertex shader reads of the layout, of the blend state and of the pass formats, the draw's
+// packed flags (pso_flags) and whether raw global memory needs the wide table (pso_key.gmem_wide)
+typedef struct { void *ps; uint64_t xgen, vl, bs, pf; uint8_t flags, gw; } pso_kent;
+enum { PSO_K_WAYS = 8 };
+@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub, ad_built, ad_lw, ad_lbl; uint16_t ad_ltex; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags; pso_kent pso_k[PSO_K_WAYS]; } @end   // c_sw / c_iw / c_img / ad_*: prog_swrites, udc_note_draw's image write, image_prepare's written image slots, ad_draw's writer/reader masks (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
 static void ad_draw(__unsafe_unretained NvProg *pr);
 @implementation NvProg @end
 // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
@@ -18237,7 +18250,7 @@ static inline void state_restore_caches(void) {
     g_ed_dirty = ED_ALL_DYN;
     g_vattr_gen++; g_vstream_gen++;
     g_vbuf_unaligned_mask = 0x10000u; g_vbuf_dirty = 0xffffu; g_vbuf_ubd_clean = 0;
-    g_pso_st_sgen++; g_mpso_sgen++;
+    g_pso_st_sgen++; g_mpso_sgen++; g_pso_bs_stale = g_pso_vl_stale = 1;
 }
 static int g_state_inited;
 static void state_reset(void) {
@@ -22545,6 +22558,7 @@ static int hybrid_on(void) {
 static nvn_hmap g_pso_hy = {.klen = sizeof(pso_key)};   // pulling pipelines by the key they stand in for (submit thread)
 static nvn_hmap g_pso_hy_evict = {.klen = sizeof(pso_key)}, g_pso_hy_warm = {.klen = sizeof(pso_key)};
 static int g_pso_pull;   // the pipeline pso_get_ returned reads its vertex streams through the layout block
+static int g_pso_unstable;   // pso_get_ may return another pipeline for the same key later (a layout waiting for its pulling pipeline, DM_PSO_PULL_ALL): not kept by key (pso_keyed_put)
 static _Atomic uint64_t g_hy_draws, g_hy_made, g_hy_none, g_hy_kicked, g_hy_ns;   // draws with a pulling pipeline, pulling pipelines made, misses with no pulling base ready, pulling bases built for later, time
 static NSMutableSet<NSData *> *g_hy_kick_set; static os_unfair_lock g_hy_lock = OS_UNFAIR_LOCK_INIT;
 static MTLRenderPipelineDescriptor *pso_desc_pull(const pso_key *k, NvShader *vs, NvShader *fs) {   // pso_desc's pipeline with the pulling entry point and no vertex descriptor
@@ -22636,6 +22650,13 @@ void mtl_pso_line(char *o, size_t n) {
                  (unsigned long long)g_bc_draws, (unsigned long long)g_bc_skipped_fs, (unsigned long long)g_bc_loaded);
     }
     pca = ca; pcr = cr; pcb = cb; pcl = cl; pcn = cn;
+    static uint64_t pkh, pkm;
+    if (g_pso_keyed_hit > pkh || g_pso_keyed_miss > pkm) {
+        size_t o4 = strlen(o);
+        snprintf(o + o4, n > o4 ? n - o4 : 0, "; draws whose pipeline state or pass changed: %llu found their program's pipeline by its state, %llu asked the pipeline table (DM_NVN_PSO_KEYED)",
+                 (unsigned long long)(g_pso_keyed_hit - pkh), (unsigned long long)(g_pso_keyed_miss - pkm));
+        pkh = g_pso_keyed_hit; pkm = g_pso_keyed_miss;
+    }
 }
 
 // ---- Prebuild: the base of every shader pair of the game, into the pipeline archive ----
@@ -23056,6 +23077,7 @@ static id<MTLRenderPipelineState> sm_amp_get(const pso_key *k, NvShader *vs, NvS
     return nil;
 }
 static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t vbuf_bias) {
+    g_pso_unstable = 0;
     g_pso_pull = 0;   // set again only where a pulling pipeline is returned: a stale 1 made the next draw, whose pipeline came from the cache, bind the layout block instead of its streams
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (!vs) { RED_ONCE(13, "program has no vertex shader (or it is not mapped)"); return NULL; }
@@ -23080,8 +23102,10 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
     // draw that has a pulling pipeline ready (hybrid_get) draws with it, never with the pipeline for its layout
     { static int all = -1; if (all < 0) { const char *ev = getenv("DM_PSO_PULL_ALL"); all = ev && !strcmp(ev, "1"); if (all) MLOG("DM_PSO_PULL_ALL=1: every draw with a pulling pipeline draws with it (diagnostic)"); }
       if (!g_pso_lmap) {
-          __unsafe_unretained id<MTLRenderPipelineState> h = pull_conversion(vs, &k) ? pull_pso(&k, vs, fs) : all && hybrid_on() ? hybrid_get(&k, vs, fs) : nil;
+          int conv = pull_conversion(vs, &k);
+          __unsafe_unretained id<MTLRenderPipelineState> h = conv ? pull_pso(&k, vs, fs) : all && hybrid_on() ? hybrid_get(&k, vs, fs) : nil;
           if (h) { g_pso_pull = 1; return (__bridge void *)h; }
+          if (conv || all) g_pso_unstable = 1;   // the layout's own pipeline for now: the pulling one takes over once it is made
       } }
     void *cached = pso_gen_get(&g_pso, &g_pso_evict, &g_pso_warm, &k);
     PD("J pipeline source=draw pass=%llu key=%016llx cache=%d vs=%s fs=%s depth=%u stencil=%u samples=%u", g_pass.serial,
@@ -30269,10 +30293,10 @@ static inline void state_bind_state(const void *a) {
     const p_bind_state *b = a;
     switch (b->kind) {
         case 0: { blend_st bs; memcpy(&bs, b->bytes, sizeof bs); bs.pad = 0; blend_st *d = &S.blend[bs.target];
-            if (state_ne(d, &bs, sizeof bs)) { *d = bs; PSO_DIRTY(); } break; }
-        case 1: if (state_ne(&S.color, b->bytes, sizeof S.color)) { memcpy(&S.color, b->bytes, sizeof S.color); PSO_DIRTY(); } break;
-        case 2: if (state_ne(&S.chmask, b->bytes, sizeof S.chmask)) { memcpy(&S.chmask, b->bytes, sizeof S.chmask); PSO_DIRTY(); } break;
-        case 3: if (state_ne(&S.ms, b->bytes, sizeof S.ms)) { memcpy(&S.ms, b->bytes, sizeof S.ms); PSO_DIRTY(); } break;
+            if (state_ne(d, &bs, sizeof bs)) { *d = bs; PSO_DIRTY_S(); } break; }
+        case 1: if (state_ne(&S.color, b->bytes, sizeof S.color)) { memcpy(&S.color, b->bytes, sizeof S.color); PSO_DIRTY_S(); } break;
+        case 2: if (state_ne(&S.chmask, b->bytes, sizeof S.chmask)) { memcpy(&S.chmask, b->bytes, sizeof S.chmask); PSO_DIRTY_S(); } break;
+        case 3: if (state_ne(&S.ms, b->bytes, sizeof S.ms)) { memcpy(&S.ms, b->bytes, sizeof S.ms); PSO_DIRTY_S(); } break;
         case 4: if (state_ne(&S.poly, b->bytes, sizeof S.poly)) { memcpy(&S.poly, b->bytes, sizeof S.poly); g_ed_dirty |= ED_CULL | ED_WIND | ED_FILL | ED_BIAS | ED_CLIP; } break;
         case 5: if (state_ne(&S.ds, b->bytes, sizeof S.ds)) { memcpy(&S.ds, b->bytes, sizeof S.ds); g_dss_dirty = 1; } break;
     }
@@ -30450,7 +30474,7 @@ static int state_op(uint32_t op, const void *a) {
         case OP_TF_BIND: { const p_tf_bind *b = a; if (b->index >= 0 && b->index < 4) S.tf[b->index] = *b; break; }
         case OP_TF_STATE: { const p_tf_state *b = a; S.tf_on = b->what == 0 || b->what == 3; break; }
         case OP_PRIM_RESTART: S.restart = *(const p_prim_restart *)a; break;
-        case OP_RAST_DISCARD: S.rast_discard = ((const p_rast_discard *)a)->on; PSO_DIRTY(); g_ed_dirty |= ED_SC | ED_CULL | ED_DBND; break;
+        case OP_RAST_DISCARD: S.rast_discard = ((const p_rast_discard *)a)->on; PSO_DIRTY_R(); g_ed_dirty |= ED_SC | ED_CULL | ED_DBND; break;
         default: return 0;
     }
     return 1;
@@ -35132,6 +35156,90 @@ static uint8_t bias_clamp_mode_for(NvProg *pr, int has_color, int has_depth, int
     return mode;
 }
 static inline uint8_t draw_bias_clamp(NvProg *pr) { return bias_clamp_mode_for(pr, g_pass.has_color, g_pass.hd, 1); }
+// A program's pipelines by what a pipeline is made from (DM_NVN_PSO_KEYED, on; =0 off, ab with DM_AB). The per-program entry above (pso_c_*) stands for one pass and until the next
+// change of any pipeline state, so a program drawn again after another one's blend state or vertex layout, or in the next pass, asked pso_get_ again: fill a 424-byte key, hash it,
+// compare it. Ocarina of Time's Hyrule Field asked 980 times a frame for 2,600 draws, 5% of the replay thread; 10 of those found the entry. What pso_key_fill reads is the program's
+// shaders, the pass's formats and sample count, the blend, colour, channel mask and multisample state, the vertex attributes and streams, and what the draw packs into pso_flags
+// (pso_key.gmem_wide besides, kept beside them). So each of the three pieces of state gets a number that stands for its content (pso_cid: the same bytes give the same number while
+// their table lasts, other bytes or bytes met again after the table was emptied a number never given before), and a program keeps PSO_K_WAYS pipelines with the numbers they were made
+// under. A draw that finds its numbers there has the pipeline pso_get_ would return, without the key. Entries are made and read only where the single entry is (no vertex buffer
+// bias, rasterizer discard, slice-merged pass or tile read, the replay thread) and only for a pipeline pso_get_ returns for good (g_pso_unstable, g_pso_pull); they fall with
+// g_pso_xgen, which every PSO_DIRTY() of another reason bumps, the pipeline tables' rotation among them, so an entry never outlives its pipeline's place in g_pso
+enum { PSO_CID_BYTES = 384 };
+typedef struct { uint64_t id; uint32_t len; uint8_t b[PSO_CID_BYTES]; } pso_cid_row;
+typedef struct { pso_cid_row *rows; uint32_t cap, n; } pso_cid_tab;   // cap: a power of two; open addressing, emptied whole when three quarters full
+enum { PSO_CID_ROWS = 256, PSO_CID_VL_ROWS = 1024 };
+static pso_cid_row g_pso_vl_rows[PSO_CID_VL_ROWS], g_pso_vlp_rows[PSO_CID_VL_ROWS], g_pso_bs_rows[PSO_CID_ROWS], g_pso_pf_rows[PSO_CID_ROWS];
+static pso_cid_tab g_pso_vl_tab = {g_pso_vl_rows, PSO_CID_VL_ROWS, 0}, g_pso_vlp_tab = {g_pso_vlp_rows, PSO_CID_VL_ROWS, 0}, g_pso_bs_tab = {g_pso_bs_rows, PSO_CID_ROWS, 0}, g_pso_pf_tab = {g_pso_pf_rows, PSO_CID_ROWS, 0};
+static uint64_t g_pso_cid_next = 1, g_pso_vl_id, g_pso_bs_id, g_pso_pf_id, g_pso_pf_pass;
+static uint64_t pso_cid(pso_cid_tab *t, const uint8_t *b, uint32_t len) {
+    uint32_t mask = t->cap - 1, i = (uint32_t)nvn_hm_hash(b, len) & mask;
+    for (;; i = (i + 1) & mask) {
+        pso_cid_row *r = &t->rows[i];
+        if (!r->id) break;
+        if (r->len == len && !memcmp(r->b, b, len)) return r->id;
+    }
+    if ((t->n + 1) * 4 > t->cap * 3) {   // every content gets a new number from here on: the entries made under the old ones are found no more, which costs their draws one question each
+        memset(t->rows, 0, (size_t)t->cap * sizeof *t->rows); t->n = 0; i = (uint32_t)nvn_hm_hash(b, len) & mask;
+    }
+    pso_cid_row *r = &t->rows[i];
+    r->len = len; memcpy(r->b, b, len); r->id = g_pso_cid_next++; t->n++;
+    return r->id;
+}
+static __attribute__((noinline)) void pso_keyed_sync(void) {
+    uint8_t b[PSO_CID_BYTES];
+    if (g_pso_vl_stale) {   // what pso_key_fill may read for any vertex shader: the attributes below S.nattr, and of the 16 streams those one of them names (the others as 0)
+        uint32_t n = S.nattr < 0 ? 0 : S.nattr > 32 ? 32 : (uint32_t)S.nattr, used = 0;
+        vs_st st[16]; memset(st, 0, sizeof st);
+        for (uint32_t a = 0; a < n; a++) { unsigned k = S.attr[a].stream; if (k < 16 && !(used >> k & 1)) { used |= 1u << k; st[k] = S.stream[k]; } }
+        memcpy(b, &n, 4); memcpy(b + 4, S.attr, 4 * (size_t)n); memcpy(b + 4 + 4 * (size_t)n, st, sizeof st);
+        g_pso_vl_id = pso_cid(&g_pso_vl_tab, b, 4 + 4 * n + (uint32_t)sizeof st); g_pso_vl_stale = 0;
+    }
+    if (g_pso_bs_stale) {
+        uint32_t o = 0;
+        memcpy(b + o, S.blend, sizeof S.blend); o += sizeof S.blend; memcpy(b + o, &S.color, sizeof S.color); o += sizeof S.color;
+        memcpy(b + o, &S.chmask, sizeof S.chmask); o += sizeof S.chmask; memcpy(b + o, &S.ms, sizeof S.ms); o += sizeof S.ms;
+        g_pso_bs_id = pso_cid(&g_pso_bs_tab, b, o); g_pso_bs_stale = 0;
+    }
+    if (g_pso_pf_pass != g_pass.serial) {
+        uint32_t f[11]; memcpy(f, g_pass.cfmt, sizeof g_pass.cfmt); f[8] = g_pass.dfmt; f[9] = g_pass.sfmt; f[10] = g_pass.samples;
+        g_pso_pf_id = pso_cid(&g_pso_pf_tab, (const uint8_t *)f, sizeof f); g_pso_pf_pass = g_pass.serial;
+    }
+}
+// What one vertex shader reads of the layout, as pso_key_fill copies it: each input's attribute when it is below S.nattr, with the stream that attribute names. A program is drawn
+// with many meshes whose layouts differ only in attributes its vertex shader does not read (half of the questions the layout's own number left in Hyrule Field): they give one
+// number here. Taken again only when the shader meets another layout (vlp_of)
+static __attribute__((noinline)) uint64_t pso_keyed_vl_slow(__unsafe_unretained NvShader *vs) {
+    struct { va_st a; vs_st s; } e[NVN_REFL_MAXV]; const nvn_refl *rf = &vs->rf; int nv = rf->nv < 0 ? 0 : rf->nv > NVN_REFL_MAXV ? NVN_REFL_MAXV : rf->nv;
+    memset(e, 0, sizeof e);
+    for (int v = 0; v < nv; v++) { int a = rf->v[v].nvn; if (a < 32 && a < S.nattr) { e[v].a = S.attr[a]; unsigned st = S.attr[a].stream; if (st < 16) e[v].s = S.stream[st]; } }
+    vs->vlp_id = pso_cid(&g_pso_vlp_tab, (const uint8_t *)e, (uint32_t)((size_t)nv * sizeof e[0])); vs->vlp_of = g_pso_vl_id;
+    return vs->vlp_id;
+}
+static inline uint64_t pso_keyed_vl(__unsafe_unretained NvShader *vs) { return __builtin_expect(vs->vlp_of == g_pso_vl_id, 1) ? vs->vlp_id : pso_keyed_vl_slow(vs); }   // after pso_keyed_sync
+_Static_assert(NVN_REFL_MAXV * (sizeof(va_st) + sizeof(vs_st)) <= PSO_CID_BYTES, "pso_cid_row holds a vertex shader's inputs");
+_Static_assert(4 + 32 * sizeof(va_st) + 16 * sizeof(vs_st) <= PSO_CID_BYTES && 8 * sizeof(blend_st) + sizeof(color_st) + sizeof(chmask_st) + sizeof(ms_st) <= PSO_CID_BYTES, "pso_cid_row holds the vertex layout and the blend state");
+static int pso_keyed_on(void) { static int m = -1; if (__builtin_expect(m < 0, 0)) { m = sw_mode("DM_NVN_PSO_KEYED", 1); if (m != 1) MLOG("DM_NVN_PSO_KEYED=%s: a program's pipelines by what they are made from %s", getenv("DM_NVN_PSO_KEYED"), m ? "alternate with the DM_AB phases" : "off: every change of pipeline state or pass asks the pipeline table"); } return sw_on(m); }
+static inline uint8_t pso_keyed_gw(void) { return atomic_load_explicit(&g_gmem_need_radix, memory_order_relaxed) != 0; }
+static inline void *pso_keyed_find(__unsafe_unretained NvProg *pr, uint8_t flags) {
+    if (__builtin_expect(g_pso_vl_stale | g_pso_bs_stale | (g_pso_pf_pass != g_pass.serial), 0)) pso_keyed_sync();
+    if (__builtin_expect(!pr->sh[0], 0)) { g_pso_keyed_miss++; return NULL; }
+    uint8_t gw = pso_keyed_gw(); uint64_t vl = pso_keyed_vl(pr->sh[0]);
+    for (int i = 0; i < PSO_K_WAYS; i++) { pso_kent *e = &pr->pso_k[i];
+        if (e->ps && e->xgen == g_pso_xgen && e->vl == vl && e->bs == g_pso_bs_id && e->pf == g_pso_pf_id && e->flags == flags && e->gw == gw) {
+            void *ps = e->ps; g_pso_keyed_hit++;
+            if (i) { pso_kent t = e[-1]; e[-1] = *e; *e = t; }   // one place forward: the entries drawn with most stay ahead of the place a new one takes
+            return ps; } }
+    g_pso_keyed_miss++;
+    return NULL;
+}
+static inline void pso_keyed_put(__unsafe_unretained NvProg *pr, uint8_t flags, void *ps) {   // right after pso_keyed_find missed and pso_get_ answered: the numbers are the draw's (a prediction's scan inside pso_get_ restores S, state_restore_caches)
+    if (__builtin_expect(g_pso_vl_stale | g_pso_bs_stale | (g_pso_pf_pass != g_pass.serial), 0)) pso_keyed_sync();
+    pso_kent *e = &pr->pso_k[PSO_K_WAYS - 1];   // the last place, unless one is free or fell with g_pso_xgen
+    for (int i = 0; i < PSO_K_WAYS; i++) if (!pr->pso_k[i].ps || pr->pso_k[i].xgen != g_pso_xgen) { e = &pr->pso_k[i]; break; }
+    *e = (pso_kent){ps, g_pso_xgen, pso_keyed_vl(pr->sh[0]), g_pso_bs_id, g_pso_pf_id, flags, pso_keyed_gw()};
+}
+void mtl_pso_keyed_stats(uint64_t *hit, uint64_t *miss) { *hit = g_pso_keyed_hit; *miss = g_pso_keyed_miss; }
 static void draw_body(const p_draw *dw, const p_draw_idx *di);
 static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && DM_IS_MESH_TASKS(dw->prim)) mesh_tasks_draw(dw); else draw_(dw, di); cp_end(5, start); }
 // The pass dump's line for every attachment of a draw pass and the alias decision (see g_ad), for matching against a frame map
@@ -35743,9 +35851,17 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                              pr->pso_c_ps && pr->pso_c_stgen == g_pso_st_sgen && pr->pso_c_pass == g_pass.serial && pr->pso_c_flags == pso_flags, 1)) {
             cur_ps = (__bridge id<MTLRenderPipelineState>)pr->pso_c_ps; cur_pull = 0; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = 0;
         } else {
-            g_pso_amp = g_sm_pass; g_pso_bc = bc; cur_ps = pso_get_pm(pr, pm_split ? 1 : -1, vbuf_bias); g_pso_amp = 0; g_pso_bc = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
-            if (cur_ps && !cur_pull && !vbuf_bias && !S.rast_discard && !g_sm_pass && !g_pso_lmap && pc_tp() == g_pc_rep_tp) {
-                pr->pso_c_ps = (__bridge void *)cur_ps; pr->pso_c_stgen = g_pso_st_sgen; pr->pso_c_pass = g_pass.serial; pr->pso_c_flags = pso_flags;
+            int keyed = pc_tp() == g_pc_rep_tp && !vbuf_bias && !S.rast_discard && !g_sm_pass && !g_pso_lmap && pso_keyed_on();
+            void *kps = keyed ? pso_keyed_find(pr, pso_flags) : NULL;
+            if (kps) {   // the pipeline this program drew with under the same formats, blend state and layout (pso_keyed_find)
+                cur_ps = (__bridge id<MTLRenderPipelineState>)kps; cur_pull = 0; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = 0;
+                pr->pso_c_ps = kps; pr->pso_c_stgen = g_pso_st_sgen; pr->pso_c_pass = g_pass.serial; pr->pso_c_flags = pso_flags;
+            } else {
+                g_pso_amp = g_sm_pass; g_pso_bc = bc; cur_ps = pso_get_pm(pr, pm_split ? 1 : -1, vbuf_bias); g_pso_amp = 0; g_pso_bc = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
+                if (cur_ps && !cur_pull && !vbuf_bias && !S.rast_discard && !g_sm_pass && !g_pso_lmap && pc_tp() == g_pc_rep_tp) {
+                    pr->pso_c_ps = (__bridge void *)cur_ps; pr->pso_c_stgen = g_pso_st_sgen; pr->pso_c_pass = g_pass.serial; pr->pso_c_flags = pso_flags;
+                    if (keyed && !g_pso_unstable) pso_keyed_put(pr, pso_flags, (__bridge void *)cur_ps);
+                }
             }
         }
     }
@@ -37005,7 +37121,7 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
         [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
         defer_obj_unref(sv); if (stv) defer_obj_unref(stv);   // released after this submission has run
     }
-    args_dirty_all(); g_dss_dirty = 1; PSO_DIRTY();
+    args_dirty_all(); g_dss_dirty = 1; PSO_DIRTY_R();
     { static int once[2]; if (!once[depth]++) MLOG("format-converting / scaling texture copy: first case %dx%d format %lu → %dx%d format %lu%s%s", sr->width, sr->height, (unsigned long)s.pixelFormat, dr->width, dr->height, (unsigned long)d.pixelFormat,
                                                     linear && !depth ? " (bilinear)" : "", stencil ? (scopy ? " (depth + stencil)" : " (no stencil view possible, cleared to 0)") : ""); }
     return 1;
@@ -37089,7 +37205,7 @@ static void draw_tex(const p_draw_tex *c) {
         { static int once; if (!once++) MLOG("DrawTexture: first case %gx%g texels of a %lux%lu texture (format %lu) → %gx%g pixels of target %d (%lux%lu, format %lu)", c->s.x1 - c->s.x0, c->s.y1 - c->s.y0,
                                             (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, dw, dh, k, (unsigned long)tw, (unsigned long)th, (unsigned long)d.pixelFormat); }
     }
-    args_dirty_all(); g_dss_dirty = 1; PSO_DIRTY();
+    args_dirty_all(); g_dss_dirty = 1; PSO_DIRTY_R();
 }
 // ---------- Compressed-alias pairs: a block-compressed texture and an uncompressed one over the same storage ----------
 // On the Switch a texture of 8- or 16-byte texels, made at a BC texture's storage with its size in 4x4 blocks, is that texture's blocks: a write through either is a write of

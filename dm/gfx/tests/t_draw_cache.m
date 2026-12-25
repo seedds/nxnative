@@ -1,7 +1,8 @@
 // Per-draw replay caches (Slice 4): cbsize_table_u epoch/sgen cache, encode_args_patch_cb zero-alloc reuse and dirty-slot patching,
 // g_args_geo_only patching (preserving writable SSBO sbw_note), g_ed_dirty dynamic-state tracking and early exits,
 // per-program PSO cache (NvProg.pso_c_* with packed border / early_read_only / pm_off flags), g_vbuf_dirty with enc_r_vbuf
-// slot-14..29 collision tracking, border_need memo invalidation, vbuf_prepare / vconv_bind / udc_note_draw fast paths, and state_restore_caches.
+// slot-14..29 collision tracking, border_need memo invalidation, vbuf_prepare / vconv_bind / udc_note_draw fast paths, state_restore_caches,
+// and a program's pipelines by what they are made from (pso_keyed_find).
 #include "../nvn/nvn_mtl.m"
 #include <sys/mman.h>
 
@@ -672,6 +673,238 @@ static void test_m4_end_up_preserves_cb_state(void) {
     g_rp_wrote_buf = 0;
 }
 
+// A program's pipelines by what they are made from (pso_keyed_find, DM_NVN_PSO_KEYED): a draw that finds its program's pipeline there must draw with the pipeline pso_get_ returns
+// for the state as it is, whichever way that state was written. For each writer of what pso_key_fill reads (the four blend-side states, the vertex attributes and streams, the pass
+// formats, the draw's flags, a whole-state restore, a PSO_DIRTY() of another reason and the pipeline tables' rotation): changed, the draw asks the pipeline table and draws with
+// its answer; changed back, it finds the first pipeline again without asking
+static uint64_t k_hit(void) { uint64_t h, m; mtl_pso_keyed_stats(&h, &m); return h; }
+static uint64_t k_miss(void) { uint64_t h, m; mtl_pso_keyed_stats(&h, &m); return m; }
+static void *k_draw(const p_draw *d, NvProg *pr, const char *what, int want_hit, void *want_ps, void *not_ps) {
+    uint64_t h0 = k_hit(), m0 = k_miss();
+    draw_(d, NULL);
+    void *used = (__bridge void *)g_enc_pso, *table = pso_get_ref_pm(pr, -1, 0);
+    char l[200];
+    snprintf(l, sizeof l, "keyed: %s: the draw used the pipeline the table gives for this state", what); CHECK(used && used == table, l);
+    if (want_hit > 0) { snprintf(l, sizeof l, "keyed: %s: found by its state, the table not asked", what); CHECK(k_hit() == h0 + 1 && k_miss() == m0, l); }
+    if (want_hit == 0) { snprintf(l, sizeof l, "keyed: %s: the table was asked", what); CHECK(k_hit() == h0 && k_miss() == m0 + 1, l); }
+    if (want_ps) { snprintf(l, sizeof l, "keyed: %s: the first pipeline again", what); CHECK(used == want_ps, l); }
+    if (not_ps) { snprintf(l, sizeof l, "keyed: %s: another pipeline than the first", what); CHECK(used != not_ps, l); }
+    return used;
+}
+static void test_pso_keyed(uint8_t *pool) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct VOut { float4 pos [[position]]; };\n"
+        "vertex VOut vs_k(uint vid [[vertex_id]]) {\n"
+        "    float2 p[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)};\n"
+        "    return {float4(p[vid % 3], 0.5, 1.0)};\n"
+        "}\n"
+        "struct VIn { float3 p [[attribute(0)]]; };\n"
+        "vertex VOut vs_kin(VIn in [[stage_in]], uint vid [[vertex_id]]) {\n"
+        "    float2 p[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)};\n"
+        "    return {float4(p[vid % 3] + in.p.xy * 0.0, 0.5, 1.0)};\n"
+        "}\n"
+        "fragment float4 fs_k() { return float4(1, 0.5, 0, 0.5); }\n"
+        "fragment float4 fs_k2() { return float4(0, 0.5, 1, 0.5); }\n"
+        "[[early_fragment_tests]] fragment float4 fs_k2_early() { return float4(0, 0.5, 1, 0.5); }\n"
+        options:nil error:&err];
+    CHECK(lib != nil, "keyed: compiled test shaders");
+    if (!lib) return;
+    NvShader *vs = [NvShader new]; vs->stage = 0; vs->fn = [lib newFunctionWithName:@"vs_k"]; snprintf(vs->key, sizeof vs->key, "8800000000000030_b");
+    NvShader *fs = [NvShader new]; fs->stage = 1; fs->fn = [lib newFunctionWithName:@"fs_k"]; snprintf(fs->key, sizeof fs->key, "8800000000000031_b");
+    fs->rf.color_known = 1; fs->rf.color_mask = 1;
+    NvShader *fs2 = [NvShader new]; fs2->stage = 1; fs2->fn = [lib newFunctionWithName:@"fs_k2"]; snprintf(fs2->key, sizeof fs2->key, "8800000000000032_b");
+    fs2->early_fn = [lib newFunctionWithName:@"fs_k2_early"]; fs2->early_read_only = 1; fs2->rf.color_known = 1; fs2->rf.color_mask = 1;
+    NvShader *vsin = [NvShader new]; vsin->stage = 0; vsin->fn = [lib newFunctionWithName:@"vs_kin"]; snprintf(vsin->key, sizeof vsin->key, "8800000000000033_b");
+    vsin->rf.nv = 1; vsin->rf.v[0].loc = 0; vsin->rf.v[0].nvn = 0; vsin->rf.v[0].ct = NVN_CT_FLOAT; memset(vsin->rf.v[0].sh, 0xff, sizeof vsin->rf.v[0].sh);
+    NvProg *prv = [NvProg new]; prv->sh[0] = vsin; prv->sh[1] = fs;
+    prog_t pgv = {.magic = MAGIC('P','R','O','G'), .serial = 95003}; serial_put(pgv.serial, prv);
+    NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs;
+    NvProg *pr2 = [NvProg new]; pr2->sh[0] = vs; pr2->sh[1] = fs2;
+    prog_t pg = {.magic = MAGIC('P','R','O','G'), .serial = 95001}; serial_put(pg.serial, pr);
+    prog_t pg2 = {.magic = MAGIC('P','R','O','G'), .serial = 95002}; serial_put(pg2.serial, pr2);
+    tex_t c8, c16, dtex;
+    make_tex(&c8, 95010, NVN_FORMAT_RGBA8); make_tex(&c16, 95011, NVN_FORMAT_RGBA16F); make_tex(&dtex, 95012, NVN_FORMAT_DEPTH32F);
+
+    mtl_sub_begin(); state_reset();
+    memset(&R, 0, sizeof R);
+    R.rt.n = 1; R.rt.color[0] = &c8; R.rt.depth = &dtex; R.has_rt = 1; g_setrt_n++;
+    p_bind_state st_col = {.kind = 1}; color_st col = {.blend_en = 1, .alpha_func = NVN_ALPHA_FUNC_ALWAYS, .logic_op = NVN_LOGIC_OP_COPY}; memcpy(st_col.bytes, &col, sizeof col);
+    state_op(OP_BIND_STATE, &st_col);
+    p_bind_state st_ch = {.kind = 2}; chmask_st cm = {.mask = 0xfu}; memcpy(st_ch.bytes, &cm, sizeof cm);
+    state_op(OP_BIND_STATE, &st_ch);
+    p_bind_state st_ms = {.kind = 3}; ms_st ms = {0}; memcpy(st_ms.bytes, &ms, sizeof ms);
+    state_op(OP_BIND_STATE, &st_ms);
+    p_bind_state st_bl = {.kind = 0}; blend_st bl = S.blend[0]; bl.src_rgb = NVN_BLEND_FUNC_SRC_ALPHA; bl.dst_rgb = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA; memcpy(st_bl.bytes, &bl, sizeof bl);
+    state_op(OP_BIND_STATE, &st_bl);
+    p_bind_state st_ds = {.kind = 5};
+    ds_st ds = {.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_LEQUAL, .sf_f = NVN_STENCIL_FUNC_ALWAYS, .sf_b = NVN_STENCIL_FUNC_ALWAYS, .fail_f = 1, .zfail_f = 1, .zpass_f = 1, .fail_b = 1, .zfail_b = 1, .zpass_b = 1};
+    memcpy(st_ds.bytes, &ds, sizeof ds);
+    state_op(OP_BIND_STATE, &st_ds);
+    p_bind_program bp = {.prog = &pg, .stages = 3}, bp2 = {.prog = &pg2, .stages = 3};
+    p_bind_program bpv = {.prog = &pgv, .stages = 3};
+    p_draw tri = {.prim = 4, .first = 0, .count = 3, .instances = 1};
+    state_op(OP_BIND_PROGRAM, &bp);
+    CHECK(pso_keyed_on(), "keyed: on by default");
+
+    void *ps0 = k_draw(&tri, pr, "first draw", 0, NULL, NULL);
+    CHECK(g_enc != nil, "keyed: render pass opened");
+
+    // The blend state of target 0, and back
+    p_bind_state st_bl2 = {.kind = 0}; blend_st bl2 = bl; bl2.src_rgb = NVN_BLEND_FUNC_ONE; bl2.dst_rgb = NVN_BLEND_FUNC_ONE; memcpy(st_bl2.bytes, &bl2, sizeof bl2);
+    state_op(OP_BIND_STATE, &st_bl2);
+    void *ps_bl2 = k_draw(&tri, pr, "blend function changed", 0, NULL, ps0);
+    state_op(OP_BIND_STATE, &st_bl);
+    k_draw(&tri, pr, "blend function back", 1, ps0, NULL);
+    state_op(OP_BIND_STATE, &st_bl2);
+    k_draw(&tri, pr, "blend function changed again", 1, ps_bl2, NULL);
+    state_op(OP_BIND_STATE, &st_bl);
+    k_draw(&tri, pr, "blend function back again", 1, ps0, NULL);
+
+    // The colour state (blend enable), the channel mask and the multisample state (alpha to coverage)
+    p_bind_state st_col2 = {.kind = 1}; color_st col2 = col; col2.blend_en = 0; memcpy(st_col2.bytes, &col2, sizeof col2);
+    state_op(OP_BIND_STATE, &st_col2);
+    k_draw(&tri, pr, "blending off", 0, NULL, ps0);
+    state_op(OP_BIND_STATE, &st_col);
+    k_draw(&tri, pr, "blending on again", 1, ps0, NULL);
+    p_bind_state st_ch2 = {.kind = 2}; chmask_st cm2 = {.mask = 0x7u}; memcpy(st_ch2.bytes, &cm2, sizeof cm2);
+    state_op(OP_BIND_STATE, &st_ch2);
+    k_draw(&tri, pr, "channel mask changed", 0, NULL, ps0);
+    state_op(OP_BIND_STATE, &st_ch);
+    k_draw(&tri, pr, "channel mask back", 1, ps0, NULL);
+    p_bind_state st_ms2 = {.kind = 3}; ms_st ms2 = {.a2c = 1}; memcpy(st_ms2.bytes, &ms2, sizeof ms2);
+    state_op(OP_BIND_STATE, &st_ms2);
+    k_draw(&tri, pr, "alpha to coverage on", 0, NULL, ps0);
+    state_op(OP_BIND_STATE, &st_ms);
+    k_draw(&tri, pr, "alpha to coverage off", 1, ps0, NULL);
+
+    // The vertex layout, as far as the program's vertex shader reads it (pso_keyed_vl). This one reads no attribute: whatever is bound, it finds its pipeline
+    p_bind_vattr va0 = {.n = 0}, va1 = {.n = 1}, va2 = {.n = 2}, va1o = {.n = 1};
+    va_st a0 = {.fmt = NVN_FORMAT_RGB32F, .offset = 0, .stream = 0}, a1 = {.fmt = NVN_FORMAT_RG32F, .offset = 0, .stream = 1}, a0o = {.fmt = NVN_FORMAT_RGB32F, .offset = 4, .stream = 0};
+    memcpy(&va1.st[0], &a0, 4); memcpy(&va2.st[0], &a0, 4); memcpy(&va2.st[1], &a1, 4); memcpy(&va1o.st[0], &a0o, 4);
+    p_bind_vstream vst = {.n = 2}; vst.st[0] = (vs_st){.stride = 16, .divisor = 0}; vst.st[1] = (vs_st){.stride = 8, .divisor = 0};
+    p_bind_vstream vst_s0 = vst; vst_s0.st[0].stride = 20;
+    p_bind_vstream vst_s1 = vst; vst_s1.st[1].stride = 12;
+    state_op(OP_BIND_VSTREAM, &vst);
+    k_draw(&tri, pr, "vertex streams bound, no attribute read", 1, ps0, NULL);
+    state_op(OP_BIND_VATTR, &va1);
+    k_draw(&tri, pr, "an attribute bound that the shader does not read", 1, ps0, NULL);
+    // A vertex shader that reads attribute 0: the attribute and the stream it names are the pipeline's; attribute 1 and its stream are not
+    p_bind_vbuf1 bv0 = {.index = 0, .addr = (uint64_t)(uintptr_t)(pool + 0x5000), .size = 256}, bv1 = {.index = 1, .addr = (uint64_t)(uintptr_t)(pool + 0x6000), .size = 256};
+    state_op(OP_BIND_VBUF1, &bv0); state_op(OP_BIND_VBUF1, &bv1);
+    state_op(OP_BIND_PROGRAM, &bpv);
+    void *v0 = k_draw(&tri, prv, "a shader reading attribute 0", 0, NULL, ps0);
+    state_op(OP_BIND_VATTR, &va2);
+    k_draw(&tri, prv, "attribute 1 bound, which it does not read", 1, v0, NULL);
+    state_op(OP_BIND_VSTREAM, &vst_s1);
+    k_draw(&tri, prv, "the stride of attribute 1's stream changed", 1, v0, NULL);
+    state_op(OP_BIND_VATTR, &va1o);
+    void *v1 = k_draw(&tri, prv, "attribute 0's offset changed", 0, NULL, v0);
+    state_op(OP_BIND_VATTR, &va2);
+    k_draw(&tri, prv, "attribute 0's offset back", 1, v0, NULL);
+    state_op(OP_BIND_VSTREAM, &vst_s0);
+    void *v2 = k_draw(&tri, prv, "the stride of attribute 0's stream changed", 0, NULL, v0);
+    CHECK(v2 != v1, "keyed: a pipeline of its own for the other stride");
+    state_op(OP_BIND_VSTREAM, &vst);
+    k_draw(&tri, prv, "the stride of attribute 0's stream back", 1, v0, NULL);
+    state_op(OP_BIND_VATTR, &va1o);
+    k_draw(&tri, prv, "attribute 0's offset changed again", 1, v1, NULL);
+    state_op(OP_BIND_PROGRAM, &bp);
+    k_draw(&tri, pr, "the first program under that layout", 1, ps0, NULL);
+    state_op(OP_BIND_VATTR, &va0);
+    k_draw(&tri, pr, "vertex attributes unbound", 1, ps0, NULL);
+
+    // More states than a program keeps pipelines for: each draw still uses the table's pipeline for its state
+    for (int round = 0; round < 2; round++) for (unsigned m = 1; m <= 2 * PSO_K_WAYS; m++) {
+        p_bind_state st = {.kind = 2}; chmask_st c = {.mask = m}; memcpy(st.bytes, &c, sizeof c);
+        state_op(OP_BIND_STATE, &st);
+        k_draw(&tri, pr, "channel masks in turn", -1, NULL, NULL);
+    }
+    state_op(OP_BIND_STATE, &st_ch);
+    k_draw(&tri, pr, "after the channel masks", -1, ps0, NULL);
+
+    // The draw's flags: a fragment shader with an early-test entry point draws with it under a read-only depth test (pso_early_read_only)
+    state_op(OP_BIND_PROGRAM, &bp2);
+    void *q0 = k_draw(&tri, pr2, "second program", 0, NULL, ps0);
+    p_bind_state st_dsro = {.kind = 5}; ds_st dsro = ds; dsro.dw = 0; memcpy(st_dsro.bytes, &dsro, sizeof dsro);
+    state_op(OP_BIND_STATE, &st_dsro);
+    void *q1 = k_draw(&tri, pr2, "read-only depth test (early fragment tests)", 0, NULL, q0);
+    state_op(OP_BIND_STATE, &st_ds);
+    k_draw(&tri, pr2, "depth writes again", 1, q0, NULL);
+    state_op(OP_BIND_STATE, &st_dsro);
+    k_draw(&tri, pr2, "read-only depth test again", 1, q1, NULL);
+    state_op(OP_BIND_STATE, &st_ds);
+    state_op(OP_BIND_PROGRAM, &bp);
+    k_draw(&tri, pr, "first program again", -1, ps0, NULL);
+
+    // The pass: another colour format is another pipeline; a new pass with the first formats finds the first one
+    rp_end();
+    R.rt.color[0] = &c16; g_setrt_n++;
+    void *ps16 = k_draw(&tri, pr, "pass with an RGBA16F target", 0, NULL, ps0);
+    rp_end();
+    R.rt.color[0] = &c8; g_setrt_n++;
+    uint64_t pass0 = g_pass.serial;
+    k_draw(&tri, pr, "new pass with the first formats", 1, ps0, NULL);
+    CHECK(g_pass.serial != pass0, "keyed: that was another pass");
+    rp_end();
+    R.rt.color[0] = &c16; g_setrt_n++;
+    k_draw(&tri, pr, "RGBA16F target again", 1, ps16, NULL);
+    rp_end();
+    R.rt.color[0] = &c8; g_setrt_n++;
+    k_draw(&tri, pr, "first target again", 1, ps0, NULL);
+
+    // The whole state replaced and restored (the lookahead scans and the internal draws: memcpy of S, state_restore_caches)
+    static typeof(S) save, other;
+    memcpy(&save, &S, sizeof S);
+    state_op(OP_BIND_STATE, &st_bl2); memcpy(&other, &S, sizeof S);
+    memcpy(&S, &save, sizeof S); state_restore_caches(); prog_resolve();
+    k_draw(&tri, pr, "state restored to the first", 1, ps0, NULL);
+    memcpy(&S, &other, sizeof S); g_pso_dirty = 1; state_restore_caches(); prog_resolve();   // as state_reset and mtl_queue_activate replace it
+    k_draw(&tri, pr, "state replaced with the other blend function", 1, ps_bl2, NULL);
+    memcpy(&S, &save, sizeof S); g_pso_dirty = 1; state_restore_caches(); prog_resolve();
+    k_draw(&tri, pr, "state restored again", 1, ps0, NULL);
+
+    // A PSO_DIRTY() of another reason, and the pipeline tables' rotation: the entries fall, the table is asked
+    PSO_DIRTY();
+    k_draw(&tri, pr, "after PSO_DIRTY()", 0, ps0, NULL);
+    k_draw(&tri, pr, "the same draw again", -1, ps0, NULL);
+    state_op(OP_BIND_STATE, &st_bl2);
+    k_draw(&tri, pr, "other blend function after PSO_DIRTY()", 0, ps_bl2, NULL);
+    state_op(OP_BIND_STATE, &st_bl);
+    k_draw(&tri, pr, "first blend function after PSO_DIRTY()", 1, ps0, NULL);
+    pso_cache_rotate_all("test", 0);
+    k_draw(&tri, pr, "after the pipeline tables' rotation", 0, NULL, NULL);
+    state_op(OP_BIND_STATE, &st_bl2);
+    k_draw(&tri, pr, "other blend function after the rotation", 0, NULL, NULL);
+    state_op(OP_BIND_STATE, &st_bl);
+    k_draw(&tri, pr, "first blend function after the rotation", 1, NULL, NULL);
+
+    // Rasterizer discard: neither kept nor found by state
+    { uint64_t h0 = k_hit(), m0 = k_miss(); p_rast_discard rd = {.on = 1};
+      state_op(OP_RAST_DISCARD, &rd); draw_(&tri, NULL);
+      CHECK(k_hit() == h0 && k_miss() == m0, "keyed: a draw under rasterizer discard neither looks its pipeline up by state nor keeps it");
+      rd.on = 0; state_op(OP_RAST_DISCARD, &rd);
+      k_draw(&tri, pr, "after rasterizer discard (its switch does not drop what the program keeps)", 1, NULL, NULL); }
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "keyed: submission completed");
+
+    // The numbers (pso_cid): the same bytes keep their number while the table lasts (it is emptied when three quarters full), and no number ever stands for two contents
+    { enum { N = 6000, KEYS = 500, ROWS = 64 }; static pso_cid_row rows[ROWS]; pso_cid_tab tab = {rows, ROWS, 0}; static uint64_t owner[N + 8], last[KEYS]; uint64_t first = g_pso_cid_next; int bad = 0, kept = 0, same = 0; uint64_t rng = 88172645463325252ull;
+      for (int i = 0; i < N; i++) {
+          rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+          uint32_t key = (uint32_t)(rng % (i < N / 2 ? 40 : KEYS)), len = 4 + key % 7; uint8_t b[16] = {0}; memcpy(b, &key, 4);   // first fewer contents than the table holds, then more
+          uint64_t id = pso_cid(&tab, b, len), id2 = pso_cid(&tab, b, len);
+          if (id != id2) bad++; else kept++;
+          if (id < first || id - first >= N) { bad++; continue; }
+          if (owner[id - first] && owner[id - first] != key + 1ull) bad++;
+          owner[id - first] = key + 1ull;
+          if (i < N / 2) { if (last[key] && last[key] != id) bad++; else if (last[key]) same++; last[key] = id; }
+      }
+      CHECK(same > N / 2 - 100, "keyed: contents that fit the table keep their numbers");
+      CHECK(!bad && kept == N, "keyed: a number stands for one content only, and the same content asked twice in a row keeps its number"); }
+}
+
 int main(void) {
     @autoreleasepool {
         char pso_user_tmp[] = "/tmp/t_draw_cache_pso_user.XXXXXX";
@@ -692,6 +925,7 @@ int main(void) {
             test_cbsize_and_arg_patch(pool);
             test_pso_dyn_vbuf_border_udc(pool);
             test_probe_split_depth();
+            test_pso_keyed(pool);
             test_m4_end_up_preserves_cb_state();
             mtl_drain();
             mtl_pool_del(pool);

@@ -16,7 +16,7 @@ uint64_t now_ns(void) { return bp_now(); }
 _Static_assert(DMSH_POOL_HEAD == 16, "the reader below takes the table head as 16 bytes");
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
-static void next_sub(void) { mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); }
+static void next_sub(void) { uint64_t f = mtl_sub_commit(); mtl_drain(); mtl_wait(f, 5000000000ull); defer_drain_wait(); mtl_sub_begin(); }   // what the submission retired is released, also by a completion handler still at it
 // The pixel at (0, 0) of element `slot` of a resource-ID table, read on the GPU; then the next submission
 static uint32_t gpu_read_at(uint64_t table_gpu, unsigned slot) {
     static id<MTLComputePipelineState> ps;

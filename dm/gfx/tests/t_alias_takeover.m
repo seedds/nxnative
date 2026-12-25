@@ -87,11 +87,11 @@ int main(void) { @autoreleasepool {
         NSMutableArray *keep = [NSMutableArray array]; id (^obj)(void) = ^{ id e = [NSObject new]; [keep addObject:e]; return e; };
         os_unfair_lock_lock(&g_smu);
         uint32_t cells0 = ast().cells, n0 = ast().n;
-        alias_key big = akey(P, 0, NVN_FORMAT_RGBA8, 512); int64_t bs = ksize(&big), last = (bs - 1) >> ALIAS_CELL;
+        alias_key big = akey(P, 0, NVN_FORMAT_RGBA8, 1024); int64_t bs = ksize(&big), last = (bs - 1) >> ALIAS_CELL;
         CHECK(last >= 4, "the large texture spans several cells");
         idle_put(&big, obj());
         CHECK(ast().cells == cells0 + (uint32_t)last + 1, "an entry lies in every cell its bytes reach");
-        alias_key far = akey(Q, 0, NVN_FORMAT_RGBA8, 512); idle_put(&far, obj());   // the same bytes of another pool
+        alias_key far = akey(Q, 0, NVN_FORMAT_RGBA8, 1024); idle_put(&far, obj());   // the same bytes of another pool
         alias_key tail = akey(P, last << ALIAS_CELL, NVN_FORMAT_R32F, 16);
         CHECK(ksize(&tail) <= 0x8000 && bs > tail.off, "the small texture fits half a cell and lies in the large one's last");
         own_alias_take_over_locked(&tail); idle_put(&tail, obj());
@@ -104,15 +104,15 @@ int main(void) { @autoreleasepool {
         alias_key before = akey(P, tail.off, NVN_FORMAT_RGBA8, 16);   // the small one's bytes under another description
         own_alias_take_over_locked(&before); idle_put(&before, obj());
         CHECK(!has(&tail) && has(&after), "and goes when its bytes are taken");
-        alias_key big2 = akey(P, 0, NVN_FORMAT_R32F, 512); int over = after.off < ksize(&big2);   // its last cell holds the two small entries
+        alias_key big2 = akey(P, 0, NVN_FORMAT_R32F, 1024); int over = after.off < ksize(&big2);   // its last cell holds the two small entries
         own_alias_take_over_locked(&big2); idle_put(&big2, obj());
         CHECK(!has(&before) && has(&after) == !over, "a larger texture takes the entries in its cells that it overlaps");
-        alias_key big3 = akey(P, 0, NVN_FORMAT_RG16F, 512); uint64_t t2 = ast().taken; uint32_t n2 = ast().n;
+        alias_key big3 = akey(P, 0, NVN_FORMAT_RG16F, 1024); uint64_t t2 = ast().taken; uint32_t n2 = ast().n;
         own_alias_take_over_locked(&big3);
         CHECK(!has(&big2) && ast().taken - t2 == n2 - ast().n && n2 - ast().n == 1u + (has(&after) ? 0 : !over), "an entry that spans several of the new texture's cells is taken once");
         seen_put(&big3, obj());
         {   // a spared entry (looked up in this submission) that spans every cell of the new texture is looked at once, not once per cell
-            alias_key big4 = akey(P, 0, NVN_FORMAT_RGBA16F, 512); uint64_t l0 = ast().looks; int64_t cells = ((ksize(&big4) < ksize(&big3) ? ksize(&big4) : ksize(&big3)) - 1) >> ALIAS_CELL;
+            alias_key big4 = akey(P, 0, NVN_FORMAT_RGBA16F, 1024); uint64_t l0 = ast().looks; int64_t cells = ((ksize(&big4) < ksize(&big3) ? ksize(&big4) : ksize(&big3)) - 1) >> ALIAS_CELL;
             own_alias_take_over_locked(&big4);
             CHECK(cells >= 4 && has(&big3), "the entry looked up lately stays");
             CHECK(ast().looks - l0 == 1u + (has(&after) && after.off < ksize(&big4)), "and is looked at once, though it lies in every cell of the new texture");

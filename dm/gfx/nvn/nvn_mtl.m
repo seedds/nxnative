@@ -8632,7 +8632,7 @@ static uint8_t *pkg_written(const tex_t *t, const void *span, uint64_t since, un
     if (g_partial_upload_on < 0) { const char *e = getenv("DM_NVN_PARTIAL_UPLOAD"); g_partial_upload_on = !e || atoi(e); }
     if (!g_partial_upload_on) return NULL;
     nvn_texlayout L; nvn_tex_layout(&t->d, &L);
-    if (!span || !levels || levels > 16 || levels > t->d.levels || !L.layer_size || L.size != t->L.size || L.layer_size != t->L.layer_size || (uint64_t)layers * L.layer_size != L.size) return NULL;
+    if (!span || !levels || levels > 16 || levels > t->d.levels || !L.layer_size || nvn_tex_data_size(&L) != nvn_tex_data_size(&t->L) || L.layer_size != t->L.layer_size || (uint64_t)layers * L.layer_size != nvn_tex_data_size(&L)) return NULL;
     uint8_t *need = calloc((size_t)levels * layers, 1); if (!need) return NULL;
     uint64_t lo[17]; for (unsigned l = 0; l <= levels; l++) lo[l] = l < t->d.levels ? nvn_tex_level_offset(&t->d, l) : L.layer_size;
     *nup = 0;

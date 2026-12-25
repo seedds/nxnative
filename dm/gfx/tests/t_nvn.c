@@ -2078,6 +2078,34 @@ int main(void) {
         P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
     }
 
+    // A compressible texture's storage is whole 64 KB pages (GitHub issue #4406). Its packaged data ends with its texels, and a pool that ends there still backs it.
+    {
+        enum { texels = 64 * 64 * 4, guard = 0xa5 };
+        static uint8_t storage[2 * 65536] __attribute__((aligned(16384))), data[65536];
+        memset(storage, guard, sizeof storage); memset(data, 0x3c, texels); memset(data + texels, 0x77, sizeof data - texels);
+        NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
+        P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, 65536 + texels);
+        P(nvnMemoryPoolInitialize)(&pool, &pb);
+        NVNtextureBuilder b; NVNtexture texture;
+        P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
+        P(nvnTextureBuilderSetSize2D)(&b, 960, 540); P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+        P(nvnTextureBuilderSetFlags)(&b, 0x4 | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        EXPECT("compressible 960x540 target takes whole 64 KB pages", 0x260000, P(nvnTextureBuilderGetStorageSize)(&b));
+        EXPECT("compressible target is 64 KB aligned", 0x10000, P(nvnTextureBuilderGetStorageAlignment)(&b));
+        P(nvnTextureBuilderSetSize2D)(&b, 64, 64); P(nvnTextureBuilderSetPackagedTextureData)(&b, data);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 0); P(nvnTextureInitialize)(&texture, &b);
+        EXPECT("compressible texture reports its padded storage", 65536, P(nvnTextureGetStorageSize)(&texture));
+        EXPECT("packaged data reaches the last texel", 0x3c, storage[texels - 1]);
+        EXPECT("packaged data stops at the last texel", guard, storage[texels]);
+        P(nvnTextureFinalize)(&texture);
+        P(nvnTextureBuilderSetPackagedTextureData)(&b, NULL);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 65536); P(nvnTextureInitialize)(&texture, &b);
+        const tex_t *t = (const tex_t *)&texture;
+        EXPECT("compressible texture at the pool's end is backed to its last texel", texels, t->L.size);
+        EXPECT("and is tracked", 1, nvn_dirty_tracked(t->mem, t->L.size));
+        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
+    }
+
     // An untracked texture can reuse its upload until an ordered write or the next submission.
     {
         enum { bytes = 16 * 8 * 4 };

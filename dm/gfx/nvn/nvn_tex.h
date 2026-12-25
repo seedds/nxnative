@@ -16,6 +16,7 @@ typedef struct {
 } nvn_texlayout;
 
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o);
+uint64_t nvn_tex_data_size(const nvn_texlayout *l);   // The storage bytes up to the end of the last layer: size without a compressible texture's padding to 64 KB
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level);
 uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level);   // GOB columns level `level` is laid out with (its width in GOBs; padded to whole 64 KB tiles in a sparse texture's tiled levels, to the packaged width alignment in a packaged layout's)
 typedef struct { uint8_t bpb, bw, bh; } nvn_fmt_info;

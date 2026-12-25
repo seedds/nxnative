@@ -222,6 +222,11 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     }
 }
 
+uint64_t nvn_tex_data_size(const nvn_texlayout *l) {
+    uint64_t n = l->layer_size * l->layers;
+    return n < l->size ? n : l->size;
+}
+
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;

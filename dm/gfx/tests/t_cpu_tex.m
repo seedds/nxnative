@@ -639,9 +639,9 @@ static void pool_index(void) {
     os_unfair_lock_unlock(&g_cpu_tex_mu);
     CHECK(ret0 == M && ret1 == 1 && unc0 == 1 && mtl_cpu_tex_count() == 1 && tex_cpu_written(&first) && tex_cpu_written(&b), "one pool collects retired classifications beside live and unc entries");
     tex_t dropped = {0};
-    uint64_t t0 = bp_now();
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);   // this thread's own time: a busy CI runner is no reason to fail
     for (int i = 0; i < DROPS; i++) { tex_t c = {.serial=nvn_new_serial(), .pool=&pools[2], .mem=&mem[2]}; dropped = c; mtl_tex_cpu_written(&c); mtl_alias_drop_pool(&pools[2]); }
-    double ms = (bp_now() - t0) / 1e6;
+    double ms = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1e6;
     printf("%d Finalizes of a small pool beside %d entries of another: %.1f ms\n", DROPS, M, ms);
     CHECK(!tex_cpu_written(&dropped) && !cpu_pool_present(&pools[2]) && tex_cpu_written(&first) && tex_cpu_written(&b), "a Finalize takes out its own pool's entries and no other pool's");
     CHECK(ms < 40, "the Finalizes do not walk the other pool's entries");

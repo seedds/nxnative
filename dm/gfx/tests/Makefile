@@ -1495,6 +1495,13 @@ t_yaz0_asan: t_yaz0.c ../tools/yaz0.c
 yaz0-asan: t_yaz0_asan
 	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./t_yaz0_asan
 
+# NvPkg atomic guest punch, async-signal-safe fault resurrection, syscall read guard, Finalize RW reclaim, swizzle roundtrips
+t_pkg_punch: $(OBJ_DIR)/t/t_pkg_punch.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_pkg_punch
+check_t_pkg_punch: t_pkg_punch
+	MTL_DEBUG_LAYER=1 ./t_pkg_punch
+
 .PHONY: clean
 clean:
 	rm -rf build

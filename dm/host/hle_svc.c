@@ -782,7 +782,7 @@ int dm_guest_heap_write(uint64_t addr, const void *src, size_t len) {
 int dm_guest_heap_read(uint64_t addr, void *out, size_t len) {
     pthread_mutex_lock(&g_map_lock);
     int bad = !dm_guest_heap_readable(addr, len);
-    if (!bad) memcpy(out, (void *)(uintptr_t)addr, len);
+    if (!bad) { dm_guest_read_prepare((const void *)(uintptr_t)addr, len); memcpy(out, (void *)(uintptr_t)addr, len); }
     pthread_mutex_unlock(&g_map_lock);
     return bad;
 }
@@ -1000,6 +1000,61 @@ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
     if (mprotect((void *)lo, hi - lo, PROT_NONE)) die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), errno);
     return 0;
 }
+int dm_guest_file_backing(uintptr_t addr, int *fd_out, off_t *off_out) {
+    if (fd_out) *fd_out = -1;
+    if (off_out) *off_out = 0;
+    if (g_gf_n && addr >= (uintptr_t)g_as && addr < (uintptr_t)g_as + g_reserve) {
+        size_t off = addr - (uintptr_t)g_as;
+        size_t k = off / g_gf_chunk;
+        if (fd_out) *fd_out = g_gf_tab[k];
+        if (off_out) *off_out = (off_t)(off - k * g_gf_chunk);
+        return 1;
+    }
+    pthread_mutex_lock(&g_gf_bss_mu);
+    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+    for (int b = 0; b < nb; b++) {
+        uintptr_t b_lo = (uintptr_t)g_gf_bss[b].base;
+        if (addr >= b_lo && addr - b_lo < g_gf_bss[b].size) {
+            size_t off = addr - b_lo;
+            size_t k = off / g_gf_bss[b].chunk;
+            if (fd_out) *fd_out = g_gf_bss[b].fds[k];
+            if (off_out) *off_out = (off_t)(off - k * g_gf_bss[b].chunk);
+            pthread_mutex_unlock(&g_gf_bss_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_gf_bss_mu);
+    return 0;
+}
+static int gf_punch_any(uintptr_t lo, uintptr_t hi) {
+    if (g_gf_n && lo >= (uintptr_t)g_as && hi <= (uintptr_t)g_as + g_reserve) {
+        if (g_gf_punch) guest_file_punch(lo, hi);
+        return 1;
+    }
+    int hit = 0;
+    pthread_mutex_lock(&g_gf_bss_mu);
+    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+    for (int b = 0; b < nb; b++) {
+        uintptr_t b_lo = (uintptr_t)g_gf_bss[b].base, b_hi = b_lo + g_gf_bss[b].size;
+        if (lo >= b_lo && hi <= b_hi) {
+            hit = 1;
+            if (g_gf_punch) {
+                uintptr_t cur = lo;
+                while (cur < hi) {
+                    size_t off = cur - b_lo, k = off / g_gf_bss[b].chunk, in = off - k * g_gf_bss[b].chunk;
+                    size_t fsz = (int)k == g_gf_bss[b].nfds - 1 ? g_gf_bss[b].size - k * g_gf_bss[b].chunk : g_gf_bss[b].chunk;
+                    size_t part = hi - cur < fsz - in ? hi - cur : fsz - in;
+                    fpunchhole_t ph = {0}; ph.fp_offset = (off_t)in; ph.fp_length = (off_t)part;
+                    if (!fcntl(g_gf_bss[b].fds[k], F_PUNCHHOLE, &ph)) atomic_fetch_add(&g_gf_punched, part);
+                    cur += part;
+                }
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_gf_bss_mu);
+    return hit;
+}
 // Zero the 4 KB pages [a, a + n) over the files: one that reads 0 already is left as it is, since reading a hole maps a clean zero page and dirties nothing, where the memset would dirty it and the
 // kernel then write zeros back, as it would for all of a range the game mapped and unmapped without touching it
 static void guest_zero(uint8_t *a, uint64_t n) {
@@ -1093,6 +1148,85 @@ static int device_shared(uint64_t addr, uint64_t size, const char *what) {
     if (hi && atomic_fetch_add(&nlog, 1) < 8) LOG("[mem] %s %#llx+%#llx refused: it holds device-shared memory (an NVN memory pool's storage %#llx..%#llx), ResultInvalidCurrentMemory as on Horizon",
                                                   what, (unsigned long long)addr, (unsigned long long)size, (unsigned long long)lo, (unsigned long long)hi);
     return hi != 0;
+}
+int dm_guest_reclaim_punch(uintptr_t lo, size_t len) {
+    if (!len) return 0;
+    size_t pg = (size_t)getpagesize();
+    if ((lo & (pg - 1)) || (len & (pg - 1)) || len > UINTPTR_MAX - lo) return -1;
+    uintptr_t hi = lo + len;
+    int is_file = (g_gf_n && lo >= (uintptr_t)g_as && hi <= (uintptr_t)g_as + g_reserve);
+    if (!is_file) {
+        pthread_mutex_lock(&g_gf_bss_mu);
+        int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+        for (int b = 0; b < nb; b++) {
+            uintptr_t b_lo = (uintptr_t)g_gf_bss[b].base, b_hi = b_lo + g_gf_bss[b].size;
+            if (lo >= b_lo && hi <= b_hi) { is_file = 1; break; }
+        }
+        pthread_mutex_unlock(&g_gf_bss_mu);
+    }
+    if (is_file) {
+        if (mprotect((void *)lo, len, PROT_NONE)) return -1;
+        gf_punch_any(lo, hi);
+        return 0;
+    }
+    // Atomic replacement with PROT_NONE anonymous VM mapping: zero PROT_RW window.
+    if (mmap((void *)lo, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED) return 0;
+    return -1;
+}
+// Reclaim finalized pool pages while strictly keeping PROT_READ | PROT_WRITE (NEVER PROT_NONE).
+int dm_guest_reclaim_rw(uintptr_t lo, size_t len) {
+    if (!len) return 0;
+    size_t pg = (size_t)getpagesize();
+    uintptr_t raw_hi = len <= UINTPTR_MAX - lo ? lo + len : UINTPTR_MAX;
+    uintptr_t alo = (lo + pg - 1) & ~(pg - 1);
+    uintptr_t ahi = raw_hi & ~(pg - 1);
+    if (ahi <= alo) return 0;
+    // Skip any sub-interval still referenced by another live device-shared pool or borrowed map.
+    struct { uintptr_t lo, hi; } skips[64];
+    int nskip = 0, overflow = 0;
+    pthread_mutex_lock(&g_dshare_mu);
+    for (int i = 0; i < g_ndshare; i++) {
+        uintptr_t slo = (uintptr_t)g_dshare[i].lo & ~(pg - 1);
+        uintptr_t shi = ((uintptr_t)g_dshare[i].hi + pg - 1) & ~(pg - 1);
+        if (slo < ahi && shi > alo) {
+            if (nskip < 64) { skips[nskip].lo = slo; skips[nskip].hi = shi; nskip++; }
+            else overflow = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_dshare_mu);
+    if (overflow) return 0;
+    pthread_mutex_lock(&g_map_lock);
+    for (int i = 0; i < g_nmap; i++) {
+        if (g_map[i].state == SHARED_MEMORY_STATE || g_map[i].state == PROCESS_MEMORY_STATE) continue;
+        uintptr_t slo = (uintptr_t)g_map[i].src & ~(pg - 1);
+        uintptr_t shi = ((uintptr_t)(g_map[i].src + g_map[i].size) + pg - 1) & ~(pg - 1);
+        if (slo < ahi && shi > alo) {
+            if (nskip < 64) { skips[nskip].lo = slo; skips[nskip].hi = shi; nskip++; }
+            else overflow = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    if (overflow) return 0;
+    for (int i = 0; i < nskip; i++) {
+        for (int j = i + 1; j < nskip; j++) {
+            if (skips[j].lo < skips[i].lo) {
+                typeof(skips[0]) tmp = skips[i]; skips[i] = skips[j]; skips[j] = tmp;
+            }
+        }
+    }
+    uintptr_t cur = alo;
+    for (int i = 0; i <= nskip; i++) {
+        uintptr_t seg_hi = (i < nskip && skips[i].lo < ahi) ? skips[i].lo : ahi;
+        if (seg_hi > cur) {
+            if (!gf_punch_any(cur, seg_hi)) {
+                if (madvise((void *)cur, seg_hi - cur, MADV_FREE_REUSABLE) != 0)
+                    (void)madvise((void *)cur, seg_hi - cur, MADV_FREE);
+            }
+        }
+        if (i < nskip && skips[i].hi > cur) cur = skips[i].hi;
+        if (cur >= ahi) break;
+    }
+    return 0;
 }
 // Loader text/patch seals use 16 KiB boundaries, independently of host page size.
 static void module_readonly_run(uint64_t off, uint64_t start, uint64_t end,

@@ -813,6 +813,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Check:** Apple M6 / macOS 27.3 (`26C62`) A/B on 15,000 real Ocarina of Time Metal 4 pipelines from `p00000..p00017.mtl4a`: retaining all 15,000 tripped `AGX: exceeded compiled variants footprint limit` at 6,500–7,000 (`228 → 244 MiB` `gpu_alloc`) and reached `1,051.8 MiB` `phys_footprint` / `496.1 MiB` `gpu_alloc`; rotating at 2,000 (2,000–4,000 live) triggered `0` AGX warnings and capped peak memory at `406.1 MiB` `phys_footprint` (`−645.7 MiB`) and `180.1 MiB` `gpu_alloc` (`−316.0 MiB`, `0/2000` batch-1 weak refs alive after rotation #2). Unit/integration checks: `t_shmap_warm` (158 checks: policy, two-generation rotation, warm promotion, pinning, weak-ref deallocation, `g_pbase_trimmed`, in-flight GPU fence deferral, cooldown/hard-cap triggers, critical pressure warm drain), `t_pso_archive` (real Metal 4 archive rotation, pinning of freshly compiled/`PSO_WHOLE`, and `compile=0` reload with 0 compiles), `t_pso_bg_look`, `t_draw_cache`, `t_pso_depth_stencil`, iOS arm64 compile check, and Mac host regression check. Long multi-area iOS/M5 Max gameplay retest remains open.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game), [issue #4223](https://github.com/seedds/nxnative/issues/4223).
 
+### Sequential reads of reclaimed texture memory wake the worker for every page
+
+- **Symptom:** While an engine compacts assets, consecutive reads fault once per reclaimed page, even after the texture data has already been read back.
+- **Cause:** The fault handler restored one page per request. A concurrent host write could also see a punched page, lose the reservation to a reader and proceed with the page still read-only.
+- **Fix:** The first fault maps one page. On a consecutive read the worker can restore up to 32 adjacent reserved pages of the same upload from data already available for that mip and layer. It returns unneeded reservations, preserving lazy readback. The writer rechecks protection and marks the restored page dirty before the host write. The memory report counts pages, requests and elapsed worker time separately. See `t_pkg_punch` and `t_dirty_race`.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#memory).
+
 ### Packaged-texture edge snapshot copied into a null allocation
 
 - **Symptom:** `CRASH sig=11 addr=0 pc=_platform_memmove+… lr=pkg_edges_take+…` during gameplay on a tight iOS task map (footprinted headroom still > 1 GB, largest free VA gap ~0–10 MB). A companion run on the same build aborts on `_pthread_wqthread` with uncaught `std::bad_alloc` inside `<redacted>` Apple framework frames.

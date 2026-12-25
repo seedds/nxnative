@@ -40,3 +40,13 @@ void nvn_dirty_stats(uint64_t *faults, uint64_t *preps);           // Cumulative
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns);   // Cumulative: this module's mprotect call count, pages covered, time spent
 void nvn_dirty_describe(const void *addr, const void *span, char *out, size_t n);   // Diagnostic: every live range over the host page at addr (state, generation, registration; span = the caller's kept range) and the kernel's protection of it
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total); // Currently live slots, slot table high-water mark, total number of registrations
+
+// Guest page punching & resurrection hooks (nvn_resurrect.m registers them at load; dirty-only unit tests leave them NULL).
+void nvn_dirty_set_resurrect_hooks(int (*resurrect_page)(uintptr_t page_addr, int is_write),
+                                   int (*reclaim_punch)(uintptr_t lo, size_t len));
+void nvn_dirty_set_resurrect_range_hook(int (*resurrect_range)(uintptr_t page_addr, size_t npages, int is_write));
+// Native read fault: only the first page is required. Return the number restored, never crossing into another texture.
+enum { NVN_DIRTY_READ_WINDOW = 32 };
+void nvn_dirty_set_resurrect_read_hook(int (*read_fault)(uintptr_t page_addr, size_t max_pages));
+int nvn_dirty_punch_pages(uintptr_t lo, uintptr_t hi);   // Transition exclusive interior PG_PROT pages [lo, hi) -> PG_PUNCHED; returns 0 or -1
+uint64_t nvn_dirty_punched_pages(void);                  // Current count of PG_PUNCHED pages across all ranges

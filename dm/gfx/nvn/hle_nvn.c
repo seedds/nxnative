@@ -21,6 +21,7 @@
 #include "nvn_timestamp.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
+#include "nvn_pkg_residency.h"
 #include "nvn_hmap.h"
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -322,7 +323,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
         if (((uintptr_t)o->mem) & (pg - 1)) {
             size_t alen = (size_t)((o->size + pg - 1) & ~(pg - 1));
             void *al = mmap(NULL, alen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-            if (al != MAP_FAILED) { memcpy(al, o->mem, o->size); reback_add(al, o->mem, alen); o->mem = al; }
+            if (al != MAP_FAILED) { dm_guest_read_prepare(o->mem, o->size); memcpy(al, o->mem, o->size); reback_add(al, o->mem, alen); o->mem = al; }
         }
     }
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
@@ -335,6 +336,11 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
 }
 static void fl_add(const uint8_t *a, uint64_t n); static void fl_drop(const uint8_t *a, uint64_t n);   // flushed ranges, see nvn_flushed
 static void ft_drop_pool(const void *pool);
+static int pool_finalize_free_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_NVN_POOL_FINALIZE_FREE"); on = !e || atoi(e) != 0; }
+    return on;
+}
 NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     // Dead to the replay first (the magic cleared and its IDs marked gone under g_rmu before owner teardown), then torn down: a texture resolving on the submit thread must not find the page table or the storage already gone, nor resurrect a host texture on a finalizing pool
     pool_t *o = (pool_t *)p;
@@ -348,9 +354,20 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     if (o->mem && !(o->flags & 0x200)) {   // A virtual pool's storage is borrowed from a physical pool; do not unregister it
         vshadow_drop_phys(o->mem, o->size);
         nvn_dirty_remove_range(o->mem); mtl_pool_del(o->mem); mtl_sp_phys_gone(o->mem, o->size); fl_drop(o->mem, o->size);
+        nvn_pkg_res_detach_range((uintptr_t)o->mem, o->size <= UINTPTR_MAX - (uintptr_t)o->mem ? (uintptr_t)o->mem + o->size : UINTPTR_MAX);
         size_t alen = 0; uint8_t *orig = ((o->flags & (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) == (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) ? reback_take(o->mem, &alen) : NULL;
-        dm_device_share(orig ? orig : o->mem, o->size, 0);
+        uint8_t *guest_mem = orig ? orig : o->mem;
+        uint64_t guest_size = o->size;
+        dm_device_share(guest_mem, guest_size, 0);
         if (orig) { mtl_finish(); munmap(o->mem, alen); o->mem = orig; }
+        if (pool_finalize_free_on() && !(o->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE)) {
+            uintptr_t pg = (uintptr_t)getpagesize();
+            uintptr_t raw_lo = (uintptr_t)guest_mem;
+            uintptr_t raw_hi = guest_size <= UINTPTR_MAX - raw_lo ? raw_lo + (uintptr_t)guest_size : UINTPTR_MAX;
+            uintptr_t lo = (raw_lo + pg - 1) & ~(pg - 1);
+            uintptr_t hi = raw_hi & ~(pg - 1);
+            if (hi > lo) (void)dm_guest_reclaim_rw(lo, hi - lo);
+        }
     }
 }
 static void ft_flush(const uint8_t *a, uint64_t n);

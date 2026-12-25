@@ -36948,7 +36948,13 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
 // ReadTexels from the texture's storage, undoing its block-linear layout (mtl_read_texels)
 static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
-    size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (r->height + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = r->yoffset / bh;
+    if (!bpb || r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width < 0 || r->height < 0 || r->depth < 0) {
+        RED_ONCE(195, "ReadTexels deswizzle failed"); return;
+    }
+    if (!r->width || !r->height) return;
+    size_t wb = ((size_t)r->width + (size_t)bw - 1) / (size_t)bw * (size_t)bpb;
+    size_t hb = ((size_t)r->height + (size_t)bh - 1) / (size_t)bh;
+    size_t x0 = (size_t)(r->xoffset / bw) * (size_t)bpb, y0 = (size_t)(r->yoffset / bh);
     int nz = r->depth ? r->depth : 1, is3d = t->d.target == 2;
     // A sparse pool's texture is read through a copy gathered from its page table, unmapped pages as 0, as pkg_upload_ uploads it: where nothing is mapped its address range is
     // inaccessible (reading the storage directly stopped the host with SIGBUS)
@@ -36957,16 +36963,16 @@ static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0,
         if (!(part = malloc(t->L.size ? t->L.size : 1))) MDIE("sparse texture copy of %llu bytes failed", (unsigned long long)t->L.size);
         nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); mem = part;
     }
-    uint32_t lw = MAX(t->d.width >> level, 1u), lh = MAX(t->d.height >> level, 1u), lz = is3d ? MAX(t->d.depth >> level, 1u) : 1;
-    size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
-    uint8_t *lin = malloc(lp * lr * lz);
-    for (int z = 0; z < nz; z++) {
-        unsigned layer = is3d ? 0 : layer0 + r->zoffset + z;
-        if ((is3d && z == 0) || !is3d) if (nvn_deswizzle(&t->d, level, layer, mem, lin, lp)) { RED_ONCE(195, "ReadTexels deswizzle failed"); break; }
-        const uint8_t *src = lin + (is3d ? (size_t)(r->zoffset + z) * lp * lr : 0);
-        for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, src + (y0 + y) * lp + x0, wb);
-    }
-    free(lin); free(part);
+    // Decode only the requested rectangle: SnowRunner's Switch 2 Edition reads back small parts of a texture over and over while it loads, and decoding the whole level for each read
+    // held one frame for 33 s.
+    int fail = x0 > UINT32_MAX || y0 > UINT32_MAX || wb > UINT32_MAX || hb > UINT32_MAX;
+    if (!fail && is3d)
+        fail = nvn_deswizzle_region(&t->d, level, 0, mem, (uint32_t)x0, (uint32_t)y0, (uint32_t)r->zoffset, (uint32_t)wb, (uint32_t)hb, (uint32_t)nz, dst, row, img);
+    else if (!fail)
+        for (int z = 0; z < nz && !fail; z++)
+            fail = nvn_deswizzle_region(&t->d, level, layer0 + (unsigned)r->zoffset + (unsigned)z, mem, (uint32_t)x0, (uint32_t)y0, 0, (uint32_t)wb, (uint32_t)hb, 1, dst + (size_t)z * img, row, 0);
+    if (fail) RED_ONCE(195, "ReadTexels deswizzle failed");
+    free(part);
 }
 static void mtl_read_texels_wait(const tex_t *t, id<MTLTexture> mt) {
     if (on_sub_thread() || !atomic_load_explicit(&g_sub_thread_set, memory_order_acquire)) {

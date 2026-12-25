@@ -9,6 +9,11 @@
 // 3D textures: all depth slices of this level are decoded at once; slice k is at dst_linear + k × dst_pitch × block row count of this level.
 // Not supported: multisampling, the LINEAR flag (already linear), BUFFER; returns -1 on these, 0 on success.
 int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, void *dst_linear, size_t dst_pitch);
+// A rectangle of a level and layer only: bytes x0 .. x0 + wb of block rows y0 .. y0 + hb, slices z0 .. z0 + nz (3D; 0 and 1 otherwise), into dst (rows pitch bytes apart, slices image
+// bytes apart). Reads what nvn_deswizzle reads there without decoding the rest of the level (ReadTexels of a small part of a large texture). -1 for a rectangle outside the level and
+// for what nvn_deswizzle does not support
+int nvn_deswizzle_region(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, uint32_t x0, uint32_t y0, uint32_t z0,
+                         uint32_t wb, uint32_t hb, uint32_t nz, void *dst_linear, size_t dst_pitch, size_t dst_image);
 // Reverse (for unit test round trips): linear src_linear → written into the corresponding level / layer of the whole-texture storage dst_storage
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_linear, size_t src_pitch, void *dst_storage);
 // Every step-th block of every step-th block row of a level and layer, the block in the middle of each step x step cell: nx x ny blocks into dst, rows of nx blocks (a small picture of a

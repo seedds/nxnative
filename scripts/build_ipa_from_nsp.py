@@ -58,6 +58,7 @@ import shader_cache   # the compile cache as one file, read in place
 import vol_space   # the space a build may write, with what APFS frees on demand
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/gfx/tools"))
 import dmsh_mtlcache   # drop_host_lines: the Metal tool version text without the build Mac's lines
+import own_compilers   # the minimum and recommended Xcode
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pack_dump   # a folder of a game's files instead of NSPs
 import pack_nup   # a game in a NUP container instead of NSPs
@@ -1671,6 +1672,7 @@ def check_prereqs(env, xlate, mac=False):   # mac: a Mac-only build (PLATFORM 'm
     if gone: raise BuildError('tools not found: ' + ', '.join(gone))
     if not mac: check_ios_sdk(env)   # before the Metal check, whose message would blame the Metal toolchain
     mtl_sdk = 'macosx' if mac else 'iphoneos'
+    check_sdk_version(env, mtl_sdk)   # --allow-other-metal only takes another Metal compiler: an older SDK still cannot compile the host
     mtl = subprocess.run(['xcrun', '-sdk', mtl_sdk, 'metal', '--version'], capture_output=True, text=True, env=env)   # Xcode 26 and later install the Metal toolchain separately
     if mtl.returncode:
         mtl = subprocess.run(['xcrun', '--kill-cache', '-sdk', mtl_sdk, 'metal', '--version'], capture_output=True, text=True, env=env)
@@ -1686,6 +1688,15 @@ def check_ios_sdk(env):   # the iOS platform is a separate download in Xcode's C
     dev = subprocess.run(['xcode-select', '-p'], capture_output=True, text=True, env=env).stdout.strip()
     if 'CommandLineTools' in dev: raise BuildError(f'the selected developer folder is the Command Line Tools ({dev}), which have no iOS SDK: select Xcode with sudo xcode-select -s /Applications/Xcode.app')
     raise BuildError('the iOS SDK is not installed: install the iOS platform in Xcode → Settings → Components, or with xcodebuild -downloadPlatform iOS')
+
+
+def check_sdk_version(env, sdk):
+    """The host uses MetalFX properties an older Xcode's SDK does not declare, and its compile is one of the last steps: stop before the extraction. An unreadable version goes on."""
+    r = subprocess.run(['xcrun', '--sdk', sdk, '--show-sdk-version'], capture_output=True, text=True, env=env)
+    found = re.match(r'(\d+)\.(\d+)', r.stdout.strip()) if r.returncode == 0 else None
+    if not found or tuple(map(int, found.groups())) >= tuple(map(int, own_compilers.MIN_XCODE_VERSION.split('.'))): return
+    raise BuildError(f"the selected Xcode is too old (its {sdk} SDK is {found.group(0)}): nxnative needs Xcode {own_compilers.MIN_XCODE_VERSION} or later (recommended: {own_compilers.XCODE_VERSION}), "
+                     'from https://developer.apple.com/download/all/. With several installed, select it with sudo xcode-select -s <its .app>')
 
 
 def check_translator(xlate, env):

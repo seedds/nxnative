@@ -31,6 +31,7 @@ static uint64_t sampler_argument(NvShader *sh) {
     CHECK(encode_args(nil, sh, 5, 0), "sampler argument encodes");
     return *(const uint64_t *)((const uint8_t *)sh->ab_buf.contents + sh->ab_off);
 }
+static uint64_t sampu_argument(NvShader *sh) { args_dirty(5); return sampler_argument(sh); }   // the handle's word or its binding was written past the queue, and a block is reused while no binding changed
 static void sampler_zero(const NVNsamplerPool sp[2], uint32_t *word) {
     NSError *error = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:
@@ -71,16 +72,16 @@ static void sampler_zero(const NVNsamplerPool sp[2], uint32_t *word) {
     S.ubo[5][0] = (p_bind_buf){.addr = (uintptr_t)word, .size = sizeof *word};
     sh->rf.b[0].kind = NVN_RB_SAMPU;
     *word = 3;
-    CHECK(sampler_argument(sh) == zero, "a combined uniform handle selects slot zero");
+    CHECK(sampu_argument(sh) == zero, "a combined uniform handle selects slot zero");
     *word = 0;
-    CHECK(sampler_argument(sh) == dummy, "an empty uniform handle keeps the dummy");
+    CHECK(sampu_argument(sh) == dummy, "an empty uniform handle keeps the dummy");
     sh->rf.b[0].raw_id = 1;
-    CHECK(sampler_argument(sh) == zero, "a readable sampler ID of zero selects slot zero");
+    CHECK(sampu_argument(sh) == zero, "a readable sampler ID of zero selects slot zero");
     *word = 4096;
-    CHECK(sampler_argument(sh) == dummy, "a raw sampler ID outside the handle field keeps the dummy");
+    CHECK(sampu_argument(sh) == dummy, "a raw sampler ID outside the handle field keeps the dummy");
     *word = 0;
     S.ubo[5][0].size = 0;
-    CHECK(sampler_argument(sh) == dummy, "an unreadable sampler ID keeps the dummy");
+    CHECK(sampu_argument(sh) == dummy, "an unreadable sampler ID keeps the dummy");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "sampler argument submission completes");
 
     id<MTLComputePipelineState> pipe = [g_dev newComputePipelineStateWithFunction:sh->fn error:&error];

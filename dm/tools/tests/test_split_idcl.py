@@ -16,28 +16,34 @@ import romfs_image
 
 def archive(payload, raw_size, *, version=12, extended=False):
     # The shader references an odd string-pair index, as in the base archive.
-    names = (b'image\0', b'texture\0', idcl.SHADER_TYPE, b'program\0')
+    # Version 13 moves the extended layout four bytes on, adds a 16-byte record before the reference table and lower-cases the type.
+    v13 = version == 13
+    names = (b'image\0', b'texture\0', idcl.SHADER_TYPE_13 if v13 else idcl.SHADER_TYPE, b'program\0')
     name_offsets, strings = [], bytearray()
     for name in names:
         name_offsets.append(len(strings))
         strings.extend(name)
     string_table = struct.pack('<5Q', len(names), *name_offsets) + strings
     name_refs = struct.pack('<5Q', 0, 1, 0, 2, 3)
-    directory = 0x7c if extended else 0x78
+    directory = 0x88 if v13 else 0x7c if extended else 0x78
     string_start = directory + 2 * 0x90
     string_end = string_start + len(string_table)
-    metadata = bytes(32) if extended else b''
+    metadata = bytes(32) if extended or v13 else b''
+    records = bytes(16) if v13 else b''
     ids = string_end + len(metadata)
-    data = ids + 4 + len(name_refs)
+    data = ids + len(records) + 4 + len(name_refs)
     blob = bytearray(string_start)
     struct.pack_into('<4sI', blob, 0, b'IDCL', version)
-    struct.pack_into('<4I', blob, 0x20 if extended else 0x28, 2, int(extended), 1, 5)
-    struct.pack_into('<6Q', blob, 0x40 if extended else 0x48, string_start, string_end, directory, string_end, ids, data)
+    if v13:
+        struct.pack_into('<5I', blob, 0x24, 2, 1, 1, 5, 1)
+    else:
+        struct.pack_into('<4I', blob, 0x20 if extended else 0x28, 2, int(extended), 1, 5)
+    struct.pack_into('<6Q', blob, 0x44 if v13 else 0x40 if extended else 0x48, string_start, string_end, directory, string_end, ids, data)
     struct.pack_into('<Q', blob, directory + 0x20, 0)
     struct.pack_into('<3Q', blob, directory + 0x38, data, 1, 0x800000)
     struct.pack_into('<Q', blob, directory + 0x90 + 0x20, 3)
     struct.pack_into('<3Q', blob, directory + 0x90 + 0x38, data + 1, len(payload), raw_size)
-    return blob + string_table + metadata + bytes(4) + name_refs + b'T' + payload
+    return blob + string_table + metadata + records + bytes(4) + name_refs + b'T' + payload
 
 
 def jobs(root, path):
@@ -111,8 +117,20 @@ class Idcl(unittest.TestCase):
                 self.assertEqual(extra[0], 'unreadable')
                 self.assertIn(error, extra[1])
 
+    def test_version_13_selects_its_shader_members(self):
+        packed = b'\x8c\x06compressed'
+        self.path.write_bytes(archive(packed, len(self.raw), version=13))
+        self.assertEqual(idcl.shaders(self.path), [('program', idcl.shaders(self.path)[0][1], len(packed), len(self.raw))])
+        self.assertTrue(idcl.needs_oodle(self.path))
+        plan, loose = jobs(self.root, self.path)
+        self.assertEqual((len(plan), loose), (1, []))
+        with mock.patch.object(ss, 'oodle', return_value=self.raw) as decoder:
+            _, keys, pairs, extra = ss.scan_file(plan[0])
+        decoder.assert_called_once_with(packed, len(self.raw))
+        self.assertEqual(len(keys), 2)
+
     def test_other_version_is_left_to_loose_scan(self):
-        self.path.write_bytes(archive(self.raw, len(self.raw), version=13))
+        self.path.write_bytes(archive(self.raw, len(self.raw), version=14))
         self.assertFalse(idcl.needs_oodle(self.path))
         plan, loose = jobs(self.root, self.path)
         self.assertEqual(plan, [])

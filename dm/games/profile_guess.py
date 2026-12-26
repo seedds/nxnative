@@ -545,7 +545,7 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
                         if head[:4] == UE3_TAG:
                             if len(head) == 0x20: head += _read_exact(f, 0x1000 - len(head))
                             oodle_ue3 += ue3_oodle_package(head, os.path.splitext(n)[1])
-                    if head.startswith(idcl.MAGIC):
+                    if head.startswith(idcl.MAGICS):
                         oodle_idcl += idcl.needs_oodle(path)
                     if n.lower().endswith('.dat'):
                         oodle_ttdat += ttdat.needs_oodle(path)

@@ -1,4 +1,4 @@
-"""Shader members of id Tech 6 and 7's IDCL version 12 resource archives.
+"""Shader members of id Tech 6 and 7's IDCL version 12 and 13 resource archives.
 
 Each 0x90-byte directory entry's +0x20 indexes a type/name pair of u64 string
 indices. The pairs can be at odd indices (Wolfenstein II's base archive). The
@@ -6,7 +6,10 @@ string offsets are relative to the end of their table. The two layouts put
 the archive counts and table pointers at different offsets in the header.
 Only renderProgResource members hold the renderer's GLSLC outputs. Their
 index gives file offset, stored size and decoded size at +0x38. Compressed
-shader members are bare Oodle streams.
+shader members are bare Oodle streams. Version 13 (Indiana Jones and the
+Great Circle) is the extended layout four bytes further on, with a count at
++0x34 of 16-byte records before the reference table, and names the type in
+lower case.
 """
 
 import struct
@@ -15,9 +18,13 @@ from romfs import mmap, open
 
 
 MAGIC = b'IDCL\x0c\0\0\0'
+MAGIC_13 = b'IDCL\x0d\0\0\0'
+MAGICS = (MAGIC, MAGIC_13)
 SHADER_TYPE = b'renderProgResource\0'
+SHADER_TYPE_13 = b'renderprogresource\0'
 HEADER_SIZE = 0x78
 EXTENDED_HEADER_SIZE = 0x7C
+HEADER_SIZE_13 = 0x88
 ENTRY_SIZE = 0x90
 MAX_MEMBER = 64 << 20   # bound each read and Oodle allocation; the largest measured program is 6 MiB
 
@@ -25,19 +32,26 @@ MAX_MEMBER = 64 << 20   # bound each read and Oodle allocation; the largest meas
 def shaders(path):
     """Return (name, offset, stored size, decoded size) for each shader member."""
     with open(path, 'rb') as f:
-        if f.read(len(MAGIC)) != MAGIC:
+        magic = f.read(len(MAGIC))
+        if magic not in MAGICS:
             return []
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as archive:
-            return _shader_entries(archive, path)
+            return _shader_entries(archive, path, magic == MAGIC_13)
 
 
-def _shader_entries(archive, path):
-    if len(archive) < HEADER_SIZE:
+def _shader_entries(archive, path, v13=False):
+    if len(archive) < (HEADER_SIZE_13 if v13 else HEADER_SIZE):
         raise ValueError(f'{path}: truncated IDCL header')
+    shader_type = SHADER_TYPE_13 if v13 else SHADER_TYPE
     # The extended layout places its directory start at +0x50. The earlier
     # layout puts the name table's end there, which is at least 0x80 even
     # when its directory is empty.
-    if struct.unpack_from('<Q', archive, 0x50)[0] == EXTENDED_HEADER_SIZE:
+    extra = 0   # version 13: 16-byte records between the id and reference tables
+    if v13:
+        header_size = HEADER_SIZE_13
+        count, _, id_count, ref_count, extra = struct.unpack_from('<5I', archive, 0x24)
+        names, names_end, directory, _, ids, data = struct.unpack_from('<6Q', archive, 0x44)
+    elif struct.unpack_from('<Q', archive, 0x50)[0] == EXTENDED_HEADER_SIZE:
         header_size = EXTENDED_HEADER_SIZE
         count, _, id_count, ref_count = struct.unpack_from('<4I', archive, 0x20)
         names, names_end, directory, _, ids, data = struct.unpack_from('<6Q', archive, 0x40)
@@ -45,7 +59,7 @@ def _shader_entries(archive, path):
         header_size = HEADER_SIZE
         count, _, id_count, ref_count = struct.unpack_from('<4I', archive, 0x28)
         names, names_end, directory, _, ids, data = struct.unpack_from('<6Q', archive, 0x48)
-    refs = ids + 4 * id_count
+    refs = ids + 16 * extra + 4 * id_count
     # Empty archives end at the metadata footer before the aligned payload start.
     if not (header_size <= directory <= directory + ENTRY_SIZE * count <= names
             and names + 8 <= names_end <= ids <= refs <= refs + 8 * ref_count <= min(data, len(archive))):
@@ -71,8 +85,8 @@ def _shader_entries(archive, path):
         type_index, name_index = struct.unpack_from('<2Q', archive, refs + 8 * reference)
         if type_index not in is_shader_type:
             type_start = string_at(type_index)
-            type_end = type_start + len(SHADER_TYPE)
-            is_shader_type[type_index] = type_end <= names_end and archive[type_start:type_end] == SHADER_TYPE
+            type_end = type_start + len(shader_type)
+            is_shader_type[type_index] = type_end <= names_end and archive[type_start:type_end] == shader_type
         if not is_shader_type[type_index]:
             continue
         start = string_at(name_index)

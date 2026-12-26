@@ -19,21 +19,25 @@ HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management 
 // the submission and settled at the next. The hold used to be 50 ms of host time: Hades' NetworkPollThread (main+0x27aaa0) polls with SleepThread(0) and cancels after 2,000
 // queries, 2,000 IPCs on the Switch but 0.1 ms here, so it cancelled and submitted again forever (1.17 billion queries a minute, a host core). Its stamp, now_ns() | 1, also read
 // as settled at once whenever the next query came within the same 42 ns clock tick (30% of Hades' submissions)
-static _Atomic int g_nifm_hold;   // queries the pending request still answers "on hold" (0 = none, or settled)
+// IsNetworkAvailable reads the same request state (IRequest GetRequestState: 2 on hold, 3 accepted), and the service moves the request on whichever of the two a game asks. So in
+// network mode it settles the request too, at its own second query; a game that asked nothing else stayed offline for good. Its first query leaves the request on hold for
+// IsNetworkRequestOnHold: "not available" and then "not on hold" would tell a game that asks both that an acceptable request was refused
+static _Atomic int g_nifm_hold;   // the pending request: 2 = on hold, 1 = on hold and IsNetworkAvailable has asked once, 0 = none, or settled
 static _Atomic int g_nifm_submitted;   // a request is pending; in online mode, or in lan mode with local network mode enabled, it settles as accepted when the host has an interface
 static _Atomic int g_nifm_local_mode;   // SetLocalNetworkMode(true): on Horizon sets ConnectionConfirmationOption=1 (local LAN without internet check), vs 4 (internet)
 HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, local-mode only in lan, full in online", void, h_nifm_Submit, void) {
-    if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 1);
-    atomic_store(&g_nifm_hold, 1);
+    if (dm_net_enabled()) {
+        atomic_store(&g_nifm_submitted, 1);
+        if (atomic_load(&g_nifm_hold)) return;   // still on hold: a game that submits again after each "not available" must not start the hold over
+    }
+    atomic_store(&g_nifm_hold, 2);
 }
 HLE_FORCE("_ZN2nn4nifm20CancelNetworkRequestEv", "drops the pending request", void, h_nifm_Cancel, void) {
     if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 0);
     atomic_store(&g_nifm_hold, 0);
 }
 HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the first query after the submission", int, h_nifm_OnHold, void) {
-    int h = atomic_load(&g_nifm_hold);
-    while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
-    return h > 0;
+    return atomic_load(&g_nifm_hold) && atomic_exchange(&g_nifm_hold, 0);
 }
 void dm_nifm_set_local_mode(int on) {
     if (dm_net_enabled()) atomic_store(&g_nifm_local_mode, !!on);
@@ -66,7 +70,12 @@ uint32_t dm_nifm_primary(uint32_t *ip) {
     if (!ip || dm_net_ipconfig(&a, NULL)) return RES_FAIL;
     *ip = a; return RES_OK;
 }
-HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable; network mode: the settled request and the host interface", int, h_nifm_Available, void) { return nifm_available(); }
+HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable; network mode: the settled request and the host interface", int, h_nifm_Available, void) {
+    if (!dm_net_enabled()) return 0;
+    int h = atomic_load(&g_nifm_hold);
+    while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
+    return nifm_available();
+}
 // Returns bool (`and w0, w0, #1`, Metroid Dread's sdk+0x336210): whether the system's network screen resolved the error
 HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "not resolved offline, shows no system network screen; network mode: resolved when available", unsigned, h_nifm_HandleErr, void) { return (unsigned)nifm_available(); }
 HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP; network mode: the host interface's IPv4 address", Result, h_nifm_GetIp, uint32_t *a) { return dm_nifm_primary(a); }

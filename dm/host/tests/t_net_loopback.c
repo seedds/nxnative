@@ -43,8 +43,24 @@ static void ssl_lifecycle(void) {
     assert(h_ssl_FinCpp() == 0xca7b);
 }
 
+// Offline every request is refused, and only IsNetworkRequestOnHold moves it on: Pikmin 4 waits on hold once before it reads the answer, and other questions must not shorten that
+static void nifm_offline(void) {
+    assert(!h_nifm_OnHold() && !h_nifm_Available());
+    for (int round = 0; round < 3; round++) {
+        h_nifm_Submit();
+        for (int i = 0; i < 5; i++) assert(!h_nifm_Available() && !h_nifm_HandleErr());
+        if (round) h_nifm_Submit();   // again while on hold
+        int first = h_nifm_OnHold(), second = h_nifm_OnHold();
+        assert(first && !second);
+        assert(!h_nifm_Available() && !h_nifm_HandleErr());
+    }
+    h_nifm_Submit(); h_nifm_Cancel();
+    assert(!h_nifm_OnHold() && !h_nifm_Available());
+}
+
 int main(void) {
     ssl_lifecycle();
+    nifm_offline();
     uint8_t a[16], b[16], from[16]; char data[64] = {0}; unsigned n;
     int event = h_sk_EventFd(0, 6); assert(event == DM_LOCAL_FD_BASE);
     int self = bound(0, a); assert(self == DM_LOCAL_FD_BASE + 1); unsigned port = port_of(a); address(a, 0x7f000001, port);

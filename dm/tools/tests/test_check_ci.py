@@ -23,6 +23,11 @@ class JobSelection(unittest.TestCase):
         self.assertEqual(check_ci.select_jobs(['AGENTS.md', 'dm/games/README.md']), ['docs'])
         self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/README.md']), ['docs'])
         self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/README.md']), ['docs'])
+        self.assertEqual(check_ci.select_jobs(['dm/gfx/README.md', 'dm/gfx/nvn_metal_mapping.md']), ['docs'])
+        self.assertEqual(check_ci.select_jobs(['dm/gfx/tex/README.md', 'dm/ios/tests/duo/README.md']), ['docs'])
+        self.assertEqual(check_ci.select_jobs(['dm/host/.gitignore', 'dm/gfx/tests/.gitignore', 'dm/ios/.gitignore']), [])
+        self.assertEqual(check_ci.select_jobs(['dm/gfx/tools/dmsh_xlate/Program.cs']), ['tool-tests'])
+        self.assertEqual(check_ci.select_jobs(['dm/gfx/tests/ast_optimizer/Program.cs']), ['tool-tests'])
 
     def test_root_readme_and_docs_tables_run_focused_checks(self):
         plan = check_ci.select_tool_tests(['README.md'])
@@ -53,6 +58,18 @@ class JobSelection(unittest.TestCase):
             ['dm/tools/tests/test_check_ci.py', 'dm/tools/tests/test_env_switches.py'],
         )
         self.assertFalse(script_plan.warm_metal)
+
+        # CI tools referenced only by check_ci.py / Makefile comments also narrow instead of running all 249 non-gfx tests.
+        lint_c_plan = check_ci.select_tool_tests(['dm/tools/lint_c.py'])
+        self.assertEqual(lint_c_plan.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_lint_c.py', lint_c_plan.files)
+        self.assertIn('dm/tools/tests/test_host_headers.py', lint_c_plan.files)
+        self.assertLess(len(lint_c_plan.files), 10)
+
+        lint_py_plan = check_ci.select_tool_tests(['dm/tools/lint_python.py'])
+        self.assertEqual(lint_py_plan.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_lint_python.py', lint_py_plan.files)
+        self.assertLess(len(lint_py_plan.files), 10)
 
         # Shared non-gfx dm/tools modules still skip the 111 dm/gfx/tests shader suites.
         non_gfx_tool = check_ci.select_tool_tests(['dm/tools/ue_cvar.py'])
@@ -253,6 +270,38 @@ class JobSelection(unittest.TestCase):
         self.assertIsNone(check_ci.fast_lint_c_files(['dm/host/hle_hid.c', 'dm/host/dm.h']))
         self.assertIsNone(check_ci.fast_lint_c_files(['.clang-tidy']))
 
+    def test_c_subsystem_narrowing(self):
+        # Isolated host C file: runs host-tests, skips gfx/tex tests and third-party iOS compile.
+        hid = check_ci.select_c_scope(['dm/host/hle_hid.c'])
+        self.assertEqual((hid.host_tests, hid.gfx_tests, hid.tex_tests, hid.skip_third_party_ios), (True, False, False, True))
+
+        # Shared host header / source referenced by dm/gfx/tests enables both host and gfx tests.
+        dm_h = check_ci.select_c_scope(['dm/host/dm.h'])
+        self.assertEqual((dm_h.host_tests, dm_h.gfx_tests, dm_h.tex_tests), (True, True, False))
+        crash = check_ci.select_c_scope(['dm/host/crash.c'])
+        self.assertEqual((crash.host_tests, crash.gfx_tests, crash.tex_tests), (True, True, False))
+
+        # Isolated gfx files skip dm/host/tests and dm/gfx/tex/tests.
+        for p in ('dm/gfx/vk/hle_vk.m', 'dm/gfx/gl/hle_gl.m', 'dm/gfx/nvn/nvn_mtl.m'):
+            sc = check_ci.select_c_scope([p])
+            self.assertEqual((sc.host_tests, sc.gfx_tests, sc.tex_tests, sc.skip_third_party_ios), (False, True, False, True), p)
+
+        # Shared gfx file referenced by dm/host/tests enables host-tests too.
+        dirty = check_ci.select_c_scope(['dm/gfx/nvn/nvn_dirty.c'])
+        self.assertEqual((dirty.host_tests, dirty.gfx_tests, dirty.tex_tests), (True, True, False))
+
+        # Texture code runs tex + gfx tests; texture-test-only edits run tex tests only.
+        deswz = check_ci.select_c_scope(['dm/gfx/tex/nvn_deswizzle.c'])
+        self.assertEqual((deswz.host_tests, deswz.gfx_tests, deswz.tex_tests), (False, True, True))
+        t_tex = check_ci.select_c_scope(['dm/gfx/tex/tests/t_tex.c'])
+        self.assertEqual((t_tex.host_tests, t_tex.gfx_tests, t_tex.tex_tests), (False, False, True))
+
+        # Global C build files and --full run everything including third-party iOS compile.
+        mk = check_ci.select_c_scope(['dm/host/Makefile'])
+        self.assertEqual((mk.host_tests, mk.gfx_tests, mk.tex_tests, mk.skip_third_party_ios), (True, True, True, False))
+        full = check_ci.select_c_scope(['dm/host/hle_hid.c'], full=True)
+        self.assertEqual((full.host_tests, full.gfx_tests, full.tex_tests, full.skip_third_party_ios), (True, True, True, False))
+
 
 class WorkflowParsing(unittest.TestCase):
     def test_parses_real_tests_yml_and_gfx_makefile(self):
@@ -351,7 +400,7 @@ class WorkflowParsing(unittest.TestCase):
             ['/venv/bin/python3', 'dm/tools/run_tool_tests.py', '-j', '4', 'dm/tools/tests/test_docs.py', 'dm/tools/tests/test_game_profile.py'],
         )
 
-        # lint-c passes per-TU --cache-dir.
+        # lint-c passes per-TU --cache-dir (shared via git-common-dir or explicit override).
         lint_c_steps = check_ci.build_job_steps(
             'lint-c',
             game=check_ci.DEFAULT_GAME,
@@ -362,11 +411,12 @@ class WorkflowParsing(unittest.TestCase):
             base='origin/main',
             lint_python='/venv/bin/python3',
             tool_python='/venv/bin/python3',
+            lint_c_cache_dir='/shared/nxnative-lint-c-cache',
         )
         self.assertIn('--cache-dir', lint_c_steps[1].cmd)
-        self.assertIn('dm/host/gen/lint-c-cache', lint_c_steps[1].cmd)
+        self.assertIn('/shared/nxnative-lint-c-cache', lint_c_steps[1].cmd)
 
-        # host-tests runs CPU-only gfx tests in parallel via --run-bins.
+        # host-tests passes CCACHE=ccache + cross-worktree ccache env to dm/host/tests and builds gfx tests in one make call.
         host_steps = check_ci.build_job_steps(
             'host-tests',
             game=check_ci.DEFAULT_GAME,
@@ -379,13 +429,68 @@ class WorkflowParsing(unittest.TestCase):
             tool_python='/venv/bin/python3',
             use_ccache=True,
         )
+        host_unit = next(s for s in host_steps if s.label == 'Host unit tests')
+        self.assertIn('CCACHE=ccache', host_unit.cmd)
+        assert host_unit.env is not None
+        self.assertEqual(host_unit.env.get('CCACHE_NOHASHDIR'), '1')
+        self.assertTrue(host_unit.env.get('CCACHE_BASEDIR'))
         run_bins = next(s for s in host_steps if '--run-bins' in s.cmd)
         parsed = check_ci.parse_args(run_bins.cmd[2:])
         self.assertEqual(parsed.parallel, 4)
         self.assertEqual(parsed.bin_dir, 'dm/gfx/tests')
-        self.assertEqual(parsed.run_bins, ['t_yaz0', 't_dirty_reuse'])
-        build_cpu = next(s for s in host_steps if s.label.startswith('Build 2 CPU-only'))
+        self.assertEqual(parsed.run_bins, ['t_yaz0', 't_dirty_reuse', 't_gpuarchiver', 't_present_history_tsan'])
+        build_cpu = next(s for s in host_steps if s.label.startswith('Build ') and 'CPU-only and TSan gfx tests' in s.label)
         self.assertIn('CCACHE=ccache', build_cpu.cmd)
+        self.assertIn('t_thermal_tsan', build_cpu.cmd)
+        self.assertIn('t_gl_imports', build_cpu.cmd)
+
+        # Narrowed host-only CScope omits gfx/tex steps from host-tests, sanitizers, and build, and skips 3p in compile_check.py.
+        host_only = check_ci.CScope(host_tests=True, gfx_tests=False, tex_tests=False, skip_third_party_ios=True)
+        narrow_host = check_ci.build_job_steps(
+            'host-tests',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0', 't_nvn'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+            c_scope=host_only,
+            use_ccache=True,
+        )
+        self.assertEqual([s.label for s in narrow_host], ['Host unit tests', 'Host TSan (audio, HID, memory)'])
+        narrow_san = check_ci.build_job_steps(
+            'sanitizers',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0', 't_nvn'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+            c_scope=host_only,
+            use_ccache=True,
+        )
+        self.assertEqual([s.label for s in narrow_san], ['Host unit tests (ASan/UBSan)', 'Host threaded tests (TSan)'])
+        self.assertTrue(all('CCACHE=ccache' in s.cmd for s in narrow_san))
+        narrow_build = check_ci.build_job_steps(
+            'build',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0', 't_nvn'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+            c_scope=host_only,
+            use_ccache=True,
+        )
+        self.assertFalse(any('gfx tests' in s.label for s in narrow_build))
+        narrow_ios = next(s for s in narrow_build if 'dm/ios/tools/compile_check.py' in s.cmd)
+        self.assertIn('--skip-third-party', narrow_ios.cmd)
 
         # build compiles remaining gfx targets with DEBUG= when host-tests/sanitizers run, and omits compile_check when ios-build runs.
         build_steps = check_ci.build_job_steps(
@@ -411,6 +516,7 @@ class WorkflowParsing(unittest.TestCase):
         self.assertNotIn('t_yaz0', gfx_compile.cmd)
         ios_compile = next(s for s in build_steps if 'dm/ios/tools/compile_check.py' in s.cmd)
         self.assertEqual(ios_compile.env, {'GAME': check_ci.DEFAULT_GAME})
+        self.assertNotIn('--skip-third-party', ios_compile.cmd)
 
         build_with_ios = check_ci.build_job_steps(
             'build',
@@ -439,6 +545,7 @@ class WorkflowParsing(unittest.TestCase):
             tool_python='/venv/bin/python3',
         )
         self.assertEqual(ios_steps[0].env, {'GAME': check_ci.DEFAULT_GAME})
+        self.assertEqual(ios_steps[0].cmd[-2:], ['-j', '4'])
 
     def test_run_parallel_bins_reports_pass_and_failure(self):
         with tempfile.TemporaryDirectory() as d:
@@ -475,6 +582,12 @@ class PrePushHook(unittest.TestCase):
             self.assertIn('echo custom', hook.read_text())
             self.assertEqual(check_ci.install_pre_push_hook(force=True, repo=repo), 0)
             self.assertIn(check_ci.HOOK_MARKER, hook.read_text())
+
+            # default_lint_c_cache_dir resolves to <git-common-dir>/nxnative-lint-c-cache across worktrees.
+            self.assertEqual(
+                check_ci.default_lint_c_cache_dir(repo=repo),
+                str((repo / '.git').resolve() / 'nxnative-lint-c-cache'),
+            )
 
 
 if __name__ == '__main__':

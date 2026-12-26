@@ -17,7 +17,7 @@
 # The baseline names the LLVM it was made with, the release CI downloads (LLVM_VERSION in .github/workflows/lint-c.yml; test_lint_c.py keeps the two in step); another major
 # version finds other things, and tidy says so.
 # Usage: lint_c.py compdb [--game ID] | tidy [--update | --rebaseline] [--against REV] [--report FILE] [--cache-dir DIR] [-j N] [FILE...]
-import argparse, collections, concurrent.futures, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys
+import argparse, collections, concurrent.futures, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys, threading
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 DB_DIR = REPO / 'dm' / 'host' / 'gen'
@@ -41,7 +41,7 @@ def llvm_tool(name):
     sys.exit(f'{name} not found: set LLVM=<LLVM folder> or brew install llvm@23')
 
 def rel(p):
-    try: return pathlib.Path(p).resolve().relative_to(REPO).as_posix()
+    try: return pathlib.Path(p).resolve().relative_to(REPO.resolve()).as_posix()
     except ValueError: return None
 
 def linted(r):
@@ -158,25 +158,62 @@ def tu_deps(entry):
     return sorted(set(paths))
 
 
-def file_sha256(path, memo):
-    h = memo.get(path)
-    if h is not None: return h
+REPO_PREFIX = '<REPO>/'
+
+
+def _canon_path(p):
+    r = rel(p)
+    return (REPO_PREFIX + r) if r is not None else str(p)
+
+
+def _resolve_canon_path(p):
+    if p.startswith(REPO_PREFIX):
+        return str(REPO.resolve() / p[len(REPO_PREFIX):])
+    return p
+
+
+def _canon_arg(arg, repo_roots):
+    for root in repo_roots:
+        if arg == root:
+            return '<REPO>'
+        if arg.startswith(root + os.sep):
+            return REPO_PREFIX + arg[len(root) + 1:].replace(os.sep, '/')
+        for flag in ('-I', '-isystem', '-iquote', '-include'):
+            if arg.startswith(flag + root):
+                rest = arg[len(flag) + len(root):]
+                if not rest or rest.startswith(os.sep):
+                    return flag + '<REPO>' + rest.replace(os.sep, '/')
+    return arg
+
+
+def file_sha256(path, memo, lock=None):
+    if lock is not None:
+        with lock:
+            if path in memo:
+                return memo[path]
+    elif path in memo:
+        return memo[path]
     try:
         h = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
     except OSError:
         h = None
-    memo[path] = h
+    if lock is not None:
+        with lock:
+            memo[path] = h
+    else:
+        memo[path] = h
     return h
 
 
 def cache_meta(version, entry, clang_tidy_sha, sdk_id):
+    repo_roots = tuple(dict.fromkeys((str(REPO.resolve()), str(REPO))))
     payload = json.dumps({
-        'v': 1,
+        'v': 2,
         'version': version,
         'config': clang_tidy_sha,
         'sdk': sdk_id,
-        'directory': entry.get('directory', ''),
-        'arguments': entry.get('arguments', []),
+        'directory': _canon_path(entry.get('directory', '')),
+        'arguments': [_canon_arg(a, repo_roots) for a in entry.get('arguments', [])],
     }, sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -196,23 +233,23 @@ def cache_load(cache_dir, f, meta, memo):
     if doc.get('meta') != meta: return None
     deps = doc.get('deps')
     if not isinstance(deps, dict) or not deps: return None
-    for dep_path, saved_sha in deps.items():
-        if file_sha256(dep_path, memo) != saved_sha:
+    for dep_key, saved_sha in deps.items():
+        if file_sha256(_resolve_canon_path(dep_key), memo) != saved_sha:
             return None
     return [tuple(d) for d in doc.get('diags', [])]
 
 
-def cache_save(cache_dir, f, entry, meta, diags, memo):
+def cache_save(cache_dir, f, entry, meta, diags, memo, lock=None):
     deps = tu_deps(entry)
     if not deps: return
     dep_hashes = {}
     for dep_path in deps:
-        h = file_sha256(dep_path, memo)
+        h = file_sha256(dep_path, memo, lock)
         if h is None: return
-        dep_hashes[dep_path] = h
+        dep_hashes[_canon_path(dep_path)] = h
     p = cache_path(cache_dir, f)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(f'.{os.getpid()}.tmp')
+    tmp = p.with_suffix(f'.{os.getpid()}.{threading.get_ident()}.tmp')
     tmp.write_text(json.dumps({'meta': meta, 'deps': dep_hashes, 'diags': [list(d) for d in diags]}))
     tmp.replace(p)
 
@@ -343,10 +380,12 @@ def tidy(args):
     if cache_dir:
         print(f'lint_c cache: {hits} hits, {len(to_run)} misses (of {len(files)} sources)', flush=True)
 
+    sha_lock = threading.Lock()
+
     def run_and_cache(f):
         f, out = tidy_one(tool, f)
         if cache_dir and f in meta_by_file and f in entry_by_file and not any(is_compile_error(o) for o in out):
-            cache_save(cache_dir, f, entry_by_file[f], meta_by_file[f], out, {})
+            cache_save(cache_dir, f, entry_by_file[f], meta_by_file[f], out, sha_memo, sha_lock)
         return f, out
 
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:

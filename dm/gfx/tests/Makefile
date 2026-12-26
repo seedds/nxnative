@@ -1472,15 +1472,6 @@ check_t_invalidate_sync: t_invalidate_sync
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=0 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
 
-# DM_NVN_MTLQ2 async-compute second Metal 4 queue: fence2, out-of-order rc_gpu_fence, g_rp_wrote_buf, SUB_MERGE=1, rec_publish
-t_mtlq2: $(OBJ_DIR)/t/t_mtlq2.m.o $(MTL_T_NOHLE_OBJ)
-	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-.PHONY: check_t_mtlq2
-check_t_mtlq2: t_mtlq2
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_SUB_MERGE=1 ./t_mtlq2
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_SUB_MERGE=1 ./t_mtlq2
-	MTL_DEBUG_LAYER=1 DM_NVN_MTLQ2=0 DM_NVN_SUB_MERGE=1 ./t_mtlq2
-
 # Pre-Apple10 LDTRAM per-vertex mesh fallback: dmsh_pvm + per_vertex_prim + mdx.metal indirect grid on Metal 3 and Metal 4 (issues #3102, #4199)
 t_pv_mesh: t_pv_mesh.m ../tools/dmsh_pvm.py ../tools/dmsh_rewrite.py ../msl/mdx.metal
 	clang -O1 $(DEBUG) -Wall -Wno-unused-function -fobjc-arc -o $@ t_pv_mesh.m -framework Metal -framework Foundation

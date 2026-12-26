@@ -832,6 +832,18 @@ static void posts(void) {
     CHECK("later completion applies earlier events in order",event==15 && g_done==f+2);
     post_complete(f+1,0,0); post_complete(f+2,0,0);
     CHECK("callbacks never repeat an event",event==15);
+
+    // post_early (DM_NVN_FAST_WAKE) advances g_done without advancing g_fb_done / WS_ALLOC;
+    // real commit feedback (post_complete) advances g_fb_done and unlocks WS_ALLOC.
+    uint64_t f3=f+3; post_rec *c=&g_postr[f3%POST_RING];
+    *c=(post_rec){.fence=f3,.n=1,.ops=calloc(1,sizeof(post_op))};
+    c->ops[0]=(post_op){.kind=1,.val=&event,.v=21};
+    post_early(f3);
+    CHECK("post_early advances g_done without unlocking WS_ALLOC / g_fb_done",
+          event==21 && g_done==f3 && atomic_load(&g_fb_done)==f+2 && !wait_done(f3,WS_ALLOC));
+    post_complete(f3,0,0);
+    CHECK("real feedback advances g_fb_done and unlocks WS_ALLOC without repeating event",
+          event==21 && atomic_load(&g_fb_done)==f3 && wait_done(f3,WS_ALLOC));
 }
 int main(int argc, char **argv) { @autoreleasepool {
     if(argc==2 && !strcmp(argv[1],"--cpu")) {

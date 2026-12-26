@@ -646,7 +646,9 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
         [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
         UIViewController *vc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
-        if (!vc) { dispatch_semaphore_signal(done); return; }
+        // Over whatever is up already ("Save failed", the error applet): UIKit refuses a second alert on the same controller, and nothing then ended the wait below
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
         dm_gamepad_reset();
         [vc presentViewController:ac animated:YES completion:nil];
     });

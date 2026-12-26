@@ -25,6 +25,7 @@ static BOOL DuoRectsMatch(CGRect a, CGRect b) {
 }
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
 void dm_gamepad_inactive(void);           // DmGamepad.m
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap);   // front_ios.m (dm/host/front.h)
 
 static NSArray<GCController *> *gDuoHarnessControllers;
 static BOOL gDuoHarnessControllerSwizzleInstalled;
@@ -2708,6 +2709,51 @@ static void *duo_invoke_exit_done(void *arg) {
         front_ios_quit_reset_for_test(0);
         duo_harness_quit_reset(0);
     }
+}
+
+// The software keyboard (front_text_input) while another alert is on screen, "Save failed" for one: the box comes up over it and the game gets the text. Presented on the root view
+// controller it was refused by UIKit, and the game's thread waited for good
+- (void)testSoftwareKeyboardOpensOverAnotherAlert {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    XCTAssertNil(root.presentedViewController);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Save failed" message:@"The save could not be written." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    XCTestExpectation *up = [self expectationWithDescription:@"the other alert is up"];
+    [root presentViewController:alert animated:NO completion:^{ [up fulfill]; }];
+    [self waitForExpectations:@[up] timeout:5];
+
+    __block int result = -2; __block NSString *typed = nil;
+    XCTestExpectation *answered = [self expectationWithDescription:@"the keyboard's caller got its answer"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char out[64] = "";
+        result = front_text_input("Name", "", "", "Link", 8, out, sizeof out);
+        typed = @(out);
+        [answered fulfill];
+    });
+    UIAlertController *(^box)(void) = ^UIAlertController *{
+        UIViewController *vc = root;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        return [vc isKindOfClass:UIAlertController.class] && ((UIAlertController *)vc).textFields.count == 1 ? (UIAlertController *)vc : nil;
+    };
+    BOOL shown = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = box(); return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown, @"the keyboard's box is on screen over the other alert");
+    XCTAssertEqual(root.presentedViewController, alert, @"the other alert is still there");
+    if (shown) {
+        UIAlertController *b = box();
+        XCTAssertEqualObjects(b.textFields.firstObject.text, @"Link");
+        b.textFields.firstObject.text = @"Zelda";
+        void (^ok)(UIAlertAction *) = [b.actions.firstObject valueForKey:@"handler"];   // what a tap on OK runs, after the box is dismissed
+        XCTestExpectation *closed = [self expectationWithDescription:@"the box closed"];
+        [b.presentingViewController dismissViewControllerAnimated:NO completion:^{ ok(b.actions.firstObject); [closed fulfill]; }];
+        [self waitForExpectations:@[closed] timeout:5];
+    }
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[answered] timeout:5], XCTWaiterResultCompleted, @"front_text_input returned: the game goes on");
+    XCTAssertEqual(result, 1);
+    XCTAssertEqualObjects(typed, @"Zelda");
+    XCTestExpectation *down = [self expectationWithDescription:@"the other alert closed"];
+    [root dismissViewControllerAnimated:NO completion:^{ [down fulfill]; }];
+    [self waitForExpectations:@[down] timeout:5];
 }
 
 @end

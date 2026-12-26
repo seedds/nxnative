@@ -1380,6 +1380,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Octopath Traveler 0](../../dm/games/01005270232F2000/README.md).
 - **Check:** on the Mac `DM_KBD=<text> DM_TEST_SWKBD_HOLD_MS=8000` holds the keyboard up: frozen, 8.8 fps and 7,936 wakeups a second in that window; running, 30 fps and 1,788.
 
+### On iOS the software keyboard froze the game while another alert was up
+
+- **Symptom:** the game opens the software keyboard while an alert is on screen ("Save failed", an error dialog): no input box appears, and the game's thread never goes on. The app's console has UIKit's `Attempt to present <UIAlertController> on <DmRootVC> … which is already presenting <UIAlertController>`.
+- **Cause:** `front_text_input` (`front_ios.m`) presented its box on the window's root view controller, which can present one controller at a time. UIKit refuses the second, no button's handler ever runs, and the caller waits on its semaphore with no time limit.
+- **Fix:** general: the box is presented over whatever is up, as the user selection and the error dialog already were (`front_user_select`, `front_message`). When the top alert is just closing, the keyboard answers as cancelled instead of waiting.
+- **Check:** `testSoftwareKeyboardOpensOverAnotherAlert` in the [Duo harness](../../dm/ios/tests/duo/README.md), in the iOS Simulator: an alert up, the keyboard opened from another thread, a text typed and confirmed. Before the fix the call never returned. No game was run.
+- **Found on:** reading the code.
+
 ### The software keyboard reads the SDK's work buffer
 
 - **Symptom:** `CRASH sig=11` in `swkbd_u16_to_u8` under `swkbd_show` when the player opens the world-name keyboard. On SDK 18 and later: the keyboard opens without the text the game set (`swkbd: title '…' initial '' limit …` while the game had called `SetInitialText`).

@@ -280,6 +280,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [FINAL FANTASY VII REMAKE INTERGRADE](040093D0233B0000/README.md) | `040093D0233B0000` | 1.0.1 (Switch 2, Mac opening verified) | 20.5.15 (Ounce) | Unreal Engine 4.18.3, Bink 2 | NVN2 | [60 fps target](040093D0233B0000/README.md#frame-rate) |
 | [FINAL FANTASY VIII Remastered](01008B900DC0A000/README.md) | `01008B900DC0A000` | 1.0.1_5 | 7.4.0 | BaseEngine | OpenGL | — |
 | [FINAL FANTASY X/X-2 HD Remaster](0100BC300CB48000/README.md) | `0100BC300CB48000` | 1.0.0 (base) | 5.4.0 | PhyreEngine (Virtuos) | NVN | — |
+| [FINAL FANTASY X/X-2 HD Remaster, cartridge release](0100B3600AE9A000/README.md) | `0100B3600AE9A000` | 1.0.0 (cartridge base) | 5.4.0 | PhyreEngine (Virtuos) | NVN | — |
 | [FINAL FANTASY XII THE ZODIAC AGE](0100EB100AB42000/README.md) | `0100EB100AB42000` | 1.1.0 | 6.4.0 | PhyreEngine | NVN | <!-- frame-rate-note --> [60 fps mode](0100EB100AB42000/README.md#frame-rate) |
 | [Fast Fusion](040041E0212AE000/README.md) | `040041E0212AE000` | v262144 (Switch 2) | 20.5.13 (Ounce) | Shin'en's engine | NVN2 | — |
 | [FIFA 23 Legacy Edition](01001C8016B4E000/README.md) | `01001C8016B4E000` | 1.0.0, 1.0.3 | 13.3.5 | EA proprietary engine | NVN | — |

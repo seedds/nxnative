@@ -351,11 +351,13 @@ int main(void) {
     settle(dec); assert(ev_set(spt) && !SPT(spt)->armed && h_gs_trywait(&sync));
     assert(!ev_by_me(spt));   // the picture came from the decoder's thread, not from inside the submission
 
-    // End of stream with no data: the next released buffer carries it, with no picture
-    assert(!h_cv_vp9submit(&id, dec, NULL, 0, 0, true));
-    settle(dec); assert(d->eos_pending);
-    h_cv_vp9rel(dec, 2, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 2 && h_gs_trywait(&sync));
-    assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 2) && eos && w == 0 && h == 0);
+    // End of stream with no data: the next released buffer carries it, with no picture and no earlier time than the last picture's (DAVE THE DIVER's packet has -1000), or its own later one
+    for (int k = 0; k < 2; k++) {
+        assert(!h_cv_vp9submit(&id, dec, NULL, 0, k ? 3500 : -1000, true));
+        settle(dec); assert(d->eos_pending);
+        h_cv_vp9rel(dec, 2, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 2 && h_gs_trywait(&sync));
+        assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 2) && eos && w == 0 && h == 0 && ts == (k ? 3500 : 3000));
+    }
 
     // A pool finalized while its buffer is still registered: the buffer keeps working, its picture has nowhere to go (ASan checks no freed pool is written)
     h_cv_poolfin(pool[1]); assert(!pool_of(pool[1]) && d->buf[1].pool == NULL);

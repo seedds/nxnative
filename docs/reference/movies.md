@@ -468,6 +468,14 @@ A decoder hands out as many outputs as it has slots, and while every slot is tak
 - **Fix:** both overloads take the parameter sets for every decoder type and pass them on for H.264 only; the red line prints a refused packet's first bytes, which show how its NAL units are framed.
 - **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md) (SDK 20.5.15): its opening movies.
 
+### An end of stream without a picture came at time 0
+
+- **Symptom:** a game stops for good on the last picture of its logo movie, in some starts; frames keep presenting at the movie's rate, nothing red in the log, which has `end of stream after 91 pictures` but no `packets decoded in … ms each` line after it (the decoder is never finalized).
+- **Cause:** an end of stream with no picture to carry it went out with time 0 (`fill` in `hle_codec_video.c`). DAVE THE DIVER's Unity player submits the end with time -1000, takes that buffer and then, depending on timing, neither shows nor releases it: the movie never ends.
+- **Fix:** the buffer carries its packet's time, but never an earlier one than the last picture's, as `md_eos_pts` in `hle_movie.c` does for `movie::Decoder`.
+- **Check:** `t_codec_video`. Fresh starts of the Mac app on an M2 Max, 8 at once, in turns: 11 of 32 stopped with time 0, none of 32 with the fix.
+- **Found on:** [DAVE THE DIVER – Nintendo Switch 2 Edition](../../dm/games/040097F018538001/README.md) 1.0.5.1111 (SDK 20.5.14, `nn::codec` H.264).
+
 ### The submission-ready event counted as packets
 
 - **Symptom:** a movie stays black with the game waiting behind it, the decoder made and no `first picture` line (`Submit…InputBuffer` never called). Or `[RED] nn::codec VP9: Corrupt frame detected`, then `Keyframe / intra-only frame required`, each time about 6 s into a movie or after skipping in one.

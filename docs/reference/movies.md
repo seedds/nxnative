@@ -166,6 +166,15 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Fix** (`hle_movie.c`): a send now claims an index a flush returned, and `pend[]` cannot overflow. Handing such an index out last was not enough (with three hosts running at once one run still sent an index twice): an index the client held across a flush is now withheld for 250 ms unless the client sends it first, and an acquire refused only for that announces input when the first one comes back, so a client that abandons its indices, as MediaCodec's rules expect, loses none.
 - **Found on:** [Big Brain Academy: Brain vs. Brain](../../dm/games/0100620012D6E000/README.md) (SDK 11.4.3, its activity previews).
 
+### `Configure` while a late packet is decoded
+
+- **Symptom:** the second movie played on one `movie::Decoder` stays black for its whole length (H.264, after one `[RED] movie: AVC has no SPS / PPS, outputting black frames`), or an HE-AAC track plays at its core rate, without SBR.
+- **Cause:** a decoder's codec is used under `dmu` (`hle_movie.c`): `md_pump` holds it while the decoder thread works. `Configure` made the H.264 decoder, gave it the SPS and PPS and replaced the audio headers without it. The pump thread outlives `Stop` and `Reset`, and an input the client still held there can be sent afterwards. When such a packet was decoded during `Configure`, both threads made an H.264 decoder, and if the packet's was stored last, the parameter sets were lost with the other one. An AAC decoder opened between two headers took a default configuration and kept it.
+- **Fix:** `Configure` holds `dmu`, as `Flush`, `Stop` and `Reset` do. It takes it with `dm_host_lock`, before `mu`; it can wait for a packet that is being decoded, once a movie.
+- **Check:** `t_movie_avc` (`configure_lock`) forces both orders; both checks fail on the code before, and ThreadSanitizer reports the races (`tsan-run-movie`, part of `tsan-threads`).
+- **Open:** a packet sent after `Reset` is still decoded. When that ends before `Configure` begins, the AAC decoder it opened, with the last movie's configuration, stays for the next one.
+- **Found on:** reading the code. No game is known to do this.
+
 ### End of stream is the last input until `Flush` or `Stop`
 
 - **Symptom:** when the prologue movie was skipped, 2.25 GB were mapped within seconds, past the application pool, and the game crashed in its allocator (DRAGON QUEST XI S).

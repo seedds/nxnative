@@ -1063,11 +1063,9 @@ static void cut_boundary_case(void) {
             clear(MTLClearColorMake(0, 1, 0, 1)); rp_end();
             mtl_sub_counter((uint64_t)rep.contents + 16, 0x10);
             atomic_fetch_sub(&g_rx_busy_hold, 1);   // now lim - 1 in flight: room for a commit
-            const char *fbm = getenv("DM_NVN_SUB_IDLE_FB");
-            int fb_only = fbm && !strcmp(fbm, "1");
-            if (!fb_only) atomic_fetch_add(&g_seg_inflight, 1);   // stale feedback must not block the shared-event check
+            atomic_fetch_add(&g_seg_inflight, 1);   // stale feedback must not block the shared-event check
             g_stat_draw += (uint64_t)cut_draws(); sub_cut();
-            if (!fb_only) atomic_fetch_sub(&g_seg_inflight, 1);
+            atomic_fetch_sub(&g_seg_inflight, 1);
             CHECK(g_cb != cb0 && g_seg == 2, "below the busy limit: a commit (shared event, not stale feedback)");
             if (lim > 1) atomic_fetch_sub(&g_rx_busy_hold, lim - 1);
         } else {
@@ -1204,7 +1202,7 @@ static void merge_case(void) {
     CHECK(pend_at_block == 0 && held_at_block == cbs0 + 1 && g_rx_merged - merged0 >= 1 && fa < fb2, "the held submission was committed before the queue operation ran");
     CHECK(nb_at_block == 1, "and alone: the next submission's pass recorded before the queue operation was not in that commit");
     // the GPU has run out of work but the commit feedback has not reported it yet (its count held up here): the next submission is not held, as the GPU is read through the
-    // encode thread's event (DM_NVN_SUB_IDLE_FB=1 reads that count and holds it)
+    // encode thread's event
     rec_drain(); for (int i = 0; i < 20000 && (atomic_load(&g_rx_fly) || atomic_load(&g_seg_inflight)); i++) usleep(100);
     for (int i = 0; i < 20000 && rx_inflight(); i++) usleep(100);
     cbs0 = g_rx_cbs; merged0 = g_rx_merged;
@@ -1213,8 +1211,7 @@ static void merge_case(void) {
     for (int i = 0; i < 50000 && g_done < fi; i++) usleep(100);   // (polled: a drain would send it at once either way)
     CHECK(g_done >= fi, "a submission after the GPU's work ended completes");
     atomic_fetch_sub(&g_rx_fly, hold_lim);
-    const char *fbm = getenv("DM_NVN_SUB_IDLE_FB");
-    if (!(fbm && !strcmp(fbm, "1"))) CHECK(g_rx_merged == merged0 && g_rx_cbs == cbs0 + 1, "the GPU is idle before its feedback reports it: the submission went at once, not held");
+    CHECK(g_rx_merged == merged0 && g_rx_cbs == cbs0 + 1, "the GPU is idle before its feedback reports it: the submission went at once, not held");
     // A blocking mtl_wait on a held final submission wakes the encode thread's idle wait (rec_wake_for_fence) instead of sitting 450 us while the waiter blocks,
     // while still letting queued submissions before it merge into one commit
     rec_drain(); for (int i = 0; i < 20000 && (atomic_load(&g_rx_fly) || atomic_load(&g_seg_inflight)); i++) usleep(100);

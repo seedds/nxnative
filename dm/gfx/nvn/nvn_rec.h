@@ -149,14 +149,14 @@ static id g_rx_cb, g_rx_enc;   // the encode thread's real command buffer and op
 // Whether the GPU still has work is read from an event the encode thread signals after each of its commits (g_rx_ev: the GPU has run out of its work once that reads g_rx_seq):
 // the GPU writes it as it gets there, about 0.04 ms after the work's end on an M6, where the commit feedback runs 0.08-1.2 ms after it, and nothing woke the encode thread for it
 // (it looked at the end of its next encoder or after a 150 us wait), so each held batch sat that long in front of an idle GPU. An upload batch or a snapshot copy counts as
-// work too. DM_NVN_SUB_IDLE_FB=1 reads the commit feedback's count instead, as the first version did (ab: alternates with the DM_AB phases, for measurement)
+// work too.
 enum { RX_PEND_MAX = 48 };
 enum { REC_CMT_NOW = 0, REC_CMT_END = 1, REC_CMT_SEG = 2 };   // RO_COMMIT a[5]: commit now (mdi_wait / copy cut / busy=0), submission end (DM_NVN_SUB_MERGE), or segment cut (held while rx_inflight >= cut_busy_limit)
 static id g_rx_held_cb[RX_PEND_MAX]; static DmCommitFB *g_rx_fb[RX_PEND_MAX]; static id g_rx_stamp_heap[RX_PEND_MAX]; static int g_rx_stamp[RX_PEND_MAX], g_rx_npend;   // the held submissions, oldest first; stamp: the heap slot of the boundary after it (-1: none)
 static int g_rx_after, g_rx_want_stamp;   // the last record was a held submission-end commit (or its signal or note); the next boundary stamp is the last held CB's end
 static uint64_t g_rx_ubc;   // the newest uniform shadow the held submissions read (ubc_wait at the commit)
 static struct { uint64_t v; _Atomic uint64_t *p; } g_rx_post[2 * RX_PEND_MAX + 4]; static id g_rx_post_ev[2 * RX_PEND_MAX + 4]; static int g_rx_npost;   // the signals (an event) and notes that followed held commits: made after the real one, in order
-static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (DM_NVN_SUB_IDLE_FB); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: synthetic in-flight commits
+static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (test drain); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: synthetic in-flight commits
 static id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence, g_rx_queued;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence); RO_COMMIT buffers queued on the encode thread and not yet committed to g_q4
 static uint64_t g_rx_merged, g_rx_cbs; static int g_rx_last_nb;   // submissions / segments held and committed with a later one; commit calls of main command buffers; command buffers in the last one
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
@@ -178,12 +178,7 @@ static void rx_mark_locked(void) {   // after a commit on g_q4, under g_res_comm
     [g_q4 signalEvent:ev value:s];
 }
 static uint64_t rx_inflight(void) {   // commits on g_q4 not yet completed by the GPU (plus any test hold)
-    static int fbm = -1; if (fbm < 0) fbm = sw_mode("DM_NVN_SUB_IDLE_FB", 0);
     uint64_t hold = (uint64_t)atomic_load_explicit(&g_rx_busy_hold, memory_order_relaxed);
-    if (fbm && sw_on(fbm)) {
-        int fly = rec_on() ? atomic_load_explicit(&g_rx_fly, memory_order_relaxed) : atomic_load_explicit(&g_seg_inflight, memory_order_relaxed);
-        return hold + (fly > 0 ? (uint64_t)fly : 0);
-    }
     uint64_t seq = atomic_load_explicit(&g_rx_seq, memory_order_acquire);
     if (!seq) return hold;   // rx_mark_locked publishes the event with the first sequence number
     uint64_t done = g_rx_ev.signaledValue;

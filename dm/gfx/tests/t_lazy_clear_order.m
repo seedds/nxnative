@@ -53,7 +53,6 @@ static void adjacent_texture_clears(void) {
 }
 
 static void selective_persist_many_targets(void) {
-    if (!lc_sel_on()) return;
     enum { N = 10 };
     tex_t t[N]; id<MTLTexture> mt[N];
     for (int i = 0; i < N; i++) {
@@ -97,7 +96,6 @@ static void selective_persist_many_targets(void) {
 }
 
 static void selective_midpass_sample(void) {
-    if (!lc_sel_on()) return;
     tex_t a = {.magic = MAGIC('T','E','X',0), .serial = 99860, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
     tex_t b = a, c = a; b.serial = 99861; c.serial = 99862;
     MTLTextureDescriptor *d = tex_desc(&a, 0); d.usage |= MTLTextureUsageRenderTarget;
@@ -137,7 +135,6 @@ static void selective_midpass_sample(void) {
 }
 
 static void selective_dispatch_and_copy(void) {
-    if (!lc_sel_on()) return;
     tex_t a = {.magic = MAGIC('T','E','X',0), .serial = 99870, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
     tex_t b = a, c = a, src = a; b.serial = 99871; c.serial = 99872; src.serial = 99873;
     MTLTextureDescriptor *d = tex_desc(&a, 0); d.usage |= MTLTextureUsageRenderTarget;
@@ -188,7 +185,6 @@ static void selective_dispatch_and_copy(void) {
 }
 
 static void selective_partial_overlap_order(void) {
-    if (!lc_sel_on()) return;
     tex_t arr = {.magic = MAGIC('T','E','X',0), .serial = 99875,
         .d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 4, .levels = 1, .samples = 1}};
     MTLTextureDescriptor *d = tex_desc(&arr, 0); d.usage |= MTLTextureUsageRenderTarget;
@@ -245,7 +241,6 @@ static void pass_split_tail_lookahead(void) {
 }
 
 static void selective_cubemap_subresources(void) {
-    if (!lc_sel_on()) return;
     enum { FACES = 6, MIPS = 5, SIZE = 64 };
     void *mem = mmap(NULL, 0x100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     void *other_mem = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -482,7 +477,6 @@ static void clear_only_barrier_transparency(void) {
 }
 
 static void selective_img_ubo_and_pool_take(void) {
-    if (!lc_sel_on()) return;
     tex_t a = {.magic = MAGIC('T','E','X',0), .serial = 99890, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
     tex_t b = a, buf_img = a; b.serial = 99891; buf_img.serial = 99892; buf_img.d.target = NVN_TEXTURE_TARGET_BUFFER; buf_img.d.height = 1;
     MTLTextureDescriptor *d = tex_desc(&a, 0); d.usage |= MTLTextureUsageRenderTarget;
@@ -803,11 +797,8 @@ int main(void) { @autoreleasepool {
                 uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
                 lc_take(pr);
                 mtl_lc_stats(&t1, &l1);
-                if (lc_sel_on() || !with_bar)
-                    CHECK((t1 - t0) == 1 && (l1 - l0) == 0,
-                          with_bar ? "bindless draw adopts writable target clear even after barrier" : "bindless draw adopts barrier-free waiting clear");
-                else
-                    CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "legacy mode lands bindless waiting clear after barrier");
+                CHECK((t1 - t0) == 1 && (l1 - l0) == 0,
+                      with_bar ? "bindless draw adopts writable target clear even after barrier" : "bindless draw adopts barrier-free waiting clear");
                 R.clear_c[0] = 0;
                 R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
                 lc_push(); R.rt = empty;
@@ -816,11 +807,8 @@ int main(void) { @autoreleasepool {
                 mtl_lc_stats(&t0, &l0);
                 lc_take(pr);
                 mtl_lc_stats(&t1, &l1);
-                if (lc_sel_on())
-                    CHECK((t1 - t0) == 0 && (l1 - l0) == (uint64_t)with_bar,
-                          with_bar ? "bindless draw lands unrelated waiting clear after barrier" : "bindless draw keeps unrelated barrier-free waiting clear");
-                else
-                    CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "legacy mode lands unrelated waiting clear on target switch");
+                CHECK((t1 - t0) == 0 && (l1 - l0) == (uint64_t)with_bar,
+                      with_bar ? "bindless draw lands unrelated waiting clear after barrier" : "bindless draw keeps unrelated barrier-free waiting clear");
                 mtl_sub_commit(); mtl_drain();
             }
             mtl_tex_release(&t); mtl_tex_release(&other);

@@ -666,6 +666,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Super Smash Bros. Ultimate](01006A800016E000/README.md) | `01006A800016E000` | 13.0.5 | 8.2.1 | Bandai Namco / Sora's engine | NVN | — |
 | [Tactics Ogre: Reborn](0100E12013C1A000/README.md) | `0100E12013C1A000` | 1.0.6 (provisional Mac profile) | 13.3.0 | BL | NVN | — |
 | [Taiko no Tatsujin: Rhythm Festival](01006B0016AD6000/README.md) | `01006B0016AD6000` | 7.0.0 (first song tested on Mac) | 13.3.2 | Unity 2020.3.26f1 IL2CPP, CRIWARE | NVN | — |
+| [Taiko no Tatsujin: Rhythm Festival, Japanese release](0100BCA0135A0000/README.md) | `0100BCA0135A0000` | 7.0.0 (first song tested on Mac) | 13.3.2 | Unity 2020.3.26f1 IL2CPP, CRIWARE | NVN | — |
 | [Taiko Risshiden V DX](0100346017304000/README.md) | `0100346017304000` | 1.1.1 | 12.3.3 | Koei Tecmo's KTGL | NVN | <!-- frame-rate-note --> [60 fps limiter patch](0100346017304000/README.md#frame-rate) |
 | [Tales of Eternia Remastered](010006E0230AC000/README.md) | `010006E0230AC000` | 2.0.0, 2.1.0 | 21.4.4 | Unity 6000.0.66f2 IL2CPP, CRIWARE | NVN | — |
 | [Team Sonic Racing](010092B0091D0000/README.md) | `010092B0091D0000` | 1.0.3 | 5.6.0 | Sumo Digital's engine, Wwise | NVN | [60 fps target](010092B0091D0000/README.md#frame-rate) |

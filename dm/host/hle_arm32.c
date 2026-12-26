@@ -46,13 +46,14 @@ void arm32_register_module(arm32_mod_desc_t *desc) {
 
 uint32_t arm32_alloc_aux(size_t size, size_t align) {
     if (align < 4) align = 4;
-    uint32_t cur = atomic_load(&g_aux32_next), next;
+    const uint64_t end = (uint64_t)ARM32_AUX_START + ARM32_AUX_SIZE;
+    uint32_t cur = atomic_load(&g_aux32_next);
+    uint64_t at;
     do {
-        uint32_t aligned = (cur + (uint32_t)align - 1u) & ~((uint32_t)align - 1u);
-        next = aligned + (uint32_t)size;
-        if (next > ARM32_AUX_START + ARM32_AUX_SIZE) die("arm32: aux pool exhausted");
-    } while (!atomic_compare_exchange_weak(&g_aux32_next, &cur, next));
-    return next - (uint32_t)size;
+        at = ((uint64_t)cur + align - 1u) & ~((uint64_t)align - 1u);   // 64-bit sums: a large size does not wrap past the check
+        if (at > end || size > end - at) die("arm32: aux pool exhausted (%#zx more bytes, %#x used)", size, cur - ARM32_AUX_START);
+    } while (!atomic_compare_exchange_weak(&g_aux32_next, &cur, (uint32_t)(at + size)));
+    return (uint32_t)at;
 }
 
 uint32_t arm32_dup_str(const char *s) {
@@ -748,17 +749,11 @@ static uint32_t arm32_mirror_host_buf(const void *host_ptr, size_t size) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
     for (int i = 0; i < ntab; i++) if (tab[i].h == host_ptr) { uint32_t r = tab[i].g; pthread_mutex_unlock(&mu); return r; }
-    // Shared fonts can be several MB; reserve from high aux/end of alias if larger than 64 KiB
-    static uint32_t font_next = 0x0C000000u; // [0x0C000000, 0x0F000000) = 48 MiB for host-mirrored blobs (shared fonts)
-    uint32_t aligned = (font_next + 0xFFFu) & ~0xFFFu;
-    size_t map_sz = (size + 0x3FFFu) & ~0x3FFFull;
-    if (aligned + map_sz > 0x0F000000u) die("arm32: host blob mirror pool exhausted");
-    if (mprotect(g_guest32_base + aligned, map_sz, PROT_READ | PROT_WRITE)) die("arm32: mprotect blob mirror failed");
-    memcpy(g_guest32_base + aligned, host_ptr, size);
-    font_next = aligned + (uint32_t)map_sz;
-    if (ntab < 16) { tab[ntab].h = host_ptr; tab[ntab].g = aligned; ntab++; }
+    uint32_t g32 = arm32_alloc_aux(size, 0x1000);
+    memcpy(arm32_ptr(g32), host_ptr, size);
+    if (ntab < 16) { tab[ntab].h = host_ptr; tab[ntab].g = g32; ntab++; }
     pthread_mutex_unlock(&mu);
-    return aligned;
+    return g32;
 }
 
 static void custom_nvnProgramSetShadersExt(arm32_ctx_t *ctx, void *fn) {

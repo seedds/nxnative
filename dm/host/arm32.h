@@ -18,10 +18,10 @@
 // Guest 32-bit address space regions inside [g_guest32_base, g_guest32_base + 4 GiB)
 #define ARM32_MOD_START        0x00400000u   // guest ELF32 modules (aligned to 64 KiB)
 #define ARM32_MOD_END          0x08000000u   // 124 MiB for modules
-#define ARM32_TLS_START        0x0A000000u   // guest TLS / ThreadLocalRegion pool (16 MiB)
+#define ARM32_TLS_START        0x09000000u   // guest TLS / ThreadLocalRegion pool (16 MiB)
 #define ARM32_TLS_SIZE         0x01000000u
-#define ARM32_AUX_START        0x0B000000u   // guest scratch/argv/env/movie input allocations (80 MiB: 0x0B000000..0x10000000)
-#define ARM32_AUX_SIZE         0x05000000u
+#define ARM32_AUX_START        0x0A000000u   // arm32_alloc_aux: argv, strings, movie input, helper stacks, system fonts (96 MiB: 0x0A000000..0x10000000)
+#define ARM32_AUX_SIZE         0x06000000u
 #define ARM32_STACK_START      0x10000000u   // Horizon stack region (256 MiB)
 #define ARM32_STACK_SIZE       0x10000000u
 #define ARM32_ALIAS_START      0x20000000u   // Horizon alias region (256 MiB)

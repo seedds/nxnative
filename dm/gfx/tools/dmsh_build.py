@@ -1449,7 +1449,9 @@ def rt_finish(plan, key=None):
         try:
             refl = dmsh_rt_compile.build_library(plan, work=w, outputs={'mac': stage_dir('mac'), **({'ios': stage_dir('ios')} if IOSOUT else {})},
                 targets=TARGETS, xlate=XLATE, cross=SPIRV_CROSS, chain=CHAIN,
-                debug=os.environ.get('XLATE_DEBUG', '1') != '0', reduced=os.environ.get('XLATE_REDUCED', '1') == '1',
+                # Without the translator's optimizer (DebugMode) Indiana Jones and the Great Circle's library is 5.6M SPIR-V IDs,
+                # past spirv-cross's 4.19M; optimized, 4.1M. XLATE_RT_DEBUG=1 turns it back on.
+                debug=os.environ.get('XLATE_RT_DEBUG', '0') == '1', reduced=os.environ.get('XLATE_REDUCED', '1') == '1',
                 compile_metal=MTL.compile, with_compiler=MTL.with_compiler, key=key)
         except (OSError, ValueError, subprocess.CalledProcessError) as e:
             digests.pop(key, None)

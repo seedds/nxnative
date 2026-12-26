@@ -19633,7 +19633,7 @@ static int arch_retire(NSString *p) {
 // opens > 4 GiB files without error but silently misses AIR_METALLIB records at file offset >= 4 GiB (macOS 27.3 / Metal 32023.928;
 // #4007), causing g_comp4 to fall back to a full MTLCompilerService XPC compile, whereas direct MTL4Archive reads 64-bit offsets cleanly.
 enum { ARCH_FAST_MAX_BYTES_SHIFT = 32 };
-@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state, opened, warming; int gone, no_fast; pthread_rwlock_t path; pthread_mutex_t probe; } @end
+@interface ArchCompat : NSObject { @public NSString *key; uint64_t size; _Atomic int state, opened, warming; int gone, no_fast; pthread_rwlock_t path; pthread_mutex_t probe; } @end
 @implementation ArchCompat
 - (instancetype)init { if ((self = [super init])) { pthread_rwlock_init(&path, NULL); pthread_mutex_init(&probe, NULL); } return self; }
 - (void)dealloc { pthread_mutex_destroy(&probe); pthread_rwlock_destroy(&path); }
@@ -19696,7 +19696,7 @@ static void arch_compat_attach(id<MTL4Archive> a, NSString *name, uint64_t size,
         else ok = [g_arch_compat_set containsObject:k];
     }
     os_unfair_lock_unlock(&g_arch_compat_lock);
-    ArchCompat *c = [ArchCompat new]; c->key = k; c->no_fast = size >= (1ULL << ARCH_FAST_MAX_BYTES_SHIFT);
+    ArchCompat *c = [ArchCompat new]; c->key = k; c->size = size; c->no_fast = size >= (1ULL << ARCH_FAST_MAX_BYTES_SHIFT);
     atomic_store_explicit(&c->state, ok ? 1 : 0, memory_order_release);
     objc_setAssociatedObject(a, &g_arch_compat_tag, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -21006,6 +21006,10 @@ static void arch_map_install(void) {
 }
 static id<MTL4Compiler> g_arch_warm_comp;
 static dispatch_queue_t g_arch_warm_hi_q, g_arch_warm_bg_q;
+static dispatch_group_t g_arch_warm_grp;
+static int g_arch_warm_bg_workers = 1;
+@interface DMArchWarmBatch : NSObject { @public NSArray<id<MTL4Archive>> *items; _Atomic NSUInteger next; _Atomic unsigned warmed; _Atomic int left; uint64_t t0; int workers; } @end
+@implementation DMArchWarmBatch @end
 static MTL4ComputePipelineDescriptor *arch_warm_desc(id<MTL4Compiler> comp) {
     static MTL4ComputePipelineDescriptor *desc;
     static dispatch_once_t once;
@@ -21030,25 +21034,50 @@ static MTL4ComputePipelineDescriptor *arch_warm_desc(id<MTL4Compiler> comp) {
 static void arch_warm_queues_init(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        g_arch_warm_grp = dispatch_group_create();
         g_arch_warm_hi_q = dispatch_queue_create("dm.nvn.arch-warm-hi", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+#if TARGET_OS_IPHONE
         g_arch_warm_bg_q = dispatch_queue_create("dm.nvn.arch-warm-bg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0));
+        g_arch_warm_bg_workers = 1;
+#else
+        g_arch_warm_bg_q = dispatch_queue_create("dm.nvn.arch-warm-bg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0));
+        NSUInteger ncpu = NSProcessInfo.processInfo.activeProcessorCount;
+        int w = (int)(ncpu / 2);
+        if (w < 2) w = 2;
+        if (w > 4) w = 4;
+        g_arch_warm_bg_workers = w;
+#endif
     });
 }
-static void arch_warm_one(id<MTL4Archive> a, ArchCompat *c) {
+static int arch_warm_one(id<MTL4Archive> a, ArchCompat *c) {
     id<MTL4Compiler> comp = g_arch_warm_comp ?: g_comp4;
-    if (!a || !c || !comp || c->no_fast || atomic_load(&g_warm_stop)) return;
-    if (atomic_load_explicit(&c->opened, memory_order_acquire)) return;
-    if (atomic_load_explicit(&c->state, memory_order_acquire) != 1) return;
+    if (!a || !c || !comp || c->no_fast || atomic_load(&g_warm_stop)) return 0;
+    if (atomic_load_explicit(&c->opened, memory_order_acquire)) return 0;
+    if (atomic_load_explicit(&c->state, memory_order_acquire) != 1) return 0;
+    if (atomic_fetch_or_explicit(&c->warming, 4, memory_order_acq_rel) & 4) return 0;
+    if (atomic_load_explicit(&c->opened, memory_order_acquire)) {
+        atomic_fetch_and_explicit(&c->warming, ~4, memory_order_release);
+        return 0;
+    }
     int how = arch_fast_begin(c);
-    if (how != ARCH_FAST_LOCKED) return;
+    if (how != ARCH_FAST_LOCKED) {
+        atomic_fetch_and_explicit(&c->warming, ~4, memory_order_release);
+        return 0;
+    }
     MTL4ComputePipelineDescriptor *d = arch_warm_desc(comp);
-    if (!d || atomic_load(&g_warm_stop)) { arch_fast_end(c, how, 0); return; }
+    if (!d || atomic_load(&g_warm_stop)) {
+        arch_fast_end(c, how, 0);
+        atomic_fetch_and_explicit(&c->warming, ~4, memory_order_release);
+        return 0;
+    }
     MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
     opts.lookupArchives = @[a];
     plain_compile_begin();
     id ps = [comp newComputePipelineStateWithDescriptor:d compilerTaskOptions:opts error:nil];
     plain_compile_end();
     arch_fast_end(c, how, ps != nil);
+    atomic_fetch_and_explicit(&c->warming, ~4, memory_order_release);
+    return ps != nil;
 }
 static void arch_warm_kick(id<MTL4Archive> a, ArchCompat *c, int hi) {
     if (!a || !c || c->no_fast || g_pre_tool || atomic_load(&g_warm_stop)) return;
@@ -21058,32 +21087,76 @@ static void arch_warm_kick(id<MTL4Archive> a, ArchCompat *c, int hi) {
     int bit = hi ? 2 : 1;
     if (atomic_fetch_or_explicit(&c->warming, bit, memory_order_acq_rel) & bit) return;
     arch_warm_queues_init();
-    dispatch_async(hi ? g_arch_warm_hi_q : g_arch_warm_bg_q, ^{ @autoreleasepool { arch_warm_one(a, c); } });
+    dispatch_group_async(g_arch_warm_grp, hi ? g_arch_warm_hi_q : g_arch_warm_bg_q, ^{ @autoreleasepool { (void)arch_warm_one(a, c); } });
 }
 static void arch_warm_bg_all(int bundles_only) {
-    if (g_pre_tool || !(g_arch_warm_comp ?: g_comp4) || atomic_load(&g_warm_stop)) return;
+    id<MTL4Compiler> comp = g_arch_warm_comp ?: g_comp4;
+    if (g_pre_tool || !comp || atomic_load(&g_warm_stop)) return;
     for (id<MTL4Archive> a in g_arch_bundles) {
         ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
         if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) arch_warm_kick(a, c, 1);
     }
     if (bundles_only) return;
 #if !TARGET_OS_IPHONE
-    // On macOS, proactively warm verified prewarm and device archives at background QoS (throttled I/O)
-    // so later area entries hit c->opened == 1 without stalling on convertBinaryArchives (~0.3 ms/MB, +0 MB VA).
+    // On macOS, proactively warm verified device archives first (smallest-first so startup/title archives open quickly),
+    // then bundled prewarm archives, across up to 4 concurrent UTILITY workers (~0.3 ms/MB, +0 MB VA).
     // On iOS, warm lazily on demand to preserve RAM headroom.
+    NSMutableArray<id<MTL4Archive>> *work = [NSMutableArray array];
+    if (g_arch_ixf.count) {
+        NSArray<id<MTL4Archive>> *sorted = [g_arch_ixf sortedArrayUsingComparator:^NSComparisonResult(id<MTL4Archive> x, id<MTL4Archive> y) {
+            ArchCompat *cx = objc_getAssociatedObject(x, &g_arch_compat_tag);
+            ArchCompat *cy = objc_getAssociatedObject(y, &g_arch_compat_tag);
+            uint64_t sx = cx ? cx->size : 0, sy = cy ? cy->size : 0;
+            return sx < sy ? NSOrderedAscending : sx > sy ? NSOrderedDescending : NSOrderedSame;
+        }];
+        for (id<MTL4Archive> a in sorted) {
+            ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+            if (!c || c->no_fast || atomic_load_explicit(&c->opened, memory_order_acquire)) continue;
+            if (atomic_load_explicit(&c->state, memory_order_acquire) != 1) continue;
+            if (atomic_fetch_or_explicit(&c->warming, 1, memory_order_acq_rel) & 1) continue;
+            [work addObject:a];
+        }
+    }
     for (id<MTL4Archive> a in g_prewarm_open) {
         ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
-        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) arch_warm_kick(a, c, 0);
+        if (!c || c->no_fast || atomic_load_explicit(&c->opened, memory_order_acquire)) continue;
+        if (atomic_load_explicit(&c->state, memory_order_acquire) != 1) continue;
+        if (atomic_fetch_or_explicit(&c->warming, 1, memory_order_acq_rel) & 1) continue;
+        [work addObject:a];
     }
-    for (id<MTL4Archive> a in g_arch_ixf) {
-        ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
-        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) arch_warm_kick(a, c, 0);
+    if (!work.count) return;
+    arch_warm_queues_init();
+    int nw = g_arch_warm_bg_workers;
+    if ((NSUInteger)nw > work.count) nw = (int)work.count;
+    DMArchWarmBatch *batch = [DMArchWarmBatch new];
+    batch->items = work;
+    atomic_store_explicit(&batch->next, 0, memory_order_relaxed);
+    atomic_store_explicit(&batch->warmed, 0, memory_order_relaxed);
+    atomic_store_explicit(&batch->left, nw, memory_order_relaxed);
+    batch->t0 = bp_now();
+    batch->workers = nw;
+    NSUInteger count = work.count;
+    for (int w = 0; w < nw; w++) {
+        dispatch_group_async(g_arch_warm_grp, g_arch_warm_bg_q, ^{ @autoreleasepool {
+            (void)arch_warm_desc(comp);
+            for (;;) {
+                if (atomic_load(&g_warm_stop)) break;
+                NSUInteger idx = atomic_fetch_add_explicit(&batch->next, 1, memory_order_relaxed);
+                if (idx >= count) break;
+                id<MTL4Archive> a = batch->items[idx];
+                ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+                if (arch_warm_one(a, c)) atomic_fetch_add_explicit(&batch->warmed, 1, memory_order_relaxed);
+            }
+            if (atomic_fetch_sub_explicit(&batch->left, 1, memory_order_acq_rel) == 1) {
+                unsigned wn = atomic_load_explicit(&batch->warmed, memory_order_relaxed);
+                if (wn) MLOG("pipeline archive warmup: %u archives warmed in %.2f s (%d workers)", wn, (bp_now() - batch->t0) / 1e9, batch->workers);
+            }
+        } });
     }
 #endif
 }
 static void arch_warm_drain(void) {
-    if (g_arch_warm_hi_q) dispatch_sync(g_arch_warm_hi_q, ^{});
-    if (g_arch_warm_bg_q) dispatch_sync(g_arch_warm_bg_q, ^{});
+    if (g_arch_warm_grp) dispatch_group_wait(g_arch_warm_grp, DISPATCH_TIME_FOREVER);
 }
 static void pso4_init_once(void) {
         if (!pso4_on() || ![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) return;   // no Metal 4 compiler (t_pso_pending's fake device): the MTLDevice path

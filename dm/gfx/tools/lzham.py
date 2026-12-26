@@ -64,13 +64,14 @@ def _build_dylib():
     cpps = [str(p) for p in files if p.suffix == '.cpp']
     if not API_SOURCE.is_file() or len(cpps) < 2:
         raise ValueError(f'LZHAM decompressor sources missing under {THIRD_PARTY}')
-    ext = '.dylib' if sys.platform == 'darwin' else '.so'
+    ext = '.dll' if sys.platform == 'win32' else ('.dylib' if sys.platform == 'darwin' else '.so')
     out = Path(tempfile.gettempdir()) / f'nxnative-lzham-{platform.machine()}-{_source_digest(files)}{ext}'
     if out.is_file():
         return out
     tmp = out.with_name(f'{out.name}.{os.getpid()}.tmp{ext}')
+    pic = [] if sys.platform == 'win32' else ['-fPIC']
     cmd = [
-        'clang++', '-O2', '-fno-strict-aliasing', '-DNDEBUG', '-fPIC', '-shared', '-w',
+        'clang++', '-O2', '-fno-strict-aliasing', '-DNDEBUG', *pic, '-shared', '-w',
         f'-I{THIRD_PARTY / "include"}', f'-I{THIRD_PARTY / "lzhamdecomp"}',
         *cpps, '-o', str(tmp),
     ]

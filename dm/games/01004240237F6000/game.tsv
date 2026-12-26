@@ -1,0 +1,39 @@
+# Biped 2 2.0.1 (v393216), Nintendo SDK 20.5.15, Unity IL2CPP and NVN.
+# The Mac playtest used these settings. See README.md for the results.
+
+# ---- Identity ----
+title_id	01004240237F6000
+program_id	01004240237F6000
+
+# ---- App ----
+name	Biped 2
+ipa	Biped2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	2.0.1	main=5491941e1d0b18c24e622af81800a417	subsdk0=3904a8dee6801472d56bd4921378df27	sdk=190030518b5d64e5d87b84bc54661af9
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets
+zip_store	.assets:.bnk:.bundle:.dat:.mp4:.nro:.nrs:.png:.resource:.ress:.vrc:.webm:.wem:.metallib
+
+# ---- Memory ----
+# The game uses virtual address memory with a 4.375 GiB profile alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 16 MiB of system resource.
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data /.nrr/=nrr /nro/=nro /.nrs/=nrs
+shader_note	Biped 2 shaders
+
+# ---- Address region check ----
+# The game sets NVN near depth to zero during startup.
+depth_mode	zero

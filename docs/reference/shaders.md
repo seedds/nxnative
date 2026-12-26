@@ -1343,6 +1343,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Reader:** `uepak.shader_map_entries` finds a table by its first entry's stream (`8C 0A` is Mermaid) and takes it only when the count before the first entry, the same count before the 20-byte hashes, and a walk over all its entries agree: those two bytes also turn up inside other data, and decoding such a false start aborts the decoder (85 of 5,341 candidates in the global cache). `uepak.sage_record` splits each decoded stream by its lengths and the control section's own. `Toc.export_bundles` now takes UE5's chunk type as well; a container is read only beside a pak `inline_shaders` accepts, so FINAL FANTASY RESONANCE and Octopath Traveler 0 are unaffected.
 - **Found on:** [Yoshi and the Mysterious Book](../../dm/games/0400245021D2C000/README.md): 133,154 unique shaders (45,614 vertex, 60,840 pixel, 21,654 compute, 5,041 mesh, 5 geometry) from 19 GB of container in 76 s.
 
+### Unreal Engine 4.21 paks (version 7)
+
+- **Symptom:** the shader split leaves out an Unreal pak with `pak version 7, only 4, 5, 6, 8, 9, 11 and 12 are read`, or finds no shaders on a game whose paks are all of that version.
+- **Cause:** `uepak.footer` did not take version 7. It keeps version 6's index and entries (method flags, block bounds from the entry) and only puts the 16-byte encryption key GUID in front of the encrypted index flag, so the magic stays 0x2c from the end. The method names in the footer came with version 8.
+- **Fix:** `uepak.py` reads version 7 with the legacy footer and the version 6 index reader, and takes the GUID in `encrypted_pak_indexes`. The layout follows two public readers, [repak](https://github.com/trumank/repak) and [CUE4Parse](https://github.com/FabianFG/CUE4Parse).
+- **Found on:** no game; no title with a version 7 pak is known. `test_uepak_v7.py` reads synthetic paks: stored, multi-block Zlib and deleted entries, a shader archive, and an encrypted index with its key.
+
 ### Unreal Engine 4.22 to 4.25 paks (version 8)
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS`; the survey counts the game's Unreal paks, but no `UE shader decode` step runs and the split reads none of them.

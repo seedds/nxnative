@@ -923,6 +923,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_alias_scope`, and in the game, 24 samples a run in front of the tablet, three runs each: the target was lost in 72 of 72 before and 0 of 72 after (M3 Pro).
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) 1.4.3.
 
+### A vertex shader read its own pass's target before the pass was stored
+
+- **Symptom:** Tears of the Kingdom stops while Ultrahand is active, at `main+0x1bd01c4` with `addr=0xffff0000ffffffff`: the object the game picked under the reticle is an invalid pointer. No `DM_NVN_BARRIER`, `DM_NVN_ALIAS_SCOPE` or `DM_NVN_VBAR_PASS` setting changes it.
+- **Cause:** the game clears an RGBA16 target, draws each object near the reticle into it with the object's pointer as its colour, and in the same pass draws one point whose vertex shader (`2659d0d9f310fd99`) samples the target and writes the pointer to a buffer the CPU reads. A Metal texture gets a pass's clear and draws only when the pass ends, so the vertex stage read what an earlier frame had left. That was usually zero or the same pointer; when a newly created texture took the target's place it was (1, 1, 0, 1), which is `0xffff0000ffffffff`. The [snapshots](#same-pass-feedback-read-through-a-snapshot) cover the fragment stage only.
+- **Fix:** general, `nvn_mtl.m`. Before a draw whose vertex, tessellation, geometry, task or mesh stage samples, through a texture slot, an attachment the open pass cleared or drew into, `vtx_feedback_split` ends the pass; a clear still waiting for that draw's pass gets a pass of its own first. The next pass's vertex work is then ordered after those stores (`g_rpw`, above). A view that leaves out the attached level or layer (a mip chain built from the level above) keeps the pass open, and a draw under rasterizer discard is not a write. Reads through handles or arrays are not covered.
+- **Check:** `t_feedback` (`vertex_read_case`, `vertex_read_view_case`, and `vertex_read_draw_case` on the GPU), and in the game, turning with Ultrahand active in Gemimik Shrine with a probe on the value read back (`DM_PROBE=main:4080c4`): the game stopped on the invalid pointer in both runs before, none in 7,171 reads over two runs after (M3 Pro).
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) 1.4.3 ([issue #4232](https://github.com/seedds/nxnative/issues/4232)).
+
 ### A channel mask that covers every channel is a whole clear
 
 - **Symptom:** `texture clear case not implemented … mask 0x1`.

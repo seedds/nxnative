@@ -303,6 +303,12 @@ Click **Play** (or press Return) to start the game. ⌘Q or closing the window e
 
 Turn off **Show this window at launch** (the checkbox on the main page's last line) to start the game at once with your choices. Hold Option while the app opens to see the window again (a note under the checkbox says so once it is off). `DM_LAUNCHER=0` in the app's `env.txt` (`~/Library/Application Support/nxnative/<title ID>/env.txt`) or in its environment, or opening it with `open <app> --args --no-launcher`, also skips the window; your choices still apply. `DM_SAVED_CHOICES=0` starts with the tested defaults instead.
 
+### Ultrawide
+
+On a Mac with a supported game build, choose the shape closest to your display to see more of the scene on both sides. **Original** keeps the standard 16:9 view. **2560×1080**, **3440×1440** and **3840×1600** set the camera and picture proportions for the whole session. They keep the game's render resolution. A window of a different shape can still have bars.
+
+[Echoes of Wisdom 1.1.0](../dm/games/01008CF01BAAC000/README.md#ultrawide-on-mac) keeps the HUD and menus centered. Fixed scenes can expose edges normally outside the camera. Choose **Original** if that interferes with play. In an `env.txt`, set `DM_ULTRAWIDE` to `off` (default), `2560x1080`, `3440x1440` or `3840x1600`.
+
 ### Display mode
 
 **Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.

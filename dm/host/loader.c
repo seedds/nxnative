@@ -578,6 +578,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "RENDER_SCALE")) m->render_scale_max = (uint32_t)v;
         else if (!strcmp(key, "MOVIE_NATIVE_COLOR_KEYS")) m->movie_native_color_keys = v == 1;
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
+        else if (!strcmp(key, "ULTRAWIDE")) m->ultrawide = v == 1;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
@@ -669,10 +670,35 @@ int dm_fps_step_max;   // the largest step the stubs give the game (STEP_MAX in 
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
+// The capability is emitted only together with a build's camera, layout and projected-marker stubs.
+// Aspect presets describe the display, not a render resolution. The swapchain and the source crop stay unchanged.
+static int g_ultrawide;
+static void apply_ultrawide(uint8_t *page) {
+    uint32_t w = 1920, h = 1080;
+#if !TARGET_OS_IPHONE
+    const char *e = getenv("DM_ULTRAWIDE");
+    if (e && strcmp(e, "off")) {
+        if (!strcmp(e, "3840x1600")) { w = 3840; h = 1600; }
+        else if (!strcmp(e, "3440x1440")) { w = 3440; h = 1440; }
+        else if (!strcmp(e, "2560x1080")) { w = 2560; h = 1080; }
+        else LOG("[RED] DM_ULTRAWIDE=%s: unknown display shape, keeping 16:9", e);
+    }
+    if (w != 1920) {
+        extern void mtl_present_layer(uint32_t, uint32_t);
+        mtl_present_layer(w, h);
+        LOG("ultrawide camera and layout for %ux%u (DM_ULTRAWIDE)", w, h);
+    }
+#endif
+    float width = 1080.0f * w / h;
+    const float fields[] = {(float)w / h, 1920.0f / width, width, -0.5f * width};
+    memcpy(page + 0x48, fields, sizeof fields);
+}
 static void install_fps_state(module_t *m) {
     if (m->fps_state_off > m->size || m->size - m->fps_state_off < 0x40 || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
+    if (m->ultrawide && m->size - m->fps_state_off < 0x58) die("%s: ultrawide state out of range", m->name);
+    g_ultrawide = m->ultrawide;
     g_fstep_t120 = m->fstep_t120;
 }
 static int g_fps_cut_active;
@@ -709,6 +735,7 @@ void dm_fps_state_apply(void) {
             LOG("[RED] %s: startup frame interval supports 30 or 60 fps, keeping the game's choice", m->name);
     }
     if (!dm_fps_state) return;
+    if (g_ultrawide) apply_ultrawide(dm_fps_state);
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     // The step's unit, before the target: 120 (ticks of 1/120 s) for a stub that takes them, fixed for the run (nvn_fstep.h FSTEP_UNIT_OFF); 0 = vsyncs of 1/60 s
     uint32_t unit = g_fstep_t120 ? 120 : 0; __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_UNIT_OFF), unit, __ATOMIC_RELAXED);

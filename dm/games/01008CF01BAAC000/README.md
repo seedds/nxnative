@@ -31,6 +31,15 @@ No game-specific rewriter cuts, SDK cuts or host branches are needed for the tes
 - **Current:** 281 prewarm entries in [`pso_manifest.tsv`](pso_manifest.tsv.gz), recorded through the title, menus, save reload and opening corridor. The final Mac check loaded 144 shaders, 129 render pipelines and eight compute pipelines in 0.37 s of background work, with no unmatched shader keys.
 - Files: models and maps in `region_common/actor` and `region_common/map`, shared BNTX textures in `region_common/sharedtexture`, 96 `.bfsha` archives under `region_common/shader`, six `.ptcl` effect files, and SARC `.arc` UI archives. Nineteen WebM movies; NintendoWare sound in `region_common/audio/edward.bfsar` and `.bfstm` streams.
 
+### Ultrawide on Mac
+
+The optional [Ultrawide setting](../../../docs/settings.md#ultrawide) widens the camera horizontally and keeps the HUD centered. The title and inventory retain 16:9 framing. **Original** is the default.
+
+- **Camera.** [ReTri's camera investigation](https://github.com/peiikai/ReTri/blob/2f2ff54bd4b9d184d1c778e5b3850bf577ff693c/runtime/hle/widescreen.c) identified the gameplay projection and the need to correct projected UI positions. In the 1.1.0 main, 21 sites construct 16:9. At `+0x348084` the value reaches camera field `+0x30c` when bit 4 of the override mask is clear. The stub leaves the flag test, explicit overrides and vertical field of view intact.
+- **Layouts.** A frame dump and write watches traced the 560-byte pane and 128-byte text uniforms to `+0x50b78` and `+0x868e0`. Scaling just the panes left the level label outside its gauge. Both paths scale the first row for the screen projection (2/1920), including the text translation. The 300-wide minimap pass keeps its own projection. Seven world-to-layout conversions materialize 1920 and −960 before rounding. They use the wider span and its negative half so markers track projected positions.
+- **Mac check.** M4, macOS 27.2.1, copied save in the overworld. At 3840×1600, MetalFX presented the 1920×1080 frame across all 3840 columns, up from 2844 with **Original**. The same scene showed more terrain on both sides at the same vertical scale. The 3440×1440 and 2560×1080 presets filled matching captures too. Checked movement, an interaction prompt, the minimap, level text, the map, inventory tabs and return to play. Used the installed app's shader libraries and matching host revision with the new loader and stubs. No fresh shader build.
+- **Open.** Some menu backgrounds can have inset edges. Fixed cameras, every lock-on target, room boundaries, movies and late-game effects have not all been checked. The game still renders the same number of pixels across the wider view.
+
 ## Audio and memory
 
 - **Current:** the SDK audio renderer runs at 48 kHz, 240 samples per frame, 96 voices and a six-input DeviceSink. The Mac callback reports non-silent output and no underruns in the tested route.
@@ -58,6 +67,7 @@ The development build is `01008CF01BAAC000_build/` beside the NSPs, with runs an
 
 ## Found on this game
 
+- **Wider gameplay with a centered HUD.** [Ultrawide camera and layout on Mac](../../../docs/reference/rendering.md#ultrawide-camera-and-layout-on-mac).
 - **Registered 1.1.0 builds stopped at the shader table check.** On an M4 Pro, first-copy selection changed 36 `main` rows, with all 9,858 shader payloads identical by key. Keeping the verified registered occurrences makes the same extraction pass the strict check. [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles).
 - **A cached vibration-device answer prevented rumble after a late controller connection:** [A vibration device before its controller connects](../../../docs/reference/services.md#a-vibration-device-before-its-controller-connects).
 - **An iPhone build's launcher toggles built no pipeline bases** (issue #1684): the build left out the pulling libraries, as the profile leaves `pso_mtl4` off; it keeps them now. [Pulling vertex inputs](../../../docs/reference/rendering.md#pulling-vertex-inputs). Not yet run on a device with the fix.

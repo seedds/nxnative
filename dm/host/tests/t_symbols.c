@@ -20,6 +20,7 @@ static uint8_t *test_section(const struct mach_header_64 *mh, const char *seg, c
 }
 #define getsectiondata test_section
 #include "../hle.c"
+void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
 #include "../loader.c"
 #undef getsectiondata
 

@@ -306,6 +306,20 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(conforms({'schema': 1, 'game': BOTW, 'settings': [row]}, schema, schema), [])
         self.assertNotEqual(conforms({'schema': 1, 'game': BOTW, 'settings': [{**row, 'kind': 'slider'}]}, schema, schema), [])
 
+    def test_ultrawide_requires_mac_and_camera_stubs(self):
+        gid = '01008CF01BAAC000'
+        for platform, capability in [('mac', False), ('ios', True), ('mac', True)]:
+            with self.subTest(platform=platform, stubs=capability), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                if capability: (Path(tmp) / 'main.fixups.tsv').write_text('# ULTRAWIDE\t1\n')
+                listed = settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+                row = {s['env']: s for s in listed['settings']}.get('DM_ULTRAWIDE')
+                if platform == 'mac' and capability:
+                    assert row is not None
+                    self.assertEqual(row['default'], 'off')
+                    self.assertEqual([o[0] for o in row['options']], ['off', '2560x1080', '3440x1440', '3840x1600'])
+                else: self.assertIsNone(row)
+
     def test_render_base_goes_into_the_render_scale_row(self):
         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
         for gid, base in [(BOTW, {'docked': [1600, 900], 'handheld': [1280, 720]}), (WONDER, None)]:   # Breath of the Wild's note; Wonder's profile has none

@@ -8,9 +8,31 @@ void dm_thread_service_connect(void) {}   // threads started so far have nothing
 #include <sys/wait.h>
 #include <unistd.h>
 int dm_guest_file_map_bss(const char *name, void *base, size_t len) { (void)name; (void)base; (void)len; return 0; }
+static float page_target(const uint8_t *page) { float t; memcpy(&t, page, 4); return t; }
+static uint32_t layer_w, layer_h;
+void mtl_present_layer(uint32_t w, uint32_t h) { layer_w = w; layer_h = h; }
+
+static void ultrawide(void) {
+    _Alignas(8) uint8_t page[0x100] = {0};
+    module_t m = {.base = page, .size = sizeof page};
+    strcpy(m.name, "main");
+    setenv("DM_ULTRAWIDE", "3840x1600", 1);
+    install_fps_state(&m); dm_fps_state_apply();
+    assert(!layer_w && !layer_h && !page_target(page + 0x48));
+    m.ultrawide = 1;
+    install_fps_state(&m); dm_fps_state_apply();
+    assert(layer_w == 3840 && layer_h == 1600 && page_target(page + 0x48) == 2.4f);
+    assert(page_target(page + 0x4c) == 1920.0f / 2592 && page_target(page + 0x50) == 2592 && page_target(page + 0x54) == -1296);
+    unsetenv("DM_ULTRAWIDE");
+    layer_w = layer_h = 0;
+    dm_fps_state_apply();
+    assert(!layer_w && !layer_h && page_target(page + 0x48) == 16.0f / 9 && page_target(page + 0x4c) == 1);
+    assert(page_target(page + 0x50) == 1920 && page_target(page + 0x54) == -960);
+    dm_fps_state = NULL; g_fps_mod = NULL; g_ultrawide = 0;
+}
+
 // 40 fps (loader.c, compiled here): only a stub that takes ticks of 1/120 s (the FRAME_STEP_120 capability in its fixups table) gets it; the loader writes the step's unit (+0x38)
 // for it, 120, at every start, and 0 for every other stub. Elsewhere DM_FPS_TARGET=40 holds 30
-static float page_target(const uint8_t *page) { float t; memcpy(&t, page, 4); return t; }
 static uint32_t page_unit(const uint8_t *page) { uint32_t u; memcpy(&u, page + FSTEP_UNIT_OFF, 4); return u; }
 static void fps_40(void) {
     _Alignas(8) uint8_t page[0x100] = {0};
@@ -171,6 +193,7 @@ static void rtld_manual_lookup(void) {
 }
 
 int main(void) {
+    ultrawide();
     fps_40();
     alias_cuts();
     fps_cut_mode_test();

@@ -1609,14 +1609,19 @@ def chain_files(repo):   # what the iOS shaders run: not the split's readers (sh
 SPLIT_TABLES = ('shader_facts_manual.tsv', 'shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv')   # the profile tables the split reads or is checked against (derive_profile keys on them too)
 
 
+def image_stat(path):   # size and modification time of a packed .img: not st_ino or st_ctime_ns, which a copy that kept its times has afresh
+    st = os.stat(path)
+    return [st.st_size, st.st_mtime_ns]
+
+
 def dlc_inputs(dlc_roms):
     """Fingerprint inputs for optional DLC roots: DLC has no registered module build to pin its contents,
-    so include each root's name, entry stats, and (for packed .img files) its file identity even when file sizes stay the same."""
+    so include each root's name, entry stats, and (for packed .img files) its size and modification time."""
     out = []
     for r in dlc_roms:
         out.extend((('dlc', Path(r).name), ('stat', r)))
         if os.path.isfile(r):
-            out.append(('dlc-image', romfs_image.file_identity(r)))
+            out.append(('dlc-image', image_stat(r)))
     return out
 
 
@@ -4013,14 +4018,14 @@ def layer_shader_content(root, api, repo=None):
 
 
 def layer_root_inputs(roots, dlc_roms, provisional, api=None, repo=None):
-    """Fingerprint inputs for Vulkan/GL shader roots: packed base images include physical file identity (as dlc_inputs does),
+    """Fingerprint inputs for Vulkan/GL shader roots: packed base images include their size and modification time (as dlc_inputs does),
     loose roots and captures include a content-sensitive shader digest alongside tree/stat, explicit files stay content-keyed."""
     out = []
     for r in roots:
         if rfs.isdir(r):
             out.append(('stat' if provisional else 'tree', r))
             if os.path.isfile(r):
-                out.append(('romfs-image', romfs_image.file_identity(r)))
+                out.append(('romfs-image', image_stat(r)))
             elif api in ('vk', 'gl'):
                 out.append(('shader-content', api, layer_shader_content(r, api, repo)))
         else:

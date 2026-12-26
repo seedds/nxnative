@@ -860,6 +860,7 @@ static void tu_stamp(id o, int wrote) {
 // for the submission that last wrote the texture (or its backing heap/buffer), instead of draining newer frames on g_q4.
 enum { TEX_WF_N = 4096 };
 static _Atomic uint64_t g_tex_wfence[TEX_WF_N];
+static _Atomic uint64_t g_tex_ffence[TEX_WF_N];   // the same for a new texture's first content (tex_init_fill, tex_zero_up): apart, so that a texture the GPU has not written since can be told (tex_refill_lost)
 static _Atomic uint64_t g_tex_wfence_rw_img;   // newest submission binding a writable/atomic bindless image pool
 static inline size_t tex_wf_slot(const void *p) {
     uint64_t x = (uint64_t)(uintptr_t)p;
@@ -871,15 +872,22 @@ static inline void tex_wf_bump(_Atomic uint64_t *slot, uint64_t f) {
     if (f > cur) atomic_store_explicit(slot, f, memory_order_release);
 }
 static id g_cb;
-static void tex_wf_note_tex(__unsafe_unretained id<MTLTexture> mt) {
+static void tex_wf_note_in(_Atomic uint64_t *tab, __unsafe_unretained id<MTLTexture> mt) {
     if (!g_cb || !mt) return;
     while (mt.parentTexture) mt = mt.parentTexture;
     uint64_t f = atomic_load_explicit(&g_fence, memory_order_relaxed) + 1;
-    tex_wf_bump(&g_tex_wfence[tex_wf_slot((__bridge const void *)mt)], f);
+    tex_wf_bump(&tab[tex_wf_slot((__bridge const void *)mt)], f);
     id<MTLHeap> h = mt.heap;
-    if (h) tex_wf_bump(&g_tex_wfence[tex_wf_slot((__bridge const void *)h)], f);
+    if (h) tex_wf_bump(&tab[tex_wf_slot((__bridge const void *)h)], f);
     id<MTLBuffer> b = mt.buffer;
-    if (b) tex_wf_bump(&g_tex_wfence[tex_wf_slot((__bridge const void *)b)], f);
+    if (b) tex_wf_bump(&tab[tex_wf_slot((__bridge const void *)b)], f);
+}
+static void tex_wf_note_tex(__unsafe_unretained id<MTLTexture> mt) { tex_wf_note_in(g_tex_wfence, mt); }
+static uint64_t tex_wf_in(_Atomic uint64_t *tab, __unsafe_unretained id<MTLTexture> root) {   // the newest submission noted in tab for root or its heap (0: none)
+    uint64_t f = atomic_load_explicit(&tab[tex_wf_slot((__bridge const void *)root)], memory_order_acquire);
+    id<MTLHeap> h = root.heap;
+    uint64_t fh = h ? atomic_load_explicit(&tab[tex_wf_slot((__bridge const void *)h)], memory_order_acquire) : 0;
+    return MAX(f, fh);
 }
 static void tex_wf_note_id(__unsafe_unretained id o) {
     if (!g_cb || !o || ![o conformsToProtocol:@protocol(MTLTexture)]) return;
@@ -889,6 +897,17 @@ static inline void tex_wf_note_rw_img(void) {
     if (!g_cb) return;
     uint64_t f = atomic_load_explicit(&g_fence, memory_order_relaxed) + 1;
     tex_wf_bump(&g_tex_wfence_rw_img, f);
+}
+// The newest submission noted as writing root, a texture's own MTLTexture made for t (0: none). It can name a write to another texture, never miss one. Not for a texture on a pool's
+// buffer, which buffer copies and shader buffers write too
+static uint64_t tex_wf_last(__unsafe_unretained id<MTLTexture> root, const tex_t *t) {
+    uint64_t f = tex_wf_in(g_tex_wfence, root);
+    if ((root.usage & MTLTextureUsageShaderWrite) || (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)
+        || (root.heap && (fam_owner(root, NULL) || atomic_load_explicit(&g_pair_n, memory_order_relaxed)))) {
+        uint64_t fi = atomic_load_explicit(&g_tex_wfence_rw_img, memory_order_acquire);
+        if (fi > f) f = fi;
+    }
+    return f;
 }
 static void tu_wrote(id o) { tex_wf_note_id(o); tu_stamp(o, 1); }
 static void tu_register(id<MTLTexture> t, uint64_t serial, int unheld_only) {
@@ -7521,7 +7540,8 @@ typedef enum {
     TEX_META_LINEAR = 4,        // Zero-copy linear view over a pool buffer (tex_linear)
     TEX_META_BUFFER = 5,        // Zero-copy buffer texture view over a pool buffer (tex_buffer)
 } tex_meta_kind;
-@interface NvTexMeta : NSObject { @public uintptr_t mem; uint64_t guest_bytes; uint32_t pool_flags, nvn_format; uint8_t kind, has_layout, sparse_pool, sparse_gpu; } @end
+@interface NvTexMeta : NSObject { @public uintptr_t mem; uint64_t guest_bytes; uint32_t pool_flags, nvn_format; uint8_t kind, has_layout, sparse_pool, sparse_gpu;
+    nvn_texdesc d; nvn_texlayout L; uint64_t fill; } @end   // fill: the submission that gave a GPU texture made as d and L its first content (tex_fill_note); 0: none. The submit thread's
 @implementation NvTexMeta @end
 static char g_tex_meta_key;
 static void tex_meta_set(id<MTLTexture> mt, const tex_t *t, tex_meta_kind kind, int sparse_gpu) {
@@ -7538,6 +7558,10 @@ static void tex_meta_set(id<MTLTexture> mt, const tex_t *t, tex_meta_kind kind, 
     m->sparse_pool = (uint8_t)(t->pool && nvn_sparse_pool(t->pool));
     m->sparse_gpu = (uint8_t)(sparse_gpu != 0);
     objc_setAssociatedObject(base, &g_tex_meta_key, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void tex_fill_note(id<MTLTexture> mt, const tex_t *t) {   // this submission gives mt, made for t, its first content: what tex_refill_lost needs to do so again
+    NvTexMeta *m = objc_getAssociatedObject(mt, &g_tex_meta_key); if (!m) return;
+    m->d = t->d; m->L = t->L; m->fill = g_cb ? atomic_load_explicit(&g_fence, memory_order_relaxed) + 1 : 0;
 }
 static int tex_2d_size_exceeds_limit(const tex_t *t) {
     unsigned size = MAX(t->d.width, t->d.height);
@@ -7882,7 +7906,17 @@ static size_t g_up_staging_bytes;
 static _Atomic uint64_t g_up_lost_gen;   // batches dropped so far: a texture holding images copied from its predecessor (NvPkg part) cannot tell whether the drop reached them, and is uploaded whole
 static NSHashTable *g_up_lost; static os_unfair_lock g_up_lost_lk = OS_UNFAIR_LOCK_INIT; static _Atomic int g_up_lost_n; static _Atomic uint64_t g_up_lost_redo;   // Weak-reference table: if a texture in the record is never fetched again and is released normally, this table does not keep it alive
 static int up_lost_take(id tex) {   // This texture's upload was dropped: take it out of the record and return 1
-    if (!tex) return 0; os_unfair_lock_lock(&g_up_lost_lk); int hit = [g_up_lost containsObject:tex]; if (hit) { [g_up_lost removeObject:tex]; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); atomic_fetch_add(&g_up_lost_redo, 1); } os_unfair_lock_unlock(&g_up_lost_lk); return hit;
+    static uint64_t counted;   // the submission of the last count. A released texture leaves the weak table without a word, so each submission's first look counts what is left: else every look goes on searching
+    if (!tex) return 0;
+    int hit;
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_up_lost_lk);
+        hit = [g_up_lost containsObject:tex];
+        if (hit) { [g_up_lost removeObject:tex]; atomic_fetch_add(&g_up_lost_redo, 1); }
+        if (hit || counted != g_sub_serial) { counted = g_sub_serial; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); }
+        os_unfair_lock_unlock(&g_up_lost_lk);
+    }
+    return hit;
 }
 static void up_diag(void);
 static void up_flush(void) {
@@ -9458,11 +9492,12 @@ static int tex_zero_main(id<MTLTexture> mt) {
     if (!g_zm_main++) MLOG("new render targets: zeroed on the main command buffer when no pass is open (first %lux%lu format %lu)", (unsigned long)mt.width, (unsigned long)mt.height, (unsigned long)pf);
     return 1;
 }
+static void tex_zero_up(id<MTLTexture> mt);
 static void tex_zero_fill_rt(const tex_t *t, id<MTLTexture> mt) {
     int gpu = tex_gpu_only(t, mt);
     if (g_zp_open && g_zp_n < ZP_MAX && zp_eligible(mt)) { g_zp_gpu[g_zp_n] = (uint8_t)gpu; g_zp[g_zp_n++] = mt; return; }
     if (gpu && tex_zero_main(mt)) return;
-    g_zm_batch++; tex_zero_fill(mt);
+    g_zm_batch++; tex_zero_up(mt);
 }
 static id<MTLTexture> zp_take(id<MTLTexture> a) {
     if (!a || !g_zp_n) return nil;
@@ -9472,12 +9507,17 @@ static id<MTLTexture> zp_take(id<MTLTexture> a) {
 }
 static void zp_close(void) {
     g_zp_open = 0;
-    while (g_zp_n) { g_zp_n--; id<MTLTexture> t = g_zp[g_zp_n]; g_zp_copied++; if (g_zp_gpu[g_zp_n] && tex_zero_main(t)) continue; g_zm_batch++; tex_zero_fill(t); }
+    while (g_zp_n) { g_zp_n--; id<MTLTexture> t = g_zp[g_zp_n]; g_zp_copied++; if (g_zp_gpu[g_zp_n] && tex_zero_main(t)) continue; g_zm_batch++; tex_zero_up(t); }
 }
-static void tex_zero_fill(id<MTLTexture> mt) {
+static void tex_zero_fill(id<MTLTexture> mt) {   // zeros in place of what mt holds, noted as a GPU write
+    if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;
+    tex_wf_note_id(mt);
+    tex_zero_up(mt);
+}
+static void tex_zero_up(id<MTLTexture> mt) {   // zeros as mt's first content
     static int warned;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;   // the upload batch belongs to the submit thread only
-    tex_wf_note_id(mt);
+    tex_wf_note_in(g_tex_ffence, mt);
     MTLTextureType tt = mt.textureType;
     MTLPixelFormat pf = mt.pixelFormat;
     int depth = pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth32Float_Stencil8;
@@ -9659,11 +9699,28 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
         return 0;
     }
     if (pkg_upload(t, NULL, mt, 0, nil, NULL, 0, NULL) != mt) return 0;
-    tex_wf_note_tex(mt);
+    tex_wf_note_in(g_tex_ffence, mt);
     int why = no_cpu ? 0 : uncached ? 1 : 2;
     static uint64_t n[3]; if (n[why]++ < 4) MLOG("initial content: ser=%llu %ux%ux%u format %#x filled from its storage, %s (%llu so far)", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format,
                                                  (const char *[]){"a CPU_NO_ACCESS pool's", "a CPU_UNCACHED pool's", "flushed by the CPU before its first use"}[why], (unsigned long long)n[why]);
     return 1;
+}
+// A GPU texture whose first content went with a dropped upload batch (g_up_lost), at its next use: filled again, as a new texture over its storage is. Not once the GPU has written it (a
+// pass, a copy, a clear, an image store): what it holds is then the GPU's, and no fill can go under it. have can be a view of the texture the fill went into, made for another
+// description of the same storage (an sRGB / linear twin, a shorter mip chain): that texture is filled, by its own description. Submit thread
+static void tex_refill_lost(const tex_t *t, id have) {
+    if (!obj_is_tex(have)) return;
+    id<MTLTexture> mt = have; while (mt.parentTexture) mt = mt.parentTexture;
+    if (!up_lost_take(mt)) return;
+    NvTexMeta *m = objc_getAssociatedObject(mt, &g_tex_meta_key); int again = 0;
+    if (m && m->fill && m->mem == (uintptr_t)t->mem) {
+        tex_t own = *t; own.d = m->d; own.L = m->L;
+        again = tex_wf_last(mt, &own) < m->fill;
+        if (again) { if (!tex_init_fill(&own, mt)) tex_zero_up(mt); tex_fill_note(mt, &own); }
+    }
+    static uint64_t n[2]; if (n[again]++ < 4) MLOG("a texture whose first upload was dropped %s ser=%llu %ux%ux%u format %#x (%llu so far, %d left in the record)",
+                                                   again ? "is filled again" : "stays as it is (the GPU may have written it since, or it had no fill of its own)", (unsigned long long)t->serial,
+                                                   t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)n[again], atomic_load(&g_up_lost_n));
 }
 
 static int clear_rect_zero(int i);
@@ -12008,7 +12065,12 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
             if (!have) return NULL;
         }
     }
-    if (have) { if (!off && t->pool && nvn_sparse_pool(t->pool)) sparse_gpu_look(t, have); if (!g_pool_walk) tu_stamp(have, 0); return tex_mtl_result(have, owned); }   // its mappings are synced on the submit thread (sparse_sync)
+    if (have) {
+        if (!off && t->pool && nvn_sparse_pool(t->pool)) sparse_gpu_look(t, have);   // its mappings are synced on the submit thread (sparse_sync)
+        if (!off && atomic_load_explicit(&g_up_lost_n, memory_order_relaxed)) tex_refill_lost(t, have);
+        if (!g_pool_walk) tu_stamp(have, 0);
+        return tex_mtl_result(have, owned);
+    }
     // A buffer texture's view is shared by storage as every other texture is: NVN texture objects over the same range with the same description are one view, kept by the sharing
     // table. Made per object, Unreal's transient buffer textures, built again every frame over the same ranges, added a view to the residency set each time: FINAL FANTASY
     // RESONANCE added and removed about 79,000 every 300 frames on an iPhone (0.8 ms of residency commits a frame), and their finalized objects (about 175 a frame) wrapped the
@@ -12071,7 +12133,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
         if (mt) tex_meta_set(mt, t, TEX_META_GPU_ONLY, 0);
         if (!mt) { mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
             if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) tex_zero_fill_rt(t, mt); }
-                tex_meta_set(mt, t, filled ? TEX_META_INIT_FILL : TEX_META_GPU_ONLY, 0); } }   // a side of a compressed-alias pair takes the other side's bytes (bcp_up_fill)
+                tex_meta_set(mt, t, filled ? TEX_META_INIT_FILL : TEX_META_GPU_ONLY, 0); tex_fill_note(mt, t); } }   // a side of a compressed-alias pair takes the other side's bytes (bcp_up_fill)
         if (!mt) { RED_ONCE(2, "failed to create MTLTexture %ux%u format %#x target %d", t->d.width, t->d.height, t->d.format, t->d.target); return NULL; }
     }
     if (mt.allocatedSize >= (256u << 20)) { static int nb; if (nb++ < 20)   // the textures that take most of the GPU's memory (a GPU out-of-memory error says nothing of which)
@@ -37312,17 +37374,7 @@ static void mtl_read_texels_wait(const tex_t *t, id<MTLTexture> mt) {
     while (root.parentTexture) root = root.parentTexture;
     // Buffer-backed textures can be written by arbitrary GPU buffer ops (copy_b2b / SSBO / gmem) whose range table is submit-thread owned.
     if (root.buffer) { mtl_finish_gpu_at(WS_READTEX); return; }
-    uint64_t f = atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)root)], memory_order_acquire);
-    id<MTLHeap> h = root.heap;
-    if (h) {
-        uint64_t fh = atomic_load_explicit(&g_tex_wfence[tex_wf_slot((__bridge const void *)h)], memory_order_acquire);
-        if (fh > f) f = fh;
-    }
-    if ((root.usage & MTLTextureUsageShaderWrite) || (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)
-        || (h && (fam_owner(root, NULL) || atomic_load_explicit(&g_pair_n, memory_order_relaxed)))) {
-        uint64_t fi = atomic_load_explicit(&g_tex_wfence_rw_img, memory_order_acquire);
-        if (fi > f) f = fi;
-    }
+    uint64_t w = tex_wf_last(root, t), fill = tex_wf_in(g_tex_ffence, root), f = MAX(w, fill);
     if (f) mtl_wait_at(f, UINT64_MAX, WS_READTEX);
     else if (ws_on()) ws_put(WS_READTEX, 0, 0);
     if (!f || [tex_get(t->serial) isKindOfClass:[NvPkg class]]) up_wait_zero(&g_up_pending, WS_READTEX);

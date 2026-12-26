@@ -158,7 +158,140 @@ static void sparse_cpu_alias(void) {
     free(mem);
 }
 
+// DM_TEST_UP_LOST=1: the GPU drops the upload batch that gives every texture below its first content, as it does while it recovers from an error. A texture taken from its storage (NvPkg)
+// was uploaded again at its next use; one filled once, as a GPU texture (tex_init_fill, tex_zero_fill), stayed as the drop left it. It is filled again unless the GPU has written it since.
+// The switch only reports the batch as dropped, so the test takes the texels away itself (lost)
+static id<MTLCommandQueue> g_own;   // the test's own queue: the host does not see what it writes
+static void texels(id<MTLTexture> image,const tex_t *t,uint8_t *cpu,int into){   // every level and layer, packed one after another
+    int bw,bh,bpb=nvn_fmt_bpb(t->d.format,&bw,&bh);size_t off=0;id<MTLBuffer> b=[g_dev newBufferWithLength:1<<18 options:MTLResourceStorageModeShared];
+    if(!image||!b){CHECK("a texture and a buffer to copy between",0);return;}
+    if(into)memcpy(b.contents,cpu,b.length);
+    if(!g_own)g_own=[g_dev newCommandQueue];
+    id<MTLCommandBuffer> cb=[g_own commandBuffer];id<MTLBlitCommandEncoder> e=[cb blitCommandEncoder];
+    for(unsigned l=0;l<image.mipmapLevelCount;l++)for(unsigned y=0;y<image.arrayLength;y++){
+        NSUInteger w=MAX(image.width>>l,1u),h=MAX(image.height>>l,1u),row=(w+(NSUInteger)bw-1)/(NSUInteger)bw*(NSUInteger)bpb,bytes=row*((h+(NSUInteger)bh-1)/(NSUInteger)bh);
+        if(into)[e copyFromBuffer:b sourceOffset:off sourceBytesPerRow:row sourceBytesPerImage:bytes sourceSize:MTLSizeMake(w,h,1) toTexture:image destinationSlice:y destinationLevel:l destinationOrigin:MTLOriginMake(0,0,0)];
+        else [e copyFromTexture:image sourceSlice:y sourceLevel:l sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toBuffer:b destinationOffset:off destinationBytesPerRow:row destinationBytesPerImage:bytes];
+        off+=bytes;
+    }
+    [e endEncoding];[cb commit];[cb waitUntilCompleted];CHECK("the test's own copy completes",cb.status==MTLCommandBufferStatusCompleted);
+    if(!into)memcpy(cpu,b.contents,b.length);
+}
+static uint8_t pattern(int seed,size_t i){return seed?(uint8_t)(i*31+(size_t)seed*17+(i>>8)*7+1):0;}   // seed 0: storage of zeros
+static void storage_pattern(const tex_t *t,int seed){   // the storage's texels, in the order texels() packs them
+    int bw,bh,bpb=nvn_fmt_bpb(t->d.format,&bw,&bh);static uint8_t linear[1<<18];size_t off=0;unsigned layers=t->d.target==NVN_TEXTURE_TARGET_2D_ARRAY?t->d.depth:1;
+    for(unsigned l=0;l<t->d.levels;l++)for(unsigned y=0;y<layers;y++){
+        size_t row=(size_t)((MAX(t->d.width>>l,1u)+(unsigned)bw-1)/(unsigned)bw)*(size_t)bpb,bytes=row*((MAX(t->d.height>>l,1u)+(unsigned)bh-1)/(unsigned)bh);
+        for(size_t i=0;i<bytes;i++)linear[i]=pattern(seed,off+i);
+        CHECK("fixture swizzle succeeds",!nvn_swizzle(&t->d,l,y,linear,row,t->mem));off+=bytes;
+    }
+}
+static size_t wrong(id<MTLTexture> image,const tex_t *t,int seed,int red){   // bytes that are not the storage's; red: but for the 4x4 texels at 2,2, which the GPU made red
+    static uint8_t got[1<<18];texels(image,t,got,0);int bw,bh,bpb=nvn_fmt_bpb(t->d.format,&bw,&bh);size_t off=0,bad=0;
+    for(unsigned l=0;l<image.mipmapLevelCount;l++)for(unsigned y=0;y<image.arrayLength;y++){
+        size_t w=MAX(image.width>>l,1u),row=(w+(size_t)bw-1)/(size_t)bw*(size_t)bpb,bytes=row*((MAX(image.height>>l,1u)+(size_t)bh-1)/(size_t)bh);
+        for(size_t i=0;i<bytes;i++){
+            size_t tx=i%row/(size_t)bpb,ty=i/row;int in=red&&!l&&!y&&tx>=2&&tx<6&&ty>=2&&ty<6;
+            bad+=got[off+i]!=(in?(i%4==0||i%4==3?255:0):pattern(seed,off+i));
+        }
+        off+=bytes;
+    }
+    return bad;
+}
+static id<MTLTexture> by_id(int tid){os_unfair_lock_lock(&g_rmu);__strong id<MTLTexture> image=tex_by_id(tid);os_unfair_lock_unlock(&g_rmu);return image;}
+// The host's table of GPU writes is hashed: a lost texture that shares a slot with one the GPU wrote may have been written too, so it is left as it is. Addresses differ from run to run
+static int shares_slot(id<MTLTexture> a,id<MTLTexture> b){
+    while(a.parentTexture)a=a.parentTexture;
+    while(b.parentTexture)b=b.parentTexture;
+    if(a==b)return 0;
+    const void *pa[2]={(__bridge const void *)a,(__bridge const void *)a.heap},*pb[2]={(__bridge const void *)b,(__bridge const void *)b.heap};
+    for(int i=0;i<2;i++)for(int j=0;j<2;j++)if(pa[i]&&pb[j]&&tex_wf_slot(pa[i])==tex_wf_slot(pb[j]))return 1;
+    return 0;
+}
+static void draw_red(tex_t *t){   // nvnCommandBufferClearTexture of the 4x4 texels at 2,2
+    struct{op_hdr head;p_clear_tex clear;op_hdr end;} ops;memset(&ops,0,sizeof ops);
+    ops.head=(op_hdr){.op=OP_CLEAR_TEX,.size=sizeof(op_hdr)+sizeof(p_clear_tex)};ops.end=(op_hdr){.op=OP_END,.size=sizeof(op_hdr)};
+    ops.clear.tex=t;ops.clear.r=(NVNcopyRegion){2,2,0,4,4,1};ops.clear.mask=15;ops.clear.c.f[0]=ops.clear.c.f[3]=1;
+    mtl_exec((const uint8_t *)&ops);
+}
+static void dropped_fill(void){
+    enum{SAMPLED,BY_ID,BC,ARRAY,IMAGE,ZEROS,DRAWN,DRAWN_LATER,TWIN,TWIN_SRGB,LEVELS,LEVEL0,PACKAGED,GONE,N,SLOT=1<<16};
+    static const struct{const char *what;int format,target,flags,levels,at,seed;} c[N]={   // at: the 64 KB of the pool it lies in
+        [SAMPLED]={"a texture only sampled",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,3,0,1},
+        [BY_ID]={"one sampled through its texture ID",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,1,1,2},
+        [BC]={"a block-compressed one",NVN_FORMAT_RGBA_DXT1,NVN_TEXTURE_TARGET_2D,0,1,2,3},
+        [ARRAY]={"an array",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D_ARRAY,0,2,3,4},
+        [IMAGE]={"one shaders may write",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,NVN_TEXTURE_FLAGS_IMAGE,1,4,5},
+        [ZEROS]={"a depth texture, which starts from zeros",NVN_FORMAT_DEPTH32F,NVN_TEXTURE_TARGET_2D,0,1,5,0},
+        [DRAWN]={"one the GPU wrote in the same submission keeps what it wrote",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,1,6,6},
+        [DRAWN_LATER]={"one the GPU writes at its next use gets the write over its content",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,1,7,7},
+        [TWIN]={"one whose sRGB twin alone is used again",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,1,8,8},
+        [TWIN_SRGB]={"the sRGB twin",NVN_FORMAT_RGBA8_SRGB,NVN_TEXTURE_TARGET_2D,0,1,8,8},
+        [LEVELS]={"every level of one whose shorter mip chain alone is used again",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,3,9,9},
+        [LEVEL0]={"the shorter mip chain",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,1,9,9},
+        [PACKAGED]={"a packaged one (uploaded again before too)",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,1,10,10},
+        [GONE]={"one never used again",NVN_FORMAT_RGBA8,NVN_TEXTURE_TARGET_2D,0,1,11,11},
+    };
+    void *mem=NULL;if(posix_memalign(&mem,(size_t)getpagesize(),N*SLOT))abort();memset(mem,0,N*SLOT);
+    static pool_t pool;pool=(pool_t){.magic=MAGIC('P','O','O','L'),.mem=mem,.size=N*SLOT,.flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    mtl_pool_add(mem,N*SLOT);nvn_dirty_add_range(mem,N*SLOT);
+    static tex_t t[N];__strong id<MTLTexture> image[N];static int stays[N];   // stays: not filled again (shares_slot)
+    for(int i=0;i<N;i++){
+        t[i]=(tex_t){.magic=MAGIC('T','E','X',0),.serial=9800+(uint64_t)i,.pool=&pool,.off=c[i].at*SLOT,.mem=(uint8_t *)mem+c[i].at*SLOT,.has_layout=i==PACKAGED};
+        t[i].d=(nvn_texdesc){.target=c[i].target,.format=c[i].format,.flags=c[i].flags,.width=16,.height=16,.depth=c[i].target==NVN_TEXTURE_TARGET_2D_ARRAY?2:1,.levels=(uint32_t)c[i].levels,.samples=1};
+        nvn_tex_layout(&t[i].d,&t[i].L);
+        if(i!=TWIN_SRGB&&i!=LEVEL0&&i!=ZEROS)storage_pattern(&t[i],c[i].seed);
+        mtl_tex_init(&t[i]);
+    }
+    mtl_reg_tex(1,&t[BY_ID],NULL);
+    mtl_sub_begin();
+    for(int i=0;i<N;i++)image[i]=i==BY_ID?by_id(1):tex_mtl(&t[i]);
+    CHECK("the sRGB twin and the shorter mip chain are views",image[TWIN_SRGB].parentTexture==image[TWIN]&&image[LEVEL0].parentTexture==image[LEVELS]);
+    draw_red(&t[DRAWN]);
+    finish();up_wait_zero(&g_up_pending,WS_OLDQ);
+    CHECK("the upload batch is reported as dropped",atomic_load(&g_up_lost_n)>0);
+    for(int i=0;i<N;i++)CHECK("the first batch gave every texture its content",!wrong(image[i],&t[i],c[i].seed,i==DRAWN));
+    static uint8_t junk[1<<18];memset(junk,0xCD,sizeof junk);
+    for(int i=0;i<N;i++)if(i!=DRAWN&&!image[i].parentTexture)texels(image[i],&t[i],junk,1);   // lost: as if the batch had not run. DRAWN keeps the GPU's write, and what a second fill would take from it shows
+
+    mtl_sub_begin();
+    draw_red(&t[DRAWN_LATER]);
+    for(int i=0;i<N;i++){
+        if(i==TWIN||i==LEVELS||i==GONE)continue;
+        id<MTLTexture> now=i==BY_ID?by_id(1):tex_mtl(&t[i]);
+        if(i==PACKAGED)image[i]=now;else CHECK("a GPU texture stays the same texture",now==image[i]);
+    }
+    finish();
+    for(int i=0;i<N;i++){
+        if(i==GONE)continue;
+        size_t bad=wrong(image[i],&t[i],c[i].seed,i==DRAWN||i==DRAWN_LATER);
+        stays[i]=i!=PACKAGED&&i!=DRAWN&&(shares_slot(image[i],image[DRAWN])||(i!=DRAWN_LATER&&shares_slot(image[i],image[DRAWN_LATER])));
+        printf("  %-68s %s (%zu bytes wrong)%s\n",c[i].what,bad?"LOST":"ok",bad,stays[i]?", as it must be: it shares a slot with a written one":"");CHECK(c[i].what,!bad==!stays[i]);
+    }
+    // The record empties: every texture used again is out of it, and one released without another use does not keep it (each look at a packaged texture searches it under a lock while it does)
+    CHECK("only the texture not used again is left in the record",atomic_load(&g_up_lost_n)==1);
+    __weak id<MTLTexture> gone=image[GONE];
+    @autoreleasepool{image[GONE]=nil;mtl_tex_release(&t[GONE]);mtl_alias_drop_range(&pool,mem,(uint64_t)c[GONE].at*SLOT,SLOT);mtl_drain();mtl_sub_begin();finish();mtl_drain();defer_drain_wait();res_commit();}
+    CHECK("fixture: the texture is released",!gone);
+    mtl_sub_begin();tex_mtl(&t[PACKAGED]);finish();
+    CHECK("a released texture leaves the record",!atomic_load(&g_up_lost_n));
+    // A batch dropped later (the switch drops one, so these are put into the record as up_flush does): the second fill can be lost too, and a write of a later submission stays as well
+    mtl_sub_begin();draw_red(&t[BY_ID]);finish();
+    static const int later[]={SAMPLED,BY_ID,DRAWN_LATER};
+    texels(image[SAMPLED],&t[SAMPLED],junk,1);
+    os_unfair_lock_lock(&g_up_lost_lk);for(int i=0;i<3;i++)[g_up_lost addObject:image[later[i]]];atomic_store(&g_up_lost_n,3);os_unfair_lock_unlock(&g_up_lost_lk);
+    mtl_sub_begin();for(int i=0;i<3;i++)tex_mtl(&t[later[i]]);finish();
+    stays[SAMPLED]|=shares_slot(image[SAMPLED],image[BY_ID]);
+    CHECK("a second fill that was dropped is made again",!wrong(image[SAMPLED],&t[SAMPLED],c[SAMPLED].seed,0)==!stays[SAMPLED]);
+    CHECK("one the GPU wrote in a later submission keeps what it wrote",!wrong(image[BY_ID],&t[BY_ID],c[BY_ID].seed,1)==!stays[BY_ID]);
+    CHECK("one the GPU wrote in the submission of its second fill keeps what it wrote",!wrong(image[DRAWN_LATER],&t[DRAWN_LATER],c[DRAWN_LATER].seed,1)==!stays[DRAWN_LATER]);
+    CHECK("the record is empty",!atomic_load(&g_up_lost_n));
+    mtl_reg_tex(1,NULL,NULL);for(int i=0;i<N;i++)if(i!=GONE)mtl_tex_release(&t[i]);
+    mtl_drain();mtl_alias_drop_pool(&pool);nvn_dirty_remove_range(mem);mtl_pool_del(mem);mtl_drain();free(mem);
+}
+
 int main(void){@autoreleasepool{mtl_init();
+    if(getenv("DM_TEST_UP_LOST")){dropped_fill();printf("t_initial_uncached: %d checks, %d failed\n",checks,failed);return failed!=0;}
     const uint32_t uncached=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED,cached=NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
     run(NVN_FORMAT_RGBA_ASTC_6x6,9750,uncached,0,0);run(NVN_FORMAT_RGBA_ASTC_6x6_SRGB,9751,uncached,0,0);run(NVN_FORMAT_RGBA_ASTC_6x6,9752,cached,3,0);
     run(NVN_FORMAT_RGBA_ASTC_6x6,9753,uncached,1,NVN_TEXTURE_FLAGS_IMAGE);   // IMAGE on a block-compressed format: shaders cannot write it (Pokemon Pokopia's icons)

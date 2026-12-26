@@ -684,7 +684,10 @@ check_t_copy_view_format: t_copy_view_format
 	MTL_DEBUG_LAYER=1 ./t_copy_view_format 2
 t_initial_uncached: $(OBJ_DIR)/t/t_initial_uncached.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-check_t_initial_uncached: RUN_ENV = MTL_DEBUG_LAYER=1
+.PHONY: check_t_initial_uncached
+check_t_initial_uncached: t_initial_uncached
+	MTL_DEBUG_LAYER=1 ./t_initial_uncached
+	DM_TEST_UP_LOST=1 MTL_DEBUG_LAYER=1 ./t_initial_uncached
 t_stale_float: $(OBJ_DIR)/t/t_stale_float.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_stale_float

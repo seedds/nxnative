@@ -192,6 +192,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** a cube view whose layer count is not a multiple of 6 now takes its layers as cubes when the texture has that many faces (`tex_by_id`; else it is read as a 2D array with a red line).
 - **Found on:** [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) (as the player first walks out of the house).
 
+### A texture view of more layers than its texture has
+
+- **Symptom:** an abort in Metal's validation, `_mtlValidateArgumentsForTextureViewOnDevice: … (newSliceRange.location + newSliceRange.length)(36) must be <= (6)`, with `newTextureViewWithPixelFormat:` ← `tex_by_id_ref` ← `img_binding` on the stack.
+- **Cause:** a texture view's layer range ran past the texture (or asked a single-cube view for more than 6 faces). `tex_by_id_ref` cut a view's level count to the levels the texture has, and `tex_query_row`/`att_layers`/`rt_view_layers` bounded view layers, but `tex_by_id_ref` passed its layer count to Metal unchanged and computed `total - s0` before checking `s0 < total`.
+- **Fix:** `tex_by_id_ref` guards `s0 >= total` before computing the default remaining count, cuts the layer count to the layers from the view's first one to the texture's last after [cube views count their layers in cubes](#cube-views-count-their-layers-in-cubes), keeps whole cubes for cube and cube-array views (at most 6 faces for a single cube), and returns an empty slot with a red line (`RED_ONCE` 207) when no usable layer remains.
+- **Check:** `t_view_levels` (`view_layers`, under Metal's validation layer): a cube view of layers 0 + 36 over a 6-face cube map is the one cube, a 2D array view of layers 2 + 8 over 4 layers is layers 2 + 2, a cube-array view of 0 + 18 over 14 faces keeps 2 whole cubes, single-cube views over 12 faces cap to one cube, and views starting at or past the last layer (with explicit or 0 remaining count) or leaving fewer than 6 faces for a cube make no view. Without the fix the first aborts in Metal's validation.
+- **Found on:** BRIGANDINE ABYSS (`040010002804A000`, 1.0.2, Unreal Engine 5.5) on starting a new game: compute shaders bind 6-face cube maps (NVN target CUBEMAP, depth 6) as images through cube views of layers 0 + 36.
+
 ### A texture view without a target reads as the texture's target
 
 - **Symptom:** faces turned from the sun are dark and tinted by the scene's ambient floor colour, while lit faces look right; the log has `cube binding fallback: texture ID <n> has a 2D descriptor; zero cube bound` for a texture whose NVN target is CUBEMAP, and no `[RED]` line. A shader that writes its cube sample out shows zero.

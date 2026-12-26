@@ -1,0 +1,48 @@
+# Game profile of Biped 2 (Switch, update 2.0.1 = v393216). Plays on the Mac at 60 fps.
+# Format: see dm/games/README.md
+# Unity 6000.1.14f1 (IL2CPP) with Wwise and FMOD, SDK 20.5.15; subsdk0 is NintendoSDK_movie; RomFS includes 5 registered NROs (43.1 MB).
+# The shaders are Unity shader objects in the player's serialized files and bundles under Data/, plus 13 from NROs and 11 GLSLC outputs in main: 100,344 total (50,101 vertex, 50,106 pixel, 136 compute, 1 geometry).
+# Started from the NSP script's provisional profile; fps_target and present_interval added for 60 fps gameplay (README.md).
+
+# ---- Identity ----
+title_id	01004240237F6000
+program_id	01004240237F6000
+
+# ---- App ----
+name	Biped 2
+ipa	Biped2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	2.0.1	main=5491941e1d0b18c24e622af81800a417	subsdk0=3904a8dee6801472d56bd4921378df27	sdk=190030518b5d64e5d87b84bc54661af9
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets
+zip_store	.assets:.bnk:.bundle:.dat:.mp4:.nro:.nrs:.png:.resource:.ress:.vrc:.webm:.wem:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region.
+# In its first 15 s in nnMain the game's regions reach alias +2.13 GB of 4.38 GB (what it takes later in play and on iPhone is not measured yet).
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shader split (shader_split.py; Unity shader objects) ----
+shader_groups	/Data/=data /.nrr/=nrr /nro/=nro /.nrs/=nrs
+shader_note	Biped 2 shaders
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0 (the NSP script's check boot): the pipeline bases made before it runs are made for that mode
+depth_mode	zero
+
+# ---- Frame rate ----
+# On the Switch the game runs menus at 60 fps and gameplay at 30 fps (Application.targetFrameRate 30, QualitySettings.vSyncCount 2).
+# The host finds both through Unity's internal-call table (dm/tools/unity_fps.py), and gameplay runs at 60 fps at normal speed with present_interval display (README.md).
+fps_target	60
+present_interval	display

@@ -49,6 +49,7 @@ _Static_assert(sizeof(NpadState) == 0x28, "NpadState");
 // on the shared one; the separate paths also keep scripted input out of DM_REC, which records the physical ones (rec_read)
 static _Atomic uint64_t g_btn, g_axes, g_latch, g_sc_btn[DM_PLAYERS], g_sc_axes[DM_PLAYERS], g_sc_latch[DM_PLAYERS], g_pad_btn[DM_PLAYERS], g_pad_axes[DM_PLAYERS], g_pad_latch[DM_PLAYERS];
 static _Atomic uint64_t g_peek_latch;   // presses since the last dm_input_peek (the applet's reader)
+static _Atomic uint64_t g_joy_btn[DM_PLAYERS][2], g_joy_latch[DM_PLAYERS][2], g_joy_axes[DM_PLAYERS][2];   // each Joy-Con of a pad (dm_joy_set), beside the pad's merged state
 static _Atomic int g_hold;              // an applet holds the input (dm_input_hold)
 static _Atomic int g_stick_motion_on;
 static _Atomic int64_t g_sampling = 1 << 16;   // starts high so the history entries below the newest keep positive sampling numbers
@@ -81,7 +82,8 @@ static int32_t pick(int32_t a, int32_t b);
 static int32_t ax(uint64_t v, int i);
 void dm_input_hold(int on) {
     if (atomic_exchange(&g_hold, on) == on) return;
-    atomic_store(&g_latch, 0); for (int p = 0; p < DM_PLAYERS; p++) { atomic_store(&g_sc_latch[p], 0); atomic_store(&g_pad_latch[p], 0); }   // a press made for the applet is not the game's
+    atomic_store(&g_latch, 0);   // a press made for the applet is not the game's
+    for (int p = 0; p < DM_PLAYERS; p++) { atomic_store(&g_sc_latch[p], 0); atomic_store(&g_pad_latch[p], 0); for (int s = 0; s < 2; s++) atomic_store(&g_joy_latch[p][s], 0); }
 }
 void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
     uint64_t b = atomic_load(&g_btn) | atomic_exchange(&g_peek_latch, 0), k = atomic_load(&g_axes);
@@ -424,7 +426,6 @@ static _Atomic uint32_t g_joy_two[DM_PLAYERS];   // the pad's Joy-Cons are Joy-C
 static _Atomic uint32_t g_joy_color[DM_PLAYERS][2][3];   // each Joy-Con's body, buttons and accent (dm_joy_colors): R | G << 8 | B << 16 | 1 << 24, 0 when not known
 static _Atomic uint32_t g_joy_paired[DM_PLAYERS];   // the pad has held both Joy-Cons since it last held none or an intentional SL+SR split (six_stream: a lost half lies flat)
 static _Atomic uint32_t g_joy_reported[DM_PLAYERS];   // bit side: that Joy-Con has reported its own motion since it was attached (joy_own)
-static _Atomic uint64_t g_joy_btn[DM_PLAYERS][2], g_joy_latch[DM_PLAYERS][2], g_joy_axes[DM_PLAYERS][2];
 static _Atomic uint32_t g_pair_split;                // bit p: pad p's L + R pair is split into two npads
 static _Atomic uint32_t g_npad_single;               // bit seat (seat_player(id)): that controller's NpadJoyAssignmentMode is Single (1) vs Dual (0)
 static _Atomic uint32_t g_single_keep[DM_PLAYERS];   // for a split pair on pad p: 1 left stays on pad p's seat, 2 right stays, 0 default (left)
@@ -835,6 +836,7 @@ static void fill_joy(NpadState *s, npad_ref r) {
         uint64_t v = atomic_load(&g_joy_axes[r.pad][side]); a[2 * side] = ax(v, 0); a[2 * side + 1] = ax(v, 1);
     }
     pad_latches_drop(r.pad);
+    if (atomic_load(&g_hold)) { b = 0; memset(a, 0, sizeof a); }   // an applet is in front: as in fill
     stick_circle(a);
     s->lx = a[0]; s->ly = a[1]; s->rx = a[2]; s->ry = a[3];
     s->buttons = (b & 0x0f00ffffull) | stick_dirs(a);

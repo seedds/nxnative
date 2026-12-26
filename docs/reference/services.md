@@ -729,6 +729,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_hid` (`t_joycon_presses_once`): each press read once, docked, handheld and docked again, then with the Joy-Cons gone; a press between two reads still arrives. No controller was used.
 - **Found on:** reading the code.
 
+### Joy-Cons kept playing behind an offline web page
+
+- **Symptom:** while one of the game's offline web pages is up (`hle_web.c`), Joy-Cons read one by one still play the game behind it, and a press made for the page can reach the game after it closes. Every other controller is held.
+- **Cause:** `dm_input_hold` was checked in `fill`, after its return for Joy-Con npads: `fill_joy` never looked at it. The hold also cleared every latch of unread presses but the Joy-Cons'.
+- **Fix:** general (`hle_hid.c`): `fill_joy` reports no buttons and centred sticks under the hold, still connected, as `fill` does, and `dm_input_hold` clears the Joy-Cons' latches with the others.
+- **Check:** `t_hid` (`t_joycon_hold`): a pair, both halves of a split pair, and a press made while the game does not read. No controller was used.
+- **Found on:** reading the code.
+
 ### A controller applet that does not take Handheld
 
 - **Symptom:** in handheld mode, the game opens the controller applet again every few seconds. The log repeats `hid controller applet: 1 to 1 players wanted, 1 connected`, with focus 2 and 1 around it, after `hid supported controller styles 0x1a`.

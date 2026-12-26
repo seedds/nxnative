@@ -2544,6 +2544,30 @@ static void t_joycon_presses_once(void) {
     CHECK(first == DM_BTN_A && second == 0, "a press between two reads still reaches the game, once");
     dm_joy_attach(0, 0); buttons_of(no1, STYLE_FULLKEY); dm_pad_players(1);
 }
+// An applet in front (dm_input_hold: an offline web page, hle_web.c): Joy-Cons shown as Joy-Cons are held as every other controller is
+static void t_joycon_hold(void) {
+    const uint32_t no1 = NPAD_NO1;
+    g_mode = 1; ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); dm_pad_players(1); h_hid_SetStyles(0xffffffffu); dm_hid_opmode_changed(); dm_joy_attach(0, 3);
+    joycon_report(0, 0, 0, 0, 0); joycon_report(0, 1, 0, 0, 0); buttons_of(no1, STYLE_JOYDUAL);
+    dm_input_hold(1);
+    joycon_report(0, 1, DM_BTN_A, 0, 0); joycon_report(0, 0, DM_BTN_UP, 20000, 0);
+    NpadState st = npad_of(no1, STYLE_JOYDUAL);
+    CHECK(st.buttons == 0 && !st.lx && !st.ly && !st.rx && !st.ry, "an applet in front: the game reads no Joy-Con button or stick");
+    CHECK(st.attributes == (ATTR_CONNECTED | ATTR_LEFT_CONN | ATTR_RIGHT_CONN), "and the pair stays connected");
+    joycon_report(0, 1, 0, 0, 0); joycon_report(0, 0, 0, 0, 0); buttons_of(no1, STYLE_JOYDUAL);
+    joycon_report(0, 1, DM_BTN_B, 0, 0); joycon_report(0, 1, 0, 0, 0);   // tapped for the applet, and the game does not read meanwhile
+    dm_input_hold(0);
+    CHECK(buttons_of(no1, STYLE_JOYDUAL) == 0, "the applet closed: a press made for it is not the game's");
+    joycon_report(0, 1, DM_BTN_A, 0, 0); CHECK(buttons_of(no1, STYLE_JOYDUAL) == DM_BTN_A, "and the next press is");
+    joycon_report(0, 1, 0, 0, 0); buttons_of(no1, STYLE_JOYDUAL);
+    // The two halves of a split pair are held too
+    h_hid_JoySingle(&no1); dm_input_hold(1);
+    joycon_report(0, 1, DM_BTN_A, 0, 0); joycon_report(0, 0, DM_BTN_UP, 0, 0);
+    CHECK(npad_of(no1, STYLE_JOYLEFT).attributes && npad_of(1, STYLE_JOYRIGHT).attributes && !npad_of(no1, STYLE_JOYLEFT).buttons && !npad_of(1, STYLE_JOYRIGHT).buttons, "a split pair: both halves are held");
+    joycon_report(0, 1, 0, 0, 0); joycon_report(0, 0, 0, 0, 0); dm_input_hold(0);
+    h_hid_JoyDual(&no1); dm_joy_attach(0, 0); buttons_of(no1, STYLE_FULLKEY); dm_pad_players(1);
+}
+
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
@@ -2560,6 +2584,7 @@ int main(void) {
     t_off_rails();
     t_joycons();
     t_joycon_presses_once();
+    t_joycon_hold();
     t_joycon_vibration_lifetime();
     t_unsupported_style();
     t_single_joy_fallback();

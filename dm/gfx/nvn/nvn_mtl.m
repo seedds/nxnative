@@ -16063,10 +16063,8 @@ void mtl_reg_tex_gone(int tid) {
     if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok) treg_gone(&g_treg[tid]);
     os_unfair_lock_unlock(&g_rmu);
 }
-void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
-    int id_ = tid; if (id_ < 0) return;
-    os_unfair_lock_lock(&g_rmu);
-    if (!t && (id_ >= g_ntreg || !g_treg[id_].ok)) { os_unfair_lock_unlock(&g_rmu); return; }
+static int reg_tex_locked(int id_, const tex_t *t, const view_t *v) {   // caller holds g_rmu; 1: the ID already held this, -1: it was empty and stays so, or is negative
+    if (id_ < 0 || (!t && (id_ >= g_ntreg || !g_treg[id_].ok))) return -1;
     if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc_or_die(g_treg, n * sizeof *g_treg, "the texture registrations"); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
     // Registering what the ID already holds changes nothing: its view and the registration generation stay (the lookup still checks the base texture). About 1 in 6 of the
     // registrations KTGL (Age of Calamity) makes before every bind repeat the ID's texture; the rest cycle textures through its IDs (the view cache below, vc_get)
@@ -16105,7 +16103,13 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     }
     if (!same && id_ < (1 << 20)) atomic_store_explicit(&g_tser[id_], t ? t->serial : 0, memory_order_release);
     if (!same || was_gone) fbc_gen_bump();
+    return same;
+}
+void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
+    os_unfair_lock_lock(&g_rmu);
+    const int same = reg_tex_locked(tid, t, v);
     os_unfair_lock_unlock(&g_rmu);
+    if (same < 0) return;
     // Both lines below give the view's levels and layers as pool_first_read does, "set:first+count", and its target as "set:target": the guest's values (count 0: the rest; a 2D
     // view or a 3D texture still has one layer, tex_by_id_ref), which say which levels a draw through this ID samples
     {   // DM_NVN_TREG_ID=n logs every registration of texture ID n: what it holds from then on, and when (the frame being recorded)
@@ -17964,6 +17968,29 @@ void mtl_prog_forget(const prog_t *p) {   // caller holds the submission lock
         if (hit) inactive++;
     }
     if (active || inactive) { static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("finalized program %p dropped from queue bindings (active queue %d, inactive queues %d; %u times so far)", (const void *)p, active, inactive, n); }
+}
+
+// A texture pool's n registrations go from ID from on to ID to on (hle_nvn.c dpool_reach), with their last use and what is marked as read under the old IDs, and every queue that has the pool bound
+// follows. The caller holds the submission lock, so nothing is being replayed; work already given to the GPU keeps its views and tables, as when a game registers another texture into an ID it has drawn
+// with. A gone registration (treg_gone) is not taken along, as its memory pool may be freed. from, to and n are multiples of 256
+void mtl_tex_pool_move(int from, int to, int n) {
+    os_unfair_lock_lock(&g_rmu);
+    for (int i = 0; i < n && from + i < g_ntreg; i++) {
+        const treg_t *o = &g_treg[from + i];
+        if (!o->ok || o->gone) continue;
+        const tex_t t = o->t; const view_t v = o->v; const int has_v = o->has_v; const uint32_t used = o->used; const uint64_t used_sub = o->used_sub; const uint8_t evicted = o->evicted;
+        reg_tex_locked(to + i, &t, has_v ? &v : NULL);   // it may move g_treg
+        treg_t *r = &g_treg[to + i]; r->used = used; r->used_sub = used_sub; r->evicted = evicted;
+    }
+    for (int w = 0; w < n / 32; w++) {
+        const int a = from / 32 + w, b = to / 32 + w;
+        g_seen_done[b] = g_seen_done[a]; g_seen_todo[b] = g_seen_todo[a];
+        for (int s_ = 0; s_ < POOL_SEEN_TYPES; s_++) g_seen_typed[s_][b] = g_seen_typed[s_][a];
+    }
+    for (int i = 0; i < n; i++) reg_tex_locked(from + i, NULL, NULL);
+    os_unfair_lock_unlock(&g_rmu);
+    if (S.tex_base == from) { S.tex_base = to; args_dirty_all(); }
+    for (queue_state *q = g_queue_states; q; q = q->next) if (q->s.tex_base == from) q->s.tex_base = to;
 }
 
 // *_UI2F / *_I2F formats (0x51-0x68, R8 R16 R32 RG8 … RGBA32, unsigned then signed): integers that the fetch converts to float without normalizing (200 → 200.0).

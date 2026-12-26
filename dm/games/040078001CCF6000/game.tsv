@@ -1,0 +1,40 @@
+# STREET FIGHTER 6, 1.0.17 (RE Engine, SDK 20, NVN2). Plays on the Mac: see README.md
+
+# ---- Identity ----
+title_id	040078001CCF6000
+program_id	040078001CCF6000
+
+# ---- App ----
+name	STREET FIGHTER 6
+ipa	StreetFighter6.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.17	main=faba45b8f2817e968f036338175a158f	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 and subsdk1 are C libraries main takes nothing from that the host does not supply
+modules	main sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.nro:.pak:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resource. In its first 15 s the game's regions reach alias +37.91 GB, which a Mac build's 128 GB alias region holds; an iPhone build checks again
+sys_resource	0x1400000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+
+# ---- Graphics ----
+# The game sets NVN2's near depth to zero before its first pipelines; the offline pipeline bases use the same convention.
+depth_mode	zero
+
+# ---- Shader split ----
+# RE Engine: SDF definitions in the KPKA PAKs (kpka.py), as in PRAGMATA's profile
+shader_groups	re_chunk=sdf
+shader_note	STREET FIGHTER 6 shaders
+# Pixel shaders Apple's GPU compiler for the M3 and later cannot encode after the front end's -O1 (LLVM ERROR: Failed to encode.); each compiles without it
+shader_no_opt	13bdfe72a271949b df2c9e8e1f79287d 9b7d5e02a9edbc16

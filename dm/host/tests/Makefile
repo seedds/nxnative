@@ -68,6 +68,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_audren_sv
 	$(B)/t_time
 	$(B)/t_sync_wait $(QUIET)
+	$(B)/t_clock_freeze
 	$(B)/t_arbitrate_lock
 	$(B)/t_shared_font
 	$(B)/t_system_event
@@ -136,6 +137,9 @@ $(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) | $(B)
 run: $(B)/t_sync_wait
 $(B)/t_sync_wait: t_sync_wait.c t_condvar_stub.c ../hle_thread.c ../hle_os.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_GUEST_CLOCK -I.. $(GINC) -o $@ t_sync_wait.c t_condvar_stub.c ../hle_os.c
+run: $(B)/t_clock_freeze
+$(B)/t_clock_freeze: t_clock_freeze.c ../hle_os.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_clock_freeze.c
 sync-wait: $(B)/t_sync_wait
 	$(B)/t_sync_wait
 .PHONY: sync-wait
@@ -668,7 +672,7 @@ include ../../sanitizers/sanitizers.mk
 asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
-TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_hitch_dump t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_arbitrate_lock t_ue_heap_span
+TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_hitch_dump t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_clock_freeze t_arbitrate_lock t_ue_heap_span
 TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account t_nfc
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
@@ -695,7 +699,7 @@ tsan-run-audio: $(B)/t_audio $(B)/t_audio_in $(B)/t_audio_stats $(B)/t_audio_dev
 	$(B)/t_audio_in
 	$(B)/t_audio_stats
 	$(B)/t_audio_device
-tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $(B)/t_preempt $(B)/t_hitch_dump $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_altstack $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_ue_heap_span
+tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $(B)/t_preempt $(B)/t_hitch_dump $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_altstack $(B)/t_sync_wait $(B)/t_clock_freeze $(B)/t_arbitrate_lock $(B)/t_ue_heap_span
 	$(B)/t_thread_leak
 	$(B)/t_oe
 	$(B)/t_condvar
@@ -710,6 +714,7 @@ tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $
 	$(B)/t_handoff_wait --all-peers
 	$(B)/t_altstack
 	$(B)/t_sync_wait
+	$(B)/t_clock_freeze
 	$(B)/t_arbitrate_lock
 	$(B)/t_ue_heap_span
 	DM_QOS_MAP=1 $(B)/t_notify_sched

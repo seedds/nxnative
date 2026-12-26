@@ -2321,6 +2321,7 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Symptom:** after switching apps and back, one guest thread at 100% in a tight loop (`main+0x9abd0`, `x10 = 0`); the game freezes, picture still, sound on. Mac repro `DM_OE_SCRIPT=bg=1@20,bg=0@25`.
 - **Cause:** the frame pacing measured a frame period of 0 (`main+0x5926a8`: the clock difference between two frames). The host freezes the guest clock in the background but its threads went on, so two frames read the same time.
 - **Fix:** guest reads of the system counter (the `cntpct` gate, `svc GetSystemTick`) now wait while the app is in the background (`hle_os.c` `guest_clock_read_wait`); host work and the keyboard freeze ([The software keyboard blocks only its caller](#the-software-keyboard-blocks-only-its-caller)) keep the frozen clock.
+- **Order:** when the clock freezes, a read under way must not get a time past the frozen one, or the next read goes back. So a read counts only if no change of the freeze began meanwhile (`wall_guest_ns`), and the clock stops 2 µs after the change begins, as a CPU may check for the change a little before it reads the counter. `t_clock_freeze` checks it; no game is known to have shown it.
 - **Found on:** [Super Mario Galaxy 2](../../dm/games/0100FD8022DAA000/README.md) (one of two causes; the other is [Focus handling mode decides whether focus changes are notified](#focus-handling-mode-decides-whether-focus-changes-are-notified)).
 
 ### Cryptographically random bytes

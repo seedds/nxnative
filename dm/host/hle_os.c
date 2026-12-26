@@ -82,7 +82,20 @@ static int detclock_cfg(void) {
     static int c = -1; if (c < 0) { const char *e = getenv("DM_DETCLOCK"); g_gdet_step = e ? strtoull(e, 0, 0) : 0; c = g_gdet_step > 0; }
     return c;
 }
-static uint64_t wall_guest_ns(void) { return atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : now_ns() - atomic_load(&g_glag); }
+static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
+static _Atomic unsigned g_gfz_seq;   // counts the starts and ends of each change of the freeze: odd while one is under way
+static uint64_t wall_guest_ns_once(void) { return atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : now_ns() - atomic_load(&g_glag); }
+// A thread can be held up after it saw the clock running, read the time once the clock has frozen, and have its next read go back to the frozen time. So a read counts only if no change began
+// or ended meanwhile; otherwise it waits for the change
+static uint64_t wall_guest_ns(void) {
+    unsigned seq = atomic_load(&g_gfz_seq);
+    uint64_t t = wall_guest_ns_once();
+    if (__builtin_expect(!(seq & 1) && atomic_load(&g_gfz_seq) == seq, 1)) return t;
+    pthread_mutex_lock(&g_gfz_mu);
+    t = wall_guest_ns_once();
+    pthread_mutex_unlock(&g_gfz_mu);
+    return t;
+}
 uint64_t guest_ns(void) { return atomic_load(&g_gdet_on) ? atomic_load(&g_gdet) : wall_guest_ns(); }
 int guest_clock_pinned(void) { return atomic_load(&g_gdet_on) || atomic_load(&g_gfz); }
 int guest_clock_frozen(void) { return atomic_load(&g_gfz); }
@@ -113,14 +126,19 @@ void dm_guest_frame_tick(void) {
     }
     if (!atomic_load(&g_gfz)) atomic_fetch_add(&g_gdet, g_gdet_step);
 }
-static void guest_clock_freeze_apply(int on) {
-    if (on && !atomic_load(&g_gfz)) { atomic_store(&g_gfrozen, now_ns() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1); }
-    else if (!on && atomic_load(&g_gfz)) { atomic_store(&g_glag, now_ns() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0); }
+static void guest_clock_freeze_apply(int on) {   // g_gfz_mu held
+    if (on == atomic_load(&g_gfz)) return;
+    atomic_fetch_add(&g_gfz_seq, 1);
+    if (on) {   // a CPU may load g_gfz_seq a little before it reads the counter: the clock stops 2 us from now, later than any read that still saw the old count
+        uint64_t t0 = now_ns(), now;
+        do now = now_ns(); while (now - t0 < 2000);
+        atomic_store(&g_gfrozen, now - atomic_load(&g_glag)); atomic_store(&g_gfz, 1);
+    } else { atomic_store(&g_glag, now_ns() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0); }
+    atomic_fetch_add(&g_gfz_seq, 1);
 }
 // Freezing has several reasons (0 testing, 1 app in background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 AlwaysSuspend applet, 6 Mac focus pause):
 // freeze if any holds, release only when all are lifted -- otherwise "switch to background and back while the keyboard is up" or "archive init finishes inside the prepare step"
 // would release the clock early
-static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
 // A suspended application does not run: Horizon suspends the whole process out of focus, iOS suspends a background app. The host freezes the guest clock in the background but its
 // guest threads go on until they block, so a guest reading the clock twice there saw no time pass. Super Mario Galaxy 2's frame pacing (main+0x5926a8) took the interval between two
 // frames as its period, got 0, and the next frame's loop that steps by it (main+0x9abd0) never ended. The same stall on the render thread during the host's first-submission prepare

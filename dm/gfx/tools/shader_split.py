@@ -83,6 +83,7 @@
 #   · Kha / Kinc (CrossCode): Haxe Unserializer Bytes strings (s<len>:<haxe-base64>) in main, each decoding to {u32 control_len, control, u32 code_len, code, reflection}, see kha_shaders
 #   · CPCK (CryEngine, Crysis 2 / 3 Remastered): shader cache files (.fxcb) inside backslash-named .pak zip archives, v10 tail directory, Okumura space-filled LZSS, bare GLSLC code + control records, see local_zip_member and cpck_shaders
 #   · YCD v8 (Yacht Club Games, Mina the Hollower): separate NVN stages in .pak.yc archives, see ycd_shaders
+#   · ALLZ (Aqualead, El Shaddai: Ascension of the Metatron): GLSLC outputs in the engine's compressed files and in the compressed members of its ALAR archives (.aar), see aqualead.py, alar_packed_shaders
 #   · KPKl / bKPK (Kaiko / Keen PakFileDevice, Darksiders Warmastered Edition): block-compressed (aPLib) archives in main or RomFS holding BNSH shaders, see keen_pak_shaders
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
@@ -106,6 +107,7 @@ from decomp import LZ4_MAX_RATIO, ZSTD_MAGIC, lz4_block, sarc_zs_dicts, zs_dict_
 from romfs import os, open, is_image, reuse_descriptors
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak, visual_concepts
+from aqualead import ALAR, ALLZ, decompress as allz
 from halley_pack import MAGIC as HALLEY_PACK, shader_members as halley_shader_members
 import diesel_bundle
 from vfs3 import HEADER as VFS3, shader_members as vfs3_shader_members
@@ -5936,6 +5938,27 @@ def ungzip(d, label):
     return out
 
 
+ALLZ_MEMBER = re.compile(ALLZ + rb'[\x00-\x0f][\x00-\x18]{3}')
+
+def alar_packed_shaders(d, label, out, budget, depth=0):
+    """The GLSLC outputs in the ALLZ streams of an Aqualead archive ('ALAR'), and of the archives in those. The outputs it stores plain are found by their magic, as in any file. A stream is
+    found by its header and the search goes on behind its end, so its literal bytes are not taken for another. One that does not decode costs only its own shaders.
+    budget: [how many more bytes the file's streams may decode to] → the extra of scan_file's result: ('unreadable', the first reason, how many), or None"""
+    why, lost, at = '', 0, 0
+    while m := ALLZ_MEMBER.search(d, at):
+        where = f'{label}#ALLZ@{m.start():#x}'
+        try:
+            if depth == NEST: raise ValueError(f'archives nested more than {NEST} deep')
+            member, at = allz(d, m.start(), budget[0])
+        except ValueError as e:
+            print(f'[RED] {where}: {e} (its shaders are left out)', flush=True)
+            why, lost, at = why or f'{where}: {e}', lost + 1, m.end(); continue
+        budget[0] -= len(member)
+        out += glslc_shaders(member, where, need=False)
+        if member[:4] == ALAR and (inner := alar_packed_shaders(member, where, out, budget, depth + 1)): why, lost = why or inner[1], lost + inner[2]
+    return ('unreadable', why, lost) if lost else None
+
+
 YAZ0_RUNS = tuple((len(r[0]), tuple(map(len, r[1:]))) for r in (format(h, '08b').split('0') for h in range(256)))   # a group header's literal runs: before its first back-reference, and after each one
 YAZ0_REF = tuple((b >> 4 and (b >> 4) + 2, ((b & 15) << 8) + 1) for b in range(256))   # a back-reference's first byte: its length (0: one more byte + 0x12) and its distance less the second byte
 YAZ0_RATIO = 91   # the most one byte of a Yaz0 stream decodes to: a back-reference of 3 bytes copies at most 0x111
@@ -8191,6 +8214,14 @@ def scan_file_in(args):
             return rel, uniq_keys(found), var_pairs(found), trees
         if head[:4] != ZSTD_MAGIC and head[4:8] in (ZSTD_MAGIC, LZ4_FRAME_MAGIC): d = unsized(whole(d), '/' + rel)   # HAL's .cmp containers (Kirby and the Forgotten Land: 7,201 of them, 5,121 zstd frames with 19,364 BNSH inside and 2,080 LZ4 frames). Read raw, the split found 121 shaders and the game asked for 900 it did not have ("[RED] shader ... is not in the shader map")
         if d[:4] == b'Yaz0': d = yaz0(whole(d), '/' + rel)
+        lost, packed = None, 0
+        if d[:4] in (ALLZ, ALAR):   # Aqualead's compressed file and its archive, which can hold more of them
+            budget = [max(GZIP_FLOOR, NEST * len(d))]
+            if d[:4] == ALLZ:
+                try: d = allz(d, 0, budget[0])[0]
+                except ValueError as e: red(f'/{rel}: {e}')
+                budget[0] -= len(d)
+            if d[:4] == ALAR: lost = alar_packed_shaders(d, '/' + rel, found, budget); packed = len(found)
         if d[:3] == b'XNB' and d[4] == 5 and d[5] & 0xC0 and len(d) > 14:   # a compressed XNB (Stardew Valley: 3,535 LZ4 files, 8 LZX): only effects (EffectReader) carry MGFX shaders, and for LZX the reader names sit in the first block, so it decides whether the rest is worth decoding
             d = whole(d)
             if d[5] & 0x80:
@@ -8214,15 +8245,15 @@ def scan_file_in(args):
         elif not isinstance(d, bytes):
             assert f is not None
             hits = scan_generic_hits(f)
-            if hits is None: return rel, {}, set(), {}
-        elif not any(n in d for n in GENERIC_NEEDLES): return rel, {}, set(), {}
+            if hits is None: return rel, uniq_keys(found), var_pairs(found), lost or {}
+        elif not any(n in d for n in GENERIC_NEEDLES): return rel, uniq_keys(found), var_pairs(found), lost or {}
         if hits is None: scan_blob(d, '/' + rel, found)
         else: scan_blob(d, '/' + rel, found, hits=hits)
         # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside
         # main's 49). Metroid Dread's MSHD files hold GLSLC outputs too, which mshd_shaders already reads; no other profile's loose files hold any
-        if not found and d[:4] != b'MSHD' and (GLSLC_MAGIC in d if hits is None else hits.offsets[GLSLC_MAGIC]):
+        if len(found) == packed and d[:4] != b'MSHD' and (GLSLC_MAGIC in d if hits is None else hits.offsets[GLSLC_MAGIC]):
             found += glslc_shaders(d, '/' + rel, need=False) if hits is None else glslc_shaders(d, '/' + rel, need=False, offsets=hits.offsets[GLSLC_MAGIC])
-        return rel, uniq_keys(found), var_pairs(found), trees
+        return rel, uniq_keys(found), var_pairs(found), lost or trees
 
 def read_registered_sources(path: str) -> dict[tuple[str, str], str]:
     if not path: return {}

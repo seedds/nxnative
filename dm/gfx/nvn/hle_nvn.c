@@ -22,6 +22,7 @@
 #include "../../host/front.h"
 #include "nvn_dirty.h"
 #include "nvn_hmap.h"
+#include "nvn_ft_hash.h"
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -631,12 +632,7 @@ static void ft_edge_ranges(const uint8_t *mem, uint64_t size, uintptr_t r[2][2],
     if (*ie <= *ia) { r[0][0] = a; r[0][1] = e; r[1][0] = r[1][1] = 0; *ia = *ie = 0; return; }
     r[0][0] = a; r[0][1] = *ia; r[1][0] = *ie; r[1][1] = e;
 }
-static uint64_t ft_hash(uintptr_t lo, uintptr_t hi) {
-    const uint8_t *p = (const uint8_t *)lo; size_t n = hi - lo, i = 0; uint64_t h = 0x9e3779b97f4a7c15ull ^ n, w;
-    for (; i + 8 <= n; i += 8) { memcpy(&w, p + i, 8); h ^= w * 0x87c37b91114253d5ull; h = ((h << 31) | (h >> 33)) * 0x4cf5ad432745937full; }
-    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
-    return h ^ (h >> 29);
-}
+static uint64_t ft_hash(uintptr_t lo, uintptr_t hi) { return nvn_ft_hash((const uint8_t *)lo, hi - lo); }   // nvn_ft_hash.h: eight chains, as a hot edge is hashed at every submission
 static void ft_prot_span(const flush_tex *f, uintptr_t *plo, uintptr_t *phi) {
     uintptr_t r[2][2], ia, ie;
     ft_edge_ranges(f->mem, f->size, r, &ia, &ie);

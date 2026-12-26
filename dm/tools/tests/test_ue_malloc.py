@@ -138,6 +138,26 @@ class FindTest(unittest.TestCase):
         put(img, CTOR + 32, ADDI(8, 8, (allocator & 0xfff) + 8))
         self.assertIsNone(ue_malloc.find(bytes(img), TEXT, RO, DATA, END + 0x1000)[3])
 
+    def test_publication_before_retab(self):   # BRIGANDINE ABYSS (UE 5.5 / 5.6, pointer authentication): the constructor ends with retab, not ret
+        img = image(slot=26, relocated=True)
+        allocator, pointer, got = END + 0x20, END + 0x28, 0xa800
+        rela_size = struct.unpack_from('<Q', img, 0xb818)[0]
+        struct.pack_into('<QQq', img, 0x9000 + rela_size, got, 1027, pointer)
+        struct.pack_into('<Q', img, 0xb818, rela_size + 24)
+        put(img, CTOR + 12, MOVX(19, 0), ADRP(8, CTOR + 16, allocator), ADRP(9, CTOR + 20, got),
+            STRX(19, 8, (allocator & 0xfff) // 8), ADRP(8, CTOR + 28, allocator), ADDI(8, 8, allocator & 0xfff),
+            LDRX(9, 9, (got & 0xfff) // 8), STRX(8, 9), 0xd65f0fff)
+        self.assertEqual(ue_malloc.find(bytes(img), TEXT, RO, DATA, END + 0x1000)[3], (allocator, got))
+
+    def test_retab_marks_function_boundary_for_vtable_store(self):
+        # A vtable store in an uncalled function past a retab boundary must fail closed rather than attach to the preceding function
+        img = image(slot=26, relocated=True)
+        put(img, CTOR + 12, 0xd65f0fff)
+        put(img, CTOR + 0x40, *store_vt(CTOR + 0x40))
+        call, _, _, why = find(img)
+        self.assertIsNone(call)
+        self.assertTrue(why.startswith('[RED] ') and 'no function start' in why, why)
+
     def test_devirtualized_tls_callbacks_are_detected(self):
         img = image(slot=26, relocated=True)
         obj, got_tls = 0xb100, 0xb200

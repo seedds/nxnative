@@ -166,7 +166,7 @@ Off by default: each controller is a player as soon as it connects, in the order
 
 ### Buttons by letter
 
-Off by default: the face buttons work by position, as on a Switch controller, where A is the right-hand button, B the bottom one, X the top one and Y the left one, so on an Xbox controller the right-hand B presses the game's A. On: a controller lettered as an Xbox controller is (A bottom, B right, X left, Y top) presses the game's button of the letter it shows, so the game's prompts match the letters: an Xbox or PlayStation controller (cross as A, circle as B, square as X, triangle as Y), a controller read as raw HID or wired USB Xbox One / Xbox 360 on the Mac, Steam's virtual controller and Valve's Steam Controller. Nintendo's controllers already have the Switch's letters in the Switch's places and do not change. Do not also swap A and B or X and Y in the Mac's Game Controllers settings: the two swaps undo each other.
+Off by default: the face buttons work by position, as on a Switch controller, where A is the right-hand button, B the bottom one, X the top one and Y the left one, so on an Xbox controller the right-hand B presses the game's A. On: a controller lettered as an Xbox controller is (A bottom, B right, X left, Y top) presses the game's button of the letter it shows, so the game's prompts match the letters: an Xbox or PlayStation controller (cross as A, circle as B, square as X, triangle as Y), a controller read as raw HID or wired USB Xbox One / Xbox 360 on the Mac, Steam's virtual controller and Valve's Steam Controllers. Nintendo's controllers already have the Switch's letters in the Switch's places and do not change. Do not also swap A and B or X and Y in the Mac's Game Controllers settings: the two swaps undo each other.
 
 ### Keyboard mode
 
@@ -178,7 +178,7 @@ Mac only, off by default: when the game window is no longer in front (you click 
 
 ### Left / Right stick dead zone
 
-**Default** uses each controller's built-in dead zone (10 % for Apple GameController pads, 12 % for raw HID / USB Xbox / Steam Controller pads, 7 % for Switch 1 Pro / Joy-Con HID, and the controller's own calibrated dead zone for Switch 2 pads). Choose a percentage up to 50 % to stop a worn or drifting stick from moving at rest while rescaling the remaining travel to full tilt, or **Off** (`0`) to pass sticks without a host dead zone. Applies to physical controllers only (including Joy-Cons); keyboard, touch and scripted input are unchanged.
+**Default** uses each controller's built-in dead zone (10 % for Apple GameController pads, 12 % for raw HID / USB Xbox / first Steam Controller pads, 10 % for the Steam Controller (2026), 7 % for Switch 1 Pro / Joy-Con HID, and the controller's own calibrated dead zone for Switch 2 pads). Choose a percentage up to 50 % to stop a worn or drifting stick from moving at rest while rescaling the remaining travel to full tilt, or **Off** (`0`) to pass sticks without a host dead zone. Applies to physical controllers only (including Joy-Cons); keyboard, touch and scripted input are unchanged.
 
 ### Switch 2 controllers
 

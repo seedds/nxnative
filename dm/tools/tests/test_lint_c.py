@@ -286,6 +286,60 @@ class Cache(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             self.assertIn('0 hits, 1 misses', out)
 
+    def test_cache_shares_across_worktrees_and_invalidates_on_worktree_edit(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cache_dir = root / 'shared-cache'
+            wt1, wt2 = root / 'wt1', root / 'wt2'
+            for wt in (wt1, wt2):
+                (wt / 'dm/host').mkdir(parents=True)
+                (wt / 'dm/host/foo.c').write_text('#include "foo.h"\nint x;\n')
+                (wt / 'dm/host/foo.h').write_text('int y;\n')
+                (wt / '.clang-tidy').write_text('Checks: -*,bugprone-*\n')
+                (wt / 'b.tsv').write_text(f'# Made with LLVM 23.1.4.\ndm/host/foo.c\t{HID[1]}\t1\n')
+                src = (wt / 'dm/host/foo.c').resolve()
+                entry = {'directory': str((wt / 'dm/host').resolve()), 'file': str(src), 'arguments': ['clang', f'-I{(wt / "dm/host").resolve()}', '-c', str(src)]}
+                (wt / 'compile_commands.json').write_text(json.dumps([entry]))
+
+            calls = []
+
+            def run_in(wt):
+                src = (wt / 'dm/host/foo.c').resolve()
+                hdr = (wt / 'dm/host/foo.h').resolve()
+                args = mock.Mock(files=[], update=False, rebaseline=False, against=None, report=None, cache_dir=str(cache_dir), jobs=1)
+                version = mock.Mock(stdout='LLVM version 23.1.4\n')
+
+                def fake_tidy(tool, f):
+                    calls.append((wt.name, f))
+                    return f, [('dm/host/foo.c', 2, 1, HID[1], 'msg')]
+
+                with mock.patch.multiple(lint, REPO=wt, DB_DIR=wt, BASELINE=wt / 'b.tsv',
+                                         llvm_tool=lambda name: name, tidy_one=fake_tidy,
+                                         tu_deps=lambda e: [str(src), str(hdr)],
+                                         sdk_identity=lambda: 'sdk-1'), \
+                     mock.patch.object(lint.subprocess, 'run', return_value=version), \
+                     mock.patch.dict(lint.os.environ, {'GITHUB_STEP_SUMMARY': ''}), \
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    return lint.tidy(args), out.getvalue()
+
+            rc, out = run_in(wt1)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(calls), 1)
+            self.assertIn('0 hits, 1 misses', out)
+
+            # Second worktree with identical files hits the shared cache without invoking clang-tidy.
+            rc, out = run_in(wt2)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(calls), 1)
+            self.assertIn('1 hits, 0 misses', out)
+
+            # Editing the header in wt2 invalidates wt2's cache lookup (resolving deps against wt2, not wt1).
+            (wt2 / 'dm/host/foo.h').write_text('int y = 2;\n')
+            rc, out = run_in(wt2)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(calls), 2)
+            self.assertIn('0 hits, 1 misses', out)
+
     def test_compile_error_is_not_cached(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

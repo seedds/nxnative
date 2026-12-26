@@ -59,6 +59,9 @@ LINT_PY_PATTERNS = (
     'dm/tools/lint_python_baseline.tsv',
 )
 C_SOURCE_EXTS = ('.c', '.m', '.mm', '.cpp')
+LINT_C_EXTS = ('.c', '.h', '.m', '.mm', '.cpp', '.inc')
+C_COMPILE_EXTS = ('.c', '.h', '.m', '.mm', '.cpp', '.hpp', '.S', '.inc', '.metal')
+NON_CODE_NAMES = frozenset({'.gitignore', 'LICENSE'})
 LINT_C_SKIP = ('dm/third_party/', 'dm/host/gen/', 'dm/gfx/nvn/include/')
 PREWARM_MANIFEST_RE = re.compile(r'dm/games/[0-9A-Fa-f]{16}/pso_manifest\.tsv\.gz')
 GAME_FILE_RE = re.compile(r'dm/games/([0-9A-Fa-f]{16})/(.+)')
@@ -66,6 +69,7 @@ TEST_FILE_RE = re.compile(r'dm/(?:tools|ios|gfx)/tests/test_[^/]+\.py')
 PY_TEST_DIRS = ('dm/tools/tests', 'dm/ios/tests', 'dm/gfx/tests')
 NON_GFX_TEST_DIRS = ('dm/tools/tests', 'dm/ios/tests')
 CHAIN_C_HEADERS = ('dm/gfx/nvn/dmsh_abi.h', 'dm/gfx/nvn/dmsh_chain.h')
+C_INCLUDE_RE = re.compile(r'#\s*include\s*"([^"]+)"')
 C_INVARIANT_TESTS = (
     'dm/tools/tests/test_architecture.py',
     'dm/tools/tests/test_docs.py',
@@ -159,6 +163,15 @@ class ToolTestPlan:
     warm_metal: bool = False
 
 
+@dataclass
+class CScope:
+    """Which C/ObjC test suites a set of changed files can affect."""
+    host_tests: bool = True
+    gfx_tests: bool = True
+    tex_tests: bool = True
+    skip_third_party_ios: bool = False
+
+
 def match_any(path: str, patterns: tuple[str, ...]) -> bool:
     for pat in patterns:
         if pat.endswith('/*') and path.startswith(pat[:-1]):
@@ -178,10 +191,10 @@ def is_lint_c_path(path: str) -> bool:
         'dm/mac/min_os.mk',
     ):
         return True
-    if path.startswith('dm/host/'):
-        return True
-    if path.startswith('dm/gfx/'):
-        if path.endswith(('.c', '.h', '.m', '.mm', '.cpp', '.inc')):
+    if is_docs_path(path) or Path(path).name in NON_CODE_NAMES:
+        return False
+    if path.startswith(('dm/host/', 'dm/gfx/')):
+        if path.endswith(LINT_C_EXTS):
             return True
         if Path(path).name == 'Makefile':
             return True
@@ -200,16 +213,22 @@ def is_lint_c_source(path: str) -> bool:
 def is_host_or_gfx_code(path: str) -> bool:
     if path in ('.github/workflows/tests.yml', 'dm/mac/min_os.mk', 'dm/tools/gen_arm32_bridges.py', 'dm/tools/arm32_xlate.c'):
         return True
-    if path.startswith(('dm/host/', 'dm/sanitizers/')):
+    if is_docs_path(path) or Path(path).name in NON_CODE_NAMES:
+        return False
+    if path.startswith('dm/sanitizers/'):
         return True
+    if path.startswith('dm/host/'):
+        if path.startswith('dm/host/tests/') and path.endswith('.py'):
+            return True
+        return path.endswith(C_COMPILE_EXTS) or Path(path).name == 'Makefile'
     if path.startswith('dm/gfx/'):
-        # Python-only shader/tool edits under dm/gfx/tools or dm/gfx/tests do not compile into the C/ObjC host tests,
+        # Python/C#/fixture edits under dm/gfx/tools or dm/gfx/tests do not compile into the C/ObjC host/gfx binaries,
         # except host_msl.py which generates host_msl_gen.h for the host and gfx Makefiles.
         if path == 'dm/gfx/tools/host_msl.py':
             return True
-        if path.startswith(('dm/gfx/tools/', 'dm/gfx/tests/')) and path.endswith('.py'):
+        if path.startswith('dm/gfx/tools/'):
             return False
-        return True
+        return path.endswith(C_COMPILE_EXTS) or Path(path).name == 'Makefile'
     return False
 
 
@@ -228,6 +247,8 @@ def is_build_path(path: str, profiles: tuple[str, ...]) -> bool:
 def is_ios_build_path(path: str, *, full: bool = False) -> bool:
     if path in ('.github/workflows/tests.yml', 'dm/host/Makefile', 'dm/tools/gen_arm32_bridges.py', 'dm/gfx/tools/host_msl.py'):
         return True
+    if is_docs_path(path) or Path(path).name in NON_CODE_NAMES:
+        return False
     if path.startswith('dm/ios/') and not path.startswith('dm/ios/tests/'):
         return True
     return full and is_host_or_gfx_code(path)
@@ -239,16 +260,213 @@ def is_docs_path(path: str) -> bool:
 
 def is_c_host_or_gfx_path(path: str) -> bool:
     """True for C/ObjC/Metal/Makefile/sanitizer files that do not alter the shader-chain ABI/headers."""
+    if is_docs_path(path) or Path(path).name in NON_CODE_NAMES:
+        return False
     if path.endswith('.py') or path in CHAIN_C_HEADERS or path.startswith('dm/gfx/tests/rt_control_flow/'):
         return False
-    if path.startswith(('dm/host/', 'dm/sanitizers/', 'dm/gfx/nvn/', 'dm/gfx/vk/', 'dm/gfx/gl/', 'dm/gfx/tex/', 'dm/gfx/msl/')):
+    if path.startswith('dm/sanitizers/'):
         return True
-    if path.startswith('dm/gfx/tests/'):
+    if path.startswith(('dm/host/', 'dm/gfx/nvn/', 'dm/gfx/vk/', 'dm/gfx/gl/', 'dm/gfx/tex/', 'dm/gfx/msl/', 'dm/gfx/tests/')):
+        return path.endswith(C_COMPILE_EXTS) or Path(path).name == 'Makefile'
+    return path.startswith('dm/gfx/') and path.count('/') == 2 and path.endswith(C_COMPILE_EXTS)
+
+
+def needs_third_party_ios_compile(changed: list[str] | None) -> bool:
+    """Return True when iOS compile_check.py must also compile dm/third_party/*."""
+    if changed is None:
         return True
-    return path.startswith('dm/gfx/') and path.count('/') == 2 and path.endswith(('.c', '.h', '.m', '.mm', '.cpp', '.S', '.inc'))
+    for p in changed:
+        if p.startswith('dm/third_party/'):
+            return True
+        if p in ('dm/host/Makefile', 'dm/mac/min_os.mk', 'dm/ios/tools/compile_check.py', '.github/workflows/tests.yml'):
+            return True
+    return False
+
+
+def _close_c_includes(seeds: set[str], prefix: str, repo: Path) -> set[str]:
+    """Transitively collect repo-relative files under prefix reached by #include "..." from seeds."""
+    repo_res = repo.resolve()
+    search_roots = (repo_res / 'dm/host', repo_res / 'dm/gfx/nvn', repo_res / 'dm/gfx/tex')
+    seen = set(seeds)
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        p = repo_res / cur
+        if not p.is_file():
+            continue
+        try:
+            txt = p.read_text(errors='ignore')
+        except OSError:
+            continue
+        for inc in C_INCLUDE_RE.findall(txt):
+            for base in (p.parent, *search_roots):
+                cand = (base / inc).resolve()
+                if not cand.is_file():
+                    continue
+                try:
+                    rel = cand.relative_to(repo_res).as_posix()
+                except ValueError:
+                    break
+                if rel.startswith(prefix) and rel not in seen:
+                    seen.add(rel)
+                    stack.append(rel)
+                break
+    return seen
+
+
+def _c_subsystem_boundaries(repo: Path = REPO) -> tuple[set[str], set[str], set[str]]:
+    """Derive cross-directory C/ObjC boundaries from the test Makefiles and #include edges.
+
+    Returns (gfx_host_deps, host_gfx_deps, tex_deps):
+      gfx_host_deps: dm/host/* files reachable from dm/gfx/tests
+      host_gfx_deps: dm/gfx/* files reachable from dm/host/tests
+      tex_deps:      dm/gfx/* files reachable from dm/gfx/tex/tests
+    """
+    repo_res = repo.resolve()
+    gfx_host_seeds: set[str] = set()
+    host_gfx_seeds: set[str] = set()
+    tex_seeds: set[str] = set()
+
+    gmk_path = repo_res / 'dm/gfx/tests/Makefile'
+    if gmk_path.is_file():
+        gmk = gmk_path.read_text(errors='ignore')
+        for m in re.findall(r'up2/host/([^\s:]+?)\.o\b', gmk):
+            gfx_host_seeds.add('dm/host/' + m)
+        for m in re.findall(r'\.\./\.\./host/([^\s:)]+)', gmk):
+            if not m.startswith('gen/'):
+                gfx_host_seeds.add('dm/host/' + m)
+    for sub in ('dm/gfx', 'dm/gfx/nvn', 'dm/gfx/vk', 'dm/gfx/gl', 'dm/gfx/tex', 'dm/gfx/tests'):
+        d = repo_res / sub
+        if not d.is_dir():
+            continue
+        for p in d.iterdir():
+            if not p.is_file() or p.suffix not in LINT_C_EXTS:
+                continue
+            try:
+                txt = p.read_text(errors='ignore')
+            except OSError:
+                continue
+            for inc in C_INCLUDE_RE.findall(txt):
+                if 'host/' not in inc:
+                    continue
+                cand = (p.parent / inc).resolve()
+                try:
+                    rel = cand.relative_to(repo_res).as_posix()
+                except ValueError:
+                    continue
+                if rel.startswith('dm/host/'):
+                    gfx_host_seeds.add(rel)
+
+    hmk_path = repo_res / 'dm/host/tests/Makefile'
+    if hmk_path.is_file():
+        hmk = hmk_path.read_text(errors='ignore')
+        for m in re.findall(r'\.\./\.\./gfx/([^\s:)]+)', hmk):
+            cand = repo_res / 'dm/gfx' / m
+            if cand.is_file():
+                host_gfx_seeds.add('dm/gfx/' + m)
+    for sub in ('dm/host', 'dm/host/tests'):
+        d = repo_res / sub
+        if not d.is_dir():
+            continue
+        for p in d.iterdir():
+            if not p.is_file() or p.suffix not in LINT_C_EXTS:
+                continue
+            try:
+                txt = p.read_text(errors='ignore')
+            except OSError:
+                continue
+            for inc in C_INCLUDE_RE.findall(txt):
+                if 'gfx/' not in inc:
+                    continue
+                cand = (p.parent / inc).resolve()
+                try:
+                    rel = cand.relative_to(repo_res).as_posix()
+                except ValueError:
+                    continue
+                if rel.startswith('dm/gfx/'):
+                    host_gfx_seeds.add(rel)
+
+    tmk_path = repo_res / 'dm/gfx/tex/tests/Makefile'
+    if tmk_path.is_file():
+        tmk = tmk_path.read_text(errors='ignore')
+        for m in re.findall(r'(\.\./[^\s:)]+\.(?:[chm]|mm|cpp|inc))', tmk):
+            cand = (tmk_path.parent / m).resolve()
+            try:
+                rel = cand.relative_to(repo_res).as_posix()
+            except ValueError:
+                continue
+            if rel.startswith('dm/gfx/'):
+                tex_seeds.add(rel)
+
+    return (
+        _close_c_includes(gfx_host_seeds, 'dm/host/', repo_res),
+        _close_c_includes(host_gfx_seeds, 'dm/gfx/', repo_res),
+        _close_c_includes(tex_seeds, 'dm/gfx/', repo_res),
+    )
+
+
+def select_c_scope(changed: list[str] | None, *, full: bool = False, repo: Path = REPO) -> CScope:
+    """Narrow C/ObjC test suites to subsystems affected by changed files; fall back conservatively."""
+    if full or not changed:
+        return CScope()
+
+    skip_tp = not needs_third_party_ios_compile(changed)
+    if any(p.startswith('dm/games/') and p.endswith('/game.tsv') for p in changed):
+        return CScope(host_tests=True, gfx_tests=True, tex_tests=True, skip_third_party_ios=skip_tp)
+    c_changed = [p for p in changed if is_host_or_gfx_code(p)]
+    if not c_changed:
+        return CScope(skip_third_party_ios=skip_tp)
+
+    gfx_host_deps, host_gfx_deps, tex_deps = _c_subsystem_boundaries(repo)
+    host_tests = False
+    gfx_tests = False
+    tex_tests = False
+
+    for p in c_changed:
+        if p in ('.github/workflows/tests.yml', 'dm/mac/min_os.mk', 'dm/tools/gen_arm32_bridges.py', 'dm/host/Makefile') or p.startswith('dm/sanitizers/'):
+            return CScope(host_tests=True, gfx_tests=True, tex_tests=True, skip_third_party_ios=skip_tp)
+        if p == 'dm/tools/arm32_xlate.c' or p.startswith('dm/host/tests/'):
+            host_tests = True
+        elif p == 'dm/gfx/tools/host_msl.py' or p.startswith(('dm/gfx/msl/', 'dm/gfx/tests/')):
+            gfx_tests = True
+        elif p.startswith('dm/gfx/tex/tests/'):
+            tex_tests = True
+        elif p.startswith('dm/gfx/tex/'):
+            tex_tests = True
+            gfx_tests = True
+            if p in host_gfx_deps:
+                host_tests = True
+        elif p.startswith('dm/host/'):
+            host_tests = True
+            if p in gfx_host_deps:
+                gfx_tests = True
+            if p in tex_deps:
+                tex_tests = True
+        elif p.startswith('dm/gfx/'):
+            gfx_tests = True
+            if p in host_gfx_deps:
+                host_tests = True
+            if p in tex_deps:
+                tex_tests = True
+        else:
+            host_tests = gfx_tests = tex_tests = True
+
+    return CScope(
+        host_tests=host_tests,
+        gfx_tests=gfx_tests,
+        tex_tests=tex_tests,
+        skip_third_party_ios=skip_tp,
+    )
 
 
 PY_IMPORT_RE = re.compile(r'(?:^|\n|;)\s*(?:import\s+([A-Za-z0-9_,\s]+)|from\s+([A-Za-z0-9_.]+)\s+import)')
+
+
+def _strip_comment_lines(text: str, path: str) -> str:
+    """Drop comment-only lines (and Makefile inline comments) so doc comments do not look like callers."""
+    if Path(path).name == 'Makefile':
+        return '\n'.join(line.split('#', 1)[0] for line in text.splitlines())
+    return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
 
 
 def _read_prod_texts(repo: Path = REPO) -> dict[str, str]:
@@ -259,7 +477,7 @@ def _read_prod_texts(repo: Path = REPO) -> dict[str, str]:
                 continue
             rel = p.relative_to(repo).as_posix()
             try:
-                texts[rel] = p.read_text(errors='ignore')
+                texts[rel] = _strip_comment_lines(p.read_text(errors='ignore'), rel)
             except OSError:
                 continue
     return texts
@@ -271,19 +489,36 @@ def leaf_tool_tests(
     prod_texts: dict[str, str],
     test_texts: dict[str, str],
 ) -> list[str] | None:
-    """If a script/tool has no other production callers, return the tests referencing it (else None)."""
-    p = Path(path)
-    stem, name = p.stem, p.name
-    name_re = re.compile(rf'(?<![A-Za-z0-9_]){re.escape(name)}\b')
-    for pf, pt in prod_texts.items():
-        if pf == path:
-            continue
-        if stem in _imported_stems(pt) or name_re.search(pt):
-            return None
-    hits: list[str] = []
+    """Trace transitive non-gfx/non-core production callers of a script/tool and return matching tests (else None)."""
+    visited: set[str] = {path}
+    stack = [path]
+    check_ci_refs = False
+    while stack:
+        cur = stack.pop()
+        p = Path(cur)
+        stem, name = p.stem, p.name
+        name_re = re.compile(rf'(?<![A-Za-z0-9_]){re.escape(name)}\b')
+        for pf, pt in prod_texts.items():
+            if pf in visited:
+                continue
+            if stem not in _imported_stems(pt) and not name_re.search(pt):
+                continue
+            if pf == 'scripts/check_ci.py':
+                check_ci_refs = True
+                continue
+            if pf.startswith(('dm/gfx/', 'dm/games/')) or Path(pf).name == 'Makefile':
+                return None
+            visited.add(pf)
+            stack.append(pf)
+
+    v_stems = {Path(v).stem for v in visited}
+    v_name_res = [re.compile(rf'(?<![A-Za-z0-9_]){re.escape(Path(v).name)}\b') for v in visited]
+    hits: set[str] = set()
     for tf, tt in test_texts.items():
-        if stem in _imported_stems(tt) or name_re.search(tt):
-            hits.append(tf)
+        if tf == 'dm/tools/tests/test_check_ci.py' and not check_ci_refs and path != 'scripts/check_ci.py':
+            continue
+        if (_imported_stems(tt) & v_stems) or any(r.search(tt) for r in v_name_res):
+            hits.add(tf)
     return sorted(hits)
 
 
@@ -415,7 +650,7 @@ def test_file_needs_metal_warm(path: str, *, texts: dict[str, str] | None = None
 
 
 def is_tool_tests_path(path: str) -> bool:
-    if is_prewarm_manifest(path):
+    if is_prewarm_manifest(path) or Path(path).name in NON_CODE_NAMES:
         return False
     if path.endswith('.py'):
         return True
@@ -453,7 +688,7 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
         return prod_texts
 
     for p in changed:
-        if is_prewarm_manifest(p) or p.startswith('gui/') or p == '.github/workflows/gui-release.yml':
+        if is_prewarm_manifest(p) or Path(p).name in NON_CODE_NAMES or p.startswith('gui/') or p == '.github/workflows/gui-release.yml':
             continue
 
         if full:
@@ -803,6 +1038,22 @@ def run_parallel_bins(bins: list[str], *, cwd: Path, parallel: int) -> int:
     return 1 if failed else 0
 
 
+def default_lint_c_cache_dir(repo: Path = REPO) -> str:
+    """Share clang-tidy cache across git worktrees via git-common-dir (fallback: dm/host/gen/lint-c-cache)."""
+    r = git_run('rev-parse', '--git-common-dir', repo=repo)
+    if r.returncode == 0 and r.stdout.strip():
+        common = Path(r.stdout.strip())
+        if not common.is_absolute():
+            common = (repo / common).resolve()
+        return str(common / 'nxnative-lint-c-cache')
+    return 'dm/host/gen/lint-c-cache'
+
+
+def ccache_env(repo: Path = REPO) -> dict[str, str | None]:
+    """Allow ccache hits on -g builds across git worktrees and the main checkout."""
+    return {'CCACHE_NOHASHDIR': '1', 'CCACHE_BASEDIR': str(repo.resolve())}
+
+
 def build_job_steps(
     job: str,
     *,
@@ -815,16 +1066,21 @@ def build_job_steps(
     lint_python: str | None,
     tool_python: str,
     tool_plan: ToolTestPlan | None = None,
+    c_scope: CScope | None = None,
     covered_gfx_targets: set[str] | None = None,
     selected_jobs: set[str] | None = None,
     partial_c_files: list[str] | None = None,
+    lint_c_cache_dir: str | None = None,
     header_dir: Path | None = None,
     ios_smoke_dir: Path | None = None,
     use_ccache: bool | None = None,
+    repo: Path = REPO,
 ) -> list[Step]:
     j = f'-j{parallel}'
     ccache_on = bool(shutil.which('ccache')) if use_ccache is None else use_ccache
     ccache_args = ['CCACHE=ccache'] if ccache_on else []
+    cc_env: dict[str, str | None] | None = ccache_env(repo) if ccache_on else None
+    scope = c_scope if c_scope is not None else CScope()
     jobs_set = selected_jobs or set()
 
     if job == 'docs':
@@ -874,7 +1130,8 @@ def build_job_steps(
         ]
 
     if job == 'lint-c':
-        tidy_cmd = [sys.executable, 'dm/tools/lint_c.py', 'tidy', '--cache-dir', 'dm/host/gen/lint-c-cache', '-j', str(parallel)]
+        cache_dir = lint_c_cache_dir if lint_c_cache_dir is not None else default_lint_c_cache_dir(repo)
+        tidy_cmd = [sys.executable, 'dm/tools/lint_c.py', 'tidy', '--cache-dir', cache_dir, '-j', str(parallel)]
         if base and not partial_c_files:
             tidy_cmd += ['--against', base]
         if partial_c_files:
@@ -887,55 +1144,91 @@ def build_job_steps(
 
     if job == 'host-tests':
         gfx_dir = REPO / 'dm/gfx/tests'
-        steps = [
-            Step('Host unit tests', ['make', '-C', 'dm/host/tests', f'GAME={game}', j, 'run']),
-            Step('Host TSan (audio, HID, memory)', ['make', '-C', 'dm/host/tests', f'GAME={game}', j, 'tsan', 'memory-tsan']),
-            Step('Thermal cap and TSan', ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'check_t_thermal', 'thermal-tsan']),
-            Step('Build CPU texture tests', ['make', '-C', 'dm/gfx/tex/tests', 't_tex']),
-            Step('Run CPU texture tests', ['./dm/gfx/tex/tests/t_tex']),
-            Step('Build t_perf_order', ['make', f'GAME={game}', j, *ccache_args, 't_perf_order'], cwd=gfx_dir),
-            Step('Run t_perf_order --cpu', ['./t_perf_order', '--cpu'], cwd=gfx_dir),
-            Step('check_t_gpuarchiver', ['make', 'check_t_gpuarchiver'], cwd=gfx_dir),
-            Step('perf-order-tsan', ['make', f'GAME={game}', j, *ccache_args, 'perf-order-tsan'], cwd=gfx_dir),
-            Step('dirty-slot TSan', ['make', f'GAME={game}', j, *ccache_args, 'tsan-dirty-init', 'tsan-dirty-reuse'], cwd=gfx_dir),
-            Step('present-history-tsan', ['make', f'GAME={game}', j, *ccache_args, 'present-history-tsan'], cwd=gfx_dir),
-            Step(f'Build {len(cpu_gfx)} CPU-only gfx tests', ['make', f'GAME={game}', j, *ccache_args, *cpu_gfx], cwd=gfx_dir),
-            Step(
-                f'Run {len(cpu_gfx)} CPU-only gfx tests (parallel)',
-                [sys.executable, 'scripts/check_ci.py', '-j', str(parallel), '--bin-dir', 'dm/gfx/tests', '--run-bins', *cpu_gfx],
-            ),
-            Step('OpenGL imports and EGL CPU checks', ['make', '-C', 'dm/gfx/tests', f'GAME={game}', *ccache_args, 'gl-imports-cpu']),
-        ]
+        steps = []
+        if scope.host_tests:
+            steps.extend([
+                Step('Host unit tests', ['make', '-C', 'dm/host/tests', f'GAME={game}', j, *ccache_args, 'run'], env=cc_env),
+                Step('Host TSan (audio, HID, memory)', ['make', '-C', 'dm/host/tests', f'GAME={game}', j, *ccache_args, 'tsan', 'memory-tsan'], env=cc_env),
+            ])
+        if scope.tex_tests:
+            steps.extend([
+                Step('Build CPU texture tests', ['make', '-C', 'dm/gfx/tex/tests', 't_tex']),
+                Step('Run CPU texture tests', ['./dm/gfx/tex/tests/t_tex']),
+            ])
+        if scope.gfx_tests:
+            gfx_build_targets = list(dict.fromkeys([
+                't_thermal', 't_thermal_tsan',
+                't_perf_order', 't_perf_order_tsan',
+                't_gpuarchiver',
+                't_dirty_init_tsan', 't_dirty_reuse_tsan',
+                't_present_history_tsan',
+                't_gl_imports',
+                *cpu_gfx,
+            ]))
+            gfx_run_bins = list(dict.fromkeys([*cpu_gfx, 't_gpuarchiver', 't_present_history_tsan']))
+            tsan_no_abort: dict[str, str | None] = {'TSAN_OPTIONS': 'halt_on_error=1:abort_on_error=0'}
+            steps.extend([
+                Step(
+                    f'Build {len(gfx_build_targets)} CPU-only and TSan gfx tests',
+                    ['make', f'GAME={game}', j, *ccache_args, *gfx_build_targets],
+                    cwd=gfx_dir,
+                    env=cc_env,
+                ),
+                Step(
+                    f'Run {len(gfx_run_bins)} CPU-only gfx tests (parallel)',
+                    [sys.executable, 'scripts/check_ci.py', '-j', str(parallel), '--bin-dir', 'dm/gfx/tests', '--run-bins', *gfx_run_bins],
+                ),
+                Step('Thermal cap', ['./t_thermal'], cwd=gfx_dir),
+                Step('Thermal cap (disabled)', ['./t_thermal'], cwd=gfx_dir, env={'DM_THERMAL_CAP': '0'}),
+                Step('Thermal cap TSan', ['./t_thermal_tsan'], cwd=gfx_dir),
+                Step('Thermal cap TSan (disabled)', ['./t_thermal_tsan'], cwd=gfx_dir, env={'DM_THERMAL_CAP': '0'}),
+                Step('Run t_perf_order --cpu', ['./t_perf_order', '--cpu'], cwd=gfx_dir),
+                Step('Run t_perf_order_tsan --cpu', ['./t_perf_order_tsan', '--cpu'], cwd=gfx_dir),
+                Step('dirty-init TSan', ['./t_dirty_init_tsan'], cwd=gfx_dir, env=tsan_no_abort),
+                Step('dirty-reuse TSan', ['./t_dirty_reuse_tsan', '2000'], cwd=gfx_dir, env=tsan_no_abort),
+                Step('OpenGL imports CPU check', ['./t_gl_imports', '--cpu'], cwd=gfx_dir, env={'MTL_DEBUG_LAYER': '1'}),
+                Step('OpenGL imports CPU stubs check', ['./t_gl_imports', '--cpu', '--stubs'], cwd=gfx_dir, env={'MTL_DEBUG_LAYER': '1'}),
+            ])
         return steps
 
     if job == 'sanitizers':
-        return [
-            Step('Registration sections (ASan/UBSan)', ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'registration-asan']),
-            Step('Yaz0 decoder (ASan/UBSan)', ['make', '-C', 'dm/gfx/tests', *ccache_args, 'yaz0-asan']),
-            Step('Host unit tests (ASan/UBSan)', ['make', '-C', 'dm/host/tests', f'GAME={game}', j, 'asan']),
-            Step('CPU texture tests (ASan/UBSan)', ['make', '-C', 'dm/gfx/tex/tests', 'asan']),
-            Step('Host threaded tests (TSan)', ['make', '-C', 'dm/host/tests', f'GAME={game}', j, 'tsan-threads']),
-        ]
+        steps = []
+        if scope.gfx_tests:
+            steps.extend([
+                Step('Registration sections (ASan/UBSan)', ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'registration-asan'], env=cc_env),
+                Step('Yaz0 decoder (ASan/UBSan)', ['make', '-C', 'dm/gfx/tests', *ccache_args, 'yaz0-asan'], env=cc_env),
+            ])
+        if scope.host_tests:
+            steps.append(Step('Host unit tests (ASan/UBSan)', ['make', '-C', 'dm/host/tests', f'GAME={game}', j, *ccache_args, 'asan'], env=cc_env))
+        if scope.tex_tests:
+            steps.append(Step('CPU texture tests (ASan/UBSan)', ['make', '-C', 'dm/gfx/tex/tests', 'asan']))
+        if scope.host_tests:
+            steps.append(Step('Host threaded tests (TSan)', ['make', '-C', 'dm/host/tests', f'GAME={game}', j, *ccache_args, 'tsan-threads'], env=cc_env))
+        return steps
 
     if job == 'build':
         steps = [Step('Metal compiler check', [sys.executable, 'dm/gfx/tools/own_compilers.py', '--check-metal'])]
         for g in profiles:
-            steps.append(Step(f'Build Mac dmhost ({g})', ['make', '-C', 'dm/host', f'GAME={g}', j, *ccache_args, 'dmhost']))
-        if covered_gfx_targets and {'host-tests', 'sanitizers'} <= jobs_set:
-            gfx_targets = [t for t in all_gfx_targets if t not in covered_gfx_targets]
-            gfx_label = f'Compile {len(gfx_targets)} remaining gfx tests (no -g)'
-        else:
-            gfx_targets = list(all_gfx_targets)
-            gfx_label = f'Compile all {len(gfx_targets)} gfx tests (no -g)'
-        if gfx_targets:
-            steps.append(Step(gfx_label, ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'DEBUG=', *gfx_targets]))
+            steps.append(Step(f'Build Mac dmhost ({g})', ['make', '-C', 'dm/host', f'GAME={g}', j, *ccache_args, 'dmhost'], env=cc_env))
+        if scope.gfx_tests:
+            if covered_gfx_targets and {'host-tests', 'sanitizers'} <= jobs_set:
+                gfx_targets = [t for t in all_gfx_targets if t not in covered_gfx_targets]
+                gfx_label = f'Compile {len(gfx_targets)} remaining gfx tests (no -g)'
+            else:
+                gfx_targets = list(all_gfx_targets)
+                gfx_label = f'Compile all {len(gfx_targets)} gfx tests (no -g)'
+            if gfx_targets:
+                steps.append(Step(gfx_label, ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'DEBUG=', *gfx_targets], env=cc_env))
         if 'ios-build' not in jobs_set:
-            steps.append(Step('iOS host sources compile check', [sys.executable, 'dm/ios/tools/compile_check.py'], env={'GAME': game}))
+            ios_cmd = [sys.executable, 'dm/ios/tools/compile_check.py']
+            if scope.skip_third_party_ios:
+                ios_cmd.append('--skip-third-party')
+            steps.append(Step('iOS host sources compile check', ios_cmd, env={'GAME': game}))
         return steps
 
     if job == 'ios-build':
         out_dir = str(ios_smoke_dir) if ios_smoke_dir else '<tmp>/ios-smoke'
-        return [Step('Unsigned iOS smoke build', [sys.executable, 'dm/ios/tools/build_smoke.py', '--output', out_dir], env={'GAME': game})]
+        return [Step('Unsigned iOS smoke build', [sys.executable, 'dm/ios/tools/build_smoke.py', '--output', out_dir, '-j', str(parallel)], env={'GAME': game})]
 
     raise ValueError(f'Unknown job: {job}')
 
@@ -1036,6 +1329,7 @@ def main(argv: list[str] | None = None) -> int:
 
     changed: list[str] = []
     tool_plan: ToolTestPlan | None = None
+    c_scope: CScope | None = None
     if args.jobs:
         jobs = [j.strip() for j in args.jobs.split(',') if j.strip()]
         bad = [j for j in jobs if j not in VALID_JOBS]
@@ -1047,6 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         changed = changed_files(base, staged_only=args.staged, committed_only=args.committed)
         tool_plan = select_tool_tests(changed, full=args.full)
+        c_scope = select_c_scope(changed, full=args.full)
         jobs = select_jobs(changed, fast=args.fast, full=args.full, profiles=profiles, tool_plan=tool_plan)
 
     if not jobs:
@@ -1079,6 +1374,17 @@ def main(argv: list[str] | None = None) -> int:
     if tool_plan and tool_plan.mode == 'focused' and 'tool-tests' in jobs:
         hdr_note = f', {len(tool_plan.profile_headers)} profile header(s)' if tool_plan.profile_headers else ''
         print(f'check_ci: focused tool-tests ({len(tool_plan.files)} test file(s){hdr_note}; pass --full for the complete suite)')
+    if c_scope and any(j in jobs for j in ('host-tests', 'sanitizers', 'build')) and not (
+        c_scope.host_tests and c_scope.gfx_tests and c_scope.tex_tests and not c_scope.skip_third_party_ios
+    ):
+        parts = [
+            f'host={"on" if c_scope.host_tests else "off"}',
+            f'gfx={"on" if c_scope.gfx_tests else "off"}',
+            f'tex={"on" if c_scope.tex_tests else "off"}',
+        ]
+        if c_scope.skip_third_party_ios:
+            parts.append('ios-compile=no-3p')
+        print(f'check_ci: narrowed C scope ({", ".join(parts)}; pass --full for all)')
     if lint_python and ('lint-python' in jobs or 'tool-tests' in jobs):
         print(f'check_ci: lint/tool python: {lint_python}')
     if partial_c:
@@ -1103,6 +1409,7 @@ def main(argv: list[str] | None = None) -> int:
                 lint_python=lint_python,
                 tool_python=tool_python,
                 tool_plan=tool_plan if job == 'tool-tests' else None,
+                c_scope=c_scope if job in ('host-tests', 'sanitizers', 'build') else None,
                 covered_gfx_targets=covered_gfx_targets if job == 'build' else None,
                 selected_jobs=jobs_set,
                 partial_c_files=partial_c if job == 'lint-c' else None,

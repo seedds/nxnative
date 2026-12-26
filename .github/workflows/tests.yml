@@ -102,8 +102,7 @@ jobs:
 
           def is_pure_doc_file(p):
               if p == 'AGENTS.md': return True
-              if p.startswith('docs/') and p.endswith('.md'): return True
-              if p.startswith('dm/games/') and p.endswith('/README.md'): return True
+              if p.endswith('.md') and p != 'README.md': return True
               return False
 
           def is_non_c_file(p):

@@ -3,6 +3,8 @@
 # the pool arrays it rewrites, pool_arrays), the driver segment words it reads (drv_reads) and those the replay does not fill (unfillable), and a pixel shader's raster facts
 # (raster_facts). Functions of the MSL text and the library ABI (dmsh_abi.py) only, with no build state, so tests import them. Part of the translation chain (dmsh_chain.FILES)
 # and of every shader's cache key (dmsh_build.py CODE_FP): what they find goes into the shader's library and its reflection json.
+import bisect
+import itertools
 import re
 import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 
@@ -282,6 +284,21 @@ def _buffer_pool_operation(src, start, base, index, row_fetch=False):
     return end, out
 
 
+_NEXT_CHAR = re.compile(r'\s*(.)')
+_OPEN_BRACKET = re.compile(r'\s*\[')
+
+
+def _member_prefix(code, at):
+    """Where the `a.b.` before code[at] begins: what re.search(r'([\\w.]+)\\.$', code[:at]) found, without scanning
+    the whole prefix for each use (quadratic on a ray-tracing library's 14 MB of MSL); at when there is none."""
+    if at < 2 or code[at - 1] != '.':
+        return at
+    start = at - 1
+    while start and (code[start - 1] == '.' or code[start - 1] == '_' or code[start - 1].isalnum()):
+        start -= 1
+    return start if start < at - 1 else at
+
+
 def _callable_pool_arrays(src, pools):
     """Convert named constant-array-reference parameters to the existing pool ABI.
 
@@ -316,12 +333,12 @@ def _callable_pool_arrays(src, pools):
     for match in re.finditer(r'\b(\w+)\s*\(', code):
         if match.group(1) in ('if', 'for', 'while', 'switch', 'sizeof', 'alignof'): continue
         end = closing(match.end() - 1, '(', ')')
-        following = re.match(r'\s*(.)', code[end + 1:])
+        following = _NEXT_CHAR.match(code, end + 1)
         definition = following is not None and following.group(1) == '{'
         args = arguments(match.end(), end, types=definition)
         call = {'name': match.group(1), 'args': args}
         if definition and following is not None:
-            call['body'] = end + following.end()
+            call['body'] = following.end() - 1
             call['body_end'] = closing(call['body'], '{', '}')
             call['pools'] = {}
             definitions.setdefault(call['name'], []).append(call)
@@ -363,29 +380,40 @@ def _callable_pool_arrays(src, pools):
                 allowed.append((start, end))
 
     for name, (_, _, marked) in pools.items():
+        # The ranges allowed so far, sorted, with the furthest end up to each start; this name's own uses add ranges in order
+        ranges = sorted(allowed)
+        starts = [a for a, _ in ranges]
+        reach = list(itertools.accumulate((b for _, b in ranges), max))
+        own = -1
         for match in re.finditer(r'\b' + re.escape(name) + r'\b', code):
-            if any(a <= match.start() < b for a, b in allowed): continue
-            prefix = re.search(r'([\w.]+)\.$', code[:match.start()])
-            start = prefix.start() if prefix else match.start()
+            at = match.start()
+            i = bisect.bisect_right(starts, at) - 1
+            if at < own or i >= 0 and reach[i] > at: continue
+            start = _member_prefix(code, at)
             end = match.end()
-            bracket = re.match(r'\s*\[', code[end:])
+            bracket = _OPEN_BRACKET.match(code, end)
             if not bracket or not source_pool(start, end, name):
                 raise ValueError(f'{name}: unsupported callable pool use or alias')
-            if code[:start].rstrip().endswith('&'):
+            before = start
+            while before and code[before - 1].isspace(): before -= 1
+            if before and code[before - 1] == '&':
                 raise ValueError(f'{name}: taking a pool element address is unsupported')
-            left = end + bracket.end() - 1
+            left = bracket.end() - 1
             right = closing(left, '[', ']')
             base = src[start:end]
             index = f'min(uint({src[left + 1:right]}), {base}->n)'
             use = f'dm_pool_mark({base}, {index})' if marked else index
             edits.append((start, right + 1, f'(&{base}->e[0])[{use}]'))
             allowed.append((start, right + 1))
+            own = max(own, right + 1)
 
     edits.sort()
     if any(a[1] > b[0] for a, b in zip(edits, edits[1:])):
         raise ValueError('pool callable: overlapping uses are unsupported')
-    for start, end, replacement in reversed(edits): src = src[:start] + replacement + src[end:]
-    return src
+    pieces, at = [], 0
+    for start, end, replacement in edits:
+        pieces += (src[at:start], replacement); at = end
+    return ''.join(pieces) + src[at:]
 
 BUFFER_POOL_READ = """template<typename P> static inline __attribute__((always_inline)) auto dm_buffer_read(constant P* p, uint i, uint c)
 {

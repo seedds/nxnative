@@ -698,6 +698,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` inflates a `.gz` file in that form (`gust_gz`: every chunk must be one whole zlib stream and the zero length must end the file, so another format is left alone) and scans it as a loose file. Atelier Ryza DX: 921 → 1,049 shaders, every key of the opening, title, story and field runs.
 - **Found on:** [Atelier Ryza: Ever Darkness & the Secret Hideout DX](../../dm/games/0100199023B2E000/README.md) (Gust's engine on KTGL): 156 of its 4,112 `.gz` files are chunked zlib.
 
+### Aqualead's `ALLZ` files
+
+- **Symptom:** a black screen at full rate, with sound and menus that react, and a few programs reported as `[RED] shader … is not in the shader map` although the split read hundreds of GLSLC outputs from the game's `.aar` archive. The dumped shaders (`DM_NVN_SHDUMP`) match no file byte for byte, and some differ from a split shader only in register allocation, code size and compile information (+0x7d0).
+- **Cause:** open: no file of the game was at hand. The Aqualead engine keeps its files in `ALAR` archives (`.aar`) and can compress an archive, or a member of one, as `ALLZ`: a 12-byte header, then an LZ77 bit stream (the layout is in `aqualead.py`). The split searched `.aar` files as they are stored, so it could not see a GLSLC output inside an `ALLZ` stream. In the reported run the game's GLSLC module was not loaded, so the missing shaders are not run-time compiles; that they are in `ALLZ` streams is the likely explanation, not a proven one.
+- **Fix:** `shader_split.py` decodes a RomFS file that starts with `ALLZ` (`aqualead.py`) and scans it as a loose file, and it decodes the `ALLZ` streams inside an `ALAR` archive (`alar_packed_shaders`). A stream that does not decode is named in a red line and costs only its own shaders. The layout comes from three public readers, which `aqualead.py` names.
+- **Check:** `dm/tools/tests/test_split_aqualead.py`: two streams worked out by hand, random and damaged streams, and archives of synthetic GLSLC outputs. The reader has not been run on a game's file.
+- **Found on:** El Shaddai: Ascension of the Metatron (`010019201938A000`, no profile yet): [issue #4158](https://github.com/seedds/nxnative/issues/4158). 741 GLSLC outputs in `/shader/switch/shader.aar` and 8 missing shaders; `/shader/dx11/shader.aar` is `ALLZ`.
+
 ### Team Ninja's indexed databin archives
 
 - **Symptom:** the split finds only the shaders in `main`. NINJA GAIDEN Σ draws a black window and reports `[RED] shader … is not in the shader map`. NINJA GAIDEN Σ2 reports `invalid databin member range` for both archive indexes. Razor's Edge stops the archive scan at `no GLSLC output`.

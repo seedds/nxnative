@@ -3211,10 +3211,11 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // before a concurrent present thread can enqueue a new present for *idx. Horizon hands an image back once the compositor has taken the next present
     // in its place, so the GPU has finished that later frame: games pace their CPU-written per-frame data by the acquire's sync alone (Xenoblade DE/3/2).
     uint64_t at = 0, tk = 0, nx = 0;
+    unsigned slots = o->ntex > 2 ? mtl_snap_capacity() : 0;
     pthread_mutex_lock(&acq_mu);
     *idx = window_image(o, window_active(o));
     if (*idx >= 0 && *idx < 4) {
-        at = o->avail[*idx];
+        at = nvn_pace_acquire(&o->snap_avail, slots < (unsigned)o->ntex ? slots : 0, o->avail[*idx]);
         tk = o->ticket[*idx]; o->ticket[*idx] = 0;
         nx = o->next_ticket[*idx]; o->next_ticket[*idx] = 0;
     }
@@ -4384,7 +4385,12 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
       int paced = !dm_detclock_enabled() && !follow && period > 0 && g_hz > 0;
       dm_vi_frame_queued(g_frame, paced ? now : 0, paced ? pc.target : 0, paced ? 1000000000ull / (native_120() ? 120 : (uint64_t)g_hz) : 0);
       if (!presented) dm_vi_frame_ticket(g_frame, 0); }
-    if (idx >= 0 && idx < 4) { pthread_mutex_lock(&acq_mu); o->avail[idx] = period ? slot + period : 0; pthread_mutex_unlock(&acq_mu); }
+    if (idx >= 0 && idx < 4) {
+        pthread_mutex_lock(&acq_mu);
+        o->avail[idx] = period ? slot + period : 0;
+        nvn_pace_record(&o->snap_avail, o->avail[idx]);
+        pthread_mutex_unlock(&acq_mu);
+    }
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
     if (pn > 9) { uint64_t n = pn - 8; double a_ = mtl_presented_time(n), b_ = mtl_presented_time(n - 1);

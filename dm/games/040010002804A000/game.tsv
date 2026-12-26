@@ -1,0 +1,39 @@
+# BRIGANDINE ABYSS, 1.0.2 (Unreal Engine 5.5, Bink, SDK 20.5.28 Ounce, NVN2). Plays on the Mac: see README.md
+
+# ---- Identity ----
+title_id	040010002804A000
+program_id	040010002804A000
+
+# ---- App ----
+name	BRIGANDINE ABYSS
+ipa	BrigandineAbyss.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.2	main=656811a3bc1bba8e75cbf481369d2959	subsdk0=d7be6831dfca5bd6cc59e3a74f61cef6	sdk=3ff960858cee62133f20c996f0b89f37
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie
+modules	main subsdk0 sdk
+romfs_marker	BrigandineAbyss/Content/Paks/BrigandineAbyss-Switch2.ucas
+zip_store	.bk2:.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resource and main never sets a heap. Unreal's engine region reaches alias +62 GB in the first 15 s; the host fits it into the 4.375 GB alias
+# region, and FMallocBinned3 runs on the host allocator.
+sys_resource	0x1400000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+
+# ---- Graphics ----
+# The game sets NVN2's near depth to zero before its first pipelines; the offline pipeline bases use the same convention.
+depth_mode	zero
+
+# ---- Shader split ----
+# the decoded shader code archives: the engine's global shaders and the game's material shaders
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	BRIGANDINE ABYSS shaders

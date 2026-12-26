@@ -759,6 +759,10 @@ static void *ldn_sta_thread(void *raw) {
                 ldn_sanitize_netinfo(&next, 0);
                 void *ev = NULL;
                 pthread_mutex_lock(&ctx->mu);
+                if (ctx->sta_stop) {   // Connect gave up, or the station leaves the room: this Sync is too late to change anything
+                    pthread_mutex_unlock(&ctx->mu);
+                    break;
+                }
                 int first = ctx->state == LDN_STA;
                 for (int i = 0; i < 8; i++) {
                     int was = first ? 0 : !!ctx->info.ldn.nodes[i].is_connected;

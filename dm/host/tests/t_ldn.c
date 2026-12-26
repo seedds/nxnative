@@ -1,7 +1,16 @@
 // nn::ldn over DM_NETWORK=lan (hle_ldn.c): offline cut verification, ldn_mitm wire codec / malformed-input bounds,
 // and full loopback AP + multi-station lifecycle (Scan + ScanFilter, Connect + SyncNetwork, NodeLatestUpdate,
-// SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster).
+// SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster), and a
+// SyncNetwork that the station thread has just read when Disconnect stops it or Connect gives up.
+#include <pthread.h>
+#include <sys/socket.h>
+static ssize_t gate_recv(int fd, void *buf, size_t n, int flags);
+static int gate_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *until);
+#define recv(fd, buf, n, flags) gate_recv(fd, buf, n, flags)
+#define pthread_cond_timedwait(cond, mu, until) gate_timedwait(cond, mu, until)
 #include "../hle_ldn.c"
+#undef recv
+#undef pthread_cond_timedwait
 #include <mach-o/getsect.h>
 #include <net/if.h>
 
@@ -12,9 +21,42 @@ static int g_unexpected;
 static _Atomic int g_ap_signals, g_sta1_signals, g_sta2_signals;
 static uint8_t g_ev_ap[0x40], g_ev_sta1[0x40], g_ev_sta2[0x40];
 
+// The late SyncNetwork: while the gate is armed, the station thread stops with the next Sync just read from its socket, as if another thread had
+// its core, and goes on once a guest thread waits for it to end (ldn_stop_sta_locked, which has let go of the lock by then).
+enum { GATE_OFF, GATE_ARMED, GATE_READ };
+static _Atomic int g_gate;
+
+static ssize_t gate_recv(int fd, void *buf, size_t n, int flags) {
+    ssize_t got = recv(fd, buf, n, flags);
+    int armed = GATE_ARMED;
+    if (got > 4 && ((const uint8_t *)buf)[4] == LDN_PKT_SYNC && atomic_compare_exchange_strong(&g_gate, &armed, GATE_READ)) {
+        for (int i = 0; i < 20000 && atomic_load(&g_gate) == GATE_READ; i++) usleep(1000);
+    }
+    return got;
+}
+
+static int gate_reached(void) {
+    for (int i = 0; i < 20000; i++) {   // far longer than any run needs: only a broken one gets there
+        if (atomic_load(&g_gate) == GATE_READ) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+// Connect's wait for the first Sync. With the gate armed its 2 s are over as soon as the station thread has read the Sync.
+static int gate_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *until) {
+    if (atomic_load(&g_gate) == GATE_OFF) return pthread_cond_timedwait(cond, mu, until);
+    pthread_mutex_unlock(mu);
+    (void)gate_reached();
+    pthread_mutex_lock(mu);
+    return ETIMEDOUT;
+}
+
 void dm_thread_native_wait(int entering) {
     if (entering) atomic_fetch_add(&g_wait_depth, 1);
     else atomic_fetch_sub(&g_wait_depth, 1);
+    int held = GATE_READ;
+    if (entering) atomic_compare_exchange_strong(&g_gate, &held, GATE_OFF);
 }
 dm_net_mode_t dm_net_mode(void) { return g_test_mode; }
 int dm_net_enabled(void) { return g_test_mode != DM_NET_OFF; }
@@ -419,6 +461,47 @@ cleanup_sta1:
     CHECK(atomic_load(&g_wait_depth) == 0, "no native wait left guest core released");
 }
 
+// A Sync that the station thread has read, but not handled, when a guest thread stops it. The stop has decided the outcome: the Sync changes nothing.
+static void check_late_sync(void) {
+    ldn_ctx ap, sta;
+    init_loopback_ctx(&ap, 0, 0x7f000001u);
+    ap.test_default_lcid = 0x01006f8002326000ull;
+    ldn_netcfg cfg = {.intent.lcid = UINT64_MAX, .node_count_max = 4};
+    ldn_seccfg sec = {.security_mode = 1};
+    ldn_usercfg host_user = {.user_name = "Host"}, user = {.user_name = "Late"};
+    ldn_netinfo room = {0}, ni;
+    CHECK(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK &&
+          ldn_get_netinfo(&ap, &room, NULL, 0) == RES_OK, "late Sync: the host has a room");
+    init_loopback_ctx(&sta, ap.bound_port, 0x7f000002u);
+    sta.state_ev = g_ev_sta1;
+    CHECK(ldn_init(&sta) == RES_OK && ldn_open_sta(&sta) == RES_OK, "late Sync: the station is open");
+
+    // Disconnect, with the Sync of new advertise data
+    CHECK(ldn_connect(&sta, &room, &user, 1) == RES_OK && wait_for_nodes(&sta, 2), "late Sync: the station joins the room");
+    atomic_store(&g_gate, GATE_ARMED);
+    CHECK(ldn_set_adv(&ap, "new", 3) == RES_OK && gate_reached(), "late Sync: the station thread has the next Sync");
+    int signals = atomic_load(&g_sta1_signals);
+    CHECK(ldn_disconnect(&sta) == RES_OK && ldn_get_state(&sta) == LDN_STA, "late Sync: Disconnect leaves the room");
+    CHECK(atomic_load(&g_sta1_signals) == signals + 1, "late Sync: Disconnect signals one state change");
+    CHECK(wait_for_nodes(&ap, 1), "late Sync: the host sees the station leave");
+
+    // Connect, giving up after its 2 s with the first Sync
+    signals = atomic_load(&g_sta1_signals);
+    uint32_t peers[8];
+    atomic_store(&g_gate, GATE_ARMED);
+    CHECK(ldn_connect(&sta, &room, &user, 1) == LDN_RES_CONNECT_FAILED && atomic_load(&g_gate) == GATE_OFF,
+          "late Sync: Connect gives up while the station thread has the Sync");
+    CHECK(!sta.sta_running && sta.sta_fd < 0, "late Sync: Connect failed, and no thread or socket is left");
+    CHECK(ldn_get_state(&sta) == LDN_STA, "late Sync: Connect failed, so the state is Station, not StationConnected");
+    CHECK(ldn_get_netinfo(&sta, &ni, NULL, 0) == LDN_RES_INVALID_STATE, "late Sync: Connect failed, so there is no network to describe");
+    CHECK(ldn_ctx_room_peers(&sta, peers, 8) == 0, "late Sync: Connect failed, so broadcasts go to no room");
+    CHECK(atomic_load(&g_sta1_signals) == signals, "late Sync: Connect failed, so no state change is signaled");
+    CHECK(ldn_connect(&sta, &room, &user, 1) == RES_OK && ldn_get_state(&sta) == LDN_STA_CONNECTED, "late Sync: the next Connect joins the room");
+    destroy_ctx(&sta);
+    destroy_ctx(&ap);
+    CHECK(atomic_load(&g_wait_depth) == 0, "late Sync: no native wait left guest core released");
+}
+
 static void check_pktinfo_send(void) {
     unsigned lo0 = if_nametoindex("lo0");
     CHECK(lo0 != 0, "lo0 interface exists for IP_PKTINFO send check");
@@ -522,6 +605,7 @@ int main(void) {
     check_pktinfo_send();
     check_nacp_lcid();
     check_loopback_room();
+    check_late_sync();
     printf("t_ldn: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -416,7 +416,7 @@ class BuildCase(unittest.TestCase):
         return subprocess.CompletedProcess(cmd, 0)
 
     def main(self, *extra):
-        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *extra]
+        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *(() if '--base-jobs' in extra else ('--base-jobs', '1')), *extra]
         with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()):
             return po.main(args)
 
@@ -887,6 +887,89 @@ class Build(BuildCase):
             self.main('--os-min', '27.0')
             self.assertEqual(observed, before, 'the normal packer must reuse the complete merged archive')
             self.assertIn('bases\t5\n', (self.out/'archive.tsv').read_text())
+
+    def test_base_jobs_default_caps_by_cpu_and_memory(self):
+        self.assertEqual(po._base_jobs_default(cpus=8, mem_bytes=8 << 30), 1)
+        self.assertEqual(po._base_jobs_default(cpus=10, mem_bytes=16 << 30), 2)
+        self.assertEqual(po._base_jobs_default(cpus=10, mem_bytes=24 << 30), 3)
+        self.assertEqual(po._base_jobs_default(cpus=14, mem_bytes=48 << 30), 4)
+        self.assertEqual(po._base_jobs_default(cpus=16, mem_bytes=64 << 30), 5)
+        self.assertEqual(po._base_jobs_default(cpus=16, mem_bytes=0), 1)
+
+    def test_groups_of_bases_compile_in_parallel_and_merge_in_order(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, observed = self.batched_runner()
+        merged, barrier = [], po.threading.Barrier(3, timeout=5)
+        def recording(cmd, **kw):
+            if 'metal-tt' in cmd and '-o' in cmd: barrier.wait()
+            if 'metal-pack' in cmd: merged.append([Path(x).parent.name for x in cmd if x.endswith('.mtl4a') and '-o' != x and x != cmd[cmd.index('-o') + 1]])
+            return runner(cmd, **kw)
+        with mock.patch.object(self, 'fake_run', recording), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--base-jobs', '3')
+        self.assertEqual(sorted(names for kind, names in observed if kind == 'compile'), [['vertex0', 'vertex1'], ['vertex2', 'vertex3'], ['vertex4']])
+        self.assertEqual(merged, [['00001', '00002', '00003']])
+        self.assertIn('bases\t5\n', (self.out/'archive.tsv').read_text())
+
+    def test_parallel_base_failure_stops_unstarted_and_reports_real_error(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(8)]
+        runner, observed = self.batched_runner(fail_compile=('vertex0', 'vertex1', 'vertex2', 'vertex3'))
+        barrier = po.threading.Barrier(2, timeout=5)
+        def gated(cmd, **kw):
+            if 'metal-tt' in cmd and '-o' in cmd:
+                js = next(Path(p) for p in cmd if p.endswith('.mtl4-json'))
+                names = [f['name'] for f in json.loads(js.read_text())['function_descriptors']['library_function_descriptors'] if f['library'] == 'lib:v_bp']
+                if names in (['vertex0', 'vertex1'], ['vertex2', 'vertex3']): barrier.wait()
+            return runner(cmd, **kw)
+        out = io.StringIO()
+        with mock.patch.object(po.subprocess, 'run', gated), mock.patch.object(po, 'plan', return_value=(bases, [], {})), \
+                mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+            po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--batch-size', '2', '--os-min', '27.0', '--base-jobs', '2', '--no-compute'])
+        self.assertIn('metal-tt failed', str(e.exception))
+        compiled = {n for kind, names in observed if kind == 'compile' for n in names}
+        self.assertFalse(compiled & {'vertex4', 'vertex5', 'vertex6', 'vertex7'})
+        self.assertNotIn('batch 3/4:', out.getvalue())
+        self.assertNotIn('batch 4/4:', out.getvalue())
+        self.assertFalse(list(self.out.glob('*.mtl4a')))
+
+    def test_parallel_cancelled_earlier_batch_does_not_shadow_real_error(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(4)]
+        barrier = po.threading.Barrier(2, timeout=5)
+        def fake_compile_batch(lib_dir, group, bdir, *a, **kw):
+            barrier.wait()
+            if bdir.name == '00001': raise po.concurrent.futures.CancelledError('00001')
+            raise SystemExit('[RED] pso_offline: real batch 2 failure')
+        with mock.patch.object(po, 'compile_batch', side_effect=fake_compile_batch), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
+            po.compile_batches(self.lib, bases, self.work, self.work / 'p.partial', 'applegpu_g18p', 'ios', '27.0', self.compiler, 2, base_jobs=2)
+        self.assertEqual(str(e.exception), '[RED] pso_offline: real batch 2 failure')
+
+    def test_parallel_base_failures_keep_group_order_in_rest_pairs(self):
+        bases = [
+            ('v0_bp', 'main0', 'f0_b', 'main0'), ('v0_bp', 'main0', 'fbad0_b', 'main0'),
+            ('v1_bp', 'main0', 'f1_b', 'main0'), ('v1_bp', 'main0', 'fbad1_b', 'main0'),
+        ]
+        for lib in ('v0_bp', 'v1_bp', 'f0_b', 'f1_b', 'fbad0_b', 'fbad1_b'):
+            (self.lib / f'{lib}.metallib').write_bytes(metallib([('main0', False)]))
+        original = self.fake_run
+        batch2_done = po.threading.Event()
+        def run(cmd, **kw):
+            cmd = [str(c) for c in cmd]
+            if 'metal-pack' in cmd:
+                pieces = [Path(p) for p in cmd if p.endswith('.mtl4a')]
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b''.join(p.read_bytes() for p in pieces))
+                return subprocess.CompletedProcess(cmd, 0)
+            if 'metal-tt' in cmd and '-o' in cmd:
+                cfg = json.loads(next(Path(p) for p in cmd if p.endswith('.mtl4-json')).read_text())
+                libs = {f['library'].removeprefix('lib:') for f in cfg['function_descriptors']['library_function_descriptors']}
+                if 'v0_bp' in libs: batch2_done.wait(timeout=5)
+                if libs & {'fbad0_b', 'fbad1_b'}:
+                    if 'fbad1_b' in libs and 'f1_b' not in libs: batch2_done.set()
+                    return subprocess.CompletedProcess(cmd, 1)
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'arc')
+                return subprocess.CompletedProcess(cmd, 0)
+            return original(cmd, **kw)
+        with mock.patch.object(self, 'fake_run', run), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--base-jobs', '2', '--no-compute')
+        self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v0\tfbad0\nv1\tfbad1\n')
 
     def test_batch_failure_preserves_completed_work_and_publishes_nothing(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
@@ -2082,7 +2165,7 @@ class SparseOffFallback(unittest.TestCase):
 
     def test_recovers_base_and_compute_cross_batch_and_writes_matching_keys3(self):
         # Batch 1 has (v1,fok) + (v1,fcrash); batch 2 has (v2,fplain) + (v2,fcrash); compute batch has ccrash (1 pipeline).
-        rc, calls, log = self._run_build(('--batch-size', '2', '--jobs', '1'))
+        rc, calls, log = self._run_build(('--batch-size', '2', '--jobs', '1', '--base-jobs', '1'))
         self.assertEqual(rc, 0)
         self.assertNotIn('[RED]', log)
         self.assertFalse((self.out / 'rest_pairs.tsv').exists())
@@ -2129,6 +2212,62 @@ class SparseOffFallback(unittest.TestCase):
         self.assertTrue(all('fcrash_b' in f for _, f in compiled_pairs), compiled_pairs)
         self.assertFalse((b1 / 'failed.applegpu_g17g.tsv').exists())
         self.assertEqual(po.read_sparse_fallback(b1, 'applegpu_g17g'), {('b', ('v1_bp', 'main0', 'fcrash_b', 'main0'))})
+
+    def test_parallel_sparse_fallback_does_not_pollute_ever_clean_functions(self):
+        # Batch 1 proves vshared_bp clean with fplain while Batch 2 (started concurrently, before seeing vshared_bp in ever_clean) recovers (vshared_bp, fcrash) with dm_sparse_off=False.
+        # Batch 3 runs on worker 1 after Batch 1 finishes, releasing Batch 2's retry so Batch 4 (worker 2) starts strictly after both Batch 1 and Batch 2 update shared state:
+        # vshared_bp must not stay in sparse_bad_fns ((vshared_bp, fok) uses dm_sparse_off=True), while fcrash_b must propagate ((v2_bp, fcrash) skips crashing and uses False).
+        (self.lib / 'vshared_bp.metallib').write_bytes(metallib([('main0', ('dm_sparse_off',))]))
+        (self.lib / 'vshared_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0', 'pull': {'slot': 16}}))
+        self.pairs.write_text('vshared\tfplain\nvshared\tfcrash\nv1\tfplain\nvshared\tfok\nv2\tfcrash\n')
+        barrier = po.threading.Barrier(2, timeout=5)
+        batch3_started, batch4_started = po.threading.Event(), po.threading.Event()
+        calls = []
+        def fake_run(cmd, **kw):
+            cmd_s = [str(c) for c in cmd]
+            if 'metal-tt' in cmd_s and '-version' in cmd_s:
+                return subprocess.CompletedProcess(cmd_s, 0, stdout='AIR-TT 32023.922\n')
+            if 'metal-pack' in cmd_s:
+                dst = Path(cmd_s[cmd_s.index('-o') + 1])
+                dst.write_bytes(b'PACK' + b''.join(Path(p).read_bytes() for p in cmd_s if p.endswith('.mtl4a')))
+                return subprocess.CompletedProcess(cmd_s, 0)
+            if 'metal-tt' in cmd_s:
+                oi = cmd_s.index('-o')
+                cfg = json.loads(Path(cmd_s[oi - 1]).read_text())
+                sfns = {s['label']: s for s in cfg.get('function_descriptors', {}).get('specialized_function_descriptors', ())}
+                def sp_val(ref):
+                    sd = sfns.get(ref.removeprefix('fnd:'))
+                    if not sd: return None
+                    for cv in sd.get('constant_values', ()):
+                        if (cv.get('id') or {}).get('data') == po.abi.SPARSE_OFF_FC:
+                            return (cv.get('value') or {}).get('data')
+                    return None
+                rpipes = [(p['vertex_function_descriptor'], p['fragment_function_descriptor'], sp_val(p['vertex_function_descriptor']), sp_val(p['fragment_function_descriptor']))
+                          for p in cfg.get('pipeline_descriptors', {}).get('render_pipeline_descriptors', ())]
+                if any('vshared_bp' in v and ('fplain_b' in f or ('fcrash_b' in f and fv is True)) for v, f, _, fv in rpipes):
+                    barrier.wait()
+                if any('v1_bp' in v and 'fplain_b' in f for v, f, _, _ in rpipes):
+                    batch3_started.set()
+                    batch4_started.wait(timeout=5)
+                if any('vshared_bp' in v and 'fcrash_b' in f and fv is False for v, f, _, fv in rpipes):
+                    batch3_started.wait(timeout=5)
+                if any('vshared_bp' in v and 'fok_b' in f for v, f, _, _ in rpipes):
+                    batch4_started.set()
+                calls.append(rpipes)
+                if any('fcrash_b' in f and fv is True for _, f, _, fv in rpipes):
+                    return subprocess.CompletedProcess(cmd_s, 1)
+                Path(cmd_s[oi + 1]).write_bytes(b'ARC')
+                return subprocess.CompletedProcess(cmd_s, 0)
+            raise AssertionError(f'unexpected subprocess: {cmd_s}')
+        argv = ['--msl', str(self.lib), '--pairs', str(self.pairs), '--out', str(self.out), '--work', str(self.work),
+                '--platform', 'macos', '--gpu', 'g17g', '--os-min', '27.0', '--batch-size', '1', '--base-jobs', '2', '--no-compute']
+        with mock.patch.object(po.subprocess, 'run', fake_run), contextlib.redirect_stdout(io.StringIO()):
+            rc = po.main(argv)
+        self.assertEqual(rc, 0)
+        fok_vals = [(vv, fv) for rpipes in calls for v, f, vv, fv in rpipes if 'vshared_bp' in v and 'fok_b' in f]
+        self.assertEqual(fok_vals, [(True, True)])
+        v2_fcrash_vals = [fv for rpipes in calls for v, f, _, fv in rpipes if 'v2_bp' in v and 'fcrash_b' in f]
+        self.assertEqual(v2_fcrash_vals, [False])
 
 
 class IpaFallback(unittest.TestCase):

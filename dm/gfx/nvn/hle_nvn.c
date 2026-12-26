@@ -3796,7 +3796,7 @@ static const char *fps40_refused(void) {
     if (dm_low_power_now()) return "Low Power Mode limits the screen to 60 Hz";
     int hz = front_screen_capable_fps();
     if (hz <= 0) hz = mtl_display_hz();
-    if (hz < 120 || hz % 120) return "the screen does not run at a multiple of 120 Hz";
+    if (hz < 80 || hz % 40) return "the screen does not run at a multiple of 40 Hz";
     return NULL;
 }
 static int fps_step_cap(void) {

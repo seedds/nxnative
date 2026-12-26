@@ -350,7 +350,7 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
 // Synthesis entry point called by snap_take right after copying slot k.
 static void fg_snap_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
     g_snap[k].gen_ok = 0;
-    int gen_period = period > 0.025;
+    int gen_period = period >= 0.024;
     int timed = gen_period && g_fg_heap != nil;
     if (!fgw_pyramid(cb, k, timed)) { g_fg_warm = 0; return; }
     if (gen_period) fgw_encode(cb, k, pk, timed); else g_fg_warm = 0;

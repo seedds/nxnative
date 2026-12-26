@@ -820,6 +820,38 @@ class SurveyShaderNotes(unittest.TestCase):
         self.assertIn('main names no Unity version (read so far: 5.5, ', self.unity())
 
 
+class SurveyUnknownFiles(unittest.TestCase):
+    """survey.md shows the files no known header matches, so that a report on a container without a reader names it (GitHub issues #664, #2185 and #1088)."""
+    HEAD = 'Files with any other header, '
+
+    def survey(self, files):   # {path: (first bytes, size)} in the RomFS → the lines of the table
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve() / 'game'; version(d / 'base', tid=0x0400000000000000)
+            shutil.rmtree(d / 'base/romfs/dir')
+            for path, (head, size) in files.items():
+                p = d / 'base/romfs' / path; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(head)
+                os.truncate(p, size)   # sparse
+            text = survey_text(d, *nsp.scan_dump(d))
+        if self.HEAD not in text: return []
+        return text.split(self.HEAD, 1)[1].split('\n\n')[1].splitlines()
+
+    def test_grouped_by_header_and_extension_largest_first(self):
+        fpd = b'FPD\0\1\0\0\0|`\x7f\xff' + bytes(3) + b'A' + b'not shown'
+        table = self.survey({**{f'obb/{i}.bin': (fpd, (i + 1) << 20) for i in range(3)}, 'obb/x.dat': (fpd, 5 << 20), 'movie/a.cak': (b'CAK', 3)})
+        self.assertEqual(table, ['| files | size | largest file | first 16 bytes | as text |', '|---|---|---|---|---|',
+                                 '| 3 | 6.0 MB | `/obb/2.bin` | `46504400 01000000 7c607fff 00000041` | `FPD............A` |',
+                                 '| 1 | 5.0 MB | `/obb/x.dat` | `46504400 01000000 7c607fff 00000041` | `FPD............A` |',
+                                 '| 1 | 0.0 KB | `/movie/a.cak` | `43414b` | `CAK` |'])
+
+    def test_known_files_are_not_listed(self):
+        self.assertEqual(self.survey({'a.bin': (b'CPK \xff', 64), 'b.arc': (b'SARC', 64), 'c.nrr': (b'NRR0', 64), 'd.vert': (b'#version 330', 64), 'empty': (b'', 0)}), [])
+
+    def test_a_long_list_ends_in_one_row(self):
+        table = self.survey({f'{i:02}.bin': (bytes([i + 1]) * 32, (40 - i) << 10) for i in range(18)})
+        self.assertEqual(len(table), 2 + 15 + 1); self.assertIn('`/14.bin`', table[-2])
+        self.assertEqual(table[-1], '| 3 | 72.0 KB | in 3 smaller groups | | |')
+
+
 S1, S2 = 0x0100F00000010000, 0x0400F00000010001   # a Switch 2 Edition: program 0 (Switch 1) and program 1 (Switch 2)
 
 

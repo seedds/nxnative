@@ -952,6 +952,25 @@ def package_size(fam, k):   # (name, bytes) of a package for the survey report: 
 MANIFEST_HEAD = '# path\tbytes\tfirst 32 bytes (hex)\n'   # nx_extract --manifest's header
 
 
+def unknown_headers(files, most):
+    """A Markdown table of the (path, size, first bytes) files whose header is not one the survey counts (profile_guess.py MAGICS) and whose name is not one it goes by: grouped by first four
+    bytes and extension, the largest groups first, those after the first most in one last row; [] without any. The name and the first 16 bytes are the format tag a new shader reader starts
+    from; no more of a file is shown"""
+    groups, magics, names = {}, tuple(m for m, _ in pg.MAGICS), (*pg.GL_FILES, '.nro', '.nrr')
+    for path, size, head in files:
+        ext = os.path.splitext(path)[1].lower()
+        if not head or ext in names or head.startswith(magics): continue
+        n, total, big = groups.get((head[:4], ext), (0, 0, (-1, '', b'')))
+        groups[head[:4], ext] = n + 1, total + size, max(big, (size, path, head[:16]))
+    rows = sorted(groups.values(), key=lambda g: (-g[1], g[2][1])); rest = rows[most:]
+    L = ['| files | size | largest file | first 16 bytes | as text |', '|---|---|---|---|---|'] if rows else []
+    for n, total, (_, path, head) in rows[:most]:
+        text = ''.join(chr(c) if 0x20 <= c < 0x7F and c not in b'|`' else '.' for c in head)
+        L.append(f'| {n:,} | {amount(total, "B")} | `{path.encode(errors="replace").decode()}` | `{head.hex(" ", -4)}` | `{text}` |')   # a name that is not UTF-8 cannot be printed as it is
+    if rest: L.append(f'| {sum(g[0] for g in rest):,} | {amount(sum(g[1] for g in rest), "B")} | in {len(rest):,} smaller groups | | |')
+    return L
+
+
 def survey_extracted(src, out):
     """An existing build's version folder (extract/v*/) as survey_nup leaves a NUP package's, reading ExeFS and RomFS.img in place. Returns the files listed"""
     out.mkdir(parents=True)
@@ -1103,6 +1122,8 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
     R += ['', f'## RomFS: {rom["n"]} files, {rom["bytes"] / 2**30:.2f} GB', '', '| top level | files | GB |', '|---|---|---|']
     R += [f'| {t} | {n} | {rom["topb"][t] / 2**30:.2f} |' for t, n in rom['tops'].most_common(20)]
     R += ['', '| header magic | files | GB |', '|---|---|---|'] + [f'| {m} | {n} | {rom["magb"][m] / 2**30:.2f} |' for m, n in rom['mags'].most_common()]
+    if unknown := unknown_headers(pg.romfs_files(ex / 'romfs_manifest.tsv'), 15):
+        R += ['', 'Files with any other header, by first four bytes and extension, the largest groups first (shader_split.py reads some of these formats too, Unreal paks by their footer for one):', ''] + unknown
     R += ['', 'extensions: ' + ', '.join(f'`{e}` {n}' for e, n in rom['exts'].most_common(20))]
 
     # Rewrite-site census and SDK surface
@@ -3584,7 +3605,9 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         raise BuildError(f'{bad.group(0).removeprefix("[RED] ")}; some game files could not be read (each file in {logs / "shader_split.log"})')
     if bad: say(f'{bad.group(0)}; the IPA goes without them (each file in {logs / "shader_split.log"})')
     if m and m.group(1) == '0':   # dmsh_build.py would make no library, and the iOS shader step stop with no word of why
-        raise BuildError('the shader split found no shaders in main or the RomFS: the game keeps them in a form shader_split.py does not read; locate them (docs/agents) and add a reader')
+        unknown = unknown_headers((f for r in (*roms, *sib_roms, *dlc_roms) for f in pg.romfs_files(r)), 5)   # here too: a registered profile has no survey, and a report often holds only this error
+        raise BuildError('\n'.join(['the shader split found no shaders in main or the RomFS: the game keeps them in a form shader_split.py does not read; locate them (docs/agents) and add a reader']
+                                   + (['The largest files of no common format, by first four bytes and extension:'] + unknown if unknown else [])))
     # pso_pairs.tsv (supplemental BAHS variations and legacy Unity pass-input covers): checked like the others where the profile has one; else kept beside the
     # package, where dmsh_build.py reads it too, so padding and the pipeline prebuild use the same pairs
     if not write_tables and derive_dlc and optional_shader_change(g, tmp / 'tables'):

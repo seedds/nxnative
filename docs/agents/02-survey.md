@@ -10,7 +10,7 @@ Do this before touching the host. Every item answers "what will break, and how m
 - program ID;
 - SDK version and components, the Unity version;
 - engine / API markers (NVN, Vulkan, EGL, IL2CPP, sead / agl, Wwise, CRIWARE, …);
-- RomFS folders, header magics and extensions;
+- RomFS folders, header magics and extensions, and the largest files whose header it does not know (size, name, first 16 bytes): a container with no reader yet is likely one of them. The build error `the shader split found no shaders in main or the RomFS` lists the first five;
 - the `insn_census.py` counts per module;
 - `nso_syms.py` imports vs. host hooks;
 - a short list of what that means for a port;

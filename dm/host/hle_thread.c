@@ -791,6 +791,12 @@ void dm_thread_register_host(int prio) {
     pthread_setspecific(g_keythr, t);
     guest_thread_init(); guest_thread_set_handle(t->handle);
 }
+// Its last step: closes the handle and exits as the game's threads do, so the slot and the record go back. Does not return
+void dm_thread_exit_host(void) {
+    thr_t *t = cur();
+    g_lock(); unsigned i = t->handle - 0x1000; g_h[i].type = O_FREE; g_h[i].obj = NULL; thr_epoch_bump(); t->closed = 1; g_unlock();
+    thread_exit(t);
+}
 
 static uint64_t g_main_yield_n, g_main_yield_ns;   // Written only by the guest main thread; the diagnostic line reads it on the same thread
 void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = g_main_yield_n; *ns = g_main_yield_ns; }

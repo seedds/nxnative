@@ -13,13 +13,34 @@ int g_is_arm32;
 uint8_t *g_guest32_base;
 arm32_mod_desc_t *g_arm32_mod_dir[65536];
 
-static _Atomic uint32_t g_tls32_next = ARM32_TLS_START;
 static _Atomic uint32_t g_aux32_next = ARM32_AUX_START;
+static pthread_key_t g_tls32_key;                                             // the thread's region page (tls32_take)
+static pthread_mutex_t g_tls32_mu = PTHREAD_MUTEX_INITIALIZER;
+enum { TLS32_PAGES = ARM32_TLS_SIZE / 0x1000u };
+static uint16_t g_tls32_free[TLS32_PAGES]; static uint32_t g_tls32_nfree, g_tls32_used;   // the pages given back, and how many were ever handed out
 static __thread arm32_ctx_t g_arm32_ctx;
 static __thread int g_arm32_ctx_init;
 
 uint64_t svc_dispatch(int num, uint64_t *regs);
 uint64_t guest_ticks(void);
+
+// A thread's ThreadLocalRegion page goes back to the pool when the thread ends, however it ends (ExitThread, a return, cancellation): pthread runs the key's destructor once the thread
+// is past its last guest code and its last SVC, as thread.c's own_free frees a 64-bit thread's region. No other thread reads it: a wait on the thread goes by its handle.
+static void tls32_give(void *page) {
+    pthread_mutex_lock(&g_tls32_mu);
+    g_tls32_free[g_tls32_nfree++] = (uint16_t)(((uint32_t)(uintptr_t)page - ARM32_TLS_START) / 0x1000u);
+    pthread_mutex_unlock(&g_tls32_mu);
+}
+static uint32_t tls32_take(void) {
+    uint32_t tlr32 = (uint32_t)(uintptr_t)pthread_getspecific(g_tls32_key);
+    if (tlr32) return tlr32;   // set up again on the same thread: keep its page
+    pthread_mutex_lock(&g_tls32_mu);
+    if (!g_tls32_nfree && g_tls32_used == TLS32_PAGES) die("arm32: TLS pool exhausted (%d threads alive)", TLS32_PAGES);
+    tlr32 = ARM32_TLS_START + (g_tls32_nfree ? g_tls32_free[--g_tls32_nfree] : g_tls32_used++) * 0x1000u;
+    pthread_mutex_unlock(&g_tls32_mu);
+    pthread_setspecific(g_tls32_key, (void *)(uintptr_t)tlr32);
+    return tlr32;
+}
 
 void arm32_runtime_init(void) {
     if (g_guest32_base) return;
@@ -28,6 +49,7 @@ void arm32_runtime_init(void) {
     if (g_guest32_base == MAP_FAILED) die("arm32: cannot reserve 4 GiB guest address space (errno %d)", errno);
     if (mprotect(g_guest32_base + ARM32_TLS_START, ARM32_TLS_SIZE, PROT_READ | PROT_WRITE))
         die("arm32: mprotect TLS pool failed (errno %d)", errno);
+    if (pthread_key_create(&g_tls32_key, tls32_give)) die("arm32: cannot create the key for TLS pages");
     if (mprotect(g_guest32_base + ARM32_AUX_START, ARM32_AUX_SIZE, PROT_READ | PROT_WRITE))
         die("arm32: mprotect aux pool failed (errno %d)", errno);
     // Commit 4 MiB for the main thread's guest stack at the start of ARM32_STACK_START
@@ -77,8 +99,7 @@ arm32_ctx_t *arm32_thread_ctx(void) { return &g_arm32_ctx; }
 void arm32_thread_init(uint32_t stack_top32) {
     arm32_ctx_t *c = &g_arm32_ctx;
     memset(c, 0, sizeof *c);
-    uint32_t tlr32 = atomic_fetch_add(&g_tls32_next, 0x1000u);
-    if (tlr32 + 0x1000u > ARM32_TLS_START + ARM32_TLS_SIZE) die("arm32: TLS pool exhausted");
+    uint32_t tlr32 = tls32_take();
     uint8_t *tlr = g_guest32_base + tlr32;
     memset(tlr, 0, 0x1000u);
     // Horizon 32-bit TLR: current thread object pointer at +0x1FC (verified in RF4S sdk.bin)

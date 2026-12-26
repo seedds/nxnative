@@ -6,7 +6,7 @@ The screen before the game starts shows the settings the game supports. A settin
 - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Mute sound](#mute-sound), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Buttons by letter](#buttons-by-letter), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
-- [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus), [Keep the game window on top](#keep-the-game-window-on-top)
+- [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Aspect ratio](#aspect-ratio), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus), [Keep the game window on top](#keep-the-game-window-on-top)
 - [In-game menu](#in-game-menu)
 - [TV](#tv)
 - [Settings in a file](#settings-in-a-file)
@@ -306,6 +306,19 @@ Turn off **Show this window at launch** (the checkbox on the main page's last li
 ### Display mode
 
 **Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.
+
+### Aspect ratio
+
+On Mac, games with verified ultrawide support show **Aspect ratio** below **Display mode**. You can use either choice in a window or fullscreen.
+
+- **Original (16:9)** keeps the game's usual framing. This is the default.
+- **Match Display** uses the proportions of the display where the game starts. On a wider display the camera shows more to the left and right. On a 16:9 or narrower display the framing stays the same.
+
+The game keeps this framing until you quit. A window with different proportions can still have bars. This setting leaves the game's render resolution and [upscaling](#upscaling) unchanged.
+
+In [Echoes of Wisdom 1.1.0](../dm/games/01008CF01BAAC000/README.md#ultrawide-on-mac), the HUD stays centered. Some backgrounds are cropped vertically to fill the screen. Select **Original (16:9)** if a scene loses detail or shows unfinished edges.
+
+In `env.txt`, `DM_ULTRAWIDE` takes `off`, `auto` or a manual shape such as `3840x1600`. A manual shape sets the proportions only.
 
 ### Pause when the game window loses focus
 

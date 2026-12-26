@@ -306,6 +306,23 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(conforms({'schema': 1, 'game': BOTW, 'settings': [row]}, schema, schema), [])
         self.assertNotEqual(conforms({'schema': 1, 'game': BOTW, 'settings': [{**row, 'kind': 'slider'}]}, schema, schema), [])
 
+    def test_ultrawide_requires_mac_and_camera_stubs(self):
+        for gid, platform, capability in [('01008CF01BAAC000', 'mac', False), (BOTW, 'ios', True), (BOTW, 'mac', True), ('01008CF01BAAC000', 'mac', True)]:
+            with self.subTest(gid=gid, platform=platform, stubs=capability), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                if capability: (Path(tmp) / 'main.fixups.tsv').write_text('# ULTRAWIDE\t0x780\n')
+                listed = settings.build(gid, tmp, Path(tmp) / 'control.nacp')
+                rows = {s['env']: s for s in listed['settings']}
+                if platform != 'mac' or not capability:
+                    self.assertNotIn('DM_ULTRAWIDE', rows)
+                    continue
+                row = rows['DM_ULTRAWIDE']
+                self.assertEqual((row['section'], row['level'], row['kind'], row['default']), ('Game', 'basic', 'choice', 'off'))
+                self.assertEqual(row['options'], [['off', 'Original (16:9)'], ['auto', 'Match Display']])
+                basic = [k for k, v in rows.items() if v.get('level') == 'basic' and v['section'] == 'Game']
+                self.assertEqual(basic.index('DM_ULTRAWIDE'), basic.index('DM_FULLSCREEN') + 1)
+                self.assertEqual(rows['DM_PRESENT_UPSCALE'], build(gid, 'nvn', 'mac')['DM_PRESENT_UPSCALE'])
+
     def test_render_base_goes_into_the_render_scale_row(self):
         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
         for gid, base in [(BOTW, {'docked': [1600, 900], 'handheld': [1280, 720]}), (WONDER, None)]:   # Breath of the Wild's note; Wonder's profile has none

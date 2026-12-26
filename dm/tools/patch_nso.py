@@ -245,6 +245,9 @@ if SHARED_STUB_RULES:
     SHARED_STUB_MATCHES = locate_stubs(_match_image(), TEXT_END, SHARED_STUB_RULES, red=False)
 # Keep the timing data on the writable page just after the key page. When that
 # is also the start of the appended patch area, move the executable area up.
+# A camera stub can share the writable page with a timing patch but never opts into frame pacing.
+HAS_ULTRAWIDE = NAME == 'main' and 'ULTRAWIDE' in PATCHES['CAPABILITIES'].get(BUILD_ID, ())
+if HAS_ULTRAWIDE: assert BUILD_ID in PATCHES['STUBS'], 'ULTRAWIDE requires camera and layout stubs'
 HAS_FRAME_STEP = NAME == 'main' and bool(BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH)
 LIQUID_SITES = fps_target.liquid_render_limit(IMG, TEXT_END) if NAME == 'main' and not HAS_FRAME_STEP else ()
 LEVEL5_STARTUP = (fps_target.level5_startup_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
@@ -265,7 +268,7 @@ if FPS_CUTS and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
 HAS_STUB_SCRATCH = any(r.get('scratch') for r, *_ in STUB_MATCHES + SHARED_STUB_MATCHES)
 if HAS_STUB_SCRATCH and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
     sys.exit(f'[RED] {NAME}: stub scratch page is out of range')
-if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS or HAS_STUB_SCRATCH:
+if HAS_FRAME_STEP or HAS_ULTRAWIDE or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS or HAS_STUB_SCRATCH:
     if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
     elif PATCH_OFF == TIMING_PAGE: PATCH_OFF += 0x10000
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
@@ -1912,12 +1915,14 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 
 # ---- Stubs (the modules whose patch file has STUBS of their build) ----
 # A fix of the game's own code that needs more instructions than its sites hold: STUBS[build ID](ctx) in its patches.py assembles them into the patch area and branches there from
-# its sites, with here / emit / site / put / address as above. A game stub may use an installed frame step's ctx.state and declare controls for it. With no installed frame step
-# ctx.state is zero. ctx.unity_qs and ctx.unity_target carry the discovered Unity quality settings and targetFrameRate field, or None.
+# its sites, with here / emit / site / put / address as above. A game stub may use an installed frame step's ctx.state and declare controls for it.
+# ULTRAWIDE also reserves ctx.state, with camera and layout fields at +0x48..+0x54 (ultrawide.py). The stub sets ctx.ultrawide_width to its 16:9 layout width.
+# Otherwise ctx.state is zero. ctx.unity_qs and ctx.unity_target carry the discovered Unity quality settings and targetFrameRate field, or None.
 # Profile stubs also get ctx.ue_cvars, mapping each recognized Unreal console variable to its registered object in main.
 # A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
 STUBS = PATCHES['STUBS']
+ULTRAWIDE_WIDTH = 0
 STUB_SCRATCH_CUR = TIMING_PAGE + 0x100
 def alloc_stub_scratch(size):
     global STUB_SCRATCH_CUR
@@ -1932,8 +1937,12 @@ if BUILD_ID in STUBS:
                                put=lambda off, words, why: stub_put(off, words, why, 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                                base=0, others={}, found=None, scratch=0, fps_mode=TIMING_PAGE if FPS_CUTS else 0, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
-                               state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
+                               state=TIMING_PAGE if HAS_ULTRAWIDE else FS_STATE_OFF, ultrawide_width=0, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
     STUBS[BUILD_ID](st)
+    if HAS_ULTRAWIDE:
+        assert isinstance(st.ultrawide_width, int) and 0 < st.ultrawide_width <= 0xffff and stats.get('stub'), 'ULTRAWIDE requires a layout width and patch sites'
+        ULTRAWIDE_WIDTH = st.ultrawide_width
+    else: assert not st.ultrawide_width, 'declare ULTRAWIDE to reserve camera state'
     assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
     RENDER_SCALE = st.render_scale
     if st.fps_ready: NATIVE_FPS_BLOCKED = False
@@ -2549,7 +2558,10 @@ with open(P('fixups.tsv'), 'w') as f:
     if NAME == 'main':
         for capability in sorted(set(PATCHES['CAPABILITIES'].get(BUILD_ID, ())) | FS_CAPABILITIES):
             assert re.fullmatch(r'[A-Z][A-Z0-9_]*', capability), f'invalid capability {capability}'
-            f.write(f'# {capability}\t1\n')
+            if capability == 'ULTRAWIDE':
+                assert ULTRAWIDE_WIDTH
+                f.write(f'# ULTRAWIDE\t{ULTRAWIDE_WIDTH:#x}\n')
+            else: f.write(f'# {capability}\t1\n')
     for off, ob, nb, why in ALIAS_APPLIED:
         nbb = bytes.fromhex(nb)
         assert IMG[off:off + len(nbb)] == nbb, f'ALIAS_CUT at {off:#x} was modified by a later rewriter pass: {bytes(IMG[off:off + len(nbb)]).hex()}'

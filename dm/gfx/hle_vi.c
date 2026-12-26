@@ -30,11 +30,18 @@ HLE_FORCE("_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE", "create layer; t
 // itself and draws into the surface at that size)
 // The present shows the picture in the layer's shape (nvn_mtl.m present_shape)
 void mtl_present_layer(uint32_t w, uint32_t h);
+// The camera and presenter must keep the same aspect even if the game subsequently sizes a layer.
+// Set once before the guest starts. The game and EGL still see the actual layer dimensions.
+static int g_present_aspect;
+void dm_vi_present_aspect(uint32_t w, uint32_t h) {
+    g_present_aspect = 1;
+    mtl_present_layer(w, h);
+}
 static _Atomic uint32_t g_layer_wh;   // w | h << 16 of the last sized CreateLayer, 0 = none
 void dm_vi_layer_size(int *w, int *h) { uint32_t v = g_layer_wh; *w = (int)(v & 0xffff); *h = (int)(v >> 16); }
 HLE_FORCE("_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEii", "create layer of a given size; the host returns a static object", Result, h_vi_CreateLayerWH, void **out, void *disp, int w, int h) {
     (void)disp; LOG("vi::CreateLayer %dx%d", w, h); *out = &g_layer;
-    if (w > 0 && h > 0 && w < 0x10000 && h < 0x10000) { g_layer_wh = (uint32_t)w | (uint32_t)h << 16; mtl_present_layer((uint32_t)w, (uint32_t)h); }
+    if (w > 0 && h > 0 && w < 0x10000 && h < 0x10000) { g_layer_wh = (uint32_t)w | (uint32_t)h << 16; if (!g_present_aspect) mtl_present_layer((uint32_t)w, (uint32_t)h); }
     return RES_OK;
 }
 // SDK 22's overload with a LayerCreationSettings, which its constructor LayerCreationSettings(int w, int h) fills as {w, h, 2} (sdk+0x4526a0 in EA SPORTS FC 27; the SDK's own

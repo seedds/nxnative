@@ -65,7 +65,7 @@ int main(void) { @autoreleasepool {
         MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
         pd.colorAttachments[0].texture = t1; pd.colorAttachments[0].loadAction = MTLLoadActionClear; pd.colorAttachments[0].storeAction = MTLStoreActionStore;
         g_enc = enc_r_begin_pass(pd);
-        CHECK("full mode: enc_r_begin_pass does not retain g_ad_pd", g_ad_pd == nil && g_ad_mask == 0);
+        CHECK("full mode: enc_r_begin_pass does not retain g_ad_pd", g_ad_pd == nil && g_rp.ad_mask == 0);
         CHECK("full mode: enc_r_begin_pass skips ad_note", g_ad_wr == wr0 && g_ad_n == 0);
         NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; fs->stage = 1;
         fs->rf.nb = 1; fs->rf.b[0].kind = NVN_RB_IMGP; fs->rf.b[0].rw = 1;
@@ -185,9 +185,9 @@ int main(void) { @autoreleasepool {
     p1.colorAttachments[0].texture = t1; p1.colorAttachments[0].loadAction = MTLLoadActionClear; p1.colorAttachments[0].storeAction = MTLStoreActionStore;
     g_stat_pass++;
     g_enc = enc_r_begin_pass_ex(p1, 0, 1u);
-    CHECK("Pass 1 retains g_ad_pd and exact g_ad_mask while open", g_ad_pd == p1 && g_ad_mask == 1u);
+    CHECK("Pass 1 retains g_ad_pd and exact g_ad_mask while open", g_ad_pd == p1 && g_rp.ad_mask == 1u);
     rp_end();
-    CHECK("rp_end clears g_ad_pd, g_ad_mask, and g_ad_relaxed", g_ad_pd == nil && g_ad_mask == 0 && g_ad_relaxed == 0);
+    CHECK("rp_end clears g_ad_pd, g_ad_mask, and g_ad_relaxed", g_ad_pd == nil && g_rp.ad_mask == 0 && g_rp.ad_relaxed == 0);
     CHECK("Pass 1 left heap dirty with t1", g_ad_n == 1 && !g_ad_all && g_last_end_relaxed == 1);
 
     // Pass 2 (relaxed, unrelated attachment): fragment NVN_RB_TEX with S.tex_base != 0 reading t2 must flush mid-pass.
@@ -199,10 +199,10 @@ int main(void) { @autoreleasepool {
     p_tex->sh[1] = fs_tex;
     g_stat_pass++;
     g_enc = enc_r_begin_pass(d_own);
-    CHECK("Pass 2 begins relaxed without entry flush", g_ad_relaxed == 1 && g_ad_flushed == 0);
+    CHECK("Pass 2 begins relaxed without entry flush", g_rp.ad_relaxed == 1 && g_rp.ad_flushed == 0);
     uint64_t mid0 = g_ad_mid;
     ad_draw(p_tex);
-    CHECK("S.tex_base != 0 fragment texture on dirty heap triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    CHECK("S.tex_base != 0 fragment texture on dirty heap triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_rp.ad_flushed == 1);
     rp_end();
 
     // Pass 3 (relaxed): dirty heap with t1 again, then test pool slot 0 (tex_slot0_id) in fragment shader.
@@ -213,7 +213,7 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     mid0 = g_ad_mid;
     ad_draw(p_tex);
-    CHECK("Pool slot 0 fragment texture on dirty heap triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    CHECK("Pool slot 0 fragment texture on dirty heap triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_rp.ad_flushed == 1);
     rp_end();
 
     // Pass 4 (relaxed): NVN_RB_IMGP read-only in fragment shader triggers mid-pass unnamed flush.
@@ -225,7 +225,7 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     uint64_t midbl0 = g_ad_mid_bl, imgw0 = g_ad_imgw;
     ad_draw(p_imgp_rd);
-    CHECK("Read-only NVN_RB_IMGP in fragment shader triggers unnamed mid-pass flush", g_ad_mid_bl == midbl0 + 1 && g_ad_flushed == 1 && g_ad_imgw == imgw0 && !g_ad_all);
+    CHECK("Read-only NVN_RB_IMGP in fragment shader triggers unnamed mid-pass flush", g_ad_mid_bl == midbl0 + 1 && g_rp.ad_flushed == 1 && g_ad_imgw == imgw0 && !g_ad_all);
     rp_end();
 
     // Pass 5 (relaxed): writable NVN_RB_IMGP marks all dirty and counts image writer.
@@ -291,7 +291,7 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     mid0 = g_ad_mid;
     ad_draw(p_vs_tex);
-    CHECK("Vertex-stage slot texture on dirty heap triggers mid-pass flush (rast_discard=1)", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    CHECK("Vertex-stage slot texture on dirty heap triggers mid-pass flush (rast_discard=1)", g_ad_mid == mid0 + 1 && g_rp.ad_flushed == 1);
     S.rast_discard = 0;
     rp_end();
 
@@ -305,12 +305,12 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     midbl0 = g_ad_mid_bl;
     ad_draw(p_fs_bl);
-    CHECK("Fragment-only bindless read skipped under rast_discard=1", g_ad_mid_bl == midbl0 && g_ad_flushed == 0);
+    CHECK("Fragment-only bindless read skipped under rast_discard=1", g_ad_mid_bl == midbl0 && g_rp.ad_flushed == 0);
     NvProg *p_vs_bl = [NvProg new]; NvShader *vs_bl = [NvShader new]; vs_bl->stage = 0;
     vs_bl->rf.nb = 1; vs_bl->rf.b[0].kind = NVN_RB_TEXU; vs_bl->rf.b[0].reg = 0;
     p_vs_bl->sh[0] = vs_bl;
     ad_draw(p_vs_bl);
-    CHECK("Vertex-stage bindless read triggers unnamed mid-pass flush (rast_discard=1)", g_ad_mid_bl == midbl0 + 1 && g_ad_flushed == 1);
+    CHECK("Vertex-stage bindless read triggers unnamed mid-pass flush (rast_discard=1)", g_ad_mid_bl == midbl0 + 1 && g_rp.ad_flushed == 1);
     S.rast_discard = 0;
     rp_end();
 
@@ -324,7 +324,7 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     mid0 = g_ad_mid;
     ad_draw(p_tes_tex);
-    CHECK("Domain shader (pr->sh[0], stage 4) slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    CHECK("Domain shader (pr->sh[0], stage 4) slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_rp.ad_flushed == 1);
     rp_end();
 
     // Pass 12 (relaxed): unresolved task shader slot texture does not poison g_ad_seen; once resolved, ad_draw flushes.
@@ -337,10 +337,10 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     mid0 = g_ad_mid;
     ad_draw(p_raster);
-    CHECK("Unresolved task slot texture does not poison seen cache", g_ad_mid == mid0 && g_ad_flushed == 0);
+    CHECK("Unresolved task slot texture does not poison seen cache", g_ad_mid == mid0 && g_rp.ad_flushed == 0);
     reg_view(64 + 6, t2_view);
     ad_draw(p_raster);
-    CHECK("Task shader slot texture triggers mid-pass flush via ad_draw once resolved", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    CHECK("Task shader slot texture triggers mid-pass flush via ad_draw once resolved", g_ad_mid == mid0 + 1 && g_rp.ad_flushed == 1);
     g_mtk.on = 0; g_mtk.ts = nil;
     rp_end();
 
@@ -354,7 +354,7 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     mid0 = g_ad_mid;
     ad_draw(p_raster);
-    CHECK("Lean geometry slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    CHECK("Lean geometry slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_rp.ad_flushed == 1);
     g_geo_mesh.on = 0; g_geo_mesh.lean = nil;
     rp_end();
 
@@ -388,7 +388,7 @@ int main(void) { @autoreleasepool {
         S.tex[1][0] = 5;   // pool-relative handle 5 -> host tid 69 (t2_view on heap)
         g_stat_pass++;
         g_enc = enc_r_begin_pass_ex(p_sp, 0, 1u << 2);
-        CHECK("Pass 15 retains sparse g_ad_mask", g_ad_pd == p_sp && g_ad_mask == (1u << 2));
+        CHECK("Pass 15 retains sparse g_ad_mask", g_ad_pd == p_sp && g_rp.ad_mask == (1u << 2));
         mid0 = g_ad_mid;
         ad_draw(p_tex);
         CHECK("Mid-pass flush re-notes sparse slot 2 via g_ad_mask", g_ad_mid == mid0 + 1 && g_ad_n == 1 && !g_ad_all && ad_pass(d2, 1u) == 1);
@@ -420,7 +420,7 @@ int main(void) { @autoreleasepool {
             uint64_t b0 = g_prim_mid, rb0 = g_rpw_bar, wr0 = g_ad_wr;
             ad_draw(k == 1 ? p_f : p_v);
             int bars = (int)(g_prim_mid - b0);
-            CHECK("relaxed entry before the draw", g_ad_relaxed);
+            CHECK("relaxed entry before the draw", g_rp.ad_relaxed);
             CHECK("pre-fragment barrier does not double-count g_ad_wr", g_ad_wr == wr0);
             if (k == 0 || k == 3) {
                 CHECK("vertex read of an earlier target: one barrier", bars == 1 && g_rpw_bar == rb0 + 1);
@@ -455,6 +455,30 @@ int main(void) { @autoreleasepool {
     mtl_sub_commit();
     CHECK("Q0 commit preserves g_rpw without setting g_rpw_all", !g_rpw_all && g_rpw_n > 0);
     rpw_clear();
+
+    // Pass 21: rp_end() / sub_flush_passes() reset the entire open-pass state struct (g_rp),
+    // and sub_quiesce_encoders(0) closes an open copy encoder via enc_close_blit().
+    {
+        mtl_sub_begin();
+        g_stat_pass++;
+        g_enc = enc_r_begin_pass_ex(p1, 0, 1u);
+        g_rp.mode = 1; g_rp.mesh_table = 1; g_rp.geo_nocolor = 1; g_rp.dual_c0 = 1;
+        g_rp.rt_merged = 1; g_rp.rt_sub = 1; g_rp.rt_sub_ever = 1;
+        g_rp.sm_pass = 1; g_rp.sm_lo = 1; g_rp.sm_hi = 3; g_rp.sm_cur = 2; g_rp.sm_applied = 1;
+        g_rp.fsp_pass = 1; g_rp.fsp_n = 2; g_rp.fsp_phys = 1; g_rp.fsp_layer[0] = 3;
+        g_rp.vis = 2; g_rp.has_vis = 1; g_rp.ad_flushed = 1; g_rp.draw_copy_ib = 0x1000;
+        g_rp.vbar = 1; g_rp.order = 3; g_rp.late_res = 1; g_rp.vdraws = 3;
+        sub_flush_passes();
+        uint8_t rp_or = 0;
+        for (size_t i = 0; i < sizeof g_rp; i++) rp_or |= ((const uint8_t *)&g_rp)[i];
+        CHECK("sub_flush_passes closes g_enc and zeros all of g_rp", g_enc == nil && g_ad_pd == nil && rp_or == 0);
+        (void)blit_open();
+        CHECK("blit_open creates g_blit", g_blit != nil);
+        sub_quiesce_encoders(0);
+        CHECK("sub_quiesce_encoders closes g_blit", g_blit == nil);
+        mtl_sub_commit();
+    }
+
     mtl_finish();
     atomic_fetch_sub(&g_image_heap_n, 1);
 

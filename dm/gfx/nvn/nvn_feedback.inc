@@ -30,7 +30,7 @@ static void tf_pass_end(void) {   // before any other encoder of the command buf
         memcpy((uint8_t *)buf.contents + so + (size_t)i * 32, g_tf_save[i].st, 32);
         if (!mtl_gpu_addr(g_tf_save[i].ctl, 32, &buffer, &off, &gpu)) { RED_ONCE(103, "transform feedback control buffer is outside a memory pool"); continue; }
         enc_b_copy_buffer(blit_buf(0,0,g_tf_save[i].ctl,g_tf_save[i].ctl+32), buf, so + (size_t)i * 32, (__bridge id<MTLBuffer>)buffer, off, 32); }
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
 }
 void mtl_tf_stats(uint64_t v[4]) { v[0] = g_tf_ncpu; v[1] = g_tf_ngpu; v[2] = g_tf_npass; v[3] = g_tf_nbar; }
 static void tf_state_to_gpu(void) {   // the CPU's state into g_tf_state, in GPU order: what follows takes it from there
@@ -91,7 +91,7 @@ static uint64_t tf_prepare(NvShader *vs, uint64_t source_count, uint64_t order, 
         if (!g_tf_prepare) { MLOG("[RED] transform feedback prepare: %s",e.localizedDescription.UTF8String); return 0; }
     }
     rp_end(); ubd_land();
-    if (g_blit) { enc_b_end(g_blit);g_blit=nil; }
+    enc_close_blit();
     id<MTLBuffer> buf;size_t off=arena_alloc(sizeof j,&buf);memcpy((uint8_t *)buf.contents+off,&j,sizeof j);
     uint64_t job=buf.gpuAddress+off;
     id<MTL4ComputeCommandEncoder> ce=enc_c_begin();enc_c_pso(ce,g_tf_prepare);enc_c_args(ce,job,0);
@@ -190,7 +190,7 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     if(!g_tf_enc){rp_end();ubd_land();}
     vbuf_prepare(vs?&vs->rf:NULL,dw,NULL);   // a copy or a conversion it makes ends the open capture pass (tf_pass_end where the encoders begin)
     if(!g_tf_enc) {
-        if(g_blit){enc_b_end(g_blit);g_blit=nil;}
+        enc_close_blit();
         MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
         g_tf_enc=enc_r_begin(rd);g_tf_npass++;
     }

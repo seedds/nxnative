@@ -1527,7 +1527,7 @@ static void depth_rebind(NvProg *pr) {
     uint8_t ops[1024]={0}; size_t off=0; p_set_rt targets[2]={{0},R.rt};
     for (int i=0;i<2;i++) { op_hdr h={OP_SET_RT,8+sizeof(p_set_rt)}; memcpy(ops+off,&h,8); memcpy(ops+off+8,&targets[i],sizeof(p_set_rt)); off+=h.size; }
     op_hdr end={OP_END,8}; memcpy(ops+off,&end,8); mtl_exec(ops);
-    CHECK(g_enc && g_rt_merged,"empty unbind/rebind preserves the open depth-feedback pass");
+    CHECK(g_enc && g_rp.rt_merged,"empty unbind/rebind preserves the open depth-feedback pass");
     g_samples_fb_left=1; CHECK(!draw_samples_rt(pr),"continued-pass guard hands exact depth reads to the depth feedback rule"); g_samples_fb_left=0;
 }
 static void depth_binding(int texu, int tid) { if (texu) g_ubo_words[0]=(uint32_t)tid; else S.tex[1][0]=(uint64_t)tid; }

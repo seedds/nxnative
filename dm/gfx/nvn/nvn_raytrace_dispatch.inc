@@ -47,8 +47,7 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
 
     // Raw pointers can read any bound pool. Deferred uniform updates and pending
     // attachment clears must land before the descriptor table is consumed.
-    if (g_nubd) ubd_land();
-    rp_flush(); rp_end();
+    sub_flush_passes();
     image_prepare_shader(shader, NVN_RT_RESOURCE_STAGE);
     uint64_t root = mtl_as_bound_address(8, (unsigned)rt->asSlot);
     nvn_as_binding scene;

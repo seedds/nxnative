@@ -328,6 +328,22 @@ static void selective_cubemap_subresources(void) {
         lc_resolve_prog(pr_ssbo);
         mtl_lc_stats(&t1, &l1);
         CHECK(l1 - l0 == 2 && g_nlc == 0, "SSBO overlapping texture storage lands queued storage-backed clear");
+
+        // Unified sub_haz_span(SUB_HAZ_BUF_READ) enforces LC -> RTMD -> UBD in one call:
+        // landing a storage-backed lazy clear may enqueue a deferred RT mirror in g_rtmd,
+        // which must be drained along with any overlapping deferred UBO update.
+        rt_mirror_drain();
+        uint32_t ub_val[4] = {1, 2, 3, 4};
+        if (ubd_on() && ubd_lazy()) {
+            enc_close_blit();
+            mtl_sub_update(ub_val, (uint64_t)(uintptr_t)mem, sizeof ub_val);
+            CHECK(g_nubd >= 1, "deferred UBO update queued before sub_haz_span");
+        }
+        R.rt = rt1; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1); lc_push();
+        CHECK(g_nlc == 1 && g_nrtmd == 0, "storage-backed lazy clear queued before sub_haz_span");
+        sub_haz_span((uint64_t)(uintptr_t)mem, 64, SUB_HAZ_BUF_READ);
+        CHECK(g_nlc == 0 && g_nrtmd == 0 && g_nubd == 0,
+              "sub_haz_span(SUB_HAZ_BUF_READ) resolves LC, resulting RTMD mirror, and UBD in canonical order");
     }
     CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "overlap and SSBO hazard submission completes cleanly");
     mtl_tex_release(&cube);

@@ -895,7 +895,7 @@ int main(void) { @autoreleasepool {
         void *open_enc = rp_begin_ex_ref(0);
         CHECK("open render pass before g_pass_vbar test", open_enc != NULL);
         uint64_t pass_before = g_stat_pass;
-        g_pass_vbar = 1;
+        g_rp.vbar = 1;
         p_draw_idx di1 = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2020};
         CHECK("pv_mesh_draw handles 16-bit draw with 0xffffffff restart and g_pass_vbar", pv_mesh_draw(npr, NULL, &di1) == 1);
         CHECK("pv_mesh_draw splits render pass after in-pass vertex barrier", g_stat_pass > pass_before);

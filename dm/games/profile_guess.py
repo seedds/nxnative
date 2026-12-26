@@ -24,6 +24,21 @@ MAGICS = [(b'UnityFS\0', 'UnityFS'), (b'UnityWeb', 'UnityWeb'), (b'UnityRaw', 'U
           (b'@UTF', 'CRI UTF'), (b'AKPK', 'Wwise pck'), (b'BKHD', 'Wwise bnk'), (b'FSB5', 'FMOD'), (b'\x89PNG', 'PNG'), (b'RIFF', 'RIFF'), (b'OggS', 'Ogg'), (b'PK\x03\x04', 'zip'), (b'NSO0', 'NSO'),
           (bytes.fromhex('03022307'), 'SPIR-V'), (b'@FSL', 'FSL shader'), (b'ONEPACK\0', 'Trinity pack'), (b'ARC\0', 'MT Framework ARC'), (b'SCNE', 'Bezel Engine archive'), (b'XNB', 'XNB'), (b'pkzl', 'PlatinumGames PKZ'),
           (b'KPKA', 'RE Engine PAK'), (struct.pack('<Q', 0x0A11DA1A), 'RenderDragon material'), (b'IDCL\x0c\0\0\0', 'id Tech IDCL')]
+# More archives and shader files that dm/gfx/tools/shader_split.py takes by a constant at their start, for the survey only: no profile rule asks for one. A format it knows by something else is not here:
+# a footer (Unreal paks, LSPK, RDHS), a file's name or an index beside it (CASC, Diesel, LINKDATA, Diablo III's packages), a tag shared with other files (Unreal Engine 3 packages) or a table's shape
+SPLIT_READS = [(b'NCTT', 'Telltale ttarch2'), (b'ZCTT', 'Telltale ttarch2'), (b'HALLEYPK', 'Halley pack'), (b'\x05SER', 'id Tech RES'), (b'MDB1', 'Media.Vision MVGL'), (b'CRA.', 'Camelot CRA'), (b'VZIP', 'VZIP'),
+               (b'PK\xff\xff', 'Avalanche Octane zip'), (b'arh1', 'Monolith ARH'), (b'arh2', 'Monolith ARH'), (b'HCPS', 'Monolith HCPS'), (b'xbc1', 'Monolith XBC1'), (b'scimitar\0', 'Anvil forge'), (b'PDAT', 'phx PDAT'),
+               (b'RPF6', 'RAGE RPF6'), (b'BIG4', 'EA BIG4'), (b'EASF', 'EA EASF'), (b'NXSHADER', 'EA NXSHADER'), (b'chunkzip', 'EA chunkzip'), (b'\x00\xd1\xce\x01', 'Frostbite toc'), (b'kit!', 'KIT archive'),
+               (b'WEST', 'Snowdrop SDF'), (b'BERG', 'Snowdrop SDF'), (bytes.fromhex('0dcff77f'), 'Falcom PKA'), (b'PKH\0', 'Shift PKH'), (b'IDRK0000', 'KTGL IDRK'), (b'PDRK0000', 'KTGL IDRK'), (b'SPKG', 'KTGL SPKG'),
+               (b'2KPR\x01', 'Glacier RPKG'), (b'YCD\0\x08\0\0\0', 'YCD pack'), (b'IGA\x1a\r\0\0\0', 'Alchemy IGA'), (b'PARC\x02', 'Ryu Ga Gotoku PARC'), (b'BSA\0i\0\0\0', 'Creation Engine BSA'), (b'PPKG\x02\0\0\0', 'KT Engine PPKG'),
+               (b'BPAK' + struct.pack('<3I', 1, 2, 1), 'Jade BPAK'), (bytes.fromhex('5824f3a9'), 'Next Level Games dict'), (bytes.fromhex('50ec12ba'), 'UbiArt IPK'), (b'FPUV', 'Vector Unit APF'), (b'bnd2', 'Criterion Bundle 2'),
+               (b'RAHS', 'GIANTS SHARC'), (b'GDPC\x03\0\0\0', 'Godot PCK 3'), (b'RFRM', 'Retro Studios RFRM'), (b'VFS2', 'VFS2'), (b'VFS3', 'VFS3'), (b'GFLXPACK', 'Game Freak GFPAK'), (b'SRYK', 'Virtuos VBF'),
+               (b'PACx403L', 'Hedgehog Engine PACx'), (b'PACx402L', 'Hedgehog Engine PACx'), (b'PACx405L', 'Hedgehog Engine PACx'), (b'MuxFDMR\x02', 'Sumo MuxFDMR'), (b'KPKl', 'Keen PAK'), (b'bKPK', 'Keen PAK'), (b'#EMZ', 'EMZ'),
+               (b'PAK2\x01\0\x01\0', 'Super Evil Megacorp PAK2'), (b'BDF3', 'FromSoftware dvdbnd'), (b'BHD5', 'FromSoftware dvdbnd'), (b'DCX\0', 'FromSoftware DCX'), (struct.pack('<Q', 0xABCDEF9876543210), 'Smash Ultimate data.arc'),
+               (b'-==--==--==--==-', 'Unreal IoStore TOC'), (b'BMSG', 'Unreal Engine 3 shader cache'), (b'FZLC', 'REDengine 3 shader cache'), (b'CPCK', 'CryEngine CPCK'), (b'CIVBSF\0\0', 'Firaxis CIVBSF'),
+               (b'SHADERS\0', 'DrinkBox shaders'), (b'GPUCODEONLY\0', 'Anvil shader data'), (b'SBIN\x71\0\0\0', 'Anvil shader data'), (b'SHN!', 'Shin\'en SHN'), (b'RYHP', 'PhyreEngine'), (b'MSHD', 'MercurySteam MSHD'),
+               (b'HBH1', 'Level-5 HBH1'), (b'NNDXDHSC', 'Level-5 NNDXDHSC'), (b'NXSD', 'NXSD shader')]
+HEADERS = MAGICS + SPLIT_READS
 PACKED = {'UnityFS', 'UnityWeb', 'Yaz0', 'zstd', 'BWAV', 'CRI CPK', 'CRI USM', 'Wwise pck', 'FMOD', 'PNG', 'Ogg', 'zip', 'Trinity pack', 'MT Framework ARC', 'Bezel Engine archive', 'PlatinumGames PKZ', 'RE Engine PAK'}   # file headers of compressed / media formats (zip_store)
 # Unreal by its name, which every Unreal 4 / 5 main here has; 'UE4' alone is no marker: it is a build path in Octopath Traveler II's main, and four bytes of machine code in Unreal 5 mains and in PRAGMATA's
 # (RE Engine), whose DLSS module also has a 'UE4 generic plugin' string. RE Engine by its via.render.* type names (PRAGMATA's main: 1,925)
@@ -207,7 +222,7 @@ def facts_of(exefs, romfs):
         if len(parts) > 1: R['dirs'][parts[0]] += 1
         else: R['root'].add(parts[0])
         if own: R['biggest'] = max(R['biggest'], (size, path.strip('/')))
-        mag = next((n for m, n in MAGICS if h.startswith(m)), None)
+        mag = next((n for m, n in HEADERS if h.startswith(m)), None)
         if mag: R['mags'][mag] += 1; R['magb'][mag] += size
         if mag in PACKED: R['extc'][ext] += 1
     return F

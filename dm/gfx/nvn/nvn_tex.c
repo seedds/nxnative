@@ -222,6 +222,17 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     }
 }
 
+// The alignment nvnTextureBuilderGetStorageAlignment reports. The 64 KiB alignment of a compressible texture (nvn_tex_layout) was read from
+// Switch 2's NVN2 driver; NVN1 keeps 512 bytes, with the size still rounded to 64 KiB. SULFUR (01007A101AD02000, SDK 22.2.13) sizes the
+// pool of its four 1920x1080 compressible render targets (0x870000 bytes each) at 0x21c4000: with 64 KiB alignment the last one does not
+// fit, its allocator passes offset -1 to nvnTextureBuilderSetStorage, and the first draw to it faults one byte before the pool
+// (docs/reference/nvn-objects.md, Compressible texture alignment on NVN1).
+uint64_t nvn_tex_storage_align(const nvn_texdesc *d, int nvn2) {
+    nvn_texlayout L; nvn_tex_layout(d, &L);
+    if (!nvn2 && !sparse_of(d) && compressible_of(d, fmt_of(d->format))) return 512;
+    return L.align;
+}
+
 uint64_t nvn_tex_data_size(const nvn_texlayout *l) {
     uint64_t n = l->layer_size * l->layers;
     return n < l->size ? n : l->size;

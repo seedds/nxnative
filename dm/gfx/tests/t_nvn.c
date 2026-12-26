@@ -2104,7 +2104,7 @@ int main(void) {
         P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
     }
 
-    // A compressible texture's storage is whole 64 KB pages (GitHub issue #4406). Its packaged data ends with its texels, and a pool that ends there still backs it.
+    // A compressible texture's storage is whole 64 KB pages (GitHub issue #4406); only NVN2 aligns it to 64 KB (SULFUR's render target pool). Its packaged data ends with its texels, and a pool that ends there still backs it.
     {
         enum { texels = 64 * 64 * 4, guard = 0xa5 };
         static uint8_t storage[2 * 65536] __attribute__((aligned(16384))), data[65536];
@@ -2117,7 +2117,10 @@ int main(void) {
         P(nvnTextureBuilderSetSize2D)(&b, 960, 540); P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
         P(nvnTextureBuilderSetFlags)(&b, 0x4 | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
         EXPECT("compressible 960x540 target takes whole 64 KB pages", 0x260000, P(nvnTextureBuilderGetStorageSize)(&b));
-        EXPECT("compressible target is 64 KB aligned", 0x10000, P(nvnTextureBuilderGetStorageAlignment)(&b));
+        dm_test_sdk_ounce = 1;
+        EXPECT("compressible target is 64 KB aligned on NVN2", 0x10000, P(nvnTextureBuilderGetStorageAlignment)(&b));
+        dm_test_sdk_ounce = 0;
+        EXPECT("compressible target keeps 512-byte alignment on NVN1", 512, P(nvnTextureBuilderGetStorageAlignment)(&b));
         P(nvnTextureBuilderSetSize2D)(&b, 64, 64); P(nvnTextureBuilderSetPackagedTextureData)(&b, data);
         P(nvnTextureBuilderSetStorage)(&b, &pool, 0); P(nvnTextureInitialize)(&texture, &b);
         EXPECT("compressible texture reports its padded storage", 65536, P(nvnTextureGetStorageSize)(&texture));

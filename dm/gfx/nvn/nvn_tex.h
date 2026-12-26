@@ -38,3 +38,5 @@ int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_
 // NVNstorageClass for a texture descriptor: 0x100 (NVN_STORAGE_CLASS_BUFFER) for linear/buffer textures and (on NVN2/Ampere, nvn2 != 0) all non-compressible textures;
 // generic block-linear (0x1FE) for NVN1/Maxwell non-compressible block-linear; distinct classes for compressible
 int nvn_tex_storage_class(const nvn_texdesc *d, int nvn2);
+// nvnTextureBuilderGetStorageAlignment: the layout's alignment, but 512 bytes for a compressible texture on NVN1 (nvn2 == 0), whose 64 KiB alignment is NVN2's
+uint64_t nvn_tex_storage_align(const nvn_texdesc *d, int nvn2);

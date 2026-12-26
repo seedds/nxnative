@@ -882,6 +882,14 @@ Games read this count as a position in their own command memory and size their h
 - **Check:** `t_tex_layout` covers the 960×540 `RGBA8` shape, 4/8/16-byte color, `STENCIL8` / `DEPTH16` / `DEPTH32F`, layered `2D_ARRAY` stride preservation, and non-compressible negative controls (`R8`, `RG8`, `RGB565`, `BC7`, `LINEAR`, non-compressible `DEPTH32F`). Disassembling Switch 2's native NVN2 driver (`GetStorageAlignment` / `GetStorageClass` in `040015100B514001`'s `sdk`) confirms both routines share the same `COMPRESSIBLE` (`0x8`), `blockWidth <= 1`, depth/stencil-or-color kind check and switch alignment to `bigPageSize` whenever `kind != genericKind`, with no minimum-size or target cutoff. `t_nvn` checks the packaged copy's end and a compressible texture whose texels end with its pool; `t_partial_upload` ("compressible RGBA8 array with levels") that only the written images are read again.
 - **Found on:** STEINS;GATE ELITE (`0100F160092D2000`, 1.0.3, SDK 5.4.0, provisional profile; [GitHub issue #4406](https://github.com/seedds/nxnative/issues/4406)). Open: whether NVN2 (Ampere) also enables compression kinds for 1- or 2-byte color formats or non-compressible depth formats has not been swept against its hardware kind table.
 
+### Compressible texture alignment on NVN1
+
+- **Symptom:** a crash on the first frame in `tex_init_fill` (`CRASH sig=10`), on an address one byte before a memory pool; the crash report names a 1920×1080 render target at `storage +0` and the next texture at an offset one byte short of a 64 KiB multiple.
+- **Cause:** the big-page change above also made `nvnTextureBuilderGetStorageAlignment` return 64 KiB for compressible textures on NVN1. That alignment was read from Switch 2's NVN2 driver. SULFUR sizes the pool of its four 1920×1080 compressible render targets at `0x21c4000` (4 × `0x871000`: each target's `0x870000` plus 4 KiB); aligned to 64 KiB, the last target does not fit, the game's allocator passes offset −1 to `nvnTextureBuilderSetStorage`, and the host's first read of that texture faults.
+- **Fix:** `nvn_tex_storage_align` in `dm/gfx/nvn/nvn_tex.c` answers `GetStorageAlignment`: 512 bytes for a compressible, non-sparse texture on NVN1 (`dm_sdk_ounce() == 0`), the layout's alignment otherwise. The storage size stays rounded to 64 KiB on both, which STEINS;GATE ELITE checks.
+- **Check:** `t_nvn` asks the alignment of a compressible 960×540 `RGBA8` target on both SDK targets (64 KiB on NVN2, 512 bytes on NVN1); `t_tex_layout` is unchanged. Not checked: the NVN1 driver's own `GetStorageAlignment`; 512 bytes is the alignment before the big-page change, and the one SULFUR's pool fits with.
+- **Found on:** SULFUR (`01007A101AD02000`, update v196608, SDK 22.2.13, provisional profile).
+
 ### Linear textures in CPU-visible pools
 
 - **Symptom:** menus and dialogue boxes draw but contain no text, while images and pictogram digits are fine; the sky is black (CPU-written linear colour ramps).

@@ -772,6 +772,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [What Remains of Edith Finch](010038900DFE0000/README.md) | `010038900DFE0000` | 1.0.0 (Mac opening verified) | 7.3.0 | Unreal Engine 4, Wwise | NVN | [60 fps target](010038900DFE0000/README.md#frame-rate) |
 | [Wingspan](0100E05011350000/README.md) | `0100E05011350000` | 1.7.723 (Mac tested) | 20.5.15 | Unity 6000.0.58f2 IL2CPP, FMOD | NVN | — |
 | [WITCH ON THE HOLY NIGHT](0100751018DBA000/README.md) | `0100751018DBA000` | 1.0.3 (Mac prologue verified) | 14.3.0 | its own (not named) | NVN | — |
+| [Wo Long Fallen Dynasty Complete Edition](04009360204A8000/README.md) | `04009360204A8000` | 1.0.1 (Switch 2, Mac opening verified) | 21.4.2 (Ounce) | Koei Tecmo / Team Ninja's Katana Engine / KTGL, NintendoSDK_movie | NVN2 | — |
 | [Wolfenstein II: The New Colossus](01009040091E0000/README.md) | `01009040091E0000` | 1.2 (Mac opening verified) | 4.4.0 | id Tech 6, Havok, Wwise, Bink 2 | NVN | <!-- frame-rate-note --> [60 fps target](01009040091E0000/README.md#frame-rate) |
 | [WORLD OF FINAL FANTASY MAXIMA](010072000BD32000/README.md) | `010072000BD32000` | 1.0.1 | 4.5.0 | OROCHI, YEBIS, CRIWARE | NVN | — |
 | [World War Z](010099F013898000/README.md) | `010099F013898000` | 1.0.8 | 10.4.1 | Saber's engine, Havok, FMOD | NVN | [60 fps target](010099F013898000/README.md#frame-rate) |

@@ -97,7 +97,7 @@
 #   Prefix the arguments with --json-paths to pass the RomFS, main and DLC path lists as JSON arrays, including paths that contain commas.
 #   Unity type trees need Unity's common string table, which is taken from the first main
 # Pair table: (vertex key, pixel key) of every BNSH variation (every Unity program); dmsh_build uses it to give vertex shaders the outputs their pixel shaders read but they do not write (see dmsh_build.py vs_pad)
-import base64, collections, concurrent.futures as cf, ctypes, functools, glob, hashlib, json, lzma, os, posixpath, re, struct, subprocess, sys, time, zlib
+import base64, collections, concurrent.futures as cf, ctypes, functools, glob, hashlib, io, json, lzma, os, posixpath, re, shutil, struct, subprocess, sys, time, zlib
 from contextlib import ExitStack, suppress
 from multiprocessing.util import Finalize
 from typing import NoReturn
@@ -131,10 +131,62 @@ def key_ctl(ctl):
 def skey(ctl, code):
     return hashlib.sha256(key_ctl(ctl) + code).hexdigest()[:16]
 
+SpoolRef = collections.namedtuple('SpoolRef', 'path off nctl ncode digest is_nvn2 pix_reads')
+SPOOL_DIR: str | None = None
+_SPOOL_FH = None
+_SPOOL_PATH: str | None = None
+_PIXEL_READS = None
+
+def _spool_close():
+    global _SPOOL_FH, _SPOOL_PATH
+    if _SPOOL_FH is not None:
+        _SPOOL_FH.close()
+        _SPOOL_FH = None
+        _SPOOL_PATH = None
+
+def _spool_digest(ctl, code):
+    return hashlib.sha256(struct.pack('<II', len(ctl), len(code)) + ctl + code).digest()
+
+def _spool_put(where, st, ctl, code):
+    global _SPOOL_FH, _SPOOL_PATH, _PIXEL_READS
+    if SPOOL_DIR is None: return where, st, ctl, code
+    if _SPOOL_FH is None:
+        spool_path = os.path.join(SPOOL_DIR, f'w{os.getpid()}_{time.monotonic_ns()}.bin')
+        _SPOOL_PATH = spool_path
+        _SPOOL_FH = io.open(spool_path, 'wb')
+    off = _SPOOL_FH.tell()
+    _SPOOL_FH.write(ctl)
+    _SPOOL_FH.write(code)
+    is_nvn2 = bool(nvn2_ctl(ctl))
+    pix_reads = None
+    if st == 'ps':
+        if _PIXEL_READS is None:
+            from dmsh_meshstage import pixel_reads as _PIXEL_READS
+        pix_reads = frozenset(_PIXEL_READS(code if is_nvn2 else code[0x30:]))
+    return where, st, SpoolRef(_SPOOL_PATH, off, len(ctl), len(code), _spool_digest(ctl, code), is_nvn2, pix_reads), None
+
+def _load_payload(ctl_or_ref, code, cache=None):
+    if not isinstance(ctl_or_ref, SpoolRef): return ctl_or_ref, code
+    if _SPOOL_FH is not None and ctl_or_ref.path == _SPOOL_PATH:
+        _SPOOL_FH.flush()
+    if cache is not None:
+        fh = cache.get(ctl_or_ref.path)
+        if fh is None:
+            fh = cache[ctl_or_ref.path] = io.open(ctl_or_ref.path, 'rb')
+        fh.seek(ctl_or_ref.off)
+        return fh.read(ctl_or_ref.nctl), fh.read(ctl_or_ref.ncode)
+    with io.open(ctl_or_ref.path, 'rb') as fh:
+        fh.seek(ctl_or_ref.off)
+        return fh.read(ctl_or_ref.nctl), fh.read(ctl_or_ref.ncode)
+
 def same_shader(a, b):
     """Two copies of one key hold the same shader: the code areas are equal, and so are the control sections up to their own length (control +0x20). Pokémon Legends: Z-A's UI layout archives
     (__ArchiveShader.bnsh inside the .truiv packs) give 104 KB control sections whose stage descriptor length runs 456 bytes past their own length, and those trailing bytes differ between copies"""
     (ca, ka), (cb, kb) = a, b
+    if isinstance(ca, SpoolRef) and isinstance(cb, SpoolRef) and ca.digest == cb.digest:
+        return True
+    if isinstance(ca, SpoolRef): ca, ka = _load_payload(ca, ka)
+    if isinstance(cb, SpoolRef): cb, kb = _load_payload(cb, kb)
     if any(nvn2_ctl(c) and len(c) > 0x56 and c[0x56] == 8 for c in (ca, cb)):
         # RT entries, continuations and resources are serialized after the
         # standard key's first 0x48 control bytes. Equal keys/code can still have
@@ -1381,20 +1433,70 @@ def pacx4_parts(d, label):
     return out
 
 IDRK, PDRK = b'IDRK0000', b'PDRK0000'
-def idrk_entries(d):
+def _idrk_header_valid(d, o):
+    if o < 0 or o + 0x30 > len(d) or d[o:o + 8] != IDRK: return False
+    esz, csz = struct.unpack_from('<QQ', d, o + 8)
+    return 0x30 <= esz <= len(d) - o and csz <= esz
+
+def _idrk_next_boundary(d, o):
+    """Next validated IDRK entry header at or after offset o, or None."""
+    n = len(d)
+    while o < n:
+        o = d.find(IDRK, o)
+        if o < 0 or o + 0x30 > n: return None
+        if _idrk_header_valid(d, o):
+            esz = struct.unpack_from('<Q', d, o + 8)[0]
+            nxt = o + esz
+            if nxt == n or _idrk_header_valid(d, nxt): return o
+            a16 = (nxt + 15) & ~15
+            if a16 != nxt and _idrk_header_valid(d, a16): return o
+            a64k = (nxt + 0xffff) & ~0xffff
+            if a64k != nxt and _idrk_header_valid(d, a64k): return o
+        o += 8
+    return None
+
+def idrk_entries(d, start=0, end=None):
     """Koei Tecmo RDB data files (Hyrule Warriors: Age of Calamity: asset/*.rdb.bin*, asset/data/*.file) are a run of IDRK entries: 'IDRK0000', u64 entry length, u64 stored length, u64 length,
     u32 0, u32 file KTID, u32 type KTID, u32 flags, a few parameter words, and the stored data at the end of the entry. Entries follow each other directly, some after padding (to 64 KB).
     ROMANCE OF THE THREE KINGDOMS 8 REMAKE's RDB (0002/root.rdb and system.rdb, indexed by .rdx) keeps the entries in .fdata files named by KTID, each starting with 'PDRK0000' and u64 0x10
     (its length), and in data/*.file as before; its entries have u32 1 or 0 where Age of Calamity's have 0, and pad to 16 bytes.
-    → (start of the stored data, its end, flags) for each entry"""
-    o = 0
-    while o + 0x30 <= len(d):
+    → (start of the stored data, its end, flags) for each entry starting in [start, end)"""
+    limit = len(d) if end is None else min(end, len(d))
+    o = start
+    while o + 0x30 <= limit:
         if d[o:o + 8] != IDRK:
-            o = d.find(IDRK, o)
-            if o < 0: return
+            o = d.find(IDRK, o, limit)
+            if o < 0 or o + 0x30 > limit: return
         esz, csz = struct.unpack_from('<QQ', d, o + 8)
+        if esz < 0x30 or csz > esz or o + esz > len(d):
+            o += 8
+            continue
         yield o + esz - csz, o + esz, struct.unpack_from('<I', d, o + 0x2c)[0]
         o += esz
+
+def idrk_jobs(files, heads, parts=16, min_size=256 << 20):
+    """Split large IDRK / PDRK archives (Wo Long's 6.13 GB 0x38f972af.fdata: 64,284 entries, 18.30 GB inflated) at validated IDRK entry boundaries so workers scan and deduplicate slices in parallel."""
+    from romfs import mmap
+    jobs, paths = [], set()
+    for p, r in files:
+        if heads[p] not in (IDRK, PDRK): continue
+        n = os.path.getsize(p)
+        if n < min_size: continue
+        step = max(n // parts, 128 << 20)
+        cuts = [0]
+        with open(p, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+            pos = step
+            while pos < n:
+                c = _idrk_next_boundary(d, pos)
+                if c is None: break
+                if c > cuts[-1]: cuts.append(c)
+                pos = max(pos + step, c + step)
+        if len(cuts) <= 1: continue
+        cuts.append(n)
+        for a, b in zip(cuts, cuts[1:]):
+            jobs.append((p, r, (IDRK, a, b)))
+        paths.add(p)
+    return jobs, paths
 
 def idrk_data(d, a, b, flags, head=None):
     """An entry's data. Flag 0x100000 alone = zlib in chunks (Age of Calamity): u32 stored length + a zlib stream each, a zero length ends; the chunks inflate to at most 16 KB.
@@ -1417,15 +1519,26 @@ def idrk_data(d, a, b, flags, head=None):
         out.append(r); a += cs
     return b''.join(out)
 
-def idrk_shaders(path, label, out):
-    """Koei Tecmo's KTGL keeps its shaders in G2S containers ('_S2G3000', type KTID 0x7bcd279f in Age of Calamity: 23,108 entries in three RDB files, 2.3 GB inflated), each a material's variations
-    as GLSLC compiler outputs (glslc_shaders). One '_DOK0000' container (type KTID 0x20a6a0bb, the engine's system resources; once in system.rdb.bin and once in the update's .bin1) holds 151 bare
-    GLSLC outputs without a G2S wrapper, among them 21 shaders the first battle draws. No other entry type holds any. The RDB files are up to 3.8 GB, so they are mapped rather than read,
-    and only entries whose data starts with one of those two magics are inflated"""
+def idrk_shaders(path, label, start=0, end=None):
+    """Koei Tecmo's KTGL keeps its shaders in G2S containers ('_S2G3000', type KTID 0x7bcd279f in Age of Calamity: 23,108 entries in three RDB files, 2.3 GB inflated; Wo Long's 0x38f972af.fdata: 64,165 entries, 18.30 GB inflated),
+    each a material's variations as GLSLC compiler outputs (glslc_shaders). One '_DOK0000' container (type KTID 0x20a6a0bb, the engine's system resources) holds bare GLSLC outputs without a G2S wrapper.
+    Deduplicates per entry so large shader archives do not hold gigabytes of duplicate shader bytes in memory before uniq_keys runs."""
     from romfs import mmap
+    uniq, pairs = {}, set()
     with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        for a, b, flags in idrk_entries(d):
-            if idrk_data(d, a, b, flags, 4) in (b'_S2G', b'_DOK'): out.extend(glslc_shaders(idrk_data(d, a, b, flags), f'{label}#IDRK@{a:#x}', need=False))
+        for a, b, flags in idrk_entries(d, start, end):
+            if idrk_data(d, a, b, flags, 4) not in (b'_S2G', b'_DOK'): continue
+            entry = glslc_shaders(idrk_data(d, a, b, flags), f'{label}#IDRK@{a:#x}', need=False)
+            for shader in entry:
+                where, st, ctl, code = shader
+                key = skey(ctl, code)
+                first = uniq.get(key)
+                if first is None:
+                    uniq[key] = _spool_put(where, st, ctl, code)
+                elif not (isinstance(first[2], SpoolRef) and first[2].digest == _spool_digest(ctl, code)) and not same_shader(first[2:4], (ctl, code)):
+                    red(f'key {key} is the same but the control section or code area differs ({where})')
+            pairs.update(var_pairs(entry))
+    return uniq, pairs
 
 G2S, SPKG = b'_S2G3000', b'SPKG'
 def kt_gz(d):
@@ -5913,11 +6026,12 @@ COMMON, TREES = None, {}   # Unity common strings and borrowed type trees (given
 ZDICTS, _ZD = {}, {}       # zstd dictionaries by ID (given when the pool starts) and their digested form in this process
 TARGET_NVN2: bool | None = None   # whether the target program's SDK is Switch 2 (True = Ounce/NVN2, False = NX/NVN1, None = unknown)
 
-def _pool_init(common, trees, zdicts, roots, yaz0_ok=True, target_nvn2: bool | None = None):
-    global COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2
-    COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2 = common, trees, zdicts, yaz0_ok, target_nvn2
+def _pool_init(common, trees, zdicts, roots, yaz0_ok=True, target_nvn2: bool | None = None, spool_dir: str | None = None):
+    global COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2, SPOOL_DIR
+    COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2, SPOOL_DIR = common, trees, zdicts, yaz0_ok, target_nvn2, spool_dir
     descriptors = ExitStack()
     descriptors.enter_context(reuse_descriptors(roots))
+    Finalize(None, _spool_close, exitpriority=1)
     Finalize(None, descriptors.close, exitpriority=0)   # also runs when a forked worker exits
 
 def zs_dicts(romfs):
@@ -6587,7 +6701,7 @@ def group(label):
 def pixel_input_cover(shaders):
     """{pixel key: (control section, code area)} → a deterministic greedy cover of their generic inputs; ties take the smaller key."""
     from dmsh_meshstage import pixel_reads
-    ins = {k: set(pixel_reads(code if nvn2_ctl(ctl) else code[0x30:])) for k, (ctl, code) in shaders.items()}
+    ins = {k: set(ctl.pix_reads) if isinstance(ctl, SpoolRef) else set(pixel_reads(code if nvn2_ctl(ctl) else code[0x30:])) for k, (ctl, code) in shaders.items()}
     left, cover = set().union(*ins.values()) if ins else set(), []
     while left:
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
@@ -6987,7 +7101,7 @@ class DeferredUnity:
 def _filter_target_nvn2(res, want_nvn2):
     rel, uniq, pr, extra = res
     if want_nvn2 is None or not uniq or isinstance(extra, (DeferredUnity, tuple)): return res
-    kept = {k: v for k, v in uniq.items() if bool(nvn2_ctl(v[2])) == want_nvn2}
+    kept = {k: v for k, v in uniq.items() if (v[2].is_nvn2 if isinstance(v[2], SpoolRef) else bool(nvn2_ctl(v[2]))) == want_nvn2}
     if len(kept) == len(uniq): return res
     pr = {p for p in pr if all(k == '-' or k in kept for k in (p[:3] if len(p) == 4 else p[:2]))}
     return rel, kept, pr, extra
@@ -7004,7 +7118,12 @@ def scan_file(args):
     try:
         res = scan_file_in(args)
         want = True if args[1].startswith('program/') else TARGET_NVN2
-        return _filter_target_nvn2(res, want)
+        rel, uniq, pr, extra = _filter_target_nvn2(res, want)
+        if SPOOL_DIR is not None and uniq and not isinstance(extra, (DeferredUnity, tuple)):
+            uniq = {k: v if isinstance(v[2], SpoolRef) else _spool_put(*v) for k, v in uniq.items()}
+        if _SPOOL_FH is not None:
+            _SPOOL_FH.flush()
+        return rel, uniq, pr, extra
     except (Exception, SystemExit) as e:   # red() is a SystemExit
         why = unreadable_why(e, args[1])
         print(f'[RED] {why} (its shaders are left out)', flush=True)
@@ -7825,8 +7944,11 @@ def scan_file_in(args):
         found = ktgl_lnk_shaders(path, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:8] in (IDRK, PDRK):
-        idrk_shaders(path, '/' + rel, found)
-        return rel, uniq_keys(found), var_pairs(found), trees
+        if len(args) > 2 and args[2][0] == IDRK:
+            uniq, pairs = idrk_shaders(path, '/' + rel, args[2][1], args[2][2])
+        else:
+            uniq, pairs = idrk_shaders(path, '/' + rel)
+        return rel, uniq, pairs, trees
     if len(args) > 2 and head[:8] == ONEPACK:   # a range of Trinity packs (trpfs_jobs)
         trinity_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -8860,8 +8982,9 @@ def plan_jobs(files, heads, romfs_v, main_v):
     ba_jobs, ba_paths = bigant_blobset_jobs(files, heads)   # Big Ant Studios data-0.blobset.nx (Cricket 24): schedules shaders.blob and skips hashed non-shader assets
     bn_jobs, bn_paths = bns_dat_jobs(files, main_v)   # Bandai Namco sector-aligned .DAT archives (GO VACATION: DISC.DAT, RIZ/RIZ.DAT, SHD/SHD.DAT)
     mt_jobs, mt_paths = metaltech_mt_jobs(files)   # Metalhead PhyreEngine .mt / .mt.index raw-deflate archives (Super Mega Baseball 3)
-    big += bn_jobs + ba_jobs + mt_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in bn_paths and p not in ba_paths and p not in mt_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas and p not in spkhs]
+    id_jobs, id_paths = idrk_jobs(files, heads)   # large Koei Tecmo IDRK / PDRK archives (Wo Long's 6.13 GB 0x38f972af.fdata) split at entry boundaries
+    big += id_jobs + bn_jobs + ba_jobs + mt_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in id_paths and p not in bn_paths and p not in ba_paths and p not in mt_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas and p not in spkhs]
     return big, files
 
 
@@ -8871,15 +8994,18 @@ def write_packages(pkg, keys):
     for f in os.listdir(pkg):
         if f.endswith('.bin'): os.unlink(os.path.join(pkg, f))
     counts = collections.Counter(); rows = []; facts = {}; stat = collections.Counter()
-    active_grp = None; writers = {}; written = []
+    active_grp = None; writers = {}; spool_fhs = {}; written = []
 
     def close_writers():
         for fh in writers.values(): fh.close()
         writers.clear()
+        for fh in spool_fhs.values(): fh.close()
+        spool_fhs.clear()
 
     try:
         for key in sorted(keys, key=lambda k: (group(keys[k][0]), keys[k][0], k)):   # the same input gives byte-identical output
-            where, st, ctl, code = keys[key]
+            where, st, raw_ctl, raw_code = keys[key]
+            ctl, code = _load_payload(raw_ctl, raw_code, spool_fhs)
             grp = group(where)
             if grp != active_grp:
                 close_writers()
@@ -9051,47 +9177,54 @@ def main():
     J = int(os.environ.get('J', '8'))
     roots = romfs_v + dlc_v + sib_roms
     yaz0_ok = _YAZ0_NATIVE and yaz0_native() is not None   # compile yaz0.c once before spawning workers so a cold cache does not run J parallel builds or repeat failure warnings
-    with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts, roots, yaz0_ok, TARGET_NVN2)) as ex:
-        paths = list(dict.fromkeys(p for p, _ in files))
-        batches = (paths[i:i + 2048] for i in range(0, len(paths), 2048))
-        heads = dict(zip(paths, (head for batch in ex.map(file_heads, batches) for head in batch)))
-        with reuse_descriptors(roots):
-            big, files = plan_jobs(files, heads, romfs_v, main_v)
-        n = len(big) + len(files)
-        results += pooled(ex, big, n) + pooled(ex, files, n, len(big), chunk=16)
-    trees, defer = {}, []
-    for rel, uniq, pr, extra in results:
-        if isinstance(extra, DeferredUnity):
-            defer.append(extra.args)
-            trees.update(extra.trees)
-        elif isinstance(extra, dict): trees.update(extra)
-    if defer:
-        # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
-        import unityfs
-        for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
-        with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok, TARGET_NVN2)) as ex: again = list(ex.map(scan_file, defer))
-        for rel, uniq, pr, extra in again:
-            if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
-        results += again
-    bad = [extra for *_, extra in results if isinstance(extra, tuple)]
-    if bad: print(f'[RED] {sum(e[2] for e in bad)} file(s) could not be read, their shaders are left out (first: {bad[0][1]})', flush=True)   # build_ipa_from_nsp.py reads this line
-    play_pairs = set()
-    if len(args) > 8:
-        played, play_pairs = glslc_play(args[8])
-        results.append(('glslc_play', played, set(), {}))   # game files, boot captures and DLC retain ownership of any keys they share with play captures
-    keys, pairs, per_src = merge_keys(results, registered)
-    pairs.update(pair for pair in play_pairs if any(k in keys and keys[k][0].startswith('/glslc_play/') for k in pair[:3]))
-    mesh = {(a, b, c) for a, b, *t in pairs if len(t) == 2 and t[1] == 'mesh' for c in (t[0],)}; pairs -= {(a, b, c, 'mesh') for a, b, c in mesh}
-    geo = {(a, b) for a, b, *t in pairs if t == ['geo']}; pairs -= {(a, b, 'geo') for a, b in geo}
-    prog = {(a, b) for a, b, *t in pairs if t == ['prog']}
-    pso_cover = {(a, b) for a, b, *t in pairs if t == ['cover']}
-    pairs = {x for x in pairs if len(x) == 2}
-    prog -= pairs
-    pso_cover -= pairs | prog
-    sp, cover = separable_pairs(keys, pairs | prog)
-    sp_cover = sp - pairs   # synthetic single-stage covers stay separate from real variation pairs so pso_offline.py and pso_prebuild skip them while dmsh_build.py still pads outputs
-    if cover: print(f'single-stage programs: {len({v for v, _ in sp}):,} vertex shaders are paired with a cover of {len(cover)} pixel shader(s) ({" ".join(cover)})')
-    rows, facts, stat = write_packages(pkg, keys)
+    os.makedirs(pkg, exist_ok=True)
+    spool_dir = os.path.join(pkg, '.split_tmp')
+    shutil.rmtree(spool_dir, ignore_errors=True)
+    os.makedirs(spool_dir, exist_ok=True)
+    try:
+        with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts, roots, yaz0_ok, TARGET_NVN2, spool_dir)) as ex:
+            paths = list(dict.fromkeys(p for p, _ in files))
+            batches = (paths[i:i + 2048] for i in range(0, len(paths), 2048))
+            heads = dict(zip(paths, (head for batch in ex.map(file_heads, batches) for head in batch)))
+            with reuse_descriptors(roots):
+                big, files = plan_jobs(files, heads, romfs_v, main_v)
+            n = len(big) + len(files)
+            results += pooled(ex, big, n) + pooled(ex, files, n, len(big), chunk=16)
+        trees, defer = {}, []
+        for rel, uniq, pr, extra in results:
+            if isinstance(extra, DeferredUnity):
+                defer.append(extra.args)
+                trees.update(extra.trees)
+            elif isinstance(extra, dict): trees.update(extra)
+        if defer:
+            # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
+            import unityfs
+            for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
+            with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok, TARGET_NVN2, spool_dir)) as ex: again = list(ex.map(scan_file, defer))
+            for rel, uniq, pr, extra in again:
+                if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
+            results += again
+        bad = [extra for *_, extra in results if isinstance(extra, tuple)]
+        if bad: print(f'[RED] {sum(e[2] for e in bad)} file(s) could not be read, their shaders are left out (first: {bad[0][1]})', flush=True)   # build_ipa_from_nsp.py reads this line
+        play_pairs = set()
+        if len(args) > 8:
+            played, play_pairs = glslc_play(args[8])
+            results.append(('glslc_play', played, set(), {}))   # game files, boot captures and DLC retain ownership of any keys they share with play captures
+        keys, pairs, per_src = merge_keys(results, registered)
+        pairs.update(pair for pair in play_pairs if any(k in keys and keys[k][0].startswith('/glslc_play/') for k in pair[:3]))
+        mesh = {(a, b, c) for a, b, *t in pairs if len(t) == 2 and t[1] == 'mesh' for c in (t[0],)}; pairs -= {(a, b, c, 'mesh') for a, b, c in mesh}
+        geo = {(a, b) for a, b, *t in pairs if t == ['geo']}; pairs -= {(a, b, 'geo') for a, b in geo}
+        prog = {(a, b) for a, b, *t in pairs if t == ['prog']}
+        pso_cover = {(a, b) for a, b, *t in pairs if t == ['cover']}
+        pairs = {x for x in pairs if len(x) == 2}
+        prog -= pairs
+        pso_cover -= pairs | prog
+        sp, cover = separable_pairs(keys, pairs | prog)
+        sp_cover = sp - pairs   # synthetic single-stage covers stay separate from real variation pairs so pso_offline.py and pso_prebuild skip them while dmsh_build.py still pads outputs
+        if cover: print(f'single-stage programs: {len({v for v, _ in sp}):,} vertex shaders are paired with a cover of {len(cover)} pixel shader(s) ({" ".join(cover)})')
+        rows, facts, stat = write_packages(pkg, keys)
+    finally:
+        shutil.rmtree(spool_dir, ignore_errors=True)
     with open(mapout, 'w') as f:
         kinds = ' / '.join(k for k, hit in (('BNSH / BAHS', any('#BNSH@' in r[4] or '#BAHS@' in r[4] for r in rows)), ('Monolith HCPS / SLCT', any('#HCPS@' in r[4] for r in rows)), ('Unity Shader', any('#var' in r[4] and '#HCPS@' not in r[4] and '#PMAP@' not in r[4] and '#BNSH@' not in r[4] and '#MSHD#' not in r[4] and '#SDF#' not in r[4] and '#GLSLC@' not in r[4] and '#SNVN@' not in r[4] and '#NVN2@' not in r[4] and '#BSHD#' not in r[4] for r in rows)),
                                             ('Retro Studios SNVN', any('#SNVN@' in r[4] for r in rows)),

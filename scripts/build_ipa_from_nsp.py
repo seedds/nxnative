@@ -1561,41 +1561,80 @@ def files_under(d):   # (relative path, stat) of every file under d, sorted; [] 
     return sorted(out, key=lambda x: x[0])
 
 
+FILES_LISTED = 200   # a 'files' input of more files than this is recorded as one part, not one per file (a shader package's 54,262 files would fill the record)
+INPUTS_KEPT = 3   # the inputs of this many recent keys stay beside a stage's key file, so a key that changes can say what changed
+INPUT_PARTS = {}   # key -> [(label, digest)] of every fingerprint made by this run, for reused() to record and compare
 def fingerprint(*items, env=None):
     """sha256 over a stage's inputs. Items: ('files', paths) = names and content (a missing file counts too); ('tree', folder) = relative path and size of every file under it
     (a RomFS: check_build pins its version, so names and sizes stand for its content); ('stat', folder) = relative path, size and mtime of every file under it (extracted or provisional game files, too large to read for a key);
     ('cmd', argv) = a tool's version output (run with env), without InstalledDir; ('tool', argv) = a Metal tool's, without the lines that describe the machine, not the tool
-    (dmsh_mtlcache.drop_host_lines: InstalledDir and Target), so another macOS or another Mac with the same Metal and SDK keeps the key, as the per-shader keys do; anything else = its repr"""
+    (dmsh_mtlcache.drop_host_lines: InstalledDir and Target), so another macOS or another Mac with the same Metal and SDK keeps the key, as the per-shader keys do; anything else = its repr.
+    Each item's own digest is kept under the result (INPUT_PARTS), which reused() records beside the key file and compares when the key differs"""
     h = hashlib.sha256()
+    parts = []
     for it in items:
         kind, v = it if isinstance(it, tuple) and len(it) == 2 and it[0] in ('files', 'tree', 'stat', 'cmd', 'tool') else ('repr', it)
         h.update(f'\0{kind}\0'.encode())
+        part = hashlib.sha256()
         if kind == 'files':
+            names = []
             for p in map(rfs.Path, v):
                 h.update(p.name.encode() + b'\0')
                 try:
                     fh = hashlib.sha256()
                     with rfs.open(p, 'rb') as f:
                         while chunk := f.read(1 << 20): fh.update(chunk)
-                except OSError: h.update(b'missing')
-                else: h.update(fh.digest())
-        elif kind in ('tree', 'stat'):
-            for rel, st in files_under(v): h.update(f'{rel}\0{st.st_size}\0{st.st_mtime_ns if kind == "stat" else ""}\n'.encode())
+                except OSError: h.update(b'missing'); digest = b'missing'
+                else: h.update(fh.digest()); digest = fh.digest()
+                part.update(p.name.encode() + b'\0' + digest)
+                names.append((f'file {p.name}', digest.hex()[:12] if digest != b'missing' else 'missing'))
+            parts.extend(names if len(names) <= FILES_LISTED else [(f'{len(names)} files from {names[0][0].removeprefix("file ")}', part.hexdigest()[:12])])
+            continue
+        if kind in ('tree', 'stat'):
+            for rel, st in files_under(v):
+                line = f'{rel}\0{st.st_size}\0{st.st_mtime_ns if kind == "stat" else ""}\n'.encode()
+                h.update(line); part.update(line)
+            label = f'{kind} {Path(str(v)).name}'
         elif kind in ('cmd', 'tool'):
             try:
                 r = subprocess.run(v, env=env, capture_output=True, text=True, timeout=120)
                 # metal --version ends with InstalledDir:, the Metal toolchain cryptex mount whose suffix changes at each boot; 'tool' drops Target too, as dmsh_mtlcache.compiler_id does
                 out = r.stdout + r.stderr
-                h.update((dmsh_mtlcache.drop_host_lines(out) if kind == 'tool' else re.sub(r'(?m)^InstalledDir:.*\n?', '', out)).encode())
-            except (OSError, subprocess.TimeoutExpired): h.update(b'missing')
-        else: h.update(repr(v).encode())
-    return h.hexdigest()
+                data = (dmsh_mtlcache.drop_host_lines(out) if kind == 'tool' else re.sub(r'(?m)^InstalledDir:.*\n?', '', out)).encode()
+            except (OSError, subprocess.TimeoutExpired): data = b'missing'
+            h.update(data); part.update(data)
+            label = f'{kind} {Path(str(v[0])).name}'
+        else:
+            h.update(repr(v).encode()); part.update(repr(v).encode())
+            label = f'value {repr(v)[:50]}'
+        parts.append((label, part.hexdigest()[:12]))
+    key = h.hexdigest()
+    INPUT_PARTS[key] = parts
+    return key
 
 
-def reused(keyfile, key):   # the note the stage's last successful run wrote beside its key ('' when none), or None when the key differs or is missing
+def reused(keyfile, key):   # the note the stage's last successful run wrote beside its key ('' when none), or None when the key differs or is missing; a key that differs from a recorded earlier one says which inputs changed
     try: k, _, note = keyfile.read_text().partition('\n')
-    except OSError: return None
+    except OSError: k, note = None, ''
+    parts = INPUT_PARTS.get(key)
+    record = None
+    if parts is not None:
+        sidecar = keyfile.with_name(keyfile.name + '.inputs')
+        try: record = json.loads(sidecar.read_text())
+        except (OSError, ValueError): record = {}
+        if k is not None and k != key: say(why_not_reused(keyfile, record.get(k), parts))
+        record = {x: record[x] for x in list(record)[-(INPUTS_KEPT - 1):] if x != key} | {key: parts}
+        try: sidecar.write_text(json.dumps(record))
+        except OSError: pass
     return note.strip() if k == key else None
+
+
+def why_not_reused(keyfile, before, now):   # the line a stage's changed key gets: what differs from the inputs recorded for the key it had, or that none were recorded
+    if before is None: return f'[NOTE] {keyfile.name}: built again, its inputs changed since the last build (no input list was recorded then, so which is not known)'
+    old, new = dict(map(tuple, before)), dict(map(tuple, now))
+    changed = [f'{n} ({"added" if n not in old else "changed"})' for n in new if old.get(n) != new[n]] + [f'{n} (gone)' for n in old if n not in new]
+    shown = ', '.join(changed[:6]) + (f' and {len(changed) - 6} more' if len(changed) > 6 else '')
+    return f'[NOTE] {keyfile.name}: built again, inputs changed: {shown or "the order of its inputs"}'
 
 
 def translator_key(xlate):   # the translator by its bytes alone: a checkout that rewrites the same bytes (a commit switched and back) gives them a new mtime, and each worktree has its own path; either rebuilt every shader

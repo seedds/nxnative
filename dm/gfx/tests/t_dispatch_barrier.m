@@ -28,8 +28,10 @@ int main(void) { @autoreleasepool {
     NSError *error = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct Args { device uint *buf [[id(0)]]; constant uint *c0 [[id(1)]]; };\n"
+        "struct TexArgs { device uint *buf [[id(0)]]; constant uint *c0 [[id(1)]]; texture2d<float> t [[id(2)]]; sampler s [[id(3)]]; };\n"
         "kernel void chain(constant Args &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) { if (!any(p != uint3(0))) a.buf[0] = a.buf[0] * 3u + 1u; }\n"
-        "kernel void slot(constant Args &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) { if (!any(p != uint3(0))) a.buf[0] = a.buf[1] + 1u; }\n" options:nil error:&error];
+        "kernel void slot(constant Args &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) { if (!any(p != uint3(0))) a.buf[0] = a.buf[1] + 1u; }\n"
+        "kernel void slot_tex(constant TexArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) { if (!any(p != uint3(0))) a.buf[0] = a.buf[1] + 1u + (uint)a.t.get_width(); }\n" options:nil error:&error];
     CHECK(lib != nil, "synthetic compute shaders compile"); if (!lib) return 1;
     prog_t pc = {.serial=970001}, ps = {.serial=970002};
     NvProg *chain = [NvProg new], *slot = [NvProg new]; chain->sh[5] = kernel(lib, @"chain"); slot->sh[5] = kernel(lib, @"slot");
@@ -117,6 +119,38 @@ int main(void) { @autoreleasepool {
       mtl_sub_fill((uint64_t)(mem + 2048), 4, 1); mtl_sub_fill((uint64_t)mem, 4, 9);
       EXPECT("no barrier from a closed encoder's dispatch", 0, mtl_blit_barriers() - b0);
       end("the fills complete"); EXPECT("the second fill lands", 9, word[0]); }
+
+    // 9. Non-buffer sampled texture + sampler bindings (NVN_RB_TEX + NVN_RB_SAMP) do NOT force full-order barriers
+    // against unrelated buffer copies (UpdateUniformBuffer / mtl_sub_fill), while still barrier-ordering overlapping buffer writes.
+    { prog_t pt = {.serial=970003};
+      NvProg *texp = [NvProg new];
+      NvShader *tcs = [NvShader new]; tcs->stage = 5; tcs->fn = [lib newFunctionWithName:@"slot_tex"]; tcs->ae = [tcs->fn newArgumentEncoderWithBufferIndex:0];
+      tcs->rf.tg[0] = tcs->rf.tg[1] = tcs->rf.tg[2] = 1; tcs->rf.nb = 4; tcs->rf.drv_read[0] = 1;
+      tcs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_SBUFP, .rw=1, .reg=0, .aid=0};
+      tcs->rf.b[1] = (nvn_rbind){.kind=NVN_RB_DRV0, .aid=1};
+      tcs->rf.b[2] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=2, .dtt=(uint8_t)MTLTextureType2D};
+      tcs->rf.b[3] = (nvn_rbind){.kind=NVN_RB_SAMP, .reg=0, .aid=3};
+      texp->sh[5] = tcs; serial_put(pt.serial, texp);
+      // 9a. Unrelated fill -> tex dispatch -> unrelated fill -> disjoint tex dispatch: 0 barriers in game mode!
+      word[0] = 0; word[1] = 10; word[16] = 0; word[17] = 20; word[512] = 0; word[513] = 0;
+      begin(); S.cprog = &pt; uint64_t b0 = mtl_blit_barriers(), u0 = g_dbar_unknown;
+      mtl_sub_fill((uint64_t)(mem + 2048), 4, 0xAA);
+      S.ssbo[5][0] = (p_bind_buf){.addr=(uint64_t)mem, .size=64}; dispatch(&one);
+      mtl_sub_fill((uint64_t)(mem + 2052), 4, 0xBB);
+      S.ssbo[5][0] = (p_bind_buf){.addr=(uint64_t)(mem + 64), .size=64}; dispatch(&one);
+      EXPECT("no spurious barrier between tex dispatches and disjoint buffer fills", game ? 0 : 3, mtl_blit_barriers() - b0);
+      if (game) EXPECT("tex dispatch not counted as unknown/full-order", 0, g_dbar_unknown - u0);
+      end("disjoint tex dispatches and fills complete");
+      CHECK(word[0] == 12 && word[16] == 22 && word[512] == 0xAA && word[513] == 0xBB, "disjoint tex dispatches and fills wrote exact results");
+      // 9b. Overlapping fill into the tex dispatch's SSBO input word MUST still barrier!
+      word[0] = 0; word[1] = 0;
+      begin(); S.cprog = &pt; S.ssbo[5][0] = (p_bind_buf){.addr=(uint64_t)mem, .size=64};
+      b0 = mtl_blit_barriers();
+      mtl_sub_fill((uint64_t)(mem + 4), 4, 41);
+      dispatch(&one);
+      EXPECT("overlapping fill before tex dispatch inserts 1 barrier", 1, mtl_blit_barriers() - b0);
+      end("overlapping fill + tex dispatch completes");
+      CHECK(word[0] == 43, "tex dispatch observes overlapping fill before it"); }
 
     mtl_pool_del(mem); mtl_pool_del(commands); mtl_drain();
     printf("t_dispatch_barrier (%s%s): %d checks, %d failed\n", game ? "game" : "full", game && !unk ? ", rangeless in the full order" : "", checks, failed); return failed != 0;

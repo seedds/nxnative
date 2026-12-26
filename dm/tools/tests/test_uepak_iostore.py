@@ -394,6 +394,10 @@ class IoStore(unittest.TestCase):
         bad = rec.replace(struct.pack('<I', len(ctl)) + ctl, struct.pack('<I', len(ctl) + 1) + ctl, 1)
         with self.assertRaisesRegex(SystemExit, 'no recognized Unreal shader record layout'):
             ss.ue_shaders(self.decoded_archive([(bad, 3)]), 'A')
+        lost = []   # with a list for them, it is left out of an archive that reads otherwise, with the lengths its layout would need (ue_lengths)
+        self.assertEqual(ss.ue_shaders(self.decoded_archive([(bad, 5), (rec, 3)]), 'A', lost), [('A#UE1', 'ps', ctl, code)])
+        self.assertEqual(lost, ['A: shader 0 has no recognized Unreal shader record layout (0x8f0 bytes, frequency 5, '
+                                'control section at 0x58: length 0x881, +0x20 0x880, +0x704 0x40, code length 0x40)'])
 
     def test_an_archive_of_untagged_records_takes_the_stage_from_the_frequency(self):
         rec, ctl, code = self.untagged()

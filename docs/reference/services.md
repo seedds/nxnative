@@ -1060,6 +1060,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the flush calls it through the PLT, so an `HLE_FORCE` on that symbol catches it and returns success (`hle_hid.c`).
 - **Found on:** [Metroid Dread](../../dm/games/010093801237C000/README.md).
 
+### A rumble peak that prints as zero
+
+- **Symptom:** `DM_RUMBLE_LOG=1` reports hundreds of values a second with `0 with no output, peak amplitude 0.00`. The controller stays silent.
+- **Cause:** the old summary rounded the largest amplitude to two decimal places. Even a peak of 0.001 printed as 0.00. The handle came from the first value of the call that ended the interval, which could be unrelated to the peak.
+- **Fix (diagnostics):** `vib_send` counts a value as `zero` only when both raw amplitudes are zero. Compare that count with `values sent`. The peak uses significant digits and names the handle that supplied it (the first handle if there was no positive peak). Both counts and the peak include unrouted values and repeated writes to a motor. `calls` counts initializations (the host sends idle), single sends and batch calls separately, even for a batch of one. A route alone does not confirm that the motors moved.
+- **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md#open) ([#4490](https://github.com/seedds/nxnative/issues/4490)). The cause of the missing rumble is open.
+- **Check:** `t_hid` covers a mixed batch whose peak has no output, a small high-band peak followed by initialization, signed zero and interval resets.
+
 ### Forced vibration sessions
 
 - **Symptom:** at boot, `[RED] sf: the game connects to service hid itself`, then `CRASH sig=11 addr=0` in `hid::detail::EndPermitVibrationSession` (`sdk+0x3526bc` in SDK 9.4), under `hid::EndForcedVibrationSession`.

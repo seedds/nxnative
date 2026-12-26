@@ -85,6 +85,7 @@ Run with `DM_FPS_TARGET=30`: the frame numbers count at 30.
 
 General host changes first needed here; each applies to every game:
 
+- **Vibration diagnostics** ([A rumble peak that prints as zero](../../../docs/reference/services.md#a-rumble-peak-that-prints-as-zero)).
 - **Rewriter:** the patch area before the base for big text (`BIG_TEXT`, `DM_PATCH_FRONT`) and disassembly past undecodable words (`disasm_fn`): [Patch area right before the base for a long text](../../../docs/reference/rewriter.md#patch-area-right-before-the-base-for-a-long-text), [Disassembly goes on after undecodable words](../../../docs/reference/rewriter.md#disassembly-goes-on-after-undecodable-words).
 - **`mem_used`** covering the modules: [Heap sized from the application pool less used memory](../../../docs/reference/memory.md#heap-sized-from-the-application-pool-less-used-memory).
 - **Sparse virtual pools** (`vpool_*`, `vm_remap`) and their **4 KB page table** (`vpt_*`, `nvn_sparse_copy`, `nvn_sparse_since`): [Sparse virtual pools built from separate physical pools](../../../docs/reference/nvn-objects.md#sparse-virtual-pools-built-from-separate-physical-pools), [Textures read through a 4 KB page table of a sparse pool](../../../docs/reference/nvn-objects.md#textures-read-through-a-4-kb-page-table-of-a-sparse-pool).
@@ -96,6 +97,7 @@ General host changes first needed here; each applies to every game:
 
 ## Open
 
+- No rumble reported in combat on a Mac with a DualShock 4 over USB ([#4490](https://github.com/seedds/nxnative/issues/4490)). The original log cannot distinguish silence from a small signal. A new `DM_RUMBLE_LOG=1` trace during a hit is needed.
 - Texture layout: NVN's automatic block height now truncates for every game (`pick_tile(ah * 3 / 16)`), which matters for this game's sparse textures; not re-checked here ([Automatic block height truncates](../../../docs/reference/rendering.md#automatic-block-height-truncates)).
 - The 53 geometry shaders and the 121 fully dynamic handles (type 4) are not supported.
 - 8- and 16-bit integer formats feeding float inputs still go through the CPU conversion (red line 99).

@@ -1375,9 +1375,12 @@ static int mount_once_user(const char *save, const char *title, int user, int al
     else if (got > 0 && strcasecmp(other.title, title)) { SRED("the cloud's save %s is %s's, not %s's: not used", cloud, other.title, title); got = -1; }
     if (got < 0) { SLOG("playing on with this device's save; it is not sent until it has been compared with the cloud's"); failed = 1; }
     ss_way way = got < 0 ? SS_KEEP : ss_decide(mine.hash, damaged ? "" : base, got ? other.hash : "", mine.saved, other.saved, choice != CH_NONE, &both);
-    // The player's choice, for the save it was made on (the cloud's may have changed between the check and this mount)
+    // The player's choice, for the save it was made on (the cloud's may have changed between the check and this mount), and once: it settles two saves that both changed. When the
+    // cloud's is the one last synced here, a start before this one has used the choice and the game restarted itself (hle_oe.c prog_exec: execve with this environment) before its
+    // save was sent. Applied again, "cloud:" put the cloud's older save over what the player had just saved
     const char *now = got > 0 && other.files ? other.hash : "none";
-    if ((choice == CH_CLOUD || choice == CH_LOCAL) && got >= 0 && way != SS_KEEP) {
+    int settled = got > 0 && *base && !strcmp(other.hash, base);
+    if ((choice == CH_CLOUD || choice == CH_LOCAL) && got >= 0 && way != SS_KEEP && !settled) {
         if (strcmp(choice == CH_CLOUD ? chosen : (*chosen ? chosen : "none"), now))   // the way stays ss_decide's: a save that changed on both sides is replaced on neither
             SRED("the cloud's save changed after the player chose (now %s): the choice is not used", now);
         else way = choice == CH_CLOUD ? SS_PULL : SS_PUSH;

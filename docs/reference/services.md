@@ -209,6 +209,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `dm/host/tests/t_save_sync.c` section 15: nothing anywhere, a save only here, in step, the game's own folder chosen, only in the cloud, both changed with the new save the newer and the smaller, the cloud unreadable, sync off, `DM_SAVE_SYNC` read when no folder is given, nothing left behind. The Mac launcher and the iPhone sources build; neither dialog has been run here.
 - **Found on:** Cadence of Hyrule (`01000B900D8B0000`, 1.5.0) on an iPhone (iPhone19,4) and a Mac mini M2 Pro ([PR #2180](https://github.com/seedds/nxnative/pull/2180)).
 
+### A used cloud-save choice was applied again when the game restarted itself
+
+- **Symptom:** on the Mac, the player answers the launcher's question with the cloud's save, plays on and saves; the game then restarts itself (a language change, another chapter) and continues from the cloud's older save. What was played since is only in `save-backups/<date> local`.
+- **Cause:** the launcher passes the answer as `DM_SAVE_SYNC_CHOICE=cloud:<hash>` in the environment, and `prog_exec` (`hle_oe.c`) replaces the host with that same environment. The sender waits 3 s after the last commit (`QUIET_MS`), so a restart right after a save leaves the cloud's file as the player chose it: the hash still matched, and the mount took `SS_PULL` for the choice where `ss_decide` said that only this device's save had changed.
+- **Fix:** general (`mount_once_user` in `save_sync.c`): a choice settles two saves that both changed, so it is left alone when the cloud's save is the one last synced here (`<save>.sync`), which is what the first use of the choice makes it. The save then goes out as after any sync. A choice that no start has used yet still holds, as when a collection's menu program mounts no save before it starts the game.
+- **Check:** `dm/host/tests/t_save_sync.c` section 6b: a start with the choice that saves and ends before anything is sent, then a start with the same environment. Before the fix the second start brought the cloud's older save in again; after it, the progress is kept and sent. No game was run.
+- **Found on:** reading the code. Games that restart themselves: [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) (`oe::RequestToRelaunchApplication` after a language change) and [DELTARUNE](../../dm/games/0400303021AAC000/README.md) (`oe::RestartProgram` for its chapters).
+
 ### No save in the cloud is not an empty cloud for a device that synced one
 
 - **Symptom:** a device that already synced a save to the cloud folder sees no `<title>/save.dmsync` there (the cloud save was removed, a different folder was picked after an iPhone reinstall broke the bookmark, or iCloud has not listed the file yet), and Play sends this device's save without asking and with no backup of anything not yet listed.

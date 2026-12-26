@@ -10,6 +10,7 @@
 //       choice yet ("ask"): neither replaces the other; with the player's choice of the cloud's: A's comes in, B's is kept
 //   (6) both changed, this one newer, with a front end that asks: A played without sync later than B sent; A starts with no choice yet, then with a choice made on
 //       another cloud save: nothing is replaced; with the player's choice of this one: A's goes out, B's is kept in A's backups ("cloud")
+//   (6b) the player chose the cloud's, the game saved and restarted itself (the same environment) before the save was sent: the choice is not applied again
 //   (7) the Mac launcher's send after the host exited: a save the host committed and did not send goes out
 //   (8) the game's own folder (<folder>/<title ID>) chosen as the folder
 //   (9) a new backup removes the oldest of its side beyond 10, and leaves the other side's and the player's own folders
@@ -307,6 +308,18 @@ static int run(const char *save, const char *cloud, const char *file, const char
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
 static int session(const char *save, const char *cloud, const char *file, const char *value) { return run(save, cloud, file, value, NULL, NULL, READABLE); }
+// A start that ends right after the game's Commit, before the sender's quiet time is over: nothing was sent
+static int run_unsent(const char *save, const char *cloud, const char *file, const char *value, const char *choice) {
+    fflush(stdout); fflush(stderr);
+    pid_t p = fork();
+    if (!p) {
+        setenv("DM_SAVE", save, 1); setenv("DM_SAVE_SYNC", cloud, 1); setenv("DM_SAVE_SYNC_CHOICE", choice, 1);
+        int bad = h_fs_MountSave("save", NULL) != RES_OK;
+        char gp[256]; snprintf(gp, sizeof gp, "save:/%s", file); bad += write_save(gp, value) != RES_OK; bad += h_fs_Commit("save") != RES_OK;
+        fflush(stdout); fflush(stderr); _exit(bad);
+    }
+    return child_status(p);
+}
 // DM_SAVE_SYNC_CHOICE for the cloud's save as it is now: "<side>:<its hash>"
 static const char *choice_of(const char *side, const char *cf) {
     static char c[64]; ss_meta m;
@@ -454,6 +467,29 @@ int main(int argc, char **argv) {
           "the player chooses this one: it goes out");
     backup_of(A, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
     CHECK(*back && same(q, "v7b"), "the iPhone's save it replaced in the cloud is kept on the Mac (%s)", back);
+
+    printf("(6b) a choice is used once: the game restarts itself before its save was sent\n");
+    {   // nn::oe::RequestToRelaunchApplication / RestartProgram: the host replaces itself (execve) with its environment, DM_SAVE_SYNC_CHOICE included, within the sender's quiet time
+        char R[1200], S[1200], cloud8[1200], cf8[1400], once[64];
+        snprintf(R, sizeof R, "%s/mac-restart/save", root); snprintf(S, sizeof S, "%s/iphone-restart/save", root);
+        snprintf(cloud8, sizeof cloud8, "%s/iCloud Drive/Restart Saves", root); mkd(R); mkd(S); mkd(cloud8);
+        snprintf(cf8, sizeof cf8, "%s/%s/save.dmsync", cloud8, id);
+        snprintf(p, sizeof p, "%s/game.dat", S); put(p, "phone");
+        CHECK(session(S, cloud8, NULL, NULL) == 0 && cloud_has(cf8, root, "game.dat", "phone"), "the iPhone sends its save");
+        snprintf(p, sizeof p, "%s/game.dat", R); put(p, "mac");
+        snprintf(once, sizeof once, "%s", choice_of("cloud", cf8));
+        CHECK(run_unsent(R, cloud8, "game.dat", "progress", once) == 0 && same(p, "progress") && cloud_has(cf8, root, "game.dat", "phone"),
+              "the player chooses the cloud's, plays on and saves; the game restarts itself with nothing sent yet");
+        backup_of(R, "local", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
+        CHECK(*back && same(q, "mac"), "the choice was applied at the first start: the Mac's own save is kept (%s)", back);
+        CHECK(run(R, cloud8, NULL, NULL, once, NULL, READABLE) == 0 && same(p, "progress"), "the restarted game has the progress, not the cloud's older save again");
+        CHECK(cloud_has(cf8, root, "game.dat", "progress") && backups(R, "local") == 1, "and the progress goes to the cloud (%d local backups)", backups(R, "local"));
+        // A choice the first start could not use yet still holds: the restarted program is the first to mount the save (a collection's menu mounts none)
+        snprintf(p, sizeof p, "%s/game.dat", S);
+        CHECK(session(S, NULL, "game.dat", "phone2") == 0 && session(R, cloud8, "game.dat", "mac2") == 0, "both change again");
+        snprintf(once, sizeof once, "%s", choice_of("cloud", cf8));
+        CHECK(run(S, cloud8, NULL, NULL, once, NULL, READABLE) == 0 && same(p, "mac2"), "a choice that was not used yet is applied");
+    }
 
     printf("(7) the Mac launcher after the host\n");
     snprintf(p, sizeof p, "%s/game.dat", A); put(p, "v8");

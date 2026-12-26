@@ -676,6 +676,17 @@ class ManifestProvenance(unittest.TestCase):
             self.assertEqual((rom['n'], rom['bytes'], rom['biggest']), (1, 916455424, (0, '')))
 
 
+class HeaderMagics(unittest.TestCase):
+    def test_archives_the_split_reads_are_counted(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); (root / 'ExeFS').mkdir(); manifest = root / 'romfs_manifest.tsv'
+            manifest.write_text(''.join(f'/{i}\t100\t{m.hex()}\n' for i, (m, _) in enumerate(pg.HEADERS)))
+            mags = pg.facts_of(root / 'ExeFS', manifest)['romfs']['mags']
+        self.assertEqual(mags['Telltale ttarch2'], 2)   # NCTT and ZCTT
+        self.assertEqual(sorted(mags.elements()), sorted(name for _, name in pg.HEADERS))   # no header is taken for another
+        self.assertFalse({n for _, n in pg.SPLIT_READS} & {n for _, n in pg.MAGICS})   # names the profile rules ask for
+
+
 class DecoderSources(unittest.TestCase):
     """decoder_sources / decoder_archives must detect every Oodle/LZ5 archive format identically across directory- and .img-backed roots, and ignore LZO1X Scimitar v27."""
 

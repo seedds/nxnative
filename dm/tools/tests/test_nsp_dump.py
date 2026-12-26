@@ -806,6 +806,13 @@ class SurveyShaderNotes(unittest.TestCase):
                 self.assertIn(self.LOCATE, notes); self.assertNotIn(self.PAK, notes); self.assertNotIn(self.UNITY, notes)
         self.assertNotIn(self.LOCATE, self.notes(mags={'BNSH': 1}))
 
+    def test_archives_the_split_reads_are_not_to_be_located(self):   # Poker Night at the Inventory's .ttarch2 files (GitHub issue #4177)
+        note = 'shader_split.py has a reader for files with this header'
+        notes = self.notes(mags={'Telltale ttarch2': 41, 'Halley pack': 1, 'Wwise bnk': 3})
+        self.assertIn(f'- Telltale ttarch2, Halley pack: {note}', notes); self.assertNotIn(self.LOCATE, notes)
+        self.assertNotIn(note, self.notes(mags={'Telltale ttarch2': 41, 'BNSH': 1}))
+        self.assertIn(self.LOCATE, self.notes(mags={'Wwise bnk': 3}))
+
     def test_a_unity_version_already_read_is_said_to_be(self):
         for v, line in (('2018.4.31f1', '2018.4'), ('5.5.0p1', '5.5'), ('2017.1.2p4', '2017.1'), ('6000.0.58f2', '6000.0'), ('2019.2.21f1', '2019.2')):
             note = self.unity(v)
@@ -844,7 +851,7 @@ class SurveyUnknownFiles(unittest.TestCase):
                                  '| 1 | 0.0 KB | `/movie/a.cak` | `43414b` | `CAK` |'])
 
     def test_known_files_are_not_listed(self):
-        self.assertEqual(self.survey({'a.bin': (b'CPK \xff', 64), 'b.arc': (b'SARC', 64), 'c.nrr': (b'NRR0', 64), 'd.vert': (b'#version 330', 64), 'empty': (b'', 0)}), [])
+        self.assertEqual(self.survey({'a.bin': (b'CPK \xff', 64), 'b.arc': (b'SARC', 64), 'c.nrr': (b'NRR0', 64), 'c.ttarch2': (b'NCTT', 64), 'd.vert': (b'#version 330', 64), 'empty': (b'', 0)}), [])
 
     def test_a_long_list_ends_in_one_row(self):
         table = self.survey({f'{i:02}.bin': (bytes([i + 1]) * 32, (40 - i) << 10) for i in range(18)})

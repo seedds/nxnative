@@ -952,11 +952,11 @@ def package_size(fam, k):   # (name, bytes) of a package for the survey report: 
 MANIFEST_HEAD = '# path\tbytes\tfirst 32 bytes (hex)\n'   # nx_extract --manifest's header
 
 
-def unknown_headers(files, most):
-    """A Markdown table of the (path, size, first bytes) files whose header is not one the survey counts (profile_guess.py MAGICS) and whose name is not one it goes by: grouped by first four
+def unknown_headers(files, most, known):
+    """A Markdown table of the (path, size, first bytes) files whose header is not in known (a list of profile_guess.py) and whose name is not one the survey goes by: grouped by first four
     bytes and extension, the largest groups first, those after the first most in one last row; [] without any. The name and the first 16 bytes are the format tag a new shader reader starts
     from; no more of a file is shown"""
-    groups, magics, names = {}, tuple(m for m, _ in pg.MAGICS), (*pg.GL_FILES, '.nro', '.nrr')
+    groups, magics, names = {}, tuple(m for m, _ in known), (*pg.GL_FILES, '.nro', '.nrr')
     for path, size, head in files:
         ext = os.path.splitext(path)[1].lower()
         if not head or ext in names or head.startswith(magics): continue
@@ -1122,7 +1122,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
     R += ['', f'## RomFS: {rom["n"]} files, {rom["bytes"] / 2**30:.2f} GB', '', '| top level | files | GB |', '|---|---|---|']
     R += [f'| {t} | {n} | {rom["topb"][t] / 2**30:.2f} |' for t, n in rom['tops'].most_common(20)]
     R += ['', '| header magic | files | GB |', '|---|---|---|'] + [f'| {m} | {n} | {rom["magb"][m] / 2**30:.2f} |' for m, n in rom['mags'].most_common()]
-    if unknown := unknown_headers(pg.romfs_files(ex / 'romfs_manifest.tsv'), 15):
+    if unknown := unknown_headers(pg.romfs_files(ex / 'romfs_manifest.tsv'), 15, pg.HEADERS):
         R += ['', 'Files with any other header, by first four bytes and extension, the largest groups first (shader_split.py reads some of these formats too, Unreal paks by their footer for one):', ''] + unknown
     R += ['', 'extensions: ' + ', '.join(f'`{e}` {n}' for e, n in rom['exts'].most_common(20))]
 
@@ -1179,7 +1179,9 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
     elif rom['mags']['CRI CPK'] and not F['glslc']: notes.append('CRI CPK archives (Bayonetta 2; Vanillaware\'s and Atlus\'s games keep their shaders elsewhere): files compressed one by one with CRILAYLA; shader_split.py decodes every entry (dm/gfx/tools/cpk.py, cpk_jobs) and scans it as a loose file (Bayonetta 2: BNSH files in PlatinumGames DAT archives)')
     elif rom['mags']['XNB'] and 'MonoGame' in F['markers']: notes.append('MonoGame (XNB content): the shaders are MonoGame effects (MGFX version 8, NVN control sections and code areas, or MonoGame 3.0\'s version 5, whole GLSLC outputs) in the XNB files EffectReader reads, in .mgfxo files and SpriteBatch\'s in main, which shader_split.py reads (mgfx_effect; Celeste, Bastion), a compressed XNB (MonoGame\'s LZX or LZ4, Stardew Valley) after decompressing it (xnb_decompress)')
     elif not (rom['mags']['BNSH'] or rom['mags']['BAHS']) and not unity and not S['ue_decode'][0] and not vulkan and not gl and not F['glslc']:   # no note above says where they are; a run-time GLSLC capture is no answer, it holds only some (9 of Three Houses' 1,364)
-        notes.append('no BNSH / BAHS at the top level: the shaders are inside compressed or other containers or in main, and must be located first')
+        read = dict.fromkeys(name for _, name in pg.SPLIT_READS if rom['mags'][name])
+        notes.append(f'{", ".join(read)}: shader_split.py has a reader for files with this header; the shaders must be located only if the split finds none' if read else
+                     'no BNSH / BAHS at the top level: the shaders are inside compressed or other containers or in main, and must be located first')
     major = {v.split('_')[0] for v in F['sdkver']}
     if not major: notes.append('no SDK version string found')
     elif major != {'16'}: notes.append(f'SDK {"/".join(sorted(major))}, not Mario\'s 16: NVN object sizes, API version and service layouts differ by SDK (the host was converted from D2R\'s SDK 12 to SDK 16 sizes); check them one by one per docs/reference/nvn-objects.md')
@@ -3605,7 +3607,7 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         raise BuildError(f'{bad.group(0).removeprefix("[RED] ")}; some game files could not be read (each file in {logs / "shader_split.log"})')
     if bad: say(f'{bad.group(0)}; the IPA goes without them (each file in {logs / "shader_split.log"})')
     if m and m.group(1) == '0':   # dmsh_build.py would make no library, and the iOS shader step stop with no word of why
-        unknown = unknown_headers((f for r in (*roms, *sib_roms, *dlc_roms) for f in pg.romfs_files(r)), 5)   # here too: a registered profile has no survey, and a report often holds only this error
+        unknown = unknown_headers((f for r in (*roms, *sib_roms, *dlc_roms) for f in pg.romfs_files(r)), 5, pg.MAGICS)   # with the archives the split reads: it found nothing in those either. Here too: a registered profile has no survey, and a report often holds only this error
         raise BuildError('\n'.join(['the shader split found no shaders in main or the RomFS: the game keeps them in a form shader_split.py does not read; locate them (docs/agents) and add a reader']
                                    + (['The largest files of no common format, by first four bytes and extension:'] + unknown if unknown else [])))
     # pso_pairs.tsv (supplemental BAHS variations and legacy Unity pass-input covers): checked like the others where the profile has one; else kept beside the

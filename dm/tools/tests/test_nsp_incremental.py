@@ -895,14 +895,14 @@ class SplitShaders(Base):
         (self.ex / 'RomFS/a.bin').write_bytes(b'BNSH' + bytes(60)); (self.ex / 'RomFS/a.nro').write_bytes(bytes(64))
         with self.assertRaises(nsp.BuildError) as known: self.go(self.own())
         self.assertTrue(str(known.exception).endswith('and add a reader'), known.exception)   # nothing unknown to name
-        (self.ex / 'RomFS/b.pak').write_bytes(b'FPD\0' + bytes(60))
+        (self.ex / 'RomFS/b.pak').write_bytes(b'VFS2' + bytes(60))   # an archive the split reads, and found nothing in
         src = self.tmp / 'dlc_src'; src.mkdir(); (src / 'c.bin').write_bytes(b'DLC1' * 32)
         romfs_image.pack(src, self.tmp / 'dlc.img')
         with self.assertRaises(nsp.BuildError) as unknown: self.go(self.own(), dlc_roms=[self.tmp / 'dlc.img'])
         first, *rest = str(unknown.exception).splitlines()
         self.assertEqual(first, str(known.exception))
         self.assertEqual(rest[3:], ['| 1 | 0.1 KB | `/c.bin` | `444c4331 444c4331 444c4331 444c4331` | `DLC1DLC1DLC1DLC1` |',
-                                    '| 1 | 0.1 KB | `/b.pak` | `46504400 00000000 00000000 00000000` | `FPD.............` |'])
+                                    '| 1 | 0.1 KB | `/b.pak` | `56465332 00000000 00000000 00000000` | `VFS2............` |'])
 
     def test_dlc_shaders_are_passed_and_invalidate_the_split(self):
         g = self.own(); self.go(g); self.assertEqual(self.splits, 1)

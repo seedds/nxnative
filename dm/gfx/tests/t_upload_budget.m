@@ -22,6 +22,9 @@ static void upload_one(id<MTLTexture> dst, NSHashTable *buffers, uint8_t value) 
     id<MTLBuffer> b = up_alloc(32u << 20, &off);
     @autoreleasepool { [buffers addObject:b]; }
     [g_up_ce fillBuffer:b range:NSMakeRange(off, 256) value:value];
+    // The host writes staging with dispatches, and up_flush orders only those before its copies, in this same encoder.
+    // A fill is blit work: without a barrier of its own the copy may read the staging before it.
+    [g_up_ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     up_blit_add(b, off, 256, 256, MTLSizeMake(1, 1, 1), dst, 0, 0);
     [g_up_texs addObject:dst];
 }

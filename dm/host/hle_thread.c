@@ -96,7 +96,7 @@ typedef struct thr {
     uint8_t yrun_nsig, yrun_ntsig;
     uint64_t yrun_clk;                        // dm_clock_reads at the last yield: a pass that read the clock since makes the yield a clock wait (thr_yield)
     uint64_t cw_sig, cw_run, cw_last, cw_end, cw_per, cw_per2, cw_wake, ncwpred, ncwpred_seen;   // The clock wait followed (clock_wait): its x19–x28, the run it was last seen in, when its last yield returned,
-    int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run, yields after it, waits in a row that ended at the first poll after it
+    int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run (-1: in the followed loop's last run, another loop's came since), yields after it, waits in a row that ended at the first poll after it
     mach_port_t mport;         // Host thread port (to get CPU time)
     _Atomic int qos_pending;   // SetThreadPriority from another thread changed prio: the thread applies the new class at its next SVC (only a thread can set its own QoS)
     uint32_t qos;
@@ -1268,15 +1268,19 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
 // The first time, the period is taken 2 CW_MARGIN shorter: one learned from waits the back-off ended carries their lateness, which is more than CW_MARGIN; the second time in a row
 // the period changed (a game going from 30 to 60) and is learned again, so such a change costs two late waits. A prediction that comes too early (the period got longer) only costs
 // the polls and back-off sleeps until the end, and that wait's end teaches the new period. The loop followed changes once it has not ended a wait for a second while another clock
-// wait runs. Three Houses without its old per-build cut (its limiter made to sleep) on the Mac: 59.8-60.0 fps, frame p50 16.67-16.81 ms, 0.09-0.16 W of CPU (with the cut 16.68 ms,
-// 0.11-0.49 W). make -C dm/host/tests GAME=<id> build/t_clockwait checks the cases on a test clock
+// wait runs; until then the other wait backs off from its own start and leaves what is known of the followed one as it is. Three Houses without its old per-build cut (its limiter
+// made to sleep) on the Mac: 59.8-60.0 fps, frame p50 16.67-16.81 ms, 0.09-0.16 W of CPU (with the cut 16.68 ms, 0.11-0.49 W). make -C dm/host/tests GAME=<id> build/t_clockwait
+// checks the cases on a test clock
 #define CW_MARGIN 150000   // ns before the predicted end where the sleep stops (sleep_precise ends within 20 µs)
 #define CW_TOL 250000      // two periods within this are the same
 static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
     if (me->cw_run != me->yrun_t0) {   // the run's first clock yield (its second yield: the first follows another SVC)
         me->cw_run = me->yrun_t0;
         if (sig != me->cw_sig) {
-            if (me->cw_sig && now - me->cw_last < 1000000000ull) { yield_for(me, now - me->yrun_t0, 1); return; }   // another clock wait: the followed loop is still in use
+            if (me->cw_sig && now - me->cw_last < 1000000000ull) {   // another clock wait: the followed loop is still in use
+                if (me->cw_pred) me->cw_pred = -1;   // this run's yields are no polls after its predicted sleep; its next wait still judges by cw_after how the last one ended
+                yield_for(me, now - me->yrun_t0, 1); return;
+            }
             me->cw_sig = sig; me->cw_end = me->cw_per = me->cw_per2 = 0; me->cw_ok = me->cw_pred = me->cw_trip = 0;
         } else {
             if (me->cw_pred && !me->cw_after) {   // the last wait ended at the first poll after its predicted sleep: maybe late
@@ -1300,7 +1304,7 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
                 me->cw_pred = 1; me->cw_wake = now_ns(); return;
             }
         }
-    } else if (me->cw_pred) {   // polling after the predicted sleep
+    } else if (me->cw_pred > 0) {   // polling after the predicted sleep
         me->cw_after++;
         uint64_t past = now > me->cw_wake ? now - me->cw_wake : 0;
         if (past < 2 * CW_MARGIN) yield_cpu(0); else yield_for(me, past - 2 * CW_MARGIN, 1);

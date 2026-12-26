@@ -8,7 +8,7 @@
 #   default   a value (a toggle's: 1 on, 0 off); DM_GAME_<NAME>: the host's own default from the game profile (game_profile.h, game.py); build:<VAR>: the IPA build's setting (build_ipa.sh)
 #             <ios>|<mac> selects the platform's default before resolving a profile macro or build variable
 #   shown     always; DM_GAME_<NAME>!=<value> or ==<value>; fixups:<KEY>: main's rewriter table has that key (a stub in the game's build, patch_nso.py); languages>1 (more than one to pick, so also when the control data lists none); gfxapi:<API>: the packer's GFXAPI;
-#             mac-mic: a Mac app whose modules import a supported audio input open (polling or event-based InputStream, or legacy AudioIn);
+#             audio-mic: an app whose modules import a supported audio input open (polling or event-based InputStream, or legacy AudioIn);
 #             vi-hdr: main or an NRO imports nn::vi::QueryDisplayHdrStatus, as loader.c dm_game_imports reads them (the game can render HDR itself; HDR's Game's HDR is listed only with it);
 #             vi-res: main or an NRO imports nn::vi::QueryDisplayBufferMaxResolution, or nn::vi::ListDisplays / nn::oe::GetDefaultDisplayResolution on a Switch 2 SDK (spec: Ounce in sdk / subsdk*, as loader.c dm_sdk_ounce reads them);
 #             platform:<ios | mac>: the app's platform (SETTINGS_PLATFORM, ios when unset), for a switch only that platform's front end reads
@@ -51,8 +51,8 @@ DM_STICK_DEADZONE_L	choice	default=Default,0=Off,5=5%,10=10%,15=15%,20=20%,25=25
 DM_STICK_DEADZONE_R	choice	default=Default,0=Off,5=5%,10=10%,15=15%,20=20%,25=25%,30=30%,40=40%,50=50%	default	always	Controls	Right stick dead zone
 DM_SW2	toggle	-	0	always	Controls	Switch 2 controllers	Plays Joy-Con 2 and Pro Controller 2 over Bluetooth: hold Sync on one during the game to pair it (on iPhone and iPad, after each start). The system asks once for Bluetooth access.
 DM_NETWORK	toggle	lan/off	0	always	Controls	LAN play	Finds other players on the same Wi-Fi. For Ethernet, enter peer addresses. The system asks for local network access when this is turned on. If a player does not appear, add their address.	level=basic
-DM_MIC	toggle	-	0	mac-mic	Controls	Microphone	Lets the game hear your microphone. macOS asks for access when you launch with this enabled.	level=basic
-DM_MIC_GAIN	range	1:8:0.5	1	mac-mic	Controls	Microphone gain		needs=DM_MIC=1
+DM_MIC	toggle	-	0	audio-mic	Controls	Microphone	Lets the game hear your microphone. The system asks for access when you launch with this enabled.	level=basic
+DM_MIC_GAIN	range	1:8:0.5	1	audio-mic	Controls	Microphone gain		needs=DM_MIC=1
 DM_PRESENT_SNAP	toggle	-	DM_GAME_PRESENT_SNAP	gfxapi:nvn	Performance	Frame buffering	Up to one frame more display latency.
 DM_PSO_MTL4	toggle	-	1	gfxapi:nvn	Performance	Metal 4 pipelines	Keeps a pipeline archive; uses more memory.
 DM_PSO_PREBUILD	toggle	-	1	gfxapi:nvn	Performance	Pipeline prebuild	The first start waits a few minutes for it, once.	needs=DM_PSO_MTL4=1

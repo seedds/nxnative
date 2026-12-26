@@ -38,6 +38,7 @@ int dm_audio_input_platform_device_available(void) { return atomic_load_explicit
 int dm_audio_input_platform_prepare(void) { return dm_audio_input_platform_device_available() ? 0 : -1; }
 int dm_audio_input_platform_start(void) { return dm_audio_input_platform_device_available() ? 0 : -1; }
 void dm_audio_input_platform_close(void) { }
+void dm_audio_input_platform_session_release(void) { }
 int dm_audio_input_platform_failed(void) { return !dm_audio_input_platform_device_available(); }
 int dm_audio_input_platform_route_changed(void) { return 0; }
 void dm_audio_input_platform_info(char name[0x100], char uid[0x100], double *sample_rate, int *channels) {

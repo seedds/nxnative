@@ -188,6 +188,10 @@ dm/host/audio_input.*	hle:*InputStream*	SDK polling microphone queues, format co
 dm/host/audio_input.*	hle:*AudioIn*	legacy AudioIn capture queue backed by the shared microphone core
 dm/host/audio_input_mac.m	hle:*InputStream*	Mac microphone capture and hot-plug recovery
 dm/host/audio_input_mac.m	hle:*AudioIn*	Mac microphone capture and hot-plug recovery for legacy AudioIn
+dm/host/audio_input_ios.m	hle:*InputStream*	iOS RemoteIO microphone capture and route-change recovery
+dm/host/audio_input_ios.m	hle:*AudioIn*	iOS RemoteIO microphone capture and route-change recovery for legacy AudioIn
+dm/host/ios_audio_session.h	hle:*InputStream*	iOS AVAudioSession Playback/PlayAndRecord policy and input format bounds
+dm/host/ios_audio_session.h	hle:*AudioIn*	iOS AVAudioSession Playback/PlayAndRecord policy and input format bounds
 dm/host/audio_input_dualsense*	hle:*InputStream*	A DualSense on USB: its matching HID controller selected and unmuted when capture opens
 dm/host/audio_input_dualsense*	hle:*AudioIn*	A DualSense on USB: its matching HID controller selected and unmuted when legacy AudioIn opens
 dm/host/dualsense_mic*	hle:*InputStream*	The DualSense SetState report and USB audio-to-HID matcher

@@ -130,7 +130,7 @@ Shows the frames per second at the top left.
 
 ## Controls
 
-**Microphone (Mac).** Apps that support microphone input have this switch off by default. Turn it on and press Play to grant macOS access. The first enabled launch can ask even if the settings window is hidden. Choose an input device while the switch is on. Microphone gain is under Advanced settings.
+**Microphone.** Apps that support microphone input have this switch off by default. Turn it on and press Play to grant microphone access. The first enabled launch can ask even if the settings screen is hidden. On Mac, choose an input device while the switch is on; on iPhone and iPad, capture follows the active system input route (built-in mic, wired headset, or USB-C mic). Microphone gain is under Advanced settings.
 
 ### LAN play
 

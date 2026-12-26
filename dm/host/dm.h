@@ -119,7 +119,7 @@ typedef struct {
     uint64_t ue_malloc_obj;    // UE3's static GMalloc object in main's bss (ue_malloc.py find_ue3); 0 = UE4/5 Binned3 (OBS_UE_MALLOC) or none
     uint64_t ue_malloc_cut;    // UE3 GMalloc constructor skip cut offset and instruction word checked before installing
     uint32_t ue_malloc_cut_insn;
-    struct { char name[32]; uint64_t off; } ue_cvar[8];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
+    struct { char name[40]; uint64_t off; } ue_cvar[8];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
     int n_ue_cvar;
     uint64_t fps_target_ptr;   // target rate at [main + fps_target_ptr] + fps_target_field (fps_target.py); 0 = none
     uint64_t lanoire_render_skip;   // native render-skip flag; the target field then holds L.A. Noire's clock in ticks/s

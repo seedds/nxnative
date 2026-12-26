@@ -1,6 +1,6 @@
 # Hogwarts Legacy (`0100F7E00C70E000`)
 
-Bring-up of the original Switch release with update 1.0.5 (`v327680`, in-game build 1396612). It uses Unreal Engine 4.27, Nintendo SDK 17.5.4, NVN API 55.15, Wwise audio and Bink movies. The host loads `main`, `subsdk0` (NintendoSDK_movie) and `sdk` and reports all five accompanying add-on packages.
+Bring-up of the original Switch release with update 1.0.5 (`v327680`, in-game build 1396612). Update 1.0.4 (`v262144`) runs from the same profile (see Mac verification). It uses Unreal Engine 4.27, Nintendo SDK 17.5.4, NVN API 55.15, Wwise audio and Bink movies. The host loads `main`, `subsdk0` (NintendoSDK_movie) and `sdk` and reports all five accompanying add-on packages.
 
 ## Memory and graphics
 
@@ -18,6 +18,15 @@ The profile defaults to 60 fps. The launcher offers 30 fps as well. The shared U
 
 On the M4 Pro, the opening sequence from the same copied save held 30 fps at the original interval and 59.8–60.0 fps in settled samples with the 60 fps target. The 99th-percentile display interval went from 33.34 ms to 16.67 ms in those samples. At the first playable scene, the healing action worked and the camera tutorial held 60.0 fps for two consecutive 300-frame samples, with a 16.67 ms display interval at p99 and no dropped frames. The game saved its next checkpoint. Later areas and iOS gameplay at 60 fps remain unverified.
 
+## Render resolution
+
+Docked, the game renders its 3D scene at 1280x720 (or less) and enlarges it to 1920x1080: its scene textures come from a fixed extent, the constant `(1280, 720)` in main's data, and the Switch device profile sets `r.DynamicRes.MaxScreenPercentage` to 66.66. The profile's `render_res 100` makes the host write the extent and both screen percentages for the output's own size on update 1.0.4, so the scene renders at 1920x1080 on the Mac. [A fixed scene size under a screen percentage](../../../docs/reference/rendering.md#a-fixed-scene-size-under-a-screen-percentage).
+
+- On an M1 Pro at 100 %, GPU time was 10.7 ms a frame at 60 fps (8 ms at the game's own size).
+- At 200 % (`DM_RENDER_RES=200`, 3840x2160) the game ran out of memory in the 3285 MB pool; with `DM_APP_POOL_MB=6144` it ran at about 40 fps. The game resets the percentages when it applies its settings after load; the host writes them back on the next present.
+- Both sizes were played on the current host (2026-12-25): 1080p looked sharp and smooth, and at 200 % several outfits, long robes included, showed no cloth jitter. An older host had shown robe vertices jumping at 200 % only.
+- Update 1.0.5's extent addresses are not known, so its scene keeps the game's own size.
+
 ## Mac verification
 
 On an Apple M4 Pro with macOS 27.2.1 and Xcode 27.2 (27B52), the visible test with the full shader library reached the WB Games license screen through display language, audio language and accessibility options. Input uses the left stick to move the on-screen cursor, A to select, and Y to continue from accessibility options. The setup screens held 30 fps with 33.34 ms p99 on-screen intervals in settled samples, about 2.5 GiB process footprint and zero audio underruns.
@@ -29,6 +38,8 @@ The player completed setup and reached the first controllable gameplay in the sa
 The reported language-screen stall coincided with the window losing focus. Presents resumed when focus returned, including after gaps of 14.5 and 8.9 seconds. On a fresh save, a scripted seven-second loss of guest focus on the display-language menu stopped presents for 7.09 seconds. The game resumed rendering and advanced to the audio-language menu on input. This is the game's focus pause.
 
 The host rebuilt with the buffer-texture fixes loaded the signed Mac bundle's resources and advanced from display language to audio language on a separate test save. After the storage and cube comparison fixes, the final Mac host loaded the signed bundle's resources and produced 882 frames without a red line on another test save.
+
+On an Apple M1 Pro, update 1.0.4 (`v262144`, `main` build `2980e59c32a0e147`) built from this profile with the NSP script (`--platform mac`) and its own decoded shaders: 81,153 shaders split to 65,128, all translated. The profile has no fixed-address fixes, so nothing a 1.0.5 build gates is missing on 1.0.4. A late-game save loaded and played for about six minutes with the host's cheat loader on, with no red line and no missing shader; GPU time was about 8–9 ms per frame.
 
 ## iOS build
 
@@ -42,7 +53,13 @@ Xcode 27.2 built an arm64 IPA for iOS 26.0 or later. The archive contains the ga
 - [Server environment queries without nsd](../../../docs/reference/services.md#server-environment-queries-without-nsd).
 - [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name).
 - [Hardware Opus isolated on host libopus (guest libopus symbol collision)](../../../docs/reference/audio.md#hardware-opus-isolated-on-host-libopus-guest-libopus-symbol-collision).
+- [A fixed scene size under a screen percentage](../../../docs/reference/rendering.md#a-fixed-scene-size-under-a-screen-percentage).
 
 ## Open
 
 - iOS device gameplay, later areas and standalone base-game startup remain unverified. The first Mac gameplay check did not reach the storage-binding shader or the cube shadow comparisons.
+- Seen on 1.0.4 with an older host (an independent port of November 2026, before this profile) and not yet checked on the current one:
+  - White flashes near goblins, sometimes the whole screen: one or two pixels at 65504 (the half-float maximum) in the RGBA16F translucency target, written by indirect GPU-particle draws of pixel shader `61c8c4c8ccb08c30` (vertex `09ed0b0a21f9db7d`) and probably `a047bc1753f1ff8d` (vertex `e90afd1da7ba14b4`). The pixel shader only scales the particle's vertex colour, so the value likely comes from the particle simulation's buffers or their ordering, not the shader. Open.
+  - An Unreal fatal error (`main+0x577cb14`) twice after long sessions with the game's time dilation at 2 (a speed cheat), and when teleporting into Hogwarts' sub-levels. The message text was not logged. Open; unknown whether it happens at normal speed.
+  - Destruction smoke very opaque and bright white in dark rooms. Open.
+  - Faces blurry for a moment after cutscene cuts while texture streaming catches up (`r.Streaming.FramesForFullUpdate`). Open.

@@ -699,7 +699,15 @@ static void mem_init(void) {
 // and hands the whole block to its own StandardAllocator (main+0x32137a0) -- so heap size = pool − image footprint, it has only as much as the host reports.
 // Previously 3 GB was reported here and SetHeapSize never failed: the heap was about 150 MB smaller than on the real device, at the run entry peak the main heap had only about 18 MB left, and under high local load a timing shift made a 128 KB request return null,
 // which the guest writes to without a null check (CRASH main+0x1b36138, re-verified after merge with inv_tap).
-#define APP_POOL DM_GAME_APP_POOL   // game profile app_pool (Mario 0xCD500000)
+// DM_APP_POOL_MB overrides it (Mac): a machine with memory to spare can report a larger pool, which a game that sizes its own pools from it can use (Hogwarts Legacy's
+// scene textures at DM_RENDER_RES 200, 3840x2160, ran out of memory in the 3285 MB pool and ran in 6 GB). Read once; never below the profile's value
+static uint64_t app_pool(void) {
+    static uint64_t v;
+    if (!v) { const char *e = getenv("DM_APP_POOL_MB"); uint64_t m = e ? strtoull(e, NULL, 0) << 20 : 0; v = m > DM_GAME_APP_POOL ? m : DM_GAME_APP_POOL;
+              if (m > DM_GAME_APP_POOL) LOG("[mem] application pool %.2f GB (DM_APP_POOL_MB; the profile's is %.2f GB)", v / 1073741824.0, DM_GAME_APP_POOL / 1073741824.0); }
+    return v;
+}
+#define APP_POOL app_pool()   // game profile app_pool (Mario 0xCD500000), or DM_APP_POOL_MB
 // Giant bss (modules with the patch area before the base, patch_nso.py FAR): the image bytes beyond the file part. Used memory was reported as "heap + 64 MB", where the 64 MB covers ordinary modules' code and data (Mario's two modules are about 74 MB together,
 // and the heap it opens = pool − 64 MB − 1.75 GB virtual address memory − 1 MB = 0x5be00000, as on hardware); Metroid Dread's main has about 1.8 GB of bss, the engine's static heap, which the Switch counts as used;
 // without it the game asks for pool − 64 MB = 3.15 GB of heap

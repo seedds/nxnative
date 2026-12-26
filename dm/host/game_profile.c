@@ -131,6 +131,7 @@ static void apply_kv(dm_game_t *g, const char *k, const char *v, const char *v2)
     else if (!strcmp(k, "fps_target") && parse_int(v, &iv)) g->fps_target = iv;
     else if (!strcmp(k, "fps_max") && parse_int(v, &iv)) g->fps_max = iv;
     else if (!strcmp(k, "fps_hold") && parse_int(v, &iv)) g->fps_hold = iv;
+    else if (!strcmp(k, "render_res") && parse_int(v, &iv)) g->render_res = iv;
     else if (!strcmp(k, "ue_texture_pool") && parse_int(v, &iv)) g->ue_texture_pool = iv;
     else if (!strcmp(k, "ue_fps_cvar")) g->ue_fps_cvar = prof_dup(v);
     else if (!strcmp(k, "present_snap") && parse_int(v, &iv)) g->present_snap = iv;

@@ -1,4 +1,4 @@
-# Hogwarts Legacy, original Switch release, update 1.0.5. See README.md for bring-up and verification.
+# Hogwarts Legacy, original Switch release, updates 1.0.4 and 1.0.5. See README.md for bring-up and verification.
 
 # ---- Identity ----
 title_id	0100F7E00C70E000
@@ -11,6 +11,7 @@ app_category	public.app-category.games
 pad_layout	full
 
 # ---- Versions ----
+build	v262144	1.0.4	main=2980e59c32a0e147b47dc3a65dc2ec28	subsdk0=d0c48eef6dc2f1e7ac8b8dd5b5b03a60	sdk=1ea0b9fe6cd6867b18e374a5d53d7950
 build	v327680	1.0.5	main=0c00fc37b0610fbdb2cf73aed0cc73e7	subsdk0=d0c48eef6dc2f1e7ac8b8dd5b5b03a60	sdk=1ea0b9fe6cd6867b18e374a5d53d7950
 package	v327680
 shader_versions	v327680
@@ -30,6 +31,8 @@ sys_resource	0x1000000
 # ---- Graphics ----
 depth_mode	zero
 fps_target	60
+# The scene renders at 1280x720 docked whatever the output (a fixed extent in main's data); 100 = native 1920x1080 on the Mac (hle_renderres.c; README.md, Render resolution)
+render_res	100
 
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

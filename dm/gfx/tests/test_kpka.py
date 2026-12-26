@@ -1,4 +1,4 @@
-"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, Kunitsu-Gami's (0x110-byte entries at +0x10), PRAGMATA's (block table, 0x110-byte entries at +0x18) and Resident Evil 4's (0x60-byte stage record headers)."""
+"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, Kunitsu-Gami's (0x110-byte entries at +0x10), PRAGMATA's (block table, 0x110-byte entries at +0x18), STREET FIGHTER 6's (0x108-byte entries with 0x58-byte stage records) and Resident Evil 4's (0x60-byte stage record headers)."""
 from pathlib import Path
 import re
 import struct
@@ -19,16 +19,18 @@ def nvn2(stage_byte, sph_type):
     return bytes(ctl), code
 
 
-def sdf(layout, stages):
-    """One SDF entry with stages {slot: (ctl, code)} in layout 0 (Monster Hunter Rise), 1 (Kunitsu-Gami), 2 (PRAGMATA) or 3 (Resident Evil 4)"""
+def sdf(layout, *entries):
+    """SDF entries, each with stages {slot: (ctl, code)}, in layout 0 (Monster Hunter Rise), 1 (Kunitsu-Gami), 2 (PRAGMATA), 3 (Resident Evil 4) or 4 (STREET FIGHTER 6)"""
     base, size, lens, at = kpka.SDF_LAYOUTS[layout]
-    head = b'SDF\0' + struct.pack('<HH', 1, 1) + bytes(base - 8)
-    body, offs, o = b'', [0] * 6, base + size
-    for slot, (ctl, code) in stages.items():
-        rec = bytes(lens) + struct.pack('<II', len(ctl), len(code)) + bytes(at - lens - 8) + ctl + code
-        offs[slot] = o + len(body); body += rec
-    entry = bytearray(size); struct.pack_into('<6Q', entry, 0x10, *offs)
-    return head + bytes(entry) + body
+    head = b'SDF\0' + struct.pack('<HH', 1, len(entries)) + bytes(base - 8)
+    body, table, o = b'', b'', base + size * len(entries)
+    for stages in entries:
+        offs = [0] * 6
+        for slot, (ctl, code) in stages.items():
+            rec = bytes(lens) + struct.pack('<II', len(ctl), len(code)) + bytes(at - lens - 8) + ctl + code
+            offs[slot] = o + len(body); body += rec
+        entry = bytearray(size); struct.pack_into('<6Q', entry, 0x10, *offs); table += bytes(entry)
+    return head + table + body
 
 
 class SdfTests(unittest.TestCase):
@@ -40,6 +42,17 @@ class SdfTests(unittest.TestCase):
                 self.assertEqual([(st, c, k) for _, st, c, k in got], [('vs', *vs), ('ps', *ps)])
                 self.assertEqual(kpka.sdf_layout(sdf(layout, {0: vs}), 1, 'x'), kpka.SDF_LAYOUTS[layout])
                 self.assertEqual(kpka.sdf_layout(sdf(layout, {5: cs}), 1, 'x'), kpka.SDF_LAYOUTS[layout])
+
+    def test_street_fighter_6_entries(self):   # Monster Hunter Rise's 0x108-byte entries with PRAGMATA's 0x58-byte stage records: no other layout fits two of them
+        vs, ps, cs = nvn2(0, 1), nvn2(0, 5), nvn2(5, 0)
+        d = sdf(4, {0: vs, 4: ps}, {5: cs})
+        self.assertEqual(kpka.sdf_layout(d, 2, 'x'), kpka.SDF_LAYOUTS[4])
+        self.assertEqual([(st, c, k) for _, st, c, k in kpka.sdf_shaders(d, 'x')], [('vs', *vs), ('ps', *ps), ('cs', *cs)])
+
+    def test_one_entry_whose_layouts_differ_only_in_entry_length(self):   # Kunitsu-Gami's and STREET FIGHTER 6's layouts read one entry alike (7 of STREET FIGHTER 6's files)
+        vs, ps = nvn2(0, 1), nvn2(0, 5)
+        self.assertEqual(kpka.sdf_layout(sdf(1, {0: vs, 4: ps}), 1, 'x'), kpka.SDF_LAYOUTS[1])
+        self.assertEqual([st for _, st, _, _ in kpka.sdf_shaders(sdf(4, {0: vs, 4: ps}), 'x')], ['vs', 'ps'])
 
     def test_mesh_shader_in_the_hull_slot(self):   # PRAGMATA keeps mesh shaders in the hull slot
         got = kpka.sdf_shaders(sdf(2, {1: nvn2(7, 3), 4: nvn2(0, 5)}), 'x')

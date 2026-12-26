@@ -3734,8 +3734,10 @@ void mtl_q2_force_full_barrier(void) { g_q2_force_full = 1; }
 static int g_q2_used_render;
 static void q2_haz_sub_reset(void);
 static void q2_haz_note_write_pages(uint64_t addr, uint64_t len);
+static uint64_t g_q2_sub_enc0;
 void mtl_sub_begin(void) {
     g_q2_used_render = 0;
+    g_q2_sub_enc0 = g_cm_enc;
     if (q2_active_sub()) {
         g_last_end_relaxed = (g_cur_serial == g_m0_serial && !g_q2_force_full) ? g_m0_rel : 0;
         g_game_barrier = g_m0_gb;
@@ -4301,6 +4303,7 @@ static inline void enc_b_copy_texture_buffer(id e, id<MTLTexture> s, NSUInteger 
 static inline void enc_b_copy_buffer_texture_opt(id e, id<MTLBuffer> s, NSUInteger so, NSUInteger row, NSUInteger img, MTLSize z, id<MTLTexture> d, NSUInteger sl, NSUInteger lv, MTLOrigin o, MTLBlitOption opt) { fbd_written(d); if (e == g_blit) tex_wf_note_tex(d); [e copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:z toTexture:d destinationSlice:sl destinationLevel:lv destinationOrigin:o options:opt]; }
 static inline void enc_b_copy_texture_buffer_opt(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin o, MTLSize z, id<MTLBuffer> d, NSUInteger doff, NSUInteger row, NSUInteger img, MTLBlitOption opt) { [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:o sourceSize:z toBuffer:d destinationOffset:doff destinationBytesPerRow:row destinationBytesPerImage:img options:opt]; }
 static inline void enc_b_copy_texture(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin so, MTLSize z, id<MTLTexture> d, NSUInteger dl, NSUInteger dv, MTLOrigin doo) { fbd_written(d); if (e == g_blit) tex_wf_note_tex(d); [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:so sourceSize:z toTexture:d destinationSlice:dl destinationLevel:dv destinationOrigin:doo]; }
+static inline void enc_b_gen_mips(id e, id<MTLTexture> t) { fbd_written(t); if (e == g_blit) tex_wf_note_tex(t); [e generateMipmapsForTexture:t]; }
 static void blit_note(void);   // Per-pass dump: a copy / buffer update ended the render pass (defined after PD)
 // Ordering inside the copy encoder: Metal 4 does not order copies / fills within one encoder (no automatic hazard tracking); an operation reading or writing a range an earlier one wrote needs an intra-encoder barrier.
 // Without it, SMBW's two updates per frame to the same uniform slot ("write 4 bytes −1, then 16 bytes of coefficients") occasionally landed in reverse order; the fountain water wave simulation took −1 as its self coefficient, diverged, and the water vertices were pushed to the top of the screen.
@@ -6435,8 +6438,34 @@ static int post_claim(post_rec *r, uint64_t fence) {
 // moved or not, sets the timeline's end to its own end as its reports read it, so no later report reads earlier than one of it. A submission completed by a SyncWait that woke on the
 // GPU's signal before its feedback (post_early) is placed by the times post_complete estimates for it
 // ---------- DM_NVN_MTLQ2 (Phase 1 async-compute second Metal 4 queue + T-211 sync fixes) ----------
-enum { Q2S_ALL, Q2S_Q1, Q2S_KEPT, Q2S_KEPT_UP, Q2S_KEPT_SEG, Q2S_KEPT_REP, Q2S_KEPT_REND, Q2S_WAIT_Q0, Q2S_WAIT_Q1, Q2S_DONE, Q2S_CHAIN, Q2S_HANDOFF, Q2S_UPLOAD, Q2S_PRESENT, Q2S_PRESENTQ1, Q2S_UPWAIT, Q2S_SEGWAIT, Q2S_OOO, Q2S_N };
+enum { Q2S_ALL, Q2S_Q1, Q2S_KEPT, Q2S_KEPT_UP, Q2S_KEPT_SEG, Q2S_KEPT_REP, Q2S_KEPT_REND, Q2S_KEPT_SER, Q2S_WAIT_Q0, Q2S_WAIT_Q1, Q2S_DONE, Q2S_CHAIN, Q2S_HANDOFF, Q2S_UPLOAD, Q2S_PRESENT, Q2S_PRESENTQ1, Q2S_UPWAIT, Q2S_SEGWAIT, Q2S_OOO, Q2S_N };
 static int g_q2_want, g_q2_mq, g_q2_upl_dirty, g_up_gpu_read, g_up_reuse;
+// Serial ping-pong detector for DM_NVN_MTLQ2: a compute-only NVN queue whose pieces always wait on Q0 and immediately block Q0's next
+// submission adds two cross-queue shared-event handoffs per piece with zero GPU overlap and breaks SUB_MERGE batching. Track whether each
+// Q1 burst overlapped independent Q0 work; if < 12.5% of a 64-piece window overlapped, keep routing on Q0 for 600 frames before re-probing.
+enum { Q2_SER_WINDOW = 64, Q2_SER_PAUSE_FRAMES = 600 };
+static uint32_t g_q2_pend_q1, g_q2_ser_win, g_q2_ser_ovl;
+static int g_q2_pend_ovl;
+static uint64_t g_q2_ser_until_frame;
+static void q2_ser_settle(void) {
+    if (!g_q2_pend_q1) return;
+    uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (!f) { g_q2_pend_q1 = 0; g_q2_pend_ovl = 0; return; }   // do not demote during pre-frame-1 boot/init or synthetic frame-0 tests
+    g_q2_ser_win += g_q2_pend_q1;
+    if (g_q2_pend_ovl) g_q2_ser_ovl += g_q2_pend_q1;
+    g_q2_pend_q1 = 0;
+    g_q2_pend_ovl = 0;
+    if (g_q2_ser_win >= Q2_SER_WINDOW) {
+        if (g_q2_ser_ovl * 8u < g_q2_ser_win) {
+            g_q2_ser_until_frame = f + Q2_SER_PAUSE_FRAMES;
+            static int logged;
+            if (!logged++) MLOG("[mtlq2] serial compute ping-pong detected (%u/%u Q1 pieces overlapped Q0): keeping Q1 on Q0 for %u frames before re-probing",
+                                g_q2_ser_ovl, g_q2_ser_win, (unsigned)Q2_SER_PAUSE_FRAMES);
+        }
+        g_q2_ser_win = 0;
+        g_q2_ser_ovl = 0;
+    }
+}
 static uint64_t g_q2_need[2], g_q2_up_fence0;
 static _Atomic uint8_t g_fmq[POST_RING];
 static _Atomic uint64_t g_fdone[POST_RING];
@@ -6493,7 +6522,7 @@ static void q2_gpu_lost_release(void) {
 // Post-present Q0->Q1 ordering: queue 0's first commit after a present waits on the GPU for the second queue's last commit before that present.
 // One wait per frame at the present boundary bounds cross-frame ring-buffer / bindless texture-pool (NVN_RB_TEXP) and SSBO reuse across frames without serializing intra-frame overlap.
 static uint64_t g_q2_pp;
-void mtl_q2_present_mark(void) { if (q2_on()) { uint64_t v = mtl_q2_last(1); if (v > g_q2_pp) g_q2_pp = v; } }
+void mtl_q2_present_mark(void) { if (q2_on()) { q2_ser_settle(); uint64_t v = mtl_q2_last(1); if (v > g_q2_pp) g_q2_pp = v; } }
 static void q2_present_rule(void) {
     if (!g_q2_pp || g_q2_mq != 0) return;
     uint64_t v = g_q2_pp; g_q2_pp = 0;
@@ -6505,17 +6534,17 @@ static void q2_log_line(const char *tag, uint64_t f) {
     uint64_t q0 = all >= q1 ? all - q1 : 0;
     uint64_t kept = atomic_load(&g_q2_stat[Q2S_KEPT]), kept_up = atomic_load(&g_q2_stat[Q2S_KEPT_UP]);
     uint64_t kept_seg = atomic_load(&g_q2_stat[Q2S_KEPT_SEG]), kept_rep = atomic_load(&g_q2_stat[Q2S_KEPT_REP]);
-    uint64_t kept_rnd = atomic_load(&g_q2_stat[Q2S_KEPT_REND]);
+    uint64_t kept_rnd = atomic_load(&g_q2_stat[Q2S_KEPT_REND]), kept_ser = atomic_load(&g_q2_stat[Q2S_KEPT_SER]);
     uint64_t q1w = atomic_load(&g_q2_stat[Q2S_WAIT_Q1]), q0w = atomic_load(&g_q2_stat[Q2S_WAIT_Q0]);
     uint64_t pw = atomic_load(&g_q2_stat[Q2S_PRESENT]) + atomic_load(&g_q2_stat[Q2S_PRESENTQ1]);
     uint64_t ooo = atomic_load(&g_q2_stat[Q2S_OOO]), segw = atomic_load(&g_q2_stat[Q2S_SEGWAIT]);
-    if (f) MLOG("[mtlq2] %s F%llu q1_pieces=%llu q0_pieces=%llu kept=%llu (up=%llu seg=%llu rep=%llu rnd=%llu) q1_waits=%llu q0_waits=%llu present_waits=%llu seg_waits=%llu ooo=%llu",
+    if (f) MLOG("[mtlq2] %s F%llu q1_pieces=%llu q0_pieces=%llu kept=%llu (up=%llu seg=%llu rep=%llu rnd=%llu ser=%llu) q1_waits=%llu q0_waits=%llu present_waits=%llu seg_waits=%llu ooo=%llu",
                 tag, (unsigned long long)f, (unsigned long long)q1, (unsigned long long)q0, (unsigned long long)kept,
-                (unsigned long long)kept_up, (unsigned long long)kept_seg, (unsigned long long)kept_rep, (unsigned long long)kept_rnd,
+                (unsigned long long)kept_up, (unsigned long long)kept_seg, (unsigned long long)kept_rep, (unsigned long long)kept_rnd, (unsigned long long)kept_ser,
                 (unsigned long long)q1w, (unsigned long long)q0w, (unsigned long long)pw, (unsigned long long)segw, (unsigned long long)ooo);
-    else MLOG("[mtlq2] %s q1_pieces=%llu q0_pieces=%llu kept=%llu (up=%llu seg=%llu rep=%llu rnd=%llu) q1_waits=%llu q0_waits=%llu present_waits=%llu seg_waits=%llu ooo=%llu",
+    else MLOG("[mtlq2] %s q1_pieces=%llu q0_pieces=%llu kept=%llu (up=%llu seg=%llu rep=%llu rnd=%llu ser=%llu) q1_waits=%llu q0_waits=%llu present_waits=%llu seg_waits=%llu ooo=%llu",
               tag, (unsigned long long)q1, (unsigned long long)q0, (unsigned long long)kept,
-              (unsigned long long)kept_up, (unsigned long long)kept_seg, (unsigned long long)kept_rep, (unsigned long long)kept_rnd,
+              (unsigned long long)kept_up, (unsigned long long)kept_seg, (unsigned long long)kept_rep, (unsigned long long)kept_rnd, (unsigned long long)kept_ser,
               (unsigned long long)q1w, (unsigned long long)q0w, (unsigned long long)pw, (unsigned long long)segw, (unsigned long long)ooo);
 }
 static void q2_frame_log(uint64_t f) {
@@ -6558,6 +6587,7 @@ static void q2_seg_waits(void) {
         g_q1_alloc_used = 0;
     }
     if (!v || mtl_fence_done(v)) return;
+    q2_ser_settle();
     if (rec_q2_wait(0, 1, v)) {
         atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
         atomic_fetch_add(&g_q2_stat[Q2S_SEGWAIT], 1);
@@ -6662,6 +6692,7 @@ static void q2_haz_reset_all(void) {
     g_q2_haz_over_r[0] = g_q2_haz_over_r[1] = 0;
     g_q2_any_w[0] = g_q2_any_w[1] = 0;
     g_q2_any_r[0] = g_q2_any_r[1] = 0;
+    g_q2_pend_q1 = 0; g_q2_pend_ovl = 0; g_q2_ser_win = 0; g_q2_ser_ovl = 0; g_q2_ser_until_frame = 0;
     q2_haz_sub_reset();
 }
 static inline int q2_haz_sub_add(uintptr_t k, unsigned idx, uintptr_t *htk, uint32_t *htg, uintptr_t *list, int *n, int *over) {
@@ -6777,12 +6808,18 @@ static int q2_route(void) {
         for (size_t i = 0; i < g_npost; i++)
             if (g_post[i].kind != 1 && g_post[i].kind != 2 && g_post[i].kind != POST_BUFFER_COPY && g_post[i].kind != POST_SHADOW_WB && g_post[i].kind != POST_LOOP_HIT)
                 hostpost = 1;
-        if (g_q2_upl_dirty || hostpost || g_sub_segs || g_q2_used_render) {
+        int ser_paused = 0;
+        if (g_q2_ser_until_frame) {
+            if (atomic_load_explicit(&g_cur_frame, memory_order_relaxed) < g_q2_ser_until_frame) ser_paused = 1;
+            else g_q2_ser_until_frame = 0;
+        }
+        if (g_q2_upl_dirty || hostpost || g_sub_segs || g_q2_used_render || ser_paused) {
             atomic_fetch_add(&g_q2_stat[Q2S_KEPT], 1);
             if (g_q2_upl_dirty) atomic_fetch_add(&g_q2_stat[Q2S_KEPT_UP], 1);
             if (g_sub_segs) atomic_fetch_add(&g_q2_stat[Q2S_KEPT_SEG], 1);
             if (hostpost) atomic_fetch_add(&g_q2_stat[Q2S_KEPT_REP], 1);
             if (g_q2_used_render) atomic_fetch_add(&g_q2_stat[Q2S_KEPT_REND], 1);
+            if (ser_paused) atomic_fetch_add(&g_q2_stat[Q2S_KEPT_SER], 1);
         } else mq = 1;
     }
     if (mq == 1 && g_q2_up_fence0 && !mtl_fence_done(g_q2_up_fence0) && g_q2_up_fence0 > g_q2_need[0]) {
@@ -6977,12 +7014,14 @@ static void cb_commit(DmCommitFB *o, int end) {   // end: REC_CMT_NOW / REC_CMT_
 static void q2_dep_note(int mq, uint64_t fence) { atomic_store_explicit(&g_q2_dep[fence % POST_RING], g_q2_waited[mq], memory_order_release); }
 static void q2_commit(DmCommitFB *o, uint64_t fence, int lost_test) {
     int mq = g_q2_mq, other = 1 - mq;
-    uint64_t wait_v = g_q2_need[other];
+    uint64_t wait_v = g_q2_need[other], dep_v = wait_v;
     if (wait_v && mtl_fence_done(wait_v)) {
         atomic_fetch_add(&g_q2_stat[Q2S_DONE], 1);
         wait_v = 0;
     }
     if (mq == 0) {
+        if (dep_v) q2_ser_settle();
+        else if (g_q2_pend_q1 && (g_cm_enc > g_q2_sub_enc0 || g_sub_segs)) g_q2_pend_ovl = 1;
         // Preserve stock SUB_MERGE=1 batching on Q0 (both off and on arms of DM_NVN_MTLQ2):
         // only flush held Q0 command buffers when a Q0->Q1 wait must precede this commit.
         // Signal g_evq[0] (Q0-only completion), NOT g_ev: g_ev tracks both-queues completion (g_done)
@@ -7005,6 +7044,11 @@ static void q2_commit(DmCommitFB *o, uint64_t fence, int lost_test) {
         if (!q2_wait_claim(1, wait_v)) wait_v = 0;
         else atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q1], 1);
     }
+    if (!g_q2_pend_q1) {
+        uint64_t q0_last = mtl_q2_last(0);
+        g_q2_pend_ovl = (!dep_v && q0_last && !mtl_fence_done(q0_last)) ? 1 : 0;
+    }
+    g_q2_pend_q1++;
     q2_dep_note(1, fence);
     if (g_rec_cb_singleton && g_cb == (id)g_rec_cb_singleton) {
         atomic_fetch_add_explicit(&g_rx_queued, 1, memory_order_release);
@@ -12744,7 +12788,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
 static int enc_open(void) { return g_enc != nil; }
 // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
 static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t has_color; NSUInteger tw, th; uint64_t serial; int layered;
-    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
+    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint64_t att_bytes; uint8_t dup_omit; } g_pass;
 static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
 // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
 // with nothing between them but state, uniform updates and draws (no game barrier, clear, copy or dispatch: sm_scan), run as one layered pass. Each draw reaches its layer through a vertex
@@ -13865,12 +13909,12 @@ static void *rp_begin_ex_(int clear_only) {
         }
     }
     // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
-    int nload = 0, natt = 0;
+    int nload = 0, natt = 0; uint64_t pass_att_bytes = 0;
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         if (!(att_mask >> i & 1)) continue;
         MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
         if (!c.texture) continue;
-        uint64_t b = att_bytes(c.texture, c.level); natt++; g_bw_store += b; if (c.loadAction == MTLLoadActionLoad) { g_bw_load += b; nload++; }
+        uint64_t b = att_bytes(c.texture, c.level); natt++; pass_att_bytes += b; g_bw_store += b; if (c.loadAction == MTLLoadActionLoad) { g_bw_load += b; nload++; }
         if (R.rt.has_cview[i] && R.rt.cview[i].set_format) PD("V %llu c%d view format %#x (base texture NVN format %#x)", g_stat_pass + 1, i, R.rt.cview[i].format, R.rt.color[i]->d.format);
         PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms%lu lv%lu sl%lu %s mtl=%p", g_stat_pass + 1, i, R.rt.color[i]->serial, (unsigned long)c.texture.pixelFormat,
            (unsigned long)c.texture.width, (unsigned long)c.texture.height, (unsigned long)c.texture.sampleCount, (unsigned long)c.level, (unsigned long)c.slice,
@@ -13881,8 +13925,8 @@ static void *rp_begin_ex_(int clear_only) {
         uint64_t whole = att_bytes(dt ? dt : stt, dt ? pd.depthAttachment.level : pd.stencilAttachment.level);
         int comb = (dt ? dt : stt).pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
         uint64_t db = dt ? (comb ? whole / 5 * 4 : whole) : 0, sb = stt && stt != dt ? (comb ? whole / 5 : whole) : stt ? whole - db : 0;
-        if (dt) { natt++; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
-        if (stt) { natt += !dt; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
+        if (dt) { natt++; pass_att_bytes += db; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
+        if (stt) { natt += !dt; pass_att_bytes += sb; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
         if (dt) PD("P %llu d ser=%llu fmt=%lu %lux%lu %s", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)dt.pixelFormat,
                    (unsigned long)dt.width, (unsigned long)dt.height, pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : "load");
         else if (stt) PD("P %llu s ser=%llu fmt=%lu %lux%lu %s (stencil only)", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)stt.pixelFormat,
@@ -13916,7 +13960,7 @@ static void *rp_begin_ex_(int clear_only) {
                         (R.clear_s && (att_mask & AD_MASK_STENCIL) ? FB_DS_STENCIL : 0);
     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
-        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
+        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.att_bytes = pass_att_bytes; g_pass.dup_omit = dup_omit;
         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = (att_mask >> i & 1) ? pd.colorAttachments[i].texture : nil;
             if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1; q2_haz_note_write(t); } }
         id<MTLTexture> dt = (att_mask & AD_MASK_DEPTH) ? pd.depthAttachment.texture : nil, stt = (att_mask & AD_MASK_STENCIL) ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
@@ -14359,8 +14403,11 @@ static void shmap_read(void) {
     uint64_t fb_c_pass, fb_c_setrt, fb_c_agen, fb_c_fgen, fb_c_spass, fb_c_ugen, fb_c_rcg, fb_c_ubdv, fb_c_pgen; int fb_c_np, fb_c_tb; uint8_t fb_c_cmask, fb_c_has_depth;   // per-shader negative fast path for fb_prepare within an open pass
     uint64_t cbs_seen; uint32_t cbs_runs;   // the command buffer that listed this shader last, and how many have (cbs_note)
     // The argument buffer encoded last time, borrowed from its arena: valid only while ab_pass is the current pass. Keeping it here strongly would pin retired arenas for shaders no longer drawn.
-    uint8_t ab_cbuf_only, ab_pool_ok, ab_pool_n, ad_sh_flags, ab_sbufu_rw_n; uint16_t ab_hu_mask;   // ab_cbuf_only: 0 not decided, 1 patchable via encode_args_patch_cb, 2 not; ab_pool_ok/n/ix: TEXP/SAMPP pool-slot patching; ad_sh_flags: precomputed ad_draw writer/reader flags; ab_sbufu_rw_n: writable SBUFU count recorded at last full encode
-    uint64_t ab_sbufu_rw_addr[4], ab_sbufu_rw_len[4];   // last writable SBUFU ranges for sbw_note replay on block reuse/patch
+    uint8_t ab_cbuf_only, ab_pool_ok, ab_pool_n, ad_sh_flags, ab_sbufu_rw_n, ab_no_rmu, ab_used_sbq, ab_sblen_skipped; uint16_t ab_hu_mask;   // ab_cbuf_only: 0 not decided, 1 patchable via encode_args_patch_cb, 2 not; ab_pool_ok/n/ix: TEXP/SAMPP pool-slot patching; ad_sh_flags: precomputed ad_draw writer/reader flags; ab_sbufu_rw_n: writable SBUFU/linear-IMG count; ab_no_rmu: 0 unbuilt, 1 needs g_rmu, 2 lockless
+    uint8_t ab_sp_ok, ab_sp_tex_n, ab_sp_sampt_n, ab_sp_samp_n, ab_sp_ssbo_n, ab_sbufp_rw_n, ab_sbufp_rw_over;   // incremental dirty-slot patching metadata (encode_args_patch_slots) and writable SBUFP tracking
+    uint8_t ab_sp_tex_ix[24], ab_sp_sampt_ix[24], ab_sp_samp_ix[16], ab_sp_ssbo_ix[16], ab_sbufp_rw_reg[8];
+    uint64_t ab_sbufu_rw_addr[4], ab_sbufu_rw_len[4];   // last writable SBUFU/linear-IMG ranges for sbw_note replay on block reuse/patch
+    uint64_t ab_sbufp_rw_addr[8], ab_sbufp_rw_len[8];   // last writable SBUFP ranges for sbw_note replay on block reuse/patch
     uint64_t ab_hu_dgen, ab_hu_pgen;   // g_hu_gen and pool_gen_cur() when the shader's last full encode read its ab_hu_mask handles
     uint8_t ab_np, ab_ix[23], ab_pool_ix[8]; uint16_t ab_cb_mask; uint8_t ab_has_cbsize, ab_cb_other, ab_cb_direct, ab_cbs_aid, ab_gmem_aid, ab_drv0_aid; uint8_t ab_cb_bix[16];   // rf.b indices of CBUF/CBSIZE bindings for encode_args_patch_cb (0 unbuilt, 1..24 = n+1, 0xff overflow) and TEXP/SAMPP bindings for encode_args_patch_pool
     uint8_t *ab_drv0_cpu; uint64_t ab_drv0_epoch;   // last graphics c0 driver-constant block for base-instance patching in encode_args_patch_cb
@@ -14368,7 +14415,7 @@ static void shmap_read(void) {
     uint8_t ab_gnp, ab_gix[23], ab_sblen_aid, ab_sblen_ok; uint32_t *ab_sblen_cpu; uint64_t ab_sblen_epoch;   // rf.b indices of CBUF/CBSIZE/GEOMETRY/SBUFP/UBOP for g_args_geo_only patching, plus sblen snapshot
     uint64_t ab_sbuf_epoch, ab_sbuf_gen;   // epoch nonzero when this block names a sparse storage page table
     uint8_t bd_sampu, vc_tf, vc_any; uint64_t vc_vgen;   // border_need SAMPU classification (0 unbuilt, 1 no SAMPU, 2 has SAMPU); vconv_bind negative memo
-    __unsafe_unretained id<MTLBuffer> ab_buf; uint8_t *ab_cpu; uint64_t ab_gpu; size_t ab_off; uint64_t ab_pass; uint32_t ab_binst; uint64_t ab_pgen, ab_gen, ab_ugen, ab_mtk_c0_gpu; uint32_t ab_mtk_dim[3];   // ab_gen / ab_ugen: the stage's binding generations it was written at (g_args_gen); ab_pass: serial of the render pass that encoded this argument block - reused only within the same pass (the arena holding a block from another pass / another submission may already have been reclaimed and rewritten); ab_pgen: g_psnap_gen when it was encoded (pools, pool_gpu); ab_mtk_*: NVN2 mesh grid dimensions / indirect c0 slice
+    __unsafe_unretained id<MTLBuffer> ab_buf; uint8_t *ab_cpu; uint64_t ab_gpu; size_t ab_off; uint64_t ab_pass, ab_epoch, ab_ubs_gen; uint32_t ab_binst; uint64_t ab_pgen, ab_gen, ab_other_gen, ab_tgen, ab_sgen, ab_sbgen, ab_ugen, ab_mtk_c0_gpu; uint32_t ab_mtk_dim[3];   // ab_gen / ab_ugen / ab_other_gen / ab_tgen / ab_sgen / ab_sbgen: stage binding generations at encode; ab_pass / ab_epoch / ab_ubs_gen: pass serial (graphics) / arena epoch + coalesce step (compute) for liveness; ab_pgen: g_psnap_gen; ab_mtk_*: NVN2 mesh grid dimensions / indirect c0 slice
     id<MTLLibrary> bflib; int bflib_state; NSMutableArray *bffn;   // bflib: the readable-tile version <key>_bf (state as afn_state), bffn: its functions specialized by their numbers (NvBfFn, bf_fn)
     uint64_t mis[4];   // mis: texture slots 0-255 already reported for a type mismatch (tex_mis_note)
     NSString *ventry; id<MTLFunction> vfn; int vfn_state; uint8_t depth_zero, msl_lib; uint32_t vs_dev_gen;
@@ -17715,15 +17762,20 @@ static uint64_t c2_handle(int stage, unsigned b) {
 // of the stage could write in between, clear it, and leave the first one's block from before the change looking current (PR #2249)
 static uint64_t g_args_seq = NVN_RESOURCE_STAGES, g_args_gen[NVN_RESOURCE_STAGES] = {1, 2, 3, 4, 5, 6, 7}, g_args_ugen[NVN_RESOURCE_STAGES];   // the starting numbers differ per stage: a block is never current on a stage it was not written for
 static uint64_t g_args_ngen[NVN_RESOURCE_STAGES] = {1, 2, 3, 4, 5, 6, 7};   // non-UBO/SSBO stage generation (geo_mesh_encode patches when only g_geo_bind / UBO / SSBO changed)
+static uint64_t g_args_other_gen[NVN_RESOURCE_STAGES] = {1, 2, 3, 4, 5, 6, 7};   // bumped on anything other than UBO/SSBO/TEX/SAMP/compute-program binds (gates encode_args_patch_slots)
+static uint64_t g_tex_gen[NVN_RESOURCE_STAGES], g_samp_gen[NVN_RESOURCE_STAGES], g_ssbo_gen[NVN_RESOURCE_STAGES];
 static uint64_t g_args_ubd_ugen[NVN_RESOURCE_STAGES], g_ubo_sgen[NVN_RESOURCE_STAGES][16], g_ssbo_sgen[NVN_RESOURCE_STAGES][16];   // g_args_ubd_ugen: bumped only when a UBO change can overlap [g_ubd_env_lo, g_ubd_env_hi); g_ubo_sgen / g_ssbo_sgen: per-slot last change seq
+static uint64_t g_tex_sgen[NVN_RESOURCE_STAGES][NTEX], g_samp_sgen[NVN_RESOURCE_STAGES][128];   // per-slot last texture / separate-sampler bind seq
 static uint64_t g_cbsize_gen[NVN_RESOURCE_STAGES] = {1, 2, 3, 4, 5, 6, 7};   // bumped when any UBO slot's bound size or bound/unbound presence changes on a stage
 static uint64_t g_vattr_gen = 1, g_vstream_gen = 1;   // bumped on OP_BIND_VATTR / OP_BIND_VSTREAM and state restores
 static uint32_t g_vbuf_unaligned_mask = 0x10000u;   // bit s: stream s has non-zero size and (address & 3) != 0; bit 16: unknown / rescan needed
 static uint64_t g_args_wrote[NVN_RESOURCE_STAGES];   // g_args_seq when the stage last wrote a block: a stage changed since then needs no new number (ubd_dirty)
-static inline void args_dirty(int st) { uint64_t seq = ++g_args_seq; g_args_gen[st] = seq; g_args_ngen[st] = seq; }
+static inline void args_dirty(int st) { uint64_t seq = ++g_args_seq; g_args_gen[st] = seq; g_args_ngen[st] = seq; g_args_other_gen[st] = seq; }
 static inline void args_dirty_ubo(int st) { g_args_ugen[st] = ++g_args_seq; }
 static inline void args_dirty_ubo_reg(int st, int reg) { uint64_t seq = ++g_args_seq; g_args_ugen[st] = seq; g_ubo_sgen[st][reg] = seq; }
-static inline void args_dirty_ssbo_reg(int st, int reg) { uint64_t seq = ++g_args_seq; g_args_gen[st] = seq; g_ssbo_sgen[st][reg] = seq; }
+static inline void args_dirty_ssbo_reg(int st, int reg) { uint64_t seq = ++g_args_seq; g_args_gen[st] = seq; g_ssbo_gen[st] = seq; g_ssbo_sgen[st][reg] = seq; }
+static inline void args_dirty_tex_slot(int st, int slot) { uint64_t seq = ++g_args_seq; g_args_gen[st] = seq; g_args_ngen[st] = seq; g_tex_gen[st] = seq; g_tex_sgen[st][slot] = seq; }
+static inline void args_dirty_cprog(void) { uint64_t seq = ++g_args_seq; g_args_gen[5] = seq; g_args_ngen[5] = seq; }
 static inline void args_dirty_all(void) { for (int st = 0; st < NVN_RESOURCE_STAGES; st++) { args_dirty(st); g_args_ubd_ugen[st] = g_args_seq; } }
 static inline void cbsize_dirty_all(void) { for (int st = 0; st < NVN_RESOURCE_STAGES; st++) g_cbsize_gen[st]++; }
 static inline int args_changed(int st) { return g_args_gen[st] > g_args_wrote[st] || g_args_ugen[st] > g_args_wrote[st]; }   // a binding of the stage changed since it last wrote a block
@@ -29609,6 +29661,257 @@ static inline void encode_args_patch_cb_slots(uint64_t *p, __unsafe_unretained N
 }
 static inline void ab_note_sbufu_rw(__unsafe_unretained NvShader *sh) {
     for (int i = 0; i < sh->ab_sbufu_rw_n; i++) sbw_note(sh->ab_sbufu_rw_addr[i], sh->ab_sbufu_rw_len[i], SBW_GPU);
+    for (int i = 0; i < sh->ab_sbufp_rw_n; i++) if (sh->ab_sbufp_rw_len[i]) sbw_note(sh->ab_sbufp_rw_addr[i], sh->ab_sbufp_rw_len[i], SBW_GPU);
+}
+static inline int ab_has_rw_replay(__unsafe_unretained NvShader *sh) { return sh->ab_sbufu_rw_n != 0 || sh->ab_sbufp_rw_n != 0; }
+// Whether sh has any binding that accesses g_treg / g_sreg / g_psnap / htab under g_rmu during encode_args_slow.
+static __attribute__((noinline)) int args_need_rmu_build(__unsafe_unretained NvShader *sh) {
+    for (int i = 0; i < sh->rf.nb; i++) {
+        switch (sh->rf.b[i].kind) {
+            case NVN_RB_CBUF: case NVN_RB_SBUFP: case NVN_RB_UBOP: case NVN_RB_SBUFU: case NVN_RB_SBUFQ:
+            case NVN_RB_C1: case NVN_RB_GMEM: case NVN_RB_GMEML: case NVN_RB_SUPPORT: case NVN_RB_CBSIZE:
+            case NVN_RB_TBIAS: case NVN_RB_SBLEN: case NVN_RB_PUSH: case NVN_RB_DRV0: case NVN_RB_DRV2:
+            case NVN_RB_BORDER: case NVN_RB_GEOMETRY: case NVN_RB_AS:
+            case NVN_RB_RT_SCENE: case NVN_RB_RT_PARAMETERS: case NVN_RB_RT_ERRORS:
+            case NVN_RB_RT_INSTANCE_SBT: case NVN_RB_RT_BANK0: case NVN_RB_RT_BANK3:
+                break;
+            default:
+                sh->ab_no_rmu = 1;
+                return 1;
+        }
+    }
+    sh->ab_no_rmu = 2;
+    return 0;
+}
+// Allow-list for incremental dirty-slot patching (encode_args_patch_slots) when TEX / SAMPT / SAMP / SBUFP / CBUF slots change.
+static __attribute__((noinline)) int args_slot_patchable_build(__unsafe_unretained NvShader *sh) {
+    if (!args_cbuf_only(sh) || sh->rf.tbias_n || sh->rf.drv_read[0] || sh->rf.drv_read[2]) { sh->ab_sp_ok = 2; return 0; }
+    int nt = 0, nst = 0, ns = 0, nsb = 0;
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        switch (b->kind) {
+            case NVN_RB_TEX:
+                if ((unsigned)b->reg >= NTEX || nt >= (int)sizeof sh->ab_sp_tex_ix) { sh->ab_sp_ok = 2; return 0; }
+                sh->ab_sp_tex_ix[nt++] = (uint8_t)i;
+                break;
+            case NVN_RB_SAMPT:
+                if (b->bw) break;   // border twin: constant dummy_samp_rid() while !has_border (checked at patch time)
+                if ((unsigned)b->reg >= NTEX || nst >= (int)sizeof sh->ab_sp_sampt_ix) { sh->ab_sp_ok = 2; return 0; }
+                sh->ab_sp_sampt_ix[nst++] = (uint8_t)i;
+                break;
+            case NVN_RB_SAMP:
+                if (b->bw) break;
+                if ((unsigned)b->reg >= 128 || ns >= (int)sizeof sh->ab_sp_samp_ix) { sh->ab_sp_ok = 2; return 0; }
+                sh->ab_sp_samp_ix[ns++] = (uint8_t)i;
+                break;
+            case NVN_RB_SBUFP:
+                if ((unsigned)b->reg >= 16 || nsb >= (int)sizeof sh->ab_sp_ssbo_ix) { sh->ab_sp_ok = 2; return 0; }
+                sh->ab_sp_ssbo_ix[nsb++] = (uint8_t)i;
+                break;
+            case NVN_RB_CBUF: case NVN_RB_CBSIZE: case NVN_RB_C1: case NVN_RB_SUPPORT:
+            case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_PUSH: case NVN_RB_BORDER:
+            case NVN_RB_GEOMETRY: case NVN_RB_SBLEN: case NVN_RB_GMEM:
+            case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_TEXQUERY:
+            case NVN_RB_IMG: case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_TBUFU: case NVN_RB_SBUFU: case NVN_RB_IMGU:
+                break;
+            case NVN_RB_IMGP:
+                if (b->rw || b->atom) { sh->ab_sp_ok = 2; return 0; }
+                break;
+            default:
+                sh->ab_sp_ok = 2; return 0;
+        }
+    }
+    sh->ab_sp_tex_n = (uint8_t)nt; sh->ab_sp_sampt_n = (uint8_t)nst; sh->ab_sp_samp_n = (uint8_t)ns; sh->ab_sp_ssbo_n = (uint8_t)nsb;
+    sh->ab_sp_ok = 1;
+    return 1;
+}
+static inline __attribute__((always_inline)) int args_slot_patchable(__unsafe_unretained NvShader *sh) {
+    if (__builtin_expect(g_res_check_on, 0)) return 0;
+    if (__builtin_expect(sh->ab_sp_ok != 0, 1)) return sh->ab_sp_ok == 1;
+    return args_slot_patchable_build(sh);
+}
+static inline __attribute__((always_inline)) int ab_block_live(__unsafe_unretained NvShader *sh, int nvn_stage) {
+    if (!sh->ab_buf || sh->ab_sbufp_rw_over) return 0;
+    if (nvn_stage == 5) return sh->ab_epoch == g_arena_epoch && sh->ab_ubs_gen == g_ubs_gen && !sh->rf.drv_read[0] && (!sh->ab_used_sbq || sh->ab_hu_dgen == g_hu_gen);
+    return sh->ab_pass == g_pass.serial;
+}
+static __attribute__((noinline)) int encode_args_patch_slots(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, int render_binding) {
+    if (__builtin_expect((unsigned)nvn_stage >= NVN_RESOURCE_STAGES, 0)) return 0;
+    uint64_t kept_ugen = sh->ab_ugen, kept_tgen = sh->ab_tgen, kept_sgen = sh->ab_sgen, kept_sbgen = sh->ab_sbgen;
+    if (!args_hu_clean(sh, nvn_stage, kept_ugen)) return 0;
+    if (__builtin_expect(!sh->ab_np, 0)) ab_ix_build(sh);
+    int ix_ok = sh->ab_np != 0xff;
+    int has_border = sh->rf.border && (atomic_load_explicit(&g_border_any, memory_order_relaxed) || border_keep_on());
+    if (has_border && (kept_tgen != g_tex_gen[nvn_stage] || kept_sgen != g_samp_gen[nvn_stage])) return 0;
+    uint32_t dirty_tex = 0, dirty_sampt = 0, dirty_samp = 0, dirty_ssbo = 0;
+    if (kept_tgen != g_tex_gen[nvn_stage]) {
+        const uint64_t *ts = g_tex_sgen[nvn_stage];
+        for (int j = 0; j < sh->ab_sp_tex_n; j++) if (ts[sh->rf.b[sh->ab_sp_tex_ix[j]].reg] > kept_tgen) dirty_tex |= 1u << j;
+        for (int j = 0; j < sh->ab_sp_sampt_n; j++) if (ts[sh->rf.b[sh->ab_sp_sampt_ix[j]].reg] > kept_tgen) dirty_sampt |= 1u << j;
+    }
+    if (kept_sgen != g_samp_gen[nvn_stage]) {
+        const uint64_t *ss = g_samp_sgen[nvn_stage];
+        for (int j = 0; j < sh->ab_sp_samp_n; j++) if (ss[sh->rf.b[sh->ab_sp_samp_ix[j]].reg] > kept_sgen) dirty_samp |= 1u << j;
+    }
+    int has_rect = atomic_load_explicit(&g_has_rect_tex, memory_order_relaxed);
+    if (dirty_tex && sh->ab_sp_samp_n) {
+        // A separate sampler paired with a changed texture (ptex) may switch rect or lone-aniso state.
+        const uint64_t *ts = g_tex_sgen[nvn_stage];
+        for (int j = 0; j < sh->ab_sp_samp_n; j++) {
+            const nvn_rbind *b = &sh->rf.b[sh->ab_sp_samp_ix[j]];
+            if (b->ptex && b->ptex <= sh->rf.nb && sh->rf.b[b->ptex - 1].kind == NVN_RB_TEX) {
+                int treg = sh->rf.b[b->ptex - 1].reg;
+                if ((unsigned)treg < NTEX && ts[treg] > kept_tgen) dirty_samp |= 1u << j;
+            }
+        }
+    }
+    if (kept_sbgen != g_ssbo_gen[nvn_stage]) {
+        const uint64_t *sbs = g_ssbo_sgen[nvn_stage];
+        for (int j = 0; j < sh->ab_sp_ssbo_n; j++) if (sbs[sh->rf.b[sh->ab_sp_ssbo_ix[j]].reg] > kept_sbgen) dirty_ssbo |= 1u << j;
+    }
+    if (dirty_ssbo && sh->rf.sblen && (!sh->ab_sblen_skipped || atomic_load_explicit(&sh->sb_live, memory_order_relaxed) != 0)) return 0;
+    if ((dirty_tex || dirty_sampt || dirty_samp) && nvn_stage == 1 && g_fb_n) return 0;
+    int ubo_moved = kept_ugen != g_args_ugen[nvn_stage];
+    int cbs_dirty = ubo_moved && (!ix_ok || (sh->ab_has_cbsize && (sh->ab_cbs_gen != g_cbsize_gen[nvn_stage] || sh->ab_cbs_epoch != g_arena_epoch)));
+    unsigned dirty_cb = 0;
+    if (ubo_moved) {
+        if (__builtin_expect(ix_ok && !sh->ab_cb_other, 1)) {
+            for (unsigned m = sh->ab_cb_mask; m; m &= m - 1) {
+                int r = __builtin_ctz(m);
+                if (g_ubo_sgen[nvn_stage][r] > kept_ugen) dirty_cb |= 1u << r;
+            }
+        } else dirty_cb = ~0u;
+    }
+    // Zero-copy fast path: none of this shader's own bound slots changed (only unrelated slots on the same stage moved).
+    if (!dirty_tex && !dirty_sampt && !dirty_samp && !dirty_ssbo && !dirty_cb && !cbs_dirty) {
+        if (__builtin_expect(ab_has_rw_replay(sh), 0)) ab_note_sbufu_rw(sh);
+        bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
+        sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_tgen = g_tex_gen[nvn_stage]; sh->ab_sgen = g_samp_gen[nvn_stage]; sh->ab_sbgen = g_ssbo_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage];
+        g_stat_args_reuse++;
+        return 1;
+    }
+    // Resolve dirty slots before allocating from the arena so any special-case bailout leaves sh->ab_* untouched.
+    uint64_t tex_val[24], sampt_val[24], samp_val[16], ssbo_val[16], ssbo_wlen[16], ssbo_waddr[16];
+    uint8_t ssbo_is_rw[16];
+    uint64_t pgen = pool_gen_cur();
+    if (dirty_ssbo) {
+        int sbq_check = nvn_stage == 5 && mtl_sb_snap_on() && g_sbq_cur_tab != NULL;
+        for (uint32_t m = dirty_ssbo; m; m &= m - 1) {
+            int j = __builtin_ctz(m);
+            const nvn_rbind *b = &sh->rf.b[sh->ab_sp_ssbo_ix[j]];
+            int reg = b->reg;
+            const p_bind_buf *u = &S.ssbo[nvn_stage][reg];
+            int is_rw = b->rw && !(reg < 32 && (sh->sb_ro >> reg & 1));
+            ssbo_is_rw[j] = (uint8_t)is_rw; ssbo_waddr[j] = 0; ssbo_wlen[j] = 0;
+            void *mb = NULL; uint64_t mo = 0, gpu = 0, blen = 0; int hit = 0;
+            if (u->addr) {
+                int can_vbp = u->size && pc_tp() == g_pc_rep_tp;
+                if (can_vbp) {
+                    const pc_ent *vc = vbp_lookup_ref(pgen, u->addr, u->size, &gpu);
+                    if (vc) { mb = (__bridge void *)vc->buf; mo = u->addr - vc->base; blen = vc->blen; hit = 1; }
+                }
+                if (!hit) {
+                    hit = u->size ? mtl_gpu_addr_len(u->addr, u->size, &mb, &mo, &gpu, &blen)
+                                  : mtl_gpu_addr_len_why(u->addr, MTL_LEN_UNKNOWN, &mb, &mo, &gpu, &blen, "SBUFP size=0");
+                    if (hit && can_vbp) { const pc_ent *c = pc_get(u->addr, u->size); if (c && c->buf == (__bridge id<MTLBuffer>)mb) vbp_insert_addr(pgen, u->addr, c); }
+                }
+            }
+            uint64_t room = hit && blen > mo ? blen - mo : 0;
+            if (u->addr && u->size && (!hit || u->size > room)) return 0;   // partial / sparse storage: full path
+            sb_note(sh, b, u, room);
+            if (sh->rf.sblen && atomic_load_explicit(&sh->sb_live, memory_order_relaxed) != 0) return 0;
+            if (hit && sbq_check && !is_rw && u->size && u->size <= SBQ_MAX && sbq_find(sh, u->addr, u->size)) return 0;
+            ssbo_val[j] = hit ? gpu : dummy_buf_gpu();
+            if (hit && is_rw) { ssbo_waddr[j] = u->addr; ssbo_wlen[j] = MIN(sbw_len(u->size, mb, mo), room); }
+        }
+    }
+    if (dirty_tex || dirty_sampt || dirty_samp) {
+        os_unfair_lock_lock(&g_rmu);
+        for (uint32_t m = dirty_tex; m; m &= m - 1) {
+            int j = __builtin_ctz(m);
+            const nvn_rbind *b = &sh->rf.b[sh->ab_sp_tex_ix[j]];
+            int tid = bound_tex_id(bound_tex(nvn_stage, b->reg));
+            void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0;
+            uint64_t trid = tid >= 0 ? tex_fast_rid_meta(tid, &tv, &vtt, &vpf) : 0;
+            if (tv) {
+                __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+                if (!treg_fam_valid(tid, t) || vtt != b->dtt || b->dtt == (uint8_t)MTLTextureTypeTextureBuffer ||
+                    (b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)vpf) != NVN_DPF_FLOAT)) {
+                    os_unfair_lock_unlock(&g_rmu);
+                    return 0;
+                }
+                if (__builtin_expect(q2_active_sub(), 0)) q2_haz_note_treg_read(tid, t);
+                tex_val[j] = trid;
+            } else {
+                tex_val[j] = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3];
+            }
+        }
+        for (uint32_t m = dirty_sampt; m; m &= m - 1) {
+            int j = __builtin_ctz(m);
+            const nvn_rbind *b = &sh->rf.b[sh->ab_sp_sampt_ix[j]];
+            int sid = bound_samp_id(bound_handle(S.tex[nvn_stage][b->reg]));
+            __unsafe_unretained id<MTLSamplerState> ss = sid ? (__bridge id<MTLSamplerState>)samp_fast(sid) : nil;
+            uint64_t srid = ss ? samp_rid(sid) : dummy_samp_rid();
+            if (ss && (has_rect || (sid > 0 && g_srid_g[sid]))) {
+                int tid = samp_tex_id(sh, nvn_stage, b);
+                if (tid >= 0 && treg_is_rect(tid)) { os_unfair_lock_unlock(&g_rmu); return 0; }
+                if (tid >= 0 && sid > 0 && g_srid_g[sid] && !nvn_aniso_tex(treg_levels(tid))) { srid = g_srid_g[sid]; aniso_lone_log(sh, nvn_stage, sid); }
+            }
+            sampt_val[j] = srid;
+        }
+        for (uint32_t m = dirty_samp; m; m &= m - 1) {
+            int j = __builtin_ctz(m);
+            const nvn_rbind *b = &sh->rf.b[sh->ab_sp_samp_ix[j]];
+            int sid = (int)(bound_handle(S.samp[nvn_stage][b->reg]) >> 20);
+            __unsafe_unretained id<MTLSamplerState> ss = sid ? (__bridge id<MTLSamplerState>)samp_fast(sid) : nil;
+            uint64_t srid = ss ? samp_rid(sid) : dummy_samp_rid();
+            if (ss && (has_rect || (sid > 0 && g_srid_g[sid]))) {
+                int tid = samp_tex_id(sh, nvn_stage, b);
+                if (tid >= 0 && treg_is_rect(tid)) { os_unfair_lock_unlock(&g_rmu); return 0; }
+                if (tid >= 0 && sid > 0 && g_srid_g[sid] && !nvn_aniso_tex(treg_levels(tid))) { srid = g_srid_g[sid]; aniso_lone_log(sh, nvn_stage, sid); }
+            }
+            samp_val[j] = srid;
+        }
+        os_unfair_lock_unlock(&g_rmu);
+        if (__builtin_expect(render_binding && (id)g_enc != en, 0)) return -1;
+    }
+    NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
+    __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(arg_len, &ab); size_t off = at.off;
+    uint64_t ab_gpu = at.gpu;
+    uint64_t *p = (uint64_t *)(void *)at.cpu;
+    memcpy(p, sh->ab_cpu, arg_len);
+    for (uint32_t m = dirty_tex; m; m &= m - 1) {
+        int j = __builtin_ctz(m);
+        p[sh->rf.b[sh->ab_sp_tex_ix[j]].aid] = tex_val[j];
+    }
+    for (uint32_t m = dirty_sampt; m; m &= m - 1) {
+        int j = __builtin_ctz(m);
+        p[sh->rf.b[sh->ab_sp_sampt_ix[j]].aid] = sampt_val[j];
+    }
+    for (uint32_t m = dirty_samp; m; m &= m - 1) {
+        int j = __builtin_ctz(m);
+        p[sh->rf.b[sh->ab_sp_samp_ix[j]].aid] = samp_val[j];
+    }
+    for (uint32_t m = dirty_ssbo; m; m &= m - 1) {
+        int j = __builtin_ctz(m);
+        const nvn_rbind *b = &sh->rf.b[sh->ab_sp_ssbo_ix[j]];
+        p[b->aid] = ssbo_val[j];
+        za_check(ssbo_val[j], "argument block address slot", b->aid);
+        if (ssbo_is_rw[j]) {
+            for (int k = 0; k < sh->ab_sbufp_rw_n; k++) {
+                if (sh->ab_sbufp_rw_reg[k] == (uint8_t)b->reg) { sh->ab_sbufp_rw_addr[k] = ssbo_waddr[j]; sh->ab_sbufp_rw_len[k] = ssbo_wlen[j]; }
+            }
+        }
+    }
+    encode_args_patch_cb_slots(p, sh, nvn_stage, kept_ugen, dirty_cb, cbs_dirty, ix_ok);
+    if (__builtin_expect(ab_has_rw_replay(sh), 0)) ab_note_sbufu_rw(sh);
+    bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
+    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_epoch = g_arena_epoch; sh->ab_ubs_gen = g_ubs_gen;
+    sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_tgen = g_tex_gen[nvn_stage]; sh->ab_sgen = g_samp_gen[nvn_stage]; sh->ab_sbgen = g_ssbo_gen[nvn_stage];
+    sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
+    g_args_wrote[nvn_stage] = g_args_seq;
+    g_stat_args_patch++;
+    return 1;
 }
 static __attribute__((noinline)) int encode_args_patch_cb(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
     if (__builtin_expect((unsigned)nvn_stage >= NVN_RESOURCE_STAGES, 0)) return 0;
@@ -29627,7 +29930,7 @@ static __attribute__((noinline)) int encode_args_patch_cb(__unsafe_unretained id
             if (g_ubo_sgen[nvn_stage][r] > kept_ugen) dirty_cb |= 1u << r;
         }
         if (!dirty_cb && !cbs_dirty && !binst_dirty) {
-            if (__builtin_expect(sh->ab_sbufu_rw_n != 0, 0)) ab_note_sbufu_rw(sh);
+            if (__builtin_expect(ab_has_rw_replay(sh), 0)) ab_note_sbufu_rw(sh);
             bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
             sh->ab_ugen = g_args_ugen[nvn_stage];
             g_stat_args_reuse++;
@@ -29648,9 +29951,9 @@ static __attribute__((noinline)) int encode_args_patch_cb(__unsafe_unretained id
         za_check(dat.gpu, "argument block address slot", sh->ab_drv0_aid);
         sh->ab_drv0_cpu = dat.cpu; sh->ab_drv0_epoch = g_arena_epoch; sh->ab_binst = g_draw_binst;
     }
-    if (__builtin_expect(sh->ab_sbufu_rw_n != 0, 0)) ab_note_sbufu_rw(sh);
+    if (__builtin_expect(ab_has_rw_replay(sh), 0)) ab_note_sbufu_rw(sh);
     bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
-    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; g_args_wrote[nvn_stage] = g_args_seq;   // pass, base instance, pool and binding generations are the ones the copied block was encoded for
+    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_epoch = g_arena_epoch; sh->ab_ubs_gen = g_ubs_gen; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; g_args_wrote[nvn_stage] = g_args_seq;   // pass, base instance, pool and binding generations are the ones the copied block was encoded for
     g_stat_args_patch++;
     return 1;
 }
@@ -29678,7 +29981,7 @@ static __attribute__((noinline)) int encode_args_patch_pool(__unsafe_unretained 
     if (!pool_chg) {
         sh->ab_pgen = new_pgen;
         if (sh->ab_ugen == g_args_ugen[nvn_stage]) {
-            if (__builtin_expect(sh->ab_sbufu_rw_n != 0, 0)) ab_note_sbufu_rw(sh);
+            if (__builtin_expect(ab_has_rw_replay(sh), 0)) ab_note_sbufu_rw(sh);
             bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
             g_stat_args_reuse++;
             return 1;
@@ -29710,9 +30013,9 @@ static __attribute__((noinline)) int encode_args_patch_pool(__unsafe_unretained 
         za_check(pool_val[j], "argument block address slot", b->aid);
     }
     encode_args_patch_cb_slots(p, sh, nvn_stage, kept_ugen, dirty_cb, cbs_dirty, ix_ok);
-    if (__builtin_expect(sh->ab_sbufu_rw_n != 0, 0)) ab_note_sbufu_rw(sh);
+    if (__builtin_expect(ab_has_rw_replay(sh), 0)) ab_note_sbufu_rw(sh);
     bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
-    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off;
+    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_epoch = g_arena_epoch; sh->ab_ubs_gen = g_ubs_gen;
     sh->ab_pgen = new_pgen;
     sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
     g_args_wrote[nvn_stage] = g_args_seq;
@@ -29727,30 +30030,38 @@ static inline int ab_mtk_c0_ok(__unsafe_unretained NvShader *sh, int nvn_stage) 
 static inline __attribute__((always_inline)) int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
     cbs_note(sh); za_shader((__bridge const void *)sh, sh->key[0] ? sh->key : sh->builtin ? sh->builtin : "?"); AP_B;
     int r;
-    if (__builtin_expect((unsigned)nvn_stage < NVN_RESOURCE_STAGES && nvn_stage != 5 && nvn_stage != NVN_RT_RESOURCE_STAGE && !sh->rf.ngptr && !passdump() && !g_ks_watch, 1)) {
+    if (__builtin_expect((unsigned)nvn_stage < NVN_RESOURCE_STAGES && nvn_stage != NVN_RT_RESOURCE_STAGE && !sh->rf.ngptr && !passdump() && !g_ks_watch, 1)) {
         if (__builtin_expect(!sh->ae, 0)) { r = 1; goto out; }
         args_sync_dirty();
-        if (__builtin_expect(sh->ab_gen == g_args_gen[nvn_stage] && sh->ab_pass == g_pass.serial && sh->ab_buf
+        if (__builtin_expect(ab_block_live(sh, nvn_stage)
             && (!sh->ab_sbuf_epoch || sh->ab_sbuf_epoch == g_sbuf_epoch) && ab_mtk_c0_ok(sh, nvn_stage), 1)) {
-            int binst_dirty = sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst;
+            int binst_dirty = nvn_stage != 5 && sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst;
             int pgen_dirty = (sh->rf.pool || sh->rf.htab) && sh->ab_pgen != g_psnap_gen;
-            if (__builtin_expect(!pgen_dirty, 1)) {
-                if (!binst_dirty && sh->ab_ugen == g_args_ugen[nvn_stage]) {
-                    if (__builtin_expect(sh->ab_sbufu_rw_n != 0, 0)) ab_note_sbufu_rw(sh);
-                    bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
-                    g_stat_args_reuse++;
-                    r = 1;
-                    goto out;
-                }
-                if (__builtin_expect(!g_args_geo_only && args_cbuf_only(sh), 1)) {
-                    if (encode_args_patch_cb(en, sh, nvn_stage, metal_vertex)) { r = 1; goto out; }
+            if (__builtin_expect(sh->ab_gen == g_args_gen[nvn_stage], 1)) {
+                if (__builtin_expect(!pgen_dirty, 1)) {
+                    if (!binst_dirty && sh->ab_ugen == g_args_ugen[nvn_stage]) {
+                        if (__builtin_expect(ab_has_rw_replay(sh), 0)) ab_note_sbufu_rw(sh);
+                        bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
+                        g_stat_args_reuse++;
+                        r = 1;
+                        goto out;
+                    }
+                    if (__builtin_expect(!g_args_geo_only && args_cbuf_only(sh), 1)) {
+                        if (encode_args_patch_cb(en, sh, nvn_stage, metal_vertex)) { r = 1; goto out; }
+                        NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
+                        r = encode_args_slow(en, sh, nvn_stage, metal_vertex, NULL, arg_len, en && (id)g_enc == en);
+                        goto out;
+                    }
+                } else if (!binst_dirty && !g_args_geo_only && args_cbuf_only(sh) && args_pool_patchable(sh)) {
+                    int pr = encode_args_patch_pool(en, sh, nvn_stage, metal_vertex, en && (id)g_enc == en);
+                    if (pr != 0) { r = pr > 0 ? 1 : 0; goto out; }
                     NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
                     r = encode_args_slow(en, sh, nvn_stage, metal_vertex, NULL, arg_len, en && (id)g_enc == en);
                     goto out;
                 }
-            } else if (!binst_dirty && !g_args_geo_only && args_cbuf_only(sh) && args_pool_patchable(sh)) {
-                int pr = encode_args_patch_pool(en, sh, nvn_stage, metal_vertex, en && (id)g_enc == en);
-                if (pr != 0) { r = pr > 0 ? 1 : 0; goto out; }
+            } else if (!pgen_dirty && !binst_dirty && !g_args_geo_only && sh->ab_other_gen == g_args_other_gen[nvn_stage] && args_slot_patchable(sh)) {
+                int sp = encode_args_patch_slots(en, sh, nvn_stage, metal_vertex, en && (id)g_enc == en);
+                if (sp != 0) { r = sp > 0 ? 1 : 0; goto out; }
                 NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
                 r = encode_args_slow(en, sh, nvn_stage, metal_vertex, NULL, arg_len, en && (id)g_enc == en);
                 goto out;
@@ -29768,11 +30079,12 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
     int render_binding = en && (id)g_enc == en;
     if (sh->rf.ngptr) gmem_discover(sh, nvn_stage);
     args_sync_dirty();
-    int base_ok = !passdump() && !g_ks_watch && sh->ab_gen == g_args_gen[nvn_stage] && sh->ab_pass == g_pass.serial && sh->ab_buf && nvn_stage != 5 && nvn_stage != NVN_RT_RESOURCE_STAGE && !(sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst) && ab_mtk_c0_ok(sh, nvn_stage) && (!sh->ab_sbuf_epoch || sh->ab_sbuf_epoch == g_sbuf_epoch);
+    int live = !passdump() && !g_ks_watch && ab_block_live(sh, nvn_stage) && nvn_stage != NVN_RT_RESOURCE_STAGE && !(nvn_stage != 5 && sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst) && ab_mtk_c0_ok(sh, nvn_stage) && (!sh->ab_sbuf_epoch || sh->ab_sbuf_epoch == g_sbuf_epoch);
+    int base_ok = live && sh->ab_gen == g_args_gen[nvn_stage];
     int pgen_dirty = (sh->rf.pool || sh->rf.htab) && sh->ab_pgen != g_psnap_gen;
     int reusable = base_ok && !pgen_dirty;
     if (reusable && sh->ab_ugen == g_args_ugen[nvn_stage]) {
-        if (__builtin_expect(sh->ab_sbufu_rw_n != 0, 0)) ab_note_sbufu_rw(sh);
+        if (__builtin_expect(ab_has_rw_replay(sh), 0)) ab_note_sbufu_rw(sh);
         bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
         g_stat_args_reuse++;
         return 1;
@@ -29799,7 +30111,7 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
                 int is_rw = b->rw && b->kind == NVN_RB_SBUFP && !(reg < 32 && (sh->sb_ro >> reg & 1));
                 if (b->kind == NVN_RB_UBOP && reg < 16 && g_ubo_sgen[nvn_stage][reg] <= kept_ugen) continue;
                 if (b->kind == NVN_RB_SBUFP && !is_rw && reg < 16 && g_ssbo_sgen[nvn_stage][reg] <= kept_gen) continue;
-                if (sh->rf.sblen && b->sbx && !sblen) {
+                if (sh->rf.sblen && !sh->ab_sblen_skipped && sh->ab_sblen_cpu && b->sbx && !sblen) {
                     __unsafe_unretained id<MTLBuffer> sb; arena_at sat = arena_take_u(DMSH_SBLEN_BYTES, &sb); (void)sb;
                     sblen = (uint32_t *)(void *)sat.cpu; memcpy(sblen, sh->ab_sblen_cpu, DMSH_SBLEN_BYTES);
                     p[sh->ab_sblen_aid] = sat.gpu; za_check(sat.gpu, "argument block address slot", sh->ab_sblen_aid);
@@ -29833,20 +30145,20 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
                     }
                     uint64_t room = blen > mo ? blen - mo : 0;
                     sb_note(sh, b, u, ok ? room : 0);
-                    if (u->size && sbuf_sparse(sblen, b, u->addr, u->size, room))
+                    if ((sh->ab_sblen_skipped && atomic_load_explicit(&sh->sb_live, memory_order_relaxed) != 0) || (u->size && sbuf_sparse(sblen, b, u->addr, u->size, room)))
                         return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
                     if (ok) {
                         p[b->aid] = gpu;
                         if (sblen && b->sbx) sblen_put_len(sblen, b, blen, mo);
                         if (is_rw) sbw_note(u->addr, MIN(wlen, room), SBW_GPU);
                     } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); }
-                } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); sb_note(sh, b, u, 0); }
+                } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); sb_note(sh, b, u, 0); if (sh->ab_sblen_skipped && atomic_load_explicit(&sh->sb_live, memory_order_relaxed) != 0) return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding); }
             }
             else continue;
             if (g_args_mesh && nvn_stage == 2 && b->kind == NVN_RB_GEOMETRY && (b->reg < 3 || b->reg == 4)) continue;   // mesh-local scratch, as args_check_addresses skips it
             za_check(p[b->aid], "argument block address slot", b->aid); }
         bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
-        sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
+        sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_epoch = g_arena_epoch; sh->ab_ubs_gen = g_ubs_gen; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_sbgen = g_ssbo_gen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
         if (sblen) { sh->ab_sblen_cpu = sblen; sh->ab_sblen_epoch = g_arena_epoch; }
         g_args_wrote[nvn_stage] = g_args_seq;
         g_stat_args_patch++;
@@ -29857,6 +30169,10 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
         if (pr != 0) return pr > 0 ? 1 : 0;
     }
     if (reusable && args_cbuf_only(sh) && encode_args_patch_cb(en, sh, nvn_stage, metal_vertex)) return 1;
+    if (live && !base_ok && !pgen_dirty && !g_args_geo_only && sh->ab_other_gen == g_args_other_gen[nvn_stage] && args_slot_patchable(sh)) {
+        int sp = encode_args_patch_slots(en, sh, nvn_stage, metal_vertex, render_binding);
+        if (sp != 0) return sp > 0 ? 1 : 0;
+    }
     return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
 }
 static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt, NSUInteger arg_len, int render_binding) {
@@ -29874,17 +30190,23 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     // 0 for an aligned texture, an unbound slot or a texture of another kind
     uint32_t *tbias = NULL; uint64_t tbias_gpu = 0; __unsafe_unretained id<MTLBuffer> tbias_buf = nil;
     if (sh->rf.tbias_n) { arena_at at = arena_take_u(sh->rf.tbias_n * 4u, &tbias_buf); tbias = (uint32_t *)(void *)at.cpu; tbias_gpu = at.gpu; memset(tbias, 0, sh->rf.tbias_n * 4u); }
-    // The length table of the bounded storage buffers (dmsh_abi.h DMSH_SBLEN_BANK, sblen_put), filled as they are encoded; 0 for a slot with no buffer, which reads nothing
+    // The length table of the bounded storage buffers (dmsh_abi.h DMSH_SBLEN_BANK, sblen_put), filled as they are encoded; 0 for a slot with no buffer, which reads nothing.
+    // When dm_sb_fits compiled out all length-table reads (rf.sblen_fits && sb_fits_mode() && sb_live == 0), skip allocating and zeroing the 128-byte table; if sb_note flips sb_live
+    // during this encode, retry encode_args_slow once with sblen allocated.
+    int sblen_skip = sh->rf.sblen && sh->rf.sblen_fits && sw_on(sb_fits_mode()) && !atomic_load_explicit(&sh->sb_live, memory_order_relaxed);
     uint32_t *sblen = NULL; uint64_t sblen_gpu = 0; __unsafe_unretained id<MTLBuffer> sblen_buf = nil;
-    if (sh->rf.sblen) { arena_at at = arena_take_u(DMSH_SBLEN_BYTES, &sblen_buf); sblen = (uint32_t *)(void *)at.cpu; sblen_gpu = at.gpu; memset(sblen, 0, DMSH_SBLEN_BYTES); }
+    if (sh->rf.sblen && !sblen_skip) { arena_at at = arena_take_u(DMSH_SBLEN_BYTES, &sblen_buf); sblen = (uint32_t *)(void *)at.cpu; sblen_gpu = at.gpu; memset(sblen, 0, DMSH_SBLEN_BYTES); }
     uint64_t sbuf_epoch = g_sbuf_epoch;
-    int has_sparse_buf = 0;
+    int has_sparse_buf = 0, used_sbq = 0;
     int sbufu_rw_n = 0; uint64_t sbufu_rw_addr[4], sbufu_rw_len[4];
+    int sbufp_rw_n = 0, sbufp_rw_over = 0; uint8_t sbufp_rw_reg[8]; uint64_t sbufp_rw_addr[8], sbufp_rw_len[8];
     uint8_t *drv0_cpu = NULL;
     uint64_t pgen = pool_gen_cur();
     int has_rect = atomic_load_explicit(&g_has_rect_tex, memory_order_relaxed);
+    int has_border = atomic_load_explicit(&g_border_any, memory_order_relaxed) || border_keep_on();
+    int need_rmu = sh->ab_no_rmu ? (sh->ab_no_rmu == 1) : args_need_rmu_build(sh);
     ubo_local_rc urc; urc.probed = 0;
-    os_unfair_lock_lock(&g_rmu);   // The texture / sampler registration tables may be being grown or rewritten by the game thread
+    if (need_rmu) os_unfair_lock_lock(&g_rmu);   // The texture / sampler registration tables may be being grown or rewritten by the game thread
     for (int i = 0; i < sh->rf.nb; i++) {
         const nvn_rbind *b = &sh->rf.b[i];
         int reg = b->reg, aid = b->aid;
@@ -29979,6 +30301,11 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             }
             if (!(sh->logged & 4)) { sh->logged |= 4; static int nlog; if (nlog++ < 32) MLOG("shader %s (stage %d): an array of %d handles in uniform slot %d, elements %#llx hold textures", sh->key, nvn_stage, b->n, reg, (unsigned long long)real); }
         } else if (b->kind == NVN_RB_SAMP || b->kind == NVN_RB_SAMPT || b->kind == NVN_RB_SAMPU || b->kind == NVN_RB_SAMPI) {   // SAMPT: the sampler part of a combined handle (texture ID | sampler ID << 20); SAMPU: the same, with the handle in a uniform buffer
+            if (__builtin_expect(b->bw && !has_border && !bl && !g_ks_watch, 0)) {
+                slots[aid] = dummy_samp_rid();
+                USE(dummy_samp(), MTLResourceUsageRead);
+                continue;
+            }
             int sid = bind_sid_rc(&urc, nvn_stage, b);
             __unsafe_unretained id<MTLSamplerState> ss = sid ? (__bridge id<MTLSamplerState>)samp_fast(sid) : nil;
             int tid = (ss && (has_rect || (sid > 0 && g_srid_g[sid]))) ? samp_tex_id(sh, nvn_stage, b) : -1;
@@ -30060,6 +30387,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                         if (bpb && t.width > lead) {
                             uint64_t bytes = (uint64_t)(t.width - lead) * (uint64_t)bpb;
                             sbw_note((uint64_t)(uintptr_t)bt.mem, bytes, SBW_GPU);
+                            if (sbufu_rw_n < 4) { sbufu_rw_addr[sbufu_rw_n] = (uint64_t)(uintptr_t)bt.mem; sbufu_rw_len[sbufu_rw_n] = bytes; sbufu_rw_n++; } else sbufp_rw_over = 1;
                         }
                     }
                 }
@@ -30073,7 +30401,10 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                     tex_t bt = tid >= 0 && tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0};
                     if (bt.mem && (bt.d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) {
                         uint64_t bytes = (uint64_t)tex_linear_row(&bt) * (bt.d.height ? bt.d.height : 1u);
-                        if (bytes) sbw_note((uint64_t)(uintptr_t)bt.mem, bytes, SBW_GPU);
+                        if (bytes) {
+                            sbw_note((uint64_t)(uintptr_t)bt.mem, bytes, SBW_GPU);
+                            if (sbufu_rw_n < 4) { sbufu_rw_addr[sbufu_rw_n] = (uint64_t)(uintptr_t)bt.mem; sbufu_rw_len[sbufu_rw_n] = bytes; sbufu_rw_n++; } else sbufp_rw_over = 1;
+                        }
                     }
                 }
             }
@@ -30272,6 +30603,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                 __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mb;
                 sbq_slot *qs = nvn_stage == 5 && b->kind == NVN_RB_SBUFP && !sparse && u->size && (!b->rw || (reg < 32 && (sh->sb_ro >> reg & 1))) && u->size <= SBQ_MAX && mtl_sb_snap_on() ? sbq_find(sh, u->addr, u->size) : NULL;
                 if (qs) {
+                    used_sbq = 1;
                     slots[aid] = qs->gpu; USE((__bridge id<MTLBuffer>)qs->buf, MTLResourceUsageRead);
                     sblen_put_len(sblen, b, qs->len, 0);
                 } else {
@@ -30279,8 +30611,12 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                     sblen_put_len(sblen, b, blen, mo);
                 }
             } else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); sblen_put_len(sblen, b, 0, 0); }
-            if ((hit || sparse) && b->rw && b->kind == NVN_RB_SBUFP && !(reg < 32 && (sh->sb_ro >> reg & 1)))
-                sbw_note(u->addr, sparse ? sparse : MIN(sbw_len(u->size, mb, mo), room), SBW_GPU);
+            if (b->rw && b->kind == NVN_RB_SBUFP && !(reg < 32 && (sh->sb_ro >> reg & 1))) {
+                uint64_t wlen = (hit || sparse) ? (sparse ? sparse : MIN(sbw_len(u->size, mb, mo), room)) : 0;
+                if (hit || sparse) sbw_note(u->addr, wlen, SBW_GPU);
+                if (!sparse && sbufp_rw_n < 8) { sbufp_rw_reg[sbufp_rw_n] = (uint8_t)reg; sbufp_rw_addr[sbufp_rw_n] = (hit ? u->addr : 0); sbufp_rw_len[sbufp_rw_n] = wlen; sbufp_rw_n++; }
+                else if (sparse || sbufp_rw_n >= 8) sbufp_rw_over = 1;
+            }
             if (bl) PD("B %llu st%d sbufp reg%d %s addr=%#llx size=%llu %s direct=%llu sparse=%llu", g_stat_pass, nvn_stage, reg,
                        hit ? "real" : "dummy", u ? (unsigned long long)u->addr : 0ull, u ? (unsigned long long)u->size : 0ull,
                        b->rw ? "rw" : "ro", (unsigned long long)room, (unsigned long long)sparse);
@@ -30300,7 +30636,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             void *mb; uint64_t mo, gpu, blen = 0; int whole_ord = 0;
             int hit = addr && mtl_lookup_why_ex(addr, MTL_LEN_UNKNOWN, "SBUFQ", &mb, &mo, &gpu, &blen, &whole_ord);
             sb_note_addr(sh, b, addr, hit, whole_ord);
-            if (hit) { slots[aid] = gpu; USE((__bridge id<MTLBuffer>)mb, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead); if (b->rw) { uint64_t prev_rc = g_ubo_rc_gen; sbw_note(addr, blen > mo ? blen - mo : 0, SBW_GPU); if (g_ubo_rc_gen != prev_rc) urc.probed = 0; }
+            if (hit) { slots[aid] = gpu; USE((__bridge id<MTLBuffer>)mb, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead); if (b->rw) { uint64_t prev_rc = g_ubo_rc_gen; sbw_note(addr, blen > mo ? blen - mo : 0, SBW_GPU); if (g_ubo_rc_gen != prev_rc) urc.probed = 0; sbufp_rw_over = 1; }
                        sblen_put_len(sblen, b, blen, mo); }
             else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); sblen_put_len(sblen, b, 0, 0);
                    // An unmapped page of a sparse pool's reservation reads 0 on the GPU, as the dummy does: Resident Evil 4's 0ee0c5f004239ce2 at frame 5 is pushed an address 0x4400000 into
@@ -30328,7 +30664,8 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
         } else if (b->kind == NVN_RB_TBIAS) {   // the buffer textures' element offsets (tbias above), filled as the bindings are encoded
             slots[aid] = tbias_gpu; USE(tbias_buf, MTLResourceUsageRead);
         } else if (b->kind == NVN_RB_SBLEN) {   // the bounded storage buffers' lengths (sblen above), filled as they are encoded
-            slots[aid] = sblen_gpu; USE(sblen_buf, MTLResourceUsageRead);
+            if (sblen_skip) { slots[aid] = zero_bank_gpu(); USE(zero_bank(), MTLResourceUsageRead); }
+            else { slots[aid] = sblen_gpu; USE(sblen_buf, MTLResourceUsageRead); }
         } else if (b->kind == NVN_RB_PUSH) {   // NVN2 push constants (c[24]): the stage group's current block
             __unsafe_unretained id<MTLBuffer> db; arena_at at = arena_take_u(sizeof S.push[0], &db);
             memcpy(at.cpu, S.push[nvn_stage == 5 ? 1 : 0], sizeof S.push[0]);
@@ -30410,19 +30747,26 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
         }
     }
     #undef USE
-    os_unfair_lock_unlock(&g_rmu);
+    if (need_rmu) os_unfair_lock_unlock(&g_rmu);
+    if (__builtin_expect(sblen_skip && atomic_load_explicit(&sh->sb_live, memory_order_relaxed) != 0, 0))
+        return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
     if (render_binding && (id)g_enc != en) return 0;
     args_check_addresses(&sh->rf, slots, arg_len, nvn_stage);
     if (gmem_aid >= 0) gmem_slot_note(slots + gmem_aid, gml_taken ? (__bridge void *)g_gml_last : NULL);   // the arena's own CPU address (no contents message: see ubo_read)
     bind_args(en, nvn_stage, metal_vertex, ab, block.gpu, block.off, sh->rf.abi);
-    sh->ab_buf = ab; sh->ab_cpu = block.cpu; sh->ab_gpu = block.gpu; sh->ab_off = block.off; sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
+    sh->ab_buf = ab; sh->ab_cpu = block.cpu; sh->ab_gpu = block.gpu; sh->ab_off = block.off; sh->ab_pass = g_pass.serial; sh->ab_epoch = g_arena_epoch; sh->ab_ubs_gen = g_ubs_gen; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen;
+    sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_other_gen = g_args_other_gen[nvn_stage]; sh->ab_tgen = g_tex_gen[nvn_stage]; sh->ab_sgen = g_samp_gen[nvn_stage]; sh->ab_sbgen = g_ssbo_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage];
+    sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
     sh->ab_mtk_c0_gpu = (sh->rf.drv_read[0] && sh->mesh_kind == 2 && g_mtk_c0_cpu && dm_sdk_ounce()) ? g_mtk_c0_gpu : 0;
     memcpy(sh->ab_mtk_dim, g_mtk_dim, sizeof sh->ab_mtk_dim);
-    sh->ab_sblen_cpu = sblen; sh->ab_sblen_epoch = g_arena_epoch;
+    sh->ab_sblen_cpu = sblen; sh->ab_sblen_epoch = sblen ? g_arena_epoch : 0; sh->ab_sblen_skipped = (uint8_t)sblen_skip;
     sh->ab_sbuf_epoch = has_sparse_buf ? sbuf_epoch : 0;
     sh->ab_sbuf_gen = g_args_sparse_seen;
+    sh->ab_used_sbq = (uint8_t)used_sbq;
     sh->ab_sbufu_rw_n = (uint8_t)sbufu_rw_n;
     for (int i = 0; i < sbufu_rw_n; i++) { sh->ab_sbufu_rw_addr[i] = sbufu_rw_addr[i]; sh->ab_sbufu_rw_len[i] = sbufu_rw_len[i]; }
+    sh->ab_sbufp_rw_n = (uint8_t)sbufp_rw_n; sh->ab_sbufp_rw_over = (uint8_t)sbufp_rw_over;
+    for (int i = 0; i < sbufp_rw_n; i++) { sh->ab_sbufp_rw_reg[i] = sbufp_rw_reg[i]; sh->ab_sbufp_rw_addr[i] = sbufp_rw_addr[i]; sh->ab_sbufp_rw_len[i] = sbufp_rw_len[i]; }
     sh->ab_drv0_cpu = drv0_cpu; sh->ab_drv0_epoch = drv0_cpu ? g_arena_epoch : 0;
     sh->ab_hu_dgen = g_hu_gen;
     sh->ab_hu_pgen = pgen;
@@ -30627,7 +30971,7 @@ static inline void state_bind_tex1(const void *a) {
     }
     if ((unsigned)b->stage < NVN_RESOURCE_STAGES && (unsigned)b->slot < NTEX && S.tex[b->stage][b->slot] != h) {
         S.tex[b->stage][b->slot] = h;
-        args_dirty(b->stage);
+        args_dirty_tex_slot(b->stage, b->slot);
     }
 }
 static inline void state_bind_program(const void *a) {
@@ -30644,7 +30988,7 @@ static inline void state_bind_program(const void *a) {
             return;
         }
     }
-    if (__builtin_expect((bp_->stages & 0x20) && bp_->prog != S.cprog, 0)) { S.cprog = bp_->prog; args_dirty(5); }
+    if (__builtin_expect((bp_->stages & 0x20) && bp_->prog != S.cprog, 0)) { S.cprog = bp_->prog; args_dirty_cprog(); }
     int gbits = gfx_stage_bits(bp_->stages);
     if (__builtin_expect(gbits != 0, 1)) { const prog_t *np = bind_stages(bp_->prog, gbits); if (np != S.prog) { S.prog = np; PSO_DIRTY_PROG(); } }
 }
@@ -30689,8 +31033,21 @@ static int state_op(uint32_t op, const void *a) {
             bh_fresh(b);
             if (passdump()) for (int k = 0; k < b->n; k++) { int tid = bound_tex_id(bound_handle(b->h[k])); if (tid >= 0) PD("T %llu bind st%d slot%d tid=%d sid=%d ser=%llu%s", g_stat_pass + 1, b->stage, b->first + k, tid, (int)(b->h[k] >> 20),
                 tid_ser(tid), b->defer ? " deferred" : ""); }   // g_tser, not g_treg: the game thread reallocates g_treg under g_rmu (mtl_reg_tex) while this replay read takes no lock
-            if (resource_range_fits(b->stage, b->first, b->n, NTEX) && memcmp(&S.tex[b->stage][b->first], b->h, 8 * b->n)) { memcpy(&S.tex[b->stage][b->first], b->h, 8 * b->n); args_dirty(b->stage); } break; }
-        case OP_BIND_SAMP: { const p_bind_handles *b = a; bh_fresh(b); if (resource_range_fits(b->stage, b->first, b->n, 128) && memcmp(&S.samp[b->stage][b->first], b->h, 8 * b->n)) { memcpy(&S.samp[b->stage][b->first], b->h, 8 * b->n); args_dirty(b->stage); } break; }
+            if (resource_range_fits(b->stage, b->first, b->n, NTEX) && memcmp(&S.tex[b->stage][b->first], b->h, 8 * b->n)) {
+                uint64_t seq = ++g_args_seq;
+                g_args_gen[b->stage] = seq; g_args_ngen[b->stage] = seq; g_tex_gen[b->stage] = seq;
+                for (int k = 0; k < b->n; k++) {
+                    if (S.tex[b->stage][b->first + k] != b->h[k]) { S.tex[b->stage][b->first + k] = b->h[k]; g_tex_sgen[b->stage][b->first + k] = seq; }
+                }
+            } break; }
+        case OP_BIND_SAMP: { const p_bind_handles *b = a; bh_fresh(b);
+            if (resource_range_fits(b->stage, b->first, b->n, 128) && memcmp(&S.samp[b->stage][b->first], b->h, 8 * b->n)) {
+                uint64_t seq = ++g_args_seq;
+                g_args_gen[b->stage] = seq; g_args_ngen[b->stage] = seq; g_samp_gen[b->stage] = seq;
+                for (int k = 0; k < b->n; k++) {
+                    if (S.samp[b->stage][b->first + k] != b->h[k]) { S.samp[b->stage][b->first + k] = b->h[k]; g_samp_sgen[b->stage][b->first + k] = seq; }
+                }
+            } break; }
         case OP_BIND_IMG: { const p_bind_handles *b = a; bh_fresh(b); if (resource_range_fits(b->stage, b->first, b->n, 32)) { if (memcmp(&S.img[b->stage][b->first], b->h, 8 * b->n)) { memcpy(&S.img[b->stage][b->first], b->h, 8 * b->n); args_dirty(b->stage); } } else RED_ONCE(31, "image slots out of range stage %d first %d count %d", b->stage, b->first, b->n); break; }
         case OP_STENCIL: {
             const p_stencil *b = a;
@@ -36578,7 +36935,6 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind)
         g_dw_lo[0] = 0; g_dw_hi[0] = ~0ull; g_dw_n = 1; g_dr_lo[0] = 0; g_dr_hi[0] = ~0ull; g_dr_n = 1;   // read and written everything, for the copies after it (blit_buf, blit)
         g_blit_ops++;
         if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
-        args_dirty_all();
         return e;
     }
     id<MTL4ComputeCommandEncoder> e = blit_open(); g_gp_disp++;
@@ -36593,7 +36949,6 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind)
     }
     g_blit_ops++;
     if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
-    args_dirty_all();
     return e;
 }
 // GPU-only compute containment (#2664), with one abort word per submission and one hit record per kernel in it. Reading the hit record in post_run (POST_LOOP_HIT) runs before
@@ -39333,6 +39688,110 @@ static void clear_tex(const p_clear_tex *c) {
     }
 }
 
+// Color-filterable and renderable pixel formats supported by Metal's generateMipmapsForTexture:.
+static int mip_batch_pf_ok(MTLPixelFormat pf) {
+    switch (pf) {
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Snorm:
+        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Snorm:
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatRGBA8Snorm:
+        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Float:
+        case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Float:
+        case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Float:
+        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float:
+            return 1;
+        case MTLPixelFormatR32Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA32Float:
+            return g_dev.supports32BitFloatFiltering ? 1 : 0;
+        default: return 0;
+    }
+}
+// Coalesce consecutive full-level linear mipmap downsamples (lv -> lv+1 -> ... -> lv+n) on the same slice of a
+// 2D/array/cube single-sample color texture into one Metal 4 generateMipmapsForTexture: call on a level/slice view.
+// Avoids opening N separate render passes (each with MTLStageAll barriers and views) when engines generate mip chains via CopyTextureToTexture.
+static const uint8_t *copy_t2t_mip_batch(const uint8_t *p) {
+    const tex_t *t0 = NULL;
+    unsigned sl0 = 0, slice0 = 0;
+    int n = 0;
+    const uint8_t *next = p;
+    for (; n < 16; n++) {
+        op_hdr h;
+        memcpy(&h, next, sizeof h);
+        if (h.op != OP_COPY_T2T || h.size < sizeof h + sizeof(p_copy_t2t)) break;
+        const p_copy_t2t *c = (const void *)(next + sizeof h);
+        const tex_t *s = c->src, *d = c->dst;
+        if (!s || !d || !s->serial || s->serial != d->serial ||
+            s->magic != MAGIC('T', 'E', 'X', 0) || d->magic != MAGIC('T', 'E', 'X', 0)) break;
+        if ((c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) == 0 ||
+            (c->flags & ~(NVN_COPY_FLAGS_ENGINE_2D_BIT | NVN_COPY_FLAGS_LINEAR_FILTER_BIT)) != 0) break;
+        if ((c->has_sv && c->sv.set_format && c->sv.format != s->d.format) ||
+            (c->has_dv && c->dv.set_format && c->dv.format != d->d.format) ||
+            (c->has_sv && c->sv.set_swizzle) || (c->has_dv && c->dv.set_swizzle)) break;
+        if ((s->d.target != NVN_TEXTURE_TARGET_2D && s->d.target != NVN_TEXTURE_TARGET_2D_ARRAY &&
+             s->d.target != NVN_TEXTURE_TARGET_CUBEMAP && s->d.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) ||
+            s->d.samples > 1 || fmt_depth(s->d.format) || nvn_fmt_bc(s->d.format)) break;
+        if ((c->sr.depth && c->sr.depth != 1) || (c->dr.depth && c->dr.depth != 1) ||
+            c->sr.xoffset || c->sr.yoffset || c->dr.xoffset || c->dr.yoffset) break;
+        unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0;
+        unsigned dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
+        if (dl != sl + 1) break;
+        unsigned s_slice = (c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0) + (unsigned)c->sr.zoffset;
+        unsigned d_slice = (c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0) + (unsigned)c->dr.zoffset;
+        if (s_slice != d_slice) break;
+        uint32_t sw = MAX(s->d.width >> sl, 1u), sh = MAX(s->d.height >> sl, 1u);
+        uint32_t dw = MAX(d->d.width >> dl, 1u), dh = MAX(d->d.height >> dl, 1u);
+        if ((uint32_t)c->sr.width != sw || (uint32_t)c->sr.height != sh ||
+            (uint32_t)c->dr.width != dw || (uint32_t)c->dr.height != dh || (sw == dw && sh == dh)) break;
+        if (n == 0) {
+            if (gsb_target(s)) break;
+            tex_t pair;
+            if (bcp_find(s, &pair)) break;
+            t0 = s; sl0 = sl; slice0 = s_slice;
+        } else {
+            if (s->serial != t0->serial || sl != sl0 + (unsigned)n || s_slice != slice0) break;
+        }
+        next += h.size;
+    }
+    if (n < 2) return p;
+    if (lc_sel_on()) {
+        if (g_enc) rp_end();
+        else {
+            int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
+            if (pend) { if (g_cb) lc_push(); else rp_flush(); }
+        }
+    } else rp_flush();
+    if (g_nlc) {
+        if (!lc_sel_on()) lc_land();
+        else lc_land_tex(t0);
+    }
+    if (__builtin_expect(g_nrtmd != 0, 0) && (rtmd_overlaps_alias(t0) || rtmd_overlaps_tex(t0))) rt_mirror_drain();
+    id<MTLTexture> mt = tex_mtl_all(t0);
+    if (!mt || mt.isSparse || mt.sampleCount != 1 || mt.width != t0->d.width || mt.height != t0->d.height ||
+        !mip_batch_pf_ok(mt.pixelFormat) || !fam_is_valid(mt) || sl0 + (unsigned)n >= mt.mipmapLevelCount) return p;
+    MTLTextureSwizzleChannels sw = mt.swizzle;
+    if (sw.red != MTLTextureSwizzleRed || sw.green != MTLTextureSwizzleGreen ||
+        sw.blue != MTLTextureSwizzleBlue || sw.alpha != MTLTextureSwizzleAlpha) return p;
+    NSUInteger max_slices = mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6u : 1u);
+    if (slice0 >= max_slices) return p;
+    id<MTLTexture> view = mt;
+    if (sl0 != 0 || (NSUInteger)n + 1u != mt.mipmapLevelCount || mt.textureType != MTLTextureType2D || mt.arrayLength != 1) {
+        view = [mt newTextureViewWithPixelFormat:mt.pixelFormat textureType:MTLTextureType2D
+                                          levels:NSMakeRange(sl0, (NSUInteger)n + 1u)
+                                          slices:NSMakeRange(slice0, 1)];
+        if (!view) return p;
+        defer_obj_unref(view);
+    }
+    if (sl0 == 0) ua_before_read(t0, mt);
+    q2_haz_note_read(mt);
+    q2_haz_note_write(mt);
+    sparse_gpu_wrote(t0);
+    tu_wrote(mt);
+    enc_b_gen_mips(blit(), view);
+    fam_mark_valid(mt);
+    fb_snap_invalidate(t0->serial);
+    PD("T mip_batch ser=%llu lv%u..%u sl%u (%d steps)", t0->serial, sl0, sl0 + (unsigned)n, slice0, n);
+    return next;
+}
+
 // Consecutive full clears of independent colour textures can use one render encoder. The load
 // actions still perform exactly the same conversions. Leave regions, views and storage aliases
 // on the individual path, where their extra work is ordered between commands.
@@ -39516,15 +39975,22 @@ static int pass_split_enough_left(int min_draws) {
 }
 static void pass_split_try(void) {
     int n = pass_split_draws();
-    if (n <= 0 || !g_enc || g_stat_draw - g_cut_draw0 < (uint64_t)n || rx_work_pending() || !sub_cut_ready()) return;
+    if (n <= 0 || !g_enc) return;
+    // Each pass split stores and reloads every attachment of the open pass (2 * att_bytes of DRAM traffic).
+    // Scale the draw threshold and remaining-draws floor with attachment footprint (1x up to 24 MiB, up to 4x for wide MRT G-buffers)
+    // so small-target passes still split promptly while wide G-buffers avoid expensive mid-pass flushes for modest draw counts.
+    uint64_t mult = g_pass.att_bytes > (24ull << 20) ? (g_pass.att_bytes + (24ull << 20) - 1) / (24ull << 20) : 1;
+    if (mult > 4) mult = 4;
+    int eff_n = (int)((uint64_t)n * mult);
+    if (g_stat_draw - g_cut_draw0 < (uint64_t)eff_n || rx_work_pending() || !sub_cut_ready()) return;
     if (g_sm_pass || g_split_skip_pass == g_setrt_n) return;
     if (g_split_pass != g_setrt_n) { g_split_pass = g_setrt_n; g_split_n = 0; }
     if (pass_split_max() > 0 && g_split_n >= pass_split_max()) return;
-    if (!pass_split_enough_left(MAX(n / 4, 16))) { g_split_skip_pass = g_setrt_n; return; }
+    if (!pass_split_enough_left(MAX(eff_n / 4, 16))) { g_split_skip_pass = g_setrt_n; return; }
     g_split_n++;
     rp_end();
     sub_cut(); g_split_resume = 1;
-    if (!g_pass_splits++) MLOG("pass split: a long render pass was ended and its segment committed while the GPU had nothing to do (DM_NVN_PASS_SPLIT=%d, frame %llu pass %llu)", n, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);
+    if (!g_pass_splits++) MLOG("pass split: a long render pass was ended and its segment committed while the GPU had nothing to do (DM_NVN_PASS_SPLIT=%d, eff=%d, att=%.1f MB, frame %llu pass %llu)", n, eff_n, (double)g_pass.att_bytes / (1024.0 * 1024.0), (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);
 }
 uint64_t mtl_pass_splits(void) { return g_pass_splits; }
 uint64_t mtl_cut_count(void) { return g_cuts; }
@@ -40314,7 +40780,12 @@ void mtl_exec(const uint8_t *p) {
             case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
             case OP_COPY_B2T: g_fb_tiled_bar = 0; copy_b2t(a, h.size); break;
             case OP_COPY_T2B: g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
-            case OP_COPY_T2T: g_fb_tiled_bar = 0; copy_t2t(a); break;
+            case OP_COPY_T2T: {
+                g_fb_tiled_bar = 0;
+                const uint8_t *next = copy_t2t_mip_batch(p);
+                if (next != p) { p = next; continue; }
+                copy_t2t(a);
+                break; }
             case OP_DRAW_TEX: g_fb_tiled_bar = 0; draw_tex(a); break;
             case OP_CLEAR_TEX: {
                 g_fb_tiled_bar = 0;

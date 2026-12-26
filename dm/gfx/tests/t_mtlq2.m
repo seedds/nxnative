@@ -1744,6 +1744,36 @@ static void test_allocator_fb_gate_and_q1_pool(void) {
     }
 }
 
+static void test_serial_pingpong_guard(void) {
+    printf("=== test_serial_pingpong_guard ===\n");
+    uint64_t saved_frame = atomic_load(&g_cur_frame);
+    q2_haz_reset_all();
+    atomic_store(&g_cur_frame, 10);
+    uint64_t ser0 = atomic_load(&g_q2_stat[Q2S_KEPT_SER]);
+    // 1. 64 strictly serial Q1 bursts (each settled with no independent Q0 work) trigger pause for Q2_SER_PAUSE_FRAMES
+    for (uint32_t i = 0; i < Q2_SER_WINDOW; i++) {
+        g_q2_pend_q1 = 1; g_q2_pend_ovl = 0;
+        q2_ser_settle();
+    }
+    CHECK(g_q2_ser_until_frame == 10 + Q2_SER_PAUSE_FRAMES, "serial Q1->Q0 ping-pong pauses Q1 routing for Q2_SER_PAUSE_FRAMES");
+    g_q2_want = 1; g_q2_upl_dirty = 0; g_nvs = 0; g_npost = 0; g_sub_segs = 0; g_q2_used_render = 0;
+    int mq_paused = q2_route();
+    CHECK(mq_paused == 0 && atomic_load(&g_q2_stat[Q2S_KEPT_SER]) == ser0 + 1, "paused serial Q1 keeps submission on Q0 and increments Q2S_KEPT_SER");
+    // 2. Advancing g_cur_frame past pause window clears pause and resumes Q1 routing
+    atomic_store(&g_cur_frame, 10 + Q2_SER_PAUSE_FRAMES);
+    g_q2_want = 1;
+    int mq_resumed = q2_route();
+    CHECK(mq_resumed == 1 && g_q2_ser_until_frame == 0, "re-probe clears pause once pause frames elapse");
+    // 3. 64 overlapping Q1 bursts do NOT trigger pause
+    for (uint32_t i = 0; i < Q2_SER_WINDOW; i++) {
+        g_q2_pend_q1 = 1; g_q2_pend_ovl = 1;
+        q2_ser_settle();
+    }
+    CHECK(g_q2_ser_until_frame == 0, "overlapping Q1 bursts keep Q1 routing enabled");
+    atomic_store(&g_cur_frame, saved_frame);
+    q2_haz_reset_all();
+}
+
 int main(void) {
     setenv("DM_NVN_ENC_THREAD", "1", 0);   // the Makefile also runs it with 0 (direct encoding) and with DM_NVN_MTLQ2=0
     setenv("DM_NVN_SUB_MERGE", "1", 1);
@@ -1778,6 +1808,7 @@ int main(void) {
     test_segment_cut_q1_waits();
     test_allocator_fb_gate_and_q1_pool();
     test_gpu_lost_release_events();
+    test_serial_pingpong_guard();
     printf("t_mtlq2: %d/%d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;
 }

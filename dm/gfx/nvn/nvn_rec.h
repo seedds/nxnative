@@ -89,7 +89,7 @@ enum {
     RO_BAR_QUEUE, RO_BAR_AFTER_STAGES, RO_BAR_ENCODER,
     RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
     RO_R_DRAW, RO_R_DRAW_INST, RO_R_DRAW_IND, RO_R_DRAW_IDX, RO_R_DRAW_IDX_IND, RO_R_MESH, RO_R_MESH_IND, RO_R_STORE_C, RO_R_STORE_D, RO_R_STORE_S,
-    RO_C_TABLE, RO_C_PSO, RO_C_DISPATCH, RO_C_DISPATCH_IND, RO_C_COPY_BB, RO_C_COPY_BT, RO_C_COPY_BT_OPT, RO_C_COPY_TB, RO_C_COPY_TB_OPT, RO_C_COPY_TT, RO_C_FILL, RO_C_TGMEM,
+    RO_C_TABLE, RO_C_PSO, RO_C_DISPATCH, RO_C_DISPATCH_IND, RO_C_COPY_BB, RO_C_COPY_BT, RO_C_COPY_BT_OPT, RO_C_COPY_TB, RO_C_COPY_TB_OPT, RO_C_COPY_TT, RO_C_FILL, RO_C_GEN_MIPS, RO_C_TGMEM,
     RO_T_ADDR, RO_T_ADDR_STRIDE, RO_T_ADDR_STRIDE_N, RO_T_TEX, RO_T_SAMP, RO_T_RESOURCE,
     RO_C_AS_BUILD, RO_C_AS_REFIT, RO_C_AS_COPY, RO_C_AS_SIZE,
     RO_LABEL, RO_R_TS, RO_C_TS,   // diagnostics: DM_NVN_ENC_LABEL, DM_NVN_GPUPROF
@@ -377,6 +377,7 @@ static void rec_exec(uint32_t op, uint32_t nobj, const uint64_t *a) {
     case RO_C_COPY_TT: [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
                            toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])]; break;
     case RO_C_FILL: [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
+    case RO_C_GEN_MIPS: [(id<MTL4ComputeCommandEncoder>)e generateMipmapsForTexture:rec_id(a[0])]; break;
     case RO_C_TGMEM: [(id<MTL4ComputeCommandEncoder>)e setThreadgroupMemoryLength:a[0] atIndex:a[1]]; break;
     case RO_C_AS_BUILD: [(id<MTL4ComputeCommandEncoder>)e buildAccelerationStructure:rec_id(a[0]) descriptor:rec_id(a[1]) scratchBuffer:(MTL4BufferRange){a[2],a[3]}]; break;
     case RO_C_AS_REFIT: [(id<MTL4ComputeCommandEncoder>)e refitAccelerationStructure:rec_id(a[0]) descriptor:rec_id(a[1]) destination:rec_id(a[2]) scratchBuffer:(MTL4BufferRange){a[3],a[4]}]; break;
@@ -651,6 +652,7 @@ static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfCl
     uint64_t *q = rec_putn(RO_C_COPY_TT, 2, 15); q[0] = rec_obj(s); q[1] = rec_obj(d); q[2] = sl; q[3] = lv; q[4] = o.x; q[5] = o.y; q[6] = o.z; q[7] = z.width; q[8] = z.height; q[9] = z.depth;
     q[10] = dsl; q[11] = dlv; q[12] = dorg.x; q[13] = dorg.y; q[14] = dorg.z; }
 - (void)fillBuffer:(id)b range:(NSRange)rg value:(uint8_t)v { uint64_t *q = rec_putn(RO_C_FILL, 1, 4); q[0] = rec_obj(b); q[1] = rg.location; q[2] = rg.length; q[3] = v; }
+- (void)generateMipmapsForTexture:(id)t { rec_putn(RO_C_GEN_MIPS, 1, 1)[0] = rec_obj(t); }
 // Threadgroup memory for the next dispatches (the tessellation hull kernel, nvn_tess.inc: its patches' control points)
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { uint64_t *q = rec_putn(RO_C_TGMEM, 0, 2); q[0] = n; q[1] = i; }
 // Diagnostics: encoder labels (DM_NVN_ENC_LABEL) and timestamps into a counter heap (DM_NVN_GPUPROF); the render form names a stage, the compute form none

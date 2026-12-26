@@ -73,6 +73,9 @@ void save_store_release(uint64_t token);
 // Give back every lock this process holds, persistent ones included (macOS). A hand-over by execve calls it first: XNU gives the new image its own descriptor table and closes
 // the old one, close-on-exec descriptors with it, only when the old one is torn down, which can be after the new image runs.
 void save_store_release_all(void);
+// 1 once this process's save mount has evaluated a one-shot DM_SAVE_SYNC_CHOICE (cloud:<hash>, local:<hash>, local:none) for the preselected user:
+// hle_oe.c replaces DM_SAVE_SYNC_CHOICE with "ask" across execve so a restarted program never replays a consumed choice (while keeping "offline" and unused choices intact).
+int save_sync_choice_used(void);
 
 const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
 // The game's first save mount (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),

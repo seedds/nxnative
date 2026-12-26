@@ -30,6 +30,8 @@ static unsigned pushed_users;
 unsigned dm_account_pushed_users(void) { return pushed_users; }
 static int fs_handoff = -1;
 int front_fullscreen_handoff(void) { return fs_handoff; }
+static int choice_used;
+int save_sync_choice_used(void) { return choice_used; }
 static int checks, fails;
 #define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", s); } while (0)
 static void reset(void) {
@@ -144,6 +146,23 @@ static void plan_checks(void) {
     CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs off") && env_count(P.env, "DM_FULLSCREEN=0", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
           "fullscreen handoff (0, windowed): replaces DM_FULLSCREEN=1 with DM_FULLSCREEN=0 once");
     fs_handoff = -1; unsetenv("DM_FULLSCREEN");
+    // Save-sync choice handoff (save_sync_choice_used): unused choice passes through (menu program mounted no save);
+    // once consumed by a save mount, one-shot cloud:/local: choices retire to DM_SAVE_SYNC_CHOICE=ask across execve
+    choice_used = 0; setenv("DM_SAVE_SYNC_CHOICE", "cloud:0123456789abcdef0123456789abcdef", 1);
+    CHECK(oe_plan(1, "sc", 2, 0, &P, "exec choice unused") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=cloud:0123456789abcdef0123456789abcdef", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (unused): keeps DM_SAVE_SYNC_CHOICE=cloud:... for the next program");
+    choice_used = 1;
+    CHECK(oe_plan(1, "sc", 2, 0, &P, "exec choice used") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=ask", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (used, ExecuteProgram): retires cloud:... to DM_SAVE_SYNC_CHOICE=ask once");
+    CHECK(oe_plan(0, NULL, 0, 1, &P, "relaunch choice used") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=ask", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (used, relaunch): retires cloud:... to DM_SAVE_SYNC_CHOICE=ask once");
+    setenv("DM_SAVE_SYNC_CHOICE", "local:none", 1);
+    CHECK(oe_plan(1, "sc", 2, 0, &P, "exec local:none used") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=ask", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (used, local:none): retires local:none to DM_SAVE_SYNC_CHOICE=ask once");
+    choice_used = 0; setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
+    CHECK(oe_plan(1, "sc", 2, 0, &P, "exec offline") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=offline", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (offline): preserves DM_SAVE_SYNC_CHOICE=offline across restart");
+    choice_used = 0; unsetenv("DM_SAVE_SYNC_CHOICE");
     pushed_users = 0;
     unsetenv("DM_PROGRAMS"); unsetenv("DM_OPEN_USERS"); unsetenv("DM_LAUNCH_PARAM"); unsetenv("DM_PREV_PROGRAM"); unsetenv("DM_RELAUNCH"); unsetenv("T_OE_KEEP"); unsetenv("T_OE_ONLY1"); unsetenv("T_OE_ROW");
     CHECK(!oe_plan(cur + 1, NULL, 0, 0, &P, "exec other") && !P.env && !P.tsv && !P.own[0] && !P.own[1] && !P.own[2], "a plan that cannot be made frees the one before and holds nothing");

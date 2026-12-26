@@ -1269,6 +1269,8 @@ typedef struct {
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static int g_sender_started;
+static _Atomic int g_choice_used;
+int save_sync_choice_used(void) { return atomic_load(&g_choice_used); }
 static sync_slot_t g_slots[SS_USERS] = {
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
@@ -1363,6 +1365,7 @@ static int mount_once_user(const char *save, const char *title, int user, int al
         atomic_store(&sl->offline, 1);
         return 0;
     }
+    if (choice == CH_CLOUD || choice == CH_LOCAL) atomic_store(&g_choice_used, 1);
     SLOG("on: %s", cloud);
     snprintf(tmp, sizeof tmp, "%s.sync-tmp", save); snprintf(theirs, sizeof theirs, "%s/in.dmsync", tmp);
     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d): off", tmp, errno); keep_start_copy_n(save, nfolders, NULL); return 0; }   // rm_tree: what an earlier session left
@@ -1375,12 +1378,13 @@ static int mount_once_user(const char *save, const char *title, int user, int al
     else if (got > 0 && strcasecmp(other.title, title)) { SRED("the cloud's save %s is %s's, not %s's: not used", cloud, other.title, title); got = -1; }
     if (got < 0) { SLOG("playing on with this device's save; it is not sent until it has been compared with the cloud's"); failed = 1; }
     ss_way way = got < 0 ? SS_KEEP : ss_decide(mine.hash, damaged ? "" : base, got ? other.hash : "", mine.saved, other.saved, choice != CH_NONE, &both);
-    // The player's choice, for the save it was made on (the cloud's may have changed between the check and this mount)
+    // The player's choice resolves a conflict (way == SS_ASK), and only for the cloud save it was made on (the cloud's may have changed between the check and this mount)
     const char *now = got > 0 && other.files ? other.hash : "none";
-    if ((choice == CH_CLOUD || choice == CH_LOCAL) && got >= 0 && way != SS_KEEP) {
+    int chose = 0;
+    if ((choice == CH_CLOUD || choice == CH_LOCAL) && got >= 0 && way == SS_ASK) {
         if (strcmp(choice == CH_CLOUD ? chosen : (*chosen ? chosen : "none"), now))   // the way stays ss_decide's: a save that changed on both sides is replaced on neither
             SRED("the cloud's save changed after the player chose (now %s): the choice is not used", now);
-        else way = choice == CH_CLOUD ? SS_PULL : SS_PUSH;
+        else { way = choice == CH_CLOUD ? SS_PULL : SS_PUSH; chose = 1; }
     }
     switch (way) {
     case SS_PULL:
@@ -1392,7 +1396,7 @@ static int mount_once_user(const char *save, const char *title, int user, int al
         }
         write_base(save, other.hash);
         pulled = 1;
-        SLOG("brought in the cloud's save (from %s, saved %s%s)%s%s", other.device, t, choice == CH_CLOUD ? ", the player's choice" : both ? ", the newer of two that both changed" : "", *kept ? "; this device's is kept in " : "", kept);
+        SLOG("brought in the cloud's save (from %s, saved %s%s)%s%s", other.device, t, chose ? ", the player's choice" : both ? ", the newer of two that both changed" : "", *kept ? "; this device's is kept in " : "", kept);
         break;
     case SS_PUSH:
         // Over a cloud save that changed since the last sync (the newer of two that both changed, or the player's choice): the start chose against it, so it is kept
@@ -1406,14 +1410,14 @@ static int mount_once_user(const char *save, const char *title, int user, int al
         } else if ((!got || !other.files) && !damaged && *base) {
             // The cloud showed no save where this device had synced one (ss_decide): the start chose to send anyway (the player, or no front end asks), so the
             // sync before is forgotten and the sender may send over none; a cloud save that turns up meanwhile is then one it did not compare, and is not replaced
-            if (choice != CH_LOCAL) SRED("the cloud has no save for this game, though this device synced one there; with no front end to ask, this device's is sent");
+            if (!chose) SRED("the cloud has no save for this game, though this device synced one there; with no front end to ask, this device's is sent");
             write_base(save, "");
         }
         when(mine.saved, t, sizeof t); when(other.saved, t2, sizeof t2);
         SLOG("this device's save (saved %s) %s: it goes to the cloud", t,
              damaged ? "replaces the cloud's damaged save"
-             : (!got || !other.files) && *base ? (choice == CH_LOCAL ? "is the player's choice over a cloud with no save" : "replaces a cloud save that is gone")
-             : !got || !other.files ? "is not in the cloud yet" : choice == CH_LOCAL ? "is the player's choice" : both ? "is the newer of two that both changed" : "changed since the last sync");
+             : (!got || !other.files) && *base ? (chose ? "is the player's choice over a cloud with no save" : "replaces a cloud save that is gone")
+             : !got || !other.files ? "is not in the cloud yet" : chose ? "is the player's choice" : both ? "is the newer of two that both changed" : "changed since the last sync");
         if (*kept) SLOG("the cloud's save it replaces (from %s, saved %s) is kept in %s", other.device, t2, kept);
         want = 1;
         break;

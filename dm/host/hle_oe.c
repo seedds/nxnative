@@ -279,18 +279,22 @@ static int prog_start_key(const char *kv) {
            !strncmp(kv, "DM_RELAUNCH=", 12) || !strncmp(kv, "DM_OPEN_USERS=", 14);
 }
 int front_fullscreen_handoff(void);   // front_mac.m: -1 = no window (leave DM_FULLSCREEN as is), 0 = window, 1 = fullscreen
+int save_sync_choice_used(void);      // save_sync.c: 1 once this process's save mount evaluated a one-shot cloud:/local: DM_SAVE_SYNC_CHOICE
 __attribute__((weak)) void front_before_exec(void) {}   // front_mac.m: cleanly exit native fullscreen before execve replaces the process image
 // The plan of the program that starts: rows[hit] of the table (hit -1: this host itself, again; the rows point into out->tsv). Its environment is this one less the keys a start sets and
 // every key a row sets, then the row's keys, then the start's own (DM_RELAUNCH=1, or DM_LAUNCH_PARAM, DM_PREV_PROGRAM and optional DM_OPEN_USERS with the parameters in <its folder>/launch_param.bin,
-// plus DM_FULLSCREEN=0/1 from the live Mac window when one exists). 0: no plan (out keeps what it holds, for the caller's prog_plan_free)
+// plus DM_FULLSCREEN=0/1 from the live Mac window when one exists, and DM_SAVE_SYNC_CHOICE=ask once this process consumed a one-shot cloud:/local: choice). 0: no plan (out keeps what it holds, for the caller's prog_plan_free)
 static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const void *param, size_t n, int relaunch, unsigned open_users, const char *call) {
     extern char **environ;
     size_t ne = 0; while (environ[ne]) ne++;
     int fs = front_fullscreen_handoff();
-    char **env = out->env = calloc(ne + 70, sizeof *env); size_t k = 0;
+    int retire_choice = save_sync_choice_used();
+    char **env = out->env = calloc(ne + 72, sizeof *env); size_t k = 0;
     if (!env) die("%s: out of memory", call);
     for (size_t i = 0; i < ne; i++) {
-        int drop = prog_start_key(environ[i]) || (fs >= 0 && !strncmp(environ[i], "DM_FULLSCREEN=", 14));
+        int drop = prog_start_key(environ[i]) ||
+                   (fs >= 0 && !strncmp(environ[i], "DM_FULLSCREEN=", 14)) ||
+                   (retire_choice && !strncmp(environ[i], "DM_SAVE_SYNC_CHOICE=", 20));
         for (int r = 0; r < nr && !drop; r++) drop = prog_row_sets(rows[r], environ[i]);
         if (!drop) env[k++] = environ[i];
     }
@@ -326,6 +330,7 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
         if (ou) env[k++] = out->own[2] = ou;
     }
     if (fs >= 0) env[k++] = fs ? "DM_FULLSCREEN=1" : "DM_FULLSCREEN=0";
+    if (retire_choice) env[k++] = "DM_SAVE_SYNC_CHOICE=ask";
     env[k] = NULL;
     return 1;
 }

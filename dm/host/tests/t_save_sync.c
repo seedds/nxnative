@@ -10,6 +10,8 @@
 //       choice yet ("ask"): neither replaces the other; with the player's choice of the cloud's: A's comes in, B's is kept
 //   (6) both changed, this one newer, with a front end that asks: A played without sync later than B sent; A starts with no choice yet, then with a choice made on
 //       another cloud save: nothing is replaced; with the player's choice of this one: A's goes out, B's is kept in A's backups ("cloud")
+//   (6b) a one-shot choice is used once: save_sync_choice_used() latches on cloud:/local: mounts (even when fetch fails, never on ask/offline/other user) so hle_oe.c retires it
+//        to "ask" on execve, and mount_once_user applies choices only on conflicts (way == SS_ASK), so restarts before send or after cloud reverts never replay a stale choice
 //   (7) the Mac launcher's send after the host exited: a save the host committed and did not send goes out
 //   (8) the game's own folder (<folder>/<title ID>) chosen as the folder
 //   (9) a new backup removes the oldest of its side beyond 10, and leaves the other side's and the player's own folders
@@ -307,6 +309,24 @@ static int run(const char *save, const char *cloud, const char *file, const char
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
 static int session(const char *save, const char *cloud, const char *file, const char *value) { return run(save, cloud, file, value, NULL, NULL, READABLE); }
+// A start that ends right after Commit (before QUIET_MS sends) and checks whether save_sync_choice_used() latched as expected
+static int run_unsent(const char *save, const char *cloud, const char *file, const char *value, const char *choice, const char *cf, int reach, int expect_used) {
+    fflush(stdout); fflush(stderr);
+    if (reach != READABLE && cf) chmod(cf, 0);
+    pid_t p = fork();
+    if (!p) {
+        setenv("DM_SAVE", save, 1);
+        if (cloud) setenv("DM_SAVE_SYNC", cloud, 1); else unsetenv("DM_SAVE_SYNC");
+        if (choice) setenv("DM_SAVE_SYNC_CHOICE", choice, 1); else unsetenv("DM_SAVE_SYNC_CHOICE");
+        int bad = h_fs_MountSave("save", NULL) != RES_OK;
+        if (save_sync_choice_used() != expect_used) bad += 16;
+        if (file) { char gp[256]; snprintf(gp, sizeof gp, "save:/%s", file); bad += write_save(gp, value) != RES_OK; bad += h_fs_Commit("save") != RES_OK; }
+        fflush(stdout); fflush(stderr); _exit(bad);
+    }
+    int st = child_status(p);
+    if (reach != READABLE && cf) chmod(cf, 0644);
+    return st;
+}
 // DM_SAVE_SYNC_CHOICE for the cloud's save as it is now: "<side>:<its hash>"
 static const char *choice_of(const char *side, const char *cf) {
     static char c[64]; ss_meta m;
@@ -454,6 +474,59 @@ int main(int argc, char **argv) {
           "the player chooses this one: it goes out");
     backup_of(A, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
     CHECK(*back && same(q, "v7b"), "the iPhone's save it replaced in the cloud is kept on the Mac (%s)", back);
+
+    printf("(6b) a choice is used once: retired on execve and ignored outside conflicts\n");
+    {   // nn::oe::RequestToRelaunchApplication / RestartProgram / ExecuteProgram: save_sync_choice_used() tells hle_oe.c to hand off "ask",
+        // and mount_once_user only applies cloud:/local: when ss_decide returned SS_ASK (even if the same env is reused directly)
+        char R[1200], S[1200], cloud8[1200], cf8[1400], once[64], old_local[64], log8[1200];
+        snprintf(R, sizeof R, "%s/mac-restart/save", root); snprintf(S, sizeof S, "%s/iphone-restart/save", root);
+        snprintf(cloud8, sizeof cloud8, "%s/iCloud Drive/Restart Saves", root); mkd(R); mkd(S); mkd(cloud8);
+        snprintf(cf8, sizeof cf8, "%s/%s/save.dmsync", cloud8, id);
+        snprintf(log8, sizeof log8, "%s/restart.log", root);
+        snprintf(p, sizeof p, "%s/game.dat", S); put(p, "phone");
+        CHECK(session(S, cloud8, NULL, NULL) == 0 && cloud_has(cf8, root, "game.dat", "phone"), "the iPhone sends its save");
+        snprintf(p, sizeof p, "%s/game.dat", R); put(p, "mac");
+        // ask and offline never latch save_sync_choice_used()
+        CHECK(run_unsent(R, cloud8, NULL, NULL, "ask", NULL, READABLE, 0) == 0, "ask does not latch save_sync_choice_used");
+        CHECK(run_unsent(R, cloud8, NULL, NULL, "offline", NULL, READABLE, 0) == 0, "offline does not latch save_sync_choice_used");
+        snprintf(once, sizeof once, "%s", choice_of("cloud", cf8));
+        // Even if the first fetch fails (got < 0), the one-shot choice is latched so a restart hands off "ask" instead of overwriting progress played offline
+        CHECK(run_unsent(R, cloud8, "game.dat", "mac-offline", once, cf8, UNREADABLE, 1) == 0 && same(p, "mac-offline") && cloud_has(cf8, root, "game.dat", "phone"),
+              "a cloud:<hash> mount whose fetch failed still latches save_sync_choice_used");
+        CHECK(run(R, cloud8, NULL, NULL, "ask", NULL, READABLE) == NOT_SENT && same(p, "mac-offline") && cloud_has(cf8, root, "game.dat", "phone"),
+              "after retiring to ask, a restart keeps the offline progress until the player chooses again");
+        // Normal restart within QUIET_MS after applying cloud:<hash>
+        CHECK(run_unsent(R, cloud8, "game.dat", "progress", once, NULL, READABLE, 1) == 0 && same(p, "progress") && cloud_has(cf8, root, "game.dat", "phone"),
+              "the player chooses the cloud's, plays on and saves; the game restarts itself with nothing sent yet");
+        backup_of(R, "local", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
+        CHECK(*back && same(q, "mac-offline"), "the choice was applied at the first start: the Mac's own save is kept (%s)", back);
+        CHECK(run(R, cloud8, NULL, NULL, once, NULL, READABLE) == 0 && same(p, "progress"), "even with the same env, the restarted game keeps the progress (way == SS_PUSH, not SS_ASK)");
+        CHECK(cloud_has(cf8, root, "game.dat", "progress") && backups(R, "local") == 1, "and the progress goes to the cloud (%d local backups)", backups(R, "local"));
+        // Stale local:<hash> must not override a non-conflict SS_PULL when the cloud later reverts to that hash, and emits no [RED]
+        snprintf(old_local, sizeof old_local, "local:%s", once + 6);
+        snprintf(p, sizeof p, "%s/game.dat", S);
+        CHECK(session(S, cloud8, "game.dat", "phone") == 0 && cloud_has(cf8, root, "game.dat", "phone"), "the iPhone reverts the cloud to its earlier save");
+        snprintf(p, sizeof p, "%s/game.dat", R);
+        {   fflush(stdout); fflush(stderr);
+            pid_t cp = fork();
+            if (!cp) {
+                freopen(log8, "w", stderr);
+                setenv("DM_SAVE", R, 1); setenv("DM_SAVE_SYNC", cloud8, 1); setenv("DM_SAVE_SYNC_CHOICE", old_local, 1);
+                int bad = h_fs_MountSave("save", NULL) != RES_OK;
+                if (save_sync_flush(10000) != 1) bad += NOT_SENT;
+                fflush(stderr); _exit(bad);
+            }
+            int st = child_status(cp);
+            char lb[4096] = ""; FILE *lf = fopen(log8, "r"); if (lf) { size_t n = fread(lb, 1, sizeof lb - 1, lf); lb[n] = 0; fclose(lf); }
+            CHECK(st == 0 && same(p, "phone") && cloud_has(cf8, root, "game.dat", "phone") && !strstr(lb, "[RED]") && !strstr(lb, "the player's choice"),
+                  "stale local:<hash> does not override non-conflict SS_PULL, emits no [RED] and does not mislabel the log");
+        }
+        // A choice the first start could not use yet still holds when a conflict is reached (e.g. a collection's menu mounted no save)
+        snprintf(p, sizeof p, "%s/game.dat", S);
+        CHECK(session(S, NULL, "game.dat", "phone2") == 0 && session(R, cloud8, "game.dat", "mac2") == 0, "both change again");
+        snprintf(once, sizeof once, "%s", choice_of("cloud", cf8));
+        CHECK(run(S, cloud8, NULL, NULL, once, NULL, READABLE) == 0 && same(p, "mac2"), "an unused choice still resolves a conflict");
+    }
 
     printf("(7) the Mac launcher after the host\n");
     snprintf(p, sizeof p, "%s/game.dat", A); put(p, "v8");

@@ -44,6 +44,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `game` → `engine` | `structural` | Mario Tennis Aces 60 fps render scheduler | frame rate | blocked: other supported Camelot titles (Mario Golf: Super Rush, Mario Tennis Fever) already run at 60 fps and ship game code in an NRO not on the local drives | checked: verified import-anchored match and rewritten trampolines on Mario Tennis Aces 1.0.0 and 3.1.1; all other g_half_rate references audited in both builds | 1 | [Mario Tennis Aces](../../dm/games/0100BDE00862A000/README.md) | Camelot's core render scheduler halves rendering and doubles the NVN present interval whenever the Adventure map static-camera flag is set; clearing that read at 60 fps keeps every focused 60 Hz tick rendered while DM_FPS_TARGET=30 restores original timing |
 | `game` → `engine` | `structural` | Publish shader-cache references after initialization | race | blocked: only Switch 2 Cyberpunk 2077 builds (v0 and v262144) verified so far | checked: v0 (main+0x84ae20) and v262144 (main+0x84dbe0) structural match and rewrite parity verified offline; v262144 Mac builds previously verified engine record read before publication, original SDK shader-control access, and all loader return paths | 1 | [Cyberpunk 2077](../../dm/games/0400DDB020648000/README.md) | REDengine publishes a positive reference count while the shader record is still being filled. A second worker can acquire the half-initialized record. |
 | `game` → `engine` | `fingerprint` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
+| `build` → `game` | `fixed` | ultrawide camera, Ui2d and projected markers | rendering | blocked: only one main verified, and 21 sites construct the same 16:9 literal. A match must distinguish the gameplay camera and all layout conversions | judgement | 1 | [The Legend of Zelda: Echoes of Wisdom](../../dm/games/01008CF01BAAC000/README.md) | the game supplies its own camera aspect and screen-space conversions, independent of the VI layer size |
 | `game` → `engine` | `structural` | Unity's constant-buffer table locked on the shared device | race | blocked: no other Unity 2018.4 build on the drive shares this exact table layout (Ori and the Blind Forest 1.0.2 differs); could widen to engine once verified on another Unity 2018.4 title | checked: probes of both threads inserting the same key and of the table API's callers by thread; exact stub parity verified on 1.2.1 (11c33c7c2dbd3c54) | 1 | [Ori and the Will of the Wisps](../../dm/games/01008DD013200000/README.md) | Unity 2018.4's threaded GfxDevice: the main thread registers layouts on the real device while the render thread uses the same table; located structurally across the 10 table API functions |
 | `build` → `game` | `fixed` | 60 fps intervals and dynamic-resolution constants | frame rate | kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09) | checked: both releases' mains, where the host's rows for them were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09) | 2 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md); [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md) | the game's own constants; the Asian release's function is the global one's 0x13c0 further on, so one function-matched rule could serve both releases. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09) |
 | `build` → `game` | `fixed` | NieR's frame interval and dynamic-resolution floor at fixed addresses | frame rate | kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09) | checked: both releases' mains, where these rows were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09) | 2 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md); [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md) | the game's own display object; the Asian release's function is the global one's 0x13c0 further on, so the rewriter's function match could give the host both releases' addresses. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09) |
@@ -56,7 +57,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 91 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 91 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -145,6 +146,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [The Legend of Heroes: Trails from Zero](#the-legend-of-heroes-trails-from-zero) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
 | [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 0 | 0 | 16 | 0 | 0 | `game` ×2 | `structural` |
+| [The Legend of Zelda: Echoes of Wisdom](#the-legend-of-zelda-echoes-of-wisdom) | 0 | 0 | 19 | 0 | 0 | `build` → `game` | `fixed` |
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 4 | 3 | 0 | `game` ×6 | `structural` |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 16 | 0 | 0 | `game` ×2 | `structural` |
@@ -991,6 +993,39 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): VFR frame step: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `+0x144`, `+0x19c` in it (update: `+0x0`; interval_floor: `+0x50`, `+0x100`, `+0x104`, `+0x13c`, `+0x188`; setter: `+0x0`; menu: `+0x98`; world_st: `+0x238`; world_mt: `+0x410`; body_free: `+0xb8c`; body_constr: `+0x74c`)
 - **anchored stub** (`structural`, `main` of builds without STUBS): render scale: references uking_dynamic_resolution_ratio, on the reviewed builds `+0x188`, `+0x19c` in it
+
+### The Legend of Zelda: Echoes of Wisdom
+
+[The Legend of Zelda: Echoes of Wisdom](../../dm/games/01008CF01BAAC000/README.md), `01008CF01BAAC000`, [patches.py](../../dm/games/01008CF01BAAC000/patches.py).
+
+- **`build` → `game`**, rendering, blocked: only one main verified, and 21 sites construct the same 16:9 literal. A match must distinguish the gameplay camera and all layout conversions, judgement: ultrawide camera, Ui2d and projected markers. The game supplies its own camera aspect and screen-space conversions, independent of the VI layer size
+
+- **1.1.0 `main`** `9f221e1a…` ([patches.py:142](../../dm/games/01008CF01BAAC000/patches.py#L142))
+  <details><summary>19 stub sites</summary>
+
+  - stub `+0x505a0`: Ui2d: extend backgrounds and menu borders to the display edges
+  - stub `+0x50784`: Ui2d: extend backgrounds and menu borders to the display edges
+  - stub `+0x50b78`: Ui2d pane: preserve screen layout proportions
+  - stub `+0x868e0`: Ui2d text: preserve screen layout proportions
+  - stub `+0x348084`: camera default aspect
+  - stub `+0x24e35ec`: projected marker width
+  - stub `+0x24e3670`: projected marker left edge
+  - stub `+0x24ff390`: projected marker width
+  - stub `+0x24ff410`: projected marker left edge
+  - stub `+0x24ff660`: projected marker width
+  - stub `+0x24ff6e0`: projected marker left edge
+  - stub `+0x251bc58`: projected marker width
+  - stub `+0x251bcd4`: projected marker left edge
+  - stub `+0x259bce4`: projected marker width
+  - stub `+0x259bd68`: projected marker left edge
+  - stub `+0x2639f10`: projected marker width
+  - stub `+0x2639f94`: projected marker left edge
+  - stub `+0x263ad94`: projected marker width
+  - stub `+0x263ae18`: projected marker left edge
+
+  </details>
+
+  - launcher capabilities: ULTRAWIDE
 
 ### The Legend of Zelda: Link's Awakening
 

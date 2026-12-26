@@ -1303,6 +1303,15 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_present_crop`: a 5:4 crop fills a 16:9 canvas and keeps bars on a 16:10 one on the classic and Metal 4 presents, a sized layer's shape, and the shape a real present reports.
 - **Found on:** [Super Mario Galaxy 2](../../dm/games/0100FD8022DAA000/README.md#rendering) ([issue #949](https://github.com/seedds/nxnative/issues/949)).
 
+### Ultrawide camera and layout on Mac
+
+- **Symptom:** A 16:9 title leaves black bars on both sides of a 3840×1600 display, with the picture centered at 2844×1600. Expanding only the viewport widens every object, and changing only the camera leaves the HUD distorted.
+- **Cause** — The camera projection, UI coordinates and presentation aspect are independent. Upscaling alone preserves the original framing.
+- **Fix** — A verified main declares `ULTRAWIDE` in its `CAPABILITIES` and installs camera and UI corrections through `STUBS`. Set `ctx.ultrawide_width` to the original 16:9 layout width. The rewriter writes that width in the `ULTRAWIDE` fixup and reserves the writable page following the key page independently of frame pacing. [ultrawide.py](../../dm/tools/ultrawide.py) supplies offsets and checked float replacements. Sites and register choices belong to each build.
+- **Display** — The loader initializes the original layout on every platform. Before guest startup, Mac reads the selected screen's dimensions or a manual shape. For wider ratios, four floats at page offsets `0x48` to `0x54` hold the aspect, horizontal UI scale, widened layout width and left edge relative to center. The presenter uses the matching aspect even when the game sizes a VI layer later. Guest layer dimensions, crop, textures and MetalFX input stay intact.
+- **Check** — `t_nro` checks display selection, fallback and two layout widths. `t_vi_history` checks that sizing a layer preserves the requested presentation aspect. The launcher requires Mac and the capability.
+- **Found on** — [Echoes of Wisdom 1.1.0](../../dm/games/01008CF01BAAC000/README.md#ultrawide-on-mac).
+
 ### A picture shown smaller than it is drawn: stair-stepped edges from the present's single tap
 
 - **Symptom:** a game whose output is larger than the rectangle it is shown in (a Switch 2 game's 2560x1440 docked output on a 1080p screen, or in a window smaller than its output) has stair-stepped, irregular edges on lines and outlines that crawl as they move, more than the game's own frame shows at full size.

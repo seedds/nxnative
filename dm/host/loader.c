@@ -578,6 +578,10 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "RENDER_SCALE")) m->render_scale_max = (uint32_t)v;
         else if (!strcmp(key, "MOVIE_NATIVE_COLOR_KEYS")) m->movie_native_color_keys = v == 1;
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
+        else if (!strcmp(key, "ULTRAWIDE")) {
+            if (!v || v > UINT16_MAX || strcmp(m->name, "main")) die("%s: invalid ultrawide layout", m->name);
+            m->ultrawide_width = (uint32_t)v;
+        }
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
@@ -729,6 +733,46 @@ void dm_fps_state_apply(void) {
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
 }
+// Camera state is independent of frame pacing. Only a verified main reserves these fields in
+// the writable page after the key page (ultrawide.py). Install the stock layout on every platform.
+static module_t *g_wide_main;
+static void wide_layout(module_t *m, uint32_t w, uint32_t h) {
+    float original = (float)m->ultrawide_width;
+    float width = original * 9 / 16 * w / h;
+    const float fields[] = {(float)w / h, original / width, width, -width / 2};
+    memcpy(m->base + m->key_page_off + m->key_page_size + 0x48, fields, sizeof fields);
+}
+static void install_ultrawide(module_t *m) {
+    uint64_t page = m->key_page_off + m->key_page_size;
+    uint64_t end = m->patch_off < 0 ? (m->back_off ? m->back_off : m->image_size) : (uint64_t)m->patch_off;
+    if (end > m->size || page > end || end - page < 0x58) die("%s: ultrawide state out of range", m->name);
+    g_wide_main = m;
+    wide_layout(m, 16, 9);
+}
+void dm_ultrawide_apply(void) {
+#if !TARGET_OS_IPHONE
+    if (!g_wide_main) return;
+    const char *e = getenv("DM_ULTRAWIDE");
+    if (!e || !strcmp(e, "off")) return;
+    int w = 0, h = 0;
+    if (!strcmp(e, "auto")) {
+        extern int front_display_pixels(int *, int *);
+        if (!front_display_pixels(&w, &h)) return;
+    } else {
+        // A manual aspect for captures or a display other than the launch screen.
+        char extra;
+        if (strspn(e, "0123456789x") != strlen(e) || sscanf(e, "%5dx%5d%c", &w, &h, &extra) != 2 || !w || !h) {
+            LOG("[RED] DM_ULTRAWIDE=%s: expected off, auto or WIDTHxHEIGHT", e);
+            return;
+        }
+    }
+    if (h <= 0 || (int64_t)w * 9 <= (int64_t)h * 16) return;
+    wide_layout(g_wide_main, (uint32_t)w, (uint32_t)h);
+    dm_vi_present_aspect((uint32_t)w, (uint32_t)h);
+    LOG("ultrawide camera and layout for %dx%d (DM_ULTRAWIDE=%s)", w, h, e);
+#endif
+}
+
 static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);
     uint64_t *page = (uint64_t *)(m->base + m->key_page_off);
@@ -737,6 +781,7 @@ static void install_key_page(module_t *m) {
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);
+    if (m->ultrawide_width) install_ultrawide(m);
     if (m->fps_startup_interval || m->liquid_render_period || m->fps_cut_mode) {
         int n = (m->fps_startup_interval != 0) + (m->liquid_render_period != 0) + (m->fps_cut_mode != 0);
         uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period ? m->liquid_render_period : m->fps_cut_mode;

@@ -22,7 +22,8 @@ uint64_t dm_nvn_frame_count(void) { return g_count; }
 void mtl_present_progress(uint64_t *q, uint64_t *d) { *q = g_in; *d = g_done; }
 double mtl_presented_time(uint64_t n) { return n < 64 ? g_pt[n] : 0; }
 int mtl_gpu_done(uint64_t f, uint64_t *t1) { if (f >= 64) return -1; *t1 = g_gde[f]; return g_gd[f]; }
-void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
+static uint32_t shown_w, shown_h;
+void mtl_present_layer(uint32_t w, uint32_t h) { shown_w = w; shown_h = h; }
 static int g_hdr_on, g_hdr_req; static uint16_t g_hdr_peak;   // the present's HDR answer (nvn_mtl.m mtl_hdr_vi) and DM_HDR (mtl_hdr_requested): SDR and off until set
 int mtl_hdr_vi(uint16_t *peak) { *peak = g_hdr_on ? g_hdr_peak : 0; return g_hdr_on; }
 int mtl_hdr_requested(void) { return g_hdr_req; }
@@ -45,6 +46,13 @@ int main(void) {
     void *display;
     uint32_t rate = 0;
     assert(h_vi_OpenDisp(&display) == RES_OK);
+    void *layer; int w, h;
+    assert(h_vi_CreateLayerWH(&layer, display, 1280, 720) == RES_OK);
+    assert(shown_w == 1280 && shown_h == 720);
+    dm_vi_present_aspect(3840, 1600);
+    assert(h_vi_CreateLayerWH(&layer, display, 1920, 1080) == RES_OK);
+    dm_vi_layer_size(&w, &h);
+    assert(w == 1920 && h == 1080 && shown_w == 3840 && shown_h == 1600);
     assert(h_vi_RefreshRate(&rate, display) == RES_OK && rate == 60);
     g_vsync_hz = 120;
     assert(h_vi_RefreshRate(&rate, display) == RES_OK && rate == 120);

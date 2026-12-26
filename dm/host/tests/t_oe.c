@@ -28,6 +28,8 @@ int dm_sdk_ounce(void) { return ounce; }
 int dm_vi_docked_res(int *w, int *h) { if (!tv_w || dm_opmode() != 1) return 0; if (w) *w = tv_w; if (h) *h = tv_h; return 1; }
 static unsigned pushed_users;
 unsigned dm_account_pushed_users(void) { return pushed_users; }
+static int fs_handoff = -1;
+int front_fullscreen_handoff(void) { return fs_handoff; }
 static int checks, fails;
 #define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", s); } while (0)
 static void reset(void) {
@@ -129,6 +131,19 @@ static void plan_checks(void) {
     pushed_users = 0x3;
     CHECK(oe_plan(7, "xyz", 3, 0, &P, "exec 7") && !strcmp(P.exe, "/h/p0") && !env_count(P.env, "DM_OPEN_USERS=", 1) && (lp = env_get(P.env, "DM_LAUNCH_PARAM")) && file_is(lp, "", 0),
           "ExecuteProgram(7), no such row: program 0, no open users, no parameters");
+    // Fullscreen handoff (front_fullscreen_handoff): -1 (no window) leaves DM_FULLSCREEN untouched; 1 / 0 replaces it with the live window state
+    fs_handoff = -1; setenv("DM_FULLSCREEN", "1", 1);
+    CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs windowless") && env_count(P.env, "DM_FULLSCREEN=1", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "fullscreen handoff (-1, no window): keeps inherited DM_FULLSCREEN=1");
+    fs_handoff = 1; setenv("DM_FULLSCREEN", "0", 1);
+    CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs on") && env_count(P.env, "DM_FULLSCREEN=1", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "fullscreen handoff (1, fullscreen): replaces DM_FULLSCREEN=0 with DM_FULLSCREEN=1 once");
+    CHECK(oe_plan(0, NULL, 0, 1, &P, "relaunch fs on") && env_count(P.env, "DM_FULLSCREEN=1", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "fullscreen handoff (1, relaunch): carries DM_FULLSCREEN=1 across relaunch");
+    fs_handoff = 0; setenv("DM_FULLSCREEN", "1", 1);
+    CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs off") && env_count(P.env, "DM_FULLSCREEN=0", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "fullscreen handoff (0, windowed): replaces DM_FULLSCREEN=1 with DM_FULLSCREEN=0 once");
+    fs_handoff = -1; unsetenv("DM_FULLSCREEN");
     pushed_users = 0;
     unsetenv("DM_PROGRAMS"); unsetenv("DM_OPEN_USERS"); unsetenv("DM_LAUNCH_PARAM"); unsetenv("DM_PREV_PROGRAM"); unsetenv("DM_RELAUNCH"); unsetenv("T_OE_KEEP"); unsetenv("T_OE_ONLY1"); unsetenv("T_OE_ROW");
     CHECK(!oe_plan(cur + 1, NULL, 0, 0, &P, "exec other") && !P.env && !P.tsv && !P.own[0] && !P.own[1] && !P.own[2], "a plan that cannot be made frees the one before and holds nothing");

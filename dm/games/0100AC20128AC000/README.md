@@ -14,6 +14,10 @@ The [profile](game.tsv) lists both siblings in `programs`. Each uses `main sdk` 
 
 Press A on Chrono Cross, or Down then A from the initial selection to start Radical Dreamers. Hold L+R+ZL+ZR+Plus to return from Chrono Cross. The smoke test launched both titles through the collection menu and returned from Chrono Cross to it.
 
+## Found on this game
+
+- [Fullscreen program hand-over leaves the window covered on the Mac](../../../docs/reference/services.md#fullscreen-program-hand-over-leaves-the-window-covered-on-the-mac) ([GitHub issue #4485](https://github.com/seedds/nxnative/issues/4485)).
+
 ## Open
 
 - Final Mac app packaging and iOS build and device testing were skipped for this bring-up. Playtesting covered the openings of both titles.

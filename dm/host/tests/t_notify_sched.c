@@ -17,6 +17,7 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) { (
 void dm_host_shutdown(const char *why) { (void)why; }
 void dm_hid_opmode_changed(void) {}   // hle_hid.c: the npads follow the mode; not exercised here
 unsigned dm_account_pushed_users(void) { return 0; }
+int front_fullscreen_handoff(void) { return -1; }
 int dm_sdk_ounce(void) { return 0; }   // loader.c and hle_vi.c (oe::GetDefaultDisplayResolution); not exercised here
 int dm_vi_docked_res(int *w, int *h) { (void)w; (void)h; return 0; }
 static _Atomic int waiting, resumed;

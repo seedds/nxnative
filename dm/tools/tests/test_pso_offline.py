@@ -448,7 +448,7 @@ class LocalScratch(BuildCase):
 
     def on_share(self, *extra, stdout=None):
         buf = io.StringIO() if stdout is None else stdout
-        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *extra]
+        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *(() if '--base-jobs' in extra else ('--base-jobs', '1')), *extra]
         with mock.patch.object(po.vol_space, 'fs_type', self.fs), mock.patch.dict(os.environ, WORK=str(self.local), DM_GAMES_DIR=str(self.prof.parent)), \
                 mock.patch.object(po.subprocess, 'run', self.fake_run), contextlib.redirect_stdout(buf):
             return po.main(args)

@@ -7024,7 +7024,47 @@ def glslc_module(exefs):   # a module of the profile's that defines glslcCompile
         if m != 'main' and os.path.exists(p) and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso_image(p))): return m
     return None
 
-def ue_shaders(d, label):
+def ue_record(s, fr, sage_freq, label, i):
+    """One decoded record of an Unreal shader code archive, with its entry's frequency → [(where, stage, control section, code area)] (ue_shaders); red() when no reader takes it"""
+    rt_frequency = UE_RT_TAG.get(s[4:6]) if s.startswith(b'LSLG') else None
+    if rt_frequency is not None:
+        if rt_frequency != fr: red(f'{label}: shader {i} has ray tag {s[4:6]!r} but frequency {fr}')
+        modules, out = uepak.lslg_rt_records(s), []
+        if modules is None: red(f'{label}: shader {i} has invalid LSLG ray module ranges')
+        for j, (ctl, code) in enumerate(modules):
+            if why := check(label, 'rt', ctl, code): red(f'{label}: shader {i} (ray module {j}): {why}')
+            out.append((f'{label}#UE{i}#RT{j}', 'rt', ctl, code))
+        return out
+    rec = uepak.lslg(s)
+    if rec:
+        tag, ctl, code = rec; st = UE_TAG.get(tag)
+        if not st or uepak.FREQ.get(fr) != st: red(f'{label}: shader {i} has tag {tag} but frequency {fr}')
+    else:
+        sage = uepak.sage_record(s)
+        if sage:
+            _, ctl, code = sage; st = nvn2_stage(ctl, code)
+            if sage_freq.get(fr) != st: red(f'{label}: shader {i} is a {st} shader but has frequency {fr}')
+        else:
+            sections = uepak.raw_record(s)
+            if sections is None: red(f'{label}: shader {i} has no recognized Unreal shader record layout')
+            ctl, code = sections; st = uepak.FREQ.get(fr)
+            if not st: red(f'{label}: shader {i} has frequency {fr}')
+    why = check(label, st, ctl, code)
+    if why: red(f'{label}: shader {i} ({st}): {why}')
+    return [(f'{label}#UE{i}', st, bytes(ctl), bytes(code))]
+
+def ue_lengths(s, fr):
+    """A refused record in numbers, for its red line: what adding its layout takes. At each control section's magic, the lengths uepak.py's readers hold a layout by: the word before the section
+    and the section's own length (+0x20, NVN2 +0x30), then the code area's length in the section (+0x704, NVN2 +0x44) and the word that far before the section, which should be the same"""
+    def word(at): return f'{struct.unpack_from("<I", s, at)[0]:#x}' if 0 <= at <= len(s) - 4 else 'outside'
+    def section(k):
+        own, n = (0x30, 0x44) if s.startswith(uepak.CTL_NVN2, k) else (0x20, 0x704)
+        code = word(k + n)
+        return f'control section at {k:#x}: length {word(k - 4)}, +{own:#x} {word(k + own)}, +{n:#x} {code}, code length {word(k - 8 - int(code, 16)) if code != "outside" else code}'
+    at = [m.start() for m in re.finditer(re.escape(CTL_MAGIC), s)]
+    return f'{len(s):#x} bytes, frequency {fr}, ' + ('; '.join(map(section, at[:4])) or 'no control section')
+
+def ue_shaders(d, label, lost=None):
     """An Unreal Engine shader code archive with every shader decoded (Octopath Traveler 0: the two .ushaderbytecode files of its pak, whose shaders are Oodle-compressed; the NSP script decodes them
     on the Mac with the game's own Oodle, uepak.py): each shader is an LSLG record holding one stage's code area and control section (uepak.lslg); the stage is the record's tag (SV vertex,
     SP pixel, SC compute), checked against the archive entry's frequency. The engine combines vertex and pixel shaders per draw, so they are paired as single-stage programs (separable_pairs).
@@ -7032,7 +7072,8 @@ def ue_shaders(d, label):
     then the record's own (nvn2_stage), checked against a single consistent EShaderFrequency table for the archive — either UE5's (1/2 mesh/amplification, 3 pixel, 4 geometry, 5 compute) or UE4 with
     mesh/amplification before hull/domain (FINAL FANTASY VII REBIRTH, UE 4.26.1: 1/2 mesh/amplification, 3/4 hull/domain, 5 pixel, 6 geometry, 7 compute).
     LSLG ray shaders for NVN2 can pack multiple modules into one archive entry. Each module is keyed and validated independently.
-    Untagged Switch records (uepak.raw_record) take their stage directly from the archive's frequency using the Unreal 4 numbering."""
+    Untagged Switch records (uepak.raw_record) take their stage directly from the archive's frequency using the Unreal 4 numbering.
+    A record no reader takes is a red(), or, with a list in lost, left out with its reason added there; an archive with none that reads is a red() either way: its layout is not known at all"""
     a, out = uepak.archive(d), []
     sage_freq = UE_SAGE_FREQ_UE4_MESH if any(
         fr in (6, 7) and not (d[a['code'] + off:a['code'] + off + 4] == b'LSLG' and d[a['code'] + off + 4:a['code'] + off + 6] in UE_RT_TAG)
@@ -7041,34 +7082,21 @@ def ue_shaders(d, label):
     for i, (off, size, raw, fr) in enumerate(a['shaders']):
         if size != raw: red(f'{label}: shader {i} is still compressed (an archive the NSP script has not decoded)')
         s = d[a['code'] + off:a['code'] + off + size]
-        rt_frequency = UE_RT_TAG.get(s[4:6]) if s.startswith(b'LSLG') else None
-        if rt_frequency is not None:
-            if rt_frequency != fr: red(f'{label}: shader {i} has ray tag {s[4:6]!r} but frequency {fr}')
-            modules = uepak.lslg_rt_records(s)
-            if modules is None: red(f'{label}: shader {i} has invalid LSLG ray module ranges')
-            for j, (ctl, code) in enumerate(modules):
-                where = f'{label}#UE{i}#RT{j}'
-                if why := check(where, 'rt', ctl, code): red(f'{where}: {why}')
-                out.append((where, 'rt', ctl, code))
-            continue
-        rec = uepak.lslg(s)
-        if rec:
-            tag, ctl, code = rec; st = UE_TAG.get(tag)
-            if not st or uepak.FREQ.get(fr) != st: red(f'{label}: shader {i} has tag {tag} but frequency {fr}')
-        else:
-            sage = uepak.sage_record(s)
-            if sage:
-                _, ctl, code = sage; st = nvn2_stage(ctl, code)
-                if sage_freq.get(fr) != st: red(f'{label}: shader {i} is a {st} shader but has frequency {fr}')
-            else:
-                sections = uepak.raw_record(s)
-                if sections is None: red(f'{label}: shader {i} has no recognized Unreal shader record layout')
-                ctl, code = sections; st = uepak.FREQ.get(fr)
-                if not st: red(f'{label}: shader {i} has frequency {fr}')
-        why = check(label, st, ctl, code)
-        if why: red(f'{label}: shader {i} ({st}): {why}')
-        out.append((f'{label}#UE{i}', st, bytes(ctl), bytes(code)))
+        try: out += ue_record(s, fr, sage_freq, label, i)
+        except (Exception, SystemExit) as e:   # red() is a SystemExit
+            if lost is None: raise
+            lost.append(f'{unreadable_why(e, f"{label}: shader {i}")} ({ue_lengths(s, fr)})')
+    if lost and not out: red(f'{lost[0]}; none of the archive\'s {len(lost):,} shaders can be read')
     return out
+
+def ue_archive(path, label, shown=8):
+    """The shaders of one decoded shader code archive for the split, and the row that has main report the ones left out (scan_file's 'unreadable'). One record no reader takes costs that record: an
+    archive has thousands, and one of them used to end the whole split with nothing written (GitHub issue #3474: shader 642 of 4,908). As in ue_packages, only the first few get a line"""
+    lost = []
+    with open(path, 'rb') as f: found = ue_shaders(f.read(), label, lost)
+    for why in lost[:shown]: print(f'[RED] {why} (this shader is left out)', flush=True)
+    if len(lost) > shown: print(f'[RED] {label}: {len(lost) - shown:,} more shaders are left out', flush=True)
+    return found, [(label, {}, set(), ('unreadable', f'{label}: {len(lost):,} shader(s) left out, {len(found):,} read; {lost[0].removeprefix(label + ": ")}', 1))] if lost else []
 
 def var_pairs(found):
     """(vertex or mesh key, pixel key) within the same BNSH variation; (vertex key, pixel key, 'prog') within the same BAHS program variation (bahs_variations).
@@ -9146,7 +9174,9 @@ def main():
         ued = os.environ.get('DM_UE_SHADERS') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'ue_shaders')
         names = sorted(f for f in os.listdir(ued) if f.endswith('.ushaderbytecode') and not f.startswith('._')) if os.path.isdir(ued) else []   # AppleDouble metadata, not decoded shader archives
         if not names and uepak.unreal_paks(romfs, inline=False, mains=[mainnso]): red(f'the RomFS has Unreal paks, but there are no decoded shader code archives in {ued} (the NSP script writes them)')
-        for nm in names: found += ue_shaders(open(os.path.join(ued, nm), 'rb').read(), f'/ue_shaders/{nm}')
+        for nm in names:
+            shaders, unread = ue_archive(os.path.join(ued, nm), f'/ue_shaders/{nm}')
+            found += shaders; results += unread
         if TARGET_NVN2 is not None:
             found = [x for x in found if bool(nvn2_ctl(x[2])) == TARGET_NVN2]
         results.append(('main', uniq_keys(found, registered), var_pairs(found), {}))
@@ -9163,7 +9193,9 @@ def main():
             red(f'{tag}: the DLC has Unreal shader code archives, but none were decoded into {dlc_dir or "DM_AOC_UE_SHADERS"} (the NSP script writes them)')
         if names:
             found = []
-            for nm in names: found += ue_shaders(open(os.path.join(dlc_dir, nm), 'rb').read(), f'/{tag}/ue_shaders/{nm}')
+            for nm in names:
+                shaders, unread = ue_archive(os.path.join(dlc_dir, nm), f'/{tag}/ue_shaders/{nm}')
+                found += shaders; results += unread
             if TARGET_NVN2 is not None:
                 found = [x for x in found if bool(nvn2_ctl(x[2])) == TARGET_NVN2]
             results.append((f'{tag}/ue_shaders', uniq_keys(found, registered), var_pairs(found), {}))

@@ -199,6 +199,12 @@ static double guest_file_dirty(size_t pg) {
     if (guest_file_bss_dirty(pg, &all)) return -1;
     return (double)all * pg;
 }
+static double guest_file_dirty_timed(size_t pg, double *ms) {
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    double dirty = guest_file_dirty(pg);
+    clock_gettime(CLOCK_MONOTONIC, &t1); *ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    return dirty;
+}
 static void guest_file_sweep(void);
 // The free space on the files' disk with what the system can purge on demand (caches, offloadable data): NSURLVolumeAvailableCapacityForImportantUsageKey, through CFURL, the figure an app is
 // meant to check before writing what the user asked for, and close to what Settings shows as available; f_bavail leaves that space out (on the iPad that stopped at 5.0 GB f_bavail).
@@ -220,17 +226,21 @@ static double guest_file_free_important(void) {
 // (mincore), so the kernel can never drop them again (on the iPad, memory taken from everything else until something is killed), and every other write to the disk fails with ENOSPC
 // (saves, Metal's shader cache, the system's own files). The room counts f_bavail first; only when that is short does it ask for the free space with what the system can purge
 // (guest_file_free_important, at most every 10 s), and goes on on that while f_bavail's own room stays above half the minimum, since the system purges only as the disk fills.
+// The free space is this second's, the dirty bytes up to 9 s old: what the kernel wrote out in between is gone from the free space and still in the count, so it is taken off twice.
+// Before the game is stopped the dirty bytes and the purgeable space are read again, and it is stopped only when they still say so. The purgeable space, up to 10 s old too, is
+// less what the free space has lost since (guest_file_free_now), so that a disk that is filling stops the game in the second it falls short.
 // Every 10th second one line, [RED] with under a gigabyte to the minimum: what the disk cost so far and the footprint's parts
+static double guest_file_free_now(double imp, double avail_then, double avail) { return avail < avail_then ? imp - (avail_then - avail) : imp; }
 static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize();
     uint64_t mem_bytes = 0; size_t msz = sizeof mem_bytes;
     if (sysctlbyname("hw.memsize", &mem_bytes, &msz, NULL, 0)) mem_bytes = 0;
     int purge_told = 0, mincore_ran = 0;
-    double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0;
+    double imp = -1, imp_avail = 0, dirty = -1, count_ms = 0; unsigned imp_at = 0, dirty_at = 0;   // imp_at, dirty_at: the second each was read in; imp_avail: f_bavail in that second
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
         sleep(1);
-        struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
+        struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st;
         if (g_gf_n && sec % 10 == 0) guest_file_sweep();
         int fs_ok = 0;
         if (g_gf_n) fs_ok = !fstatfs(g_gf_tab[0], &fs);
@@ -244,9 +254,7 @@ static void *guest_file_thread(void *arg) {
         uint64_t upper = guest_file_dirty_upper(guest_file_opened_bytes(pg), mem_bytes);
         if (sec % 10 == 1) {   // every 10 s, from the first second: only run chunked mincore when disk space approaches min_free + upper + 2 GiB
             if (guest_file_need_mincore(avail, g_gf_min_free, upper)) {
-                clock_gettime(CLOCK_MONOTONIC, &t0);
-                dirty = guest_file_dirty(pg);
-                clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+                dirty = guest_file_dirty_timed(pg, &count_ms); dirty_at = sec;
                 mincore_ran = 1;
             } else {
                 dirty = -1;
@@ -257,26 +265,32 @@ static void *guest_file_thread(void *arg) {
         double need = guest_file_need_bytes(mincore_ran, dirty, upper), held = 0;
         double room = avail - need;
         if (fs_ok && g_gf_min_free && !mincore_ran && room < (double)g_gf_min_free + G) {
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            dirty = guest_file_dirty(pg);
-            clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+            dirty = guest_file_dirty_timed(pg, &count_ms); dirty_at = sec;
             mincore_ran = 1;
             need = guest_file_need_bytes(mincore_ran, dirty, upper);
             room = avail - need;
         }
         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
-            if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
-            if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
+            if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; imp_avail = avail; }
+            int stop = room < g_gf_min_free / 2.0 || guest_file_free_now(imp, imp_avail, avail) - need < (double)g_gf_min_free;
+            if (stop && dirty_at != sec) {   // an older count: again, with the purgeable space of the same moment
+                dirty = guest_file_dirty_timed(pg, &count_ms); dirty_at = sec;
+                imp = guest_file_free_important(); imp_at = sec; imp_avail = avail;
+                need = guest_file_need_bytes(mincore_ran, dirty, upper);
+                room = avail - need;
+                stop = room < g_gf_min_free / 2.0 || (room < (double)g_gf_min_free && imp - need < (double)g_gf_min_free);
+            }
+            if (stop) {
                 LOG("[RED] [mem] guest file: %.1f GB free on its disk (%.1f with what the system can purge), %.1f GB of it still to be taken by dirty pages: under %.1f GB left, stopping the game",
                     avail / G, imp / G, need / G, g_gf_min_free / G);
                 dm_session_events_end_crash_exit(87);
                 _exit(87);
             }
-            if (!purge_told) { purge_told = 1; LOG("[mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of f_bavail)",
+            if (!purge_told && room < (double)g_gf_min_free) { purge_told = 1; LOG("[mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of f_bavail)",
                                                     avail / G, need / G, g_gf_min_free / G, imp / G, g_gf_min_free / 2.0 / G); }
         }
         if (sec % 10) continue;
-        if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
+        if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; imp_avail = avail; }
         for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
         pthread_mutex_lock(&g_gf_bss_mu);
         int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);

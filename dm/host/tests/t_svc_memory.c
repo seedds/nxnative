@@ -24,12 +24,31 @@ static int memory_getpagesize(void) {
     return getpagesize();
 #endif
 }
+// The guest-file watcher against a scripted disk (watcher_disk): what it asks the system once a second. Every other thread gets the real calls
+#include <sys/param.h>
+#include <sys/mount.h>
+static unsigned memory_sleep(unsigned seconds);
+static int memory_fstatfs(int fd, struct statfs *fs);
+static int memory_mincore(const void *addr, size_t len, char *vec);
+static _Noreturn void memory_exit(int code);
+#include <CoreFoundation/CoreFoundation.h>
+static Boolean memory_url_property(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error);
 #define getpagesize memory_getpagesize
 #define mprotect memory_mprotect
 #define mmap memory_mmap
 #define pthread_create memory_pthread_create
 #define abort memory_abort
+#define sleep memory_sleep
+#define fstatfs memory_fstatfs
+#define mincore memory_mincore
+#define _exit memory_exit
+#define CFURLCopyResourcePropertyForKey memory_url_property
 #include "../hle_svc.c"
+#undef CFURLCopyResourcePropertyForKey
+#undef _exit
+#undef mincore
+#undef fstatfs
+#undef sleep
 #undef abort
 #undef pthread_create
 #undef mprotect
@@ -46,6 +65,38 @@ static int memory_pthread_create(pthread_t *thread, const pthread_attr_t *attr, 
         ++file_worker_starts;
     }
     return pthread_create(thread, attr, entry, arg);
+}
+
+// The disk of watcher_disk, in bytes, second by second (index 0 is the first second): free space, dirty bytes of the guest files still in memory, and what the system could purge
+typedef struct { const char *name; int seconds; double avail[10], dirty[10], purgeable; } disk_script;
+static _Thread_local const disk_script *t_disk; static _Thread_local int t_disk_sec; static _Thread_local size_t t_disk_seen;
+static unsigned memory_sleep(unsigned seconds) {
+    if (!t_disk) return sleep(seconds);
+    if (++t_disk_sec >= t_disk->seconds) pthread_exit((void *)(intptr_t)0);   // the script is over and the game still runs
+    return 0;
+}
+static int memory_fstatfs(int fd, struct statfs *fs) {
+    if (!t_disk) return fstatfs(fd, fs);
+    memset(fs, 0, sizeof *fs); fs->f_bsize = 4096; fs->f_bavail = (uint64_t)(t_disk->avail[t_disk_sec] / 4096);
+    return 0;
+}
+static int memory_mincore(const void *addr, size_t len, char *vec) {   // the first pages of the guest's memory are the dirty ones
+    if (!t_disk) return mincore(addr, len, vec);
+    if (addr == (const void *)g_as) t_disk_seen = 0;
+    size_t pg = (size_t)memory_getpagesize(), pages = (len + pg - 1) / pg;
+    memset(vec, 0, pages);   // one answer for every page, a last part of one too, as mincore gives
+    for (size_t i = 0; i < pages; i++, t_disk_seen += pg) if (t_disk_seen < (size_t)t_disk->dirty[t_disk_sec]) vec[i] = MINCORE_INCORE | MINCORE_MODIFIED;
+    return 0;
+}
+static Boolean memory_url_property(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error) {
+    if (!t_disk) return CFURLCopyResourcePropertyForKey(url, key, value, error);
+    int64_t v = (int64_t)(t_disk->avail[t_disk_sec] + t_disk->purgeable);
+    *(CFNumberRef *)value = CFNumberCreate(NULL, kCFNumberSInt64Type, &v);
+    return true;
+}
+static _Noreturn void memory_exit(int code) {
+    if (t_disk) pthread_exit((void *)(intptr_t)((t_disk_sec + 1) * 1000 + code));   // the watcher stopped the game
+    _exit(code);
 }
 
 static module_t test_modules[2];
@@ -867,6 +918,45 @@ static void file_bss(void) {
     assert(atomic_load(&g_gf_nbss) == 0);
     assert(!munmap(img, total));
 }
+// The watcher itself (guest_file_thread), a second at a time: the second it stops the game in (exit code 87), 0 when the game still runs at the script's end
+static void *watcher_disk_thread(void *arg) {
+    t_disk = arg; t_disk_sec = -1;
+    return guest_file_thread(NULL);   // leaves through memory_sleep or memory_exit (pthread_exit)
+}
+static int watcher_disk_run(const disk_script *d) {
+    pthread_t th; void *code = NULL;
+    assert(!(pthread_create)(&th, NULL, watcher_disk_thread, (void *)d) && !pthread_join(th, &code));
+    int second = (int)(intptr_t)code / 1000, exit_code = (int)(intptr_t)code % 1000;
+    assert(exit_code == (second ? 87 : 0));
+    if (second) printf("watcher: %s: stopped in second %d\n", d->name, second); else printf("watcher: %s: went on\n", d->name);
+    return second;
+}
+static void watcher_disk(void) {
+    if (g_gf_n) return;   // the guest-file runs have the real watcher at work on the same state
+    const double M = 1 << 20;
+    char tmpl[] = "/tmp/t_svc_watcher.XXXXXX"; int fd = mkstemp(tmpl);
+    assert(fd >= 0 && !unlink(tmpl));
+    uint64_t min0 = g_gf_min_free; int tab0 = g_gf_tab[0];
+    char dir0[sizeof g_gf_dir]; memcpy(dir0, g_gf_dir, sizeof dir0); snprintf(g_gf_dir, sizeof g_gf_dir, "/tmp");   // where the purgeable space is asked for
+    g_gf_tab[0] = fd; g_gf_n = 1; g_gf_min_free = (uint64_t)(100 * M);
+    assert(guest_file_opened_bytes((size_t)memory_getpagesize()) >= (uint64_t)(12 * M));   // room for the script's dirty pages
+    // 12 MB dirty, and the kernel writes them out from the third second on: the free space falls by what the dirty pages no longer need. The room left is 105 MB throughout, over the 100
+    disk_script flushed = {"dirty pages written out", 9, {117*M, 117*M, 109*M, 105*M, 105*M, 105*M, 105*M, 105*M, 105*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, 0};
+    assert(watcher_disk_run(&flushed) == 0);
+    // The same with something else filling the disk: the room falls under the minimum in the fifth second, and the game is stopped then
+    disk_script full = {"the disk fills up", 9, {117*M, 117*M, 109*M, 101*M, 95*M, 90*M, 85*M, 80*M, 75*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, 0};
+    assert(watcher_disk_run(&full) == 5);
+    // Short of f_bavail, with enough the system can purge: the game goes on, and stops once f_bavail's own room is under half the minimum
+    disk_script purge = {"the system can purge", 9, {117*M, 117*M, 90*M, 80*M, 80*M, 80*M, 80*M, 80*M, 80*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, 500*M};
+    assert(watcher_disk_run(&purge) == 0);
+    disk_script half = {"under half the minimum", 9, {117*M, 117*M, 90*M, 49*M, 49*M, 49*M, 49*M, 49*M, 49*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, 500*M};
+    assert(watcher_disk_run(&half) == 4);
+    // The purgeable space, 40 MB, is asked for in the third second; the free space goes on falling. In the sixth the two together are 95 MB, under the minimum: the figure of the
+    // third second (130 MB) must not carry the game on to the next time it is asked for
+    disk_script spent = {"the purgeable space is not enough", 9, {117*M, 117*M, 90*M, 70*M, 62*M, 55*M, 54*M, 53*M, 52*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, 40*M};
+    assert(watcher_disk_run(&spent) == 6);
+    g_gf_n = 0; g_gf_tab[0] = tab0; g_gf_min_free = min0; memcpy(g_gf_dir, dir0, sizeof dir0); close(fd);
+}
 static void heap_regrow(void) {
     assert(!resize(4 * 1024 * 1024));
     memset((void *)(heap + 3 * 1024 * 1024), 0x5a, P);
@@ -1433,6 +1523,7 @@ int main(int argc, char **argv) {
 #endif
     }
 #endif
+    watcher_disk();
     layout_order(); readonly_shared_memory(); transfer_memory_setup();
     lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); file_bss(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
     guest_helper();

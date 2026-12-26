@@ -11,14 +11,15 @@ from unittest import mock
 from dm.tools.tests.test_split_gzip import fz, ss
 import idcl
 import profile_guess
+from dm.gfx.tests.test_dmsh_rt_build import record, replace
 import romfs_image
 
 
-def archive(payload, raw_size, *, version=12, extended=False):
+def archive(payload, raw_size, *, version=12, extended=False, shader_type=None):
     # The shader references an odd string-pair index, as in the base archive.
     # Version 13 moves the extended layout four bytes on, adds a 16-byte record before the reference table and lower-cases the type.
     v13 = version == 13
-    names = (b'image\0', b'texture\0', idcl.SHADER_TYPE_13 if v13 else idcl.SHADER_TYPE, b'program\0')
+    names = (b'image\0', b'texture\0', shader_type or (idcl.SHADER_TYPE_13 if v13 else idcl.SHADER_TYPE), b'program\0')
     name_offsets, strings = [], bytearray()
     for name in names:
         name_offsets.append(len(strings))
@@ -128,6 +129,37 @@ class Idcl(unittest.TestCase):
             _, keys, pairs, extra = ss.scan_file(plan[0])
         decoder.assert_called_once_with(packed, len(self.raw))
         self.assertEqual(len(keys), 2)
+
+    def test_version_13_ray_pipeline_yields_every_module(self):
+        # A u32 length, then one NVN2 GLSLC output with more GPU code sections than an ordinary output may hold
+        modules = []
+        for i in range(17):
+            module, _ = record()
+            modules.append((module['control'], replace(module['code'], 0, 'I', 0x7918 + i)))
+        output = bytearray(0xa8 + 0x98 * len(modules))
+        output[:4] = ss.GLSLC_MAGIC
+        struct.pack_into('<I', output, 0x30, 0xc9)
+        struct.pack_into('<I', output, 0x64, len(modules))
+        for i, (ctl, code) in enumerate(modules):
+            at = len(output)
+            output += ctl + code
+            h = 0xa8 + 0x98 * i
+            struct.pack_into('<III', output, h, len(ctl) + len(code), at, 0)
+            struct.pack_into('<4I', output, h + 0x30, 0, len(ctl), len(code), len(ctl))
+        struct.pack_into('<I', output, 0x5c, len(output))
+        raw = struct.pack('<I', len(output)) + bytes(output)
+        packed = b'\x8c\x06compressed'
+        self.path.write_bytes(archive(packed, len(raw), version=13, shader_type=idcl.RAY_TYPE_13))
+        self.assertEqual(idcl.shaders(self.path), [])
+        self.assertEqual(len(idcl.shaders(self.path, ray=True)), 1)
+        self.assertTrue(idcl.needs_oodle(self.path))
+        plan, loose = jobs(self.root, self.path)
+        self.assertEqual((len(plan), loose), (1, []))
+        with mock.patch.object(ss, 'oodle', return_value=raw) as decoder:
+            _, keys, pairs, extra = ss.scan_file(plan[0])
+        decoder.assert_called_once_with(packed, len(raw))
+        self.assertEqual(set(keys), {ss.skey(ctl, code) for ctl, code in modules})
+        self.assertEqual((pairs, extra), (set(), {}))
 
     def test_other_version_is_left_to_loose_scan(self):
         self.path.write_bytes(archive(self.raw, len(self.raw), version=14))

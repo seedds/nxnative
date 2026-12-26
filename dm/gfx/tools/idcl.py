@@ -22,6 +22,10 @@ MAGIC_13 = b'IDCL\x0d\0\0\0'
 MAGICS = (MAGIC, MAGIC_13)
 SHADER_TYPE = b'renderProgResource\0'
 SHADER_TYPE_13 = b'renderprogresource\0'
+# Version 13's ray-tracing pipelines (Indiana Jones and the Great Circle: two dxrpipeline members of
+# gamerenderprogs_kiwi.resources): a u32 length, then one GLSLC output of every ray module (ray_modules)
+RAY_TYPE_13 = b'renderprogdxrpipeline\0'
+RAY = b'IDCLdxr'   # shader_split job tag for ray pipeline members
 HEADER_SIZE = 0x78
 EXTENDED_HEADER_SIZE = 0x7C
 HEADER_SIZE_13 = 0x88
@@ -29,20 +33,20 @@ ENTRY_SIZE = 0x90
 MAX_MEMBER = 64 << 20   # bound each read and Oodle allocation; the largest measured program is 6 MiB
 
 
-def shaders(path):
-    """Return (name, offset, stored size, decoded size) for each shader member."""
+def shaders(path, ray=False):
+    """Return (name, offset, stored size, decoded size) for each shader member, or with ray each ray pipeline member."""
     with open(path, 'rb') as f:
         magic = f.read(len(MAGIC))
-        if magic not in MAGICS:
+        if magic not in MAGICS or ray and magic != MAGIC_13:
             return []
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as archive:
-            return _shader_entries(archive, path, magic == MAGIC_13)
+            return _shader_entries(archive, path, magic == MAGIC_13, ray)
 
 
-def _shader_entries(archive, path, v13=False):
+def _shader_entries(archive, path, v13=False, ray=False):
     if len(archive) < (HEADER_SIZE_13 if v13 else HEADER_SIZE):
         raise ValueError(f'{path}: truncated IDCL header')
-    shader_type = SHADER_TYPE_13 if v13 else SHADER_TYPE
+    shader_type = RAY_TYPE_13 if ray else SHADER_TYPE_13 if v13 else SHADER_TYPE
     # The extended layout places its directory start at +0x50. The earlier
     # layout puts the name table's end there, which is at least 0x80 even
     # when its directory is empty.
@@ -106,6 +110,14 @@ def _shader_entries(archive, path, v13=False):
 def needs_oodle(path):
     """Probe for compressed shader members. The splitter reports damaged archives."""
     try:
-        return any(stored != size for _, _, stored, size in shaders(path))
+        return any(stored != size for ray in (False, True) for _, _, stored, size in shaders(path, ray))
     except (OSError, ValueError):
         return False
+
+
+def ray_modules(data):
+    """A decoded ray pipeline member: (offset of its GLSLC output, its length), or None when the length prefix does not hold one."""
+    if len(data) < 8:
+        return None
+    size, = struct.unpack_from('<I', data, 0)
+    return (4, size) if 0 < size <= len(data) - 4 else None

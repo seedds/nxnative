@@ -908,12 +908,12 @@ def glslc_layout(d, h):
     if h + 0x68 <= len(d) and w(0x30) == 0xc9 and not w(0x44): return w(0x5c), w(0x64), 0xa8, 0x98
     return (w(0x44), w(0x4c), 0x90, 0x90) if h + 0x50 <= len(d) else (0, 0, 0x90, 0x90)
 
-def glslc_section(d, h, size):
+def glslc_section(d, h, size, limit=16):
     """The GPU code sections of the GLSLC output at h, from its section headers (glslc_layout): output +0x4c = section count, section i's header at +0x90 + 0x90 i = {u32 size, u32 data offset (from the
     output), u32 type (0 = GPU code)}; a GPU code header adds +0x30 control offset, +0x34 code offset (both from the section's data), +0x38 code length, +0x3c control length.
     → [(control, code)] of each GPU code section, or None"""
     _, n, first, stride = glslc_layout(d, h); secs = []
-    if not 0 < n <= 16 or h + first + stride * n > len(d): return None
+    if not 0 < n <= limit or h + first + stride * n > len(d): return None
     for i in range(n):
         s = h + first + stride * i
         ssz, soff, typ = struct.unpack_from('<3I', d, s)
@@ -4953,11 +4953,15 @@ def idcl_jobs(files, parts=64):
                 batch, size = [], 0
         if batch:
             jobs.append((path, rel, (idcl.MAGIC, batch)))
+        # Ray pipelines: one job each, since a member is a single GLSLC output (18 MiB decoded in Indiana Jones)
+        jobs.extend((path, rel, (idcl.RAY, [entry])) for entry in idcl.shaders(path, ray=True))
     return jobs
 
 
-def idcl_shaders(path, rel, entries):
-    """Decode the renderer's resource members and read their GLSLC sections."""
+def idcl_shaders(path, rel, entries, kind=None):
+    """Decode the renderer's resource members and read their GLSLC sections (kind idcl.RAY: ray pipeline members)."""
+    import idcl
+    kind = kind or idcl.MAGIC
     found = []
     with open(path, 'rb') as archive:
         for name, offset, stored, size in entries:
@@ -4970,8 +4974,27 @@ def idcl_shaders(path, rel, entries):
                 data = oodle(data, size)
             if len(data) != size:
                 red(f'{label}: IDCL shader payload length does not match its directory')
-            found.extend(glslc_shaders(data, label))
+            found.extend(glslc_shaders(data, label) if kind == idcl.MAGIC else idcl_ray_shaders(data, label))
     return found
+
+
+def idcl_ray_shaders(d, label):
+    """A version 13 ray pipeline (idcl.ray_modules): every GPU code section of its one GLSLC output is a ray module, keyed on its own.
+    Indiana Jones and the Great Circle's two hold 58 each, past the 16 sections an ordinary output may have."""
+    import idcl
+    span = idcl.ray_modules(d)
+    if span is None or d[span[0]:span[0] + 4] != GLSLC_MAGIC or glslc_layout(d, span[0])[0] != span[1]:
+        red(f'{label}: IDCL ray pipeline does not hold one GLSLC output')
+    h, size = span
+    secs = glslc_section(d, h, size, limit=1024)
+    if not secs: red(f'{label}: IDCL ray pipeline has no readable GPU code sections')
+    out = []
+    for i, (ctl, code) in enumerate(secs):
+        where = f'{label}#GLSLC@{h:#x}#RT{i}'
+        if glslc_stage(ctl, code) != 'rt': red(f'{where}: a GPU code section of a ray pipeline that is not a ray module')
+        if why := check(where, 'rt', ctl, code): red(f'{where}: {why}')
+        out.append((where, 'rt', ctl, code))
+    return out
 
 
 def idtech_res_jobs(files, heads):
@@ -7993,6 +8016,9 @@ def scan_file_in(args):
         if args[2][1] is None:
             red(args[2][2])
         found = idcl_shaders(path, rel, args[2][1])
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == idcl.RAY:
+        found = idcl_shaders(path, rel, args[2][1], idcl.RAY)
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == idtech_res.MAGIC:
         if args[2][1] is None:

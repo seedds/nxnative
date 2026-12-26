@@ -92,6 +92,8 @@ run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_mo
 	$(B)/t_err_dialog_mac
 	$(B)/t_user_select_mac
 	$(B)/t_ctrl_prompt
+	$(B)/t_swkbd_osk
+	$(B)/t_swkbd_osk_mac
 	$(B)/t_motion_pro
 	$(B)/t_motion_pro_mac
 	$(B)/t_jc1
@@ -449,6 +451,11 @@ $(B)/t_user_select_mac: t_user_select_mac.m ../user_select_mac.h ../modal_alert_
 run: $(B)/t_ctrl_prompt
 $(B)/t_ctrl_prompt: t_ctrl_prompt.c ../ctrl_prompt.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_ctrl_prompt.c
+run: $(B)/t_swkbd_osk $(B)/t_swkbd_osk_mac
+$(B)/t_swkbd_osk: t_swkbd_osk.c ../swkbd_osk.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_swkbd_osk.c
+$(B)/t_swkbd_osk_mac: t_swkbd_osk_mac.m ../swkbd_osk_mac.h ../swkbd_osk.h ../home_quit_mac.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_swkbd_osk_mac.m -framework Cocoa -framework QuartzCore
 run: $(B)/t_motion_pro $(B)/t_motion_pro_mac $(B)/t_pad_hid_mac $(B)/t_kbd_hid_mac $(B)/t_jc1
 $(B)/t_jc1: t_jc1.c ../pad_jc1.h ../pad_pro.h ../stick_deadzone.h ../hle_haptics.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_jc1.c

@@ -47,6 +47,8 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include "home_quit.h"
 #include "home_quit_mac.h"
 #include "ctrl_prompt.h"
+#include "swkbd_osk.h"
+#include "swkbd_osk_mac.h"
 #include "user_select_mac.h"
 #include "err_dialog_mac.h"
 #include <errno.h>
@@ -446,9 +448,31 @@ static int fn_shortcut(NSEvent *e) {
 }
 static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
 static int cp_poll(void);
+static swkbd_osk g_osk;   // controller On-Screen Keyboard (DM_SWKBD_OSK=1; swkbd_osk.h)
+static int osk_poll(void);
+static void osk_close(void);
+extern int g_swkbd_min_chars;   // owned by hle_swkbd.c
 static void on_key(NSEvent *e, int down) {
     if (!g_in.kbd_on || kbd_hid_active()) return;
     unsigned short c = e.keyCode;
+    if (osk_blocks_input(g_osk.phase)) {   // OSK owns the keyboard: arrows move, Return=OK, Escape=Cancel, Tab=Lang, Backspace=Del, printable text appends
+        if (down && g_osk.phase == OSK_OPEN) {
+            if (c == 53) osk_cancel(&g_osk);                                    // Escape
+            else if (c == 36 || c == 76) osk_confirm(&g_osk);                   // Return / Enter
+            else if (c == 48) osk_cycle_lang(&g_osk);                           // Tab
+            else if (c == 51) osk_backspace(&g_osk);    // Backspace
+            else if (c == 126) osk_move(&g_osk, -1, 0); // Up
+            else if (c == 125) osk_move(&g_osk,  1, 0); // Down
+            else if (c == 123) osk_move(&g_osk,  0, -1);// Left
+            else if (c == 124) osk_move(&g_osk,  0,  1);// Right
+            else if (e.characters.length > 0 && !(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
+                const char *u8 = e.characters.UTF8String;
+                if (u8 && (unsigned char)u8[0] >= 0x20 && (unsigned char)u8[0] != 0x7F) osk_insert_utf8(&g_osk, u8);
+            }
+            osk_poll();
+        }
+        return;
+    }
     if (cp_blocks_input(g_cp.phase)) {   // the prompt has the keyboard: Return or J (A) is done, Escape or K (B) closes it, no key reaches the game
         if (down && g_cp.phase == CP_OPEN) {
             if (c == 53) g_cp_cancel = 1;
@@ -524,7 +548,7 @@ static void pad_read(GCExtendedGamepad *g) {
         GCController *c = g.controller; if (!pad_slot_ready(&g_slots, (__bridge const void *)c, m) || (p = pad_join((__bridge const void *)c, pad_name(c))) < 0) return;
         g_held[p] = c; pad_lights(c, p); dm_motion_attach(c, p); pads_motion_changed(nil);
     }
-    if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
+    if (cp_poll() || osk_poll()) return;   // the controller applet's prompt or OSK has the controllers (front_ctrl_support / DM_SWKBD_OSK=1)
     if (m) merge_rumble_to(NULL);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad or Joy-Cons read from HID
     dm_haptics_apple_controller(p, g.controller);
     int32_t st[4];
@@ -741,6 +765,7 @@ static void input_sync(int key, int miniaturized, int modal) {
 static void (^g_sync_hold)(void);   // main thread: syncs minimize/focus-pause hold state across window and modal changes
 static void input_modal_begin(void) {
     hq_close();
+    osk_close();
     [NSCursor setHiddenUntilMouseMoves:NO];
     display_awake(0);
     g_text_box = 1;
@@ -849,7 +874,7 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *)) {
     if (!g_merge || g_merge_sink == sink) return;
     g_merge_sink = sink; dm_haptics_apple_set_sink(0, sink);
 }
-static int s2pad_blocked(void) { return !g_in.pad_on || hq_blocks_input(g_hq.phase) || cp_blocks_input(g_cp.phase); }   // no input to the game (pads paused, or the Home / controller prompt up): its Joy-Con states are not sent (pad_switch2_apple.m)
+static int s2pad_blocked(void) { return !g_in.pad_on || hq_blocks_input(g_hq.phase) || cp_blocks_input(g_cp.phase) || osk_blocks_input(g_osk.phase); }   // no input to the game (pads paused, or the Home / controller / OSK prompt up): its Joy-Con states are not sent (pad_switch2_apple.m)
 static void s2pad_read(s2_pad *d) {
     if (!g_in.pad_on) return;
     hq_poll();   // Home and the prompt's A and B come from these pads too
@@ -1101,6 +1126,129 @@ int front_ctrl_support(int min, int max) {
     });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     return g_cp_ok;
+}
+// Controller On-Screen Keyboard (DM_SWKBD_OSK=1; swkbd_osk.h / swkbd_osk_mac.h). Runs over the live game view while the guest thread waits on a semaphore (no runModal, so audio and frame loop keep running).
+static SwkbdOskView *g_osk_view; static NSTimer *g_osk_timer; static dispatch_semaphore_t g_osk_done; static int g_osk_ok; static char g_osk_out[OSK_TEXT_CAP];
+static osk_layout g_osk_last_layout = OSK_LAYOUT_EN_LOWER;
+static uint32_t osk_map_dm_btn(uint64_t m) {
+    uint32_t b = 0;
+    if (m & DM_BTN_UP)    b |= OSK_IN_UP;
+    if (m & DM_BTN_DOWN)  b |= OSK_IN_DOWN;
+    if (m & DM_BTN_LEFT)  b |= OSK_IN_LEFT;
+    if (m & DM_BTN_RIGHT) b |= OSK_IN_RIGHT;
+    if (m & DM_BTN_A)     b |= OSK_IN_A;
+    if (m & DM_BTN_B)     b |= OSK_IN_B;
+    if (m & DM_BTN_X)     b |= OSK_IN_X;
+    if (m & DM_BTN_Y)     b |= OSK_IN_Y;
+    if (m & DM_BTN_MINUS) b |= OSK_IN_MINUS;
+    if (m & DM_BTN_PLUS)  b |= OSK_IN_PLUS;
+    if (m & DM_BTN_L)     b |= OSK_IN_L;
+    if (m & DM_BTN_R)     b |= OSK_IN_R;
+    if (m & DM_BTN_ZL)    b |= OSK_IN_ZL;
+    return b;
+}
+static uint32_t osk_buttons(void) {
+    uint32_t b = 0;
+    const float th = 0.5f;
+    for (GCController *c in GCController.controllers) {
+        GCExtendedGamepad *g = c.extendedGamepad; if (!g) continue;
+        b |= osk_map_dm_btn(pad_gc_buttons(g));
+        if (g.leftThumbstick.yAxis.value >  th) b |= OSK_IN_UP;
+        if (g.leftThumbstick.yAxis.value < -th) b |= OSK_IN_DOWN;
+        if (g.leftThumbstick.xAxis.value < -th) b |= OSK_IN_LEFT;
+        if (g.leftThumbstick.xAxis.value >  th) b |= OSK_IN_RIGHT;
+    }
+    for (hid_pad *d = g_hidpads; d; d = d->next) {
+        uint64_t m = hidpad_full(d) ? d->pro_m : pad_hid_buttons(&d->st);
+        b |= osk_map_dm_btn(m);
+        int32_t s[4] = {0}; pad_hid_sticks(&d->st, s);
+        if (s[0] < -16000) b |= OSK_IN_LEFT; else if (s[0] > 16000) b |= OSK_IN_RIGHT;
+        if (s[1] >  16000) b |= OSK_IN_UP;   else if (s[1] < -16000) b |= OSK_IN_DOWN;
+    }
+    // Switch 2 / Joy-Con HID pads currently forward A/B only, matching cp_buttons() above.
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { int a = 0, bb = 0; s2_pad_ab(&d->st, &a, &bb); if (a) b |= OSK_IN_A; if (bb) b |= OSK_IN_B; }
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) { int a = 0, bb = 0; jc1_pad_ab(d, &a, &bb); if (a) b |= OSK_IN_A; if (bb) b |= OSK_IN_B; }
+    for (gip_pad *d = g_gippads; d; d = d->next) b |= osk_map_dm_btn(d->st.buttons);
+    return b;
+}
+static int osk_poll(void) {
+    if (g_osk.phase == OSK_IDLE) return 0;
+    uint32_t btns = osk_buttons();
+    double now = CACurrentMediaTime();
+    osk_phase was = g_osk.phase, ph = osk_step(&g_osk, btns, now);
+    if (was == OSK_OPEN && ph == OSK_OPEN && g_osk.dirty && g_osk_view) {
+        [g_osk_view updateWithState:&g_osk];
+        g_osk.dirty = 0;
+    }
+    if (was == OSK_OPEN && ph != OSK_OPEN) {
+        [g_osk_timer invalidate]; g_osk_timer = nil;
+        if (g_osk.layout == OSK_LAYOUT_HIRA || g_osk.layout == OSK_LAYOUT_KATA) g_osk_last_layout = g_osk.layout;
+        else g_osk_last_layout = OSK_LAYOUT_EN_LOWER;
+        if (g_osk.events) { osk_play_sound(g_osk.events); g_osk.events = OSK_EV_NONE; }
+        if (g_osk_view) { hq_fade(g_osk_view, 0); g_osk_view = nil; }
+        g_osk_ok = g_osk.ok;
+        snprintf(g_osk_out, sizeof g_osk_out, "%s", g_osk.text);
+        LOG("front end: OSK closed (%s, %d chars)", g_osk_ok ? "OK" : "cancel", osk_utf16_len(g_osk_out));
+        if (g_osk_done) { dispatch_semaphore_t sem = g_osk_done; g_osk_done = nil; dispatch_semaphore_signal(sem); }
+        ph = osk_step(&g_osk, btns, now);
+    }
+    if (ph == OSK_IDLE) { pads_reread(); return 0; }
+    return 1;
+}
+static void osk_close(void) {
+    if (g_osk.phase == OSK_IDLE) return;
+    [g_osk_timer invalidate]; g_osk_timer = nil;
+    if (g_osk_view) { hq_fade(g_osk_view, 0); g_osk_view = nil; }
+    g_osk_ok = 0;
+    g_osk.phase = OSK_IDLE;
+    if (g_osk_done) { dispatch_semaphore_t sem = g_osk_done; g_osk_done = nil; dispatch_semaphore_signal(sem); }
+}
+static int osk_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
+    if (!g_win) return -1;
+    __block dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    int min_chars = g_swkbd_min_chars > 0 ? g_swkbd_min_chars : 0;
+    NSString *t = title && *title ? @(title) : @"Input";
+    NSString *info = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
+    NSString *init = initial ? @(initial) : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        hq_close();
+        key_state_clear(&g_key_state); push();
+        kbd_hid_release();
+        if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+        pads_release();
+        GCExtendedGamepad *g = nil;
+        for (GCController *c in GCController.controllers) if ((g = c.extendedGamepad)) break;
+        NSMutableDictionary *syms = [NSMutableDictionary dictionary];
+        if (g.buttonA.sfSymbolsName) syms[@"A"] = g.buttonA.sfSymbolsName;
+        if (g.buttonB.sfSymbolsName) syms[@"B"] = g.buttonB.sfSymbolsName;
+        if (g.buttonX.sfSymbolsName) syms[@"X"] = g.buttonX.sfSymbolsName;
+        if (g.buttonY.sfSymbolsName) syms[@"Y"] = g.buttonY.sfSymbolsName;
+        if (g.buttonOptions.sfSymbolsName) syms[@"-"] = g.buttonOptions.sfSymbolsName;
+        if (g.buttonMenu.sfSymbolsName) syms[@"+"] = g.buttonMenu.sfSymbolsName;
+        if (g.leftShoulder.sfSymbolsName) syms[@"L"] = g.leftShoulder.sfSymbolsName;
+        g_osk_done = done;
+        g_osk_ok = 0;
+        g_osk_out[0] = '\0';
+        osk_open_with_layout(&g_osk, init.UTF8String, min_chars, max_chars, osk_buttons(), g_osk_last_layout);
+        NSView *cv = g_win.contentView;
+        g_osk_view = [[SwkbdOskView alloc] initWithFrame:cv.bounds title:t info:info symbols:syms];
+        g_osk_view.onKeyClick = ^(int r, int c) {
+            if (g_osk.phase == OSK_OPEN) { osk_activate_at(&g_osk, r, c); osk_poll(); }
+        };
+        [g_osk_view updateWithState:&g_osk];
+        g_osk.dirty = 0;
+        [cv addSubview:g_osk_view];
+        hq_fade(g_osk_view, 1);
+        g_osk_timer = [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *tm) {
+            (void)tm;
+            osk_poll();
+        }];
+        LOG("front end: OSK open (min=%d max=%d)", min_chars, max_chars);
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    if (!g_osk_ok) return 0;
+    snprintf(out, out_cap, "%s", g_osk_out);
+    return 1;
 }
 static int kbd_slot_of(const void *owner) { return g_merge ? 0 : pad_slot_of(&g_slots, owner); }
 static int kbd_slot_join(const void *owner, const char *name) {
@@ -2807,6 +2955,8 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
 }
 int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
     if (!g_layer) return -1;
+    const char *osk_env = getenv("DM_SWKBD_OSK");
+    if (osk_env && atoi(osk_env)) return osk_text_input(title, sub, guide, initial, max_chars, out, out_cap);
     __block int r = 0;
     __block NSString *text = nil;
     dispatch_sync(dispatch_get_main_queue(), ^{

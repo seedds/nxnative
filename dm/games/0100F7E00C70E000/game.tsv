@@ -31,6 +31,9 @@ sys_resource	0x1000000
 # ---- Graphics ----
 depth_mode	zero
 fps_target	60
+# 120 offered for a 120 Hz screen: Unreal steps the game by measured frame time, and the host writes its frame limit (t.MaxFPS, found by name). Played at 120 on a 120 Hz MacBook screen (about 82 fps at
+# 1080p, M1 Pro) with no change in game speed seen; not yet measured at 120 against 60 over the same inputs (README.md, Frame rate)
+fps_max	120
 # The scene renders at 1280x720 docked whatever the output (a fixed extent in main's data); 100 = native 1920x1080 on the Mac (hle_renderres.c; README.md, Render resolution)
 render_res	100
 

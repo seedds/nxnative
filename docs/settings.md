@@ -49,7 +49,7 @@ Hades II goes up to 300 %: it renders its whole picture, the HUD and text includ
 
 ### Render resolution
 
-For games that draw their 3D picture at a fixed size smaller than the screen (Hogwarts Legacy: 1280 × 720 docked, then enlarged to 1920 × 1080), the size the picture is drawn at, as a share of the game's screen: **Game** keeps the game's own size, **Native** draws it at the screen's size (1920 × 1080 docked), **150%** draws it larger and shrinks it to the screen, for smoother edges. Larger is sharper but uses more GPU time, memory and power. The Mac defaults to the game's profile; the iPhone to **Game**.
+For games that draw their 3D picture at a fixed size smaller than the screen (Hogwarts Legacy: 1280 × 720 docked, then enlarged to 1920 × 1080), the size the picture is drawn at, as a share of the game's screen: **Game** keeps the game's own size, **Native** draws it at the screen's size (1920 × 1080 docked), **150%** draws it larger and shrinks it to the screen, for smoother edges. Larger is sharper but uses more GPU time, memory and power. On the Mac, **4K (200%)** draws it at 3840 × 2160 and gives the game a 6 GB memory pool by itself, which that size needs (Hogwarts Legacy: about 40 fps on an M1 Pro). The Mac defaults to the game's profile; the iPhone to **Game**.
 
 ### Console mode
 

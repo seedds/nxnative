@@ -682,11 +682,19 @@ static void mem_init(void) {
 // Previously 3 GB was reported here and SetHeapSize never failed: the heap was about 150 MB smaller than on the real device, at the run entry peak the main heap had only about 18 MB left, and under high local load a timing shift made a 128 KB request return null,
 // which the guest writes to without a null check (CRASH main+0x1b36138, re-verified after merge with inv_tap).
 // DM_APP_POOL_MB overrides it (Mac): a machine with memory to spare can report a larger pool, which a game that sizes its own pools from it can use (Hogwarts Legacy's
-// scene textures at DM_RENDER_RES 200, 3840x2160, ran out of memory in the 3285 MB pool and ran in 6 GB). Read once; never below the profile's value
+// scene textures at DM_RENDER_RES 200, 3840x2160, ran out of memory in the 3285 MB pool and ran in 6 GB). Read once; never below the profile's value.
+// A render resolution above 150 % (hle_renderres.c; the launcher's 4K choice, Mac only) raises the pool to at least that measured 6 GB by itself, so the player picks one setting:
+// at 150 % the game still fit in its own pool; DM_APP_POOL_MB above it still wins
 static uint64_t app_pool(void) {
     static uint64_t v;
-    if (!v) { const char *e = getenv("DM_APP_POOL_MB"); uint64_t m = e ? strtoull(e, NULL, 0) << 20 : 0; v = m > DM_GAME_APP_POOL ? m : DM_GAME_APP_POOL;
-              if (m > DM_GAME_APP_POOL) LOG("[mem] application pool %.2f GB (DM_APP_POOL_MB; the profile's is %.2f GB)", v / 1073741824.0, DM_GAME_APP_POOL / 1073741824.0); }
+    if (!v) {
+        const char *e = getenv("DM_APP_POOL_MB"), *r = getenv("DM_RENDER_RES"), *src = "DM_APP_POOL_MB";
+        uint64_t m = e ? strtoull(e, NULL, 0) << 20 : 0;
+        int res = r ? atoi(r) : DM_GAME_RENDER_RES;
+        if (res > 150 && m < (6144ull << 20)) { m = 6144ull << 20; src = "render resolution above 150 %"; }
+        v = m > DM_GAME_APP_POOL ? m : DM_GAME_APP_POOL;
+        if (m > DM_GAME_APP_POOL) LOG("[mem] application pool %.2f GB (%s; the profile's is %.2f GB)", v / 1073741824.0, src, DM_GAME_APP_POOL / 1073741824.0);
+    }
     return v;
 }
 #define APP_POOL app_pool()   // game profile app_pool (Mario 0xCD500000), or DM_APP_POOL_MB

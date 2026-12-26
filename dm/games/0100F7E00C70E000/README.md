@@ -14,7 +14,7 @@ Bring-up of the original Switch release with update 1.0.5 (`v327680`, in-game bu
 
 ## Frame rate
 
-The profile defaults to 60 fps. The launcher offers 30 fps as well. The shared Unreal frame-rate controls use `t.MaxFPS` and `rhi.SyncInterval`, found by name in the game's variable registrations. At 60 fps the host changed both copies of `rhi.SyncInterval` from two refreshes to one. [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name).
+The profile defaults to 60 fps. The launcher offers 30 fps as well, and 120 fps (`fps_max 120`) for a 120 Hz screen. At 120 on an M1 Pro's 120 Hz screen, an older host reached about 82 fps at 1080p, and the game's speed looked unchanged. Whether the speed matches at 120 and 60 over the same inputs, which `fps_max 120` asks for, is still to be measured (open). The shared Unreal frame-rate controls use `t.MaxFPS` and `rhi.SyncInterval`, found by name in the game's variable registrations. At 60 fps the host changed both copies of `rhi.SyncInterval` from two refreshes to one. [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name).
 
 On the M4 Pro, the opening sequence from the same copied save held 30 fps at the original interval and 59.8–60.0 fps in settled samples with the 60 fps target. The 99th-percentile display interval went from 33.34 ms to 16.67 ms in those samples. At the first playable scene, the healing action worked and the camera tutorial held 60.0 fps for two consecutive 300-frame samples, with a 16.67 ms display interval at p99 and no dropped frames. The game saved its next checkpoint. Later areas and iOS gameplay at 60 fps remain unverified.
 
@@ -23,7 +23,7 @@ On the M4 Pro, the opening sequence from the same copied save held 30 fps at the
 Docked, the game renders its 3D scene at 1280x720 (or less) and enlarges it to 1920x1080: its scene textures come from a fixed extent, the constant `(1280, 720)` in main's data, and the Switch device profile sets `r.DynamicRes.MaxScreenPercentage` to 66.66. The profile's `render_res 100` makes the host write the extent and both screen percentages for the output's own size on update 1.0.4, so the scene renders at 1920x1080 on the Mac. [A fixed scene size under a screen percentage](../../../docs/reference/rendering.md#a-fixed-scene-size-under-a-screen-percentage).
 
 - On an M1 Pro at 100 %, GPU time was 10.7 ms a frame at 60 fps (8 ms at the game's own size).
-- At 200 % (`DM_RENDER_RES=200`, 3840x2160) the game ran out of memory in the 3285 MB pool; with `DM_APP_POOL_MB=6144` it ran at about 40 fps. The game resets the percentages when it applies its settings after load; the host writes them back on the next present.
+- At 200 % (`DM_RENDER_RES=200`, 3840x2160) the game ran out of memory in the 3285 MB pool; with a 6 GB pool it ran at about 40 fps. The Mac launcher offers it as **4K (200%)**, and a render resolution above 150 % raises the pool to 6 GB by itself (`hle_svc.c`; `DM_APP_POOL_MB` overrides). The game resets the percentages when it applies its settings after load; the host writes them back on the next present.
 - Both sizes were played on the current host (2026-12-25): 1080p looked sharp and smooth, and at 200 % several outfits, long robes included, showed no cloth jitter. An older host had shown robe vertices jumping at 200 % only.
 - Update 1.0.5's extent addresses are not known, so its scene keeps the game's own size.
 

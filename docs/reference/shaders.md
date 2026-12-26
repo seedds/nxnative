@@ -1216,6 +1216,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `uepak.raw_record` accepts any Maxwell control section of at least `0x880` bytes whose `+0x20` length field matches the record's control length (matching `lslg` and `shader_binary.ctl_len`). Covered by `dm/tools/tests/test_uepak_iostore.py`.
 - **Found on:** [Professor Layton and the New World of Steam](../../dm/games/01007E301AA90000/README.md) 1.0.1: 4 FP64 compute shaders in `ShaderArchive-IoStore-a1b6036ed3d34cc5.ushaderbytecode` with control lengths `0x8188` to `0xe4ba8`; all 12,173 unique shaders split and compiled cleanly.
 
+### One Unreal shader record that no reader takes
+
+- **Symptom:** the shader split ends with exit code 1 and writes no tables after a single line such as `[RED] /ue_shaders/ShaderArchive-….ushaderbytecode: shader 642 has no recognized Unreal shader record layout`, although the archives hold thousands of other shaders.
+- **Cause:** `ue_shaders` called `red()`, which ends the script, on the first record it refused. The archives are read in `main`, not through `scan_file`, so the rule that [an unreadable file costs only itself](#a-file-no-reader-reads) did not reach them.
+- **Fix:** `ue_archive` leaves out only the refused records, of the game's archives and an add-on's alike. The others keep their numbers in the archive (`#UE<n>`). Each refused record gets a red line (the first eight of an archive, then a count) with what a new layout needs: the record's length and frequency, and for each control section its offset, the length in the word before it, its own length (`+0x20`, NVN2 `+0x30`), the code area's length (`+0x704`, NVN2 `+0x44`) and the word that should repeat it before the code. The archive counts as one file in the closing `[RED] N file(s) could not be read` line, so a provisional game is packed without those shaders and a registered profile stops. An archive of which no record reads still ends the split: its layout is unknown as a whole. So does one that is not a decoded version 2 archive.
+- **Found on:** Godzilla: Destroy All Monsters Melee Remastered (no profile; [issue #3474](https://github.com/seedds/nxnative/issues/3474)), shader 642 of 4,908. Open: why that record was refused. Two later changes read more layouts ([untagged records](packing.md#unreal-427-shaders-with-8-byte-hashes-an-untagged-record-or-a-version-12-pak), [extended control sections](#untagged-unreal-shader-records-with-extended-maxwell-control-sections)) and may already read it.
+- **Check:** `test_split_unreadable.py` (`UnrealArchive`) runs the whole split and the NSP script's split step on synthetic archives with damaged records.
+
 ### IoStore patch containers keep their shader groups in the base container
 
 - **Symptom:** `ValueError: …/Glow-Switch_0_P.utoc: shader group 0 has no chunk` from `uepak.py io_archive` while the NSP script decodes the shaders (`decode_ue_shaders`, after `[4/8] UE shader decode`).

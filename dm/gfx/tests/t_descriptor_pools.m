@@ -31,6 +31,7 @@ static uint64_t sampler_argument(NvShader *sh) {
     CHECK(encode_args(nil, sh, 5, 0), "sampler argument encodes");
     return *(const uint64_t *)((const uint8_t *)sh->ab_buf.contents + sh->ab_off);
 }
+static uint64_t sampu_argument(NvShader *sh) { args_dirty(5); return sampler_argument(sh); }   // the handle's word or its binding was written past the queue, and a block is reused while no binding changed
 static void sampler_zero(const NVNsamplerPool sp[2], uint32_t *word) {
     NSError *error = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:
@@ -71,16 +72,16 @@ static void sampler_zero(const NVNsamplerPool sp[2], uint32_t *word) {
     S.ubo[5][0] = (p_bind_buf){.addr = (uintptr_t)word, .size = sizeof *word};
     sh->rf.b[0].kind = NVN_RB_SAMPU;
     *word = 3;
-    CHECK(sampler_argument(sh) == zero, "a combined uniform handle selects slot zero");
+    CHECK(sampu_argument(sh) == zero, "a combined uniform handle selects slot zero");
     *word = 0;
-    CHECK(sampler_argument(sh) == dummy, "an empty uniform handle keeps the dummy");
+    CHECK(sampu_argument(sh) == dummy, "an empty uniform handle keeps the dummy");
     sh->rf.b[0].raw_id = 1;
-    CHECK(sampler_argument(sh) == zero, "a readable sampler ID of zero selects slot zero");
+    CHECK(sampu_argument(sh) == zero, "a readable sampler ID of zero selects slot zero");
     *word = 4096;
-    CHECK(sampler_argument(sh) == dummy, "a raw sampler ID outside the handle field keeps the dummy");
+    CHECK(sampu_argument(sh) == dummy, "a raw sampler ID outside the handle field keeps the dummy");
     *word = 0;
     S.ubo[5][0].size = 0;
-    CHECK(sampler_argument(sh) == dummy, "an unreadable sampler ID keeps the dummy");
+    CHECK(sampu_argument(sh) == dummy, "an unreadable sampler ID keeps the dummy");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "sampler argument submission completes");
 
     id<MTLComputePipelineState> pipe = [g_dev newComputePipelineStateWithFunction:sh->fn error:&error];
@@ -449,15 +450,45 @@ static void full_size_pool(const tex_t *texture) {
 
     // Multi-pool ranges must keep 0xfffff outside the host table on both fresh allocation and range reuse.
     free(g_tpb.ranges); g_tpb = (dpool_table){0};
-    NVNtexturePool p0, p1; memset(&p0, 0xa5, sizeof p0); memset(&p1, 0xa5, sizeof p1);
+    NVNtexturePool p0, p1, p2; memset(&p0, 0xa5, sizeof p0); memset(&p1, 0xa5, sizeof p1); memset(&p2, 0xa5, sizeof p2);
     CHECK(h_nvnTexturePoolInitialize(&p0, NULL, 0, 256), "first multi-pool initializes");
-    CHECK(!h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 20) - 256), "a non-zero-base texture pool reaching 0xfffff is refused");
-    CHECK(h_nvnTexturePoolGetSize(&p1) == 0 && nvn_dpool_base(&p1, 1) == 0, "refused multi-pool is written empty");
+    CHECK(h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 20) - 256) && nvn_dpool_base(&p1, 1) == 256, "a non-zero-base texture pool whose IDs would reach 0xfffff initializes");
+    h_nvnTexturePoolRegisterTexture(&p1, 0xfffff - 256, (const NVNtexture *)texture, NULL);
+    CHECK(h_nvnTexturePoolInitialize(&p2, NULL, 0, 256), "dropping 0xfffff on a non-zero-base part pool does not bloat its range across the rest of the table");
+    h_nvnTexturePoolFinalize(&p2);
+    h_nvnTexturePoolRegisterTexture(&p1, 0xffffe - 256, (const NVNtexture *)texture, NULL);
+    CHECK(!g_treg[0xfffff].ok && g_treg[0xffffe].ok, "its ID that would be 0xfffff is dropped, the one before it is not");
+    h_nvnTexturePoolFinalize(&p1);
+    CHECK(!g_treg[0xffffe].ok, "finalizing it clears what it registered");
+    memset(&p1, 0xa5, sizeof p1);
     CHECK(h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 20) - 257), "a non-zero-base texture pool stopping before 0xfffff initializes");
     h_nvnTexturePoolFinalize(&p1);
     memset(&p1, 0xa5, sizeof p1);
-    CHECK(!h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 20) - 256), "reusing a non-zero-base range still keeps 0xfffff outside the table");
-    h_nvnTexturePoolFinalize(&p0);
+    CHECK(h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 20) - 256) && nvn_dpool_base(&p1, 1) == 256, "the range is used again");
+    h_nvnTexturePoolRegisterTexture(&p1, 0xfffff - 256, (const NVNtexture *)texture, NULL);
+    CHECK(!g_treg[0xfffff].ok, "a range used again still keeps 0xfffff out");
+    h_nvnTexturePoolFinalize(&p1); h_nvnTexturePoolFinalize(&p0);
+
+    // Twice the size has no room beside the other pool, but the size that the ID needs has
+    free(g_tpb.ranges); g_tpb = (dpool_table){0};
+    CHECK(h_nvnTexturePoolInitialize(&p0, NULL, 0, 1 << 20) && h_nvnTexturePoolInitialize(&p1, NULL, 0, 1 << 20), "two full-size pools initialize");
+    h_nvnTexturePoolRegisterTexture(&p0, 3, (const NVNtexture *)texture, NULL); h_nvnTexturePoolRegisterTexture(&p1, 3, (const NVNtexture *)texture, NULL);
+    h_nvnTexturePoolRegisterTexture(&p0, 700000, (const NVNtexture *)texture, NULL);
+    const int b0 = nvn_dpool_base(&p0, 1), b1 = nvn_dpool_base(&p1, 1);
+    CHECK(b0 != 0 && g_treg[b0 + 700000].ok && g_treg[b0 + 3].ok && g_treg[b1 + 3].ok, "an ID past half the table is registered beside another full-size pool");
+    h_nvnTexturePoolRegisterTexture(&p0, 1000000, (const NVNtexture *)texture, NULL);
+    CHECK(nvn_dpool_base(&p0, 1) == b0 && g_treg[b0 + 1000000].ok && g_treg[b0 + 3].ok, "and a higher one that has room in place");
+    h_nvnTexturePoolFinalize(&p1); h_nvnTexturePoolFinalize(&p0);
+
+    // Pools that fit fill the table: the next one is refused, whatever its size
+    free(g_tpb.ranges); g_tpb = (dpool_table){0};
+    CHECK(h_nvnTexturePoolInitialize(&p0, NULL, 0, 1 << 19) && h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 19) - 1) &&
+          nvn_dpool_base(&p0, 1) == 0 && nvn_dpool_base(&p1, 1) == 1 << 19, "two pools that fit whole lie one after the other");
+    for (int i = 0; i < 2; i++) {
+        memset(&full, 0xa5, sizeof full);
+        CHECK(!h_nvnTexturePoolInitialize(&full, NULL, 0, i ? 1 << 20 : 256) && h_nvnTexturePoolGetSize(&full) == 0 && nvn_dpool_base(&full, 1) == 0, "a pool the full table has no ID for is refused and written empty");
+    }
+    h_nvnTexturePoolFinalize(&p1); h_nvnTexturePoolFinalize(&p0);
 
     // Sampler pool refusal and out-of-range registration guards.
     mtl_reg_samp(256, NULL);
@@ -481,6 +512,106 @@ static void full_size_pool(const tex_t *texture) {
     free(g_spb.ranges); g_spb = saved_spb;
     mtl_set_tex_pool_n(saved_tpool_n);
     mtl_set_samp_pool_n(saved_spool_n);
+}
+
+// Ys X: Nordics makes three texture pools of the maximum size and binds one a frame in turn. Each has IDs of its own; one that outgrows its range of the host table while
+// another follows gets another range between two submissions, and the queues that have it bound follow. The image written through ID 3 shows which registration a dispatch used.
+static NvProg *g_wprog; static NvShader *g_wsh; static id<MTLComputePipelineState> g_wpipe;
+static void write_image(const NVNtexturePool *pool, float v) {   // inside a submission; pool NULL: the one the queue has
+    if (pool) { p_set_pool pt = {.pool = (const dpool_t *)pool}; state_op(OP_SET_TEX_POOL, &pt); }
+    S.img[5][0] = 3; args_dirty(5);
+    id<MTLBuffer> b = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared]; *(float *)b.contents = v; res_add(b); defer_obj_release(b);
+    image_prepare(g_wprog, 0x20); encode_args(nil, g_wsh, 5, 0);
+    id<MTL4ComputeCommandEncoder> en = dispatch_enc(); enc_c_pso(en, g_wpipe); CHECK(encode_args((id<MTLCommandEncoder>)en, g_wsh, 5, 0), "image binding encodes");
+    enc_c_args(en, b.gpuAddress, 1); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1));
+}
+static void sub_done(void) { CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "submission completes"); }
+static uint64_t id_ser(int id) { return h_ser(bound_handle((uint64_t)id)); }   // the texture an ID of the bound pool names
+typedef struct { const NVNtexturePool *pool; tex_t *t; } reg_args;
+static void *reg_thread(void *p) {   // the game's thread, while the replay's works: ID 5000 is past the pool's range
+    const reg_args *a = p;
+    h_nvnTexturePoolRegisterImage(a->pool, 5000, (const NVNtexture *)&a->t[3], NULL);
+    h_nvnTexturePoolRegisterImage(a->pool, 3, (const NVNtexture *)&a->t[4], NULL);
+    return NULL;
+}
+static void full_size_pools(void) {
+    enum { N = 6, STEP = 16384 };
+    dpool_table saved_tpb = g_tpb; int saved_tpool_n = g_tpool_n; g_tpb = (dpool_table){0};
+    for (int i = 0; i < g_ntreg; i++) mtl_reg_tex(i, NULL, NULL);
+    uint8_t *mem = mmap(NULL, N * STEP, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(mem != MAP_FAILED, "image storage for the full-size pools"); if (mem == MAP_FAILED) return;
+    mtl_pool_add(mem, N * STEP);
+    tex_t t[N]; NVNtexturePool tp[3]; int base[3];
+    for (int i = 0; i < N; i++) { t[i] = (tex_t){.magic = MAGIC('T','E','X',0), .serial = nvn_new_serial(), .mem = mem + i * STEP, .off = i * STEP};
+        t[i].d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_3D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_IMAGE, .width = 4, .height = 4, .depth = 4, .levels = 1, .samples = 1};
+        nvn_tex_layout(&t[i].d, &t[i].L); mtl_tex_init(&t[i]); }
+    #define REG(p, id, n) h_nvnTexturePoolRegisterImage(&tp[p], id, (const NVNtexture *)&t[n], NULL)
+    memset(tp, 0xa5, sizeof tp);
+    for (int i = 0; i < 3; i++) CHECK(h_nvnTexturePoolInitialize(&tp[i], NULL, 0, 1 << 20) && h_nvnTexturePoolGetSize(&tp[i]) == 1 << 20, "each of three full-size texture pools initializes");
+    for (int i = 0; i < 3; i++) { base[i] = nvn_dpool_base(&tp[i], 1); REG(i, 3, i); }
+    CHECK(base[0] == 0 && base[1] != base[0] && base[2] != base[1] && base[2] != base[0], "each has its own IDs, the first from host ID 0");
+    CHECK(base[1] < 1 << 16 && base[2] < 1 << 16 && g_ntreg < 1 << 16, "the registration table does not grow with the pools' size");
+    CHECK(g_tpool_n == 1 << 20, "every host ID is inside the pools");
+    mtl_sub_begin(); for (int i = 0; i < 3; i++) write_image(&tp[i], 0.25f * (float)(i + 1)); sub_done();
+    unsigned a = pixel(&t[0]), b = pixel(&t[1]), c = pixel(&t[2]);
+    if (a != 64 || b != 128 || c != 191) fprintf(stderr, "full-size pools: image pixels %u, %u, %u\n", a, b, c);
+    CHECK(a == 64 && b == 128 && c == 191, "the same ID writes each pool's own image as the pools are bound in turn");
+
+    // The first pool outgrows its range while a submission that bound it is being replayed, and moves before the GPU has run that submission
+    const int d3 = (int)MTLTextureType3D; __unsafe_unretained id<MTLBuffer> table = nil;
+    REG(0, 7, 5); mtl_reg_tex_gone(base[0] + 7);
+    os_unfair_lock_lock(&g_rmu); g_seen_done[(base[0] + 3) >> 5] |= 1u << 3; g_seen_typed[seen_sec(d3)][(base[0] + 3) >> 5] |= 1u << 3;
+    g_seen_done[(base[0] + 11) >> 5] |= 1u << 11; g_seen_typed[seen_sec(d3)][(base[0] + 11) >> 5] |= 1u << 11; os_unfair_lock_unlock(&g_rmu);
+    id<MTLSharedEvent> gate = [g_dev newSharedEvent]; CHECK(gate != nil, "gate event created"); if (!gate) return;
+    pthread_mutex_lock(&g_sub_mu);   // as the replay's thread holds it for a submission
+    os_unfair_lock_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; os_unfair_lock_unlock(&g_res_mu);
+    mtl_sub_begin(); write_image(&tp[0], 1.0f);
+    os_unfair_lock_lock(&g_rmu); pool_gpu(0, MTLTextureType3D, NVN_DPF_FLOAT, base[0], &table); os_unfair_lock_unlock(&g_rmu);
+    id<MTLBuffer> kept = table; CHECK(kept != nil, "the pool has a table"); if (!kept) { gate.signaledValue = 1; pthread_mutex_unlock(&g_sub_mu); return; }
+    const uint64_t *entry = (const uint64_t *)((const uint8_t *)kept.contents + DMSH_POOL_HEAD); const uint64_t view = entry[3];
+    CHECK(view && view != entry[*(const uint32_t *)kept.contents], "the table holds the image");
+    reg_args ra = {&tp[0], t}; pthread_t th; CHECK(!pthread_create(&th, NULL, reg_thread, &ra), "registering thread starts");
+    usleep(20000);
+    CHECK(nvn_dpool_base(&tp[0], 1) == base[0] && S.tex_base == base[0] && id_ser(3) == t[0].serial, "a pool does not move while a submission is replayed");
+    write_image(NULL, 0.5f); uint64_t fence = mtl_sub_commit();
+    pthread_mutex_unlock(&g_sub_mu); pthread_join(th, NULL);
+    int moved = nvn_dpool_base(&tp[0], 1);
+    CHECK(moved != base[0] && moved < 1 << 16, "a pool that another follows gets another range");
+    CHECK(S.tex_base == moved && id_ser(3) == t[4].serial && id_ser(5000) == t[3].serial, "the queue that has the pool bound follows");
+    CHECK(!g_treg[base[0] + 3].ok && !g_treg[base[0] + 7].ok, "the range it left is empty");
+    CHECK(!pool_seen(base[0] + 11) && !pool_seen_t(base[0] + 11, d3), "read marks on unregistered slots in the old range are cleared on move");
+    CHECK(pool_seen(moved + 3) && pool_seen_t(moved + 3, d3) && !g_treg[moved + 7].ok, "read marks go along, a registration without its memory pool does not");
+    CHECK(g_treg[base[1] + 3].t.serial == t[1].serial && g_treg[base[2] + 3].t.serial == t[2].serial && !g_treg[base[1] + 5000 - 4096].ok, "the other pools keep theirs");
+    CHECK(entry[3] == view, "the table that the waiting GPU work reads is unchanged");
+    gate.signaledValue = 1; CHECK(mtl_wait(fence, 5000000000ull) && !mtl_last_commit_error(), "the submission completes");
+    a = pixel(&t[0]); b = pixel(&t[4]); CHECK(a == 128 && b == 0, "it wrote the image registered when it was replayed");
+    mtl_sub_begin(); write_image(NULL, 0.75f); sub_done();   // a list that binds no pool
+    a = pixel(&t[0]); b = pixel(&t[4]); CHECK(a == 128 && b == 191, "the next one writes the image registered since");
+
+    // A queue has the pool bound while another queue's state is the current one
+    mtl_queue_activate(9001); mtl_sub_begin(); write_image(&tp[2], 0.5f); sub_done();
+    mtl_queue_activate(9002); mtl_sub_begin(); sub_done();
+    REG(2, 5000, 3);
+    CHECK(nvn_dpool_base(&tp[2], 1) != base[2] && S.tex_base == 0, "another queue's binding stays");
+    mtl_queue_activate(9001);
+    CHECK(S.tex_base == nvn_dpool_base(&tp[2], 1) && id_ser(3) == t[2].serial && id_ser(5000) == t[3].serial, "the queue finds its pool at the new range");
+    mtl_queue_forget(9001); mtl_queue_forget(9002); state_reset();
+
+    // In place, no room, finalize and reuse
+    int last = 0; for (int i = 0; i < 3; i++) { base[i] = nvn_dpool_base(&tp[i], 1); if (base[i] > base[last]) last = i; }
+    REG(last, 30000, 5);
+    CHECK(nvn_dpool_base(&tp[last], 1) == base[last] && g_treg[base[last] + 30000].t.serial == t[5].serial && g_treg[base[last] + 3].ok, "a pool that none follows grows in place");
+    int other = (last + 1) % 3, third = (last + 2) % 3; REG(other, (1 << 20) - 1, 5);
+    CHECK(nvn_dpool_base(&tp[other], 1) == base[other] && g_treg[base[other] + 3].ok, "an ID the table has no room for is dropped and the pool stays as it was");
+    h_nvnTexturePoolFinalize(&tp[other]);
+    CHECK(h_nvnTexturePoolGetSize(&tp[other]) == 0 && nvn_dpool_base(&tp[other], 1) == 0 && !g_treg[base[other] + 3].ok && g_treg[base[last] + 3].ok && g_treg[base[last] + 30000].ok && g_treg[base[third] + 3].ok, "finalizing one clears its own registrations only and resets its base");
+    CHECK(h_nvnTexturePoolInitialize(&tp[other], NULL, 0, 1 << 20) && !g_treg[nvn_dpool_base(&tp[other], 1) + 3].ok, "its next lifetime starts empty");
+    for (int i = 0; i < 3; i++) h_nvnTexturePoolFinalize(&tp[i]);
+    CHECK(h_nvnTexturePoolInitialize(&tp[0], NULL, 0, 256) && nvn_dpool_base(&tp[0], 1) == 0, "with every pool finalized the table is free again"); h_nvnTexturePoolFinalize(&tp[0]);
+    #undef REG
+    for (int i = 0; i < N; i++) mtl_tex_release(&t[i]);
+    mtl_pool_del(mem); mtl_drain(); munmap(mem, N * STEP);
+    free(g_tpb.ranges); g_tpb = saved_tpb; mtl_set_tex_pool_n(saved_tpool_n);
 }
 
 int main(void) { @autoreleasepool {
@@ -536,6 +667,7 @@ int main(void) { @autoreleasepool {
     texture_zero(tp, sp, (uint32_t *)(images + 36864));
     sampler_lifetime(&sp[0]);
     many_pools(&tex[0]);
+    g_wprog = program; g_wsh = sh; g_wpipe = pipeline; full_size_pools();
     full_size_pool(&tex[0]);
     mtl_pool_del(images); h_nvnCommandBufferFinalize(&cb); printf("t_descriptor_pools: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

@@ -227,6 +227,97 @@ static int run_large_prescan(uint8_t *pool, prog_t *green, prog_t *red, int stri
     mtl_tex_release(&rt);
     return good;
 }
+// OP_UPDATE_UB strictly inside [g_mdx_lo, g_mdx_hi]:
+//   mode 0 (single CB, disjoint): count at +0, records at +512 and +1024, unrelated UBO updates at +128 and +256 inside the hull must not invalidate g_mdx or split the pass (runs=1, splits=0).
+//   mode 1 (two CBs, disjoint, g_mdx_stop==NULL): cb1 caches count at +0 and records at +512/+1024; cb2 updates unrelated UBO at +128 inside the hull then draws from +1024 (runs=1, splits=0).
+//   mode 2 (two CBs, count overlap, g_mdx_stop==NULL): cb1 caches count=0 at +0; cb2 updates count to 1 at +0 via OP_UPDATE_UB then draws red (mdx_rng_hits must invalidate: runs=2, pixel=red).
+//   mode 3 (two CBs, record overlap, g_mdx_stop==NULL): cb1 caches zeroed record at +512; cb2 writes {3,1,0,0} to +512 via OP_UPDATE_UB then draws red (mdx_rng_hits must invalidate: runs=2, pixel=red).
+static int run_ub_in_hull(const char *name, uint8_t *pool, prog_t *green, prog_t *red, int mode) {
+    uint64_t base = (uint64_t)(uintptr_t)pool;
+    memset(pool, 0, 2048);
+    uint32_t *rec1 = (void *)(pool + 512);
+    uint32_t *rec2 = (void *)(pool + 1024);
+    if (mode != 3) { rec1[0] = 3; rec1[1] = 1; }
+    rec2[0] = 3; rec2[1] = 1;
+    uint32_t ub_dummy[16] = {1, 2, 3, 4};
+    uint32_t ub_one = 1;
+    uint32_t ub_rec[4] = {3, 1, 0, 0};
+    NvProg *gp = serial_get(green->serial);
+    gp->c_sw = 1;
+
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+    h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    uint64_t h2 = 0;
+    if (mode == 0) {
+        h_nvnCommandBufferUpdateUniformBuffer(&cb, base + 128, sizeof ub_dummy, 0, sizeof ub_dummy, ub_dummy);
+        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
+        h_nvnCommandBufferUpdateUniformBuffer(&cb, base + 256, sizeof ub_dummy, 0, sizeof ub_dummy, ub_dummy);
+        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 1024, base, MAXD, STRIDE);
+    } else if (mode == 1) {
+        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
+        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 1024, base, MAXD, STRIDE);
+    } else if (mode == 2) {
+        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
+    } else {
+        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
+    }
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+    if (mode >= 1) {
+        CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+        h_nvnCommandBufferBeginRecording(&cb);
+        if (mode == 1) {
+            h_nvnCommandBufferUpdateUniformBuffer(&cb, base + 128, sizeof ub_dummy, 0, sizeof ub_dummy, ub_dummy);
+            h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+            h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 1024, base, MAXD, STRIDE);
+        } else if (mode == 2) {
+            h_nvnCommandBufferUpdateUniformBuffer(&cb, base, sizeof ub_one, 0, sizeof ub_one, &ub_one);
+            h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+            h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
+        } else {
+            h_nvnCommandBufferUpdateUniformBuffer(&cb, base + 512, sizeof ub_rec, 0, sizeof ub_rec, ub_rec);
+            h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+            h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
+        }
+        h2 = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+    }
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td];
+    res_add(out); mtl_tex_init(&rt); serial_put(rt.serial, out);
+    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+    *(uint32_t *)(pool + 16) = (mode == 2) ? 0u : 1u;
+    *(uint32_t *)pool = ~*(uint32_t *)(pool + 16);
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    uint64_t runs = g_mdx_runs, splits = g_mdx_splits, waits = g_mdi_waits;
+    mtl_sub_begin();
+    mtl_exec((const uint8_t *)(uintptr_t)handle);
+    if (h2) mtl_exec((const uint8_t *)(uintptr_t)h2);
+    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+    free((void *)(uintptr_t)handle);
+    if (h2) free((void *)(uintptr_t)h2);
+    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+    int good = done && c[0] == 255 && c[1] == 0 && g_mdi_waits == waits &&
+               (mode <= 1 ? (g_mdx_runs - runs == 1 && g_mdx_splits - splits == 0) : (g_mdx_runs - runs == 2));
+    printf("%-44s pixel=%u,%u runs=%llu splits=%llu waits=%llu %s\n", name, c[0], c[1],
+           (unsigned long long)(g_mdx_runs - runs), (unsigned long long)(g_mdx_splits - splits), (unsigned long long)(g_mdi_waits - waits), good ? "ok" : "FAILED");
+    mtl_tex_release(&rt);
+    return good;
+}
 int main(void) {
     @autoreleasepool {
         mtl_init();
@@ -290,6 +381,10 @@ int main(void) {
         failures += !run_large_prescan(pool, &pg[0], &pg[1], 32);
         failures += !run_large_prescan(pool, &pg[0], &pg[1], -32);
         failures += !run_large_prescan(pool, &pg[0], &pg[1], 0);
+        failures += !run_ub_in_hull("disjoint OP_UPDATE_UB in hull: no split", pool, &pg[0], &pg[1], 0);
+        failures += !run_ub_in_hull("2-CB disjoint OP_UPDATE_UB in hull", pool, &pg[0], &pg[1], 1);
+        failures += !run_ub_in_hull("2-CB overlapping OP_UPDATE_UB on count", pool, &pg[0], &pg[1], 2);
+        failures += !run_ub_in_hull("2-CB overlapping OP_UPDATE_UB on record", pool, &pg[0], &pg[1], 3);
         for (int k = 0; k < 3; k++) serial_del(pg[k].serial);
         h_nvnMemoryPoolFinalize(&physical);
         mtl_drain();

@@ -33827,7 +33827,9 @@ typedef struct { uint64_t ind, cnt, out, tag; uint32_t words, i; } mdx_ent;   //
 typedef struct { uint64_t ind, cnt, out, tag; int64_t stride; uint32_t max_n, words; } mdxr_ent;   // contiguous OP_MULTI_DRAW range masked into 48-byte-spaced records at out
 typedef struct { uint64_t ind, site, gpu, tag; void *buf; uint8_t *cpu; } mdx_c0_ent;   // per-draw c0 slice whose +DMSH_C0_MESH_DIM mdx_mask filled on the GPU
 static mdx_ent g_mdx[MDX_SLOTS]; static mdx_c0_ent g_mdx_c0[MDX_SLOTS]; static mdxr_ent g_mdxr[MDXR_SLOTS]; static int g_mdx_n, g_mdx_c0_n, g_mdxr_n; static uint64_t g_mdx_tag = 1, g_mdx_ep = ~0ull, g_mdx_sub, g_mdx_sparse, g_mdx_runs, g_mdx_splits, g_mdx_draws, g_mdx_fast, g_mdx_pre, g_mdx_wr = ~0ull; static const uint8_t *g_mdx_stop;
-static uint64_t g_mdx_lo = UINT64_MAX, g_mdx_hi; static int g_mdx_unknown;   // sparse-backing hull of every record and count cached in the active g_mdx_tag (for OP_UPDATE_UB invalidation)
+typedef struct { uint64_t lo, hi; } mdx_rng;
+static mdx_rng *g_mdx_rng; static int g_mdx_rng_n, g_mdx_rng_cap;
+static uint64_t g_mdx_lo = UINT64_MAX, g_mdx_hi; static int g_mdx_unknown;   // sorted disjoint sparse-backing ranges (and bounding hull) of records and counts in the active g_mdx_tag (for OP_UPDATE_UB invalidation)
 // g_mdx_wr: the shader-write count (g_vbuf_write_epoch, swrite_note) when this tag's first copies were made, ~0 before. Draws can write records too, which NVN orders for indirect
 // fetch by ORDER_PRIMITIVES or ORDER_INDIRECT_DATA (GAME_BARRIER_FULL): such a barrier after a shader write since then ends the copies (g_mdx_epoch, at OP_BARRIER), and the draws after it copy again.
 // A primitive barrier also orders a draw-written visibility flag used as a count; keeping its earlier zero copy hid Bayonetta 3's colour draws after its depth prepass.
@@ -33835,18 +33837,65 @@ static uint64_t g_mdx_lo = UINT64_MAX, g_mdx_hi; static int g_mdx_unknown;   // 
 static int pv_hw(void);
 static uint32_t pv_mdx_extra_bst(const prog_t *const bst[5], const p_draw *dw, const p_draw_idx *di);
 static inline int mdx_live(void) { return g_mdx_ep == g_mdx_epoch && g_mdx_sub == g_sub_serial && g_mdx_sparse == nvn_sparse_gen(); }
-static inline void mdx_hull_add(uint64_t addr, uint64_t bytes) {
-    if (!addr || !bytes) return;
-    uint64_t blo = nvn_sparse_backing_span(addr, bytes);
+static int mdx_rng_cmp(const void *a, const void *b) {
+    uint64_t al = ((const mdx_rng *)a)->lo, bl = ((const mdx_rng *)b)->lo;
+    return al < bl ? -1 : al > bl ? 1 : 0;
+}
+static inline void mdx_rng_reset(void) { g_mdx_rng_n = 0; g_mdx_lo = UINT64_MAX; g_mdx_hi = 0; g_mdx_unknown = 0; }
+static void mdx_rng_add(uint64_t addr, uint64_t blo, uint64_t bytes) {
+    if (!addr || !bytes || g_mdx_unknown) return;
     if (!blo || bytes > UINT64_MAX - blo) { g_mdx_unknown = 1; return; }
+    uint64_t bhi = blo + bytes;
     if (blo < g_mdx_lo) g_mdx_lo = blo;
-    if (blo + bytes > g_mdx_hi) g_mdx_hi = blo + bytes;
+    if (bhi > g_mdx_hi) g_mdx_hi = bhi;
+    if (g_mdx_rng_n) {
+        mdx_rng *last = &g_mdx_rng[g_mdx_rng_n - 1];
+        if (blo <= last->hi && bhi >= last->lo) {
+            if (blo < last->lo) last->lo = blo;
+            if (bhi > last->hi) last->hi = bhi;
+            return;
+        }
+    }
+    if (g_mdx_rng_n == g_mdx_rng_cap) {
+        g_mdx_rng_cap = g_mdx_rng_cap ? g_mdx_rng_cap * 2 : 64;
+        g_mdx_rng = realloc_or_die(g_mdx_rng, (size_t)g_mdx_rng_cap * sizeof *g_mdx_rng, "indirect-count mask backing ranges");
+    }
+    g_mdx_rng[g_mdx_rng_n++] = (mdx_rng){blo, bhi};
+}
+static void mdx_rng_finish(void) {
+    if (g_mdx_unknown || g_mdx_rng_n <= 1) return;
+    int need_sort = 0;
+    for (int i = 1; i < g_mdx_rng_n; i++) if (g_mdx_rng[i].lo <= g_mdx_rng[i - 1].hi) { need_sort = 1; break; }
+    if (need_sort) {
+        qsort(g_mdx_rng, (size_t)g_mdx_rng_n, sizeof *g_mdx_rng, mdx_rng_cmp);
+        int w = 0;
+        for (int i = 1; i < g_mdx_rng_n; i++) {
+            if (g_mdx_rng[i].lo <= g_mdx_rng[w].hi) {
+                if (g_mdx_rng[i].hi > g_mdx_rng[w].hi) g_mdx_rng[w].hi = g_mdx_rng[i].hi;
+            } else g_mdx_rng[++w] = g_mdx_rng[i];
+        }
+        g_mdx_rng_n = w + 1;
+    }
+    g_mdx_lo = g_mdx_rng[0].lo;
+    g_mdx_hi = g_mdx_rng[g_mdx_rng_n - 1].hi;
+}
+static inline int mdx_rng_hits(uint64_t blo, uint64_t bhi) {
+    if (g_mdx_unknown) return 1;
+    if (!g_mdx_rng_n || blo >= g_mdx_hi || bhi <= g_mdx_lo) return 0;
+    int lo = 0, hi = g_mdx_rng_n;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_mdx_rng[mid].hi <= blo) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < g_mdx_rng_n && g_mdx_rng[lo].lo < bhi;
 }
 static void mdx_note_update(const uint8_t *p, uint64_t dst, uint64_t n) {
     if (p && p == g_mdx_stop) { g_mdx_epoch++; g_mdx_stop = NULL; return; }
     if (!n || !mdx_live() || (!g_mdx_n && !g_mdxr_n)) return;
+    if (g_mdx_unknown) { g_mdx_epoch++; g_mdx_stop = NULL; return; }
     uint64_t blo = nvn_sparse_backing_span(dst, n);
-    if (g_mdx_unknown || !blo || n > UINT64_MAX - blo || (blo < g_mdx_hi && g_mdx_lo < blo + n)) {
+    if (!blo || n > UINT64_MAX - blo || mdx_rng_hits(blo, blo + n)) {
         g_mdx_epoch++; g_mdx_stop = NULL;
     }
 }
@@ -33918,7 +33967,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
         if (!at) { failed = 1; MLOG("[RED] indirect-count multi-draw masking: cannot create the compute pipeline %s (those draws wait for the GPU)", e.localizedDescription.UTF8String); return 0; } }
     if (!mdx_live() || g_mdx_n > MDX_SLOTS / 4 || g_mdx_c0_n > MDX_SLOTS / 4 || g_mdxr_n >= MDXR_SLOTS) {
         g_mdx_tag++; g_mdx_n = 0; g_mdx_c0_n = 0; g_mdxr_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_sub_serial; g_mdx_sparse = nvn_sparse_gen(); g_mdx_wr = ~0ull;
-        g_mdx_lo = UINT64_MAX; g_mdx_hi = 0; g_mdx_unknown = 0; g_mdx_stop = NULL;
+        mdx_rng_reset(); g_mdx_stop = NULL;
     }
     int had_prior = g_mdx_n || g_mdx_c0_n || g_mdxr_n;
     enum { QMAX = MDX_SLOTS / 4 };
@@ -33930,7 +33979,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
         uint32_t bw_ = (W) & 7u; uint64_t ilen_ = 4ull * (bw_ ? bw_ : 2u); int has_cnt_ = bw_ >= 4u && !((W) & 8u); \
         uint64_t iblo_ = nvn_sparse_backing_span((IND), ilen_), cblo_ = has_cnt_ ? nvn_sparse_backing_span((CNT), 4) : 0; \
         q[nq].e = e_; q[nq].c0 = NULL; q[nq].ind = (IND); q[nq].cnt = (CNT); q[nq].iblo = iblo_; q[nq].cblo = cblo_; q[nq].site = 0; q[nq].i = (uint32_t)(I); q[nq++].words = (W); \
-        MDX_HULL(iblo_, ilen_); mdx_hull_add((IND), ilen_); if (has_cnt_) { MDX_HULL(cblo_, 4); mdx_hull_add((CNT), 4); } } } while (0)
+        MDX_HULL(iblo_, ilen_); if (has_cnt_) MDX_HULL(cblo_, 4); } } while (0)
     #define MDX_TAKE_3D(IND, SITE) do { mdx_ent *e_ = mdx_slot((IND), (IND) + 1, 3u, 0); mdx_c0_ent *c0_ = (IND) ? mdx_c0_slot((IND), (SITE)) : NULL; \
         int need_e = e_->tag != g_mdx_tag, need_c = c0_ && c0_->tag != g_mdx_tag; \
         if ((need_e || need_c) && nq < QMAX) { \
@@ -33938,7 +33987,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             if (need_c) { *c0_ = (mdx_c0_ent){(IND), (SITE), 0, g_mdx_tag, NULL, NULL}; g_mdx_c0_n++; } \
             uint64_t iblo_ = nvn_sparse_backing_span((IND), 12); \
             q[nq].e = need_e ? e_ : NULL; q[nq].c0 = need_c ? c0_ : NULL; q[nq].ind = (IND); q[nq].cnt = (IND) + 1; q[nq].iblo = iblo_; q[nq].cblo = 0; q[nq].site = (SITE); \
-            q[nq].i = DMSH_MESH_GRID; q[nq++].words = 3u; MDX_HULL(iblo_, 12); mdx_hull_add((IND), 12); } } while (0)
+            q[nq].i = DMSH_MESH_GRID; q[nq++].words = 3u; MDX_HULL(iblo_, 12); } } while (0)
     #define MDXR_TAKE(M, W) do { int64_t st_ = (M)->stride; uint32_t mn_ = (uint32_t)(M)->max, bw_ = (W) & 7u; \
         uint64_t rlo_ = 0, sp_ = 0; \
         int dup_ = !mdx_multi_span((M)->ind, st_, mn_, 4ull * bw_, &rlo_, &sp_); \
@@ -33947,7 +33996,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             uint64_t iblo_ = nvn_sparse_backing_span(rlo_, sp_), cblo_ = nvn_sparse_backing_span((M)->cnt, 4); \
             mdxr_ent *re_ = &g_mdxr[g_mdxr_n++]; *re_ = (mdxr_ent){(M)->ind, (M)->cnt, 0, g_mdx_tag, st_, mn_, (W)}; \
             rq[nrq].e = re_; rq[nrq].ind = (M)->ind; rq[nrq].lo = rlo_; rq[nrq].cnt = (M)->cnt; rq[nrq].span = sp_; rq[nrq].iblo = iblo_; rq[nrq].cblo = cblo_; rq[nrq].stride = st_; rq[nrq].max_n = mn_; rq[nrq++].words = (W); \
-            MDX_HULL(iblo_, sp_); MDX_HULL(cblo_, 4); mdx_hull_add(rlo_, sp_); mdx_hull_add((M)->cnt, 4); \
+            MDX_HULL(iblo_, sp_); MDX_HULL(cblo_, 4); \
         } } while (0)
     if (lead_m) MDXR_TAKE(lead_m, (lead_m->itype < 0 ? 4u : 5u) | lead_extra);
     else if (dw && dw->prim == DM_PRIM_MESH_TASKS) MDX_TAKE(dw->ind, dw->ind, DMSH_MESH_GRID, 0);
@@ -34077,10 +34126,11 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
     // rp_end() (rt_mirror_defer / gsb_swz / draw_copy_flush) or rt_mirror_drain() may bump g_mdx_epoch, and a concurrent virtual map may bump nvn_sparse_gen(), before our compute pass runs.
     // The entries in q[] / rq[] are about to be resolved and masked AFTER those flushes, so they are fresh for the new epoch/gen; drop only any earlier entries from before rp_end().
     uint64_t cur_sparse = nvn_sparse_gen();
-    if (g_mdx_ep != g_mdx_epoch || g_mdx_sparse != cur_sparse) {
+    int sparse_changed = g_mdx_sparse != cur_sparse;
+    if (g_mdx_ep != g_mdx_epoch || sparse_changed) {
         if (had_prior) {
             g_mdx_tag++; g_mdx_n = 0; g_mdx_c0_n = 0; g_mdxr_n = 0; g_mdx_wr = ~0ull;
-            g_mdx_lo = UINT64_MAX; g_mdx_hi = 0; g_mdx_unknown = 0; g_mdx_stop = NULL;
+            mdx_rng_reset(); g_mdx_stop = NULL;
             for (int k = 0; k < nq; k++) {
                 if (q[k].e || (q[k].words == 3u && q[k].c0)) {
                     uint32_t i_ = mdx_idx(q[k].words, q[k].i); mdx_ent *e_ = mdx_slot(q[k].ind, q[k].cnt, q[k].words, i_);
@@ -34092,21 +34142,35 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
                     if (c0_->tag != g_mdx_tag) { *c0_ = (mdx_c0_ent){q[k].ind, q[k].site, 0, g_mdx_tag, NULL, NULL}; g_mdx_c0_n++; q[k].c0 = c0_; }
                     else q[k].c0 = NULL;
                 }
-                uint32_t bw_ = q[k].words & 7u; uint64_t ilen_ = 4ull * (bw_ ? bw_ : 2u);
-                int has_cnt_ = bw_ >= 4u && !(q[k].words & 8u);
-                mdx_hull_add(q[k].ind, ilen_);
-                if (has_cnt_) mdx_hull_add(q[k].cnt, 4);
             }
             for (int k = 0; k < nrq; k++) {
                 mdxr_ent *re_ = &g_mdxr[g_mdxr_n++];
                 *re_ = (mdxr_ent){rq[k].ind, rq[k].cnt, 0, g_mdx_tag, rq[k].stride, rq[k].max_n, rq[k].words};
                 rq[k].e = re_;
-                mdx_hull_add(rq[k].lo, rq[k].span); mdx_hull_add(rq[k].cnt, 4);
             }
+        } else if (sparse_changed) {
+            mdx_rng_reset();
         }
         g_mdx_ep = g_mdx_epoch;
         g_mdx_sparse = cur_sparse;
     }
+    for (int k = 0; k < nq; k++) {
+        uint32_t bw_ = q[k].words & 7u; uint64_t ilen_ = 4ull * (bw_ ? bw_ : 2u);
+        int has_cnt_ = bw_ >= 4u && !(q[k].words & 8u);
+        uint64_t iblo_ = sparse_changed ? nvn_sparse_backing_span(q[k].ind, ilen_) : q[k].iblo;
+        mdx_rng_add(q[k].ind, iblo_, ilen_);
+        if (has_cnt_) {
+            uint64_t cblo_ = sparse_changed ? nvn_sparse_backing_span(q[k].cnt, 4) : q[k].cblo;
+            mdx_rng_add(q[k].cnt, cblo_, 4);
+        }
+    }
+    for (int k = 0; k < nrq; k++) {
+        uint64_t iblo_ = sparse_changed ? nvn_sparse_backing_span(rq[k].lo, rq[k].span) : rq[k].iblo;
+        uint64_t cblo_ = sparse_changed ? nvn_sparse_backing_span(rq[k].cnt, 4) : rq[k].cblo;
+        mdx_rng_add(rq[k].lo, iblo_, rq[k].span);
+        mdx_rng_add(rq[k].cnt, cblo_, 4);
+    }
+    mdx_rng_finish();
     typedef struct { uint64_t rec, cnt, out; uint32_t i, words; } mjob;
     typedef struct { uint64_t rec, cnt, out; int64_t stride; uint32_t max_n, words; } mrjob;
     _Static_assert(sizeof(mrjob) <= 48, "mrjob must fit in the 48-byte header before masked records");

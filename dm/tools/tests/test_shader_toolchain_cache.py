@@ -68,6 +68,12 @@ class ShaderCache(unittest.TestCase):
             self.ns['TOOL_FP'] = self.ns['tool_fingerprint']().encode()
         return self.ns['shader_key']('key', 'shader', b'original shader')
 
+    def test_shader_no_opt_changes_only_the_listed_shaders_key(self):
+        before = self.digest(); other = self.ns['shader_key']('other', 'shader', b'original shader')
+        self.ns['NO_OPT'] = {'key'}
+        self.assertNotEqual(self.digest(), before)
+        self.assertEqual(self.ns['shader_key']('other', 'shader', b'original shader'), other)
+
     def test_matching_shader_survives_a_chain_change(self):
         root = Path(self.tmp.name) / 'generations'
         digest = self.digest()

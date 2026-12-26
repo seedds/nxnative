@@ -763,7 +763,8 @@ def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, 
         os.replace(part, dst)
         return dst
     def report_bad(item, why):
-        _say(f'[RED] pso_offline: {arch}: metal-tt cannot compile {item_desc(item)} ({compiler_line(why)}): left out of the archive, the device builds it')
+        hint = '; a pixel shader that compiles without the front end\'s optimizer can be listed under the profile\'s shader_no_opt' if 'Failed to encode' in why else ''
+        _say(f'[RED] pso_offline: {arch}: metal-tt cannot compile {item_desc(item)} ({compiler_line(why)}): left out of the archive, the device builds it{hint}')
     try:
         bad = isolate(
             items, run,

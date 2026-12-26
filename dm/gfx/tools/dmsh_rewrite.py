@@ -80,6 +80,16 @@ BIT0_MASK = re.compile(r'= (_\d+) \? \(-1\) : 0;')
 BIT0_WRITE = re.compile(r'\b(_\d+)\b[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)')   # an assignment, plain or compound, a declaration's too
 BIT0_OTHER = re.compile(r'(?:\+\+|--)[ \t]*(_\d+)\b|\b(_\d+)[ \t]*(?:\+\+|--)|&(_\d+)\b')   # an increment, or the temporary's address
 BIT0_BODY = re.compile(r'^\{\n.*?^\}$', re.M | re.S)   # a function's body: its braces alone in column 0
+NO_OPT = '#pragma clang optimize off   // the profile\'s shader_no_opt (see no_opt)\n'
+def no_opt(msl):
+    """The shader's own code without the front end's optimizer, for the shaders a profile lists under shader_no_opt: Apple's GPU compiler for the M3 and later cannot encode what
+    it makes of a few large pixel shaders after the front end's -O1 (`LLVM ERROR: Failed to encode.`, no pipeline), and the same source compiles at -O0. The pragma goes after
+    the includes, so the standard library (and its precompiled header) is built as before; the GPU back end still optimizes the code. STREET FIGHTER 6's 13bdfe72a271949b,
+    df2c9e8e1f79287d and 9b7d5e02a9edbc16 (the first also compiles at -O2, the other two only at -O0)"""
+    if NO_OPT in msl: return msl
+    m = re.search(r'^using namespace metal;\n', msl, re.M)
+    if not m: raise ValueError('no `using namespace metal;` to put the optimizer pragma after')
+    return msl[:m.end()] + NO_OPT + msl[m.end():]
 def bit0_mask(msl):
     """The 0 / -1 mask of a tested bit 0, written from the bit and not from its compare. The translator makes a predicate of `x & 1` twice over: the compare
     `bool b = (x & 1) != 0`, and where the Switch code keeps the predicate in a register, its integer form `b ? -1 : 0`. Where the shader also branches on b the compare has

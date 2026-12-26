@@ -2431,8 +2431,16 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 - **Symptom:** the host skips a tessellated draw even though the hull and domain shaders compiled. The domain shader's reflection reports `tessellation: domain without main0_patchIn`.
 - **Cause:** SPIRV-Cross leaves out the stage input struct when the domain shader consumes no patch attributes. The replay rewrite required it even for a shader that builds its vertices from tessellation coordinates and uniforms.
-- **Fix:** the rewrite derives tessellation coordinates from the generated patch list. It loads patch and control-point data only when there is a stage input struct.
+- **Fix:** the rewrite derives tessellation coordinates from the generated patch list. It loads patch and control-point data only when there is a stage input struct (control points only when that struct holds them: next entry).
 - **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md), domain shader `2841793b262e235a` in the cascaded shadow effect used by Rally Estonia.
+
+### Domain shaders without control point inputs do not compile
+
+- **Symptom:** a domain shader fails Metal compilation with `use of undeclared identifier '_0'` on `uint gl_PatchVerticesIn = _0.gl_in.size();`, or with `no member named 'gl_in' in 'main0_patchIn'`.
+- **Cause:** SPIRV-Cross gives `main0_patchIn` its `gl_in` array only when the shader reads a control point, and writes no `main0_patchIn` at all when it reads no attribute, but still takes the patch's vertex count (`SR_INVOCATION_INFO`) from `gl_in.size()`, then of a variable that does not exist. `dmsh_tess.domain` kept that line, and filled `patchIn.gl_in` for every shader with a `main0_patchIn`, so one that reads only per-patch attributes failed too, with or without the count. (A shader that reads neither attributes nor the count compiled: previous entry.)
+- **Fix:** without a `gl_in` member `dmsh_tess.domain` loads no control points and reads the count from `dm_tinfo[0].y`, the hull shader's output control points, which the host writes for every patch draw (`nvn_tess.inc`) and which `gl_in.size()` returns in the other shaders. The source of a domain shader that reads control points does not change. A chain change.
+- **Found on:** [Resident Evil Requiem](../../dm/games/0400A58024718000/README.md#shaders), four domain shaders that read the count and no attribute. The case of only per-patch attributes was found by translating a synthetic shader; no game is known to have it.
+- **Check:** `test_dmsh_tess.py` (`test_patch_vertex_count_without_control_point_inputs`, and a Metal compile of the three input shapes).
 
 ### A hull shader's control points written into the stage's circular buffer
 

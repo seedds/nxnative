@@ -1380,6 +1380,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Octopath Traveler 0](../../dm/games/01005270232F2000/README.md).
 - **Check:** on the Mac `DM_KBD=<text> DM_TEST_SWKBD_HOLD_MS=8000` holds the keyboard up: frozen, 8.8 fps and 7,936 wakeups a second in that window; running, 30 fps and 1,788.
 
+### On iOS the software keyboard froze the game while another alert was up
+
+- **Symptom:** the game opens the software keyboard while an alert is on screen ("Save failed", an error dialog): no input box appears, and the game's thread never goes on. The app's console has UIKit's `Attempt to present <UIAlertController> on <DmRootVC> … which is already presenting <UIAlertController>`.
+- **Cause:** `front_text_input` (`front_ios.m`) presented its box on the window's root view controller, which can present one controller at a time. UIKit refuses the second, no button's handler ever runs, and the caller waits on its semaphore with no time limit. The same deadlock can also happen if a prior animated alert is still mid-presentation (`isBeingPresented`) or if UIKit refuses `presentViewController:` for any other reason.
+- **Fix:** general: all four iOS alert presenters (`front_user_select`, `front_text_input`, `front_message`, `front_save_failed`) now share `front_ios_top_vc` and `front_ios_present_alert` (`front_ios.m`). Alerts present over whatever view controller is currently on top, wait for an active `transitionCoordinator` when the top controller is mid-presentation or mid-dismissal so the dialog still opens once settled, and check `ac.presentingViewController` right after `presentViewController:` so any UIKit refusal unblocks the semaphore instead of deadlocking.
+- **Check:** `testSoftwareKeyboardOpensOverAnotherAlert` and `testAlertsWaitForPresentationAndDismissalTransitions` in the [Duo harness](../../dm/ios/tests/duo/README.md) (built against iOS 27.3 Simulator and Device SDKs; PR #4498 ran `testSoftwareKeyboardOpensOverAnotherAlert` in the iOS 27.2 Simulator, while the transition cases are build-checked and awaiting a live Simulator run). No game was run.
+- **Found on:** reading the code (PR #4498).
+
 ### The software keyboard reads the SDK's work buffer
 
 - **Symptom:** `CRASH sig=11` in `swkbd_u16_to_u8` under `swkbd_show` when the player opens the world-name keyboard. On SDK 18 and later: the keyboard opens without the text the game set (`swkbd: title '…' initial '' limit …` while the game had called `SetInitialText`).

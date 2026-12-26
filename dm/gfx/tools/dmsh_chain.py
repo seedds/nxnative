@@ -112,6 +112,9 @@ def load_game():   # the current game profile (DM_GAME), only for what needs one
 
 def profile_rows(g):   # the profile keys that change how a shader is built (nvn_*, shader_*)
     return ''.join(f'{k}\t{chr(9).join(v)}\n' for k, v in g.rows if k.startswith(('nvn_', 'shader_'))).encode()
+PER_SHADER_KEYS = ('shader_no_opt',)   # keys that name shaders: each counts only in the keys of the shaders it names (dmsh_build.py shader_key)
+def shared_rows(g):   # the profile keys that change how every shader is built: profile_rows without PER_SHADER_KEYS
+    return ''.join(f'{k}\t{chr(9).join(v)}\n' for k, v in g.rows if k.startswith(('nvn_', 'shader_')) and k not in PER_SHADER_KEYS).encode()
 
 def manifest_path(g):
     gz = g.table('pso_manifest.tsv.gz')

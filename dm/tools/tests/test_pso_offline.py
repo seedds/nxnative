@@ -853,7 +853,7 @@ class Build(BuildCase):
             po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work)])
         self.assertEqual(list(self.out.glob('*.mtl4a')), [])
 
-    def batched_runner(self, fail_compile=(), fail_merge=False):   # fail_compile: the vertex entries whose base metal-tt fails on
+    def batched_runner(self, fail_compile=(), fail_merge=False, fail_text=''):   # fail_compile: the vertex entries whose base metal-tt fails on, with fail_text in its log
         original = self.fake_run
         observed = []
         def run(cmd, **kw):
@@ -870,6 +870,7 @@ class Build(BuildCase):
                 observed.append(('compile', names))
                 if set(fail_compile) & set(names):
                     Path(cmd[cmd.index('-o') + 1]).write_bytes(b'partial')
+                    if fail_text: kw['stdout'].write(fail_text)
                     return subprocess.CompletedProcess(cmd, 1)
             return original(cmd, **kw)
         return run, observed
@@ -1012,6 +1013,7 @@ class Build(BuildCase):
         self.assertIn('pso_offline: applegpu_g18p: metal-tt failed on 5 pipelines, isolating ...', out.getvalue())
         self.assertRegex(out.getvalue(), r'\[RED\] pso_offline: applegpu_g18p: metal-tt cannot compile the base of v \+ f \(v_bp\.vertex2, f_b\.main0\)')
         self.assertEqual(out.getvalue().count('[RED]'), 1)
+        self.assertNotIn('shader_no_opt', out.getvalue())   # not a failure to encode
         n = len(observed); out = io.StringIO()   # a second run reuses the archive and still names the pair
         (self.out / 'rest_pairs.tsv').unlink()
         with mock.patch.object(po.subprocess, 'run', runner), mock.patch.object(po, 'plan', return_value=(bases, [('v', 'c')], {})), \
@@ -1020,6 +1022,15 @@ class Build(BuildCase):
         self.assertEqual(len(observed), n)
         self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v\tc\nv\tf\n')
 
+
+    def test_a_base_the_gpu_compiler_cannot_encode_names_shader_no_opt(self):   # STREET FIGHTER 6: a pixel shader that compiles without the front end's optimizer
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, _ = self.batched_runner(fail_compile=('vertex2',), fail_text='LLVM ERROR: Failed to encode.\nair-tt: applegpu-nt command failed\n')
+        out = io.StringIO()
+        with mock.patch.object(po.subprocess, 'run', runner), mock.patch.object(po, 'plan', return_value=(bases, [('v', 'c')], {})), \
+                mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
+            po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--os-min', '27.0', '--no-compute'])
+        self.assertRegex(out.getvalue(), r'cannot compile the base of v \+ f \(v_bp\.vertex2, f_b\.main0\) \(LLVM ERROR: Failed to encode\.\).*listed under the profile\'s shader_no_opt')
     def test_cross_batch_known_bad_function_pretests_and_clears_on_pass(self):
         # Batch 1 isolates bad pixel shader fbad_b (while vertex v0_bp also succeeds with fgood_b, so only fbad_b becomes known_bad).
         # Batch 2 pre-tests (v1_bp, fbad_b) alone and compiles the rest in one clean pass with zero full-batch failure or bisection.

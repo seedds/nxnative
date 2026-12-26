@@ -550,6 +550,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** the existing 1..2000 acceptance range is retained; it is not established here as Horizon's full legal range.
 - **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) (13.0.5, 99 DLC licences; PR #441).
 
+### Two threads ask for the add-on content at the same moment
+
+- **Symptom:** owned DLC is missing, or listed twice, in some starts of a game and not in others. The log has `aoc: reporting` twice, the last or both with every index doubled (`4 add-on contents {1,2,1,2}` for two DLC), or once with the right list while one thread was told there is none.
+- **Cause:** `aoc_load` (`hle_misc.c`) marked the list as read (`g_naoc = 0`) before it read `DM_AOC_DIR`. A thread that asked meanwhile got no DLC, or a part of the list. Two threads that both came before the mark each read the folder and added every index to the same array, so the list held each add-on twice for the rest of the run.
+- **Fix:** `pthread_once` reads the folder. A thread that asks during the first query waits for its list. The scan still runs on the big host stack ([Add-on content queries on a small guest stack](#add-on-content-queries-on-a-small-guest-stack)): both takeovers switch to it before `pthread_once` calls the scan.
+- **Check:** `t_pctl` (`make -C dm/host/tests GAME=<id> build/t_pctl`) lets two more threads call `CountAddOnContent` and `ListAddOnContent` before the scan reads its first entry; both must get all 1250 indices.
+- **Found on:** reading the code; no game is known to ask from two threads at once.
+
 ### Cache storage limits and the cache storage list
 
 - **Symptom:** SIGSEGV at address 0 in `sdk+0x34fb44` at start-up, in `nn::fs::GetCacheStorageMax(int*, long*)` (SDK 14), which reads the SDK's service object and dereferences it. Separately, cache storage the game made on an earlier run (or a player copied in) is not found: the list reported none.

@@ -1,11 +1,17 @@
 // pctl free communication offline policy (hle_misc.c, from PR #38): the hooks are looked up by their mangled names in the real swforce registrations, so a missing or misspelled
 // takeover fails; no guest module, IPC session or system applet exists in this test
+#include <dirent.h>
+static struct dirent *aoc_readdir(DIR *d);   // the add-on content scan's readdir: a step of the test comes before its first entry
+#define readdir aoc_readdir
 #include "../hle_misc.c"
+#undef readdir
 void dm_applet_enter(const char *name) { (void)name; }   // hle_oe.c: the shop and error stand-ins hold the game out of focus
 void dm_applet_leave(void) {}
 #include <mach-o/getsect.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int unexpected, checks, fails, g_net_on;
@@ -39,9 +45,35 @@ static void *hook(const char *name) {
     CHECK(count == 1 && fn, name);
     return count == 1 ? fn : NULL;
 }
+// Two more threads that ask for the add-on content while the first query is still reading DM_AOC_DIR: one for the count, one for the list
+typedef struct { pthread_t th; int list, n, out[1250]; _Atomic int asking, done; } aoc_asker;
+static aoc_asker aoc_late[2] = {{.list = 0}, {.list = 1}};
+static int aoc_hold;   // the next readdir starts them
+static int (*aoc_count)(void), (*aoc_list)(int *, int, int);
+static void *aoc_ask(void *p) {
+    aoc_asker *a = p;
+    a->asking = 1;
+    a->n = a->list ? aoc_list(a->out, 0, 1250) : aoc_count();
+    a->done = 1;
+    return NULL;
+}
+// The scan goes on only once each of them has its answer or sleeps in its call, waiting for the scan: the order is the same in every run (under
+// ThreadSanitizer, whose pthread_once spins instead of sleeping, the wait for each ends after 1 s)
+static struct dirent *aoc_readdir(DIR *d) {
+    if (aoc_hold) {
+        aoc_hold = 0;
+        for (int i = 0; i < 2; i++) if (pthread_create(&aoc_late[i].th, NULL, aoc_ask, &aoc_late[i])) abort();
+        for (int i = 0; i < 2; i++) for (int ms = 0; ms < 1000 && !aoc_late[i].done; ms++) {
+            thread_basic_info_data_t b; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+            if (aoc_late[i].asking && !thread_info(pthread_mach_thread_np(aoc_late[i].th), THREAD_BASIC_INFO, (thread_info_t)&b, &n) && b.run_state == TH_STATE_WAITING) break;
+            usleep(1000);
+        }
+    }
+    return readdir(d);
+}
 static void aoc_checks(void) {
-    int (*count)(void) = hook("_ZN2nn3aoc17CountAddOnContentEv");
-    int (*list)(int *, int, int) = hook("_ZN2nn3aoc16ListAddOnContentEPiii");
+    int (*count)(void) = aoc_count = hook("_ZN2nn3aoc17CountAddOnContentEv");
+    int (*list)(int *, int, int) = aoc_list = hook("_ZN2nn3aoc16ListAddOnContentEPiii");
     if (!count || !list) return;
     char dir[] = "/tmp/t_aoc.XXXXXX";
     if (!mkdtemp(dir)) { CHECK(0, "aoc: temp dir"); return; }
@@ -61,17 +93,28 @@ static void aoc_checks(void) {
         if (fd < 0) made = 0; else close(fd);
     }
     CHECK(made, "aoc: 1250 paired directory/image entries and rejected names created");
-    setenv("DM_AOC_DIR", dir, 1); unsetenv("DM_AOC_OWNED"); g_naoc = -1;
+    setenv("DM_AOC_DIR", dir, 1);
+    int page[4] = {0}, st = -1;
+    // The owned list is fixed at a process's first query, so DM_AOC_OWNED=0 is asked in a process of its own
+    pid_t none = fork();
+    if (!none) { setenv("DM_AOC_OWNED", "0", 1); _exit(count() != 0 || list(page, 0, 2) != 0); }
+    CHECK(none > 0 && waitpid(none, &st, 0) == none && st == 0, "aoc: DM_AOC_OWNED=0 reports none");
+    unsetenv("DM_AOC_OWNED"); aoc_hold = 1;
     CHECK(count() == 1250, "aoc: 1250 unique indices across 2500 paired entries");
+    CHECK(!aoc_hold, "aoc: the first query read DM_AOC_DIR");
+    for (int i = 0; i < 2 && !aoc_hold; i++) {
+        aoc_asker *a = &aoc_late[i]; pthread_join(a->th, NULL);
+        int whole = a->n == 1250;
+        for (int k = 0; k < 1250 && a->list; k++) whole &= a->out[k] == (k < 1249 ? k + 1 : 2000);
+        CHECK(whole, a->list ? "aoc: a second thread's ListAddOnContent during the scan gets the whole list" : "aoc: a second thread's CountAddOnContent during the scan gets the whole count");
+        if (!whole) fprintf(stderr, "      it got %d of 1250\n", a->n);
+    }
     int out[1250] = {0}, order = list(out, 0, 1250) == 1250;
     for (int k = 0; k < 1250 && order; k++) order &= out[k] == (k < 1249 ? k + 1 : 2000);
     CHECK(order, "aoc: sorted 1..1249 and 2000, rejected names excluded");
-    int page[4] = {0};
     CHECK(list(page, 1248, 4) == 2 && page[0] == 1249 && page[1] == 2000, "aoc: pagination past end");
     CHECK(list(page, -5, 2) == 2 && page[0] == 1 && page[1] == 2, "aoc: negative offset starts at 0");
-    setenv("DM_AOC_OWNED", "0", 1); g_naoc = -1;
-    CHECK(count() == 0 && list(page, 0, 2) == 0, "aoc: DM_AOC_OWNED=0 reports none");
-    unsetenv("DM_AOC_DIR"); unsetenv("DM_AOC_OWNED"); g_naoc = -1;
+    unsetenv("DM_AOC_DIR");
     for (int k = 0; k < 1250; k++) {
         int idx = k < 1249 ? k + 1 : 2000;
         snprintf(path, sizeof path, "%s/%d.img", dir, idx); unlink(path);

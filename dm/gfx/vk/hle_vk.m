@@ -2631,11 +2631,13 @@ static int rect_covers_tex(VkRect2D area, id<MTLTexture> t, NSUInteger level) {
            (int64_t)area.offset.x + area.extent.width >= (int64_t)w &&
            (int64_t)area.offset.y + area.extent.height >= (int64_t)h;
 }
-static void end_rp(rs_t *s, int final) {   // final: the pass's own store actions; otherwise everything is stored, to be loaded again when the pass resumes
+// final: the pass's own store actions; otherwise everything is stored, to be loaded again when the pass resumes, and resolved: with no draw after the interruption no
+// other encoder is opened, so this one is the pass's last
+static void end_rp(rs_t *s, int final) {
     MTLRenderPassDescriptor *d = s->rpd;
     if (s->re) {
         for (int i = 0; i < 8; i++) if (d.colorAttachments[i].texture) [s->re setColorStoreAction:final ? s->st_col[i] : keep(s->st_col[i]) atIndex:i];
-        if (d.depthAttachment.texture) [s->re setDepthStoreAction:final ? s->st_d : MTLStoreActionStore];
+        if (d.depthAttachment.texture) [s->re setDepthStoreAction:final ? s->st_d : keep(s->st_d)];
         if (d.stencilAttachment.texture) [s->re setStencilStoreAction:final ? s->st_s : MTLStoreActionStore];
         [s->re endEncoding]; s->re = nil;
     }

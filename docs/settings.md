@@ -381,6 +381,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Rotation (iPhone and iPad) | `DM_ROTATION` | `auto` as the device turns, `landscape`, `portrait` |
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |
 | Touch feedback | `DM_TOUCH_HAPTICS` | `1`, `0` |
+| Touch feedback strength | `DM_TOUCH_HAPTICS_STRENGTH` | `0.1` to `1`, default `0.6` |
 | Menu button (iPhone and iPad) | `DM_MENU_BUTTON` | `dim` (default), `fade` hidden until a touch, `off` |
 | Game rumble | `DM_RUMBLE` | `1`, `0` |
 | Rumble strength | `DM_RUMBLE_GAIN` | `0` to `16` |

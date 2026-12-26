@@ -820,6 +820,13 @@ static uint64_t stick_dirs(const int32_t a[4]) {
     if (a[3] < -STICK_THRESH) b |= 1u << 23;
     return b;
 }
+// The front end stores a Joy-Con's press twice, in its pad's merged state (dm_pad_set_player) and in the Joy-Con's own (dm_joy_set), and an npad is read from one of them. The read
+// drops the latches of the other: left there, every press since came out at once when the npad changed over (docked to handheld and back, the Joy-Cons leaving)
+static void pad_latches_drop(int pl) {   // what fill reads for a whole controller of player pl
+    if (!pl) atomic_store(&g_latch, 0);
+    atomic_store(&g_sc_latch[pl], 0);
+    uint32_t src = pad_sources(pl); for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) atomic_store(&g_pad_latch[p], 0);
+}
 // A Joy-Con style npad (JoyDual: both Joy-Cons of pad r.pad; JoyLeft / JoyRight: one): each Joy-Con's own buttons, rail buttons included, and its own stick, in the stick field of its side
 static void fill_joy(NpadState *s, npad_ref r) {
     uint64_t b = 0; int32_t a[4] = {0}; int left = r.kind != KIND_RIGHT, right = r.kind != KIND_LEFT;
@@ -827,6 +834,7 @@ static void fill_joy(NpadState *s, npad_ref r) {
         b |= atomic_load(&g_joy_btn[r.pad][side]) | atomic_exchange(&g_joy_latch[r.pad][side], 0);
         uint64_t v = atomic_load(&g_joy_axes[r.pad][side]); a[2 * side] = ax(v, 0); a[2 * side + 1] = ax(v, 1);
     }
+    pad_latches_drop(r.pad);
     stick_circle(a);
     s->lx = a[0]; s->ly = a[1]; s->rx = a[2]; s->ry = a[3];
     s->buttons = (b & 0x0f00ffffull) | stick_dirs(a);
@@ -896,6 +904,7 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     }
     for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) {
         b |= atomic_load(&g_pad_btn[p]) | atomic_exchange(&g_pad_latch[p], 0);
+        for (int i = 0; i < 2; i++) atomic_store(&g_joy_latch[p][i], 0);   // the same presses, stored for its Joy-Cons (pad_latches_drop)
         uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(v, i));
     }
     // The physical sources so far (DM_REC records them, DM_BTN_SHAKE only from player 1's own controller and the keyboard, as shake_note), then the scripted path

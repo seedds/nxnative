@@ -1,6 +1,6 @@
 // Logical render-enable state and pending query values survive scheduler chunks.
 // Every path uses public NVN recording; the last case gates only GPU completion.
-#include "game_profile.h"
+#include <game_profile.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps

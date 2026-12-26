@@ -113,18 +113,20 @@ int main(void) {
         setenv("DM_CONTROL_NACP", nacp_path, 1);
         memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
         CHECK(!memcmp(out, "999999999999999\0", 16), "GetDisplayVersion NUL-terminates a full 16-byte NACP field");
-        // Missing control.nacp falls back to DM_GAME_DISPLAY_VERSIONS by main build ID, else "1.0.0".
+        // Missing control.nacp falls back to the profile's display_versions by main build ID, else "1.0.0".
         unlink(nacp_path); rmdir(tmp);
         memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
         CHECK(!strcmp(out, "1.0.0"), "GetDisplayVersion falls back to 1.0.0 without control.nacp or matching build");
-        const struct { const char *build, *ver; } k[] = {DM_GAME_DISPLAY_VERSIONS};
-        if (k[0].build) {
-            module_t fake = {0}; strlcpy(fake.name, "main", sizeof fake.name); strlcpy(fake.build_id, k[0].build, sizeof fake.build_id);
-            g_mod = &fake; g_nmod = 1;
-            memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
-            CHECK(!strcmp(out, k[0].ver), "GetDisplayVersion falls back to profile build row without control.nacp");
-            g_mod = NULL; g_nmod = 0;
-        }
+        dm_game_t ov; dm_game_default_fill(&ov);
+        ov.display_versions[0] = (dm_game_pair_t){"deadbeef0123456789abcdef01234567", "2.3.4"};
+        ov.ndisplay_versions = 1;
+        dm_game_set_override(&ov);
+        module_t fake = {0}; strlcpy(fake.name, "main", sizeof fake.name); strlcpy(fake.build_id, ov.display_versions[0].key, sizeof fake.build_id);
+        g_mod = &fake; g_nmod = 1;
+        memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
+        CHECK(!strcmp(out, "2.3.4"), "GetDisplayVersion falls back to profile build row without control.nacp");
+        g_mod = NULL; g_nmod = 0;
+        dm_game_set_override(NULL);
         unsetenv("DM_CONTROL_NACP"); unsetenv("DM_ROMFS");
     }
 

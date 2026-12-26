@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[3]
 GAME = '010015100B514000'
-DRY = f'clang -O2 -c main.c -o gen/{GAME}/obj/host/main.c.o\nclang -O2 -o gen/{GAME}/dmhost gen/{GAME}/obj/host/main.c.o -framework Metal\ndsymutil gen/{GAME}/dmhost\n'   # make -n's host lines
+DRY = 'clang -O2 -c main.c -o gen/obj/host/main.c.o\nclang -O2 -o gen/dmhost gen/obj/host/main.c.o -framework Metal\ndsymutil gen/dmhost\n'   # make -n's host lines
 
 
 def script(name):
@@ -182,10 +182,10 @@ class HostMSL(unittest.TestCase):
         builds = []
 
         def run(cmd, log, env=None, cwd=None):
-            if f'gen/{GAME}/dmhost' in cmd:   # the host itself (make gen/<id>/dmhost), which the script copies to out
+            if 'gen/dmhost' in cmd:   # the universal host itself (make gen/dmhost), which the script copies to out
                 self.assertTrue(self.header.is_file(), 'the host build needs the header the key fingerprints')
                 builds.append(cmd)
-                built = self.root / f'dm/host/gen/{GAME}/dmhost'; built.parent.mkdir(parents=True, exist_ok=True); built.write_bytes(b'host executable')
+                built = self.root / 'dm/host/gen/dmhost'; built.parent.mkdir(parents=True, exist_ok=True); built.write_bytes(b'host executable')
             else:
                 self.assertIn('host_headers', cmd)
                 p = real_run(['make', '-s', f'GAME={GAME}', 'host_msl'], cwd=cwd, env=env, capture_output=True, text=True)
@@ -212,12 +212,12 @@ class HostMSL(unittest.TestCase):
         out = self.root / 'packed/dmhost'; logs = self.root / 'logs'; logs.mkdir()
         chain = self.root / nsp.CHAIN_H; chain.write_text('#define DMSH_CHAIN "aaaaaaaaaaaa"\n')
         decoder = self.root / 'dm/host/hle_oodle.c'; decoder.write_text('void decode(void) {}\n')
-        profile = self.root / f'dm/host/gen/{GAME}/game_profile.h'; profile.parent.mkdir(parents=True); profile.write_text('#define HEAP 1\n')
+        profile_tsv = self.root / f'dm/host/gen/{GAME}/game_profile.tsv'; profile_tsv.parent.mkdir(parents=True); profile_tsv.write_text('[program 0]\nid\t' + GAME + '\n')
         toolchain, builds = ['compiler 1'], []
         def run(cmd, log, env=None, cwd=None):
-            if f'gen/{GAME}/dmhost' in cmd:
+            if 'gen/dmhost' in cmd:
                 builds.append(cmd)
-                built = self.root / f'dm/host/gen/{GAME}/dmhost'; built.parent.mkdir(parents=True, exist_ok=True); built.write_bytes(f'host {len(builds)}'.encode())
+                built = self.root / 'dm/host/gen/dmhost'; built.parent.mkdir(parents=True, exist_ok=True); built.write_bytes(f'host {len(builds)}'.encode())
         def command(cmd, **kw):
             return NS(returncode=0, stdout=DRY if cmd[0] == 'make' else toolchain[0], stderr='')
         with patch.object(nsp, 'apple_silicon', return_value=True), patch.object(nsp, 'run', side_effect=run), patch.object(nsp.subprocess, 'run', side_effect=command):
@@ -225,13 +225,18 @@ class HostMSL(unittest.TestCase):
             build()
             record = out.with_name(out.name + '.decoder.json')
             self.assertTrue(record.is_file(), 'a managed host needs verified decoder provenance')
+            self.assertEqual(out.with_name('game_profile.tsv').read_text(), profile_tsv.read_text())
             first = nsp.decoder_host_key(out)
             self.assertIsNotNone(first)
+            # Editing game_profile.tsv updates the sidecar TSV without recompiling dmhost or changing decoder identity.
+            profile_tsv.write_text('[program 0]\nid\t' + GAME + '\nfps_max\t120\n'); build()
+            self.assertEqual(len(builds), 1, 'profile-only edits must not recompile universal dmhost')
+            self.assertEqual(nsp.decoder_host_key(out), first)
+            self.assertIn('fps_max\t120', out.with_name('game_profile.tsv').read_text())
             chain.write_text('#define DMSH_CHAIN "bbbbbbbbbbbb"\n'); build()
             self.assertEqual(nsp.decoder_host_key(out), first)
             self.assertEqual(len(builds), 2, 'the runtime host still rebuilds for a new chain')
             for change in (lambda: decoder.write_text('void decode(void) { fixed(); }\n'),
-                           lambda: profile.write_text('#define HEAP 2\n'),
                            lambda: toolchain.__setitem__(0, 'compiler 2'),
                            lambda: chain.write_text(chain.read_text() + '#define OTHER_INPUT 1\n')):
                 before = nsp.decoder_host_key(out)
@@ -260,9 +265,9 @@ class HostMSL(unittest.TestCase):
         builds, dry_cmds = [], []
 
         def run(cmd, log, env=None, cwd=None):
-            if f'gen/{GAME}/dmhost' in cmd:
+            if 'gen/dmhost' in cmd:
                 builds.append(cmd)
-                built = self.root / f'dm/host/gen/{GAME}/dmhost'; built.parent.mkdir(parents=True, exist_ok=True)
+                built = self.root / 'dm/host/gen/dmhost'; built.parent.mkdir(parents=True, exist_ok=True)
                 built.write_bytes(f'host {len(builds)}'.encode())
             else:
                 self.assertIn('gen/spirv_cross/libspirv_cross.a', cmd)

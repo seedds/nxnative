@@ -2,7 +2,7 @@
 // On an Apple10+ GPU, tests the real Metal encoder call (both direct and via DmRecEnc / RO_R_DBND with DM_NVN_ENC_THREAD=1) and verifies real hardware pixel rejection/pass,
 // in-pass clear disabling bounds, pass splits, deferred unbind, and DM_NVN_DEPTH_BOUNDS=0.
 // On all GPUs, also verifies dbnd_resolve edge cases, Apple9 no-call fallback, and exact encoder-call caching via g_dbnd_test_enc under MTL_DEBUG_LAYER=1.
-#include "game_profile.h"
+#include <game_profile.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps

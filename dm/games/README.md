@@ -23,7 +23,7 @@ Everything game-specific belongs here. Code reads the profile; it does not hard-
 | Who | Picks the profile with | Reads |
 |---|---|---|
 | Shader tools (`shader_split.py`, `dmsh_chain.py`, `dmsh_build.py`, `dmsh_facts.py`) | `DM_GAME=<id>` | tables, `shader_*` keys |
-| Host (`make -C dm/host`, `dm/gfx/tests`) | `GAME=<id>` | `gen/<id>/game_profile.h`, generated from `game.tsv` by `game.py header` |
+| Host (`make -C dm/host`, `dm/gfx/tests`) | `GAME=<id>` (optional; runtime `DM_GAME_PROFILE` or sidecar `game_profile.tsv`) | `gen/<id>/game_profile.tsv`, generated from `game.tsv` by `game.py profile` |
 | `dm/ios/tools/build_ipa.sh` | `GAME=<id>` | app name, bundle ID, IPA name, modules, RomFS marker, tables |
 | `scripts/build_ipa_from_nsp.py` | the NSPs' title ID | everything above. With no matching profile it writes a survey, then a provisional profile outside the repository and a best-effort IPA (`--survey-only` stops after the survey) |
 

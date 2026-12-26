@@ -113,7 +113,7 @@ def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the h
         objs = [Path(t) / f'{src.stem}.o' for src in units]
         for obj, src in zip(objs, units):
             extra = ['-fobjc-arc'] if src.suffix == '.m' else []
-            run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', *extra, '-I', HERE.parent / 'host', '-c', '-o', obj, src])
+            run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', '-DDM_MAC_LAUNCHER', *extra, '-I', HERE.parent / 'host', '-c', '-o', obj, src])
         run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '5', '-parse-as-library', '-module-cache-path', Path(t) / 'module-cache',
              '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network'])
 
@@ -391,6 +391,8 @@ def selected_inputs(a):
     pairs = Path(a.pso_pairs) if a.pso_pairs and not any(p.name == 'pso_pairs.tsv' for p in tables) else None
     fonts = sorted(p for p in Path(a.font).glob('*.ttf') if not detritus(p.name))
     files = [Path(a.host)] + mods + msls + pso + tables + fonts + ([pairs] if pairs else [])
+    host_profile = Path(a.host).with_name('game_profile.tsv')
+    if host_profile.is_file(): files.append(host_profile)
     files += [Path(p) for p in (a.env_file, a.settings, a.icon, a.control_nacp) if p]
     for p in files:
         if not p.is_file(): raise SystemExit(f'no input file at {p}')
@@ -605,6 +607,8 @@ def pack(a):
         step(f'launcher and host ({"clones" if clone["romfs"] else "copies"} of the game files)')
         build_launcher(mac / EXE, minos, clang, swiftc, sdk)
         shutil.copy(a.host, mac / 'dmhost')   # data and mode, not the build's extended attributes (copy2 would carry them into the app)
+        host_profile = Path(a.host).with_name('game_profile.tsv')
+        if host_profile.is_file(): shutil.copyfile(host_profile, res / 'game_profile.tsv')
         copy(mods, dm, clone['mods'])
         if tables: copy(tables, dm, False)
         if runtime:

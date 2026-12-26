@@ -12,9 +12,8 @@ ap.add_argument('--skip-third-party', action='store_true',
 args = ap.parse_args()
 repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 host, ios = f'{repo}/dm/host', f'{repo}/dm/ios'
-game = os.environ.get('GAME') or os.environ.get('DM_GAME')
-if not game: sys.exit('set GAME (or DM_GAME) to a base game title ID')
-env = dict(os.environ, GAME=game)
+game = os.environ.get('GAME') or os.environ.get('DM_GAME') or ''
+env = dict(os.environ, GAME=game) if game else dict(os.environ)
 subprocess.run(['make', '-s', '-C', host, 'host_headers', 'MSL_SDK=iphoneos'], check=True, env=env)
 cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'CCACHE='], capture_output=True, text=True, check=True, env=env).stdout
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]

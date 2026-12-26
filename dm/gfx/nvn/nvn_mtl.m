@@ -55,7 +55,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "msl_image.h"
 #include "../../host/programs_tsv.h"
 #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
-#include "game_profile.h"   // game profile constants (profile id, the profile's switches)
+#include <game_profile.h>   // runtime game profile (profile id, the profile's switches)
 // Texture slot table per stage: 0-127 the combined handles (nvnCommandBufferBindTexture), 128-255 the separate texture binds (NVN_SEPTEX_SLOT0, nvn_obj.h)
 #define NTEX 256
 // The NVN driver's constant segments c0 and c2 (byte offsets, slot counts) and the binding kinds of the shader reflection have one definition, which the shader build reads too (dmsh_build.py through dmsh_abi.py)
@@ -13705,10 +13705,10 @@ static void msl_sib_tables_load(MslSibLib *s) {
     pthread_mutex_lock(&s->tables_lock);
     if (!atomic_load_explicit(&s->tables_loaded, memory_order_relaxed)) {
         NSString *want_game = nil;
-#ifdef DM_GAME_MULTI
-        for (size_t i = 0; i < sizeof dm_games / sizeof *dm_games; i++)
-            if (dm_games[i].program == s->program) { want_game = @(dm_games[i].id); break; }
-#endif
+        if (dm_game_program_count() > 1) {
+            const dm_game_t *pg = dm_game_by_program(s->program);
+            if (pg) want_game = @(pg->id);
+        }
         shmap_load_tables(s->shmap_path, s->msl_dir, want_game, 1, &s->c1_full_valid, &s->c1_full, &s->cb_ext);
         atomic_store_explicit(&s->tables_loaded, 1, memory_order_release);
     }

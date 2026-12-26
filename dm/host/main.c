@@ -86,45 +86,35 @@ static uint64_t proc_start_mono_ns(void) {
     return age > 0 ? mono - (uint64_t)age : mono;
 }
 
-#ifdef DM_GAME_MULTI
-// A host over the programs of a multi-program application (game.py header_multi): the profile of the program DM_PROGRAM names, program 0 without it. One run is one program (hle_oe.c)
-const dm_game_t *dm_game_cur(void) {
-    static const dm_game_t *g;
-    if (!g) {
-        const char *e = getenv("DM_PROGRAM"); int p = e ? atoi(e) : 0; g = &dm_games[0];
-        for (size_t i = 0; i < sizeof dm_games / sizeof *dm_games; i++) if (dm_games[i].program == p) g = &dm_games[i];
-    }
-    return g;
-}
-#endif
 // The modules to load when the command line names none: those of the profile's build row for main's build (its build ID from the rewriter's main.fixups.tsv), else all the profile's
 // modules. A game's versions may differ in modules: Mario Kart World's base game has main subsdk0 (a Mono runtime) sdk, its update 1.8.0 main subsdk0 (the movie player) subsdk1 sdk
 static int profile_modules(const char *dir, const char **names) {
-    const char *all[] = DM_GAME_MODULES;
-    const struct { const char *build, *mods; } rows[] = {DM_GAME_BUILD_MODULES};
+    const dm_game_t *gp = dm_game_cur();
     char path[1024], line[256], bid[33] = "";
     snprintf(path, sizeof path, "%s/main.fixups.tsv", dir);
     FILE *f = fopen(path, "r");
     while (f && fgets(line, sizeof line, f)) if (sscanf(line, "# BUILD_ID %32s", bid) == 1) break;
     if (f) fclose(f);
-    for (size_t r = 0; *bid && r < sizeof rows / sizeof *rows; r++) {
-        if (!rows[r].build || strcmp(rows[r].build, bid)) continue;
+    for (int r = 0; *bid && r < gp->nbuild_modules; r++) {
+        if (!gp->build_modules[r].key || strcmp(gp->build_modules[r].key, bid)) continue;
         int n = 0;
-        for (int k = 0; k < DM_GAME_NMOD; k++) {   // in the profile's load order; build_modules (game.py) made the row from it
-            const char *s = strstr(rows[r].mods, all[k]); size_t l = strlen(all[k]);
-            while (s && !((s == rows[r].mods || s[-1] == ' ') && (!s[l] || s[l] == ' '))) s = strstr(s + 1, all[k]);
-            if (s) names[n++] = all[k];
+        const char *mods = gp->build_modules[r].val;
+        for (int k = 0; k < gp->nmod; k++) {   // in the profile's load order; build_modules (game.py) made the row from it
+            const char *s = strstr(mods, gp->modules[k]); size_t l = strlen(gp->modules[k]);
+            while (s && !((s == mods || s[-1] == ' ') && (!s[l] || s[l] == ' '))) s = strstr(s + 1, gp->modules[k]);
+            if (s) names[n++] = gp->modules[k];
         }
-        if (n < DM_GAME_NMOD) LOG("modules of main's build %.16s: %s (the profile lists %d)", bid, rows[r].mods, DM_GAME_NMOD);
+        if (n < gp->nmod) LOG("modules of main's build %.16s: %s (the profile lists %d)", bid, mods, gp->nmod);
         return n;
     }
-    for (int k = 0; k < DM_GAME_NMOD; k++) names[k] = all[k];
-    return DM_GAME_NMOD;
+    for (int k = 0; k < gp->nmod; k++) names[k] = gp->modules[k];
+    return gp->nmod;
 }
 
 // Host loading (independent of UIKit / Metal): read the NSO, relocate, forced take-over, probes / tick gate / keys, start prefetch. By default it runs synchronously in main;
 // the iOS front end can call dm_host_preload_start(same arguments) at the very start of the App's main() so that it runs first on a background thread, in parallel with the UIKit startup chain (⓪ + ① ≈ max(UIKit chain, host loading)).
 static void host_preload(int argc, char **argv) {
+    dm_game_init(argc >= 2 ? argv[1] : NULL);
     dm_net_set_lan_hooks(dm_lan_hooks());
     g_t0_ns = proc_start_mono_ns();
     flags_init();
@@ -185,6 +175,7 @@ void dm_host_preload_start(int argc, char **argv) {
 }
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check-tables")) { int dm_check_tables(void); return dm_check_tables(); }   // build-time check of the linked __DATA,swforce table (loader.c)
+    dm_game_init(argc >= 2 ? argv[1] : NULL);
     { int mtl_pso_prebuild_tool(void); int r = mtl_pso_prebuild_tool(); if (r) return r == 2; }   // DM_PSO_PREBUILD=tool: what a first start would build, made with no game (nvn_mtl.m)
     if (getenv("DM_PRELOAD")) dm_host_preload_start(argc, argv);   // Exercise the early-start path on Mac (on iOS it is called from the App's main())
     if (atomic_load(&g_pre.started)) {

@@ -9,7 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "game_profile.h"   // game profile constants (the RomFS marker path)
+#include <game_profile.h>   // runtime game profile (the RomFS marker path)
 #include "front.h"
 #include "romfs_image.h"
 #include "romfs_identity.h"
@@ -314,6 +314,7 @@ static NSString *program_env(void) {
             fprintf(stderr, "[RED] boot: cannot consume restart parameter (errno %d)\n", errno);
         }
     }
+    dm_game_init(NULL);   // load <App>/dm/game_profile.tsv and select DM_PROGRAM before romfs_locate() reads DM_GAME_ROMFS_MARKER
     NSString *romfs = romfs_locate(prog);
     if (!romfs) return nil;
     fprintf(stderr, "boot: game files %s\n", romfs.fileSystemRepresentation);

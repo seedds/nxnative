@@ -1,6 +1,6 @@
 // NVN null device unit tests: look up addresses from nvnBootstrapLoader the way the game does and go all the way to present; all expected values are hand-calculated, without calling the implementation under test.
 // For build and run see dm/gfx/tests/Makefile (make -C dm/gfx/tests).
-#include "game_profile.h"   // the profile's macros first: as t_link_ticks.m, the tests decide whether the game was checked at 120
+#include <game_profile.h>   // the profile's macros first: as t_link_ticks.m, the tests decide whether the game was checked at 120
 #undef DM_GAME_FPS_MAX
 static int test_fps_max = 120;
 #define DM_GAME_FPS_MAX test_fps_max

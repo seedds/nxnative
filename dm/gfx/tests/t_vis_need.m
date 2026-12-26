@@ -1,7 +1,7 @@
 // Occlusion queries count only the draws a report can see (nvn_mtl.m vis_need_scan): after a samples-passed reset or report
 // whose next samples-passed op in the submission is a reset, the draws up to it are encoded with counting off. Every sequence reads the same
 // values. Recorded with the public NVN entry points.
-#include "game_profile.h"
+#include <game_profile.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps

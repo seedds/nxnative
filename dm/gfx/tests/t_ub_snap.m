@@ -5,7 +5,7 @@
 // - cross-submission WaitEvent (nq_pending_events) suppresses submit-time copies so CPU writes before nvnEventSignal are seen;
 // - ubq table growth (>4,096 UBOs), slab pooling/trimming, ubwp/ubwp_wide watermark eviction, unchunked big_pool spans,
 //   end-of-pool 256-byte zero-padding, ub_padded, and ubo_read all behave cleanly.
-#include "game_profile.h"
+#include <game_profile.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps

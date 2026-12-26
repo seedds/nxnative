@@ -372,11 +372,10 @@ static void prog_exec(void *p) {
     LOG("[RED] oe: cannot start %s (errno %d)", P->exe, errno);
 }
 #endif
-static const char *prog_name(int index) {   // the profile's name of a program of this app (game.py header_multi), NULL when it has no such program
-#ifdef DM_GAME_MULTI
-    for (size_t i = 0; i < sizeof dm_games / sizeof *dm_games; i++) if (dm_games[i].program == index) return dm_games[i].name;
-#endif
-    (void)index; return NULL;
+static const char *prog_name(int index) {   // the profile's name of a program of this app (game.py profile), NULL when it has no such program
+    if (dm_game_program_count() <= 1) return NULL;
+    const dm_game_t *g = dm_game_by_program(index);
+    return g ? g->name : NULL;
 }
 __attribute__((weak)) void front_program_handoff(int index, const char *name) { (void)index; (void)name; }   // front.h; the iOS front end has it
 enum oe_start_kind { OE_EXECUTE, OE_RELAUNCH, OE_RESTART };

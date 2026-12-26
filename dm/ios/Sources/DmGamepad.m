@@ -24,7 +24,7 @@
 #include "dm_input.h"
 #include "stick_deadzone.h"
 #include "front.h"
-#include "game_profile.h"
+#include <game_profile.h>
 #include "haptics_apple.h"
 #include "motion_apple.h"
 #include "motion_fusion.h"

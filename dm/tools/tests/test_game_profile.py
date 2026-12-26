@@ -297,5 +297,36 @@ class GamesDirParsing(unittest.TestCase):
                     self.assertEqual(Path(r.stdout.strip()).resolve(), (odd / ID).resolve())
 
 
+class RuntimeProfileTsv(unittest.TestCase):
+    def test_single_and_multi_program_profile_tsv(self):
+        with tempfile.TemporaryDirectory() as d:
+            p0, p1 = '0100000000000010', '0100000000000011'
+            (Path(d) / p0).mkdir(); (Path(d) / p1).mkdir()
+            (Path(d) / p0 / 'game.tsv').write_text(
+                TSV + f'programs\t1={p1}\nshared_font\tttf\n'
+                f'build\tv0\t1.0.0\tmain={"a" * 32}\n')
+            (Path(d) / p1 / 'game.tsv').write_text(
+                TSV.replace(ID, p1).replace('Test Game', 'Program One') + 'device_api\t53.313\n')
+            out = Path(d) / 'game_profile.tsv'
+            r = subprocess.run([sys.executable, str(GAME), 'profile', p0, str(out)],
+                               env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = out.read_text()
+            self.assertIn('[program 0]\n', text)
+            self.assertIn(f'id\t{p0}\n', text)
+            self.assertIn('shared_font_ttf\t1\n', text)
+            self.assertIn(f'display_version\t{"a" * 32}\t1.0.0\n', text)
+            self.assertIn('[program 1]\n', text)
+            self.assertIn(f'id\t{p1}\n', text)
+            self.assertIn('nvn_api_major\t53\n', text)
+            self.assertIn('nvn_api_minor\t313\n', text)
+            # Re-running keeps the file mtime untouched when unchanged.
+            mtime = out.stat().st_mtime_ns
+            r2 = subprocess.run([sys.executable, str(GAME), 'profile', p0, str(out)],
+                                env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(out.stat().st_mtime_ns, mtime)
+
+
 if __name__ == '__main__':
     unittest.main()

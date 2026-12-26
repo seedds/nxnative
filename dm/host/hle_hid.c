@@ -2177,7 +2177,8 @@ static uint32_t vib_valid(uint32_t h, int *motor) {
 static uint32_t vib_targets(uint32_t h, int *motor) {
     return vib_valid(h, motor) & dm_haptics_available();
 }
-static void vib_send(const uint32_t *handles, const dm_vibration *values, int n) {
+enum vib_source { VIB_INIT, VIB_SINGLE, VIB_BATCH };
+static void vib_send(const uint32_t *handles, const dm_vibration *values, int n, enum vib_source source) {
     if (!handles || !values || n <= 0) return;
     dm_vibration_update updates[DM_PLAYERS * 2];
     uint32_t used = 0; int unrouted = 0;
@@ -2196,12 +2197,28 @@ static void vib_send(const uint32_t *handles, const dm_vibration *values, int n)
     pthread_mutex_unlock(&g_style_lock);
     if (getenv("DM_RUMBLE_LOG")) {   // Count input values before deduplicating motors, including partially routed batches.
         static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
-        static uint64_t sends, dropped, t0; static float peak; struct timespec ts;
+        static uint64_t t0;
+        static struct vib_interval { uint64_t sends, dropped, zero, calls[3]; float peak; uint32_t handle; } s;
+        struct timespec ts;
         pthread_mutex_lock(&log_lock);   // SDK sends can arrive from several game threads.
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t now = ts.tv_sec; sends += n; dropped += unrouted;
-        for (int i = 0; i < n; i++) peak = fmaxf(peak, fmaxf(values[i].amplitude_low, values[i].amplitude_high));
-        if (now != t0) { LOG("rumble: %llu values sent, %llu with no output, peak amplitude %.2f, handle %#x", sends, dropped, peak, handles[0]); sends = dropped = 0; peak = 0; t0 = now; }
+        uint64_t now = ts.tv_sec;
+        if (!s.sends) s.handle = handles[0];
+        s.sends += n; s.dropped += unrouted; s.calls[source]++;
+        for (int i = 0; i < n; i++) {
+            // Count both signs of zero exactly, even when the guest flushes subnormals to zero.
+            uint32_t lo, hi;
+            memcpy(&lo, &values[i].amplitude_low, sizeof lo);
+            memcpy(&hi, &values[i].amplitude_high, sizeof hi);
+            if (!((lo | hi) & 0x7fffffff)) s.zero++;
+            float peak = fmaxf(values[i].amplitude_low, values[i].amplitude_high);
+            if (peak > s.peak) { s.peak = peak; s.handle = handles[i]; }
+        }
+        if (now != t0) {
+            LOG("rumble: %llu values sent, %llu with no output, peak amplitude %g, handle %#x, %llu zero, calls init=%llu single=%llu batch=%llu",
+                s.sends, s.dropped, s.peak, s.handle, s.zero, s.calls[VIB_INIT], s.calls[VIB_SINGLE], s.calls[VIB_BATCH]);
+            s = (struct vib_interval){0}; t0 = now;
+        }
         pthread_mutex_unlock(&log_lock);
     }
 }
@@ -2232,12 +2249,12 @@ HLE_FORCE("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiR
     return count;
 }
 HLE_FORCE("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", "vibration: initialize one channel", void, h_hid_InitVib, const uint32_t *h) {
-    const dm_vibration idle = {0, 160, 0, 320}; vib_send(h, &idle, 1);
+    const dm_vibration idle = {0, 160, 0, 320}; vib_send(h, &idle, 1, VIB_INIT);
 }
-HLE_FORCE("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", "vibration: update one channel", void, h_hid_SendVib, const uint32_t *h, const dm_vibration *v) { vib_send(h, v, 1); }
+HLE_FORCE("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", "vibration: update one channel", void, h_hid_SendVib, const uint32_t *h, const dm_vibration *v) { vib_send(h, v, 1, VIB_SINGLE); }
 // Values queued by the vibration graph (VibrationNode::Update) reach it from the sdk's internal FlushEnqueuedVibrationValues through the PLT, into the hid service proxy (sm abort). Metroid Dread
 // sets handles on its VibrationTargets even when the host reports 0 devices, so values get queued; return success and the flush clears its count as usual
-HLE_FORCE("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", "vibration batch: update all channels atomically", Result, h_hid_SendVibs, const uint32_t *h, const dm_vibration *v, int n) { vib_send(h, v, n); return RES_OK; }
+HLE_FORCE("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", "vibration batch: update all channels atomically", Result, h_hid_SendVibs, const uint32_t *h, const dm_vibration *v, int n) { vib_send(h, v, n, VIB_BATCH); return RES_OK; }
 // Mouse / keyboard: not connected
 HLE_FORCE("_ZN2nn3hid15InitializeMouseEv", "mouse; not provided by the host", void, h_hid_InitMouse, void) {}
 HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", "mouse states: 0 entries", int, h_hid_MouseStates, void *out, int n) { (void)out; (void)n; return 0; }

@@ -593,12 +593,27 @@ static void t_rumble_log(void) {
         vibration_sender(NULL);
         rumble_second++;
         h_hid_SendVib(&(uint32_t){3}, &(dm_vibration){0, 160, 0, 320});
+        // A one-value batch is still a batch. Its high band peaks below the old log's two decimal places.
+        h_hid_SendVibs(&(uint32_t){0x10003}, &(dm_vibration){0, 160, 0.001f, 320}, 1);
+        rumble_second++;
+        h_hid_InitVib(&(uint32_t){3});
+        rumble_second++;
+        h_hid_SendVib(&(uint32_t){3}, &(dm_vibration){-0.0f, 160, 0, 320});
+        // Three writes to one motor, including a subnormal and a final stop. Only the stop is passed to dm_haptics_send.
+        rumble_second++;
+        h_hid_SendVibs((uint32_t[]){3, 3, 3}, (dm_vibration[]){{0.002f, 160, 0, 320}, {0x1p-149f, 160, 0, 320}, {0, 160, 0, 320}}, 3);
         fflush(stderr); dup2(saved, STDERR_FILENO);
-        rewind(capture); char log[1024]; size_t n = fread(log, 1, sizeof log - 1, capture); log[n] = 0;
-        CHECK(strstr(log, "2 values sent, 1 with no output, peak amplitude 0.80") != NULL,
-              "a mixed batch counts unroutable values individually");
-        CHECK(strstr(log, "1999 values sent, 999 with no output, peak amplitude 0.80") != NULL,
-              "diagnostic totals reset once per second and retain the interval peak");
+        rewind(capture); char log[2048]; size_t n = fread(log, 1, sizeof log - 1, capture); log[n] = 0;
+        CHECK(strstr(log, "2 values sent, 1 with no output, peak amplitude 0.8, handle 0, 0 zero, calls init=0 single=0 batch=1") != NULL,
+              "a mixed batch counts unroutable values and reports the handle of the raw peak");
+        CHECK(strstr(log, "1999 values sent, 999 with no output, peak amplitude 0.8, handle 0, 1 zero, calls init=0 single=1 batch=999") != NULL,
+              "diagnostic totals reset once per second and retain the interval peak across calls");
+        CHECK(strstr(log, "2 values sent, 0 with no output, peak amplitude 0.001, handle 0x10003, 1 zero, calls init=1 single=0 batch=1") != NULL,
+              "a tiny high-band peak survives the idle initialization that ends the interval");
+        CHECK(strstr(log, "1 values sent, 0 with no output, peak amplitude 0, handle 0x3, 1 zero, calls init=0 single=1 batch=0") != NULL,
+              "an idle interval counts signed zero and forgets the previous peak and call counts");
+        CHECK(strstr(log, "3 values sent, 0 with no output, peak amplitude 0.002, handle 0x3, 1 zero, calls init=0 single=0 batch=1") != NULL &&
+              dm_haptics_actual(0, 0).amplitude_low == 0, "raw counts include overwritten values and distinguish a subnormal from a stop");
     }
     close(saved); fclose(capture);
     // Game threads may send and query independently while the rumble setting changes; TSan checks all diagnostic state.

@@ -2667,6 +2667,10 @@ int main(void) {
     EXPECT("unimplemented function counted 256 times", 256, nvn_slot[ui].cnt - before);
     EXPECT("unimplemented function stays reported past 256 calls", 1, g_unimpl_seen[ui]);
     nvn_slot[ui].fn = saved_fn;
+    // A command that has nothing to do on the host is still implemented
+    ui = 0; while (strcmp(nvn_names[ui], "nvnCommandBufferResolveDepthBuffer")) ui++;
+    EXPECT("nvnCommandBufferResolveDepthBuffer is found", 1, P(nvnCommandBufferResolveDepthBuffer) != NULL);
+    EXPECT("nvnCommandBufferResolveDepthBuffer is not the red stub", 1, nvn_slot[ui].fn != (void *)nvn_unimpl_entry);
 
     // 8. A texture buffer as 2D rows for wrapped 1D fetches (x & 0x3FFF, x >> 14; nvn_mtl.m tbuf_as_2d): full rows back to back, one short row rounded to the alignment
     {

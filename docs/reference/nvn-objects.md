@@ -1555,7 +1555,8 @@ Games read this count as a position in their own command memory and size their h
   - `nvnCommandBufferDiscardColor`: a discarded target is undefined, so keeping its content is correct.
   - `nvnWindowGetCrop`: read back every few frames; before any `SetCrop` it is the whole first window texture.
   - `nvnSamplerBuilderGetLodClamp`.
-- **Found on:** [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md) (SDK 10.4.1: the first two), [Bayonetta 3](../../dm/games/01004A4010FEA000/README.md) (SDK 13.3.2: the two getters).
+  - `nvnCommandBufferResolveDepthBuffer`: takes only the command buffer. By its name and OpenGL's `glResolveDepthValuesNV` it evaluates compressed depth for each sample; no NVN documentation was at hand. The host's depth textures always hold a value for each sample, so there is nothing to do.
+- **Found on:** [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md) (SDK 10.4.1: the first two), [Bayonetta 3](../../dm/games/01004A4010FEA000/README.md) (SDK 13.3.2: the two getters), Ys X: Nordics (`0100BAC01E57E000`, [#4469](https://github.com/seedds/nxnative/issues/4469): the last).
 
 ### `nvnDeviceRegisterFastClearDepth` is a hint
 

@@ -729,6 +729,22 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536), on the Mac with the keyboard and `DM_KEYS`: after the fix the applet is not opened once in 220 s, and Play leads to its one-controller screen ("press the button") and into a doubles Tennis match at its serve prompt. Pokémon: Let's Go, Eevee! (`0100187003A36000`, v131072, provisional profile) reports Handheld | JoyLeft | JoyRight | Palma (`0x5a`, `main+0x1400bc`). The PR author checked docked keyboard input on the Mac with the single-Joy-Con fallback.
 - **Check:** `t_hid` (`t_unsupported_style`, `t_single_joy_fallback`, `t_style_read_snapshot`).
 
+### Old Joy-Con presses came out when the console mode changed
+
+- **Symptom:** with Joy-Cons read one by one, the first read after a switch from docked to handheld or back, or after the Joy-Cons left, reports buttons nobody is holding: every button pressed since the last change, at once.
+- **Cause:** the front end stores a Joy-Con's state twice, in its pad's merged state (`dm_pad_set_player`) and in the Joy-Con's own (`dm_joy_set`), and each keeps a latch of the presses not read yet. An npad is read from one of the two (`fill`, `fill_joy`), so the other's latch only filled. The keyboard's and the scripted presses, which a pad shown as Joy-Cons does not read, piled up the same way.
+- **Fix:** general (`hle_hid.c`): a read also drops the latches of the state it does not use (`pad_latches_drop` in `fill_joy`, and the Joy-Cons' latches in `fill`).
+- **Check:** `t_hid` (`t_joycon_presses_once`): each press read once, docked, handheld and docked again, then with the Joy-Cons gone; a press between two reads still arrives. No controller was used.
+- **Found on:** reading the code.
+
+### Joy-Cons kept playing behind an offline web page
+
+- **Symptom:** while one of the game's offline web pages is up (`hle_web.c`), Joy-Cons read one by one still play the game behind it, and a press made for the page can reach the game after it closes. Every other controller is held.
+- **Cause:** `dm_input_hold` was checked in `fill`, after its return for Joy-Con npads: `fill_joy` never looked at it. The hold also cleared every latch of unread presses but the Joy-Cons'.
+- **Fix:** general (`hle_hid.c`): `fill_joy` reports no buttons and centred sticks under the hold, still connected, as `fill` does, and `dm_input_hold` clears the Joy-Cons' latches with the others.
+- **Check:** `t_hid` (`t_joycon_hold`): a pair, both halves of a split pair, and a press made while the game does not read. No controller was used.
+- **Found on:** reading the code.
+
 ### A controller applet that does not take Handheld
 
 - **Symptom:** in handheld mode, the game opens the controller applet again every few seconds. The log repeats `hid controller applet: 1 to 1 players wanted, 1 connected`, with focus 2 and 1 around it, after `hid supported controller styles 0x1a`.

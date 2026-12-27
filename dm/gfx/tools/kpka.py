@@ -95,7 +95,7 @@ def jobs(files, parts=64):
     jobs += [(p_, r_, tuple(es)) for (p_, r_), es in cur.items()]
     return jobs, paks
 
-SDF_LAYOUTS = ((0x10, 0x108, 0, 8), (0x10, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x60))   # (first entry, entry length, the stage record's lengths at, its control section at), sdf_shaders
+SDF_LAYOUTS = ((0x10, 0x108, 0, 8), (0x10, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x60), (0x10, 0x108, 8, 0x58))   # (first entry, entry length, the stage record's lengths at, its control section at), sdf_shaders
 def _stage_matches(st, ctl, code):
     if nvn2_ctl(ctl):
         got = nvn2_stage(ctl, code)
@@ -126,13 +126,16 @@ def sdf_layout(d, n, label):
     if len(lay) > 1:
         narrowed = [x for x in lay if fits(x, check_stage=True)]
         if len(narrowed) == 1: return narrowed[0]
+        if n == 1 and narrowed and len({(b, l, a) for b, _, l, a in narrowed}) == 1:
+            return max(narrowed, key=lambda x: x[1])
     if len(lay) != 1: red(f'{label}: the SDF entries fit {len(lay)} of the {len(SDF_LAYOUTS)} known layouts')
     return lay[0]
 
 def sdf_shaders(d, label):
-    """RE Engine shader definition ('SDF\\0'): u16 version 1, u16 entry count, then one of four layouts (sdf_layout picks the one the file's offsets fit). Each entry has six u64 offsets at +0x10
+    """RE Engine shader definition ('SDF\\0'): u16 version 1, u16 entry count, then one of five layouts (sdf_layout picks the one the file's offsets fit). Each entry has six u64 offsets at +0x10
     (vertex, hull, domain, geometry, pixel, compute; 0 = no stage), each to a stage record of {u32 control length, u32 code length} followed by the control section and the code area. Compute code has no header.
     · Monster Hunter Rise (2,685 SDF files in its PAKs, SDK 11) and Ghost Trick: a u64, then 0x108-byte entries from +0x10; the record is the two lengths, then the control section.
+    · Street Fighter 6 (Switch 2, NVN2): a u64, then 0x108-byte entries from +0x10 with PRAGMATA's 0x58-byte stage record headers (lengths at +8).
     · Kunitsu-Gami: Path of the Goddess (1,022 non-empty of 1,067 files, Switch 2, NVN2): a u64, then PRAGMATA's 0x110-byte entries from +0x10 with 0x58-byte stage record headers.
     · PRAGMATA (759 files, Switch 2, NVN2): two u64s, then 0x110-byte entries from +0x18 (entry +0: the offset of its name); the record is a 0x58-byte header, the lengths at +8 after a u64 hash,
       then the control section.

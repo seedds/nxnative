@@ -354,6 +354,71 @@ class ImagePoolMarks(unittest.TestCase):
         self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_i2dr_cb0_40000000,', out)
         self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_ib_cb0_40000000,', out)
 
+    def test_fullscreen_tri_detects_vertex_id_and_rejects_unsafe_cases(self):
+        # RE Engine baseVertex-subtracting fullscreen triangle: (-1,1), (3,1), (-1,-3) -> CW in NDC, z in [0,1] for both modes.
+        re_vs = (
+            'vertex main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.x = 0.0;\n'
+            '    out.gl_Position.y = 0.0;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    float _36 = as_type<float>(int(gl_VertexIndex));\n'
+            '    int _39 = ~as_type<int>((*spvDescriptorSet0.vp_c0)._m0[100].x);\n'
+            '    int _41 = as_type<int>(_36) + _39;\n'
+            '    int _43 = _41 + 1;\n'
+            '    int _45 = _43 << 1;\n'
+            '    int _47 = _43 & 2;\n'
+            '    int _49 = _45 & 2;\n'
+            '    float _51 = float(uint(_47));\n'
+            '    float _53 = float(uint(_49));\n'
+            '    float _55 = _51 * (-2.0);\n'
+            '    float _57 = _53 * 2.0;\n'
+            '    float _59 = _55 + 1.0;\n'
+            '    float _61 = _57 + (-1.0);\n'
+            '    out.gl_Position.x = _61;\n'
+            '    out.gl_Position.y = _59;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(re_vs), 1 | 4 | 8)
+        self.assertEqual(dmsh_reflect.raster_facts('vs', re_vs).get('fs_tri'), 1 | 4 | 8)
+
+        # CCW fullscreen triangle with z = -0.5: valid in GL main0 (maps to 0.25), out of [0,1] in main0_z.
+        ccw_vs = (
+            'vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    int _1 = int(gl_VertexIndex) << 1;\n'
+            '    int _2 = _1 & 2;\n'
+            '    int _3 = int(gl_VertexIndex) & 2;\n'
+            '    float _4 = float(_2) * 2.0;\n'
+            '    float _5 = float(_3) * 2.0;\n'
+            '    out.gl_Position.x = _4 - 1.0;\n'
+            '    out.gl_Position.y = _5 - 1.0;\n'
+            '    out.gl_Position.z = -0.5;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(ccw_vs), 1 | 2 | 4)
+
+        # Uniform-scaled position must be rejected.
+        uniform_vs = re_vs.replace('out.gl_Position.x = _61;', 'out.gl_Position.x = _61 * (*spvDescriptorSet0.vp_c4)._m0[0].x;')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(uniform_vs), 0)
+
+        # Clip distances or branched position writes must be rejected.
+        self.assertEqual(dmsh_reflect.fullscreen_tri(re_vs.replace('out.gl_Position.z = 0.0;', 'out.gl_Position.z = 0.0; // clip_distance')), 0)
+        branch_pos_vs = re_vs.replace('out.gl_Position.x = _61;', 'if (gl_VertexIndex == 0u) { out.gl_Position.x = _61; }')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(branch_pos_vs), 0)
+
+        # Small non-covering triangle must be rejected.
+        small_vs = ccw_vs.replace('float _4 = float(_2) * 2.0;', 'float _4 = float(_2) * 0.5;')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(small_vs), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

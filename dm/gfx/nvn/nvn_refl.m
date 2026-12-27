@@ -256,6 +256,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             o->early_z = [ra[@"early_z"] intValue] != 0;
             o->writes_depth = [ra[@"writes_depth"] intValue] != 0;
             o->pos_far = [ra[@"far"] intValue] != 0;
+            o->fs_tri = (uint8_t)[ra[@"fs_tri"] unsignedIntValue];
             for (NSNumber *c in ra[@"colors"]) if (c.intValue >= 0 && c.intValue < 8) o->color_mask |= (uint8_t)(1u << c.intValue);
             o->color_known = [ra[@"colors"] isKindOfClass:[NSArray class]];
             if ([ra[@"float_colors"] isKindOfClass:[NSNumber class]]) { o->fcols = (uint8_t)[ra[@"float_colors"] unsignedIntValue]; o->fcols_known = 1;

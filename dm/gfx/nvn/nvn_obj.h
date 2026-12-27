@@ -434,6 +434,7 @@ typedef int (*nvn_buffer_range_test)(uint64_t addr, uint64_t size);
 int nvn_sparse_backing_hits(const void *pool, uint64_t addr, uint64_t size, nvn_buffer_range_test hits);
 int nvn_sparse_backing_address_hits(uint64_t addr, uint64_t size, nvn_buffer_range_test hits);
 uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size);
+int nvn_sparse_ranges_overlap(uint64_t a, uint64_t na, uint64_t b, uint64_t nb);
 int nvn_sparse_read_alias(uint64_t lo, uint64_t hi);
 int nvn_sparse_copy_tbuf(const void *pool, uint64_t a, uint64_t n, uint8_t *dst, uint64_t *mapped_end_out);
 int nvn_vpool_unmapped(uint64_t a);

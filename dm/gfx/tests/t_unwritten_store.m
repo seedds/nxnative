@@ -115,5 +115,51 @@ int main(int argc,char **argv) { @autoreleasepool {
         printf("mode %d: saved %llu bytes, expected %llu\n",mode,(unsigned long long)on.saved,(unsigned long long)want);
         if(bench) printf("BENCH trial %d on_gpu_ms %.6f on_wall_ms %.6f saved_mb %.3f\n",case_id,on.gpu_ms,on.wall_ms,on.saved/1e6);
     }
+    if (!bench) {
+        // Verify load elision (g_bw_load): unused attachments and opaque fullscreen-triangle first draws skip DRAM tile loads while preserving pixels.
+        uint64_t l0 = g_bw_load;
+        result r_nc = run(NO_COLOR_OUTPUT);
+        CHECK(g_bw_load - l0 == 256, "unused color and stencil attachments skip DRAM tile loads (only read depth loads)");
+        CHECK(r_nc.color[0] == 0 && r_nc.color[3] == 255 && r_nc.stencil[0] == 0x2d, "unused DontCare load+store preserves DRAM color and stencil");
+
+        prog_t fs_prog = {.serial = 99506};
+        NvProg *fp = [NvProg new]; fp->sh[0] = [NvShader new]; fp->sh[1] = pr->sh[1];
+        fp->sh[0]->fn = pr->sh[0]->fn; fp->sh[0]->stage = 0;
+        fp->sh[0]->rf.fs_tri = 1 | 2 | 4 | 8;   // v(n): (-1,-1),(3,-1),(-1,3) -> CCW in NDC, z=0.5 in [0,1]
+        serial_put(fs_prog.serial, fp);
+
+        // Opaque fullscreen-triangle first draw (no depth test, full viewport/scissor) elides color load.
+        for (int variant = 0; variant < 4; variant++) {
+            static uint64_t f2 = 1000; mtl_set_frame(++f2);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
+            S.ds = (ds_st){0};
+            if (variant == 1) S.color.blend_en = 1;            // blended -> must load
+            if (variant == 2) { R.has_sc = 1; R.sc = (p_scissor){0, 0, 4, 8}; } // partial scissor -> must load
+            if (variant == 3) { S.poly.cull = NVN_FACE_FRONT; S.poly.front = NVN_FRONT_FACE_CCW; } // culled -> must load
+            struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr end; } code = {0};
+            code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+            code.rt = (p_set_rt){.n = 1}; code.rt.color[0] = &color;
+            code.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+            code.pr = (p_bind_program){&fs_prog, 3};
+            code.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+            code.draw = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+            code.end = (op_hdr){OP_END, sizeof(op_hdr)};
+            uint64_t lb = g_bw_load;
+            mtl_exec((const uint8_t *)&code);
+            rp_end();
+            uint64_t loaded = g_bw_load - lb;
+            id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            [blit() copyFromTexture:tex_mtl(&color) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "fullscreen-tri load elision submission completes");
+            const uint8_t *px = rb.contents;
+            if (variant == 0) {
+                CHECK(loaded == 0, "opaque fullscreen-triangle first draw elides color attachment load");
+                int all_red = 1; for (int i = 0; i < 64; i++) all_red &= (px[4*i]==255 && px[4*i+1]==0 && px[4*i+2]==0 && px[4*i+3]==255);
+                CHECK(all_red, "opaque fullscreen-triangle first draw writes all 64 pixels");
+            } else {
+                CHECK(loaded == 256, "blended, scissored, or culled fullscreen-triangle draw keeps color load");
+            }
+        }
+    }
     printf("UNWRITTEN_STORE %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

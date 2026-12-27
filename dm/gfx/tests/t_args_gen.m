@@ -787,5 +787,34 @@ int main(void) { @autoreleasepool {
         g_c1_full_valid = saved_c1_valid;
         g_c1_full = saved_c1_full;
     }
+    // NVN2 argument-block reuse/patching: NVN_RB_SAMPI slot patchable, OP_PUSH_CONST spares non-push shaders, cross-pass reuse respects drv_read[0].
+    {
+        NvShader *s_sampi = [NvShader new]; s_sampi->rf.nb = 2;
+        s_sampi->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .aid = 0};
+        s_sampi->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SAMPI, .reg = 0, .aid = 1, .ptex = 1};
+        CHECK(args_slot_patchable(s_sampi) == 1 && s_sampi->ab_sp_samp_n == 1, "NVN_RB_SAMPI is accepted by args_slot_patchable");
+
+        NvShader *s_nopush = [NvShader new]; s_nopush->rf.nb = 1;
+        s_nopush->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        NvShader *s_push = [NvShader new]; s_push->rf.nb = 1;
+        s_push->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0, .aid = 0};
+        CHECK(args_uses_push(s_nopush) == 0 && args_uses_push(s_push) == 1, "args_uses_push distinguishes push-constant shaders");
+
+        uint64_t og0 = g_args_other_gen[0], og1 = g_args_other_gen[1], pg0 = g_push_gen[0];
+        uint8_t pc_buf[sizeof(p_push_const) + 16] = {0};
+        p_push_const *pc = (p_push_const *)pc_buf;
+        pc->compute = 0; pc->offset = 0; pc->size = 16; pc_buf[sizeof(p_push_const)] = 1;
+        state_op(OP_PUSH_CONST, pc);
+        CHECK(g_push_gen[0] != pg0 && g_args_other_gen[0] == og0 && g_args_other_gen[1] == og1,
+              "OP_PUSH_CONST bumps g_push_gen without dirtying g_args_other_gen");
+
+        // Cross-pass graphics reuse: allowed when !drv_read[0] and same arena/ubs epoch; refused when drv_read[0] is set.
+        id<MTLBuffer> dummy = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        NvShader *s_xpass = [NvShader new]; s_xpass->ab_buf = dummy; s_xpass->ab_epoch = g_arena_epoch; s_xpass->ab_ubs_gen = g_ubs_gen; s_xpass->ab_pass = g_pass.serial + 99;
+        s_xpass->ab_gmem_aid = 0xff;
+        CHECK(ab_block_live(s_xpass, 1) == 1, "graphics argument block stays live across render passes when !drv_read[0]");
+        s_xpass->rf.drv_read[0] = 1;
+        CHECK(ab_block_live(s_xpass, 1) == 0, "graphics argument block with drv_read[0] does not reuse across passes");
+    }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

@@ -450,7 +450,7 @@ int main(void) { @autoreleasepool {
             if (!nvn_sparse_alias(vaddrs[i], vaddrs[i] + 64) || nvn_host_readable(vaddrs[i], 64)) found_ok = 0;
         }
         CHECK(sorted_ok && found_ok, "g_vp remains sorted and accurate after removing half the virtual pools");
-        // tex_storage_overlap: virtual texture vs unrelated physical render target must not false-alias; virtual vs sparse-backed physical or virtual vs virtual must still alias.
+        // tex_storage_overlap: checks exact physical-backing overlap for virtual pools (disjoint or unmapped ranges do not alias; shared physical pages do).
         tex_t tv0 = {0}, tv1 = {0}, tp_unrelated = {0}, tp_backed = {0};
         tv0.serial = 90001; tv0.mem = vps[0].mem; tv0.L.size = 0x10000;
         tv1.serial = 90002; tv1.mem = vps[2].mem; tv1.L.size = 0x10000;
@@ -458,9 +458,22 @@ int main(void) { @autoreleasepool {
         tp_backed.serial = 90004; tp_backed.mem = pmem + 0x1F0000; tp_backed.L.size = alias_size;
         CHECK(!tex_storage_overlap(&tv0, &tp_unrelated) && !tex_storage_overlap(&tp_unrelated, &tv0),
               "sparse texture does not alias an unrelated non-backing physical render target");
+        CHECK(!tex_storage_overlap(&tv0, &tp_backed) && !tex_storage_overlap(&tp_backed, &tv0),
+              "unmapped sparse texture does not alias a physical target mapped only into another pool");
+        CHECK(!tex_storage_overlap(&tv0, &tv1), "two unmapped sparse textures do not alias");
+        map(&vps[0], &phys, 0, 0x1F0000, alias_size);
+        map(&vps[2], &phys, 0, 0x1E0000, alias_size);
         CHECK(tex_storage_overlap(&tv0, &tp_backed) && tex_storage_overlap(&tp_backed, &tv0),
-              "sparse texture still aliases a physical target whose range backed a sparse mapping");
-        CHECK(tex_storage_overlap(&tv0, &tv1), "two sparse textures conservatively alias");
+              "mapped sparse texture aliases the physical target backing its pages");
+        CHECK(!tex_storage_overlap(&tv0, &tv1),
+              "two sparse textures mapped to disjoint physical ranges do not alias");
+        map(&vps[2], &phys, 0, 0x1F0000, alias_size);
+        CHECK(tex_storage_overlap(&tv0, &tv1),
+              "two sparse textures sharing physical backing pages alias");
+        map(&vps[0], NULL, 0, 0, alias_size);
+        map(&vps[2], NULL, 0, 0, alias_size);
+        CHECK(!tex_storage_overlap(&tv0, &tv1) && !tex_storage_overlap(&tv0, &tp_backed),
+              "unmapping sparse ranges invalidates the overlap cache");
         for (int i = 0; i < NVP; i += 2) h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vps[i]);
     }
     run(1, &virt, &phys, pmem, &cpool, cmem, 0x100000, 0x000000, 0x040000);

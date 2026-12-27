@@ -15,6 +15,7 @@ OWN = re.compile(r'(metal_macosx|metal_iphoneos): lock (.*) / actual (?!missing$
 METAL_VER = re.compile(r'\bApple metal version (\d+(?:\.\d+)+)(?:\s+\(metalfe-(\d+(?:\.\d+)+)\))?')
 ALLOW = 'DM_ALLOW_OTHER_METAL'
 MIN_XCODE_VERSION = '27.0'   # the oldest Xcode whose SDK and Metal toolchain build the host and shader chain
+MIN_SDK_VERSION = '27.0'   # the oldest macOS / iOS SDK whose headers compile the host (may lag a minor Xcode release, e.g. Xcode 26.3 ships SDK 26.2)
 MIN_METAL_VERSION = '32023.920'   # minimum accepted Apple metal / metalfe version for player builds
 MIN_METAL_TUPLE = tuple(int(p) for p in MIN_METAL_VERSION.split('.'))
 XCODE_VERSION = '27.2'   # the recommended (tested) Xcode whose Metal compiler dmsh_chain.lock records; README.md names it too

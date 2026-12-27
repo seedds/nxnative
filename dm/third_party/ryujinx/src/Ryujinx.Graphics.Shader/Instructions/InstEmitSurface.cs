@@ -653,9 +653,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             TextureFormat? forcedFormat = null,
             RegisterType handleType = RegisterType.Gpr)
         {
-            if (context.TranslatorContext.RayTracingProgram != null && !forcedFormat.HasValue)
+            // A bindless store (its handle from game memory: Indiana Jones and the Great Circle's ray-gen reads it from a
+            // uniform buffer) takes the ordinary path: BindlessElimination indexes the image pool with it.
+            if (context.TranslatorContext.RayTracingProgram != null && !forcedFormat.HasValue && !isBindless)
             {
-                if (!useComponents || isBindless || byteAddress || componentMask is not (SuRgba.R or SuRgba.Rg or SuRgba.Rgba))
+                if (!useComponents || byteAddress || componentMask is not (SuRgba.R or SuRgba.Rg or SuRgba.Rgba))
                     throw new InvalidOperationException("RT surface stores support only bound, formatted R/RG/RGBA operations.");
                 RayTracingSurfaces.EmitFormattedStore(context, imm, cbufSlot, format =>
                     EmitSust(context, cacheOp, dimensions, size, imm, componentMask, srcA, srcB, srcC,

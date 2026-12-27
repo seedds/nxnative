@@ -149,7 +149,11 @@ static class Program
             Check(Translator.CreateRayTracingContext(new Accessor(narrow), options, Manifest(narrow.Length)).Translate().Info.Images.Count == 3,
                 "Formatted R/RG vectors retain the same runtime component-class contract.");
         }
-        foreach (UInt128 unsupported in new[] { Store(0x1a4, mask: 2), Store(0x1a4, opcode: 0xb9d), Store(0x1a4, opcode: 0x99c), Store(0x1a4, opcode: 0xb97) })
+        // A bindless store (0x99c: its handle in a register, read from game memory) takes the ordinary image pool path, not the formatted class split
+        byte[] bindless = Code(Store(0x1a4, opcode: 0x99c), Move(21, -7), Ret());
+        ShaderProgram pooled = Translator.CreateRayTracingContext(new Accessor(bindless), options, Manifest(bindless.Length)).Translate();
+        Check(pooled.Info.Images.Count(x => x.HandleIndex == 0x1a4) == 0, "RT bindless stores get no per-class formatted bindings.");
+        foreach (UInt128 unsupported in new[] { Store(0x1a4, mask: 2), Store(0x1a4, opcode: 0xb9d), Store(0x1a4, opcode: 0xb97) })
         {
             byte[] bad = Code(unsupported, Move(21, -7), Ret());
             Reject(() => Translator.CreateRayTracingContext(new Accessor(bad), options, Manifest(bad.Length)).Translate(),

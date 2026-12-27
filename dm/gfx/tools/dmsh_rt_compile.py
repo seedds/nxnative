@@ -112,7 +112,7 @@ def bindings(msl: str, resources: dict, descriptor_offset: int, *, key: str = KE
             ty, argument = binding['msl_type'], binding['arg_id']
             binding.clear()
             binding.update(msl_name=name, msl_type=ty, arg_id=argument, kind=_MANUAL[name])
-        elif name.startswith('cp_i'):
+        elif name.startswith('cp_i') and binding['kind'] != abi.KIND_IMG_POOL:   # pooled images keep the ordinary pool binding
             binding.update(kind=abi.KIND_IMG, reg=_image_slot(name, descriptor_offset, key))
             binding.pop('off', None)
             binding.pop('tbx', None)

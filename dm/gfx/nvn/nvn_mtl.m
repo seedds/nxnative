@@ -26896,11 +26896,16 @@ static own_dead_stats tu_pass_ex(uint32_t idle_ds, uint32_t max_evict, uint32_t 
             os_unfair_lock_unlock(&g_tu_lk);
         }
         os_unfair_lock_unlock(&g_rmu);
-        if (!g_tu.n) return st;
+        if (!g_tu.n && !own_alias_buf_any()) return st;
         uint64_t *sers = NULL; uint32_t nser = 0;
         os_unfair_lock_lock(&g_smu);
-        st = own_alias_dead_locked(now, idle_ds, alias_idle, tu_use_of, max_evict, &sers, &nser);
+        uint32_t buf_idle_f = max_evict == UINT32_MAX ? alias_idle : ALIAS_BUF_IDLE;
+        uint32_t buf_idle_s = max_evict == UINT32_MAX ? ALIAS_IDLE_SUBS : ALIAS_BUF_IDLE_SUBS;
+        uint32_t buf_max = max_evict == UINT32_MAX ? UINT32_MAX : ALIAS_BUF_TRIM;
+        own_alias_trim_buf_locked(buf_idle_f, buf_idle_s, buf_max);
+        if (g_tu.n) st = own_alias_dead_locked(now, idle_ds, alias_idle, tu_use_of, max_evict, &sers, &nser);
         os_unfair_lock_unlock(&g_smu);
+        if (!g_tu.n) return st;
         if (nser) {
             os_unfair_lock_lock(&g_rmu);
             for (uint32_t i = 0; i < nser; i++) {
@@ -27061,7 +27066,11 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
                 (void)tu_pass_pressure(bp >= 3 || os_mp >= 2);
             else tu_pass();
         }
-        else { g_tu_last = g_tu_now; os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu); }
+        else {
+            g_tu_last = g_tu_now;
+            os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+            if (own_alias_buf_any()) { os_unfair_lock_lock(&g_smu); own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu); }
+        }
     }
 }
 static id<MTLBuffer> dummy_buf(void) { static id<MTLBuffer> b; if (!b) { b = [g_dev newBufferWithLength:64 << 10 options:MTLResourceStorageModeShared]; res_add(b); } return b; }

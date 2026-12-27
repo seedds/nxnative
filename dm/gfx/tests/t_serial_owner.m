@@ -830,6 +830,91 @@ int main(void) { @autoreleasepool {
         step("alias takeover > 16 and range takeover");
     }
 
+    {   // Idle unheld NVN_TEXTURE_TARGET_BUFFER pruning (own_alias_trim_buf_locked) and dense-cell batch removal (alias_del_batch / alias_cell_shrink)
+        enum { P = 0xc000 };
+        alias_key (^bkey)(int64_t, uint32_t) = ^(int64_t off, uint32_t w) {
+            alias_key k; memset(&k, 0, sizeof k); k.pool = P; k.off = off;
+            k.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_RGBA8, .width = w, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+            return k;
+        };
+        // Held/pinned/treg/recent/non-buffer entries are all spared by own_alias_trim_buf_locked, while idle unheld buffer textures are pruned up to max without touching g_ser_gen
+        tex_t slive = texture(98901); tex_live(&slive);
+        alias_key klive = bkey(0, 16), kghost = bkey(64, 16), kpin = bkey(128, 16), ktreg = bkey(192, 16), krec = bkey(256, 16);
+        alias_key k2d = akey(P, 4096, NVN_FORMAT_RGBA8);
+        id olive = [NSObject new], oghost = [NSObject new], opin = [NSObject new], otreg = [NSObject new], orec = [NSObject new], o2d = [NSObject new];
+        own_alias_publish(slive.serial, &klive, olive);
+        own_alias_publish(98902, &kghost, oghost);
+        own_alias_publish(98903, &kpin, opin); mtl_tex_pin(98903); serial_del(98903);
+        own_alias_publish_retired(&ktreg, otreg); own_treg_hold((__bridge const void *)otreg, 1);
+        own_alias_publish_retired(&krec, orec);
+        os_unfair_lock_lock(&g_smu); own_alias_put_locked(&k2d, o2d, g_sub); os_unfair_lock_unlock(&g_smu);
+        // 12 idle unheld buffer textures (crossing single-cell and multi-cell boundaries to exercise alias_del_batch > 4 and multi-cell compaction)
+        enum { NIDLE = 12 };
+        alias_key kidle[NIDLE];
+        for (int i = 0; i < NIDLE; i++) {
+            kidle[i] = bkey(0x10000 + (int64_t)i * 0x4000, i == 0 ? 20000u : 64u);   // i==0 spans 2 cells (80 KB)
+            own_alias_publish_retired(&kidle[i], [NSObject new]);
+        }
+        CHECK(own_alias_buf_any(), "own_alias_buf_any reports buffer textures in g_alias");
+        g_frame += ALIAS_BUF_IDLE - 1;
+        os_unfair_lock_lock(&g_smu); uint32_t t0 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
+        CHECK(t0 == 0, "own_alias_trim_buf_locked spares buffer textures one frame short of ALIAS_BUF_IDLE");
+        g_frame++;
+        // Touch krec right before trimming so only krec is recent
+        CHECK(own_alias_take_retired(&krec) == orec, "own_alias_take_retired refreshes recent buffer texture");
+        int gen_before = g_changed_n;
+        os_unfair_lock_lock(&g_smu); uint32_t t1 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, 6); os_unfair_lock_unlock(&g_smu);
+        CHECK(t1 == 6 && g_changed_n == gen_before, "own_alias_trim_buf_locked respects max budget and emits no serial notes");
+        step("buf trim budget");
+        os_unfair_lock_lock(&g_smu); uint32_t t2 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
+        CHECK(t2 == NIDLE - 6 && g_changed_n == gen_before, "second pass drains remaining idle unheld buffer textures");
+        int idle_left = 0;
+        for (int i = 0; i < NIDLE; i++) if (has(&kidle[i])) idle_left++;
+        CHECK(idle_left == 0, "all idle unheld buffer textures (including multi-cell) were evicted");
+        CHECK(has(&klive) && has(&kghost) && has(&kpin) && has(&ktreg) && has(&krec) && has(&k2d),
+              "live, ghost, pinned, treg-held, recent, and non-buffer entries all stay");
+        step("buf trim spares held/recent/2d");
+        // With frame standing still, ALIAS_BUF_IDLE_SUBS submissions make krec idle too
+        g_sub += ALIAS_BUF_IDLE_SUBS - 1;
+        os_unfair_lock_lock(&g_smu); uint32_t t3 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
+        CHECK(t3 == 0 && has(&krec), "recent buffer texture spared one submission short of ALIAS_BUF_IDLE_SUBS");
+        g_sub++;
+        os_unfair_lock_lock(&g_smu); uint32_t t4 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
+        CHECK(t4 == 1 && !has(&krec), "idle unheld buffer texture evicted after ALIAS_BUF_IDLE_SUBS submissions with frame standing still");
+        step("buf trim by submissions");
+        // Dense cell batch takeover: 200 buffer textures packed in one 64 KB cell (10 treg-held survivors, 190 idle victims), evicted in one takeover
+        enum { NDENSE = 200, NSURV = 10 };
+        id surv_objs[NSURV];
+        for (int i = 0; i < NDENSE; i++) {
+            alias_key kd = bkey(0x100000 + (int64_t)i * 64, 16);
+            id o = [NSObject new];
+            own_alias_publish_retired(&kd, o);
+            if (i < NSURV) { surv_objs[i] = o; own_treg_hold((__bridge const void *)o, 1); }
+        }
+        g_frame += ALIAS_IDLE;
+        alias_key cover = bkey(0x100000, 16384);   // covers the full 64 KB cell
+        int gen_take = g_changed_n;
+        id ocover = [NSObject new];
+        CHECK(own_alias_publish_retired(&cover, ocover) == ocover, "dense cell takeover publishes covering buffer texture");
+        CHECK(g_changed_n == gen_take + 1 && g_changed_last == 0, "buffer-only takeover emits own_note(0) without epoch reset");
+        int surv_ok = 0, vic_left = 0;
+        for (int i = 0; i < NDENSE; i++) {
+            alias_key kd = bkey(0x100000 + (int64_t)i * 64, 16);
+            if (i < NSURV) surv_ok += has(&kd);
+            else vic_left += has(&kd);
+        }
+        CHECK(surv_ok == NSURV && vic_left == 0, "dense cell batch takeover evicts all 190 idle victims while preserving all 10 treg-held survivors");
+        step("dense cell batch takeover");
+        // Clean up test pool P
+        for (int i = 0; i < NSURV; i++) own_treg_hold((__bridge const void *)surv_objs[i], -1);
+        own_treg_hold((__bridge const void *)otreg, -1);
+        mtl_tex_unpin(98903);
+        os_unfair_lock_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); os_unfair_lock_unlock(&g_smu);
+        tex_end(&slive);
+        CHECK(!own_alias_buf_any(), "pool finalize clears own_alias_buf_any when no buffer textures remain");
+        step("buf trim cleanup");
+    }
+
     printf("serial owner: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

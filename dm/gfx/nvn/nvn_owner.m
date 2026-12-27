@@ -291,29 +291,43 @@ static void ghost_name(uint64_t k, const void *o, int add) { for (id x = (__brid
 // their storage (alias_take_over). Under g_smu
 static nvn_hmap g_alias = {.klen = sizeof(alias_key)};
 static _Atomic uint32_t g_alias_n;
+static uint32_t g_alias_buf_n;
+static _Atomic uint32_t g_alias_buf_atomic;
+int own_alias_buf_any(void) { return atomic_load_explicit(&g_alias_buf_atomic, memory_order_relaxed) != 0; }
 // The shared textures by where their storage lies, for alias_take_over and the image families' owner lookup (own_alias_at_locked): {pool, 64 KB cell of the pool} → the entries whose
 // bytes reach into that cell, each with its end. It walked g_alias's whole capacity for every texture made instead: Mario Golf: Super Rush's All-Star Summit registers 134,400 textures
 // and makes about 90,000 of them as the course loads, each walk 131,072 slots with a layout and a lookup per entry of the pool, and the load had not finished after 12 minutes on one
-// core. An entry lies in every cell its bytes reach, so one of 8 MB is in 128 of them. Kept by alias_put and alias_del, the only writers of g_alias's keys (an upgrade replaces a value in place)
+// core. An entry lies in every cell its bytes reach, so one of 8 MB is in 128 of them. Kept by alias_put and alias_del/alias_del_batch, the only writers of g_alias's keys (an upgrade replaces a value in place)
 typedef struct { alias_key k; int64_t end; } alias_ent;
 typedef struct { uint32_t n, cap; alias_ent e[]; } alias_cell;
 static nvn_hmap g_alias_cells = {.klen = 16};
+static void alias_cell_shrink(const uint64_t ck[2], alias_cell *v) {
+    if (!v->n) { nvn_hm_del(&g_alias_cells, ck); free(v); return; }
+    if (v->cap >= 64 && v->n <= v->cap / 4) {
+        uint32_t cap = v->cap / 2;
+        if (cap < 16) cap = 16;
+        while (cap / 2 >= 16 && v->n <= cap / 4) cap /= 2;
+        alias_cell *nv = realloc(v, sizeof *nv + cap * sizeof nv->e[0]);
+        if (nv) { nv->cap = cap; nvn_hm_put(&g_alias_cells, ck, nv); }
+    }
+}
 static void alias_index(const alias_key *k, int add) {
     nvn_texlayout L; nvn_tex_layout(&k->d, &L);
     int64_t end = k->off + (int64_t)L.size, c1 = (end > k->off ? end - 1 : k->off) >> ALIAS_CELL;
     for (int64_t c = k->off >> ALIAS_CELL; c <= c1; c++) {
         uint64_t ck[2] = {k->pool, (uint64_t)c}; alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
-        uint32_t i = 0; if (v) for (; i < v->n; i++) if (!memcmp(&v->e[i].k, k, sizeof *k)) break;
-        if (add) {
-            if (v && i < v->n) continue;
+        if (add) {   // alias_put removes any previous entry for k first, so k cannot already exist in this cell
             if (!v || v->n == v->cap) {
                 uint32_t cap = v ? v->cap * 2 : 4; alias_cell *nv = realloc(v, sizeof *nv + cap * sizeof nv->e[0]); if (!nv) ODIE("no memory for the texture sharing cells (%zu bytes)", sizeof *nv + cap * sizeof nv->e[0]);
                 if (!v) nv->n = 0; nv->cap = cap; v = nv; nvn_hm_put(&g_alias_cells, ck, v);
             }
             v->e[v->n].k = *k; v->e[v->n++].end = end;
-        } else if (v && i < v->n) {
-            v->e[i] = v->e[--v->n];
-            if (!v->n) { nvn_hm_del(&g_alias_cells, ck); free(v); }
+        } else if (v) {
+            uint32_t i = 0; for (; i < v->n; i++) if (!memcmp(&v->e[i].k, k, sizeof *k)) break;
+            if (i < v->n) {
+                v->e[i] = v->e[--v->n];
+                alias_cell_shrink(ck, v);
+            }
         }
     }
 }
@@ -352,13 +366,16 @@ int own_keeps_locked(id o) { const own_res_t *r = own_res_get((__bridge const vo
 static void alias_seen(const alias_key *k, uint64_t frame, uint64_t sub) {
     nvn_hm_put(&g_alias_seen, k, alias_seen_pack(frame, sub));
 }
-static int alias_recent_window_locked(const alias_key *k, uint64_t frame, uint64_t sub, uint32_t idle_frames) {
-    if (!idle_frames) return 0;
+static int alias_recent_window_subs_locked(const alias_key *k, uint64_t frame, uint64_t sub, uint32_t idle_frames, uint32_t idle_subs) {
+    if (!idle_frames || !idle_subs) return 0;
     uintptr_t packed = (uintptr_t)nvn_hm_get(&g_alias_seen, k);
     if (!packed) return 0;
     uint32_t df = ((uint32_t)frame - alias_seen_frame(packed)) & 0x7fffffffu;
     uint32_t ds = (uint32_t)sub - alias_seen_sub(packed);
-    return df < idle_frames && ds < ALIAS_IDLE_SUBS;
+    return df < idle_frames && ds < idle_subs;
+}
+static int alias_recent_window_locked(const alias_key *k, uint64_t frame, uint64_t sub, uint32_t idle_frames) {
+    return alias_recent_window_subs_locked(k, frame, sub, idle_frames, ALIAS_IDLE_SUBS);
 }
 static int alias_recent_locked(const alias_key *k, uint64_t frame, uint64_t sub) {
     return alias_recent_window_locked(k, frame, sub, ALIAS_IDLE);
@@ -374,10 +391,8 @@ static void ghost_recent_one(const void *v, void *c) {
     if (!u || !u->touched) return;
     if (x->frame - u->frame < ALIAS_IDLE && x->sub - u->sub < ALIAS_IDLE_SUBS) x->hit = 1;
 }
-static int ghost_recent_locked(const void *val, uint64_t frame, uint64_t sub) {
-    if (!g_ghost_names_n || !val) return 0;
-    const own_res_t *r = own_res_get(val);
-    if (!r || !r->ghost_serials) return 0;
+static int ghost_recent_locked(const own_res_t *r, uint64_t frame, uint64_t sub) {
+    if (!g_ghost_names_n || !r || !r->ghost_serials) return 0;
     ghost_rec_ctx c = {frame, sub, 0};
     CFSetApplyFunction(r->ghost_serials, ghost_recent_one, &c);
     return c.hit;
@@ -387,6 +402,10 @@ static int ghost_recent_locked(const void *val, uint64_t frame, uint64_t sub) {
 static int alias_del(const alias_key *k) {
     void *old = nvn_hm_del(&g_alias, k);
     if (!old) return 0;
+    if (k->d.target == NVN_TEXTURE_TARGET_BUFFER && g_alias_buf_n) {
+        g_alias_buf_n--;
+        atomic_store_explicit(&g_alias_buf_atomic, g_alias_buf_n, memory_order_relaxed);
+    }
     atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed);
     alias_index(k, 0); alias_pool_del(k); nvn_hm_del(&g_alias_seen, k);
     id o = CFBridgingRelease(old);
@@ -394,12 +413,72 @@ static int alias_del(const alias_key *k) {
     own_drop_locked(o);
     return 1;
 }
+// Batch removal from g_alias: for >4 entries, delete from g_alias first and compact each affected 64 KB cell in one pass
+// instead of O(n * cell_size) per-key linear scans in alias_index. Caller holds g_smu.
+static uint32_t alias_del_batch(const alias_key *ks, uint32_t n) {
+    if (!n) return 0;
+    if (n <= 4) {
+        uint32_t removed = 0;
+        for (uint32_t j = 0; j < n; j++) removed += (uint32_t)alias_del(&ks[j]);
+        return removed;
+    }
+    void *stack_olds[64], **olds = n <= 64 ? stack_olds : malloc((size_t)n * sizeof *olds);
+    if (!olds) ODIE("the batch-removed shared textures");
+    uint32_t nold = 0;
+    nvn_hmap dirty = {.klen = 16};
+    for (uint32_t j = 0; j < n; j++) {
+        void *old = nvn_hm_del(&g_alias, &ks[j]);
+        if (!old) continue;
+        olds[nold++] = old;
+        if (ks[j].d.target == NVN_TEXTURE_TARGET_BUFFER && g_alias_buf_n) g_alias_buf_n--;
+        alias_pool_del(&ks[j]);
+        nvn_hm_del(&g_alias_seen, &ks[j]);
+        nvn_texlayout L; nvn_tex_layout(&ks[j].d, &L);
+        int64_t end = ks[j].off + (int64_t)L.size, c1 = (end > ks[j].off ? end - 1 : ks[j].off) >> ALIAS_CELL;
+        for (int64_t c = ks[j].off >> ALIAS_CELL; c <= c1; c++) {
+            uint64_t ck[2] = {ks[j].pool, (uint64_t)c};
+            nvn_hm_put(&dirty, ck, (void *)1);
+        }
+    }
+    if (nold) {
+        atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed);
+        atomic_store_explicit(&g_alias_buf_atomic, g_alias_buf_n, memory_order_relaxed);
+        for (uint32_t i = 0; i < dirty.cap; i++) {
+            if (!dirty.vals[i]) continue;
+            const uint64_t *ck = (const uint64_t *)(const void *)(dirty.keys + (size_t)i * dirty.klen);
+            alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
+            if (!v) continue;
+            uint32_t w = 0;
+            for (uint32_t e = 0; e < v->n; e++) {
+                if (nvn_hm_get(&g_alias, &v->e[e].k)) {
+                    if (w != e) v->e[w] = v->e[e];
+                    w++;
+                }
+            }
+            v->n = w;
+            alias_cell_shrink(ck, v);
+        }
+    }
+    free(dirty.keys); free(dirty.vals);
+    for (uint32_t j = 0; j < nold; j++) {
+        id o = CFBridgingRelease(olds[j]);
+        own_res_hold(o, OWN_HOLD_ALIAS, -1, 1);
+        own_drop_locked(o);
+    }
+    if (olds != stack_olds) free(olds);
+    return nold;
+}
 static void alias_put(const alias_key *k, id o, uint64_t frame, uint64_t seen) {
     id prev = hm_get_id(&g_alias, k);
     if (prev == o) { if (seen) alias_seen(k, frame, seen); return; }
     own_res_hold(o, OWN_HOLD_ALIAS, 1, 0);   // increment before removing prev so a shared backing buffer never transiently drops to 0
     if (prev) alias_del(k);
-    hm_put_id(&g_alias, k, o); atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed); alias_index(k, 1); alias_pool_add(k); if (seen) alias_seen(k, frame, seen);
+    hm_put_id(&g_alias, k, o);
+    if (k->d.target == NVN_TEXTURE_TARGET_BUFFER) {
+        g_alias_buf_n++;
+        atomic_store_explicit(&g_alias_buf_atomic, g_alias_buf_n, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed); alias_index(k, 1); alias_pool_add(k); if (seen) alias_seen(k, frame, seen);
 }
 id own_alias_get_locked(const alias_key *k) { return hm_get_id(&g_alias, k); }
 id own_alias_peek(const alias_key *k) { os_unfair_lock_lock(&g_smu); id o = hm_get_id(&g_alias, k); os_unfair_lock_unlock(&g_smu); return o; }
@@ -462,6 +541,7 @@ static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint6
 static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, const alias_key *skip_key, int skip_buf_treg, id<MTLHeap> same_heap, uint64_t frame, uint64_t sub) {
     if (!g_alias.n || hi <= lo) return 0;
     uint32_t n = 0, cap = 16, same_heap_kept = 0; alias_key stack_ks[16], *ks = stack_ks;
+    int has_ghost = 0, dropped_held_buf = 0;
     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL; c++) {   // the entries whose storage reaches into this one's cells (alias_index)
         uint64_t ck[2] = {pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
         for (uint32_t i = 0; v && i < v->n; i++) {
@@ -481,8 +561,12 @@ static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, cons
             }
             // Buffer textures are zero-copy views over the pool's MTLBuffer with no private copy, so overlapping buffer textures still registered in g_treg legitimately coexist
             // while dead transient ones whose descriptor slots were overwritten remain reclaimable once idle.
-            if (alias_recent_locked(k, frame, sub) || serial_table_holds(val) || ghost_recent_locked(val, frame, sub) ||
-                (skip_buf_treg && k->d.target == NVN_TEXTURE_TARGET_BUFFER && treg_table_holds(val))) continue;
+            const own_res_t *vr = own_res_get(val);
+            if ((vr && vr->live) || alias_recent_locked(k, frame, sub) || ghost_recent_locked(vr, frame, sub)) continue;
+            int buf_treg = k->d.target == NVN_TEXTURE_TARGET_BUFFER && vr && vr->treg > 0;
+            if (skip_buf_treg && buf_treg) continue;
+            if (vr && vr->ghost_serials) has_ghost = 1;
+            if (buf_treg) dropped_held_buf = 1;
             if (n == cap) {
                 uint32_t ncap = cap * 2;
                 alias_key *nk = ks == stack_ks ? malloc(ncap * sizeof *nk) : realloc(ks, ncap * sizeof *nk);
@@ -495,7 +579,7 @@ static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, cons
     }
     if (!n) return 0;
     uint32_t nsers = 0;
-    if (g_ghost_names_n) {
+    if (has_ghost) {
         CFMutableSetRef gone = CFSetCreateMutable(NULL, (CFIndex)n, NULL);
         if (!gone) ODIE("the taken-over shared textures");
         for (uint32_t j = 0; j < n; j++) {
@@ -509,14 +593,7 @@ static uint32_t alias_take_over_span(uint64_t pool, int64_t lo, int64_t hi, cons
         }
         CFRelease(gone);
     }
-    int dropped_held_buf = 0;
-    for (uint32_t j = 0; j < n; j++) {
-        if (ks[j].d.target == NVN_TEXTURE_TARGET_BUFFER) {
-            void *val = nvn_hm_get(&g_alias, &ks[j]);
-            if (val && treg_table_holds(val)) dropped_held_buf = 1;
-        }
-        alias_del(&ks[j]);
-    }
+    alias_del_batch(ks, n);
     if (ks != stack_ks) free(ks);
     if (dropped_held_buf) own_epoch();   // retired buffer-texture registrations live in g_alias without g_ghost entries
     else if (!nsers) own_note(0);
@@ -960,7 +1037,7 @@ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also) {
     free(ms); if (mine) CFRelease(mine);
     if (CFSetGetCount(gone)) { uint64_t *sers = NULL; uint32_t nsers = 0; drop_entries_naming_locked(gone, 1, 1, &sers, &nsers); free(sers); dropped += nsers; }
     CFRelease(gone);
-    for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
+    alias_del_batch(ks, n);
     free(ks); g_alias_evicted += n; g_alias_pool_entries += dropped;
     if (n) own_epoch();   // no note for the sharing table: the IDs of the pool's textures are many, and its finalize marks them gone besides (each serial entry that went has its note)
     return n;
@@ -1004,7 +1081,7 @@ uint32_t own_pool_unmap_range_locked(const void *pool, int64_t lo, int64_t hi, u
     uint64_t *sers = NULL; uint32_t nsers = 0;
     if (CFSetGetCount(gone)) drop_entries_naming_locked(gone, 1, 1, &sers, &nsers);
     CFRelease(gone);
-    for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
+    alias_del_batch(ks, n);
     free(ks);
     g_alias_evicted += n; g_alias_pool_entries += nsers;
     if (dropped_held_buf) own_epoch();
@@ -1055,12 +1132,37 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias
         for (uint32_t j = 0; j < nv; j++) {
             id o = hm_get_id(&g_alias, &vk[j]);
             if ([o respondsToSelector:@selector(allocatedSize)]) st.bytes += ((id<MTLTexture>)o).allocatedSize;
-            alias_del(&vk[j]);
         }
+        alias_del_batch(vk, nv);
         st.n = nv; st.serials = nk; *serials = ks; *nserials = nk;
     }
     free(vk); CFRelease(dead);
     return st;
+}
+uint32_t own_alias_trim_buf_locked(uint32_t idle_frames, uint32_t idle_subs, uint32_t max) {
+    if (!g_alias_buf_n || !max) return 0;
+    uint64_t frame = own_hook_frame(), sub = own_hook_submission();
+    alias_key stack_ks[64], *ks = stack_ks;
+    uint32_t n = 0, cap = 64;
+    for (uint32_t i = 0; i < g_alias.cap && n < max; i++) {
+        void *val = g_alias.vals[i]; if (!val) continue;
+        const alias_key *k = (const alias_key *)(const void *)(g_alias.keys + (size_t)i * g_alias.klen);
+        if (k->d.target != NVN_TEXTURE_TARGET_BUFFER) continue;
+        const own_res_t *vr = own_res_get(val);
+        if (vr && (vr->live || vr->ghost || vr->pins || vr->treg)) continue;
+        if (alias_recent_window_subs_locked(k, frame, sub, idle_frames, idle_subs)) continue;
+        if (n == cap) {
+            uint32_t ncap = cap * 2;
+            alias_key *nk = ks == stack_ks ? malloc(ncap * sizeof *nk) : realloc(ks, ncap * sizeof *nk);
+            if (!nk) ODIE("the idle buffer textures");
+            if (ks == stack_ks) memcpy(nk, stack_ks, n * sizeof *nk);
+            ks = nk; cap = ncap;
+        }
+        ks[n++] = *k;
+    }
+    if (n) alias_del_batch(ks, n);
+    if (ks != stack_ks) free(ks);
+    return n;
 }
 
 // Immutable host program descriptors: NVN reads an NVNprogram at BindProgram, so the game may finalize, reuse or unmap its guest storage before submitting the command buffer
@@ -1276,8 +1378,8 @@ void own_drop_object(id obj) {
     int dropped_held_buf = 0;
     for (uint32_t j = 0; j < n; j++) {
         if (ks[j].d.target == NVN_TEXTURE_TARGET_BUFFER && treg_table_holds((__bridge const void *)obj)) dropped_held_buf = 1;
-        alias_del(&ks[j]);
     }
+    alias_del_batch(ks, n);
     if (dropped_held_buf) own_epoch();
     free(ks);
     os_unfair_lock_unlock(&g_smu);
@@ -1408,9 +1510,11 @@ int own_check_locked(char *why, size_t n) {
     if (ok && in_sets != g_tex_pool.n) { snprintf(why, n, "%llu serials in the pools' sets, %u indexed", (unsigned long long)in_sets, g_tex_pool.n); ok = 0; }
     // The sharing table: each key lies in every cell its bytes reach and in no other, and a last lookup is kept for entries only
     uint64_t want_ents = 0;
+    uint32_t want_bufs = 0;
     for (uint32_t i = 0; ok && i < g_alias.cap; i++) {
         if (!g_alias.vals[i]) continue;
         const alias_key *k = (const alias_key *)(const void *)(g_alias.keys + (size_t)i * g_alias.klen);
+        if (k->d.target == NVN_TEXTURE_TARGET_BUFFER) want_bufs++;
         if (!own_shared_locked((__bridge id)g_alias.vals[i])) { snprintf(why, n, "shared texture %p (pool %#llx offset %#llx) has alias_direct == 0", g_alias.vals[i], (unsigned long long)k->pool, (unsigned long long)k->off); ok = 0; break; }
         { const nvn_hmap *pm = nvn_hm_get(&g_alias_pool, &k->pool);
           if (!pm || !nvn_hm_get(pm, k)) { snprintf(why, n, "shared entry (pool %#llx offset %#llx) is missing from the pool index", (unsigned long long)k->pool, (unsigned long long)k->off); ok = 0; break; } }
@@ -1426,6 +1530,9 @@ int own_check_locked(char *why, size_t n) {
     uint64_t ents = 0;
     for (uint32_t i = 0; ok && i < g_alias_cells.cap; i++) if (g_alias_cells.vals[i]) ents += ((const alias_cell *)g_alias_cells.vals[i])->n;
     if (ok && ents != want_ents) { snprintf(why, n, "%llu index entries for the %llu cells the shared entries reach", (unsigned long long)ents, (unsigned long long)want_ents); ok = 0; }
+    if (ok && (want_bufs != g_alias_buf_n || want_bufs != atomic_load_explicit(&g_alias_buf_atomic, memory_order_relaxed))) {
+        snprintf(why, n, "buffer-texture count %u (atomic %u), sharing table has %u", g_alias_buf_n, atomic_load_explicit(&g_alias_buf_atomic, memory_order_relaxed), want_bufs); ok = 0;
+    }
     uint64_t pool_ents = 0;
     for (uint32_t i = 0; ok && i < g_alias_pool.cap; i++) {
         const nvn_hmap *pm = g_alias_pool.vals[i]; if (!pm) continue;

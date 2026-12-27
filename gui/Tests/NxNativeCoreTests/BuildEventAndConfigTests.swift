@@ -131,6 +131,29 @@ final class BuildEventAndConfigTests: XCTestCase {
         }
     }
 
+    func testAddRomFSOverlaysKeepsPriorityOrder() {
+        var cfg = BuildJobConfig()
+        cfg.addRomFSOverlays([])
+        XCTAssertEqual(cfg.romfsOverlayDir, "")
+        XCTAssertFalse(cfg.buildArguments(scriptPath: "build.py").contains("--romfs-overlay"))
+
+        cfg.addRomFSOverlays(["/Mods/HD Textures/romfs"])
+        cfg.addRomFSOverlays(["/Mods/Music/romfs", "/Mods/HD Textures/romfs"])
+        XCTAssertEqual(cfg.romfsOverlayDir, "/Mods/HD Textures/romfs:/Mods/Music/romfs")
+
+        // Folders typed by hand keep their place; stray separators and spaces around the list go
+        cfg.romfsOverlayDir = " /Mods/Typed/romfs: "
+        cfg.addRomFSOverlays(["/Mods/Music/romfs"])
+        XCTAssertEqual(cfg.romfsOverlayDir, "/Mods/Typed/romfs:/Mods/Music/romfs")
+
+        for platform in BuildPlatform.allCases {
+            cfg.platform = platform
+            let args = cfg.buildArguments(scriptPath: "build.py")
+            XCTAssertEqual(args.filter { $0 == "--romfs-overlay" }.count, 1)
+            XCTAssertEqual(args[args.firstIndex(of: "--romfs-overlay")! + 1], "/Mods/Typed/romfs:/Mods/Music/romfs")
+        }
+    }
+
     func testBuildRunnerStreamsJSONEventsAndExitsCleanly() throws {
         let tmpRepo = FileManager.default.temporaryDirectory
             .appendingPathComponent("nxnative-runner-test-\(UUID().uuidString)", isDirectory: true)

@@ -3823,8 +3823,8 @@ static inline void m4_end(id e) {
     if ([e conformsToProtocol:@protocol(MTL4CommandEncoder)]) [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageAll beforeQueueStages:MTLStageAll visibilityOptions:vis];
     [e endEncoding]; if (e == g_cb_enc) g_cb_enc = nil; g_last_end_relaxed = 0; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear(); cm_enc_mark(-1);
 }
-// Upload command buffer (g_up_cb) encoders do not belong to g_cb: ending them must not clear g_cb's relaxed/barrier/encoder state.
-static inline void m4_end_up(id e) {
+// Encoders on command buffers other than g_cb (g_up_cb, present, DLSS encode_scaler): ending them must not mutate g_cb's relaxed/barrier/encoder/profiler state.
+static inline void m4_end_local(id e) {
     if ([e conformsToProtocol:@protocol(MTL4CommandEncoder)]) [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageAll beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
     [e endEncoding];
 }
@@ -3931,7 +3931,7 @@ typedef struct { id<MTL4CounterHeap> heaps[GP_HEAPS]; int heaps_used; _Atomic in
 static gp_slot g_gp_slots[GP_SLOTS]; static int g_gp_slot = -1, g_gp_last_slot = -1;
 static gp_lab *g_gp_lab; static int g_gp_lab_cap;
 static int g_gp_n, g_gp_dropped, g_gp_state, g_gp_cur = -1; static long g_gp_f0 = -2, g_gp_f1, g_gp_every; static uint64_t g_gp_frame, g_gp_skip_frame;   // g_gp_skip_frame: frame skipped at its start because every slot was busy (never start mid-frame)
-static const void *g_gp_e;   // the encoder g_gp_cur belongs to: m4_end also ends the upload / diagnostics / present encoders, which may end while a profiled pass is open (#531)
+static const void *g_gp_e;   // the encoder g_gp_cur belongs to: guard gp_end against any non-profiled encoder ending while a profiled pass is open (#531)
 static double g_gp_min_ms = -1; static uint64_t g_gp_quiet, g_gp_reported;
 static pthread_mutex_t g_gp_rep_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_bw_load, g_bw_store, g_gp_bw_l0, g_gp_bw_s0;   // the bandwidth ledger (defined with the pass statistics below) and its values at the last render pass end
@@ -7909,7 +7909,7 @@ static void up_flush(void) {
             enc_b_copy_texture(b, x->tsrc, x->slice, x->level, MTLOriginMake(0, 0, 0), x->size, x->dst, x->slice, x->level, MTLOriginMake(0, 0, 0));
         }
     }
-    if (b) { m4_end_up(b); g_up_ce = nil; }
+    if (b) { m4_end_local(b); g_up_ce = nil; }
     g_up_dispatched = 0;
     id<MTL4CommandBuffer> cb = g_up_cb;
     unsigned slot = (g_up_seq - 1) % 3;
@@ -9505,7 +9505,7 @@ static void tex_zero_fill(id<MTLTexture> mt) {
     }
     if (depth || stencil || multisample) {
         up_begin();
-        if (g_up_ce) { m4_end_up(g_up_ce); g_up_ce = nil; g_up_dispatched = 0; }
+        if (g_up_ce) { m4_end_local(g_up_ce); g_up_ce = nil; g_up_dispatched = 0; }
         NSUInteger slices = mt.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
         for (NSUInteger l = 0; l < mt.mipmapLevelCount; l++) for (NSUInteger y = 0; y < slices; y++) {
             MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
@@ -9516,7 +9516,7 @@ static void tex_zero_fill(id<MTLTexture> mt) {
             if (stencil) { pd.stencilAttachment.texture = mt; pd.stencilAttachment.level = l; pd.stencilAttachment.slice = y;
                 pd.stencilAttachment.loadAction = MTLLoadActionClear; pd.stencilAttachment.storeAction = MTLStoreActionStore; pd.stencilAttachment.clearStencil = 0; }
             id<MTL4RenderCommandEncoder> e = [g_up_cb renderCommandEncoderWithDescriptor:pd];
-            [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; m4_end_up(e);
+            [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; m4_end_local(e);
         }
         g_up_ce = [g_up_cb computeCommandEncoder];
         [g_up_ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
@@ -37804,11 +37804,11 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     int rgb3 = rgb3_comp_bytes(t->d.format);
     size_t mwb = rgb3 ? (size_t)r->width * (size_t)rgb3 * 4u : wb;
     id<MTLBuffer> buf = [g_dev newBufferWithLength:mwb * hb * nz options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
+    id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     for (int z = 0; z < nz; z++)
         [b copyFromTexture:mt sourceSlice:is3d ? 0 : layer0 + r->zoffset + z sourceLevel:level sourceOrigin:MTLOriginMake(r->xoffset, r->yoffset, is3d ? r->zoffset + z : 0)
                 sourceSize:MTLSizeMake(r->width, r->height, 1) toBuffer:buf destinationOffset:z * mwb * hb destinationBytesPerRow:mwb destinationBytesPerImage:mwb * hb];
-    enc_b_end(b); [cb commit]; [cb waitUntilCompleted];
+    [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
     if (rgb3) rgb3_pack_rows(dst, row, img, (const uint8_t *)buf.contents, mwb, mwb * hb, (size_t)r->width, hb, (size_t)nz, rgb3);
     else for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
     int shift = rb_copy_shift(t, mt); if (shift) rb_swap_rows(dst, wb, hb, (size_t)nz, row, img, shift);   // into the guest's order
@@ -39911,7 +39911,9 @@ static void dlss_eval(const p_dlss *c) {
             [g_dlss_alpha_at setAddress:alpha_pb.gpuAddress + alpha_po atIndex:0];
             [en setViewport:(MTLViewport){a.base[DLSS_OUTPUT][0], a.base[DLSS_OUTPUT][1], ow, oh, 0, 1}];
             [en setScissorRect:(MTLScissorRect){(NSUInteger)a.base[DLSS_OUTPUT][0], (NSUInteger)a.base[DLSS_OUTPUT][1], ow, oh}];
-            [en setRenderPipelineState:alpha_ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; m4_end(en);
+            // encode_scaler runs on the encoding thread (DM_NVN_ENC_THREAD=1) and/or a dedicated command buffer;
+            // replay-thread barrier state was already cleared by dlss_queue_encode() or mfx_order(g_cb, ...).
+            [en setRenderPipelineState:alpha_ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; m4_end_local(en);
         }
     };
     if (!dlss_queue_encode(encode_scaler)) {
@@ -42598,7 +42600,10 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     at_addr(g_present_args, uvb.gpuAddress, 0, "present table slot", 1);
     [en setViewport:vp]; [en setRenderPipelineState:ps];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    m4_end(en);
+    // present_encode_m4 runs on the display/present thread with its own command buffer;
+    // m4_end() mutates submit-thread state (g_last_end_relaxed, g_rpw, g_prim_pend,
+    // g_rp_wrote_buf, g_cb_enc, gp_end, cm_enc_mark). Keep the end barrier local.
+    m4_end_local(en);
     return up ? PRESENT_METALFX : PRESENT_STANDARD;
 }
 // The present's picture drawn into an offscreen texture (out: private, render target) the way present_now draws it into the drawable, MetalFX optional (use_fx), on the Metal 4 queue;

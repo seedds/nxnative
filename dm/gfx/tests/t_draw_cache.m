@@ -648,15 +648,17 @@ static void test_probe_split_depth(void) {
     atomic_store(&g_cur_frame, saved_frame);
 }
 
-static void test_m4_end_up_preserves_cb_state(void) {
-    // Ending encoders on the separate upload command buffer (g_up_cb) must not clear g_cb's barrier/relaxed state.
+static void test_m4_end_local_preserves_cb_state(void) {
+    // Ending encoders on non-g_cb command buffers (g_up_cb, present, GPU ReadTexels) must not clear g_cb's barrier/relaxed state.
     g_last_end_relaxed = 1;
     g_prim_pend = 1;
     g_rp_wrote_buf = 1;
+    rpw_clear();
+    rpw_add((void *)(uintptr_t)0x1234);
     up_begin();
     up_flush();
-    CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
-          "up_flush (m4_end_up) preserves g_cb relaxed/prim/wrote state");
+    CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+          "up_flush (m4_end_local) preserves g_cb relaxed/prim/wrote/rpw state");
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:8 height:8 mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -664,12 +666,43 @@ static void test_m4_end_up_preserves_cb_state(void) {
     CHECK(dt != nil, "created depth texture for tex_zero_fill check");
     if (dt) {
         tex_zero_fill(dt);
-        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
-              "tex_zero_fill render clear on g_up_cb preserves g_cb relaxed/prim/wrote state");
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "tex_zero_fill render clear on g_up_cb preserves g_cb relaxed/prim/wrote/rpw state");
+    }
+    // present_encode_m4 on a separate command buffer (display/present thread) must preserve g_cb state.
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+    cd.storageMode = MTLStorageModePrivate;
+    cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> psrc = [g_dev newTextureWithDescriptor:cd];
+    id<MTLTexture> pdst = [g_dev newTextureWithDescriptor:cd];
+    id<MTL4CommandAllocator> pal = [g_dev newCommandAllocator];
+    id<MTL4CommandBuffer> pcb = [g_dev newCommandBuffer];
+    id<MTLBuffer> uvb = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
+    CHECK(psrc && pdst && pal && pcb && uvb, "created present_encode_m4 resources");
+    if (psrc && pdst && pal && pcb && uvb) {
+        res_add(psrc); res_add(pdst); res_add(uvb); res_commit();
+        [pcb beginCommandBufferWithAllocator:pal];
+        int kind = present_encode_m4(pcb, psrc, pdst, NULL, uvb, NULL);
+        [pcb endCommandBuffer];
+        CHECK(kind == PRESENT_STANDARD && g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "present_encode_m4 (m4_end_local) preserves g_cb relaxed/prim/wrote/rpw state");
+        res_remove(psrc); res_remove(pdst); res_remove(uvb);
+    }
+    // mtl_read_texels on a guest thread's q_cb() command buffer must preserve g_cb state.
+    tex_t rtex;
+    id<MTLTexture> rmt = make_tex(&rtex, 95010, NVN_FORMAT_RGBA8);
+    if (rmt) {
+        uint8_t rbuf[4 * 4 * 4] = {0};
+        NVNcopyRegion rreg = {0, 0, 0, 4, 4, 1};
+        mtl_read_texels(&rtex, 0, 0, &rreg, rbuf, 16, 64);
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "mtl_read_texels (q_cb blit) preserves g_cb relaxed/prim/wrote/rpw state");
+        res_remove(rmt);
     }
     g_last_end_relaxed = 0;
     g_prim_pend = 0;
     g_rp_wrote_buf = 0;
+    rpw_clear();
 }
 
 int main(void) {
@@ -692,7 +725,7 @@ int main(void) {
             test_cbsize_and_arg_patch(pool);
             test_pso_dyn_vbuf_border_udc(pool);
             test_probe_split_depth();
-            test_m4_end_up_preserves_cb_state();
+            test_m4_end_local_preserves_cb_state();
             mtl_drain();
             mtl_pool_del(pool);
             munmap(pool, plen);

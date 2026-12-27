@@ -141,9 +141,13 @@ def reflection(plan: BuiltJob, source: str, resources: dict, chain: str, *, key:
         if runtime.get(name) != value:
             raise ValueError(f'{key}: translator RT {name} disagrees with the link plan/ABI')
     max_id = max(entry.id for module in plan.modules for entry in module.entries)
-    words = (abi.RT_MEMBERSHIP + max_id // 32 + 1 + 3) & ~3
-    if runtime.get('parameter_words') != words:
+    # Membership bits, then each module's code address (two words) for its code-address relocations
+    address_base = abi.RT_MEMBERSHIP + max_id // 32 + 1
+    words = (address_base + 2 * len(plan.modules) + 3) & ~3
+    if runtime.get('parameter_words') != words or runtime.get('address_base') != address_base:
         raise ValueError(f'{key}: translator RT parameter extent disagrees with entry IDs')
+    if runtime.get('native_stack_bytes') != plan.native_stack_bytes:
+        raise ValueError(f'{key}: translator RT native stack disagrees with the link plan')
     dependencies = runtime.get('as_slots_by_module')
     if not isinstance(dependencies, dict) or set(dependencies) != {str(module.address) for module in plan.modules}:
         raise ValueError(f'{key}: translator RT module AS dependencies are missing/inconsistent')
@@ -161,6 +165,7 @@ def reflection(plan: BuiltJob, source: str, resources: dict, chain: str, *, key:
     if any(n.startswith('translator: Failed to find handle source') for n in notes):
         raise ValueError(f'{key}: translator removed a native resource access')
     rt = dict(runtime, catalog=plan.manifest, module_as_slots=module_as_slots,
+              module_index={f'{module.key:016x}': i for i, module in enumerate(plan.modules)},
               module_entries={f'{module.key:016x}':
                               [dict(entry.job_record(), entry_index=entry.entry_index,
                                     region_index=entry.region_index) for entry in module.entries]

@@ -109,7 +109,13 @@ static void success_and_handles(void) {
     load_catalog(base_metadata);prog_t p=fresh();CHECK(mtl_rt_program_set(&p,3,inputs,1,0,0));
     CHECK(p.serial && p.nstage==0);NvRayProgram *rt=serial_get(p.serial)->raytracing;
     CHECK(rt->tag==p.serial && rt->asSlot==3 && rt->modules.count==3 && rt->library->pipeline!=nil);
-    CHECK(rt->library->bank0.length==65536 && rt->membership.length==(rt->library->parameterWords-24)*4);
+    CHECK(rt->library->bank0.length==65536 && rt->membership.length==(rt->library->addressBase-24)*4);
+    // Code addresses follow the membership words: each input module's guest code address at its library index
+    CHECK(rt->library->moduleCount==3 && rt->codeAddresses.length==3*8 && rt->library->parameterWords==((rt->library->addressBase+2*3+3)&~3u));
+    for(unsigned i=0;i<3;i++) {
+        NSString *key=rt->modules[i][@"key"];unsigned index=[rt->library->moduleIndex[key] unsignedIntValue];
+        CHECK(index<3 && ((const uint64_t *)rt->codeAddresses.bytes)[index]==inputs[i].data);
+    }
     const uint32_t *bank=rt->library->bank0.contents;for(unsigned i=0;i<65536/4;i++)CHECK(bank[i]==(i==10?rt->library->localBias+rt->library->localBytes:0));
     const uint32_t *mask=rt->membership.bytes;NSMutableSet *member=[NSMutableSet set];
     for(NSDictionary *module in rt->modules) {

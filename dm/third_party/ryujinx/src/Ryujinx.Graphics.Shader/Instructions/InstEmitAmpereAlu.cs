@@ -1282,6 +1282,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     throw AFail(context, "logical-ID MOV template differs from metadata plan");
                 return Const(move.LogicalId);
             }
+            if (context.TranslatorContext.RayTracingProgram is RayTracingProgram rt &&
+                rt.AddressMoves.TryGetValue(context.CurrOp.Address, out RayTracingAddressMove address))
+            {
+                if (context.CurrOp.RawOpCode != address.OriginalLowWord)
+                    throw AFail(context, "code-address MOV template differs from metadata plan");
+                int word = rt.AddressBase + 2 * address.Module;
+                Operand Param(int w) => context.Load(StorageKind.ConstantBuffer, RayTracingProgram.ParametersBinding, Const(0), Const(w / 4), Const(w & 3));
+                Operand low = Param(word), sum = context.IAdd(low, Const(address.Offset));
+                if (!address.High) return sum;
+                Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(sum, low), Const(1), Const(0));
+                return context.IAdd(Param(word + 1), carry);
+            }
             return null;
         }
 

@@ -6,14 +6,15 @@
     NvShader *shader;
     id<MTLComputePipelineState> pipeline;
     id<MTLBuffer> bank0;
-    uint32_t parameterWords, localBytes, localBias, coreOffset, descriptorOffset;
-    NSDictionary *moduleEntries, *moduleAsSlots, *catalogByKey;
+    uint32_t parameterWords, localBytes, localBias, coreOffset, descriptorOffset, addressBase, moduleCount;
+    NSDictionary *moduleEntries, *moduleAsSlots, *catalogByKey, *moduleIndex;
 } @end
 @implementation NvRayLibrary @end
 
 @interface NvRayProgram : NSObject { @public
     NvRayLibrary *library;
     NSData *membership;
+    NSData *codeAddresses;   // two words per library module: the guest code address of each module this program owns
     uint64_t tag;
     NSArray<NSDictionary *> *modules;
     int asSlot;
@@ -151,7 +152,15 @@ static NvRayLibrary *rtp_library(NSString *name) {
         }
         byKey[key] = module;
     }
-    if (o->parameterWords != ((DMSH_RT_MEMBERSHIP + maxId / 32 + 1 + 3) & ~3u)) { rtp_error("membership parameter extent disagrees with logical IDs"); return nil; }
+    // Membership bits, then two words of code address per module (relocations 56 / 57: the constant tables after a module's code)
+    o->moduleCount = (uint32_t)catalogModules.count; o->addressBase = DMSH_RT_MEMBERSHIP + maxId / 32 + 1;
+    uint32_t addressBase;
+    if (o->parameterWords != ((o->addressBase + 2 * o->moduleCount + 3) & ~3u) ||
+        !rtp_u32(rt[@"address_base"], &addressBase) || addressBase != o->addressBase) { rtp_error("membership parameter extent disagrees with logical IDs"); return nil; }
+    NSDictionary *moduleIndex = rt[@"module_index"];
+    if (![moduleIndex isKindOfClass:NSDictionary.class] || moduleIndex.count != catalogModules.count) { rtp_error("%s has no module index", name.UTF8String); return nil; }
+    for (NSString *key in byKey) { uint32_t index; if (!rtp_u32(moduleIndex[key], &index) || index >= o->moduleCount) { rtp_error("module %s has no valid index", key.UTF8String); return nil; } }
+    o->moduleIndex = [moduleIndex copy];
     NSArray *resources = catalog[@"resources"];
     NSMutableSet *resourceNames = [NSMutableSet set];
     if (![resources isKindOfClass:NSArray.class] || resources.count != 2) { rtp_error("named RT resource layout is missing"); return nil; }
@@ -184,7 +193,7 @@ static __attribute__((unused)) NvProg *rtp_restore(uint64_t serial) {
     NvRayProgram *saved = g_rtp_recipes[@(serial)];
     if (!saved) return nil;
     NvRayProgram *rt = [NvRayProgram new];
-    rt->library = saved->library; rt->membership = saved->membership; rt->modules = saved->modules;
+    rt->library = saved->library; rt->membership = saved->membership; rt->modules = saved->modules; rt->codeAddresses = saved->codeAddresses;
     rt->asSlot = saved->asSlot; rt->tag = saved->tag;
     NvProg *object = [NvProg new]; object->raytracing = rt;
     prog_serial_put(serial, object);
@@ -201,7 +210,7 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
     if (traceDepth != 1 || callableDepth || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
     NvRayLibrary *library = nil; NSString *libraryName = nil;
     NSMutableArray *snapshots = [NSMutableArray array]; NSMutableSet<NSNumber *> *asSlots = [NSMutableSet set];
-    NSMutableData *membership = nil;
+    NSMutableData *membership = nil, *codeAddresses = nil;
     for (int i = 0; i < count; i++) {
         NVNshaderData input; uint8_t header[0x68];
         if (!rtp_read((uint64_t)(uintptr_t)modules + (size_t)i * sizeof input, &input, sizeof input) ||
@@ -222,7 +231,8 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         if (!library) {
             if (!rtp_library_name(key, &libraryName)) return 0;
             library = rtp_library(libraryName); if (!library) return 0;
-            membership = [NSMutableData dataWithLength:(library->parameterWords - DMSH_RT_MEMBERSHIP) * sizeof(uint32_t)];
+            membership = [NSMutableData dataWithLength:(library->addressBase - DMSH_RT_MEMBERSHIP) * sizeof(uint32_t)];
+            codeAddresses = [NSMutableData dataWithLength:library->moduleCount * sizeof(uint64_t)];
         }
         NSDictionary *catalog = library->catalogByKey[key];
         if ((uintptr_t)input.control > UINT64_MAX - metaOffset) return rtp_error("module %d metadata address overflows", i);
@@ -233,17 +243,19 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         uint32_t *mask = membership.mutableBytes;
         for (NSDictionary *entry in entries) { unsigned logical = [entry[@"id"] unsignedIntValue]; mask[logical / 32] |= 1u << (logical & 31); }
         [asSlots addObjectsFromArray:library->moduleAsSlots[key]];
+        ((uint64_t *)codeAddresses.mutableBytes)[[library->moduleIndex[key] unsignedIntValue]] = input.data;
         [snapshots addObject:@{@"key":key, @"entries":entries, @"metadata_sha256":metadataSha}];
     }
     if (!library) return 0;
     if (asSlots.count != 1) return rtp_error("program requires %lu AS slots; the current kernel supports exactly one", (unsigned long)asSlots.count);
     NvRayProgram *rt = [NvRayProgram new]; rt->library = library; rt->membership = [membership copy]; rt->modules = [snapshots copy];
+    rt->codeAddresses = [codeAddresses copy];
     rt->asSlot = asSlots.anyObject.intValue;
     NvProg *object = [NvProg new]; object->raytracing = rt;
     uint64_t serial = nvn_new_serial(); rt->tag = serial;
     if (!g_rtp_recipes) g_rtp_recipes = [NSMutableDictionary dictionary];
     NvRayProgram *recipe = [NvRayProgram new];
-    recipe->library = rt->library; recipe->membership = rt->membership; recipe->modules = rt->modules;
+    recipe->library = rt->library; recipe->membership = rt->membership; recipe->modules = rt->modules; recipe->codeAddresses = rt->codeAddresses;
     recipe->asSlot = rt->asSlot; recipe->tag = rt->tag;
     g_rtp_recipes[@(serial)] = recipe;
     prog_serial_put(serial, object); program->serial = serial; program->nstage = 0;

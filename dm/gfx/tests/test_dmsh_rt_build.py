@@ -178,13 +178,13 @@ class RtBuild(unittest.TestCase):
     def test_group_records_isolates_unsupported_and_unparseable_modules(self):
         good, _ = record(1, fingerprint=bytes(range(16)))
         bad_stack, marks = record(2, fingerprint=bytes(16))
-        bad_stack = dict(bad_stack, control=replace(bad_stack['control'], marks['fixed'] + 8, 'I', 32))
+        bad_stack = dict(bad_stack, control=replace(bad_stack['control'], marks['fixed'] + 8, 'I', 0x4001))
         bad_ctl = dict(good, key=3, control=good['control'][:0x67])
         groups, unparsed = group_records([bad_ctl, bad_stack, good])
         self.assertEqual(list(groups), [bytes(16), bytes(range(16))])
         self.assertEqual([k for k, _ in unparsed], [3])
         self.assertEqual([m.key for m in make_job(groups[bytes(range(16))]).modules], [1])
-        with self.assertRaisesRegex(InvalidModule, 'native RT stack'):
+        with self.assertRaisesRegex(InvalidModule, 'native RT stack exceeds'):
             make_job(groups[bytes(16)])
         with self.assertRaisesRegex(InvalidModule, 'conflicting'):
             group_records([good, dict(good, code=bytes(len(good['code'])))])
@@ -205,7 +205,8 @@ class RtBuild(unittest.TestCase):
 
     def test_native_memory_and_unsupported_link_variants(self):
         item, marks = record()
-        for offset, fmt, value in ((marks['entry0'] + 4, 'I', 16), (marks['fixed'] + 8, 'I', 32),
+        # A native stack within 16 KiB is supported (test_native_stack_extends_the_arena); past it, not
+        for offset, fmt, value in ((marks['entry0'] + 4, 'I', 0x4001), (marks['fixed'] + 8, 'I', 0x4001),
                                    (marks['selector'], 'i', 0), (marks['reloc'] + 8, 'Q', 1)):
             with self.subTest(offset=offset), self.assertRaises(InvalidModule):
                 make_job([dict(item, control=replace(item['control'], offset, fmt, value))])
@@ -213,6 +214,18 @@ class RtBuild(unittest.TestCase):
                         ((('ray',), 0, 0x10000), (('hit',), 7, 32)), ((('ray',), 0, 0x10001),)):
             with self.subTest(entries=entries), self.assertRaises(InvalidModule):
                 make_job([record(entries=entries)[0]])
+
+    def test_native_stack_extends_the_arena(self):
+        # RTCore's module-scope bytes plus an entry's own spill area, below the continuation frames
+        item, marks = record()
+        plain = make_job([item])
+        control = replace(item['control'], marks['fixed'] + 8, 'I', 64)
+        control = replace(control, marks['entry0'] + 4, 'I', 24)
+        job = make_job([dict(item, control=control)])
+        # 64 + 24 bytes, 16 for the prologue's alignment, rounded to 32: the stack pointer's start above the arena base
+        self.assertEqual(job.native_stack_bytes, 128)
+        self.assertEqual(job.local_memory_bytes, plain.local_memory_bytes + 128)
+        self.assertEqual(job.rt['native_stack_bytes'], 128)
 
     def test_multiple_entries_and_logical_id_exhaustion(self):
         item, _ = record(entries=((('a', 'b'), 0, 32), (('c',), 0, 64)))

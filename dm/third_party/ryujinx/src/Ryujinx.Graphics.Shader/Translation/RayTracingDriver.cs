@@ -31,7 +31,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             Fault = resources.Properties.AddLocalMemory(new MemoryDefinition("continuation_fault", AggregateType.Array | AggregateType.U32, 1));
             // Fixed fields, eight runtime image classes, then a membership bit
             // per backend logical ID. No image format is guessed at build time.
-            ParameterWords = (RayTracingProgram.MembershipBase + (program.Entries.Max(x => x.LogicalId) / 32 + 1) + 3) & ~3;
+            ParameterWords = program.ParameterWords;
             resources.Properties.RayQueryBinding = new(0, SceneBinding);
             resources.Properties.AddOrUpdateConstantBuffer(new BufferDefinition(BufferLayout.Std140, 0, ParametersBinding, "rt_dispatch",
                 new StructureType([new(AggregateType.Array | AggregateType.Vector4 | AggregateType.U32, "words", ParameterWords / 4)])));
@@ -75,7 +75,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             void Read(int bank, ulong offset)
             {
                 if (bank is not (0 or 3)) throw new InvalidOperationException("Unsupported native runtime constant bank.");
-                if (bank == 0 && offset != 0x28)
+                if (bank == 0 && offset != 0x28 && offset != 0x20)   // 0x20: the local window base, added to a stack address and taken off again before LDL
                     throw new InvalidOperationException("Unsupported native c0 input beyond the software local-memory cursor.");
                 if (bank == 3 && !((offset >= (ulong)program.CoreOffset && offset - (ulong)program.CoreOffset < 0x140) ||
                                   (offset >= (ulong)program.DescriptorOffset && offset - (ulong)program.DescriptorOffset < 0x1430)))
@@ -104,7 +104,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                     if (op.GetSource(0).Value == ParametersBinding)
                     {
                         ulong word = (ulong)vector.Value * 4 + component.Value;
-                        if (word < RayTracingProgram.ImageClassBase || word >= RayTracingProgram.MembershipBase)
+                        bool codeAddress = word >= (ulong)program.AddressBase && word < (ulong)program.ParameterWords;
+                        if (!codeAddress && (word < RayTracingProgram.ImageClassBase || word >= RayTracingProgram.MembershipBase))
                             throw new InvalidOperationException("Unsupported generated native image-class input.");
                         continue;
                     }
@@ -220,6 +221,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             foreach (var call in calls)
             {
                 c.MarkLabel(call.Label);
+                if (program.NativeStackBytes != 0) SetR(1, Const(program.LocalMemoryBias + program.NativeStackBytes));
                 c.Call(decoded.GetFunctionByAddress(call.Entry.Address).Id, false);
                 Operand nativeFault = c.Load(StorageKind.LocalMemory, resources.Fault, Const(0));
                 Operand noFault = Label();

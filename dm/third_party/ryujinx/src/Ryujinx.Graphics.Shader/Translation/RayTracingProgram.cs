@@ -13,6 +13,9 @@ namespace Ryujinx.Graphics.Shader.Translation
         ulong Address, int LogicalId, int OwnerId, RayTracingStage Stage, int FrameBytes);
     public readonly record struct RayTracingModuleRange(ulong Address, int Length);
     public readonly record struct RayTracingLogicalMove(ulong Address, ulong OriginalLowWord, int LogicalId);
+    // A MOV / UMOV loading one half of a module's code address plus Offset (RTCore relocations 56 / 57). The host
+    // supplies each module's code address in the dispatch parameters, at AddressBase + 2 * Module.
+    public readonly record struct RayTracingAddressMove(ulong Address, ulong OriginalLowWord, int Module, int Offset, bool High);
 
     public sealed class RayTracingProgram
     {
@@ -24,6 +27,11 @@ namespace Ryujinx.Graphics.Shader.Translation
         public IReadOnlyList<RayTracingEntry> Entries { get; }
         public IReadOnlyList<RayTracingModuleRange> Modules { get; }
         public IReadOnlyDictionary<ulong, RayTracingLogicalMove> LogicalMoves { get; }
+        public IReadOnlyDictionary<ulong, RayTracingAddressMove> AddressMoves { get; }
+        // Native stack below the continuation frames: R1 starts at LocalMemoryBias + NativeStackBytes for every call.
+        public int NativeStackBytes { get; }
+        public int AddressBase { get; }
+        public int ParameterWords { get; }
         public int LocalMemoryBytes { get; }
         public int LocalMemoryBias => 0x10000;
         public int CoreOffset { get; }
@@ -32,8 +40,12 @@ namespace Ryujinx.Graphics.Shader.Translation
         public RayTracingProgram(IReadOnlyList<RayTracingEntry> entries,
                                  IReadOnlyList<RayTracingModuleRange> modules,
                                  IReadOnlyList<RayTracingLogicalMove> logicalMoves,
-                                 int coreOffset = 0, int descriptorOffset = 0x140)
+                                 int coreOffset = 0, int descriptorOffset = 0x140,
+                                 IReadOnlyList<RayTracingAddressMove> addressMoves = null, int nativeStackBytes = 0)
         {
+            if (nativeStackBytes < 0 || (nativeStackBytes & 31) != 0 || nativeStackBytes > 0x8000)
+                throw new ArgumentException("Invalid RT native stack size.");
+            NativeStackBytes = nativeStackBytes;
             if (coreOffset < 0 || (coreOffset & 63) != 0 || descriptorOffset < 0 || (descriptorOffset & 15) != 0 ||
                 (long)coreOffset + 0x140 > 0x10000 || (long)descriptorOffset + 0x1430 > 0x10000 ||
                 (coreOffset < (long)descriptorOffset + 0x1430 && descriptorOffset < (long)coreOffset + 0x140))
@@ -78,6 +90,20 @@ namespace Ryujinx.Graphics.Shader.Translation
                     !moves.TryAdd(move.Address, move))
                     throw new ArgumentException("Unsupported or duplicate logical-ID MOV relocation.");
             }
+            Dictionary<ulong, RayTracingAddressMove> addressed = new();
+            foreach (RayTracingAddressMove move in addressMoves ?? Array.Empty<RayTracingAddressMove>())
+            {
+                if ((move.Address & 15) != 0 || moves.ContainsKey(move.Address) ||
+                    move.Module < 0 || move.Module >= ranges.Length || move.Address < ranges[move.Module].Address ||
+                    move.Address - ranges[move.Module].Address >= (ulong)ranges[move.Module].Length ||
+                    move.Offset < 0 || move.Offset > ranges[move.Module].Length ||
+                    move.OriginalLowWord >= 1ul << 32 || (move.OriginalLowWord & 0xfff) is not (0x802 or 0x882) ||
+                    !addressed.TryAdd(move.Address, move))
+                    throw new ArgumentException("Unsupported or duplicate code-address MOV relocation.");
+            }
+            AddressMoves = new ReadOnlyDictionary<ulong, RayTracingAddressMove>(addressed);
+            AddressBase = MembershipBase + functions.Max(x => x.LogicalId) / 32 + 1;
+            ParameterWords = (AddressBase + 2 * ranges.Length + 3) & ~3;
             Entries = Array.AsReadOnly(functions);
             Modules = Array.AsReadOnly(ranges);
             LogicalMoves = new ReadOnlyDictionary<ulong, RayTracingLogicalMove>(moves);
@@ -86,7 +112,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             // silently charged to the guest's independently checked arena.
             int raygen = functions.Where(x => x.Stage == RayTracingStage.RayGeneration).Max(x => x.FrameBytes);
             int callback = functions.Where(x => x.Stage != RayTracingStage.RayGeneration).Select(x => x.FrameBytes).DefaultIfEmpty().Max();
-            LocalMemoryBytes = checked((Math.Max(32, raygen + callback) + 31) & ~31);
+            LocalMemoryBytes = checked((Math.Max(32, raygen + callback) + NativeStackBytes + 31) & ~31);
             if (LocalMemoryBytes > 0x10000) throw new ArgumentException("RT continuation arena exceeds 64 KiB.");
         }
     }

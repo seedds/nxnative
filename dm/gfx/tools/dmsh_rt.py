@@ -20,6 +20,10 @@ class InvalidModule(ValueError):
 
 class RelocationKind(IntEnum):
     LOGICAL_ID_MOV = -56
+    # The low and high words of a module-relative code address: the MOV / UMOV
+    # pair that loads the constant tables RTCore appends after a region's code.
+    CODE_ADDRESS_LOW = 56
+    CODE_ADDRESS_HIGH = 57
 
 
 @dataclass(frozen=True)
@@ -116,7 +120,14 @@ class LinkedRegion:
 @dataclass(frozen=True)
 class PlannedRelocation:
     relocation: Relocation
-    target_logical_id: int
+    target_logical_id: int   # 0 for a code-address relocation
+
+
+@dataclass(frozen=True)
+class PlannedAddress:
+    relocation: Relocation
+    code_offset: int   # within the module's code
+    high: bool
 
 
 @dataclass(frozen=True)
@@ -124,6 +135,7 @@ class LinkPlan:
     fingerprint: bytes
     regions: tuple[LinkedRegion, ...]
     relocations: tuple[PlannedRelocation, ...]
+    addresses: tuple[PlannedAddress, ...] = ()
 
 
 def _require(condition: bool, message: str) -> None:
@@ -432,10 +444,10 @@ def make_link_plan(module: Module, logical_ids: Sequence[int], *,
         for ri in range(cursor, cursor + count):
             linked.append(LinkedRegion(ids[ri], ei, ri, module.regions[ri]))
         cursor += count
-    plans = []
+    plans, addresses = [], []
     sites = set()
     for r in module.relocations:
-        _require(r.kind == RelocationKind.LOGICAL_ID_MOV, f'unsupported executable relocation kind {r.kind}')
+        _require(r.kind in tuple(RelocationKind), f'unsupported executable relocation kind {r.kind}')
         _require(r.addend == 0 and r.tail == 0, 'unsupported logical MOV addend or trailing field')
         _require(r.template < (1 << 32) and r.template & 0xfff in (0x802, 0x882),
                  'unsupported logical MOV template')
@@ -443,5 +455,10 @@ def make_link_plan(module: Module, logical_ids: Sequence[int], *,
         _require(source == r.template, 'logical MOV template disagrees with original instruction')
         _require(r.instruction_offset not in sites, 'duplicate relocation instruction')
         sites.add(r.instruction_offset)
-        plans.append(PlannedRelocation(r, ids[r.target]))
-    return LinkPlan(module.fingerprint, tuple(linked), tuple(plans))
+        if r.kind == RelocationKind.LOGICAL_ID_MOV:
+            plans.append(PlannedRelocation(r, ids[r.target]))
+        else:
+            # The immediate the MOV carries is the 32-bit half of the address (zero before linking).
+            _require(0 <= r.target <= len(module.code), 'code-address relocation outside its module')
+            addresses.append(PlannedAddress(r, r.target, r.kind == RelocationKind.CODE_ADDRESS_HIGH))
+    return LinkPlan(module.fingerprint, tuple(linked), tuple(plans), tuple(addresses))

@@ -258,7 +258,10 @@ static partial class SwshXlate
             (ulong)node["address"], (int)node["id"], (int)node["owner"], (RayTracingStage)(int)node["kind"], (int)node["frame"])).ToArray();
         var modules = spec["modules"].AsArray().Select(node => new RayTracingModuleRange((ulong)node["address"], (int)node["length"])).ToArray();
         var moves = spec["moves"].AsArray().Select(node => new RayTracingLogicalMove((ulong)node["address"], (ulong)node["template"], (int)node["id"])).ToArray();
-        return new RayTracingProgram(entries, modules, moves, (int)spec["core_offset"], (int)spec["descriptor_offset"]);
+        var addresses = (spec["addresses"] as JsonArray ?? new JsonArray()).Select(node => new RayTracingAddressMove(
+            (ulong)node["address"], (ulong)node["template"], (int)node["module"], (int)node["offset"], (bool)node["high"])).ToArray();
+        return new RayTracingProgram(entries, modules, moves, (int)spec["core_offset"], (int)spec["descriptor_offset"],
+            addresses, (int?)spec["native_stack_bytes"] ?? 0);
     }
 
     static int Main(string[] args)
@@ -323,7 +326,7 @@ static partial class SwshXlate
                     ["version"] = 1, ["scene_binding"] = RayTracingProgram.SceneBinding,
                     ["parameters_binding"] = RayTracingProgram.ParametersBinding, ["errors_binding"] = RayTracingProgram.ErrorsBinding,
                     ["instance_sbt_binding"] = RayTracingProgram.InstanceSbtBinding,
-                    ["parameter_words"] = (RayTracingProgram.MembershipBase + (rt.Entries.Max(e => e.LogicalId) / 32 + 1) + 3) & ~3,
+                    ["parameter_words"] = rt.ParameterWords, ["address_base"] = rt.AddressBase, ["native_stack_bytes"] = rt.NativeStackBytes,
                     ["image_class_base"] = RayTracingProgram.ImageClassBase, ["membership_base"] = RayTracingProgram.MembershipBase,
                     ["local_bytes"] = rt.LocalMemoryBytes, ["local_bias"] = rt.LocalMemoryBias,
                     ["core_offset"] = rt.CoreOffset, ["descriptor_offset"] = rt.DescriptorOffset,

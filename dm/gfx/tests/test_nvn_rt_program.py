@@ -24,6 +24,13 @@ from test_dmsh_rt_build import record
 from test_dmsh_rt_compile import run_rt_catalog_build
 
 
+
+def _parameter_extent(plan):
+    # Membership words from 24, one per 32 logical IDs, then two words of code address per module (dmsh_rt_compile.reflection)
+    address_base = 24 + max(e['id'] for e in plan.rt['entries']) // 32 + 1
+    return dict(parameter_words=(address_base + 2 * len(plan.modules) + 3) & ~3, address_base=address_base,
+                native_stack_bytes=plan.native_stack_bytes)
+
 def _build_fixture_group(specs, *, fingerprint, code_salt, key_name=None):
     records = []
     for i, (kind, regions, frame) in enumerate(specs):
@@ -35,7 +42,7 @@ def _build_fixture_group(specs, *, fingerprint, code_salt, key_name=None):
         records.append(dict(key=key, control=control, code=bytes(code)))
     plan = make_job(records)
     runtime = dict(version=1, scene_binding=1, parameters_binding=2, errors_binding=3, instance_sbt_binding=4,
-                   parameter_words=28, local_bytes=plan.local_memory_bytes, local_bias=65536, image_class_base=16,
+                   **_parameter_extent(plan), local_bytes=plan.local_memory_bytes, local_bias=65536, image_class_base=16,
                    membership_base=24, core_offset=0, descriptor_offset=320, entries=plan.rt['entries'],
                    as_slots_by_module={str(module.address): [] if module.entries[0].kind == 8 else [3]
                                        for module in plan.modules})
@@ -103,7 +110,7 @@ class RayTracingProgram(unittest.TestCase):
 
         def build_refl(plan, key, chain):
             runtime = dict(version=1, scene_binding=1, parameters_binding=2, errors_binding=3, instance_sbt_binding=4,
-                           parameter_words=28, local_bytes=plan.local_memory_bytes, local_bias=65536, image_class_base=16,
+                           **_parameter_extent(plan), local_bytes=plan.local_memory_bytes, local_bias=65536, image_class_base=16,
                            membership_base=24, core_offset=0, descriptor_offset=320, entries=plan.rt['entries'],
                            as_slots_by_module={str(m.address): [] if m.entries[0].kind == 8 else [3] for m in plan.modules})
             res = dict(rt=runtime, notes=[], cbufs=[], sbufs=[], textures=[], images=[])

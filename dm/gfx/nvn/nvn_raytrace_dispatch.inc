@@ -87,6 +87,7 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
     rtd_u64(p, 0, rt->tag); rtd_u64(p, 8, root); rtd_u32(p, 24, scene.instance_count);
     rtd_u64(p, 32, dp->miss.size); rtd_u64(p, 40, dp->hit.size); rtd_u64(p, 48, dp->callable.size);
     memcpy(p + DMSH_RT_MEMBERSHIP * 4u, rt->membership.bytes, rt->membership.length);
+    memcpy(p + library->addressBase * 4u, rt->codeAddresses.bytes, rt->codeAddresses.length);
     rt_argument_values values = {.scene=scene.resource_id, .parameters=parameters.gpuAddress+po, .errors=errors.gpuAddress+eo,
         .instance_sbt=scene.instance_sbt_offsets, .bank0=library->bank0.gpuAddress, .bank3=constants.gpuAddress+co};
     os_unfair_lock_lock(&g_rmu);

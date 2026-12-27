@@ -67,6 +67,15 @@ class PlannedMove:
 
 
 @dataclass(frozen=True)
+class PlannedAddress:
+    address: int   # the MOV / UMOV in the linked image
+    template: int
+    module: int    # index into BuiltJob.modules: the host supplies that module's code address
+    offset: int    # within that module's code
+    high: bool
+
+
+@dataclass(frozen=True)
 class BuiltJob:
     code: bytes
     modules: tuple[PlannedModule, ...]
@@ -74,6 +83,8 @@ class BuiltJob:
     layout: tuple[ResourceLayout, ...]
     fingerprint: bytes
     local_memory_bytes: int
+    addresses: tuple[PlannedAddress, ...] = ()
+    native_stack_bytes: int = 0
 
     @property
     def module_entries(self) -> Mapping[int, tuple[PlannedEntry, ...]]:
@@ -90,6 +101,9 @@ class BuiltJob:
             'modules': [{'address': module.address, 'length': module.length} for module in self.modules],
             'entries': [entry.job_record() for module in self.modules for entry in module.entries],
             'moves': [dict(address=move.address, template=move.template, id=move.id) for move in self.moves],
+            'addresses': [dict(address=a.address, template=a.template, module=a.module, offset=a.offset, high=a.high)
+                          for a in self.addresses],
+            'native_stack_bytes': self.native_stack_bytes,
         }
 
     @property
@@ -149,10 +163,14 @@ def _parse_record(control: bytes, code: bytes) -> Module:
     return parse_module(control[offset:offset + size], code)
 
 
+def _native_stack(module: Module) -> int:
+    # RTCore's module-scope bytes (the prologue's R1 carve) plus the entry's own spill area.
+    return max((module.native_module160_bytes + e.native_stack_bytes for e in module.entries), default=0)
+
+
 def _module(control: bytes, code: bytes) -> Module:
     module = _parse_record(control, code)
-    _require(module.native_module160_bytes == 0 and all(e.native_stack_bytes == 0 for e in module.entries),
-             'unsupported native RT stack requirement')
+    _require(_native_stack(module) <= 0x4000, 'native RT stack exceeds 16 KiB')
     _require(all(e.kind == 0 or len(e.regions) == 1 for e in module.entries),
              'unsupported non-raygen continuation regions')
     _require(all(e.continuation_frame_bytes <= 0x10000 for e in module.entries),
@@ -223,6 +241,7 @@ def make_job(records: Iterable[Mapping]) -> BuiltJob:
     fingerprint, layout = b'', ()
     next_id = 1
     raygen_frame, callback_frame = -1, 0
+    addresses, native_stack = [], 0
     for key, (control, code) in sorted(unique.items()):
         module = _module(control, code)
         _require(next_id + len(module.regions) <= 0x8000, 'RT library exceeds positive signed16 logical IDs')
@@ -254,9 +273,14 @@ def make_job(records: Iterable[Mapping]) -> BuiltJob:
                                      _sha(code), tuple(entries)))
         moves.extend(PlannedMove(address + m.relocation.instruction_offset, m.relocation.template,
                                  m.target_logical_id) for m in plan.relocations)
+        addresses.extend(PlannedAddress(address + a.relocation.instruction_offset, a.relocation.template,
+                                        len(modules) - 1, a.code_offset, a.high) for a in plan.addresses)
+        native_stack = max(native_stack, _native_stack(module))
         next_id += len(module.regions)
     _require(raygen_frame >= 0, 'RT library has no ray-generation entry')
-    arena = (max(32, raygen_frame + callback_frame) + 31) & -32
+    # The native stack sits below the continuation frames; 16 more bytes for the prologue's 16-byte alignment.
+    stack = (native_stack + 16 + 31) & -32 if native_stack else 0
+    arena = (max(32, raygen_frame + callback_frame) + stack + 31) & -32
     _require(arena <= 0x10000, 'RT continuation arena exceeds 64 KiB')
     return BuiltJob(bytes(image), tuple(modules), tuple(sorted(moves, key=lambda m: m.address)),
-                    layout, fingerprint, arena)
+                    layout, fingerprint, arena, tuple(sorted(addresses, key=lambda a: a.address)), stack)

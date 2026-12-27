@@ -60,8 +60,11 @@ def resources() -> dict:
 def runtime(plan) -> dict:
     # Independent public writer extent and reserved ABI constants. Entry records
     # are passed through by the compiler and must match the validated plan.
+    # Membership words from 24, one per 32 logical IDs, then two words of code address per module
+    address_base = 24 + max(e['id'] for e in plan.rt['entries']) // 32 + 1
     return dict(version=1, scene_binding=1, parameters_binding=2, errors_binding=3, instance_sbt_binding=4,
-                parameter_words=28, local_bytes=96, local_bias=65536, image_class_base=16,
+                parameter_words=(address_base + 2 * len(plan.modules) + 3) & ~3, address_base=address_base,
+                native_stack_bytes=plan.native_stack_bytes, local_bytes=96, local_bias=65536, image_class_base=16,
                 membership_base=24, core_offset=0, descriptor_offset=320, entries=plan.rt['entries'],
                 as_slots_by_module={str(module.address): [3] for module in plan.modules})
 
@@ -284,7 +287,9 @@ class RtCompile(unittest.TestCase):
             dict(address=0, id=1, owner=1, kind=0, frame=96, entry_index=0, region_index=0),
             dict(address=32, id=2, owner=1, kind=0, frame=96, entry_index=0, region_index=1)])
         self.assertEqual(json.loads(json.dumps(result)), result)
-        for field in ('version', 'core_offset', 'descriptor_offset', 'local_bytes', 'parameter_words', 'scene_binding'):
+        self.assertEqual(result['rt']['module_index'], {'0000000000000001': 0})
+        for field in ('version', 'core_offset', 'descriptor_offset', 'local_bytes', 'parameter_words', 'scene_binding',
+                      'address_base', 'native_stack_bytes'):
             broken = dict(res, rt=dict(res['rt'], **{field: -1}))
             with self.subTest(field=field), self.assertRaises(ValueError):
                 rt.reflection(self.plan, source(), broken, 'test-chain')

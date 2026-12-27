@@ -170,7 +170,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 Require(c.ICompareGreaterOrEqualUnsigned(upper, high), 3, offset);
                 return (sum, upper);
             }
-            Operand ReadHandle(int baseOffset, Operand byteOffset, RayTracingStage stage, int extentWord)
+            // allowNull: a hit group with no closest hit (an any-hit module alone) has the handle of logical ID 0 (mtl_rt_group_handle)
+            Operand ReadHandle(int baseOffset, Operand byteOffset, RayTracingStage stage, int extentWord, bool allowNull = false)
             {
                 Require(Equal(And(byteOffset, Const(31)), Const(0)), 3, byteOffset);
                 if (extentWord >= 0)
@@ -194,9 +195,10 @@ namespace Ryujinx.Graphics.Shader.Translation
                 Operand primary = Const(0);
                 foreach (RayTracingEntry entry in program.Entries.Where(e => e.Stage == stage && e.OwnerId == e.LogicalId))
                     primary = Or(primary, Equal(id, Const(entry.LogicalId)));
-                Require(primary, 4, id);
+                Operand none = allowNull ? Equal(id, Const(0)) : Const(0);
+                Require(Or(primary, none), 4, id);
                 Operand maskWord = DynamicP(c.IAdd(Const(RayTracingProgram.MembershipBase), c.ShiftRightU32(id, Const(5))));
-                Require(c.ICompareNotEqual(And(c.ShiftRightU32(maskWord, And(id, Const(31))), Const(1)), Const(0)), 4, id);
+                Require(Or(c.ICompareNotEqual(And(c.ShiftRightU32(maskWord, And(id, Const(31))), Const(1)), Const(0)), none), 4, id);
                 return id;
             }
 
@@ -262,7 +264,19 @@ namespace Ryujinx.Graphics.Shader.Translation
             SetR(17, Hit(1)); SetR(20, record); SetR(38, Hit(2));
             SetR(39, c.ConditionalSelect(c.ICompareNotEqual(Hit(6), Const(0)), Const(unchecked((int)0xfe000000)), Const(unchecked((int)0xff000000))));
             SetR(40, Hit(4)); SetR(41, Hit(7)); SetR(42, Hit(8));
-            SetR(21, ReadHandle(0x48, record, RayTracingStage.ClosestHit, 10));
+            Operand closest = ReadHandle(0x48, record, RayTracingStage.ClosestHit, 10, allowNull: true);
+            Operand noClosest = Label();
+            c.BranchIfTrue(noClosest, Equal(closest, Const(0)));
+            SetR(21, closest);
+            c.Branch(loop);
+            // No closest hit: the trace returns to the ray-gen's continuation as a closest hit's return (-3) would, the payload as it left it
+            c.MarkLabel(noClosest);
+            Operand skipTo = And(R(23), Const(0xffff));
+            Operand skipAllowed = Const(0);
+            foreach (RayTracingEntry entry in program.Entries.Where(e => e.Stage == RayTracingStage.RayGeneration && e.OwnerId != e.LogicalId))
+                skipAllowed = Or(skipAllowed, And(Equal(launch, Const(entry.OwnerId)), Equal(skipTo, Const(entry.LogicalId))));
+            Require(skipAllowed, 5, skipTo, launch);
+            SetR(21, skipTo);
             c.Branch(loop);
             c.MarkLabel(miss);
             SetR(21, ReadHandle(0x40, R(20), RayTracingStage.Miss, 8));

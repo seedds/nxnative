@@ -278,7 +278,7 @@ void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *
     // A group names up to three modules (-1: none). Hit groups pair a closest hit with an any-hit module (Indiana Jones and the
     // Great Circle). Traces are opaque (the trace checks its flags), so an any-hit module never runs: the handle is the other
     // module's. The any-hit ones are noted once per group.
-    NSDictionary *primary = nil, *kinds[3] = {nil, nil, nil}; int anyhit = 0;
+    NSDictionary *primary = nil; int anyhit = 0;
     for (int i = 0; i < 3; i++) {
         if (indices[i] == -1) continue;
         if (indices[i] < 0 || (NSUInteger)indices[i] >= rt->modules.count)
@@ -289,14 +289,21 @@ void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *
             own = entry;
         }
         if (!own) MDIE("[RED] shader-group module %d has no primary entry", indices[i]);
-        kinds[i] = own;
         if ([own[@"kind"] unsignedIntValue] == 5) { anyhit++; continue; }
         if (primary) MDIE("[RED] RT shader group (%d, %d, %d) has two modules that are not any-hit", indices[0], indices[1], indices[2]);
         primary = own;
     }
-    if (!primary) MDIE("[RED] RT shader group (%d, %d, %d): no closest-hit, miss, ray-generation or callable module (kinds %d %d %d)",
-                       indices[0], indices[1], indices[2], kinds[0] ? [kinds[0][@"kind"] intValue] : -1,
-                       kinds[1] ? [kinds[1][@"kind"] intValue] : -1, kinds[2] ? [kinds[2][@"kind"] intValue] : -1);
+    if (!primary && !anyhit) MDIE("[RED] RT shader group (%d, %d, %d) names no module", indices[0], indices[1], indices[2]);
+    if (!primary) {
+        // Any-hit alone: a hit group with no closest hit. Logical ID 0 of the closest-hit kind, which the scheduler takes as "return to the
+        // ray-gen" (RayTracingDriver: no closest hit)
+        uint32_t words[4] = {7u << 16, 0, (uint32_t)rt->tag, (uint32_t)(rt->tag >> 32)};
+        memcpy(out16, words, sizeof words);
+        static NSMutableSet *bare; if (!bare) bare = [NSMutableSet set];
+        NSString *tuple = [NSString stringWithFormat:@"%llu:%d:%d:%d", (unsigned long long)rt->tag, indices[0], indices[1], indices[2]];
+        if (![bare containsObject:tuple]) { [bare addObject:tuple]; MLOG("RT shader group (%d, %d, %d): any-hit only, no closest hit", indices[0], indices[1], indices[2]); }
+        return;
+    }
     if (anyhit) {
         static NSMutableSet *noted; if (!noted) noted = [NSMutableSet set];
         NSString *tuple = [NSString stringWithFormat:@"%llu:%d:%d:%d", (unsigned long long)rt->tag, indices[0], indices[1], indices[2]];

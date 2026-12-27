@@ -140,7 +140,7 @@ static NvRayLibrary *rtp_library(NSString *name) {
             uint32_t logical, owner, kind, frame, entryIndex, regionIndex;
             if (!rtp_u32(function[@"id"], &logical) || !logical || logical > INT16_MAX || byId[@(logical)] ||
                 !rtp_u32(function[@"owner"], &owner) || !owner || owner > INT16_MAX ||
-                !rtp_u32(function[@"kind"], &kind) || (kind != 0 && kind != 7 && kind != 8) ||
+                !rtp_u32(function[@"kind"], &kind) || (kind != 0 && kind != 5 && kind != 7 && kind != 8) ||
                 !rtp_u32(function[@"frame"], &frame) || frame > o->localBytes ||
                 !rtp_u32(function[@"entry_index"], &entryIndex) || !rtp_u32(function[@"region_index"], &regionIndex) ||
                 (regionIndex == 0 ? (owner != logical || owners[@(entryIndex)] != nil) :
@@ -207,7 +207,7 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         return rtp_error("initialization requires a fresh program");
     if (count <= 0 || !modules) return rtp_error("initialization requires a nonempty module array");
     if ((uint64_t)count > (UINT64_MAX - (uintptr_t)modules) / sizeof *modules) return rtp_error("module descriptor array overflows its address range");
-    if (traceDepth != 1 || callableDepth || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
+    if (traceDepth != 1 || callableDepth > 2 || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
     NvRayLibrary *library = nil; NSString *libraryName = nil;
     NSMutableArray *snapshots = [NSMutableArray array]; NSMutableSet<NSNumber *> *asSlots = [NSMutableSet set];
     NSMutableData *membership = nil, *codeAddresses = nil;

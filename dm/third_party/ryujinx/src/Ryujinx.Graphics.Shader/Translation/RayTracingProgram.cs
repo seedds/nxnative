@@ -5,7 +5,7 @@ using System.Linq;
 
 namespace Ryujinx.Graphics.Shader.Translation
 {
-    public enum RayTracingStage { RayGeneration = 0, ClosestHit = 7, Miss = 8 }
+    public enum RayTracingStage { RayGeneration = 0, AnyHit = 5, ClosestHit = 7, Miss = 8 }
 
     // Addresses describe the caller's immutable linked input image. Logical IDs
     // belong to this backend, not to an RTCore build or a game's function names.
@@ -25,6 +25,9 @@ namespace Ryujinx.Graphics.Shader.Translation
         public const int SceneBinding = 1, ParametersBinding = 2, ErrorsBinding = 3, InstanceSbtBinding = 4;
         public const int ImageClassBase = 16, ImageClassCount = 8, MembershipBase = ImageClassBase + ImageClassCount;
         public IReadOnlyList<RayTracingEntry> Entries { get; }
+        // Entries the scheduler calls. Any-hit entries stay in the catalog but are never decoded: every trace the
+        // scheduler accepts is opaque, so no any-hit shader runs (RayTracingDriver checks the ray flags).
+        public IReadOnlyList<RayTracingEntry> CalledEntries => Entries.Where(e => e.Stage != RayTracingStage.AnyHit).ToArray();
         public IReadOnlyList<RayTracingModuleRange> Modules { get; }
         public IReadOnlyDictionary<ulong, RayTracingLogicalMove> LogicalMoves { get; }
         public IReadOnlyDictionary<ulong, RayTracingAddressMove> AddressMoves { get; }
@@ -72,7 +75,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 if ((entry.Address & 15) != 0 || !Inside(entry.Address) ||
                     entry.LogicalId <= 0 || entry.LogicalId >= 0x8000 || !ids.TryAdd(entry.LogicalId, entry) ||
                     !addresses.Add(entry.Address) || entry.FrameBytes < 0 || entry.FrameBytes > 0x10000 ||
-                    entry.Stage is not (RayTracingStage.RayGeneration or RayTracingStage.ClosestHit or RayTracingStage.Miss))
+                    entry.Stage is not (RayTracingStage.RayGeneration or RayTracingStage.AnyHit or RayTracingStage.ClosestHit or RayTracingStage.Miss))
                     throw new ArgumentException("Invalid or duplicate RT entry point.");
             }
             foreach (RayTracingEntry entry in functions)

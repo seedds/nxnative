@@ -428,7 +428,7 @@ def make_link_plan(module: Module, logical_ids: Sequence[int], *,
     # it must not be treated as callable machine code.
     _require(module.module_fields == (0, 3, 7), 'unsupported executable module fields')
     _require(all(r.selector == -1 for r in module.regions), 'unsupported internal region selector')
-    _require(all(e.kind in (0, 7, 8) for e in module.entries), 'unsupported executable entry kind')
+    _require(all(e.kind in (0, 5, 7, 8) for e in module.entries), 'unsupported executable entry kind')
     _require(all(r.kind == 3 for r in module.resources), 'unsupported executable resource kind')
     _require(all(len(r.data) <= r.size for r in module.resources), 'resource initializer exceeds extent')
     _require(len({r.name for r in module.resources}) == len(module.resources), 'duplicate resource symbols')

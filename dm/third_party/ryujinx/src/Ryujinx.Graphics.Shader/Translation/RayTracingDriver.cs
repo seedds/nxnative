@@ -215,7 +215,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             Operand executedRaygen = Const(0);
             foreach (RayTracingEntry entry in program.Entries.Where(e => e.Stage == RayTracingStage.RayGeneration))
                 executedRaygen = Or(executedRaygen, Equal(selected, Const(entry.LogicalId)));
-            var calls = program.Entries.Select(entry => (Entry: entry, Label: Label())).ToArray();
+            var calls = program.CalledEntries.Select(entry => (Entry: entry, Label: Label())).ToArray();
             foreach (var call in calls) c.BranchIfTrue(call.Label, Equal(selected, Const(call.Entry.LogicalId)));
             Abort(5, selected, Const(-1));
             foreach (var call in calls)

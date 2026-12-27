@@ -89,7 +89,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public static void ValidateDecoded(DecodedProgram decoded, RayTracingProgram program)
         {
-            HashSet<ulong> entries = program.Entries.Select(x => x.Address).ToHashSet();
+            HashSet<ulong> entries = program.CalledEntries.Select(x => x.Address).ToHashSet();
             if (decoded.Count() != entries.Count)
             {
                 throw new InvalidOperationException("Every declared RT entry must be decoded exactly once.");

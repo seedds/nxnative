@@ -60,6 +60,10 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public ShaderProperties Properties { get; }
 
+        // nxnative: ray-tracing programs make thousands of raw accesses per function; their helpers then load the gmem header (GlobalToStorage)
+
+        public bool RawHelpersLoadHeader { get; set; }
+
         public ResourceReservations Reservations { get; }
 
         // nxnative: TranslationFlags.MetalUniformBounds

@@ -82,7 +82,60 @@ namespace Ryujinx.Graphics.Shader.Translation
             return result.GetOperations();
         }
 
-        public static Operation[] Lower(Operation[] code, int stateMemory, int faultMemory = -1)
+        // What a native function, with everything it calls, may read and may write of the shared bank
+        public sealed class Summary
+        {
+            public readonly HashSet<int> Reads = new(), Writes = new(), Calls = new();
+        }
+
+        // Per function, closed over its callees. Function 0 (the driver) is not native and gets no summary.
+        public static Summary[] Summarize(IReadOnlyList<Operation[]> functions)
+        {
+            Summary[] summaries = new Summary[functions.Count];
+            for (int i = 1; i < functions.Count; i++)
+            {
+                Summary summary = summaries[i] = new();
+                foreach (Operation operation in functions[i])
+                {
+                    for (int index = 0; index < operation.SourcesCount; index++)
+                    {
+                        if (operation.GetSource(index) is Operand { Type: OperandType.Register } source && Slot(source.GetRegister()) is int slot and >= 0)
+                            summary.Reads.Add(slot);
+                    }
+                    for (int index = 0; index < operation.DestsCount; index++)
+                    {
+                        if (operation.GetDest(index) is Operand { Type: OperandType.Register } destination && Slot(destination.GetRegister()) is int slot and >= 0)
+                            summary.Writes.Add(slot);
+                    }
+                    if (operation.Inst == Instruction.Call && operation.SourcesCount == 1 &&
+                        operation.GetSource(0) is Operand { Type: OperandType.Constant } target)
+                    {
+                        if (target.Value <= 0 || target.Value >= functions.Count)
+                            throw new InvalidOperationException("Native calls require a direct void target and shared architectural state.");
+                        summary.Calls.Add(target.Value);
+                    }
+                }
+            }
+            for (bool changed = true; changed;)
+            {
+                changed = false;
+                for (int i = 1; i < functions.Count; i++)
+                {
+                    foreach (int callee in summaries[i].Calls)
+                    {
+                        int before = summaries[i].Reads.Count + summaries[i].Writes.Count;
+                        summaries[i].Reads.UnionWith(summaries[callee].Reads);
+                        summaries[i].Writes.UnionWith(summaries[callee].Writes);
+                        changed |= summaries[i].Reads.Count + summaries[i].Writes.Count != before;
+                    }
+                }
+            }
+            return summaries;
+        }
+
+        // summaries: a call publishes only the slots its callee may read or write, and imports only those it may write.
+        // A callee that writes a slot on some paths flushes its imported value on the others, so may-writes are published too.
+        public static Operation[] Lower(Operation[] code, int stateMemory, int faultMemory = -1, Summary[] summaries = null)
         {
             SortedSet<int> written = new();
             foreach (Operation operation in code)
@@ -105,18 +158,20 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             List<Operation> result = new();
-            void Import()
+            void Import(HashSet<int> only = null)
             {
                 for (int slot = 0; slot < Words; slot++)
                 {
+                    if (only != null && !only.Contains(slot)) continue;
                     result.Add(new Operation(Instruction.Load, StorageKind.LocalMemory,
                         Register(FromSlot(slot)), Const(stateMemory), Const(slot)));
                 }
             }
-            void Flush()
+            void Flush(Summary callee = null)
             {
                 foreach (int slot in written)
                 {
+                    if (callee != null && !callee.Reads.Contains(slot) && !callee.Writes.Contains(slot)) continue;
                     result.Add(new Operation(Instruction.Store, StorageKind.LocalMemory,
                         null, Const(stateMemory), Const(slot), Register(FromSlot(slot))));
                 }
@@ -138,15 +193,16 @@ namespace Ryujinx.Graphics.Shader.Translation
                     {
                         throw new InvalidOperationException("Native calls require a direct void target and shared architectural state.");
                     }
-                    Flush();
+                    Summary callee = summaries != null && operation.GetSource(0).Value < summaries.Length ? summaries[operation.GetSource(0).Value] : null;
+                    Flush(callee);
                     result.Add(operation);
-                    Import();
+                    Import(callee?.Writes);
                     if (faultMemory >= 0)
                     {
                         Operand fault = Local(), valid = Label();
                         result.Add(new Operation(Instruction.Load, StorageKind.LocalMemory, fault, Const(faultMemory), Const(0)));
                         result.Add(new Operation(Instruction.BranchIfFalse, valid, fault));
-                        Flush();
+                        // A fault aborts the launch (RayTracingDriver): no shader reads the bank after it
                         result.Add(new Operation(Instruction.Return, null));
                         result.Add(new Operation(Instruction.MarkLabel, valid));
                     }
@@ -159,7 +215,12 @@ namespace Ryujinx.Graphics.Shader.Translation
                     }
                     // Callee-only effects stay in the bank, even for a caller
                     // which writes no architectural registers of its own.
-                    Flush();
+                    // A fault return (CheckLocalMemory: the fault word set just before) aborts the launch, so it publishes nothing.
+                    if (!(faultMemory >= 0 && result.Count > 0 && result[^1] is Operation
+                        {
+                            Inst: Instruction.Store, StorageKind: StorageKind.LocalMemory, SourcesCount: 3,
+                        } fault && fault.GetSource(0) is { Type: OperandType.Constant } id && id.Value == faultMemory &&
+                        fault.GetSource(2) is { Type: OperandType.Constant } faultCode && faultCode.Value != 0)) Flush();
                     result.Add(operation);
                 }
                 else

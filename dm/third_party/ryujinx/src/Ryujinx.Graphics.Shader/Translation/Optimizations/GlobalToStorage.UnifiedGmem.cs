@@ -782,7 +782,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             EmitterContext context = new();
             Operand baseLo = Argument(0);
             Operand baseHi = Argument(1);
-            UnifiedHdr hdr = UnifiedHdrFromArgs(2);
+            UnifiedHdr hdr = gtsContext.HelpersLoadHdr ? LoadUnifiedHdr(context, mapBinding) : UnifiedHdrFromArgs(2);
 
             int[] baseMem = resourceManager.GetRawBaseMemory();
             var r = EmitUnifiedLookup(gtsContext, context, mapBinding, hdr, baseLo, baseHi, 1);
@@ -797,7 +797,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             StoreRawBaseMem(context, baseMem, poolLoLo, poolLoHi, poolHiLo, poolHiHi, r.DeltaLo, r.DeltaHi);
             context.Return(r.MapIdx);
 
-            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_raw_inv_base", true, 2 + UnifiedHdrWordCount, 0);
+            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_raw_inv_base", true, 2 + (gtsContext.HelpersLoadHdr ? 0 : UnifiedHdrWordCount), 0);
             return gtsContext.RawInvBaseFunction = gtsContext.AddRawHelperFunction(function);
         }
 
@@ -813,7 +813,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return;
             }
 
-            UnifiedHdr hdr = EnsureHoistedUnifiedHdr(gtsContext, mapBinding, fallbackNode);
             Operand bLo = invBase.BaseLo;
             Operand bHi = invBase.BaseHi;
 
@@ -825,12 +824,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             int invFn = GetRawInvBaseFunction(gtsContext, resourceManager, mapBinding);
             int[] baseMem = resourceManager.GetRawBaseMemory();
             Operand mapIdx = Local();
-            Operand[] callArgs = new Operand[3 + UnifiedHdrWordCount];
+            Operand[] callArgs = new Operand[3 + (gtsContext.HelpersLoadHdr ? 0 : UnifiedHdrWordCount)];
             callArgs[0] = Const(invFn);
             callArgs[1] = bLo;
             callArgs[2] = bHi;
             int pos = 3;
-            hdr.CopyTo(callArgs, ref pos);
+            if (!gtsContext.HelpersLoadHdr) EnsureHoistedUnifiedHdr(gtsContext, mapBinding, fallbackNode).CopyTo(callArgs, ref pos);
 
             invBase.HoistBlock.Append(new Operation(Instruction.Call, mapIdx, callArgs));
             var (pLoLo, pLoHi, pHiLo, pHiHi, dLo, dHi) = LoadRawBaseMem(op => invBase.HoistBlock.Append(op), baseMem);

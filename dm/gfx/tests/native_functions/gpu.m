@@ -88,8 +88,10 @@ int main(int argc,const char **argv) { @autoreleasepool {
                     for(unsigned j=0;j<12;j++)hit[22+j]=bits(forward[i][j]);
                 }
             }else {
-                expected[base+7]=initial[base]+13;expected[base+3]=expected[base+7]+19;
-                expected[base+268]=initial[base+268]+23;expected[base+262]=1;
+                expected[base+7]=initial[base]+13;
+                // Ray 1 faults in the leaf (its store is out of range): a fault return publishes nothing, since the launch
+                // ends there, so the leaf's R3, uniform and flag writes stay unpublished; the caller's R7 was published at the call
+                if(!i){expected[base+3]=expected[base+7]+19;expected[base+268]=initial[base+268]+23;expected[base+262]=1;}
                 expected[base+344]=i?1:0;
                 if(!i){expected[base+339]=expected[base+3];expected[base+11]=0x1234;}
             }

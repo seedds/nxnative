@@ -268,6 +268,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             ControlFlowGraph[] cfgs = new ControlFlowGraph[functions.Length];
             RegisterUsage.FunctionRegisterUsage[] frus = new RegisterUsage.FunctionRegisterUsage[functions.Length];
             bool rayTracing = RayTracingProgram != null;
+            if (rayTracing) resourceManager.RawHelpersLoadHeader = true;
+            NativeFunctionState.Summary[] summaries = rayTracing ? NativeFunctionState.Summarize(Array.ConvertAll(functions, f => f.Code)) : null;
 
             for (int i = 0; i < functions.Length; i++)
             {
@@ -277,7 +279,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                     RayTracingControlFlow.ValidateOperations(code);
                     code = NativeFunctionState.CheckLocalMemory(code, resourceManager.LocalMemoryId, Continuations.Fault,
                         RayTracingProgram.LocalMemoryBias, RayTracingProgram.LocalMemoryBytes);
-                    code = NativeFunctionState.Lower(code, Continuations.Registers, Continuations.Fault);
+                    code = NativeFunctionState.Lower(code, Continuations.Registers, Continuations.Fault, summaries);
                 }
                 cfgs[i] = ControlFlowGraph.Create(code);
                 if (rayTracing && i != 0) NativeFunctionState.ValidateExits(cfgs[i]);

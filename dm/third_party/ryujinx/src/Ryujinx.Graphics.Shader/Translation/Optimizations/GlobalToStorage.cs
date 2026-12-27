@@ -93,6 +93,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public BasicBlock EntryBlock;
             public BasicBlock UnifiedHdrBlock;
             public UnifiedHdr? HoistedUnifiedHdr;
+            // nxnative: the raw helpers load the gmem header themselves instead of taking its 10 words per call (ResourceManager.RawHelpersLoadHeader)
+            public bool HelpersLoadHdr;
             public Operand HoistedZbLo;
             public Operand HoistedZbHi;
 
@@ -348,6 +350,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryRawGlobalMemory(), hasGlobalWrite, gpuAccessor.QueryConstantBuffer1Size() != 0)
             {
                 EntryBlock = blocks.Length > 0 ? blocks[0] : null,
+                HelpersLoadHdr = resourceManager.RawHelpersLoadHeader,
             };
 
             // Pre-collect SharedMemory/LocalMemory base-address stores so FindUniqueBaseAddressCb has complete visibility during raw coalescing discovery.
@@ -548,7 +551,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     LoopInvBase extraInvBase = null;
                     if (resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, 0, write: false, out int mapBinding))
                     {
-                        extraHdr = EnsureHoistedUnifiedHdr(gtsContext, mapBinding, node);
+                        if (!gtsContext.HelpersLoadHdr) extraHdr = EnsureHoistedUnifiedHdr(gtsContext, mapBinding, node);
                         if (gtsContext.RawInvBaseByOp.TryGetValue(operation, out LoopInvBase invBase))
                         {
                             EnsureLoopInvBaseEmitted(gtsContext, resourceManager, mapBinding, invBase, node);
@@ -761,7 +764,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return true;
             }
 
-            return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, count, hoistedHdr: true, fastInvBase: fastInvBase);
+            return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, count, hoistedHdr: !gtsContext.HelpersLoadHdr, fastInvBase: fastInvBase);
         }
 
         private static bool CanUseInlineStorageOp(Operation operation, TargetLanguage targetLanguage)
@@ -1110,7 +1113,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 {
                     return true;
                 }
-                return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, 1, hoistedHdr: true, fastInvBase: fastInvBase);
+                return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, 1, hoistedHdr: !gtsContext.HelpersLoadHdr, fastInvBase: fastInvBase);
             }
 
             if (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, targetCbs, out functionId))
@@ -1495,7 +1498,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 inArgumentsCount,
                 0);
 
-            functionId = hoistedHdr
+            // With HelpersLoadHdr the header-loading helper takes the hoisted ones' place, and their cache
+            functionId = hoistedHdr || gtsContext.HelpersLoadHdr
                 ? gtsContext.AddRawHoistedFunction(operation.Inst, operation.StorageKind, vectorCount, fastInvBase, function)
                 : gtsContext.AddFunction(operation, isMultiTarget: true, [], function);
 
@@ -2614,13 +2618,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand startLo = Argument(0);
             Operand startHi = Argument(1);
             Operand maxNeed = Argument(2);
-            UnifiedHdr hdr = UnifiedHdrFromArgs(3);
+            bool loadHdr = gtsContext.HelpersLoadHdr;
+            int hdrArgs = loadHdr ? 0 : UnifiedHdrWordCount;
+            UnifiedHdr hdr = loadHdr ? default : UnifiedHdrFromArgs(3);
 
             int[] baseMem = resourceManager.GetRawBaseMemory();
 
             if (fastInvBase)
             {
-                int ibOff = 3 + UnifiedHdrWordCount;
+                int ibOff = 3 + hdrArgs;
                 Operand pLoLo = Argument(ibOff + 0);
                 Operand pLoHi = Argument(ibOff + 1);
                 Operand pHiLo = Argument(ibOff + 2);
@@ -2644,6 +2650,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 context.MarkLabel(lblFastMiss);
             }
 
+            if (loadHdr) hdr = LoadUnifiedHdr(context, mapBinding);
             var r0 = EmitUnifiedLookup(gtsContext, context, mapBinding, hdr, startLo, startHi, 1);
             Operand hasNeed = context.ICompareNotEqual(maxNeed, Const(0));
             Operand ok0 = context.BitwiseAnd(r0.Ok, hasNeed);
@@ -2680,7 +2687,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 ControlFlowGraph.Create(context.GetOperations()).Blocks,
                 fastInvBase ? "dmsh_raw_base_fast" : "dmsh_raw_base",
                 true,
-                3 + UnifiedHdrWordCount + (fastInvBase ? 6 : 0),
+                3 + hdrArgs + (fastInvBase ? 6 : 0),
                 0);
             int fnId = gtsContext.AddRawHelperFunction(function);
             if (fastInvBase)
@@ -2916,7 +2923,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     }
                 }
 
-                UnifiedHdr hdr = EnsureHoistedUnifiedHdr(gtsContext, mapBinding, node);
                 bool useFastInv = g.InvBase != null;
                 if (useFastInv)
                 {
@@ -2926,13 +2932,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 int baseFn = GetRawBaseFunction(gtsContext, resourceManager, mapBinding, useFastInv);
                 int[] baseMem = resourceManager.GetRawBaseMemory();
                 Operand splitRet = Local();
-                Operand[] callArgs = new Operand[4 + UnifiedHdrWordCount + (useFastInv ? 6 : 0)];
+                Operand[] callArgs = new Operand[4 + (gtsContext.HelpersLoadHdr ? 0 : UnifiedHdrWordCount) + (useFastInv ? 6 : 0)];
                 callArgs[0] = Const(baseFn);
                 callArgs[1] = startLo;
                 callArgs[2] = startHi;
                 callArgs[3] = effMaxNeed;
                 int pos = 4;
-                hdr.CopyTo(callArgs, ref pos);
+                if (!gtsContext.HelpersLoadHdr) EnsureHoistedUnifiedHdr(gtsContext, mapBinding, node).CopyTo(callArgs, ref pos);
                 if (useFastInv)
                 {
                     g.InvBase.CopyTo(callArgs, ref pos, includeMapIdx: false);

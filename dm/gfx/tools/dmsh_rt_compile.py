@@ -189,7 +189,17 @@ def rewrite(source: str) -> str:
         source = dmsh_rewrite.raw_noinline(source)
     if 'dmsh_sparse_storage_' in source:
         source = dmsh_rewrite.sparse_storage_inline(source)
-    return dmsh_rewrite.max_threads(source, list(LOCAL))
+    return dmsh_rewrite.max_threads(_native_noinline(source), list(LOCAL))
+
+
+# spirv-cross writes each native RT function as `void _N(...)`, and Metal inlines them all into the one kernel: compile
+# time then grows with the square of the library (Indiana Jones and the Great Circle's 58-module pipeline, 14 MB of MSL:
+# 456 s inlined, 17 s not). Inlining changes no result.
+_NATIVE_FUNCTION = re.compile(r'(?m)^void (_\d+)\(')
+
+
+def _native_noinline(source: str) -> str:
+    return _NATIVE_FUNCTION.sub(r'__attribute__((noinline)) void \1(', source)
 
 
 def _run(command: list[str], *, key: str = KEY) -> None:

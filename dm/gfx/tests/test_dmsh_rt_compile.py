@@ -206,6 +206,15 @@ class RtCompile(unittest.TestCase):
         self.assertEqual(rewritten.count(barrier), 1)
         self.assertLess(rewritten.index(fence), rewritten.index(barrier))
 
+    def test_native_functions_are_not_inlined(self):
+        # spirv-cross's `void _N(...)` native functions only; helpers and the kernel keep their attributes
+        translated = source().replace('kernel void main0()', 'void _12(thread uint& a)\n{\n}\n\n'
+                                      'static inline void helper()\n{\n}\n\nkernel void main0()')
+        rewritten = rt.rewrite(translated)
+        self.assertIn('__attribute__((noinline)) void _12(thread uint& a)', rewritten)
+        self.assertIn('static inline void helper()', rewritten)
+        self.assertNotIn('noinline)) kernel', rewritten)
+
     def test_explicit_record_lengths_full_code_and_content_key(self):
         key, raw = keyed_record()
         parsed = rt.package_record(key, raw)

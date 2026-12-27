@@ -27071,6 +27071,8 @@ typedef struct {
     id<MTLBuffer> buf;
     uint64_t gpu;
     pool_ids dead, trans, pkg, spkg, spkg_fb;
+    pool_ids left;            // IDs whose texture the walk did not make (img_pool_elem's budget), tried again when there is room or a shader marked one
+    uint64_t left_frame, left_min;
 } img_pool;
 static img_pool g_ipool[IMG_POOLS]; static int g_ipool_next;
 static inline int img_spkg_covered(const img_pool *table, uint64_t vg, uint64_t sw) {
@@ -27235,7 +27237,35 @@ static void img_pool_explicit_ids(void) {   // caller holds g_rmu; maintains com
 }
 // One element of an image pool table: a view matching the shader's declared Metal type and pixel class (and writable when b->rw), or 0 (write sink) without logging mismatches
 // or triggering format-view upgrades on unrelated textures. Uses vc_get/vc_put directly so simultaneous image pools of different types or classes do not clobber r->im. Caller holds g_rmu.
-enum { IMG_POOL_TRANSIENT = 1, IMG_POOL_PKG = 2, IMG_POOL_RETIRED = 4, IMG_POOL_SPARSE = 8, IMG_POOL_SPARSE_FB = 16 };
+enum { IMG_POOL_TRANSIENT = 1, IMG_POOL_PKG = 2, IMG_POOL_RETIRED = 4, IMG_POOL_SPARSE = 8, IMG_POOL_SPARSE_FB = 16, IMG_POOL_LEFT = 32 };
+// What an image pool walk may still make. A table built whole makes the Metal texture of every candidate it views: Indiana Jones and the Great Circle's first ray
+// dispatch reads a writable 2D image pool of 27,480 candidates, and making 12,745 of them took the GPU from 8 to 18 GB, out of memory a few frames later. So textures
+// not made yet are made while the allocation stays under three fifths of the working set; past that only those a shader marked (img_seen_gpu), POOL_REQ_BYTES a frame
+// as pool_entry spends it, and the rest view the write sink until then
+static uint64_t g_ipool_room;
+static uint64_t img_pool_room(void) {
+    uint64_t cap = g_dev.recommendedMaxWorkingSetSize / 5 * 3, have = g_dev.currentAllocatedSize;
+    return have < cap ? cap - have : 0;
+}
+static int img_seen(int id_);
+static int img_left_due(const img_pool *t) {   // once a frame: left IDs and room for the smallest, or one a shader marked
+    if (!t->left.n || t->left_frame == atomic_load(&g_cur_frame)) return 0;
+    if (img_pool_room() >= t->left_min) return 1;
+    (void)pool_room();
+    if (g_walk_req >= POOL_REQ_BYTES) return 0;
+    for (int k = 0; k < t->left.n; k++) if (img_seen(t->left.v[k])) return 1;
+    return 0;
+}
+static void img_left_note(pool_ids *l, uint64_t *min, int id_) {
+    if (l->n < 0) return;
+    if (l->n == l->cap) { l->cap = l->cap ? l->cap * 2 : 64; l->v = realloc_or_die(l->v, (size_t)l->cap * sizeof *l->v, "the image pool's left IDs"); }
+    l->v[l->n++] = id_;
+    if (id_ >= 0 && id_ < g_ntreg) { uint64_t z = pool_tex_size(&g_treg[id_].t); if (z < *min) *min = z; }
+}
+static int img_seen(int id_) {
+    if (!g_img_seen_buf || id_ < 0 || (unsigned)id_ >= POOL_SEEN_WORDS * 32u) return 0;
+    return ((const uint32_t *)g_img_seen_buf.contents)[(unsigned)id_ >> 5] >> (id_ & 31) & 1;
+}
 static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *lead, int *flags, int *dead) {
     if (tid < 0 || tid >= g_ntreg) return 0;
     treg_t *r = &g_treg[tid];
@@ -27243,6 +27273,13 @@ static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *l
     if (!r->view && !tex_storage_live(&r->t)) { if (dead) *dead = 1; return 0; }
     if (!img_pool_matches(r, b)) return 0;
     if (!r->view && r->evicted && !own_peek_ref(r->t.serial) && ((r->retired && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) || !alias_shared(&r->t))) return 0;
+    if (!r->view && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER && !tex_already_made(&r->t)) {   // its texture would be made here: within the walk's room (g_ipool_room)
+        uint64_t size = pool_tex_size(&r->t);
+        (void)pool_room();   // starts this frame's g_walk_req
+        if (size <= g_ipool_room) g_ipool_room -= size;
+        else if (img_seen(tid) && g_walk_req < POOL_REQ_BYTES) g_walk_req += size;
+        else { *flags |= IMG_POOL_LEFT; return 0; }
+    }
     uint8_t type = 0;
     uint32_t format = 0;
     void *tv = NULL; uint64_t tr = tex_fast_rid_meta(tid, &tv, &type, &format);
@@ -27331,7 +27368,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         int spkg_chg = spkg_raw && (table->spkg.n < 0 || (table->spkg.n > 0 && !spkg_cov));
         int spkg_fb_chg = spkg_raw && (table->spkg_fb.n != 0);
         int stale_ = (table->sub && table->sub != g_sub_serial) || (table->trans_gen && table->trans_gen != g_treg_trans_gen);
-        if (table->rg >= need_rg && table->sg == sg && !stale_ && !pkg_chg && !spkg_chg && !spkg_fb_chg) {
+        if (table->rg >= need_rg && table->sg == sg && !stale_ && !pkg_chg && !spkg_chg && !spkg_fb_chg && !img_left_due(table)) {
             if (spkg_raw && table->spkg.n > 0) {
                 g_stat_ipool_spkg_sel_skip++;
                 table->vgen = vg; table->sw = sw; table->sp_over = g_sp_notes_over;
@@ -27392,6 +27429,8 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
             if (table->spkg_fb.n < 0) break;
             for (int k = 0; k < table->spkg_fb.n; k++) IPOOL_ID(table->spkg_fb.v[k]);
         }
+        int left_due = img_left_due(table);
+        if (known && left_due) for (int k = 0; k < table->left.n; k++) IPOOL_ID(table->left.v[k]);
         #undef IPOOL_ID
         if (!known || nid >= POOL_IDS_MAX) break;
         const uint8_t *old_c = (const uint8_t *)table->buf.contents;
@@ -27413,6 +27452,10 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         }
         if (!pkg_chg && !pools) ids_keep(2, &np, &table->pkg);
         int has_ret_trans = table->trans_gen != 0;
+        // The IDs left out before stay left out unless taken again here: those not among the IDs (all of them when due) and those left out again
+        pool_ids nl_ = {0}; uint64_t nl_min = UINT64_MAX;
+        if (!left_due) for (int k = 0; k < table->left.n; k++) img_left_note(&nl_, &nl_min, table->left.v[k]);
+        g_ipool_room = img_pool_room();
         g_pool_walk = 1; g_ipool_rw_walk = b->rw || b->atom;
         for (size_t k = 0; k < nid; k++) {
             int id_ = ids[k], i = id_ - base; if (i < 0 || i >= n) continue;
@@ -27431,6 +27474,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
             if (flags & IMG_POOL_PKG) ids_add(2, &np, id_);
             if (flags & IMG_POOL_SPARSE) ids_add(3, &ns, id_);
             if (flags & IMG_POOL_SPARSE_FB) ids_add(4, &nsfb, id_);
+            if (flags & IMG_POOL_LEFT) img_left_note(&nl_, &nl_min, id_);
             int chg = nv != (be ? be[i] : old_e[i]) || (metadata && nl != (bleads ? bleads[i] : old_leads[i]));
             // A retired transient view re-resolved for a new submission must not alias the previous submission's table buffer.
             if (!chg && !(sub_stale && (flags & IMG_POOL_TRANSIENT))) continue;
@@ -27447,7 +27491,8 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
             plog_add_lead_k(tk, (uint32_t)i, nv, nl);
         }
         g_pool_walk = 0; g_ipool_rw_walk = 0;
-        if (alloc_failed) { free(nd.v); free(nt.v); free(np.v); free(ns.v); free(nsfb.v); break; }
+        if (alloc_failed) { free(nd.v); free(nt.v); free(np.v); free(ns.v); free(nsfb.v); free(nl_.v); break; }
+        free(table->left.v); table->left = nl_; table->left_min = nl_min; table->left_frame = atomic_load(&g_cur_frame);
         for (size_t k = 0; k < nid; k++) { int id_ = ids[k], i = id_ - base; if (i >= 0 && i < n) { ids_mark(3, id_); ids_mark(4, id_); } }
         if (!spkg_chg && !pools) ids_keep(3, &ns, &table->spkg);
         if (!spkg_fb_chg && !pools) ids_keep(4, &nsfb, &table->spkg_fb);
@@ -27487,6 +27532,8 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
     for (int i = 0; i <= n; i++) e[i] = dummy;
     pool_ids nd = {0}, nt = {0}, np = {0}, ns = {0}, nsfb = {0}; ids_begin(0); ids_begin(1); ids_begin(2); ids_begin(3); ids_begin(4);
     int real = 0, has_ret_trans = 0;
+    pool_ids nl_ = {0}; uint64_t nl_min = UINT64_MAX;
+    g_ipool_room = img_pool_room();
     g_pool_walk = 1; g_ipool_rw_walk = b->rw || b->atom;
     for (int k = 0; k < g_ipool_nids; k++) {
         int id_ = g_ipool_ids[k], i = id_ - base; if (i < 0 || i >= n) continue;
@@ -27501,17 +27548,18 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         if (flags & IMG_POOL_PKG) ids_add(2, &np, id_);
         if (flags & IMG_POOL_SPARSE) ids_add(3, &ns, id_);
         if (flags & IMG_POOL_SPARSE_FB) ids_add(4, &nsfb, id_);
+        if (flags & IMG_POOL_LEFT) img_left_note(&nl_, &nl_min, id_);
         real += found;
     }
     g_pool_walk = 0; g_ipool_rw_walk = 0;
     if (!table) table = &g_ipool[g_ipool_next++ % IMG_POOLS];
     pool_table_give(table->buf, -1, 0);
-    free(table->dead.v); free(table->trans.v); free(table->pkg.v); free(table->spkg.v); free(table->spkg_fb.v);
+    free(table->dead.v); free(table->trans.v); free(table->pkg.v); free(table->spkg.v); free(table->spkg_fb.v); free(table->left.v);
     plog_build_k(POOL_SNAPS + (int)(table - g_ipool), n, metadata != 0);
     *table = (img_pool){.dtt=b->dtt, .dpf=b->dpf, .rw=b->rw, .atom=b->atom, .base=base, .capacity=capacity,
-        .rg=rg, .sg=sg, .sub=nt.n ? g_sub_serial : 0, .trans_gen=has_ret_trans ? g_treg_trans_gen : 0, .sync_sub=g_sub_serial, .dirty=dg, .vgen=vg, .sw=sw, .sp_over=g_sp_notes_over, .buf=buf, .gpu=buf.gpuAddress, .dead=nd, .trans=nt, .pkg=np, .spkg=ns, .spkg_fb=nsfb};
+        .rg=rg, .sg=sg, .sub=nt.n ? g_sub_serial : 0, .trans_gen=has_ret_trans ? g_treg_trans_gen : 0, .sync_sub=g_sub_serial, .dirty=dg, .vgen=vg, .sw=sw, .sp_over=g_sp_notes_over, .buf=buf, .gpu=buf.gpuAddress, .dead=nd, .trans=nt, .pkg=np, .spkg=ns, .spkg_fb=nsfb, .left=nl_, .left_min=nl_min, .left_frame=atomic_load(&g_cur_frame)};
     g_psnap_gen++; g_stat_ipool_builds++;
-    static int logged; if (logged++ < 8) MLOG("image pool (Metal type %d, class %d, %s): %d IDs, %d candidates, %d viewed for the shader", b->dtt, b->dpf, b->atom ? "atomic" : b->rw ? "rw" : "ro", n, g_ipool_nids, real);
+    static int logged; if (logged++ < 8 || (nl_.n && logged < 64)) MLOG("image pool (Metal type %d, class %d, %s): %d IDs, %d candidates, %d viewed for the shader, %d left to the write sink until there is room (GPU allocated %llu MB)", b->dtt, b->dpf, b->atom ? "atomic" : b->rw ? "rw" : "ro", n, g_ipool_nids, real, nl_.n, (unsigned long long)(g_dev.currentAllocatedSize >> 20));
     *out = buf; return table->gpu;
 }
 // Resolve shader image writes before an encoder is opened. Snowdrop's cf5ba107e29b51f4 writes a COMPRESSIBLE-only R16F texture registered with RegisterTexture, not RegisterImage.

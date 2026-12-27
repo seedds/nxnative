@@ -31,6 +31,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_gmem_map.h"
 #include "nvn_mtl.h"
 #import "nvn_gpuarchiver.h"
+#include "nvn_arch_trim.h"
 #include "nvn_queue.h"
 #include <mach/mach.h>
 #include "nvn_obj.h"
@@ -19977,23 +19978,31 @@ static _Atomic int g_compact_periods, g_compact_closed, g_compact_bad, g_compact
 static NSString *arch_compact_marker(void) { return [g_arch_dir stringByAppendingPathComponent:@"compacting"]; }
 static NSString *arch_os_build(void) { char b[64] = ""; size_t n = sizeof b; sysctlbyname("kern.osversion", b, &n, NULL, 0); return [NSString stringWithFormat:@"os\t%s\n", b]; }
 static NSString *arch_compact_stamp(void) { return [arch_os_build() stringByAppendingString:@"capture\toriginal-functions-v1\n"]; }
+// The same around Metal's first look at a trimmed copy (arch_trim_file), which it takes in the game's own process: a crash there must not come back at every start
+static NSString *arch_trim_marker(void) { return [g_arch_dir stringByAppendingPathComponent:@"trimming"]; }
+static NSString *arch_trim_stamp(void) { return [arch_os_build() stringByAppendingString:@"trim\tzero-bytes-v1\n"]; }
+static int arch_mark_left(NSString *marker, NSString *stamp) {   // whether a run on this system build, by this method, did not come back
+    NSString *m = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
+    if ([m isEqualToString:stamp]) return 1;
+    if (m) unlink(marker.fileSystemRepresentation);   // another system build or method: try once more
+    return 0;
+}
 static int arch_compact_allowed(void) {
-    NSString *m = [NSString stringWithContentsOfFile:arch_compact_marker() encoding:NSUTF8StringEncoding error:nil];
-    if (!m) return 1;
-    if ([m isEqualToString:arch_compact_stamp()]) { MLOG("[RED] pipeline archive: a compaction did not finish on this system build (issue #342): the files are left as they are"); return 0; }
-    unlink(arch_compact_marker().fileSystemRepresentation);   // another system build or capture method: try once more
-    return 1;
+    if (!arch_mark_left(arch_compact_marker(), arch_compact_stamp())) return 1;
+    MLOG("[RED] pipeline archive: a compaction did not finish on this system build (issue #342): the files are left as they are"); return 0;
 }
 // The marker around a compacting period's write (arch_write_file): on 1 writes it, 0 removes it once the write returned. -1: the process is ending (mtl_arch_save), so a write
 // it cuts short is no crash in Metal: this run's marker goes (one a crashed run left stays) and none is written again
-static os_unfair_lock g_mark_lock = OS_UNFAIR_LOCK_INIT; static int g_mark_mine, g_mark_off;
-static void arch_mark(int on) {
+static os_unfair_lock g_mark_lock = OS_UNFAIR_LOCK_INIT; static int g_mark_mine[2], g_mark_off;
+static void arch_mark_at(int trim, int on) {
+    NSString *marker = trim ? arch_trim_marker() : arch_compact_marker();
     os_unfair_lock_lock(&g_mark_lock);
-    if (on > 0 && !g_mark_off) { [arch_compact_stamp() writeToFile:arch_compact_marker() atomically:YES encoding:NSUTF8StringEncoding error:nil]; g_mark_mine = 1; }
-    else if (on <= 0 && g_mark_mine) { unlink(arch_compact_marker().fileSystemRepresentation); g_mark_mine = 0; }
+    if (on > 0 && !g_mark_off) { [trim ? arch_trim_stamp() : arch_compact_stamp() writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil]; g_mark_mine[trim] = 1; }
+    else if (on <= 0 && g_mark_mine[trim]) { unlink(marker.fileSystemRepresentation); g_mark_mine[trim] = 0; }
     if (on < 0) g_mark_off = 1;
     os_unfair_lock_unlock(&g_mark_lock);
 }
+static void arch_mark(int on) { arch_mark_at(0, on); if (on < 0) arch_mark_at(1, on); }
 static dispatch_queue_t g_arch_q; static _Atomic int g_arch_new, g_arch_new_vd, g_arch_sched;   // bases captured and not written yet, those of them with a vertex layout
 // A flush period: a compiler of its own and the serializer it captures into. A compile the archive captures joins the current period (ep_enter) and leaves it when it returns; a
 // flush (arch_flush) hands the compiles after it to a new period and writes the old period's serializer once every compile in it has returned (arch_write), and that serializer is
@@ -20026,10 +20035,11 @@ static _Atomic int g_pkg_unkeyed_lost;
 static int g_arch_pkg_max_retries = ARCH_PKG_MAX_RETRIES;
 static int g_pkg_last_requested, g_pkg_last_published, g_pkg_last_recovered, g_pkg_last_missing_lost, g_pkg_last_missing_died, g_pkg_last_rejected, g_pkg_last_rounds;
 @interface ArchEpoch : NSObject { @public id<MTL4Compiler> comp; id<MTL4PipelineDataSetSerializer> ser; dispatch_group_t busy; _Atomic int active, n, vd, cs, ms, failed, crashed; int compacting; uint64_t deaths;
-    NSMutableData *keys; os_unfair_lock klock; _Atomic int unkeyed; } @end
+    NSMutableData *keys; os_unfair_lock klock; _Atomic int unkeyed; MTL4PipelineDescriptor *probe; } @end
 // n: pipelines captured; vd, cs, ms: those of them that are bases with a vertex layout, compute pipelines, native mesh pipelines; failed: a capture in it failed (arch_cap_failed); crashed: the compiler service died
 // while it was current or under one of its captures (arch_died, arch_capture_try, arch_capture_cs); deaths: service deaths when created (arch_write_file rejects older periods); compacting: it may hold
-// recaptured bases (arch_flush); keys: the index keys of what it captured (arch_key, under klock), unkeyed: it captured a pipeline with no key, so its index is not complete
+// recaptured bases (arch_flush); keys: the index keys of what it captured (arch_key, under klock), unkeyed: it captured a pipeline with no key, so its index is not complete;
+// probe: the first pipeline it captured with a key, which arch_trim_file asks the trimmed file for
 @implementation ArchEpoch @end
 // The archive's index. Each file of the archive gets a list of the pipelines in it beside it (<file>.keys: arch_write_file), and a start reads every list (pso4_init), so a lookup asks
 // the one file that holds the pipeline and a miss asks none. Before, a lookup asked every file in turn, about 0.06 ms each one the pipeline is not in, so each flush's file made every
@@ -20442,9 +20452,10 @@ static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, in
         if (!g_comp4) return nil;
         MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
         opts.lookupArchives = @[a];
-        id ps = compute ? (id)[g_comp4 newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d compilerTaskOptions:opts error:nil]
-                        : (id)[g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts error:nil];
-        if (ps) { atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed); arch_used(a); }
+        NSError *e = nil;
+        id ps = compute ? (id)[g_comp4 newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d compilerTaskOptions:opts error:&e]
+                        : (id)[g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts error:&e];
+        if (ps) { atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed); arch_used(a); } else arch_died(e);
         return ps;
     };
     id<MTL4Archive> named = arch_index_find(d, NULL);
@@ -21229,7 +21240,7 @@ static void arch_at_exit(void);
 static void ep_key(ArchEpoch *ep, MTL4PipelineDescriptor *d) {   // a capture's index key, recorded in its period before the compile leaves it (so the write sees it)
     uint64_t k = arch_key(d);
     if (!k) { atomic_store(&ep->unkeyed, 1); return; }
-    os_unfair_lock_lock(&ep->klock); if (!ep->keys) ep->keys = [NSMutableData data]; [ep->keys appendBytes:&k length:sizeof k]; os_unfair_lock_unlock(&ep->klock);
+    os_unfair_lock_lock(&ep->klock); if (!ep->keys) { ep->keys = [NSMutableData data]; ep->probe = [d copy]; } [ep->keys appendBytes:&k length:sizeof k]; os_unfair_lock_unlock(&ep->klock);
 }
 // The compiler service (MTLCompilerService) died under the compile: Metal's error then names the XPC connection it lost. Its domain is the GPU family's (AGXMetalG14G on an M2)
 // and its code a generic 2, so the text is what tells it apart
@@ -21586,7 +21597,7 @@ static id<MTLComputePipelineState> arch_capture_cs_sparse(MTL4ComputePipelineDes
 typedef id (*ns_read_fn)(id, SEL, NSString *, NSUInteger, NSUInteger, NSError **);
 static _Atomic(ns_read_fn) g_ns_read;
 static id arch_read_mapped(id self, SEL cmd, NSString *path, NSUInteger options, NSUInteger max, NSError **err) {
-    if ((options & NSDataReadingMappedIfSafe) && [path hasSuffix:@".mtl4a"])
+    if ((options & NSDataReadingMappedIfSafe) && ([path hasSuffix:@".mtl4a"] || [path hasSuffix:@".mtl4a.tmp"]))   // .tmp: arch_trim_file's
         options = (options & ~(NSUInteger)NSDataReadingMappedIfSafe) | NSDataReadingMappedAlways;
     ns_read_fn orig = atomic_load_explicit(&g_ns_read, memory_order_acquire);
     return orig(self, cmd, path, options, max, err);
@@ -21930,6 +21941,48 @@ static void arch_finish_epoch(ArchEpoch *ep) {
     if (ep->compacting && atomic_fetch_sub(&g_compact_periods, 1) == 1 && atomic_load(&g_compact_closed)) arch_compact_finish();   // the compaction's last period to be written
     dispatch_group_leave(g_arch_pending);
 }
+// Puts a copy without the shader bitcode (arch_trim: 84% of Ocarina of Time's archive) in place of path, a file the period just published, once the copy has proved itself: it is a sound
+// container, Metal opens it, and it gives probe—a pipeline the period captured—both directly from the MTL4Archive (proving it is in the file without compiling) and through the plain
+// compiler's lookupArchives (proving convertBinaryArchives / MTLBinaryArchive accepts the copy before arch_compat_note trusts it). Any doubt keeps the whole file, which works the same
+// and is only larger, and so does a run cut short here. No capture may go through lookupArchives: over a trimmed file it crashes the process. Called after ser_end: no compile waits for it
+static int g_arch_trim = -1;   // first asked before this run writes a marker of its own
+static int arch_trim_on(void) {   // the Mac only: no iPhone has opened a trimmed file yet (pso_offline.py trim_state has the same condition)
+    if (g_arch_trim < 0) {
+        const char *e = getenv("DM_PSO_ARCH_TRIM"); g_arch_trim = TARGET_OS_OSX && !(e && !strcmp(e, "0"));
+        if (g_arch_trim && arch_mark_left(arch_trim_marker(), arch_trim_stamp())) { g_arch_trim = 0; MLOG("[RED] pipeline archive: a run ended while Metal tried a trimmed copy on this system build: new files keep their shader bitcode"); }
+    }
+    return g_arch_trim;
+}
+static void arch_trim_file(NSString *path, MTL4PipelineDescriptor *probe) {
+    if (!arch_trim_on()) return;
+    NSString *cut = [path.stringByDeletingPathExtension stringByAppendingString:@"-trim.mtl4a.tmp"];   // a name the next start removes when this run is stopped here
+    const char *why = probe ? arch_trim(path.fileSystemRepresentation, cut.fileSystemRepresentation) : "no pipeline to try it with";
+    if (!why) {
+        arch_mark_at(1, 1);
+        id<MTL4Archive> a = arch_open(cut, nil); id<MTLFunction> keep[3] = {nil, nil, nil}; id ps = nil, ps2 = nil;
+        if (a && arch_prep_desc(probe, keep)) {
+            int compute = [probe isKindOfClass:MTL4ComputePipelineDescriptor.class];
+            ps = compute ? (id)[a newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)probe error:nil]
+                         : (id)[a newRenderPipelineStateWithDescriptor:probe error:nil];
+            id<MTL4Compiler> comp = g_arch_warm_comp ?: g_comp4;
+            if (ps && comp) {
+                MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new]; opts.lookupArchives = @[a];
+                NSError *le = nil;
+                plain_compile_begin();
+                ps2 = compute ? (id)[comp newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)probe compilerTaskOptions:opts error:&le]
+                              : (id)[comp newRenderPipelineStateWithDescriptor:probe compilerTaskOptions:opts error:&le];
+                plain_compile_end();
+                if (!ps2) arch_died(le);
+            } else ps2 = ps;
+        }
+        arch_mark_at(1, 0);
+        if (!ps) why = a ? "a pipeline is not found without it" : "Metal does not open the copy";
+        else if (!ps2) why = "lookupArchives did not take a pipeline from the copy";
+        else if (rename(cut.fileSystemRepresentation, path.fileSystemRepresentation)) why = strerror(errno);
+        if (why) unlink(cut.fileSystemRepresentation);
+    }
+    if (why) MLOG("pipeline archive: %s keeps its shader bitcode (%s)", path.lastPathComponent.UTF8String, why);
+}
 static void arch_write_batch(int gate_held) {
     if (!g_arch_batch.count) { if (gate_held) ser_end(); return; }
     NSArray<ArchEpoch *> *batch = [g_arch_batch copy]; [g_arch_batch removeAllObjects];
@@ -22006,6 +22059,7 @@ static void arch_write_batch(int gate_held) {
         arch_pkg_period_done(ep, ok && keyed);
         if (!ok) { MLOG("[RED] pipeline archive: writing %s failed%s%s", path.UTF8String, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); unlink(tmp.fileSystemRepresentation); if (ep->compacting) g_compact_bad = 1; }
         else {
+            @autoreleasepool { arch_trim_file(path, ep->probe); }
             unsigned long long fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize];
             if (keyed) arch_compat_note(path.lastPathComponent, fsz);
             wave_bytes += fsz; wave_ok++; wave_n += n;

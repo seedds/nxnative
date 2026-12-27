@@ -23,6 +23,11 @@ po = importlib.util.module_from_spec(spec); spec.loader.exec_module(po)
 CHAIN = '0123456789ab'
 
 
+def setUpModule():   # the trimmer is built here, before the tests replace subprocess.run; it refuses their made-up archives, which are published whole
+    fixed = mock.patch.object(po.native_c, 'load', return_value=po.native_c.load(po.ARCH_TRIM))
+    fixed.start(); unittest.addModuleCleanup(fixed.stop)
+
+
 def tag(name, data): return name + struct.pack('<H', len(data)) + data
 
 
@@ -2368,6 +2373,209 @@ class Default(unittest.TestCase):
             with self.subTest(bad_gpu=bad):
                 with self.assertRaises(nsp.BuildError):
                     nsp.ios_gpus(bad)
+
+
+class ArchiveTrim(unittest.TestCase):
+    """Unit tests for dm/gfx/nvn/nvn_arch_trim.c and pso_offline.py's trim_state / trim_archive / reuse integration."""
+
+    @staticmethod
+    def _mtlb29(air_bytes=b'BC\xc0\xde' + b'A' * 252, tail=b'REFL_DATA_123456', ext_override=None, magic=b'MTLB\x01\x80\x02\x00\x09\x00', fn_extra=b''):
+        pub, priv = b'PUB!', b'PRIV'
+        rec_body = (tag(b'NAME', b'vs\0') + tag(b'OFFT', struct.pack('<QQQ', 0, 0, 0))
+                    + tag(b'MDSZ', struct.pack('<Q', len(air_bytes))) + fn_extra + b'ENDT')
+        fn_rec = struct.pack('<I', 4 + len(rec_body)) + rec_body
+        fn_block = struct.pack('<I', 1) + fn_rec
+        # Header extension: HSRP pointing at tail right after air_bytes
+        ext_len = len(ext_override) if ext_override is not None else len(tag(b'HSRP', b'\0' * 16) + b'ENDT')
+        fn_off = 88
+        pub_off = fn_off + len(fn_block) + ext_len
+        priv_off = pub_off + len(pub)
+        air_off = priv_off + len(priv)
+        tail_off = air_off + len(air_bytes)
+        total = tail_off + len(tail)
+        ext = ext_override if ext_override is not None else (tag(b'HSRP', struct.pack('<QQ', tail_off, len(tail))) + b'ENDT')
+        head = magic + b'\0' * (16 - len(magic)) + struct.pack(
+            '<9Q', total, fn_off, len(fn_rec), pub_off, len(pub), priv_off, len(priv), air_off, len(air_bytes),
+        )
+        return head + fn_block + ext + pub + priv + air_bytes + tail
+
+    @classmethod
+    def _archive(cls, libs, wrapped=False, extra_slice=b'', pad_byte=b'\0', extra_cmd=b'', note_owner=b'AIR_METALLIB', extra_seg=b'', swap_sects=False):
+        def up16(v): return (v + 15) & ~15
+        ncmds = 4 + bool(extra_cmd) + bool(extra_seg)
+        seg_air_sz = 72
+        seg_txt_sz = 72 + 2 * 80
+        note_sz = 40
+        sizeofcmds = seg_air_sz + seg_txt_sz + 2 * note_sz + len(extra_cmd) + len(extra_seg)
+        hdr_end = 32 + sizeofcmds
+        air_data_off = up16(hdr_end)
+        note1_off = air_data_off                    # AIR_METALLIB: {table_off, count}
+        note2_off = note1_off + 16                  # AIR_PIPELINE: {0, 0}
+        table_off = note2_off + 16
+        table_sz = len(libs) * 40
+        air_data_sz = up16((table_off + table_sz) - air_data_off)
+        vtx_off = air_data_off + air_data_sz
+        vtx_bytes = b'\xde\xad\xbe\xef' * 4         # 16 bytes of GPU code
+        libs_off = up16(vtx_off + len(vtx_bytes))
+        cur = libs_off
+        rows = bytearray()
+        lib_blob = bytearray()
+        for i, lib in enumerate(libs):
+            pad = up16(cur) - cur
+            if pad:
+                lib_blob += pad_byte * pad
+                cur += pad
+            rows += bytes([i + 1]) * 16 + struct.pack('<QQ', cur, len(lib)) + b'\x55' * 8
+            lib_blob += lib
+            cur += len(lib)
+        tail_pad = up16(cur) - cur
+        if tail_pad:
+            lib_blob += pad_byte * tail_pad
+            cur += tail_pad
+        img_sz = cur
+        mh = struct.pack('<IiiIIIII', 0xFEEDFACF, 0, 0, 0xD, ncmds, sizeofcmds, 0, 0)
+        seg_air = struct.pack('<II16sQQQQIIII', 0x19, seg_air_sz, b'__AIR_DATA', air_data_off, air_data_sz, air_data_off, air_data_sz, 0, 0, 0, 0)
+        s_vtx = struct.pack('<16s16sQQIIIIIIII', b'__vertex', b'__TEXT', vtx_off, len(vtx_bytes), vtx_off, 4, 0, 0, 0, 0, 0, 0)
+        s_lib = struct.pack('<16s16sQQIIIIIIII', b'__metallib', b'__TEXT', libs_off, len(lib_blob), libs_off, 4, 0, 0, 0, 0, 0, 0)
+        sects = (s_lib + s_vtx) if swap_sects else (s_vtx + s_lib)
+        seg_txt = struct.pack('<II16sQQQQIIII', 0x19, seg_txt_sz, b'__TEXT', vtx_off, img_sz - vtx_off, vtx_off, img_sz - vtx_off, 0, 0, 2, 0) + sects
+        n1 = struct.pack('<II16sQQ', 0x31, note_sz, note_owner, note1_off, 16)
+        n2 = struct.pack('<II16sQQ', 0x31, note_sz, b'AIR_PIPELINE', note2_off, 16)
+        buf = bytearray(mh + seg_air + seg_txt + n1 + n2 + extra_cmd + extra_seg)
+        buf += b'\0' * (air_data_off - len(buf))
+        buf += struct.pack('<QQ', table_off, len(libs))
+        buf += struct.pack('<QQ', 0, 0)
+        buf += rows
+        buf += b'\0' * (vtx_off - len(buf))
+        buf += vtx_bytes
+        buf += b'\0' * (libs_off - len(buf))
+        buf += lib_blob
+        assert len(buf) == img_sz
+        img = bytes(buf)
+        if not wrapped:
+            return img
+        slices = [img, libs[0]]
+        if extra_slice:
+            slices.append(extra_slice)
+        off = up16(8 + 20 * len(slices))
+        fat = bytearray(struct.pack('>II', 0xCBFEBABE, len(slices)))
+        body = bytearray()
+        for s in slices:
+            fat += struct.pack('>IIIII', 0, 0, off, len(s), 4)
+            body += s
+            off += len(s)
+        fat += b'\0' * (up16(len(fat)) - len(fat))
+        return bytes(fat + body)
+
+    def _lib(self):
+        lib = po.native_c.load(po.ARCH_TRIM)
+        if lib is None:
+            self.skipTest('no C compiler for nvn_arch_trim.c')
+        lib.arch_trim.argtypes = (po.ctypes.c_char_p, po.ctypes.c_char_p)
+        lib.arch_trim.restype = po.ctypes.c_char_p
+        return lib
+
+    def test_arch_trim_strips_air_and_wrapper(self):
+        lib = self._lib()
+        l1 = self._mtlb29(b'BC\xc0\xde' + b'X' * 508, b'REFLECTION_ONE!!')
+        l2 = self._mtlb29(b'BC\xc0\xde' + b'Y' * 1020, b'REFLECTION_TWO!!')
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            for wrapped in (False, True):
+                src = td / f'in_{int(wrapped)}.mtl4a'
+                dst = td / f'out_{int(wrapped)}.mtl4a'
+                src.write_bytes(self._archive([l1, l2], wrapped=wrapped))
+                why = lib.arch_trim(os.fsencode(src), os.fsencode(dst))
+                self.assertIsNone(why, f'wrapped={wrapped}: {why}')
+                self.assertTrue(dst.is_file())
+                self.assertTrue(po.macho_offsets_ok(dst))
+                out = dst.read_bytes()
+                self.assertEqual(struct.unpack_from('<I', out, 0)[0], 0xFEEDFACF)   # bare GPU image
+                self.assertLess(len(out), src.stat().st_size - 1400)
+                # Both trimmed libraries have 16 zero bytes of AIR, shifted HSRP offsets, and intact reflection tails.
+                self.assertIn(b'REFLECTION_ONE!!', out)
+                self.assertIn(b'REFLECTION_TWO!!', out)
+                self.assertNotIn(b'XXXX', out)
+                self.assertNotIn(b'YYYY', out)
+                # Verify AIR_METALLIB table entries point at valid 16-byte-aligned MTLB headers with air_size == 16.
+                ncmds = struct.unpack_from('<I', out, 16)[0]
+                pos = 32
+                table_off = count = 0
+                for _ in range(ncmds):
+                    cmd, cmdsize = struct.unpack_from('<II', out, pos)
+                    if cmd == 0x31:
+                        owner, noff, _ = struct.unpack_from('<16sQQ', out, pos + 8)
+                        if owner.rstrip(b'\0') == b'AIR_METALLIB':
+                            table_off, count = struct.unpack_from('<QQ', out, noff)
+                    pos += cmdsize
+                self.assertEqual(count, 2)
+                for idx, want_tail in enumerate((b'REFLECTION_ONE!!', b'REFLECTION_TWO!!')):
+                    loff, lsz = struct.unpack_from('<QQ', out, table_off + idx * 40 + 16)
+                    self.assertEqual(loff % 16, 0)
+                    sz, fn, fn_sz, pub, pub_sz, priv, priv_sz, air, air_sz = struct.unpack_from('<9Q', out, loff + 16)
+                    self.assertEqual(sz, lsz)
+                    self.assertEqual(air_sz, 16)
+                    self.assertEqual(out[loff + air:loff + air + 16], b'\0' * 16)
+                    self.assertEqual(out[loff + air + 16:loff + sz], want_tail)
+
+    def test_arch_trim_refuses_unexpected_layouts(self):
+        lib = self._lib()
+        good = self._mtlb29()
+        # Extension list whose uint64 size wraps around to hit h->size if addition is unchecked.
+        base_tail = 88 + 4 + (4 + 6 + 3 + 6 + 24 + 6 + 8 + 4) + (6 + 16 + 6 + 16 + 4) + 4 + 4 + 256
+        wrap_ext = (tag(b'HSRP', struct.pack('<QQ', base_tail, (1 << 64) - 8))
+                    + tag(b'HDYN', struct.pack('<QQ', base_tail - 8, 24)) + b'ENDT')
+        cases = [
+            ('too_short', b'MTLB'),
+            ('bad_container', b'CAFEBABE' + b'\0' * 64),
+            ('unknown_slice', self._archive([good], wrapped=True, extra_slice=b'JUNK' * 16)),
+            ('two_gpu_slices', self._archive([good], wrapped=True, extra_slice=self._archive([good]))),
+            ('unknown_cmd', self._archive([good], extra_cmd=struct.pack('<II', 0x2, 8))),
+            ('unknown_note', self._archive([good], note_owner=b'AIR_UNKNOWN')),
+            ('swapped_sections', self._archive([good], swap_sects=True)),
+            ('wrong_mtlb_ver', self._archive([self._mtlb29(magic=b'MTLB\x01\x80\x02\x00\x08\x00')])),
+            ('unknown_fn_tag', self._archive([self._mtlb29(fn_extra=tag(b'ZZZZ', b'\0'))])),
+            ('unknown_ext_tag', self._archive([self._mtlb29(ext_override=tag(b'ZZZZ', b'\0') + b'ENDT')])),
+            ('list_overflow_wrap', self._archive([self._mtlb29(ext_override=wrap_ext)])),
+            ('nonzero_tail_pad', self._archive([self._mtlb29(b'BC\xc0\xde' + b'A' * 253, b'T')], pad_byte=b'\x01')),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            for name, payload in cases:
+                with self.subTest(case=name):
+                    src, dst = td / f'{name}.mtl4a', td / f'{name}.out'
+                    src.write_bytes(payload)
+                    why = lib.arch_trim(os.fsencode(src), os.fsencode(dst))
+                    self.assertIsNotNone(why, name)
+                    self.assertFalse(dst.exists(), name)
+
+    def test_trim_state_and_published_parts(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('DM_PSO_ARCH_TRIM', None)
+            self.assertEqual(po.trim_state('ios'), '')
+            mac_trim = po.trim_state('macos')
+            self.assertTrue(mac_trim.startswith('trim-'))
+        with mock.patch.dict(os.environ, {'DM_PSO_ARCH_TRIM': '0'}):
+            self.assertEqual(po.trim_state('macos'), '')
+        self._lib()
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            out, work = td / 'out', td / 'work'
+            out.mkdir(); work.mkdir()
+            src, dst = td / 'a.mtl4a', out / 'applegpu_g16s.mtl4a'
+            src.write_bytes(self._archive([self._mtlb29()], wrapped=True))
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('DM_PSO_ARCH_TRIM', None)
+                self.assertFalse(po.trim_archive(src, dst, 'ios'))
+                self.assertTrue(po.trim_archive(src, dst, 'macos'))
+                self.assertLess(dst.stat().st_size, src.stat().st_size)
+                po.parts_record(work, 'applegpu_g16s').write_text(po.parts_text(1, trim=mac_trim))
+                self.assertEqual(po.published_parts(out, work, 'applegpu_g16s', trim=mac_trim), [dst])
+                # Toggling trim off or changing trimmer digest invalidates published_parts reuse.
+                self.assertEqual(po.published_parts(out, work, 'applegpu_g16s', trim=''), [])
+                self.assertEqual(po.published_parts(out, work, 'applegpu_g16s', trim='trim-other'), [])
+            with mock.patch.dict(os.environ, {'DM_PSO_ARCH_TRIM': '0'}):
+                self.assertFalse(po.trim_archive(src, td / 'disabled.mtl4a', 'macos'))
 
 
 if __name__ == '__main__':

@@ -2636,6 +2636,97 @@ int main(int argc, char **argv) { @autoreleasepool {
                    ps_reload != nil && ar == 1 && atomic_load(&g_pb_built) == built1 && cleared_trim);
         }
 
+        // 11. Host bitcode trimming (nvn_arch_trim.c / arch_trim_file):
+        // verifies on the live macOS Metal runtime that a flushed archive is actually trimmed (bare MH_MAGIC_64 and
+        // strictly smaller than DM_PSO_ARCH_TRIM=0's 0xcbfebabe archive), serves both direct MTL4Archive and
+        // MTL4Compiler+lookupArchives lookups, returns a clean error (no compiler service death) on fixed-state
+        // mismatch through lookupArchives, and honors the trimming crash marker.
+        {
+            MTLRenderPipelineDescriptor *d_trim = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll, 1);
+            d_trim.vertexDescriptor.layouts[16].stride = 16 * 97;
+            MTL4RenderPipelineDescriptor *b4_trim = pso_desc4(d_trim, 1, 0);
+            MTLRenderPipelineDescriptor *d_mis = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll, 1);
+            d_mis.vertexDescriptor.attributes[0].format = MTLVertexFormatHalf4;
+            d_mis.vertexDescriptor.layouts[16].stride = 8;
+            d_mis.alphaToCoverageEnabled = YES;
+            MTL4RenderPipelineDescriptor *b4_mis = pso_desc4(d_mis, 1, 0);
+
+            int saved_trim = g_arch_trim;
+            const char *saved_trim_env = getenv("DM_PSO_ARCH_TRIM");
+            NSString *saved_trim_env_s = saved_trim_env ? @(saved_trim_env) : nil;
+
+            // Default (trimmed) flush: bare MH_MAGIC_64 image, smaller than untrimmed.
+            unsetenv("DM_PSO_ARCH_TRIM");
+            unlink(arch_trim_marker().fileSystemRepresentation);
+            g_arch_trim = -1;
+            NSSet<NSString *> *before_t = [NSSet setWithArray:archive_files(g_arch_dir)];
+            int cap_t = 0; id ps_t = b4_trim ? arch_capture(b4_trim, &err, 1, &cap_t) : nil;
+            arch_flush_wait();
+            NSMutableSet<NSString *> *new_t = [NSMutableSet setWithArray:archive_files(g_arch_dir)];
+            [new_t minusSet:before_t];
+            NSString *trimmed_path = new_t.anyObject ? [g_arch_dir stringByAppendingPathComponent:new_t.anyObject] : nil;
+            NSData *trimmed_data = trimmed_path ? [NSData dataWithContentsOfFile:trimmed_path] : nil;
+            uint32_t trimmed_magic = 0;
+            if (trimmed_data.length >= 4) memcpy(&trimmed_magic, trimmed_data.bytes, 4);
+            EXPECT("arch trim: trimmed flush wrote bare MH_MAGIC_64 archive", 1,
+                   ps_t != nil && cap_t == 1 && trimmed_data.length > 0 && trimmed_magic == MH_MAGIC_64);
+            EXPECT("arch trim: trimming marker cleaned up after success", 0,
+                   access(arch_trim_marker().fileSystemRepresentation, F_OK) == 0);
+
+            // Untrimmed (DM_PSO_ARCH_TRIM=0) flush of the same pipeline: larger container with bitcode intact.
+            setenv("DM_PSO_ARCH_TRIM", "0", 1);
+            g_arch_trim = -1;
+            NSSet<NSString *> *before_u = [NSSet setWithArray:archive_files(g_arch_dir)];
+            int cap_u = 0; id ps_u = b4_trim ? arch_capture(b4_trim, &err, 1, &cap_u) : nil;
+            arch_flush_wait();
+            NSMutableSet<NSString *> *new_u = [NSMutableSet setWithArray:archive_files(g_arch_dir)];
+            [new_u minusSet:before_u];
+            NSString *whole_path = new_u.anyObject ? [g_arch_dir stringByAppendingPathComponent:new_u.anyObject] : nil;
+            NSData *whole_data = whole_path ? [NSData dataWithContentsOfFile:whole_path] : nil;
+            EXPECT("arch trim: trimmed file is strictly smaller than untrimmed", 1,
+                   ps_u != nil && cap_u == 1 && whole_data.length > trimmed_data.length);
+
+            // Reopen the trimmed file: direct lookup and lookupArchives hit succeed; fixed-state mismatch through
+            // lookupArchives returns a clean error without crashing MTLCompilerService, and plain compile recovers.
+            id<MTL4Archive> ta = trimmed_path ? arch_open(trimmed_path, &err) : nil;
+            id<MTLFunction> tkeep[3] = {nil, nil, nil};
+            id ps_dir = (ta && arch_prep_desc(b4_trim, tkeep)) ? [ta newRenderPipelineStateWithDescriptor:b4_trim error:nil] : nil;
+            MTL4CompilerTaskOptions *topts = [MTL4CompilerTaskOptions new];
+            topts.lookupArchives = ta ? @[ta] : @[];
+            NSError *hit_err = nil, *mis_err = nil, *rec_err = nil;
+            uint64_t deaths_before = atomic_load(&g_arch_deaths);
+            id ps_lk = ta ? [saved_comp4 newRenderPipelineStateWithDescriptor:b4_trim compilerTaskOptions:topts error:&hit_err] : nil;
+            id ps_mis = ta ? [saved_comp4 newRenderPipelineStateWithDescriptor:b4_mis compilerTaskOptions:topts error:&mis_err] : nil;
+            id ps_rec = ps_mis ?: [saved_comp4 newRenderPipelineStateWithDescriptor:b4_mis compilerTaskOptions:nil error:&rec_err];
+            EXPECT("arch trim: direct and lookupArchives hit on trimmed file", 1, ta != nil && ps_dir != nil && ps_lk != nil);
+            EXPECT("arch trim: fixed-state mismatch through lookupArchives does not crash compiler service", 1,
+                   (ps_mis != nil || (mis_err != nil && !err_compiler_died(mis_err))) && atomic_load(&g_arch_deaths) == deaths_before);
+            id<MTLRenderPipelineState> ps_spec = ps_rec ? [saved_comp4 newRenderPipelineStateBySpecializationWithDescriptor:pso_desc4(d_mis, 0, 0) pipeline:ps_rec error:&rec_err] : nil;
+            MTLRenderPipelineDescriptor *d_ref = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll, 0);
+            d_ref.vertexDescriptor = d_mis.vertexDescriptor; d_ref.alphaToCoverageEnabled = YES;
+            id<MTLRenderPipelineState> ps_ref = [g_dev newRenderPipelineStateWithDescriptor:d_ref error:nil];
+            float p_got[2][4] = {{0}}, p_ref[2][4] = {{0}};
+            if (ps_spec && ps_ref) { draw_with(ps_spec, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float, p_got); draw_with(ps_ref, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float, p_ref); }
+            int same_px = ps_spec != nil && ps_ref != nil;
+            for (int ti = 0; ti < 2 && same_px; ti++) for (int ci = 0; ci < 4; ci++) if (p_got[ti][ci] != p_ref[ti][ci]) same_px = 0;
+            EXPECT("arch trim: mismatched fixed-state pipeline draws identically to MTLDevice", 1, same_px);
+
+            // Trimming crash marker: matching OS build disables trimming and keeps marker; other OS build clears marker and re-enables.
+            unsetenv("DM_PSO_ARCH_TRIM");
+            [arch_trim_stamp() writeToFile:arch_trim_marker() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            g_arch_trim = -1;
+            EXPECT("arch trim: current-OS trimming marker disables trimming", 0, arch_trim_on());
+            EXPECT("arch trim: current-OS trimming marker stays on disk", 1, access(arch_trim_marker().fileSystemRepresentation, F_OK) == 0);
+            [@"os\tOTHER_BUILD\ntrim\tzero-bytes-v1\n" writeToFile:arch_trim_marker() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            g_arch_trim = -1;
+            EXPECT("arch trim: stale-OS trimming marker is cleared and trimming re-enabled", 1,
+                   arch_trim_on() == 1 && access(arch_trim_marker().fileSystemRepresentation, F_OK) != 0);
+
+            if (saved_trim_env_s) setenv("DM_PSO_ARCH_TRIM", saved_trim_env_s.UTF8String, 1);
+            else unsetenv("DM_PSO_ARCH_TRIM");
+            g_arch_trim = saved_trim;
+        }
+
         g_comp4 = saved_comp4;
         nvn_hm_clear(&g_arch_ix, NULL);
         g_arch_ix = saved_ix;

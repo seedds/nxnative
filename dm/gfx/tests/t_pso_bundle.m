@@ -91,6 +91,15 @@ int main(void) { @autoreleasepool {
     }
     EXPECT("bundle: this GPU's archive", 1, [NSFileManager.defaultManager fileExistsAtPath:[bundle stringByAppendingFormat:@"/%@.mtl4a", gpu]]);
     NSData *archiveBytes = [NSData dataWithContentsOfFile:[bundle stringByAppendingFormat:@"/%@.mtl4a", gpu]];
+    // Verify pso_offline.py actually trimmed metal-tt's archive on macOS (detects layout drift in future toolchains).
+    {
+        NSString *untrimmed = [root stringByAppendingPathComponent:@"bundle_untrimmed"];
+        int urc = sh([NSString stringWithFormat:@"DM_PSO_ARCH_TRIM=0 python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/shader_pairs.tsv --shader-map %@/shader_map.tsv --out %@ --work %@/work > %@/pso_offline_untrimmed.log 2>&1",
+                      tool, gpu, msl, tables, tables, untrimmed, root, root]);
+        NSData *untrimmedBytes = !urc ? [NSData dataWithContentsOfFile:[untrimmed stringByAppendingFormat:@"/%@.mtl4a", gpu]] : nil;
+        EXPECT("bundle trim: trimmed offline archive is strictly smaller than DM_PSO_ARCH_TRIM=0", 1,
+               urc == 0 && untrimmedBytes.length > archiveBytes.length);
+    }
     EXPECT("archive guard: real offline archive accepted", 1, arch_file_ok([bundle stringByAppendingFormat:@"/%@.mtl4a", gpu]));
     // what the open reads first (arch_open): the records outside __TEXT (__AIR_DATA) and the libraries (__TEXT,__metallib), not the GPU code
     @autoreleasepool {

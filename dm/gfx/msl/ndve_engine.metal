@@ -182,7 +182,7 @@ kernel void out_16(device const half *in [[buffer(0)]], device const half *w [[b
     hmat acc[RY][2]; uint x0, y0;
     if (!conv_acc<3, 16, 16, RY>(acc, in, w, a, tgi * nsg + sg, x0, y0)) return;
     for (int r = 0; r < RY; r++) for (int q = 0; q < 2; q++) simdgroup_store(acc[r][q], &dd[sg][r][0][0], 16, ulong2(q * 8, 0));
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // mem_device: AGX1 drops bare mem_threadgroup simdgroup barriers (shaders.md)
     // 128 output pixels a tile (8 x RY packed pixels x 4 sub-pixels): a lane writes 4
     for (int j = 0; j < 4; j++) {
         const uint idx = j * 32 + lane, sub = idx & 3, px = (idx >> 2) & 7, r = idx >> 5;
@@ -268,7 +268,7 @@ kernel void resample(device const half *luma [[buffer(0)]], device const half *w
         const int y = min(max(0, int(6 * by) - 5 + r), cc.rin.w), x = min(max(0, int(6 * bx) - 5 + c), cc.rin.z);
         win[sg][i] = luma[y * 1920 + x];
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // mem_device: AGX1 drops bare mem_threadgroup simdgroup barriers (shaders.md)
     hmat X[2][2];   // [k block (rows)][n block (columns)]
     for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) simdgroup_load(X[a][b], &win[sg][0], 16, ulong2(8 * b, 8 * a));
     for (int blk = 0; blk < 5; blk++) rs_block(X, w + 1024 * blk);
@@ -299,4 +299,178 @@ kernel void cmp_img(texture2d<float, access::read> a [[texture(0)]], texture2d<f
     atomic_fetch_add_explicit(&n[0], 1u, memory_order_relaxed);
     if (m > 1.0f / 255.0f) atomic_fetch_add_explicit(&n[1], 1u, memory_order_relaxed);
     atomic_fetch_max_explicit(&n[2], uint(rint(m * 1023.0f)), memory_order_relaxed);
+}
+
+// ---------- Winograd F(2x2, 3x3) kernels for 3x3 U-Net layers (DM_NDVE_WINO=1, default) ----------
+// Same tensors as the stock engine (f16 NHWC, 1-pixel zero border, 16 spare zero rows).
+// Transformed weights: G w G^T packed as [pt][kb][q][8][8] f16, where G = 1 0 0 | .5 .5 .5 | .5 -.5 .5 | 0 0 1,
+// computed once on the GPU by wino_xform when a model's weight table is first bound or changes.
+typedef simdgroup_float8x8 fmat;
+#define WINO_UNROLL _Pragma("unroll")
+
+struct WinoXformArgs { uint K, N; };
+
+kernel void wino_xform(device const half *src [[buffer(0)]], device half *dst [[buffer(1)]],
+                       constant WinoXformArgs &a [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    const uint total = a.K * a.N;
+    if (gid >= total) return;
+    const uint k = gid / a.N, n = gid % a.N;
+    const uint NB = a.N >> 3, kb = k >> 3, r8 = k & 7, q = n >> 3, c8 = n & 7;
+    float g[3][3];
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            g[r][c] = float(src[((ulong)(r * 3 + c) * a.K + k) * a.N + n]);
+    float t[4][3];
+    for (int c = 0; c < 3; c++) {
+        t[0][c] = g[0][c];
+        t[1][c] = 0.5f * g[0][c] + 0.5f * g[1][c] + 0.5f * g[2][c];
+        t[2][c] = 0.5f * g[0][c] - 0.5f * g[1][c] + 0.5f * g[2][c];
+        t[3][c] = g[2][c];
+    }
+    const ulong base_kn = ((ulong)kb * NB + q) * 64 + r8 * 8 + c8;
+    const ulong stride = (ulong)a.K * a.N;
+    for (int i = 0; i < 4; i++) {
+        const float u0 = t[i][0];
+        const float u1 = 0.5f * t[i][0] + 0.5f * t[i][1] + 0.5f * t[i][2];
+        const float u2 = 0.5f * t[i][0] - 0.5f * t[i][1] + 0.5f * t[i][2];
+        const float u3 = t[i][2];
+        dst[(ulong)(i * 4 + 0) * stride + base_kn] = half(u0);
+        dst[(ulong)(i * 4 + 1) * stride + base_kn] = half(u1);
+        dst[(ulong)(i * 4 + 2) * stride + base_kn] = half(u2);
+        dst[(ulong)(i * 4 + 3) * stride + base_kn] = half(u3);
+    }
+}
+
+static inline half2 epi_relu(float2 d, device const half *bias, uint c) {
+    float v0 = d.x + float(bias[c]), v1 = d.y + float(bias[c + 1]);
+    v0 = max(v0, 0.0f); v1 = max(v1, 0.0f);
+    return half2(half(v0), half(v1));
+}
+static inline float2 lane2(hmat m) { return float2(float(m.thread_elements()[0]), float(m.thread_elements()[1])); }
+static inline fmat h2f(hmat h) {
+    fmat f;
+    f.thread_elements()[0] = float(h.thread_elements()[0]);
+    f.thread_elements()[1] = float(h.thread_elements()[1]);
+    return f;
+}
+
+template <int K, int ROWS>
+static inline void stage_buf(threadgroup half *st, device const half *in, constant LayerArgs &a, uint X0, uint Y0, uint tid) {
+    constexpr uint N4 = 34 * K / 4;
+    for (int r = 0; r < ROWS; r++) {
+        device const half4 *sp = (device const half4 *)(in + ((ulong)(Y0 + uint(r)) * (a.W + 2) + X0) * K);
+        threadgroup half4 *tp = (threadgroup half4 *)(st + r * 34 * K);
+        for (uint i = tid; i < N4; i += 128) tp[i] = sp[i];
+    }
+}
+template <int ROWS>
+static inline void stage_pic(threadgroup half *st, texture2d<float, access::read> img, constant LayerArgs &a, uint X0, uint Y0, uint tid) {
+    for (uint i = tid; i < uint(34 * ROWS); i += 128) {
+        const int x = int(X0 + i % 34) - 1, y = int(Y0 + i / 34) - 1;
+        const bool inside = x >= 0 && y >= 0 && x < int(a.W) && y < int(a.H);
+        threadgroup half4 *tp = (threadgroup half4 *)(st + i * 16);
+        for (int s = 0; s < 4; s++) tp[s] = inside ? half4(img.read(uint2(uint(2 * x + (s & 1)), uint(2 * y + (s >> 1))))) : half4(0.0h);
+    }
+}
+static inline void put_pic(float2 d0, float2 d1, texture2d<float, access::read> rgba, texture2d<float, access::write> dst, device const half *bias, uint x, uint y, uint c) {
+    const uint s = c >> 1; const uint2 p = uint2(2 * x + (s & 1), 2 * y + (s >> 1));
+    const float4 t = rgba.read(p);
+    float4 v;
+    v.x = (t.x + d0.x) + float(bias[c]);     v.y = (t.y + d0.y) + float(bias[c + 1]);
+    v.z = (t.z + d1.x) + float(bias[8 + c]); v.w = (t.w + d1.y) + float(bias[9 + c]);
+    dst.write(v, p);
+}
+
+template <int K, typename P>
+static inline fmat wino_v(P s, ulong pitch, int i, int j, int kb) {
+    const int i2 = i < 2 ? 2 : 1, j2 = j < 2 ? 2 : 1;
+    const float si = i == 1 ? 1.0f : -1.0f, sj = j == 1 ? 1.0f : -1.0f;
+    hmat a, b, c, d;
+    simdgroup_load(a, s + i * pitch + j * K + kb * 8, 2 * K);  simdgroup_load(b, s + i * pitch + j2 * K + kb * 8, 2 * K);
+    simdgroup_load(c, s + i2 * pitch + j * K + kb * 8, 2 * K); simdgroup_load(d, s + i2 * pitch + j2 * K + kb * 8, 2 * K);
+    const float2 v = (lane2(a) + sj * lane2(b)) + si * (lane2(c) + sj * lane2(d));
+    fmat m; m.thread_elements()[0] = v.x; m.thread_elements()[1] = v.y; return m;
+}
+template <bool FIRST, int K, int N, int RT, typename P>
+static inline void wino_step(thread fmat (&M)[RT][N / 8], P s, ulong pitch, int i, int j, int kb, device const half *wp) {
+    fmat V[RT];
+    WINO_UNROLL for (int r = 0; r < RT; r++) V[r] = wino_v<K>(s + 2 * r * pitch, pitch, i, j, kb);
+    WINO_UNROLL for (int q = 0; q < N / 8; q++) {
+        hmat Bh; simdgroup_load(Bh, wp + 64 * q, 8);
+        const fmat B = h2f(Bh);
+        WINO_UNROLL for (int r = 0; r < RT; r++) {
+            fmat f;
+            if (FIRST) simdgroup_multiply(f, V[r], B);
+            else simdgroup_multiply_accumulate(f, V[r], B, M[r][q]);
+            M[r][q] = f;
+        }
+    }
+}
+template <int K, int N, int RT, typename YT, typename P>
+static inline void wino_core(thread vec<YT, 2> (&Y)[RT][4][N / 8], P s, ulong pitch, device const half *w) {
+    WINO_UNROLL for (int r = 0; r < RT; r++) WINO_UNROLL for (int p = 0; p < 4; p++) WINO_UNROLL for (int q = 0; q < N / 8; q++) Y[r][p][q] = vec<YT, 2>(YT(0));
+    for (int pt = 0; pt < 16; pt++) {
+        const int i = pt >> 2, j = pt & 3;
+        device const half *wp = w + pt * K * N;
+        fmat M[RT][N / 8];
+        wino_step<true, K, N, RT>(M, s, pitch, i, j, 0, wp);
+        for (int kb = 1; kb < K / 8; kb++) wino_step<false, K, N, RT>(M, s, pitch, i, j, kb, wp + kb * N * 8);
+        const float2 ci = float2(i == 3 ? 0.0f : 1.0f, i == 0 ? 0.0f : i == 2 ? -1.0f : 1.0f), cj = float2(j == 3 ? 0.0f : 1.0f, j == 0 ? 0.0f : j == 2 ? -1.0f : 1.0f);
+        const float4 co = float4(ci.x * cj.x, ci.x * cj.y, ci.y * cj.x, ci.y * cj.y);
+        WINO_UNROLL for (int r = 0; r < RT; r++) WINO_UNROLL for (int q = 0; q < N / 8; q++) {
+            const float2 m = float2(M[r][q].thread_elements()[0], M[r][q].thread_elements()[1]);
+            WINO_UNROLL for (int p = 0; p < 4; p++) Y[r][p][q] = vec<YT, 2>(fma(float2(co[p]), m, float2(Y[r][p][q])));
+        }
+    }
+}
+template <int N, int RT, typename YT>
+static inline void put_wino(thread vec<YT, 2> (&Y)[RT][4][N / 8], device half *out, device const half *bias, constant LayerArgs &a, uint x0, uint y0, uint lane) {
+    const ushort2 rc = lane_rc(lane);
+    WINO_UNROLL for (int r = 0; r < RT; r++) WINO_UNROLL for (int p = 0; p < 4; p++) {
+        const uint x = x0 + 2 * rc.x + (p & 1), y = y0 + 2 * uint(r) + (p >> 1);
+        if (y >= a.H) continue;
+        device half *op = out + ((ulong)(y + 1) * (a.W + 2) + x + 1) * N + rc.y;
+        WINO_UNROLL for (int q = 0; q < N / 8; q++) *(device half2 *)(op + q * 8) = epi_relu(float2(Y[r][p][q]), bias, q * 8 + rc.y);
+    }
+}
+
+#define WINO_ARGS_BUF device const half *in [[buffer(0)]], device half *out [[buffer(1)]], device const half *w [[buffer(2)]], device const half *b [[buffer(3)]], constant LayerArgs &a [[buffer(4)]]
+#define WINO_ARGS_IN  device half *out [[buffer(1)]], device const half *w [[buffer(2)]], device const half *b [[buffer(3)]], constant LayerArgs &a [[buffer(4)]], texture2d<float, access::read> img [[texture(0)]]
+#define WINO_ARGS_OUT device const half *in [[buffer(0)]], device const half *w [[buffer(2)]], device const half *b [[buffer(3)]], constant LayerArgs &a [[buffer(4)]], \
+    texture2d<float, access::read> rgba [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]]
+#define WINO_ARGS_SG  uint sg [[simdgroup_index_in_threadgroup]], uint tgi [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+#define WINO_ARGS_TID uint tid [[thread_index_in_threadgroup]]
+
+#define WINO_HEAD(C, RT, STAGE) \
+    threadgroup half st[(4 * RT + 2) * 34 * C]; \
+    const uint X0 = tgi % a.tiles_x * 32, Y0 = tgi / a.tiles_x * 4 * RT, x0 = X0 + (sg & 1) * 16, y0 = Y0 + (sg >> 1) * 2 * RT; \
+    STAGE; \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    if (x0 >= a.W || y0 >= a.H) return; \
+    threadgroup const half *s = (threadgroup const half *)st + (y0 - Y0) * 34 * C + (x0 - X0) * C;
+
+#define WINO_STAGED(name, C, RT) \
+kernel void name(WINO_ARGS_BUF, WINO_ARGS_SG, WINO_ARGS_TID) { \
+    WINO_HEAD(C, RT, (stage_buf<C, 4 * RT + 2>(st, in, a, X0, Y0, tid))) \
+    float2 Y[RT][4][C / 8]; wino_core<C, C, RT, float>(Y, s, 34 * C, w); \
+    put_wino<C, RT, float>(Y, out, b, a, x0, y0, lane); }
+
+WINO_STAGED(w_s16_2f, 16, 2)
+WINO_STAGED(w_s32_2f, 32, 2)
+WINO_STAGED(w_s64_1f, 64, 1)
+
+kernel void win_2f(WINO_ARGS_IN, WINO_ARGS_SG, WINO_ARGS_TID) {
+    WINO_HEAD(16, 2, (stage_pic<4 * 2 + 2>(st, img, a, X0, Y0, tid)))
+    float2 Y[2][4][2]; wino_core<16, 16, 2, float>(Y, s, 34 * 16, w);
+    put_wino<16, 2, float>(Y, out, b, a, x0, y0, lane);
+}
+
+kernel void wout_2f(WINO_ARGS_OUT, WINO_ARGS_SG, WINO_ARGS_TID) {
+    WINO_HEAD(16, 2, (stage_buf<16, 4 * 2 + 2>(st, in, a, X0, Y0, tid)))
+    float2 Y[2][4][2]; wino_core<16, 16, 2, float>(Y, s, 34 * 16, w);
+    const ushort2 rc = lane_rc(lane);
+    WINO_UNROLL for (int r = 0; r < 2; r++) WINO_UNROLL for (int p = 0; p < 4; p++) {
+        const uint y = y0 + 2 * uint(r) + (p >> 1);
+        if (y < a.H) put_pic(Y[r][p][0], Y[r][p][1], rgba, dst, b, x0 + 2 * rc.x + (p & 1), y, rc.y);
+    }
 }

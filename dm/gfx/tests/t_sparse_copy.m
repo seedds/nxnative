@@ -273,6 +273,65 @@ static void adjacent_pools(pool_t *virt) {
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pb); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pa);
     free(pair);
 }
+// One copy over four 4 KB textures of one host page, whose uploads are compared by their edge bytes (pkg_edges_clean). The GPU is held until all four are looked up, so memory still has
+// the old bytes: a lookup that does not find the copy under the texture's own address finds them as uploaded and keeps the old picture
+static void shared_page(pool_t *virt, pool_t *phys, uint8_t *pmem, uint8_t *cmem) {
+    const uint64_t vo = 0x700000, po = 0x140000, n = 0x4000;
+    CHECK(map(virt, phys, vo, po, n), "one host page of small textures mapped");
+    int uniforms = 0;
+    for (int k = 0; k < 8; k++) {
+        int by_virt = k & 1, later = k & 2, tex_virt = k & 4;
+        const uint32_t old = 0xff102030 + (uint32_t)k, copied = 0xff405060 + (uint32_t)k;   // colours of each round's own: its textures can take over the last round's uploads
+        dm_guest_write_prepare(pmem + po, n);
+        for (uint64_t i = 0; i < n; i += 4) { *(uint32_t *)(pmem + po + i) = old; *(uint32_t *)(cmem + 0x40000 + i) = copied; }
+        tex_t t[4]; id<MTLTexture> mt[4]; int before = 0, first = 0, after = 0;
+        for (int i = 0; i < 4; i++) {
+            t[i] = (tex_t){.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .has_layout = 1, .pool = tex_virt ? virt : phys, .off = (int64_t)((tex_virt ? vo : po) + (uint64_t)i * 0x1000)};
+            t[i].mem = (tex_virt ? virt->mem : pmem) + t[i].off;
+            t[i].d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 32, .height = 32, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&t[i].d, &t[i].L); mtl_tex_cpu_written(&t[i]);
+            before |= host_not(&t[i], 0, 32, old);
+        }
+        id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
+        rec_drain(); [g_q4 waitForEvent:gate value:1];
+        struct { op_hdr c; uint64_t a[3]; op_hdr end; } ops = {.c = {OP_COPY_B2B, sizeof(op_hdr) + 24},
+            .a = {(uintptr_t)(cmem + 0x40000), by_virt ? (uintptr_t)(virt->mem + vo) : (uintptr_t)(pmem + po), n}, .end = {OP_END, sizeof(op_hdr)}};
+        mtl_exec((const uint8_t *)&ops);
+        if (later) { mtl_sub_commit(); mtl_sub_begin(); }
+        for (int i = 0; i < 4; i++) mt[i] = tex_mtl_all(&t[i]);
+        uint64_t gpu; const uint8_t *cpu; uniforms += ubp_get((uintptr_t)(pmem + po), (uintptr_t)(pmem + po) + 256, &gpu, &cpu);
+        gate.signaledValue = 1;
+        next_sub();
+        for (int i = 0; i < 4; i++) { first |= texture_not(mt[i], 0, 32, copied); after |= host_not(&t[i], 0, 32, copied); }
+        char label[200]; snprintf(label, sizeof label, "four %s textures in one host page show a copy through the %s address, looked up in %s submission", tex_virt ? "virtual" : "ordinary",
+                                  by_virt ? "virtual" : "ordinary", later ? "the next" : "its");
+        CHECK(!before && !first && !after, label);
+        for (int i = 0; i < 4; i++) mtl_tex_release(&t[i]);
+    }
+    CHECK(!uniforms, "no uniform copy is made from memory a copy through either address has yet to write");
+    // A copy of 64 bytes, through either address: the rest of its 4 KB page is not written, and an index range kept for those bytes is not trusted again
+    for (int by_virt = 0; by_virt < 2; by_virt++) {
+        const uint64_t at = (uint64_t)by_virt * 0x1000 + 0x100;
+        uint16_t *ix = (uint16_t *)(pmem + po + at), *from = (uint16_t *)(cmem + 0x40000);
+        dm_guest_write_prepare(ix, 64);
+        for (int i = 0; i < 32; i++) { ix[i] = (uint16_t)i; from[i] = (uint16_t)(100 + i); }
+        p_draw_idx di = {.itype = 1, .count = 32, .instances = 1, .ibuf = (uintptr_t)ix};
+        uint32_t mn = 0, mx = 0; int kept = ix_range(&di, &mn, &mx) && mx == 31;
+        id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
+        rec_drain(); [g_q4 waitForEvent:gate value:1];
+        struct { op_hdr c; uint64_t a[3]; op_hdr end; } ops = {.c = {OP_COPY_B2B, sizeof(op_hdr) + 24},
+            .a = {(uintptr_t)from, (by_virt ? (uintptr_t)(virt->mem + vo) : (uintptr_t)(pmem + po)) + at, 64}, .end = {OP_END, sizeof(op_hdr)}};
+        mtl_exec((const uint8_t *)&ops);
+        uint64_t gpu; const uint8_t *cpu; int beside = ubp_get((uintptr_t)ix + 0x700, (uintptr_t)ix + 0x800, &gpu, &cpu);
+        mtl_sub_commit(); mtl_sub_begin();
+        int held = ix_range(&di, &mn, &mx);
+        gate.signaledValue = 1;
+        next_sub();
+        CHECK(ix[0] == 100 && beside, by_virt ? "a uniform beside a short copy through the virtual address is copied" : "a uniform beside a short copy through the ordinary address is copied");
+        CHECK(kept && !held && (!ix_range(&di, &mn, &mx) || mn == 100), by_virt ? "a kept index range ends with a copy through the virtual address" : "a kept index range ends with a copy through the ordinary address");
+    }
+    CHECK(map(virt, NULL, vo, 0, n), "the page of small textures unmapped");
+}
 void crash_install(void);
 int main(void) { @autoreleasepool {
     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) abort();
@@ -413,6 +472,7 @@ int main(void) { @autoreleasepool {
     g_nvn_deswz_gpu = gpu;
     buffer_alias(&virt, &phys, pmem, cmem);
     adjacent_pools(&virt);
+    shared_page(&virt, &phys, pmem, cmem);
     sparse_pattern(&virt, &phys, pmem);
     initial_sparse_image(&gphys, gmem);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);

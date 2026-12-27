@@ -593,18 +593,58 @@ void front_program_handoff(int index, const char *name) {   // front.h; on the g
 }
 void front_run(void (*guest)(void)) { guest(); }   // Already on main.m's big-stack thread
 
+// Topmost presented view controller of the key window (nil if there is no key window).
+static UIViewController *front_ios_top_vc(void) {
+    UIViewController *vc = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+        if ([s isKindOfClass:UIWindowScene.class])
+            for (UIWindow *w in ((UIWindowScene *)s).windows)
+                if (w.isKeyWindow) vc = w.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+// Present a modal alert over whatever is up on the key window, on the main thread.
+// If the top controller is mid-presentation or mid-dismissal (e.g. an animated "Save failed" notice
+// appearing or closing), wait for its transition to finish and re-query the top controller so the
+// dialog still opens cleanly instead of silently cancelling or being refused by UIKit.
+// Calls on_refused if no presenter exists or UIKit refuses presentation, so blocking callers never deadlock.
+static void front_ios_present_alert_try(int retries, bool reset_pad, UIAlertController *(^build)(void), void (^on_refused)(void)) {
+    UIViewController *vc = front_ios_top_vc();
+    if (!vc) { if (on_refused) on_refused(); return; }
+    if (vc.isBeingPresented || vc.isBeingDismissed) {
+        if (retries <= 0) { if (on_refused) on_refused(); return; }
+        id<UIViewControllerTransitionCoordinator> tc = vc.transitionCoordinator ?: vc.presentingViewController.transitionCoordinator;
+        void (^again)(void) = ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                front_ios_present_alert_try(retries - 1, reset_pad, build, on_refused);
+            });
+        };
+        if (tc) [tc animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) { (void)ctx; again(); }];
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            front_ios_present_alert_try(retries - 1, reset_pad, build, on_refused);
+        });
+        return;
+    }
+    UIAlertController *ac = build();
+    if (reset_pad) dm_gamepad_reset();
+    [vc presentViewController:ac animated:YES completion:nil];
+    if (!ac.presentingViewController) { if (on_refused) on_refused(); }
+}
+
+static void front_ios_present_alert(bool reset_pad, UIAlertController *(^build)(void), void (^on_refused)(void)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        front_ios_present_alert_try(4, reset_pad, build, on_refused);
+    });
+}
+
 // The account applet offers only choices allowed by the host. Native actions keep
 // the choice with the player, including creation, skip and cancellation.
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
     if (!g_layer) return FRONT_USER_CANCEL;
     __block int result = FRONT_USER_CANCEL;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *vc = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class])
-            for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
-        while (vc.presentedViewController) vc = vc.presentedViewController;
-        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
+    front_ios_present_alert(true, ^UIAlertController *{
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Choose a user" message:@"Choose who will play. Each user keeps separate progress." preferredStyle:UIAlertControllerStyleAlert];
         for (int i = 0; i < count; i++) {
             int slot = users[i].slot;
@@ -624,8 +664,9 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
         [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
             (void)a; dispatch_semaphore_signal(done);
         }]];
-        dm_gamepad_reset();
-        [vc presentViewController:alert animated:YES completion:nil];
+        return alert;
+    }, ^{
+        dispatch_semaphore_signal(done);
     });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     return result;
@@ -639,16 +680,15 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
     NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
+    front_ios_present_alert(true, ^UIAlertController *{
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
         [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = init; f.placeholder = ph; }];
-        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; r = 1; text = ac.textFields.firstObject.text; dispatch_semaphore_signal(done); }]];
+        UITextField *field = ac.textFields.firstObject;
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; r = 1; text = field.text; dispatch_semaphore_signal(done); }]];
         [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
-        UIViewController *vc = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
-        if (!vc) { dispatch_semaphore_signal(done); return; }
-        dm_gamepad_reset();
-        [vc presentViewController:ac animated:YES completion:nil];
+        return ac;
+    }, ^{
+        dispatch_semaphore_signal(done);
     });
     // The guest clock keeps running meanwhile, as on the Switch (hle_swkbd.c): a freeze here as well stopped Octopath Traveler 0's frame loop for as long as the box was up and made its sound stutter
     // (4,977 ms and 2,577 ms frames, 5,181 wakeups a second). The inline keyboard freezes around its own call (hle_swkbd.c)
@@ -659,24 +699,21 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
 }
 
 // Error applet dialog (front.h): a UIAlertController on the main thread while the guest thread waits until dismissed. OK only: an iOS app does not terminate itself, and the
-// player can leave a game repeating an error from the app switcher. Resets gamepad/touch inputs like front_user_select and guards vc.isBeingDismissed so a refused presentation never deadlocks.
+// player can leave a game repeating an error from the app switcher. Resets gamepad/touch inputs and guards presentation transitions/refusals via front_ios_present_alert so it never deadlocks.
 int front_message(const char *title, const char *text) {
     if (!g_layer) return -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     // stringWithUTF8String: both texts are UTF-8 (hle_err.c validates guest text) and taken as literal data; nil only on invalid UTF-8, shown empty.
     NSString *t = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"", *m = (text ? [NSString stringWithUTF8String:text] : nil) ?: @"";
     __block int shown = 0;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *vc = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class])
-            for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
-        while (vc.presentedViewController) vc = vc.presentedViewController;
-        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
+    front_ios_present_alert(true, ^UIAlertController *{
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
-        dm_gamepad_reset();
         shown = 1;
-        [vc presentViewController:ac animated:YES completion:nil];
+        return ac;
+    }, ^{
+        shown = 0;
+        dispatch_semaphore_signal(done);
     });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     return shown ? 1 : -1;
@@ -884,16 +921,14 @@ void front_ios_quit(void) {
 // the iOS front end used not to implement it, so there was only a log line and the player never learned that progress was not being saved
 void front_save_failed(int err) {
     LOG("front end: save data write failed errno=%d, telling the player", err);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *vc = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
-        while (vc.presentedViewController) vc = vc.presentedViewController;
-        if (!vc) { LOG("[RED] front end: no window for the save-failure alert errno=%d", err); return; }
+    front_ios_present_alert(false, ^UIAlertController *{
         NSString *m = err == ENOSPC ? @"Storage is full, so progress was not saved. Free up space and save again."
                                     : [NSString stringWithFormat:@"Saving failed (errno %d); progress was not saved.", err];
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Save failed" message:m preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [vc presentViewController:a animated:YES completion:nil];
+        return a;
+    }, ^{
+        LOG("[RED] front end: no window for the save-failure alert errno=%d", err);
     });
 }
 

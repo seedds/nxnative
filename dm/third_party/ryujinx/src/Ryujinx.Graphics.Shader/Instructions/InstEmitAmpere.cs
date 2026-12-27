@@ -38,14 +38,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             public readonly InstProps Props;
             public readonly bool UniformGuard;   // a uniform-datapath instruction: its guard (12..15) names a uniform predicate
             public readonly bool WritesRd;
+            public readonly bool UniformRd;      // true when Rd (16..21) names a uniform register (URd), even for vector-guarded instructions (R2UR, VOTEU, REDUX)
 
-            public Entry(InstName name, InstEmitter emitter, InstProps props, bool uniformGuard, bool writesRd)
+            public Entry(InstName name, InstEmitter emitter, InstProps props, bool uniformGuard, bool writesRd, bool uniformRd)
             {
                 Name = name;
                 Emitter = emitter;
                 Props = props;
                 UniformGuard = uniformGuard;
                 WritesRd = writesRd;
+                UniformRd = uniformRd;
             }
         }
 
@@ -90,14 +92,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
             InstEmit.RegisterAmpereTtu(X);
         }
 
-        private static void X(int opcode, InstName name, InstEmitter emitter, InstProps props, bool uniform = false, bool writesRd = true)
+        private static void X(int opcode, InstName name, InstEmitter emitter, InstProps props, bool uniform = false, bool writesRd = true, bool? uniformRd = null)
         {
-            _exact[opcode] = new Entry(name, emitter, props, uniform, writesRd);
+            _exact[opcode] = new Entry(name, emitter, props, uniform, writesRd, uniformRd ?? uniform);
         }
 
         private static void Alu(int op9, InstName name, InstEmitter emitter, bool uniform = false, bool writesRd = true)
         {
-            _alu[op9] = new Entry(name, emitter, InstProps.None, uniform, writesRd);
+            _alu[op9] = new Entry(name, emitter, InstProps.None, uniform, writesRd, uniform);
         }
 
         private static bool TryGet(int opcode, out Entry entry)
@@ -130,7 +132,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return !_exact.ContainsKey(x.Opcode) && _alu.TryGetValue(x.Opcode & 0x1ff, out Entry e) && !e.UniformGuard && x.Form is 3 or 5;
         }
 
-        public static bool WritesRd(int opcode) => !TryGet(opcode, out Entry e) || e.WritesRd;
+        // Whether the instruction writes Rd in the given register file (uniform = URd, !uniform = GPR Rd). Unknown opcodes are treated conservatively as writing either.
+        public static bool WritesRd(int opcode, bool uniform) => !TryGet(opcode, out Entry e) || (e.WritesRd && e.UniformRd == uniform);
     }
 
     // An ALU source operand: a register, a uniform register, a 32-bit immediate or a constant buffer word, with the float or integer modifiers it carries.

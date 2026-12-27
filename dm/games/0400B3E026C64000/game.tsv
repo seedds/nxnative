@@ -1,0 +1,42 @@
+# SnowRunner (Switch 2, base v0, display version 1.45.1)
+# Saber Interactive's engine, Havok, Nintendo SDK 20.5.15 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0400B3E026C64000
+program_id	0400B3E026C64000
+
+# ---- App ----
+name	SnowRunner
+ipa	SnowRunner.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.45.1	main=c98974bf91f49c892457aafa3e467e0e	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	paks/shared_textures.pak
+zip_store	.bfsar:.bin:.load_list:.opus:.pak:.ttc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 256 MiB of system resource. Startup requests an 8.94 GiB heap and reserves
+# no alias regions through gameplay; keep a 9 GiB heap beside the 4.38 GiB alias region and 256 MiB stacks.
+mem_reserve	0x378000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x10000000
+
+# ---- Graphics ----
+# The game selects near = 0 during NVN device setup.
+depth_mode	zero
+
+# The engine advances by elapsed time. NVN's two-tick present interval sets the stock 30 fps cap.
+fps_target	60
+present_interval	display
+
+# ---- Shader split ----
+shader_groups	/Media/=media /paks/=paks
+shader_note	SnowRunner shaders

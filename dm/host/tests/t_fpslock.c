@@ -159,6 +159,43 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 102) {
+        // 102..105: Frostbite out-of-line TypeInfo constructor registration (adrp/add x1 = rec, x0 = ti, bl):
+        // 102 = mov x0, x20; 103 = direct adrp/add x0, ti; 104 = wrong record pointer in [ti] rejected; 105 = ambiguous two ti rejected.
+        uint32_t *t = (uint32_t *)base;
+        uint8_t inst[64] = {0};
+        frostbite(base, inst);
+        memset(t + 100, 0, 5 * sizeof *t);
+        g_mod[0].data_off = 0x40000;
+        *(uintptr_t *)(base + 0x40000) = (uintptr_t)(base + (which == 104 ? 0x3058 : 0x3008));
+        if (which == 103) {
+            adrp_add(t, 100, 0, 0x40000);
+            adrp_add(t, 102, 1, 0x3008);
+            t[104] = 0x94000000u;   // bl
+        } else {
+            adrp_add(t, 100, 20, 0x40000);
+            adrp_add(t, 102, 1, 0x3008);
+            t[104] = 0xaa1403e0u;   // mov x0, x20
+            t[105] = 0x52801402u;   // mov w2, #0xa0
+            t[106] = 0x94000000u;   // bl
+        }
+        if (which == 105) {
+            *(uintptr_t *)(base + 0x40008) = (uintptr_t)(base + 0x3008);
+            adrp_add(t, 120, 20, 0x40008);
+            adrp_add(t, 122, 1, 0x3008);
+            t[124] = 0xaa1403e0u;   // mov x0, x20
+            t[125] = 0x94000000u;   // bl
+        }
+        *(float *)(inst + 0x34) = 30;
+        *(int32_t *)(inst + 0x38) = 30;
+        setenv("DM_FPS_TARGET", "60", 1);
+        int ok = which == 102 || which == 103;
+        assert(dm_fps_lock_engine() == ok);
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        assert(*(float *)(inst + 0x34) == (ok ? 60 : 30) && *(int32_t *)(inst + 0x38) == (ok ? 60 : 30));
+        assert(writes == (ok ? 2 : 0));
+        munmap(base, len); return;
+    }
     if (which >= 96) {
         // 96..101: Katana int32 FPS table mode enum (1=30, 2=60, 3=120 fps, guard cur <= 8):
         // 96 = 60 fps (1 -> 2, re-applied if game resets to 1); 97 = 30 fps (2 -> 1);
@@ -454,9 +491,9 @@ static void check(int which) {
         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
         f = (float *)object; f[0] = f[1] = 30;
         sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
-    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings
+    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings; a front-patch module, the regulator's global in its .bss
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
-        frostbite(base, object + 0x100);
+        frostbite(base, object + 0x100); g_mod[0].file_image_len = 0x44000;
         *(float *)(object + 0x134) = 30; *(int32_t *)(object + 0x138) = 30;
         frostbite_reg(base, 300, 0xda5d0f8, 1);
         *(uintptr_t *)(base + 0xda5d0f8) = (uintptr_t)object;
@@ -647,9 +684,22 @@ static void check(int which) {
     munmap(base, len);
 }
 
+// The search for Frostbite's class name stays inside a front-patch module's file image: its .bss is not read (here it cannot be)
+static void check_frostbite_bss(void) {
+    size_t len = 0x100000; uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
+    assert(!mprotect(base + 0x8000, len - 0x8000, PROT_NONE));
+    g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base; g_mod[0].size = len;
+    g_mod[0].text_end = 0x1000; g_mod[0].ro_off = 0x4000; g_mod[0].file_image_len = 0x8000;
+    fb_find(); assert(!fb.n);
+    munmap(base, len);
+}
+
 int main(void) {
+    pid_t bss = fork(); assert(bss >= 0);
+    if (!bss) { check_frostbite_bss(); _exit(0); }
+    int bss_status; assert(waitpid(bss, &bss_status, 0) == bss); assert(WIFEXITED(bss_status) && WEXITSTATUS(bss_status) == 0);
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 102; i++) {
+    for (int i = 0; i < 106; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

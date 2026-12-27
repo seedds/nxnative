@@ -267,7 +267,7 @@ static int pv_mdx_next(const p_draw *dw, const p_draw_idx *di) {
         || (ibuf && (g_pvm_mdxc.pgen != pool_gen_cur() || g_pvm_mdxc.vgen != atomic_load_explicit(&g_vbuf_gen, memory_order_acquire)))
         || passdump()) return 0;
     uint64_t out = 0;
-    if (!mdx_find_ex(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.words, &out) || !out) return 0;
+    if (!mdx_find_ex(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.words, i, &out) || !out) return 0;
     pvm_block blk = g_pvm_mdxc.tpl; blk.ind = out;
     __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
     memcpy(at.cpu, &blk, sizeof blk);
@@ -313,7 +313,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
             return 1;
         }
     }
-    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
+    if (g_enc && g_rp.vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
     uint64_t ia = dw ? dw->ind : di->ind;
     uint64_t mdx_cnt = dw ? dw->mdi_cnt : di->mdi_cnt;
     uint32_t extra = ((uint32_t)prim << 4) | (P << 8) | (mdx_cnt ? 0u : 8u);
@@ -330,8 +330,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         if (di) {
             uint64_t bytes = (uint64_t)di->count << di->itype;
             if (!di->ibuf || bytes > UINT64_MAX - di->ibuf) PVM_NO("quad strip index address out of range");
-            if (g_nubd && (ubd_hits(di->ibuf, di->ibuf + bytes) || nvn_sparse_alias(di->ibuf, di->ibuf + bytes))) ubd_land();
-            if (g_nrtmd && rtmd_hits_range(di->ibuf, di->ibuf + bytes)) rt_mirror_drain();
+            sub_haz_span(di->ibuf, bytes, SUB_HAZ_BUF_READ | SUB_HAZ_SPARSE);
             src = index_cpu_view_(di, 1);
             if (!src) {
                 int drained = 0;
@@ -385,7 +384,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         uint64_t key_cnt = mdx_cnt ? mdx_cnt : ia;
         uint32_t words = (dw ? 4u : 5u) | extra;
         uint64_t out = 0;
-        if (!mdx_find_ex(ia, key_cnt, words, &out))
+        if (!mdx_find_ex(ia, key_cnt, words, dw ? dw->mdi_i : di->mdi_i, &out))
             out = mdx_run_ex(dw, di, extra);
         if (!out) {
             if (mdx_cnt && !mdi_live(mdx_cnt, dw ? dw->mdi_i : di->mdi_i)) return 1;

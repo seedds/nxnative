@@ -4,13 +4,16 @@
 The source list, header paths and -D flags come from the expanded compile commands of dm/host/Makefile, as gen_build.py takes them for the Xcode project:
 the _mac sources stay out, main.c is compiled with -Dmain=dm_main, and dm/ios/Sources (Objective-C; Launcher.swift is not compiled) is added.
 Each file is compiled to nothing (-c -o /dev/null), so the assembler sees entry.S and the embedded-segment files (Gen/embed.S) are not needed.
-Usage: DM_GAME=<base game title ID> compile_check.py   (or GAME=)   Exit status 1 when any file fails."""
-import concurrent.futures, os, shlex, subprocess, sys
+Usage: DM_GAME=<base game title ID> compile_check.py [--skip-third-party]   (or GAME=)   Exit status 1 when any file fails."""
+import argparse, concurrent.futures, os, shlex, subprocess, sys
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument('--skip-third-party', action='store_true',
+                help='skip dm/third_party/* sources (when third-party sources and host Makefile flags are unchanged)')
+args = ap.parse_args()
 repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 host, ios = f'{repo}/dm/host', f'{repo}/dm/ios'
-game = os.environ.get('GAME') or os.environ.get('DM_GAME')
-if not game: sys.exit('set GAME (or DM_GAME) to a base game title ID')
-env = dict(os.environ, GAME=game)
+game = os.environ.get('GAME') or os.environ.get('DM_GAME') or ''
+env = dict(os.environ, GAME=game) if game else dict(os.environ)
 subprocess.run(['make', '-s', '-C', host, 'host_headers', 'MSL_SDK=iphoneos'], check=True, env=env)
 cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'CCACHE='], capture_output=True, text=True, check=True, env=env).stdout
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
@@ -27,6 +30,9 @@ for toks in lines:
 assert srcs, 'no source files in the compile commands'
 ios_src = os.path.normpath(f'{ios}/Sources')
 srcs = [s for s in dict.fromkeys(srcs) if not os.path.splitext(s)[0].endswith('_mac') and os.path.dirname(s) != ios_src]
+if args.skip_third_party:
+    tp_prefix = os.path.normpath(f'{repo}/dm/third_party') + os.sep
+    srcs = [s for s in srcs if not s.startswith(tp_prefix)]
 srcs += sorted(os.path.join(ios_src, f) for f in os.listdir(ios_src) if f.endswith(('.c', '.m')))
 dirs = list(dict.fromkeys(os.path.dirname(s) for s in srcs))
 flags = ['-arch', 'arm64', '-miphoneos-version-min=26.0', '-mcpu=apple-m1', '-fobjc-arc', '-O1', '-w'] + defs + [f'-I{d}' for d in incs + dirs]

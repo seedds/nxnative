@@ -1609,14 +1609,19 @@ def chain_files(repo):   # what the iOS shaders run: not the split's readers (sh
 SPLIT_TABLES = ('shader_facts_manual.tsv', 'shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv')   # the profile tables the split reads or is checked against (derive_profile keys on them too)
 
 
+def image_stat(path):   # size and modification time of a packed .img: not st_ino or st_ctime_ns, which a copy that kept its times has afresh
+    st = os.stat(path)
+    return [st.st_size, st.st_mtime_ns]
+
+
 def dlc_inputs(dlc_roms):
     """Fingerprint inputs for optional DLC roots: DLC has no registered module build to pin its contents,
-    so include each root's name, entry stats, and (for packed .img files) its file identity even when file sizes stay the same."""
+    so include each root's name, entry stats, and (for packed .img files) its size and modification time."""
     out = []
     for r in dlc_roms:
         out.extend((('dlc', Path(r).name), ('stat', r)))
         if os.path.isfile(r):
-            out.append(('dlc-image', romfs_image.file_identity(r)))
+            out.append(('dlc-image', image_stat(r)))
     return out
 
 
@@ -2662,23 +2667,22 @@ def decoder_host_key(host):
 
 
 def build_mac_host(repo, out, env, logs, g):
-    """The Mac host for the profile, built into out: dm/host's per-game host (make gen/<id>/dmhost: one object per source on every core, kept for the next build) copied with its dSYM,
-    since make takes no target path with spaces and dm/host/dmhost may be another build's.
-    Reused when the compile lines and their inputs (the source files of HOST_DIRS, the chain header dm/gfx/nvn/dmsh_chain.h among them, the profile header make generates, libvpx, dav1d and the third-party headers, the compiler
-    and the macOS SDK) are as at the last build into out. The host runs the game's own arm64 code natively, so an Intel Mac stops here (GitHub issue #54)"""
+    """The universal Mac host into out (dm/host/gen/dmhost, one shared object tree for all games) plus this profile's runtime game_profile.tsv beside it.
+    Reused when the compile lines and their inputs (the source files of HOST_DIRS, the chain header dm/gfx/nvn/dmsh_chain.h among them, host_msl_gen.h, arm32_bridges_gen.h,
+    libvpx, dav1d, opus, spirv_cross and third-party headers, the compiler and macOS SDK) match the last build. Profile-only edits update game_profile.tsv without recompiling the host."""
     if not apple_silicon(): raise BuildError('this step boots the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     host = repo / 'dm/host'
-    run(['make', '-s', f'GAME={g.id}', 'host_headers', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a', 'gen/spirv_cross/libspirv_cross.a'], logs / 'mac_host_make.log', env=env, cwd=host)
-    built = host / f'gen/{g.id}/dmhost'
-    dry = subprocess.run(['make', '-n', '-B', f'GAME={g.id}', 'CCACHE=', f'gen/{g.id}/dmhost'], env=env, cwd=host, capture_output=True, text=True)
-    cmd = [l for l in dry.stdout.splitlines() if l.startswith('clang') and f' -o gen/{g.id}/' in l]   # the host's compiles and its link, not the libraries'
-    if not any(f' -o gen/{g.id}/dmhost ' in l for l in cmd): raise BuildError(f'make -n gave no link line for the Mac host: {dry.stderr.strip()[-500:]}')
+    run(['make', '-s', f'GAME={g.id}', 'game_profile', 'host_headers', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a', 'gen/spirv_cross/libspirv_cross.a'], logs / 'mac_host_make.log', env=env, cwd=host)
+    built = host / 'gen/dmhost'
+    dry = subprocess.run(['make', '-n', '-B', 'CCACHE=', 'gen/dmhost'], env=env, cwd=host, capture_output=True, text=True)
+    cmd = [l for l in dry.stdout.splitlines() if l.startswith('clang') and (' -o gen/obj/' in l or ' -o gen/dmhost ' in l)]   # the host's compiles and its link, not the libraries'
+    if not any(' -o gen/dmhost ' in l for l in cmd): raise BuildError(f'make -n gave no link line for the Mac host: {dry.stderr.strip()[-500:]}')
     kf, tp = out.with_name(out.name + '.key'), repo / 'dm/third_party'
     srcs = [p for d in HOST_DIRS for p in sorted((repo / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.mm', '.cpp', '.h', '.hpp', '.S', '.inc')]
     tp_hdrs = [tp / d / rel for d in ('vulkan-headers/include', 'libvpx/vpx', 'dav1d/include', 'opus/include') for rel, _ in files_under(tp / d)]
     if (tp / 'spirv-cross').is_dir():
         tp_hdrs += [p for p in sorted((tp / 'spirv-cross').iterdir()) if p.is_file() and p.suffix in ('.h', '.hpp')]
-    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', host / 'gen/spirv_cross/libspirv_cross.a', tp / 'stb_vorbis/stb_vorbis.c', *tp_hdrs]),
+    common = fingerprint(cmd, ('files', [host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', host / 'gen/spirv_cross/libspirv_cross.a', tp / 'stb_vorbis/stb_vorbis.c', *tp_hdrs]),
                          [p.relative_to(tp).as_posix() for p in tp_hdrs], ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
     key = fingerprint(common, ('files', srcs))
     chain = repo / CHAIN_H
@@ -2686,13 +2690,25 @@ def build_mac_host(repo, out, env, logs, g):
     # Retain every other host build input, including any other header content. Bind the identity to the built binary so a replaced/custom host cannot inherit it.
     chain_text = re.sub(r'(?m)^#define DMSH_CHAIN "[^"]*"$', '#define DMSH_CHAIN "<chain>"', chain.read_text()) if chain.is_file() else None
     decoder = fingerprint('oodle-host-v1', common, ('files', [p for p in srcs if p != chain]), chain_text)
-    if out.is_file() and reused(kf, key) is not None and decoder_host_key(out) == decoder: return out
+    def sync_profile():
+        src_prof = host / f'gen/{g.id}/game_profile.tsv'
+        if src_prof.is_file():
+            dst_prof = out.with_name('game_profile.tsv')
+            out.parent.mkdir(parents=True, exist_ok=True)
+            data = src_prof.read_bytes()
+            if not (dst_prof.is_file() and dst_prof.read_bytes() == data):
+                tmp = dst_prof.with_name(dst_prof.name + '.partial')
+                tmp.write_bytes(data); os.replace(tmp, dst_prof)
+    if out.is_file() and reused(kf, key) is not None and decoder_host_key(out) == decoder:
+        sync_profile()
+        return out
     rmtree(kf); out.parent.mkdir(parents=True, exist_ok=True)
-    run(['make', '-s', f'GAME={g.id}', f'gen/{g.id}/dmhost'], logs / 'mac_host_build.log', env=env, cwd=host)
+    run(['make', '-s', 'gen/dmhost'], logs / 'mac_host_build.log', env=env, cwd=host)
     part, dsym = out.with_name(out.name + '.partial'), Path(f'{out}.dSYM')
     shutil.copy2(built, part); os.replace(part, out)
     rmtree(dsym)
     if Path(f'{built}.dSYM').is_dir(): shutil.copytree(f'{built}.dSYM', dsym)   # crash reports and lldb read it beside the program
+    sync_profile()
     record = out.with_name(out.name + '.decoder.json')
     part = record.with_suffix('.json.partial')
     part.write_text(json.dumps({'format': 1, 'binary': fingerprint(('files', [out])), 'inputs': decoder}) + '\n')
@@ -4013,14 +4029,14 @@ def layer_shader_content(root, api, repo=None):
 
 
 def layer_root_inputs(roots, dlc_roms, provisional, api=None, repo=None):
-    """Fingerprint inputs for Vulkan/GL shader roots: packed base images include physical file identity (as dlc_inputs does),
+    """Fingerprint inputs for Vulkan/GL shader roots: packed base images include their size and modification time (as dlc_inputs does),
     loose roots and captures include a content-sensitive shader digest alongside tree/stat, explicit files stay content-keyed."""
     out = []
     for r in roots:
         if rfs.isdir(r):
             out.append(('stat' if provisional else 'tree', r))
             if os.path.isfile(r):
-                out.append(('romfs-image', romfs_image.file_identity(r)))
+                out.append(('romfs-image', image_stat(r)))
             elif api in ('vk', 'gl'):
                 out.append(('shader-content', api, layer_shader_content(r, api, repo)))
         else:

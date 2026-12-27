@@ -16,8 +16,6 @@ dm/gfx/nvn/nvn_capture.inc	bugprone-command-processor	1
 dm/gfx/nvn/nvn_capture.inc	bugprone-suspicious-memory-comparison	2
 dm/gfx/nvn/nvn_capture.inc	bugprone-suspicious-realloc-usage	7
 dm/gfx/nvn/nvn_geometry.inc	clang-analyzer-unix.Malloc	1
-dm/gfx/nvn/nvn_hmap.h	clang-analyzer-unix.cstring.UninitializedRead	2
-dm/gfx/nvn/nvn_mtl.m	bugprone-misplaced-widening-cast	1
 dm/gfx/nvn/nvn_mtl.m	bugprone-signed-char-misuse	1
 dm/gfx/nvn/nvn_mtl.m	bugprone-suspicious-memory-comparison	2
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullableDereferenced	4

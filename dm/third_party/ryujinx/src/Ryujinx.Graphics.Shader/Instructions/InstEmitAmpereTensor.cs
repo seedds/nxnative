@@ -22,7 +22,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x83b, InstName.Lds, ALdsm, N);
             x(0x23a, InstName.Mov, AMovm, N);
             x(0x3a1, InstName.Vote, AMatch, N);
-            x(0x3c4, InstName.Vote, ARedux, N, writesRd: false);
+            x(0x3c4, InstName.Vote, ARedux, N, uniformRd: true);
         }
 
         // REDUX URd, Ra (Mesa NAK OpRedux): Ra of the warp's active lanes reduced into a uniform register; 78..81: and, or, xor, sum, min, max; 73: signed min / max

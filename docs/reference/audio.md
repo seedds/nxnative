@@ -258,9 +258,9 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 
 - **Symptom:** a null read in `nn::audio::FlushAudioOutBuffers` at `sdk+0x9a3e4` after the title movie stops its audio output.
 - **Cause:** the host opens and owns the AudioOut. The unhooked SDK function looks it up in the SDK's own service-session table and dereferences the null result.
-- **Fix:** implement `FlushAudioOutBuffers` on the host output. A started output with pending PCM pauses its consumer, returns the queued buffers in order, drops any staged PCM and resumes playback in the same state. It returns whether PCM was flushed and signals the release event when descriptors are returned. A stopped output keeps its buffers for the next Start.
+- **Fix:** implement `FlushAudioOutBuffers` on the host output. A started output with pending PCM quiesces its consumer (`au_flush_locked`: `hold_device` / `device_pulling` on a running AudioUnit without stopping it, or stopping and restarting the silent sink), returns the queued buffers in order, drops any staged PCM and resumes playback in the same state. It returns whether PCM was flushed and signals the release event when descriptors are returned. A stopped output keeps its buffers for the next Start.
 - **Found on:** [Devil May Cry 3 Special Edition 1.0.1](../../dm/games/01007B600D5BC000/README.md), SDK 8.2.0. The movie teardown calls Stop, Flush, then Close.
-- **Check:** `t_audio_spsc` verifies the return value, release order and signal, staged PCM, and the playback state. The Mac build reaches the title menu with the fix.
+- **Check:** `t_audio_spsc` verifies the return value, release order and signal, staged PCM, and the playback state; `t_audio_device` verifies flushing a live AudioUnit drops staged and pending PCM without stopping the unit and plays the next buffer immediately. The Mac build reaches the title menu with the fix.
 
 ### AudioOut format queries during open
 
@@ -470,6 +470,14 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **A larger statistics result ends the game:** Star Fox keeps its 24 bytes at `sp` with its stack canary right behind them (`main+0xbce9b90`), so a 32-byte result ended in `__stack_chk_fail` on the audio thread (`CRASH sig=4`, `lr=main+0xbce9f98`).
 - **Focus:** Star Fox closes its stream when its window loses focus and opens a new one when it regains it; 14 rounds went by with the sound intact.
 - **Found on:** Xenoblade Chronicles 2, Nintendo Switch 2 Edition (`0400E95004038001`) (SDK 21.4.4, one or two 2-channel streams at 48 kHz, 10 ms periods, 40 ms capacity; the second when the active device is `AudioExternalOutput`); [Star Fox](../../dm/games/0400E88025B1A000/README.md) (Wwise 2024.1, SDK 21.4.4).
+
+### Purging an OutputStream while it plays
+
+- **Symptom:** after `PurgeOutputStream` on a started stream: a crash in `pull_pcm` or `os_reclaim`, `malloc`'s abort on a block freed twice, or purged sound that plays again.
+- **Cause:** the purge emptied the queue while its consumer (the AudioUnit's callback or the silent sink) kept running, and freed the blocks. A consumer in the middle of a block went on reading freed memory, then released the block a second time and set the queue's head back, so the purged blocks were pending again. Stop and Flush take the consumer off the queue first.
+- **Fix:** `PurgeOutputStream` shares `au_flush_locked` with `FlushAudioOutBuffers` (without the started-state gate). For the AudioUnit it uses the handshake with the callback that Stop uses (`hold_device` / `device_pulling`): it waits for a callback in progress and one that comes meanwhile plays silence. The unit keeps running, so nothing the game writes next is lost, and the callback does no extra work. The silent sink's thread is ended and started again.
+- **Check:** `t_output_stream` holds the silent sink, then the device callback, while it copies a block and purges: no block may be freed until the copy ends, each is freed once, none plays again, and the next write plays from its first sample on the same consumer.
+- **Found on:** reading the code. No game is known to purge a stream that plays; Xenoblade Chronicles 2 stops it first.
 
 ### The virtual output device's properties, and the OutputStream open without flags
 

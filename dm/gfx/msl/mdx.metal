@@ -27,13 +27,13 @@ kernel void mdx_mask(device const mjob *j [[buffer(0)]], uint t [[thread_positio
   }
 }
 // Contiguous OP_MULTI_DRAW range: one job descriptor masks max_n strided records into 48-byte-spaced outputs.
-struct mrjob { device const uchar *rec; device const uint *cnt; device uint *out; uint stride, max_n, words, pad; };
+struct mrjob { device const uchar *rec; device const uint *cnt; device uint *out; long stride; uint max_n, words; };
 kernel void mdx_mask_range(device const mrjob *j [[buffer(0)]], uint t [[thread_position_in_grid]]) {
   mrjob m = *j;
   if (t >= m.max_n) return;
   uint w = m.words & 7u;
   bool live = (m.words & 8u) != 0u || t < *m.cnt;
-  device const uint *src = (device const uint *)(m.rec + (ulong)t * (ulong)m.stride);
+  device const uint *src = (device const uint *)(m.rec + (long)t * m.stride);
   device uint *dst = m.out + (ulong)t * 12ul;
   for (uint k = 0; k < w; k++) dst[k] = live ? src[k] : 0u;
   uint prim = (m.words >> 4) & 15u;

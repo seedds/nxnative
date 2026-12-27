@@ -11,21 +11,28 @@ static int checks, failed;
 #define CHECK(c, msg) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (%d)\n", msg, __LINE__); } } while (0)
 static uint64_t entry(id<MTLBuffer> b, int i) { return ((uint64_t *)((uint8_t *)b.contents + DMSH_POOL_HEAD))[i]; }
 static uint64_t dummy(id<MTLBuffer> b) { return entry(b, *(uint32_t *)b.contents); }
-static id<MTLBuffer> table(void) {
+static id<MTLBuffer> table_at(int base) {
     mtl_sub_begin();
     // Exhaust the ordinary per-frame allowance, without allocating a working-set-sized buffer.
     g_walk_frame = atomic_load(&g_cur_frame); g_walk_spent = POOL_FRAME_BYTES; g_walk_req = 0;
     __unsafe_unretained id<MTLBuffer> b = nil;
     os_unfair_lock_lock(&g_rmu);
     CHECK(pool_room() == 0, "ordinary walk has zero room");
-    pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &b);
+    pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, base, &b);
     os_unfair_lock_unlock(&g_rmu);
     id<MTLBuffer> held = b;
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completed");
     CHECK(!mtl_last_commit_error(), "submission has no GPU error");
     return held;
 }
+static id<MTLBuffer> table(void) { return table_at(0); }
 static void read_mark(int i) { pool_seen_gpu(); atomic_fetch_or((_Atomic uint32_t *)g_seen_buf.contents + i / 32, 1u << (i % 32)); }
+// What a shader does for ID i of the pool a table belongs to (dmsh_reflect.py dm_pool_mark): it sets the bit from the address in the table's head on
+static void shader_mark(id<MTLBuffer> b, unsigned i) {
+    uint64_t at = *(uint64_t *)((uint8_t *)b.contents + 8) - g_seen_buf.gpuAddress + i / 32 * 4;
+    CHECK(at < g_seen_buf.length, "the mark is inside the read bitmap"); if (at >= g_seen_buf.length) return;
+    atomic_fetch_or((_Atomic uint32_t *)((uint8_t *)g_seen_buf.contents + at), 1u << (i % 32));
+}
 static int pixel_is(int i, uint8_t v) {
     id<MTLTexture> t = (__bridge id<MTLTexture>)g_treg[i].view;
     if (!t) return 0; // Do not resolve here: that would hide a failed pool walk.
@@ -87,6 +94,14 @@ int main(void) { @autoreleasepool {
     mtl_reg_tex(10,&t[0],NULL); id<MTLBuffer> reset=table();
     CHECK(!pool_seen(10),"empty then re-register does not resurrect history");
     (void)reset;
+    // Two pools: the second starts at host ID 256 and has a texture at its own ID 10 too, and a shader reads that one
+    enum { BASE = 256 };
+    mtl_reg_tex(BASE+10,&t[3],NULL); id<MTLBuffer> second=table_at(BASE);
+    CHECK(entry(second,10)==dummy(second),"unread ID of the second pool is the dummy at zero room");
+    shader_mark(second,10); id<MTLBuffer> marked=table_at(BASE);
+    CHECK(pool_seen(BASE+10) && !pool_seen(10),"a read through the second pool marks its own ID, not the first pool's");
+    CHECK(entry(marked,10)!=dummy(marked) && pixel_is(BASE+10,0x44),"the texture read through the second pool is made");
+    mtl_reg_tex(BASE+10,NULL,NULL);
     mtl_reg_tex(10,NULL,NULL); mtl_reg_tex(20,NULL,NULL); mtl_reg_tex(30,NULL,NULL);
     for(int n=0;n<N;n++) if(n!=1) mtl_tex_release(&t[n]);
     mtl_pool_del(mem); mtl_drain(); munmap(mem,LEN);

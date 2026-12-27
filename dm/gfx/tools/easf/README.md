@@ -27,7 +27,7 @@ Synthetic tests: `python3 -m unittest dm.tools.tests.test_easf`.
 
 Source reference: [Touchline23 at 229be41](https://github.com/ohxiaoguang/touchline23/tree/229be41d5270d07da1eca12bf6f1e862840b0d8e/dm/gfx/tools/easf).
 The [source MIT license](https://github.com/ohxiaoguang/touchline23/blob/229be41d5270d07da1eca12bf6f1e862840b0d8e/LICENSE)
-and this repository's root license retain Copyright (c) 2026 seedds. The
+carries `Copyright (c) 2026 seedds` (from its nxnative base), and the
 adaptation's ohxiaoguang/Touchline23 attribution is preserved in the source headers.
 Archive jobs use each version's own `main` (the newest one for DLC) and the
 splitter's normal worker pool and unreadable-file reporting.

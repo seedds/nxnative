@@ -1,0 +1,41 @@
+# Game profile of Unpacking (Switch, update 2.01 = v327680).
+# Format: see dm/games/README.md
+# Unity 2019.4.34f1 (IL2CPP) with Wwise, SDK 13.3.2, NVN API 55.15; subsdk0 is NintendoSDK_movie.
+# Shaders: 3,948 stages (1,947 vertex, 1,945 pixel, 55 compute, 1 geometry; 3,937 under Data/ and 11 GLSLC outputs in main).
+
+# ---- Identity ----
+title_id	0100701015846000
+program_id	0100701015846000
+
+# ---- App ----
+name	Unpacking
+ipa	Unpacking.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	2.01	main=2b5b01ed8de3c746afef517825bd9cd9	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Audio/GeneratedSoundBanks/Switch/Main_SoundBank.bnk
+zip_store	.assets:.bnk:.dat:.ress:.txt:.wem:.xml:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource (virtual address memory). nninitStartup reserves 3.14 GB for StandardAllocator at alias +0.06 GB;
+# in the 1997 room on Mac with DM_ALIAS_SIZE=0x118000000 (4.38 GB), reservations peak at alias +3.75 GB (0.75 GB mapped), so no stdalloc_cap is needed.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Unpacking shaders
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0 during NVN initialization; pipeline bases built ahead of it use that mode.
+depth_mode	zero

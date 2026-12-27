@@ -875,6 +875,20 @@ class SplitShaders(Base):
             self.go(game.Game(self.src), own=False, derive_dlc=promote)
         promote.assert_not_called()
 
+    def test_a_packed_dlc_image_copied_with_its_times_keeps_the_split(self):
+        import romfs_image
+        g = self.own()
+        src = self.tmp / 'dlc_src'; src.mkdir(); (src / 'shader.bin').write_bytes(b'packed')
+        image = self.tmp / 'work/aoc/1.img'; image.parent.mkdir(parents=True)
+        romfs_image.pack(src, image)
+        self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 1)
+        before = image.stat(); copy = image.with_name('copy.img'); shutil.copy2(image, copy); image.unlink(); copy.rename(image)
+        after = image.stat()
+        self.assertNotEqual((after.st_ino, after.st_ctime_ns), (before.st_ino, before.st_ctime_ns))
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 1)
+        self.redump(image); self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 2)
+
     def test_dlc_shaders_are_passed_and_invalidate_the_split(self):
         g = self.own(); self.go(g); self.assertEqual(self.splits, 1)
         dlc = self.tmp / 'work/aoc/7'; dlc.mkdir(parents=True)
@@ -1750,6 +1764,52 @@ class LayerShaders(Base):
                     (loose_dlc / rel).write_bytes(second); self.redump(loose_dlc / rel)
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
+
+    def test_copied_packed_base_and_dlc_images_keep_vk_and_gl_libraries(self):
+        import romfs_image
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir(); runs = []
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            out = Path(cmd[-1]) / api
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f'{api}_shaders.metallib').write_bytes(b'library')
+            (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\n'); runs.append(cmd)
+        def copy_preserving_times(path):
+            before = path.stat()
+            copy = path.with_name(path.name + '.copy')
+            shutil.copy2(path, copy); path.unlink(); copy.rename(path)
+            after = path.stat()
+            self.assertNotEqual((after.st_ino, after.st_ctime_ns), (before.st_ino, before.st_ctime_ns))
+            self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            cases = (
+                ('gl', nsp.build_gl_shaders, 'shaders/a.frag', b'#version 330\nvoid main(){}\n'),
+                ('vk', nsp.build_vk_shaders, 'shaders/a.spv', b'\x03\x02\x23\x07AAAA'),
+            )
+            for api, build, rel, data in cases:
+                with self.subTest(api=api):
+                    base_src = self.tmp / f'{api}_copy_base'; (base_src / 'shaders').mkdir(parents=True)
+                    (base_src / rel).write_bytes(data)
+                    base_img = self.tmp / f'{api}_copy_RomFS.img'
+                    romfs_image.pack(base_src, base_img)
+                    dlc_src = self.tmp / f'{api}_copy_dlc'; (dlc_src / 'shaders').mkdir(parents=True)
+                    (dlc_src / rel).write_bytes(data)
+                    dlc_img = self.tmp / f'{api}_copy_aoc/1.img'; dlc_img.parent.mkdir(parents=True)
+                    romfs_image.pack(dlc_src, dlc_img)
+                    sh = self.tmp / f'{api}-copy-img'
+                    roots = [nsp.rfs.Path(base_img), self.ex / 'ExeFS/main']
+                    go = partial(build, sys.executable, REPO, roots, sh, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=False, dlc_roms=[dlc_img])
+                    runs.clear()
+                    go(); self.assertEqual(len(runs), 1)
+                    copy_preserving_times(base_img)
+                    copy_preserving_times(dlc_img)
+                    go(); self.assertEqual(len(runs), 1)
+                    self.redump(base_img); go(); self.assertEqual(len(runs), 2)
+                    self.redump(dlc_img); go(); self.assertEqual(len(runs), 3)
 
     def test_equal_length_registered_base_image_and_loose_capture_rebuild(self):
         import romfs_image

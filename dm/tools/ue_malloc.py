@@ -25,6 +25,7 @@ ALLOC_SLOTS = {17: (3, 5), 19: (3, 7), 22: (6, 10), 23: (3, 7), 26: (6, 10)}   #
 TLS_SET_ALLOC = '_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE'
 TYPE_NAME = b'14FMallocBinned3\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
+RETS = (RET, 0xD65F0BFF, 0xD65F0FFF)   # ret, retaa, retab (pointer authentication)
 
 def relocated(img):
     """{offset: value} of the image's relative relocations (RELA R_AARCH64_RELATIVE and RELR, whose addend is in place); a word not in it holds its value in place"""
@@ -41,7 +42,7 @@ def is_adrp(w, rd=None): return (w & 0x9F000000) == 0x90000000 and (rd is None o
 def publication(word, ctor, text_end, data_off, data_end, rel):
     """Match the constructor's final stores: global = this; **got_slot = &global."""
     from loader_census import addimm, adrp, ldr64
-    end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) == RET), None)
+    end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) in RETS), None)
     if end is None: return None
     # The object is copied from x0 to a callee-saved register in the prologue.
     saved = {w & 31 for p in range(ctor, min(end, ctor + 64), 4) if (w := word(p)) & 0xffffffe0 == 0xaa0003e0 and 19 <= w & 31 <= 28}
@@ -151,7 +152,7 @@ def tls_virtual_calls(img, text_end, calls, slot):
                 if _plt_symbol(img, text_end, dst) == TLS_SET_ALLOC and 0 in post and 1 in post:
                     cbs = (post[0], post[1])
                 break
-            if w == RET or (w & 0xFFFFFC1F) == 0xD61F0000: break
+            if w in RETS or (w & 0xFFFFFC1F) == 0xD61F0000: break
             _track_addr(w, p, post)
         if cbs is None: continue
         for cb, vslot in ((cbs[0], malloc_slot), (cbs[1], free_slot)):
@@ -165,7 +166,7 @@ def tls_virtual_calls(img, text_end, calls, slot):
                     if 0 <= dst < text_end and not (cb <= dst < cb + 0x80) and st.get(0) == obj:
                         out.append((p, vslot))
                     break
-                if w == RET or (w & 0xFFFFFC1F) == 0xD61F0000 or w == 0: break
+                if w in RETS or (w & 0xFFFFFC1F) == 0xD61F0000 or w == 0: break
                 _track_addr(w, p, st)
     return tuple(out)
 
@@ -239,10 +240,10 @@ def find(img, text_end, ro_off, data_off, data_end=None):
         for q in range(a + 4, min(text_end, a + 128), 4):
             wq = word(q)
             if (wq & 0xFFFFFC1F) == 0xF9000000 | d: stored = True; break   # str xD, [xM]
-            if wq in (RET, 0xD65F0BFF, 0xD65F0FFF): break
+            if wq in RETS: break
         if not stored: continue
         start = max((t for t in list(bl) + list(b) + list(dtors) if t <= a), default=None)
-        if start is None or any(word(q) == RET for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
+        if start is None or any(word(q) in RETS for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
         if start not in dtors: ctors.add(start)
     if len(ctors) != 1: return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: {len(ctors)} constructors (' + ', '.join(f'{x:#x}' for x in sorted(ctors)) + ')'
     c = ctors.pop()

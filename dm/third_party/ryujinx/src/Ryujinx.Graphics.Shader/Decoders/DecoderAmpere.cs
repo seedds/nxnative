@@ -459,8 +459,9 @@ namespace Ryujinx.Graphics.Shader.Decoders
                 for (int i = current.OpCodes.Count - 1; i >= 0 && !written; i--)
                 {
                     AmpereOp op = new(current.OpCodes[i]);
+                    int rd = uniform ? op.Bits(16, 22) : op.Rd;
 
-                    if (op.Opcode == (uniform ? 0xabb : AmpereOpcodes.Ldc) && op.Rd == reg)
+                    if (op.Opcode == (uniform ? 0xabb : AmpereOpcodes.Ldc) && rd == reg)
                     {
                         int offset = op.Bits(54, 59) == 1 && op.Bits(78, 80) == 0 ? (int)op.SignedField(38, 54) : -1;
 
@@ -472,7 +473,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
                         table = offset;
                         written = true;
                     }
-                    else if (op.Rd == reg && AmpereTable.WritesRd(op.Opcode) && AmpereTable.HasUniformGuard(op.Opcode) == uniform)
+                    else if (rd == reg && AmpereTable.WritesRd(op.Opcode, uniform))
                     {
                         return -1;
                     }

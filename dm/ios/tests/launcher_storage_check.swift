@@ -1,5 +1,5 @@
 // The launcher's storage (LauncherSettings.swift LauncherModel), run by test_launcher_storage.py on macOS: only choices that differ from the game's default are
-// stored, Reset to tested defaults followed by Play forgets the choices, an env file's values are kept. Arguments: the iOS and the Mac launcher.json of Breath of the Wild (settings.py, GFXAPI=nvn)
+// stored, Reset to tested defaults followed by Play forgets the choices, an env file's values are kept. Arguments: the iOS and the Mac launcher.json of Breath of the Wild (settings.py, GFXAPI=nvn), and a temporary folder
 import CryptoKit
 import Foundation
 import zlib
@@ -47,9 +47,9 @@ private func gzipTest(_ text: String) -> Data {
         var failed = 0
         func expect(_ c: Bool, _ what: String) { print((c ? "PASS " : "FAIL ") + what); if !c { failed += 1 } }
         let file = try! JSONDecoder().decode(SettingsFile.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
-        let suite = "nxnative.launcher-test." + UUID().uuidString
-        let d = UserDefaults(suiteName: suite)!
-        defer { d.removePersistentDomain(forName: suite) }
+        // The caller's temporary folder holds all this check writes, the defaults too: under a plain suite name they would stay in ~/Library/Preferences
+        let scratch = URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true)
+        let d = UserDefaults(suiteName: scratch.appendingPathComponent("launcher-test").path)!
         d.set("1", forKey: "launcher.DM_PRESENT_SNAP")   // stored by the old launcher, equal to the default
         d.set("30", forKey: "launcher.DM_FPS_TARGET")    // a changed game setting
         d.set("0", forKey: "launcher.DM_PSO_MTL4")       // a changed performance setting
@@ -316,8 +316,7 @@ private func gzipTest(_ text: String) -> Data {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [StubManifestProtocol.self]
         let stubSession = URLSession(configuration: cfg)
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("prewarm-manifest-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let tmpDir = scratch.appendingPathComponent("prewarm-manifest")
         let dest = tmpDir.appendingPathComponent("pso_manifest.tsv.gz")
         let manifestURL = URL(string: "https://raw.githubusercontent.com/seedds/nxnative/main/dm/games/010015100B514000/pso_manifest.tsv.gz")!
         func runUpdate() -> PrewarmManifestUpdate.Result {
@@ -354,8 +353,7 @@ private func gzipTest(_ text: String) -> Data {
         expect(runUpdate() == .updated(pipelines: 2) && seenETag == nil, "missing local file drops stale If-None-Match and re-downloads")
         d.removeObject(forKey: "prewarm.manifest.etag"); d.removeObject(forKey: "prewarm.manifest.rows")
         // PrewarmUpload: download latest GitHub manifest before upload, compare (including legacy zero-extended R keys), and upload only added rows
-        let upDir = FileManager.default.temporaryDirectory.appendingPathComponent("prewarm-upload-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: upDir) }
+        let upDir = scratch.appendingPathComponent("prewarm-upload")
         try! FileManager.default.createDirectory(at: upDir, withIntermediateDirectories: true)
         let upMap = upDir.appendingPathComponent("shader_map.tsv")
         try! Data("# shader map\npackage\tindex\tstage\tkey\ns.bin\t0\tvertex\t0000000000000001\ns.bin\t1\tpixel\t0000000000000002\ns.bin\t2\tcompute\t0000000000000003\ns.bin\t3\tcompute\t0000000000000004\n".utf8).write(to: upMap)
@@ -404,8 +402,7 @@ private func gzipTest(_ text: String) -> Data {
         expect(upFetches == 4 && upPayloads.count == 2 && upPayloads.last == Data((PrewarmUpload.filteredHeader + "\n" + cNew).utf8), "PrewarmUpload uploads all filtered rows when GitHub has no manifest yet (HTTP 404)")
         d.removeObject(forKey: "prewarm.uploadedDigest")
         // Local account picker (AccountUsers): durable <DM_SAVE>.users, UTF-8 nicknames, DM_USER precedence, and per-user saveDir
-        let uTmp = FileManager.default.temporaryDirectory.appendingPathComponent("launcher-users-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: uTmp) }
+        let uTmp = scratch.appendingPathComponent("launcher-users")
         try! FileManager.default.createDirectory(at: uTmp.appendingPathComponent("save"), withIntermediateDirectories: true)
         let uSave = uTmp.appendingPathComponent("save").path
         setenv("DM_SAVE", uSave, 1); unsetenv("DM_USER"); unsetenv("DM_NICK")

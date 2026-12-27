@@ -35,7 +35,7 @@ static int consistent(const char *when) {
     for (int m = 0; m < NMEM; m++) {
         const void *k = g_store[m];
         int want = 0; for (int i = 0; i < NID; i++) want += g_at[i] == m;
-        const bcp_cell *b = nvn_hm_get(&g_bcp_idx, &k);
+        const bcp_cell *b = nvn_hm_get(&g_bcp_idx, &(const bcp_side){k, 0});   // tex_at is an uncompressed side
         const ua_reg_cell *u = nvn_hm_get(&g_ua_reg, &k);
         if ((b ? (int)b->n : 0) != want || (u ? (int)u->n : 0) != want) { fprintf(stderr, "%s: address %d holds %u / %u, the model %d\n", when, m, b ? b->n : 0, u ? u->n : 0, want); ok = 0; continue; }
         memset(seen, 0, sizeof seen);
@@ -84,12 +84,30 @@ int main(void) { @autoreleasepool {
 
     // A cell emptied and made again
     for (int i = 0; i < NID; i++) if (g_at[i] == 2) move_to(i, -1);
-    { const void *k = g_store[2]; CHECK(!nvn_hm_get(&g_bcp_idx, &k) && !nvn_hm_get(&g_ua_reg, &k), "an emptied address has no cell"); }
+    { const void *k = g_store[2]; CHECK(!nvn_hm_get(&g_bcp_idx, &(const bcp_side){k, 0}) && !nvn_hm_get(&g_ua_reg, &k), "an emptied address has no cell"); }
     move_to(7, 2); move_to(8, 2); move_to(7, -1);
     CHECK(consistent("cell made again"), "a cell made again finds its IDs");
 
     for (int i = 0; i < NID; i++) move_to(i, -1);
     CHECK(consistent("all removed"), "every ID removed leaves no cell");
+
+    // Compressed-alias pairs among many IDs at one address: a pair is found from either side, whichever was registered first, and an ID that changes side leaves its old one
+    {
+        tex_t un = tex_at(0), bc = tex_at(0), o; un.serial = 1; bc.serial = 2; bc.d.format = NVN_FORMAT_RGBA_DXT5; bc.d.width = bc.d.height = 256;
+        CHECK(bcp_kind(&un) == 16 && bcp_kind(&bc) == -16, "the two sides of a pair");
+        uint64_t g0 = g_bcp_pair_gen;
+        for (int i = 0; i < 1000; i++) bcp_idx(i, &un, 1);
+        CHECK(g_bcp_pair_gen == g0 && !g_nbcp_uncomp && !bcp_find(&un, &o), "IDs of one side make no pair");
+        bcp_idx(1000, &bc, 1);
+        CHECK(g_bcp_pair_gen == g0 + 1 && g_nbcp_uncomp == 1000, "the compressed side registered last pairs with every uncompressed ID");
+        CHECK(bcp_find(&un, &o) && o.serial == 2 && bcp_find(&bc, &o) && o.serial == 1, "each side finds the other");
+        bcp_idx(1001, &un, 1);
+        CHECK(g_bcp_pair_gen == g0 + 2 && g_nbcp_uncomp == 1001, "an uncompressed ID registered last pairs too");
+        bcp_idx(1000, &bc, 0); bcp_idx(1000, &un, 1);
+        CHECK(g_bcp_pair_gen == g0 + 2 && !bcp_find(&un, &o) && bcp_find(&bc, &o), "an ID that changes side leaves the compressed one");
+        for (int i = 0; i < 1002; i++) bcp_idx(i, &un, 0);
+        CHECK(!g_bcp_idx.n && !g_nbcp_uncomp, "every ID removed leaves no cell of either side");
+    }
 
     // KTGL's ring: 20,000 IDs, each registration moving the next ID onto one of 3 textures
     {

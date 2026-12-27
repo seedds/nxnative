@@ -27,6 +27,7 @@ static void begin(NVNcommandBuffer *cb, uint8_t *data, size_t size) {
     h_nvnCommandBufferBeginRecording(cb);
 }
 
+static int call_before;   // a call of 1,024 records with the same count comes first, ascending to the record the large one starts at
 static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, int lit_at, int stride) {
     // The only nonempty argument record covers the target. Padding also checks that replay uses the supplied stride.
     uint32_t *ind = (void *)(pool + 256);
@@ -43,6 +44,12 @@ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, i
 
     NVNcommandBuffer cb = {0}, parent = {0};
     begin(&cb, storage, sizeof storage);
+    if (call_before && indexed) {
+        h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, base + 64,
+                                                         arguments - 1023 * STRIDE, base, 1024, STRIDE);
+    } else if (call_before) {
+        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, arguments - 1023 * STRIDE, base, 1024, STRIDE);
+    }
     if (indexed) {
         h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, base + 64,
                                                          arguments, base, maximum, stride);
@@ -76,7 +83,7 @@ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, i
     serial_put(rt.serial, out);
 
     ptrdiff_t bytes = CB(&cb)->cur - storage;
-    int good = maximum <= 1024 || bytes <= 128;
+    int good = maximum <= 1024 || call_before || bytes <= 128;
     // Reuse the same handle with two different GPU-produced counts. A count captured during recording, or
     // a mask reused from a previous submission, can light the target in the wrong submission.
     const int counts[] = {0, count};
@@ -110,12 +117,76 @@ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, i
         unsigned red = pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
         unsigned expected = lit_at < maximum && lit_at < live ? 255 : 0;
         good &= red == expected && *(uint32_t *)pool == (uint32_t)live;
-        if (maximum <= N && stride != 0)
+        if (maximum <= N)
             good &= g_mdi_waits == waits;
         printf("%s max=%d live=%d stride=%d sentinel=%d pixel=%u expected=%u recorded=%td waits=%llu\n",
                indexed ? "indexed" : "arrays", maximum, live, stride, lit_at, red, expected, bytes,
                (unsigned long long)(g_mdi_waits - waits));
     }
+    mtl_tex_release(&rt);
+    return good;
+}
+// A clear waits on a linear render target over the record that would light the target: it must be written before the record is read, so nothing is drawn.
+// With a negative stride that record lies below the range's first one.
+static int run_cleared(prog_t *pg, NVNmemoryPool *physical, uint8_t *pool, int indexed, int stride) {
+    enum { MAX = 8192 };   // 256 KiB of records: the range starts well past the end of the texture
+    uint64_t base = (uint64_t)(uintptr_t)pool, arguments = base + 256;
+    memset(pool + 256, 0, MAX * STRIDE);
+    memcpy(pool + 256, (uint32_t[2]){3, 1}, 8);
+    for (uint32_t i = 0; i < 3; i++)
+        memcpy(pool + 64 + 4 * i, &i, 4);
+    if (stride < 0)
+        arguments += (uint64_t)(MAX - 1) * STRIDE;
+    NVNcommandBuffer cb = {0};
+    begin(&cb, storage, sizeof storage);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    if (indexed)
+        h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, base + 64, arguments, base, MAX, stride);
+    else
+        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, arguments, base, MAX, stride);
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t over = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .mem = pool + 256, .pool = (pool_t *)physical, .off = 256};
+    over.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = 1, .depth = 1, .levels = 1, .samples = 1,
+                           .flags = NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, .stride = 256};
+    nvn_tex_layout(&over.d, &over.L);
+    mtl_tex_init(&over);
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0);
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td];
+    res_add(out);
+    mtl_tex_init(&rt);
+    serial_put(rt.serial, out);
+    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+    *(uint32_t *)(pool + 16) = MAX;
+    *(uint32_t *)pool = 0;
+
+    state_reset();
+    memset(&R, 0, sizeof R);
+    int linear = tex_mtl(&over) != nil;
+    mtl_sub_begin();
+    R.has_rt = 1;
+    R.rt = (p_set_rt){.n = 1, .color = {&over}};
+    R.clear_c[0] = 1;
+    lc_push();
+    int queued = g_nlc == 1;
+    R.rt = (p_set_rt){.n = 1, .color = {&rt}};
+    S.prog = pg;
+    S.ds.dt = S.ds.dw = S.ds.st = 0;
+    S.poly.cull = 0;
+    S.color.blend_en = 0;
+    S.chmask.mask = 0xffff;
+    mtl_exec((const uint8_t *)(uintptr_t)handle);
+    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+    free((void *)(uintptr_t)handle);
+    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+    unsigned red = pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+    int good = linear && queued && done && red == 0;
+    printf("%s stride=%d, a clear waits over the lit record: pixel=%u expected=0 queued=%d %s\n", indexed ? "indexed" : "arrays", stride, red, queued, good ? "ok" : "FAILED");
+    mtl_tex_release(&over);
     mtl_tex_release(&rt);
     return good;
 }
@@ -168,12 +239,20 @@ int main(void) {
             failures += !run(&pg, pool, indexed, 4594, 8192, 4594, STRIDE);
             failures += !run(&pg, pool, indexed, 8192, 8192, 8191, STRIDE);
             failures += !run(&pg, pool, indexed, 4594, 4594, 4593, -STRIDE);
+            // The record that is live at index 0 was past the count at index 1023 of the call before; prescan must queue the negative-stride range without splitting the pass.
+            call_before = 1;
+            failures += !run(&pg, pool, indexed, 1025, 1, 0, -STRIDE);
+            call_before = 0;
             failures += !run(&pg, pool, indexed, 1025, 1, 0, 0);
             failures += !run(&pg, pool, indexed, INT_MAX, 2, 1, STRIDE);
         }
         failures += !run(&pg, alias, 0, 4594, 4594, 4593, STRIDE);
         failures += !run(&pg, alias, 1, 8192, 8192, 8191, STRIDE);
         h_nvnMemoryPoolFinalize(&virt);
+        for (int indexed = 0; indexed <= 1; indexed++) {   // no virtual pool maps the records any more: only their own addresses can find the clear
+            failures += !run_cleared(&pg, &physical, pool, indexed, STRIDE);
+            failures += !run_cleared(&pg, &physical, pool, indexed, -STRIDE);
+        }
         h_nvnMemoryPoolFinalize(&physical);
         serial_del(pg.serial);
         mtl_drain();

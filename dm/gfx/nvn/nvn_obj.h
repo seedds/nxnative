@@ -28,7 +28,7 @@ typedef struct { NVNdevice *dev; void *mem; uint64_t size; uint32_t flags; } poo
 typedef struct { uint32_t magic, flags; uint8_t *mem; uint64_t size; struct vpool *vp; int vmode; uint8_t asked, addr_whole, has_buf; } pool_t;   FITS(pool_t, NVNmemoryPool);
 _Static_assert(sizeof(pool_t) == 40, "pool_t size changed (see nvn_capture.c)");
 
-typedef struct { const pool_t *pool; int64_t off; int32_t n, base; } dpool_t;                 // Sampler pools store the complement of their host base
+typedef struct { const pool_t *pool; int64_t off; int32_t n, base; } dpool_t;                 // Sampler pools store the complement of their host base; a texture pool with a part range stores its number (hle_nvn.c dpool_init)
 FITS(dpool_t, NVNtexturePool); FITS(dpool_t, NVNsamplerPool);
 
 typedef struct {
@@ -389,6 +389,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
 void mtl_reg_tex(int id, const tex_t *t, const view_t *v);
 void mtl_reg_tex_gone(int id);   // the ID stays registered, its memory pool finalized (dm/gfx/tests/nvn_replay.m: a captured registry entry, as the live run left it)
 void mtl_reg_image(int id, const tex_t *t, const view_t *v);   // RegisterImage declares image use even when the builder omitted IMAGE
+void mtl_tex_pool_move(int from, int to, int n);            // a texture pool's IDs get another range of the host table (under the submission lock)
 // textures written by WriteTexels (recorded by serial): the replay layer treats them like packaged textures, uploaded from guest memory and re-uploaded on dirty pages
 void mtl_tex_cpu_written(const tex_t *t);
 void mtl_tex_linear_cpu_written(const tex_t *t);   // the same for a linear texture, except one viewed on its pool's buffer, which reads its storage itself (tex_linear)
@@ -435,5 +436,6 @@ int nvn_sparse_backing_address_hits(uint64_t addr, uint64_t size, nvn_buffer_ran
 uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size);
 int nvn_sparse_read_alias(uint64_t lo, uint64_t hi);
 int nvn_sparse_copy_tbuf(const void *pool, uint64_t a, uint64_t n, uint8_t *dst, uint64_t *mapped_end_out);
+int nvn_vpool_unmapped(uint64_t a);
 // Serials handed out from now on are above s (dm/gfx/tests/nvn_replay.m: the objects of a capture keep the live run's serials)
 void nvn_serial_floor(uint64_t s);

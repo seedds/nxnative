@@ -60,6 +60,16 @@ static inline front_mac_input_diff front_mac_input_sync(front_mac_input *s, int 
     return d;
 }
 
+// Horizon FocusState (1 InFocus, 2 OutOfFocus, 3 Background) from Mac window, modal, and Home quit prompt state.
+// An in-app modal dialog takes key focus from the game window without changing FocusState (the applet layer owns g_seen);
+// deminiaturizing while a modal is open still leaves Background (3 -> 2).
+static inline int front_mac_focus_state(const front_mac_input *s, int focus_keep, int hq_prompt, int current) {
+    if (s->miniaturized) return 3;
+    if (hq_prompt) return 2;
+    if (s->key || focus_keep) return 1;
+    return s->modal && current == 1 ? 1 : 2;
+}
+
 static inline int front_mac_pause_on_focus_loss(const char *env, int focus_keep) {
     return !focus_keep && env && atoi(env) != 0;
 }

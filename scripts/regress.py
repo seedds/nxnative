@@ -1054,7 +1054,12 @@ def host_for(tree, g, jobs):
             if r.returncode: raise HarnessError(f'{g.id}: the host of {tree.id} does not build (see {log})')
         if not built.is_file(): raise HarnessError(f'{g.id}: make did not produce {target} for {tree.id} (see {log})')
         after = (built.stat().st_mtime_ns, built.stat().st_size)
-        key = sha256_file(built).hexdigest()[:16]
+        prof = built.with_name('game_profile.tsv')
+        h = sha256_file(built)
+        if prof.is_file():
+            h.update(b'\0game_profile.tsv\0')
+            h.update(prof.read_bytes())
+        key = h.hexdigest()[:16]
         dst = game_root(g) / 'host' / key / 'dmhost'
         reused_bin = dst.is_file()
         if not reused_bin:
@@ -1065,6 +1070,10 @@ def host_for(tree, g, jobs):
                 os.replace(tmp, dst)
             except BaseException:
                 tmp.unlink(missing_ok=True); raise
+        if prof.is_file():
+            dst_prof = dst.with_name('game_profile.tsv')
+            if not (dst_prof.is_file() and dst_prof.read_bytes() == prof.read_bytes()):
+                shutil.copy2(prof, dst_prof)
     return dst, key, 0 if (reused_bin and before == after) else round(time.time() - t0, 1)
 
 
@@ -1946,6 +1955,8 @@ def replayer_for(tree, g, a):
         rc, _ = run_heavy(['make', '-C', tree.path / d, f'GAME={g.id}', target], log, tree.path, env, a, f'{g.id} {target}')
         if rc: raise HarnessError(f'{g.id}: the replayer of {tree.id} does not build (see {log})')
     dst.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(tree.path / 'dm/gfx/tests/nvn_replay', dst)
+    prof = tree.path / f'dm/host/gen/{g.id}/game_profile.tsv'
+    if prof.is_file(): shutil.copy2(prof, dst.with_name('game_profile.tsv'))
     return dst
 
 

@@ -1214,7 +1214,7 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this gam
 // commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
 // start tries again
 static Result save_sync_or_stop(const char *dd, int user) {
-    int r = save_sync_mount_user(dd, DM_GAME_ID, user, user == dm_account_preselected_user());
+    int r = save_sync_mount_user(dd, dm_save_title(), user, user == dm_account_preselected_user());
     if (r == SS_LOCK_BUSY) {
         LOG("[RED] save %s is in use by another process: not mounted", dd);
         return RES_TARGET_LOCKED;
@@ -1243,7 +1243,12 @@ HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3
     if (save_app_self(app) == DM_GAME_PROGRAM_ID) return user >= 0 ? mount_own_save_ro(name, user) : 0x7d402u;
     LOG("[RED] fs read-only mount of another program's save data %s: program %016llx, the host has none", name, (unsigned long long)app); return 0x7d402u;   // fs ResultTargetNotFound
 }
-const char *dm_save_title(void) { return DM_GAME_ID; }   // save_sync.h: the iPhone launcher names the cloud file with it before the game runs
+// Stable application identity for cloud saves: all programs of a multi-program application share one local DM_SAVE and one cloud
+// destination under program 0's title ID (matching Info.plist DMTitleID on Mac and iOS), rather than the running child program's DM_GAME_ID.
+const char *dm_save_title(void) {
+    const dm_game_t *app = dm_game_by_program(0);
+    return (app && app->id && *app->id) ? app->id : DM_GAME_ID;
+}
 HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each registered account has its own host save transaction", Result, h_fs_MountSave, const char *name, const void *uid) { dm_thread_service_request();
     // NULL is the host's internal primary/device-save route, not a guest UID.
     int user = uid ? dm_account_user(uid) : 0;

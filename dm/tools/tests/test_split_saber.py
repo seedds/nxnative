@@ -97,6 +97,41 @@ class SaberShaders(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'zlib stream does not match'):
             ss.saber_sdc_shaders(data, 'fixture.sdc', combined=True)
 
+    def test_ounce_nvn2_caches_and_asset_pak_filtering(self):
+        def nvn2_stage(stage_id, code_word):
+            ctl = bytearray(0xe0)
+            ctl[0:4] = ss.CTL_MAGIC
+            struct.pack_into('<I', ctl, 4, 0xc9)
+            struct.pack_into('<I', ctl, 0x30, len(ctl))
+            code = struct.pack('<I', code_word) + bytes(0x7c)
+            struct.pack_into('<I', ctl, 0x44, len(code))
+            ctl[0x56] = stage_id
+            return bytes(ctl), code
+
+        vs2 = nvn2_stage(0, 0x020c0481)
+        ps2 = nvn2_stage(4, 0x000c5482)
+        shader_records = [
+            (r'[project]\prebuild\ounce64\common_ounce64_ui.sdc', indexed([record(vs2)])),
+            (r'[project]\prebuild\shaders_cache_mr\shadercacheounce.sdc', combined(b'index' + record(ps2))),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            shader_pak = Path(root) / 'shader.pak'
+            shader_pak.write_bytes(padded_archive(shader_records))
+            tex_pak = Path(root) / 'shared_textures.pak'
+            tex_pak.write_bytes(padded_archive([('albedo.pct', b'\0' * 128)]))
+            jobs, consumed = ss.zip_jobs([
+                (str(shader_pak), 'paks/shader.pak'),
+                (str(tex_pak), 'paks/shared_textures.pak'),
+            ], parts=1)
+            self.assertEqual(consumed, {str(shader_pak), str(tex_pak)})
+            self.assertEqual([nm for _, _, (_, nms) in jobs for nm in nms],
+                             [r'[project]\prebuild\ounce64\common_ounce64_ui.sdc',
+                              r'[project]\prebuild\shaders_cache_mr\shadercacheounce.sdc'])
+            found = []
+            for path, label, (_, names) in jobs:
+                ss.zip_shaders(path, label, names, found)
+        self.assertEqual([stage for _, stage, _, _ in found], ['vs', 'ps'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -133,3 +133,10 @@ void dm_web_failed(const char *why);
 // again, when the player allowed notifications (else it asks on screen to open the app again); it returns when the notification is scheduled. With no DM_EXEC_OUT (an app of one program, which asks to start itself again) it asks the player on
 // screen to open the app again. The default (hle_oe.c, weak) returns at once
 void front_program_handoff(int index, const char *name);
+
+// Mac execve hand-over (oe::ExecuteProgram, oe::RestartProgram, oe::RequestToRelaunchApplication; hle_oe.c):
+// front_fullscreen_handoff reports the live window's fullscreen state for DM_FULLSCREEN in the replacement image (-1 = no window, leave DM_FULLSCREEN untouched; 0 = window; 1 = fullscreen or entering fullscreen).
+// front_before_exec cleanly leaves native fullscreen (and restores any screen_match display mode) before execve replaces the process image, so WindowServer finishes tearing down the old fullscreen Space before the new image reconnects under the same PID (GitHub issue #4485).
+// Implemented in front_mac.m (front_before_exec has a weak no-op default in hle_oe.c for unit tests). Any thread
+int front_fullscreen_handoff(void);
+void front_before_exec(void);

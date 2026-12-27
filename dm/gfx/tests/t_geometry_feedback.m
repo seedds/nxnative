@@ -33,7 +33,7 @@ static void feedback_replay(int discard) {
     state.what=1;state.ctl=(uint64_t)(cmd+8256);EMIT(OP_TF_STATE,state);op_hdr end={OP_END,8};memcpy(cmd+used,&end,8);
     #undef EMIT
     state_reset();memset(&R,0,sizeof R);mtl_sub_begin();mtl_exec(cmd);
-    id<MTLBuffer> rb=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> rb=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];if(!rb)abort();
     [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:4096];finish();
     uint32_t *pause=(uint32_t*)(cmd+8192),*done=(uint32_t*)(cmd+8256);
     EXPECT("GS pause saves six vertices",6,pause[4]);EXPECT("GS resume appends six vertices",12,done[4]);EXPECT("GS feedback byte offset",192,done[0]);

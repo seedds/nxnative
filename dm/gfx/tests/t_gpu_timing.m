@@ -49,7 +49,7 @@ int main(void) { @autoreleasepool {
     CHECK(mtl_gpu_ms(frame + GRING) == -1, "late completion cannot retire a reused ring slot");
     gpu_tag_done(frame + GRING, start, end);
     CHECK(fabs(mtl_gpu_ms(frame + GRING) - 1000) < 0.001, "new ring slot retains its own duration");
-    // Concurrent queues (e.g. g_q4 + g_q4b) report overlapping GPU intervals; mtl_gpu_ms must return their union,
+    // Concurrent queues (e.g. g_q4 + g_dlss_q) report overlapping GPU intervals; mtl_gpu_ms must return their union,
     // not double-count the overlap, while still excluding idle GPU gaps between submissions.
     frame = frame + GRING + 1;
     gpu_tag_begin(frame); gpu_tag_begin(frame); gpu_tag_begin(frame); gpu_tag_begin(frame);

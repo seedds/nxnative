@@ -131,6 +131,7 @@ void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console m
 int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
 void dm_focus_set(int st);
+int dm_focus_now(void);
 // Exit request handling section (Horizon's LockExit / UnlockExit, nn::oe::Enter/LeaveExitRequestHandlingSection, hle_oe.c):
 // returns 0 when the game holds no exit lock (quit at once); 1 when message 4 (Exit) was queued (once) and done() will run when the game leaves the section
 int dm_oe_request_exit(void (*done)(void));

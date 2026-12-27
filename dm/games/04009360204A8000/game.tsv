@@ -1,0 +1,42 @@
+# Wo Long Fallen Dynasty Complete Edition (Switch 2, base v0 / 1.0.1)
+# Koei Tecmo / Team Ninja's Katana Engine / KTGL, SDK 21.4.2 built for the Switch 2 (Ounce), NVN2.
+# Modules main + subsdk0 (NintendoSDK_movie) + sdk; subsdk1 (unused NintendoSDK_movie) is not loaded.
+# Packed from a NUP container (scripts/pack_nup.py). RomFS: KTGL RDB under fdata_package/ (root.rdb, system.rdb, .fdata, data/*.file), /shader/*.file (IDRK) and .cso, and /video/*.mp4.
+
+# ---- Identity ----
+title_id	04009360204A8000
+program_id	04009360204A8000
+
+# ---- App ----
+name	Wo Long Fallen Dynasty Complete Edition
+ipa	WoLongFallenDynastyCompleteEdition.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.1	main=7ca478fa9409df126642f24de236178b	subsdk0=caf9437bacb2aa161d837d5886f19ae8	sdk=daa31832ca979cdfbe07b3b09488d8e0
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from it: subsdk1 (NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	fdata_package/root.rdb
+zip_store	.fdata:.file:.rdb:.rdx:.bin:.mp4:.metallib
+
+# ---- Memory ----
+# Switch 2 9 GB pool (Ounce); NPDM declares 0 MB system resource (no virtual address memory).
+# 256 MB in front + 256 MB alias region + 256 MB stack region + 9 GB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0
+depth_mode	zero
+
+# ---- Shader split (shader_split.py) ----
+shader_groups	/shader/=shader /fdata_package/=rdb
+shader_note	Wo Long Fallen Dynasty Complete Edition shaders

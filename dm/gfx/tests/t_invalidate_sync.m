@@ -12,7 +12,7 @@
 // - a read waits for the command buffer that writes its range, not for the rest of the writer's
 //   submission: a write ahead of a parked wait in the same submission is waited for and observed,
 //   even when a later parked node writes the same range and appears earlier in nq_writes.
-#include "game_profile.h"
+#include <game_profile.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps

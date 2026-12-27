@@ -100,15 +100,17 @@ int main(void) { @autoreleasepool {
         step("shared object");
     }
 
-    {   // one object under two serials: held until both go
+    {   // one object under two serials: held until both go; dropping the first keeps residency, dropping the last retires once (no duplicate drop)
         id o = [NSObject new]; uint64_t s1 = (1ull << 62) + 93011, s2 = s1 + 1;
         tex_put(s1, o); tex_put(s2, o);
+        int keep0_before = ndropped(o, 0), keep1_before = ndropped(o, 1);
         serial_del(s1);
-        CHECK(live_holds(o) && retire(o) == 0 && waiting() == 1, "an object two serials name stays held when one of them goes: a retirement of it waits, the owner keeping it");
+        CHECK(live_holds(o) && ndropped(o, 0) == keep0_before && ndropped(o, 1) == keep1_before + 1, "dropping one of two live serials keeps the object resident (no residency drop)");
+        CHECK(retire(o) == 0 && waiting() == 1, "an external retirement while a serial still holds the object waits in the owner");
         CHECK(retire(o) == 0 && waiting() == 1, "asked again, it waits once");
         int before = ndropped(o, 0);
         serial_del(s2);
-        CHECK(!holds(o) && !waiting() && ndropped(o, 0) == before + 2, "once both have gone it is not held, and besides the entry's own drop the owner hands it back to retirement");
+        CHECK(!holds(o) && !waiting() && ndropped(o, 0) == before + 1, "once the last holder goes, the object is retired once (consuming the pending retirement without a duplicate drop)");
         step("two serials");
     }
 
@@ -537,16 +539,45 @@ int main(void) { @autoreleasepool {
             CHECK(!ghost(gk) && waiting() == 1 && retire(p) == 0, "with the ghost entry evicted, the pin still holds it: it keeps waiting");
             int before = ndropped(p, 0);
             mtl_tex_unpin(pk);
-            CHECK(!waiting() && ndropped(p, 0) == before + 2, "the last unpin hands it back (besides the pin's own drop)");
+            CHECK(!waiting() && ndropped(p, 0) == before + 1, "the last unpin retires it once and clears the pending retirement");
             step("retire: ghost and pin");
-            // a shared texture: when its last entry goes it is not handed back, as the sharing table keeps it resident and retires it itself when it lets it go
+            // a shared texture: g_alias owns its residency directly, so an external retirement returns 0 without waiting, and alias_del retires it once when g_alias lets it go
             share(p, 1); tex_put(lk, p);
-            CHECK(retire(p) == 0, "a shared texture a live entry holds waits");
+            CHECK(retire(p) == 0 && !waiting(), "a shared texture refuses external retirement without parking a duplicate wait");
             before = ndropped(p, 0); serial_del(lk);
-            CHECK(!waiting() && ndropped(p, 0) == before, "its entry gone, the sharing table still keeps it: not handed back");
+            CHECK(!waiting() && ndropped(p, 0) == before, "its entry gone, the sharing table still keeps it: not retired");
             share(p, 0);
             CHECK(ndropped(p, 0) == before + 1 && retire(p) == 1, "the sharing table lets it go and retires it; then it is eligible");
             step("retire: shared");
+            // multi-key alias refcount: one object under two alias keys stays shared and resident until the last key leaves
+            alias_key mk1 = akey(0x5100, 0, NVN_FORMAT_RGBA8), mk2 = akey(0x5100, 1ll << ALIAS_CELL, NVN_FORMAT_RGBA8);
+            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&mk1, p, g_sub); own_alias_put_locked(&mk2, p, g_sub); os_unfair_lock_unlock(&g_smu);
+            before = ndropped(p, 0); int k1_before = ndropped(p, 1);
+            os_unfair_lock_lock(&g_smu); own_alias_del_locked(&mk1); os_unfair_lock_unlock(&g_smu);
+            CHECK(shared(p) && ndropped(p, 0) == before && ndropped(p, 1) == k1_before + 1 && retire(p) == 0, "deleting one of two alias keys keeps the texture shared and resident");
+            os_unfair_lock_lock(&g_smu); own_alias_del_locked(&mk2); os_unfair_lock_unlock(&g_smu);
+            CHECK(!shared(p) && ndropped(p, 0) == before + 1 && retire(p) == 1, "deleting the last alias key retires the texture once");
+            step("retire: multi-key alias");
+            // shared parent dropped while a child view still holds it: keeps residency until the last view goes, then retires once
+            alias_key vp_key = key_of(p);
+            share(p, 1); CHECK(own_view_put(lk, &vp_key, v) == 1, "publish child view on shared parent");
+            before = ndropped(p, 0); k1_before = ndropped(p, 1);
+            share(p, 0);
+            CHECK(!shared(p) && holds(p) && ndropped(p, 0) == before && ndropped(p, 1) == k1_before + 1 && waiting() == 1,
+                  "removing shared parent while child view holds it keeps parent resident and parks retirement");
+            CHECK(own_view_drop_stale(lk, v) == 1 && !holds(p) && !waiting() && ndropped(p, 0) == before + 1,
+                  "dropping the last child view retires the parent once");
+            step("retire: shared parent outlived by view");
+            // replacing one view of p with another view of p never transiently drops p's count to 0
+            id<MTLTexture> v2 = [p newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+            tex_put(lk, v);
+            CHECK(retire(p) == 0 && waiting() == 1, "parent p held by view v waits for retirement");
+            before = ndropped(p, 0);
+            tex_put(lk, v2);
+            CHECK(holds(p) && waiting() == 1 && ndropped(p, 0) == before, "replacing view v with view v2 of the same parent does not prematurely retire p");
+            serial_del(lk);
+            CHECK(!holds(p) && !waiting() && ndropped(p, 0) == before + 1, "removing the replacement view retires p once");
+            step("retire: view replacement on same parent");
             CHECK(own_object_free(p), "nothing holds it: the replay layer may write it over");
             tex_put(lk, v);
             CHECK(!own_object_free(p), "a view's entry holding it: it may not");
@@ -638,9 +669,12 @@ int main(void) { @autoreleasepool {
                 share(t1, 1); tex_put(s1b, t1); tex_put(s2b, v1);
                 CHECK(retire(buf1) == 0 && waiting() == 1, "retiring buf1 while live t1 and ghost v1 hold it defers buf1 in g_retire_wait");
                 before = ndropped(buf1, 0);
+                int before_t1 = ndropped(t1, 0);
                 serial_del(s1b); share(t1, 0);
-                CHECK(holds(buf1) && waiting() == 1 && ndropped(buf1, 0) == before, "buf1 stays waiting while stale ghost view s2b still holds v1");
-                CHECK(own_view_drop_stale(s2b, v1) == 1 && !holds(buf1) && !waiting() && ndropped(buf1, 0) == before + 1, "dropping the last stale view releases buf1 from g_retire_wait");
+                CHECK(holds(buf1) && holds(t1) && waiting() == 2 && ndropped(buf1, 0) == before && ndropped(t1, 0) == before_t1,
+                      "both t1 and buf1 stay waiting while stale ghost view s2b still holds v1");
+                CHECK(own_view_drop_stale(s2b, v1) == 1 && !holds(buf1) && !holds(t1) && !waiting() && ndropped(buf1, 0) == before + 1 && ndropped(t1, 0) == before_t1 + 1,
+                      "dropping the last stale view retires both t1 and buf1 once");
                 step("buffer-backed view dropped");
                 // own_drop_object drops live, ghost, and sharing-table entries naming t2 (or views of it) and releases buf2
                 id<MTLTexture> v2 = [t2 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
@@ -652,6 +686,15 @@ int main(void) { @autoreleasepool {
                 CHECK(!tex_get(s1) && !tex_get(s2) && !tex_get(s3) && !shared(t2), "own_drop_object removes live, ghost, view, and sharing-table entries");
                 CHECK(!holds(t2) && !holds(buf2) && !waiting() && ndropped(buf2, 0) == before + 1 && ndropped(t2, 0) >= before_t2 + 1, "and retires both t2 and its backing buffer buf2");
                 step("own_drop_object");
+                // Retired buffer texture living in g_alias alone (no live/ghost serial) still keeps its backing MTLBuffer resident until alias_del
+                alias_key rbk = akey(0x5200, 0, NVN_FORMAT_RGBA8);
+                CHECK(own_alias_publish_retired(&rbk, t1) == t1 && shared(t1) && !holds(buf1), "retired buffer texture lives in g_alias without live/ghost serial");
+                CHECK(retire(buf1) == 0 && waiting() == 1, "retiring buf1 while g_alias holds retired buffer texture t1 keeps buf1 resident");
+                before = ndropped(buf1, 0);
+                os_unfair_lock_lock(&g_smu); own_alias_del_locked(&rbk); os_unfair_lock_unlock(&g_smu);
+                CHECK(!shared(t1) && !waiting() && ndropped(buf1, 0) == before + 1 && retire(buf1) == 1,
+                      "evicting the retired buffer texture from g_alias retires its backing buffer buf1 once");
+                step("retired buffer texture alias protects backing buffer");
             }
         }
     }

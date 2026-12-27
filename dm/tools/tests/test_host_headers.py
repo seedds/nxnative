@@ -52,7 +52,7 @@ class HostHeaders(unittest.TestCase):
                     dmhost_hdrs,
                     'dm/host/Makefile: host_headers must build every gen/*.h header that dmhost builds',
                 )
-                self.assertIn(f'gen/{GAME}/game_profile.h', target_hdrs)
+                self.assertNotIn(f'gen/{GAME}/game_profile.h', target_hdrs)
                 self.assertIn(f'gen/msl-{sdk}/host_msl_gen.h', target_hdrs)
                 self.assertIn('gen/arm32_bridges_gen.h', target_hdrs)
 
@@ -114,8 +114,7 @@ class HostHeaders(unittest.TestCase):
     def test_build_ipa_from_nsp_fingerprints_every_generated_header(self):
         text = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
         for hdr in sorted(dry_run_generated_headers('host_headers')):
-            needle = 'game_profile.h' if hdr.endswith('/game_profile.h') else hdr
-            self.assertIn(needle, text, f'scripts/build_ipa_from_nsp.py must fingerprint {hdr}')
+            self.assertIn(hdr, text, f'scripts/build_ipa_from_nsp.py must fingerprint {hdr}')
 
     def test_gen_build_isolates_stdout_for_xcconfig(self):
         # gen_build.py writes xcconfig lines to stdout; header generators must not leak into it.

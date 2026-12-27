@@ -125,6 +125,7 @@ static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabil
     hdr_menu_screen();    // the HDR menu's greyed-out items follow the screen
 }
 static _Atomic int g_fullscreen;   // the window is in fullscreen (set when it has entered and when it has left)
+static _Atomic int g_has_window, g_fs_entering, g_fs_exiting;   // live Mac window and active native fullscreen transitions (for oe::ExecuteProgram hand-over)
 // Workaround for a macOS Direct-to-Display scanout artifact (GitHub issue #1821: a flickering purple/pink horizontal
 // band across the top of the picture in native fullscreen on mirrored HDMI displays on M4 Pro / M5 Pro). Setting
 // g_layer.opaque = NO opts the layer into WindowServer compositing while keeping native fullscreen. Scoped to
@@ -737,13 +738,16 @@ static void input_apply(front_mac_input_diff d) {
 static void input_sync(int key, int miniaturized, int modal) {
     input_apply(front_mac_input_sync(&g_in, key, miniaturized, modal));
 }
+static void focus_sync(void) {
+    dm_focus_set(front_mac_focus_state(&g_in, g_focus_keep, g_hq.phase == HQ_PROMPT, dm_focus_now()));
+}
 static void (^g_sync_hold)(void);   // main thread: syncs minimize/focus-pause hold state across window and modal changes
 static void input_modal_begin(void) {
-    hq_close();
     [NSCursor setHiddenUntilMouseMoves:NO];
     display_awake(0);
     g_text_box = 1;
     input_sync(g_win ? g_win.isKeyWindow : 0, g_win ? g_win.miniaturized : 0, 1);
+    hq_close();
     if (g_sync_hold) g_sync_hold();
 }
 static void input_modal_end(void) {
@@ -752,7 +756,7 @@ static void input_modal_end(void) {
     int minimized = g_win && g_win.miniaturized;
     display_awake(key);
     input_sync(key, minimized, 0);
-    if (!key && !minimized && !g_focus_keep) dm_focus_set(2);
+    focus_sync();
     if (g_sync_hold) g_sync_hold();
 }
 // Raw HID gamepads (pad_hid_mac.h): a player slot each, as a GameController controller, named by the device's product name. Identical pads that GameController lists
@@ -990,7 +994,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
     case HQ_PROMPT: {
         pads_release();   // nothing the game held stays pressed while the prompt has the controllers
         if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
-        dm_focus_set(2);
+        focus_sync();
         GCExtendedGamepad *g = holder.extendedGamepad;
         g_hq_prompt = hq_prompt_view(cv.bounds, @(g_hq_text[HQ_TEXT_TITLE]), @(g_hq_text[HQ_TEXT_NOTE]), @(g_hq_text[HQ_TEXT_QUIT]), @(g_hq_text[HQ_TEXT_CANCEL]),
                                      g.buttonA.sfSymbolsName, g.buttonB.sfSymbolsName);
@@ -999,7 +1003,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
         break;
     }
     case HQ_SETTLE:
-        hq_hide_prompt(); if (g_win.isKeyWindow || g_focus_keep) dm_focus_set(1);
+        hq_hide_prompt(); focus_sync();
         LOG("front end: quit prompt closed, the game goes on");
         break;
     case HQ_IDLE:
@@ -1025,10 +1029,16 @@ static void hq_poll(void) {
     }
     busy = 0;
 }
+// The window is no longer key, is minimized, or an in-app dialog opens: what is shown closes. Runs after input_sync so that
+// the game gets back what the prompt took (its focus, and the controllers as they are now) only as far as it still has it
 static void hq_close(void) {
-    if (g_hq.phase == HQ_IDLE || g_hq.phase == HQ_QUIT) return;
-    if (g_hq.phase == HQ_PROMPT) LOG("front end: quit prompt closed, the window lost the focus");
+    hq_phase was = g_hq.phase;
+    if (was == HQ_IDLE || was == HQ_QUIT) return;
     hq_cancel(&g_hq); hq_hide_hold(); hq_hide_prompt();
+    if (was != HQ_PROMPT) return;
+    LOG("front end: quit prompt closed, the window lost the focus");
+    focus_sync();
+    if (g_in.pad_on) pads_reread();
 }
 // The controller applet's prompt (front.h front_ctrl_support, ctrl_prompt.h; GitHub issue #1640): the game asked for more players than it sees, and the game's thread waits while
 // the prompt is up over the game, as the Switch's player screen. A controller that joins meanwhile is a player at once (its first button with DM_PAD_PRESS_TO_JOIN, its
@@ -1302,6 +1312,8 @@ static double g_pinch_scale;
 // AppKit reports a refused fullscreen request only to the window delegate (there is no notification for it).
 // The close button quits through the same path as ⌘Q, so a game holding the exit lock gets message 4 first (DmAppDelegate).
 static void (^g_fs_failed)(void);
+static void (^g_fs_exit_failed)(void);
+static void (^g_fs_cancel)(void);
 static void request_app_terminate(void) {
     CFRunLoopRef rl = CFRunLoopGetMain();
     CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ [NSApp terminate:nil]; });
@@ -1309,7 +1321,8 @@ static void request_app_terminate(void) {
 }
 @interface DmWinDelegate : NSObject <NSWindowDelegate> @end
 @implementation DmWinDelegate
-- (void)windowDidFailToEnterFullScreen:(NSWindow *)w { (void)w; if (g_fs_failed) g_fs_failed(); }
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)w { (void)w; atomic_store(&g_fs_entering, 0); void (^cb)(void) = g_fs_failed; if (cb) cb(); }
+- (void)windowDidFailToExitFullScreen:(NSWindow *)w { (void)w; atomic_store(&g_fs_exiting, 0); void (^cb)(void) = g_fs_exit_failed; if (cb) cb(); }
 - (BOOL)windowShouldClose:(NSWindow *)w { (void)w; request_app_terminate(); return NO; }
 @end
 
@@ -2570,6 +2583,7 @@ void front_run(void (*guest)(void)) {
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
         g_win = win;
+        atomic_store(&g_has_window, 1);
         [NSApp activateIgnoringOtherApps:YES];
         // DM_WINDOW_TOP orders the floating window in front without activation; the log still records every visibility change either way
         if (want_top) {
@@ -2659,20 +2673,21 @@ void front_run(void (*guest)(void)) {
             void (^enter)(void) = ^{
                 if (!want || (win.styleMask & NSWindowStyleMaskFullScreen) || !NSApp.isActive || !win.isOnActiveSpace) return;
                 want = 0; entering = 1; [win toggleFullScreen:nil]; };
+            g_fs_cancel = ^{ want = 0; entering = 0; g_fs_failed = nil; g_fs_starting = 0; };
             g_fs_failed = ^{
                 if (!entering) return;
                 entering = 0;
                 LOG("front end: fullscreen was refused (app active %d, window on the active Space %d)%s", NSApp.isActive, win.isOnActiveSpace, retried ? "" : ", asking once more");
-                if (retried) { g_fs_starting = 0; layer_opaque_sync(win.screen, 0); return; }
+                if (retried) { g_fs_starting = 0; g_fs_cancel = nil; layer_opaque_sync(win.screen, 0); return; }
                 retried = 1; want = 1; dispatch_async(dispatch_get_main_queue(), enter); };
             [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; enter(); }];
             [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; enter(); }];
             for (NSNotificationName nm in @[NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification])
                 [NSNotificationCenter.defaultCenter addObserverForName:nm object:win queue:nil usingBlock:^(NSNotification *n) {
                     (void)n; want = 0;
-                    if (!entering) g_fs_failed = nil; }];   // the player took over while startup was waiting; our own transition has entering set
+                    if (!entering) { g_fs_failed = nil; g_fs_cancel = nil; } }];   // the player took over while startup was waiting; our own transition has entering set
             [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) {
-                (void)n; want = 0; entering = 0; g_fs_failed = nil; }];   // startup succeeded: later manual refusals have no startup request to retry
+                (void)n; want = 0; entering = 0; g_fs_failed = nil; g_fs_cancel = nil; }];   // startup succeeded: later manual refusals have no startup request to retry
             dispatch_async(dispatch_get_main_queue(), enter);
         }
         for (NSNotificationName nm in @[GCControllerDidConnectNotification, GCControllerDidDisconnectNotification])
@@ -2705,15 +2720,15 @@ void front_run(void (*guest)(void)) {
         [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
         [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
         // Refit even if AppKit kept the view size and backing scale across a fullscreen or screen change.
-        [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; layer_opaque_sync(win.screen, 1); dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
-        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 0); screen_match_apply(); win.level = v.keepOnTop ? NSFloatingWindowLevel : NSNormalWindowLevel; if (g_cheats_panel) [g_cheats_panel syncWindowLevel]; dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_entering, 1); layer_opaque_sync(win.screen, 1); dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_exiting, 1); dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_entering, 0); screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
+        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_exiting, 0); g_fullscreen = 0; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 0); screen_match_apply(); win.level = v.keepOnTop ? NSFloatingWindowLevel : NSNormalWindowLevel; if (g_cheats_panel) [g_cheats_panel syncWindowLevel]; dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
-            hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
-            input_sync(0, win.miniaturized, g_text_box);
-            if (!win.miniaturized && !g_text_box && !g_focus_keep) dm_focus_set(2);
+            [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
+            input_sync(0, win.miniaturized, g_text_box); hq_close();
+            focus_sync();
             sync_hold(v.pauseOnFocusLoss, NO, win.miniaturized);
         }];
         [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
@@ -2721,20 +2736,20 @@ void front_run(void (*guest)(void)) {
             if (!g_text_box) display_awake(1);
             input_sync(1, win.miniaturized, g_text_box);
             sync_hold(v.pauseOnFocusLoss, YES, win.miniaturized);
-            if (!win.miniaturized) dm_focus_set(1);
+            focus_sync();
         }];
         [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
-            hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
-            input_sync(win.isKeyWindow, 1, g_text_box);
-            dm_focus_set(3);
+            [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
+            input_sync(win.isKeyWindow, 1, g_text_box); hq_close();
+            focus_sync();
             sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, YES);
         }];
         [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
             sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, NO);
-            dm_focus_set(g_focus_keep || win.isKeyWindow ? 1 : 2);
             input_sync(win.isKeyWindow, 0, g_text_box);
+            focus_sync();
         }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (v.pauseOnFocusLoss && !win.isKeyWindow && !g_text_box && !g_focus_keep) dm_focus_set(win.miniaturized ? 3 : 2);
@@ -2876,4 +2891,76 @@ void front_gpu_lost(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), tell);
         [win toggleFullScreen:nil];
     });
+}
+
+// Mac execve hand-over (front.h, hle_oe.c; GitHub issue #4485): preserve the live fullscreen state across oe::ExecuteProgram /
+// RestartProgram / RequestToRelaunchApplication, and cleanly leave native fullscreen before execve so WindowServer tears down
+// the old fullscreen Space (and screen_match restores any switched display mode) before the new image reconnects under the same PID.
+int front_fullscreen_handoff(void) {
+    if (!atomic_load(&g_has_window)) return -1;
+    if (atomic_load(&g_fs_exiting)) return 0;
+    return (atomic_load(&g_fullscreen) || atomic_load(&g_fs_entering) || atomic_load(&g_fs_starting)) ? 1 : 0;
+}
+
+void front_before_exec(void) {
+    if (!atomic_load(&g_has_window) || [NSThread isMainThread]) return;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block id<NSObject> exit_obs = nil, enter_obs = nil;
+    __block int finished = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_fs_cancel) { void (^cancel)(void) = g_fs_cancel; g_fs_cancel = nil; cancel(); }
+        NSWindow *win = g_win;
+        BOOL in_fs = win && ((win.styleMask & NSWindowStyleMaskFullScreen) != 0 || atomic_load(&g_fullscreen) != 0);
+        BOOL entering = atomic_load(&g_fs_entering) != 0;
+        BOOL exiting = atomic_load(&g_fs_exiting) != 0;
+        if (!in_fs && !entering && !exiting) {
+            finished = 1;
+            dispatch_semaphore_signal(done);
+            return;
+        }
+        void (^finish)(const char *) = ^(const char *why) {
+            if (finished) return;
+            finished = 1;
+            NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+            if (exit_obs) { [nc removeObserver:exit_obs]; exit_obs = nil; }
+            if (enter_obs) { [nc removeObserver:enter_obs]; enter_obs = nil; }
+            g_fs_exit_failed = nil;
+            g_fs_failed = nil;
+            if (why) LOG("front end: %s before program switch", why);
+            dispatch_semaphore_signal(done);
+        };
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        exit_obs = [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; finish("left fullscreen");
+        }];
+        g_fs_exit_failed = ^{ finish("fullscreen exit was refused"); };
+        if (exiting) {
+            LOG("front end: waiting for fullscreen exit before program switch");
+        } else if (entering) {
+            LOG("front end: waiting for fullscreen entry to leave before program switch");
+            g_fs_failed = ^{ finish("fullscreen entry was refused"); };
+            enter_obs = [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+                (void)n;
+                if (finished) return;
+                if (enter_obs) { [nc removeObserver:enter_obs]; enter_obs = nil; }
+                g_fs_failed = nil;
+                [win toggleFullScreen:nil];
+            }];
+        } else {
+            LOG("front end: leaving fullscreen before program switch");
+            [win toggleFullScreen:nil];
+        }
+    });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * (int64_t)NSEC_PER_SEC))) {
+        LOG("[RED] front end: fullscreen did not exit within 3 s before program switch; continuing");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (finished) return;
+            finished = 1;
+            NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+            if (exit_obs) { [nc removeObserver:exit_obs]; exit_obs = nil; }
+            if (enter_obs) { [nc removeObserver:enter_obs]; enter_obs = nil; }
+            g_fs_exit_failed = nil;
+            g_fs_failed = nil;
+        });
+    }
 }

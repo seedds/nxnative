@@ -135,6 +135,50 @@ int main(void) {
         g_n++; if (!ok) g_fail++;
         printf("3D %ux%ux%u format %#x %s GOB order: tile %ux%ux%u, tiles decode as whole %s\n", d.width, d.height, d.depth, d.format, g2 ? "Switch 2" : "X1", tw, th, td, ok ? "\xe2\x9c\x93" : "\xe2\x9c\x97");
     }
+    // A rectangle decoded on its own (nvn_deswizzle_region, ReadTexels of part of a texture) reads what the whole level reads there: unaligned offsets and widths that cut 16-byte
+    // pieces and GOBs, aligned runs with and without tails, a level past 0, an array layer and 3D slices, both GOB orders; rectangles past the level's edge or multi-row reads
+    // with pitch < wb are refused, while a single-row read ignores pitch
+    static const struct { int target, format, flags; uint32_t w, h, d, levels, level, layer, x0, y0, z0, wb, hb, nz; } rg[] = {
+        {1, 0x01, 0, 2017, 2017, 1, 1, 0, 0, 1003, 977, 0, 1, 1, 1},     // one R8 texel (unaligned)
+        {1, 0x01, 0, 2017, 2017, 1, 1, 0, 0, 37, 5, 0, 211, 83, 1},      // R8, cut on both sides (head + full + tail)
+        {1, 0x01, 0, 2017, 2017, 1, 1, 0, 0, 16 * 3, 19, 0, 16 * 5 + 7, 11, 1}, // R8, 16-byte aligned + tail
+        {1, 0x25, 0, 517, 263, 1, 3, 1, 0, 4 * 13, 7, 0, 4 * 71, 40, 1}, // RGBA8, level 1
+        {4, 0x42, 0, 256, 256, 3, 1, 0, 2, 8 * 3, 5, 0, 8 * 17, 20, 1},  // BC1 array layer 2 (blocks: 8 bytes)
+        {2, 0x25, 0, 64, 48, 20, 1, 0, 0, 4 * 9, 3, 6, 4 * 30, 33, 9},   // 3D RGBA8, slices 6 .. 15
+        {1, 0x50, 0x20, 1024, 768, 1, 2, 0, 0, 16 * 70, 61, 0, 16 * 50, 70, 1},   // sparse BC6H (padded rows, aligned full)
+    };
+    for (int g2 = 0; g2 < 2; g2++) for (unsigned c = 0; c < sizeof rg / sizeof *rg; c++) {
+        nvn_texdesc d = { .target = rg[c].target, .format = rg[c].format, .flags = rg[c].flags, .width = rg[c].w, .height = rg[c].h, .depth = rg[c].d, .levels = rg[c].levels, .gob_order = (uint16_t)g2 };
+        nvn_texlayout L; nvn_tex_layout(&d, &L);
+        int bw, bh, bpb = nvn_fmt_bpb(d.format, &bw, &bh);
+        uint32_t w = d.width >> rg[c].level ? d.width >> rg[c].level : 1, h = d.height >> rg[c].level ? d.height >> rg[c].level : 1, nzl = d.target == 2 ? (d.depth >> rg[c].level ? d.depth >> rg[c].level : 1) : 1;
+        size_t lp = (size_t)((w + bw - 1) / bw) * bpb, lr = (h + bh - 1) / bh, pitch = rg[c].wb + 5, image = pitch * (rg[c].hb + 2);
+        uint8_t *st = malloc(L.size), *whole = malloc(lp * lr * nzl), *part = malloc(image * rg[c].nz);
+        for (uint64_t i = 0; i < L.size; i++) st[i] = (uint8_t)(i * 2654435761u >> 13);
+        memset(part, 0xa5, image * rg[c].nz);
+        int ok = !nvn_deswizzle(&d, rg[c].level, rg[c].layer, st, whole, lp)
+              && !nvn_deswizzle_region(&d, rg[c].level, rg[c].layer, st, rg[c].x0, rg[c].y0, rg[c].z0, rg[c].wb, rg[c].hb, rg[c].nz, part, pitch, image);
+        for (uint32_t z = 0; ok && z < rg[c].nz; z++) for (uint32_t y = 0; ok && y < rg[c].hb; y++) {
+            const uint8_t *got = part + z * image + y * pitch;
+            ok = !memcmp(got, whole + ((size_t)(rg[c].z0 + z) * lr + rg[c].y0 + y) * lp + rg[c].x0, rg[c].wb);
+            for (size_t x = rg[c].wb; ok && x < pitch; x++) ok = got[x] == 0xa5;
+        }
+        // Single-row read ignores pitch; multi-row read refuses pitch < wb
+        if (ok && rg[c].wb > 1) {
+            memset(part, 0xa5, pitch);
+            ok = !nvn_deswizzle_region(&d, rg[c].level, rg[c].layer, st, rg[c].x0, rg[c].y0, rg[c].z0, rg[c].wb, 1, 1, part, 0, 0)
+              && !memcmp(part, whole + ((size_t)rg[c].z0 * lr + rg[c].y0) * lp + rg[c].x0, rg[c].wb);
+            if (rg[c].hb > 1)
+                ok = ok && nvn_deswizzle_region(&d, rg[c].level, rg[c].layer, st, rg[c].x0, rg[c].y0, rg[c].z0, rg[c].wb, 2, 1, part, rg[c].wb - 1, image) == -1;
+        }
+        ok = ok && nvn_deswizzle_region(&d, rg[c].level, rg[c].layer, st, (uint32_t)lp - rg[c].wb + 1, 0, 0, rg[c].wb, 1, 1, part, pitch, image) == -1
+                && nvn_deswizzle_region(&d, rg[c].level, rg[c].layer, st, 0, (uint32_t)lr - rg[c].hb + 1, 0, 1, rg[c].hb, 1, part, pitch, image) == -1
+                && nvn_deswizzle_region(&d, rg[c].level, rg[c].layer, st, 0, 0, nzl - rg[c].nz + 1, 1, 1, rg[c].nz, part, pitch, image) == -1;
+        free(st); free(whole); free(part);
+        g_n++; if (!ok) g_fail++;
+        printf("region %ux%u+%u+%u (bytes x block rows) of %ux%ux%u format %#x level %u layer %u %s GOB order: reads as the whole level %s\n", rg[c].wb, rg[c].hb, rg[c].x0, rg[c].y0,
+               d.width, d.height, d.depth, d.format, rg[c].level, rg[c].layer, g2 ? "Switch 2" : "X1", ok ? "\xe2\x9c\x93" : "\xe2\x9c\x97");
+    }
     printf("== %d checks, %d failed ==\n", g_n, g_fail);
     return g_fail != 0;
 }

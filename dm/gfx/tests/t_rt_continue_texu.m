@@ -122,7 +122,7 @@ static void test_direct_guards(tex_t *rt_tex, tex_t *other_tex, void *pool_rt, v
     }
 
     // IMGU: disjoint vs colliding vs unbound UBO (dummy, as in encode_args)
-    memset(&fs->rf, 0, sizeof fs->rf);
+    nvn_refl_reset(&fs->rf);
     fs->rf.bindless = 1;
     fs->rf.nb = 1;
     fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMGU, .reg = 2, .off = 0};
@@ -149,7 +149,7 @@ static void test_direct_guards(tex_t *rt_tex, tex_t *other_tex, void *pool_rt, v
     CHECK(draw_samples_rt(pr) == 1, "TBUFU array exceeding cap stays conservative");
 
     // SBUFQ: disjoint vs colliding vs null address
-    memset(&fs->rf, 0, sizeof fs->rf);
+    nvn_refl_reset(&fs->rf);
     fs->rf.bindless = 1;
     fs->rf.nb = 2;
     fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0};
@@ -166,7 +166,7 @@ static void test_direct_guards(tex_t *rt_tex, tex_t *other_tex, void *pool_rt, v
     CHECK(draw_samples_rt(pr) == 1, "SBUFQ null address stays conservative");
 
     // Non-bindless (rf.bindless == 0) SBUFP / SBUFU / SBUFQ / GMEM: disjoint continues when DM_NVN_RT_TEXU=1, overlapping and GMEM always split
-    memset(&fs->rf, 0, sizeof fs->rf);
+    nvn_refl_reset(&fs->rf);
     fs->rf.nb = 1;
     fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
     S.ssbo[1][0] = (p_bind_buf){.addr = buf_addr, .size = 64};
@@ -190,7 +190,7 @@ static void test_direct_guards(tex_t *rt_tex, tex_t *other_tex, void *pool_rt, v
     CHECK(draw_samples_rt(pr) == 1, "non-bindless GMEM always splits");
 
     // TEXU with unbound UBO stays dummy (no regression vs main)
-    memset(&fs->rf, 0, sizeof fs->rf);
+    nvn_refl_reset(&fs->rf);
     fs->rf.bindless = 1;
     fs->rf.nb = 1;
     fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0};

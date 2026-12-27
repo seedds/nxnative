@@ -357,11 +357,15 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Options.Flags.HasFlag(TranslationFlags.Ampere),
                         ref usedFeatures);
 
-                    Optimizer.RunPass(context, hasGlobalWrite);
+                    Optimizer.RunPass(ref context, hasGlobalWrite);
                     TransformPasses.RunPass(context);
-                }
 
-                funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
+                    funcs[i] = new Function(context.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
+                }
+                else
+                {
+                    funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
+                }
             }
 
             // nxnative: after the lowering passes, on the shared memory accesses the code generator will see, with every function translated (a call follows its callee)

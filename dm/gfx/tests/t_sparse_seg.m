@@ -895,7 +895,7 @@ int main(void) { @autoreleasepool {
         void *open_enc = rp_begin_ex_ref(0);
         CHECK("open render pass before g_pass_vbar test", open_enc != NULL);
         uint64_t pass_before = g_stat_pass;
-        g_pass_vbar = 1;
+        g_rp.vbar = 1;
         p_draw_idx di1 = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2020};
         CHECK("pv_mesh_draw handles 16-bit draw with 0xffffffff restart and g_pass_vbar", pv_mesh_draw(npr, NULL, &di1) == 1);
         CHECK("pv_mesh_draw splits render pass after in-pass vertex barrier", g_stat_pass > pass_before);
@@ -1006,6 +1006,25 @@ int main(void) { @autoreleasepool {
         memset(px, 0, sizeof px);
         [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
         CHECK("OP_UPDATE_UB invalidates cached mdx entry and lands before indirect index read (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+        // 5e-2. Two indirect-count multi-draws of two records, one record apart, with the same count (1): the record both reach (green) is past
+        //       the count at index 1 of the first call and live at index 0 of the second, so it needs a mask for each index (mdx_idx).
+        uint32_t *recM = (uint32_t *)(pm0 + 0x5200);
+        for (int r = 0; r < 3; r++) memcpy(recM + 8 * r, (uint32_t[5]){3u, 1u, r == 1 ? 3u : 6u, 0u, 0u}, 20);   // offscreen, green, offscreen
+        *(uint32_t *)(pm0 + 0x5300) = 1u;
+        co2 = 0;
+        for (int k = 0; k < 4; k++) {
+            p_draw_idx dM = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa + 0x4000, .ind = ibVa + 0x5200 + 32u * (uint32_t)(k / 2 + k % 2), .mdi_cnt = ibVa + 0x5300, .mdi_i = k % 2};
+            EMIT_OP(OP_DRAW_IDX, &dM, sizeof dM);
+        }
+        EMIT_OP(OP_END, NULL, 0);
+        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+        mtl_sub_begin();
+        mtl_exec(cmdBuf);
+        finish();
+        memset(px, 0, sizeof px);
+        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        CHECK("pv_mesh multi-draws one record apart mask the shared record at each index (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
         #undef EMIT_OP
 
         // 5f. Direct instanced pv_mesh draw (instances=2) verifies RO_R_MESH preserves grid height under DM_NVN_ENC_THREAD=1:

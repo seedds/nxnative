@@ -155,7 +155,7 @@ static id<MTLTexture> ndve_tex_id(NvShader *cs, int kind, int reg, int *id_out) 
 static id<MTLTexture> ndve_tex(NvShader *cs, int kind, int reg) { return ndve_tex_id(cs, kind, reg, NULL); }
 // The network: 13 kernels in one compute encoder, ordered by barriers; input = the picture the last layer reads, output = the image it writes
 static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, uint64_t wgpu, int m) {
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    rp_end(); enc_close_blit();
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin();   // waits for the work before it (queue barrier)
     [ce setArgumentTable:g_nd.at];
     id<MTL4ArgumentTable> at = g_nd.at;
@@ -194,7 +194,7 @@ static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
         return 0;
     }
     __strong id<MTLBuffer> cb = nil; size_t co = arena_alloc(256, &cb); memcpy((uint8_t *)cb.contents + co, S.push[1], 96);
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    rp_end(); enc_close_blit();
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin();
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_LUMA]]; [at setTexture:pic.gpuResourceID atIndex:0]; at_addr(at, g_nd.luma.gpuAddress, 1, "NDVE resampler table slot", 0);
@@ -220,7 +220,7 @@ static id<MTLTexture> ndve_shadow(id<MTLTexture> like) {
 // cleared on the GPU, then logged on submission completion: texels that differ at all, those that differ by more than 1/255 in a component (red when any), and the largest
 static void ndve_compare(id<MTLTexture> a, id<MTLTexture> b, int slot) {
     if (!g_nd.cnt) { g_nd.cnt = [g_dev newBufferWithLength:32 options:MTLResourceStorageModeShared]; memset(g_nd.cnt.contents, 0, 32); res_add(g_nd.cnt); }
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    rp_end(); enc_close_blit();
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin();
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_CMP]]; [at setTexture:a.gpuResourceID atIndex:0]; [at setTexture:b.gpuResourceID atIndex:1];

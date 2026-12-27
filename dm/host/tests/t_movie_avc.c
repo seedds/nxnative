@@ -1,5 +1,6 @@
 // Synthetic SPS prefixes and pixel buffers, no game files. Exercise the real
-// parameter-set selection, output queue and end-of-stream drain without requiring a hardware codec.
+// parameter-set selection, output queue and end-of-stream drain without requiring a hardware codec. Only second_movie decodes
+// real H.264, two synthetic key frames, with VideoToolbox.
 // Include the real decoder, without registering unrelated SDK hooks in this test.
 #include "../hle.h"
 #undef HLE_FORCE
@@ -15,6 +16,7 @@ static mavc *held_mavc_new(struct movie_vt_control *);   // configure_lock
 #include "../hle_movie_avc.c"
 #undef VTDecompressionSessionDecodeFrame
 #include <assert.h>
+#include "movie_client.h"
 
 uint64_t now_ns(void) { return 1; }
 __thread _Atomic int dm_host_work;   // hle_thread.c
@@ -97,8 +99,10 @@ static void queue_picture(mavc *a) {
 // Replace only decompression: the fixture's NAL headers are synthetic, not
 // encoded media. Production still parses the access unit, builds its sample,
 // passes its frame refcon, queues the callback and copies the output picture.
+static int encoded_media;   // the packets are real H.264: leave them to VideoToolbox (second_movie)
 static OSStatus synthetic_decode(VTDecompressionSessionRef session, CMSampleBufferRef sample, VTDecodeFrameFlags flags,
                                 void *source, VTDecodeInfoFlags *info) {
+    if (encoded_media) return VTDecompressionSessionDecodeFrame(session, sample, flags, source, info);
     assert(!flags && !info);   // the production callback must remain synchronous
     uint8_t bytes[64]; CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample); assert(block);
     size_t n = CMBlockBufferGetDataLength(block);
@@ -742,7 +746,8 @@ static int native_texture, native_copies;
 typedef struct { void *object; size_t capacity; } native_buffer;
 static void *native_data(const void *b) { return ((const native_buffer *)b)->object; }
 static size_t native_capacity(const void *b) { return ((const native_buffer *)b)->capacity; }
-void *guest_sym(const char *name) { (void)name; return NULL; }
+void *guest_sym(const char *name) { static uint64_t vtable[32]; return !strcmp(name, "_ZTVN5movie7DecoderE") ? vtable : NULL; }
+module_t *g_mod; int g_nmod;   // no game modules
 int nvn_host_signal_sync(void *sync) { (void)sync; return 0; }
 int nvn_host_write_texture(const void *tex, const void *src, int w, int h, size_t row, int *tw, int *th) {
     if (tex != &native_texture) return -1;
@@ -1046,6 +1051,45 @@ static void color_keys(void) {
     puts("movie NV12 metadata: SDK 4.4.1 and 7.3.2 keys match the matrix and delivered range");
 }
 
+// One decoder playing two H.264 movies of different sizes, each configured with its size and parameter sets as a demuxer gives them, on the real VideoToolbox. After Stop or Reset the client must see
+// the second as a new decoder shows it. Synthetic key frames, 48x32 red and 96x64 blue (ffmpeg's libx264, SEI removed): SPS, PPS, one IDR slice; no game data
+static uint8_t red_48x32[] = {
+    0x00,0x00,0x00,0x01,0x67,0x42,0xc0,0x0a,0xd9,0x0d,0x6c,0x04,0x40,0x00,0x00,0x03,0x00,0x40,0x00,0x00,0x0f,0x03,0xc4,0x89,0x92,
+    0x00,0x00,0x00,0x01,0x68,0xcb,0x81,0x12,0xc8,
+    0x00,0x00,0x01,0x65,0x88,0x84,0x09,0xf1,0x18,0xa0,0x00,0x21,0x6b,0x1c,0x00,0x04,0x13,0x63,0x80,0x00,0x89,0x24,0x9c,0x9d,0x75,0xd7,0x80,
+};
+static uint8_t blue_96x64[] = {
+    0x00,0x00,0x00,0x01,0x67,0x42,0xc0,0x0a,0xd9,0x06,0x26,0xc0,0x44,0x00,0x00,0x03,0x00,0x04,0x00,0x00,0x03,0x00,0xf0,0x3c,0x48,0x99,0x20,
+    0x00,0x00,0x00,0x01,0x68,0xcb,0x81,0x12,0xc8,
+    0x00,0x00,0x01,0x65,0x88,0x84,0x09,0xf1,0x18,0xa0,0x00,0x22,0xdb,0x1c,0x00,0x04,0x49,0x23,0x80,0x00,0x80,0x9c,0x9c,0x9c,0x9c,0x9c,0x9d,0x75,0xd7,0x5d,0x75,0xd7,0x5d,0x75,0xd7,0x5d,
+    0x75,0xd7,0x5d,0x75,0xe0,
+};
+typedef struct { const char *name; int w, h, luma; uint8_t *data; size_t sps, pps, n; } avc_movie;
+static mc_movie play_avc(mc *c, const avc_movie *m) {
+    mc_conf conf = {.w = m->w, .h = m->h, .csd = {{m->data, m->sps, m->sps}, {m->data + m->sps, m->pps, m->pps}}};
+    return mc_play(c, &conf, m->data + m->sps + m->pps, m->n - m->sps - m->pps, 2, NULL);
+}
+static void second_movie(void) {
+    static const avc_movie movies[] = {{"H.264 48x32", 48, 32, 81, red_48x32, 25, 9, sizeof red_48x32}, {"H.264 96x64", 96, 64, 41, blue_96x64, 27, 9, sizeof blue_96x64}};
+    int failed = 0; encoded_media = 1;
+    for (int first = 0; first < 2; first++) for (int reset = 0; reset < 2; reset++) {
+        const avc_movie *one = &movies[first], *two = &movies[!first]; char what[96]; snprintf(what, sizeof what, "%s after %s, %s", two->name, one->name, reset ? "Reset" : "Stop");
+        mc a, b; mc_open(&a, MD_TYPE_AVC, MD_FMT_NV12, MD_MODE_CPU);
+        mc_movie before = play_avc(&a, one);
+        assert(before.format.w == one->w && before.format.h == one->h && before.pictures == 2 && before.formats == 1);
+        assert(!(reset ? h_movie_Reset(a.self) : h_movie_Stop(a.self)));
+        mc_movie got = play_avc(&a, two); mc_close(&a);
+        mc_open(&b, MD_TYPE_AVC, MD_FMT_NV12, MD_MODE_CPU);
+        mc_movie want = play_avc(&b, two); mc_close(&b);
+        assert(want.format.w == two->w && want.format.h == two->h && want.size == two->w * two->h * 3 / 2 && (int)want.n == want.size && want.pictures == 2 && want.formats == 1 && !want.refused);
+        assert(abs(want.px[0] - two->luma) <= 3 && abs(want.px[two->w * two->h - 1] - two->luma) <= 3);
+        failed += !mc_same(what, &got, &want);
+        free(before.px); free(got.px); free(want.px);
+    }
+    encoded_media = 0;
+    assert(!failed);
+    puts("AVC: a decoder used again after Stop or Reset shows the second movie at its own size, as a new decoder does");
+}
 int main(void) {
     configure_lock();
     if (getenv("CONFIGURE_ONLY")) return 0;   // the ThreadSanitizer run (tsan-run-movie)
@@ -1096,5 +1140,6 @@ int main(void) {
     terminal_inputs();
     color_keys();
     frame_rate_format();
+    second_movie();
     puts("movie inputs: already-held inputs after EOS are returned once without another output; rejected sends keep the stream open, Flush accepts a new stream");
 }

@@ -344,7 +344,7 @@ def _locate_sword_shield_scheduler(module):
             continue
         if not any((w & 0xff007fff) == 0x6d0023e9 for w in fws[:8]):  # stp d9, d8, [sp, ...] (s9 callee-saved)
             continue
-        frint_idx = fws.index(0x1e25c109)
+        frint_idx = list(fws).index(0x1e25c109)
         fcsels = [
             i for i in range(frint_idx + 1, len(fws))
             if fws[i] == 0x1e290d00  # fcsel s0, s8, s9, eq

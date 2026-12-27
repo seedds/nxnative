@@ -61,14 +61,15 @@ HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device tim
 // DM_FIXED_TIME=seconds (for deterministic comparison): the user clock always returns this value (and main.c pins the host time zone to UTC)
 static int64_t fixed_time(void) {
     static int64_t v = -2;
-    if (v == -2) { const char *e = getenv("DM_FIXED_TIME"); v = e ? strtoll(e, 0, 0) : -1;
-                   if (v >= 0) LOG("DM_FIXED_TIME=%lld: the user clock returns a fixed value", (long long)v); }
+    // lockstep fixes it at 2026-01-01 00:00:00 UTC when DM_FIXED_TIME does not say
+    if (v == -2) { const char *e = getenv("DM_FIXED_TIME"); v = e ? strtoll(e, 0, 0) : dm_lockstep() ? 1767225600 : -1;
+                   if (v >= 0) LOG("%s=%lld: the user clock returns a fixed value", e ? "DM_FIXED_TIME" : "DM_LOCKSTEP fixed time", (long long)v); }
     return v;
 }
 HLE_FORCE("_ZN2nn4time10InitializeEv", "connect to the time service; clocks come from the host system time instead", Result, h_time_Initialize, void) { return RES_OK; }
 HLE_FORCE("_ZN2nn4time13IsInitializedEv", "the time service is taken over, always initialized", int, h_time_IsInitialized, void) { return 1; }
 // Steady clock (continuous seconds since a fixed epoch + a 16-byte source ID UUID): anchored once per process from a paired (CLOCK_MONOTONIC, CLOCK_REALTIME) sample to
-// wall - steady_epoch_s, then advanced strictly with CLOCK_MONOTONIC. Within a process both StandardSteadyClock and clock_gettime(CLOCK_MONOTONIC) stay strictly monotonic
+// wall - steady_epoch_s, then advanced strictly with CLOCK_MONOTONIC. Within a process both StandardSteadyClock and clock_gettime(CLOCK_MONOTONIC) stay monotonic
 // and non-negative even if NTP or the user steps the wall clock; across restarts, sleeps, reboots, NTP adjustments and Mac/iPhone cloud saves, wall - steady stays equal to
 // steady_epoch_s and steady spans follow real elapsed time. GetSpanBetween runs as is in sdk: it subtracts only when the source IDs match.
 static pthread_mutex_t g_steady_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -93,9 +94,12 @@ static int64_t host_steady_from_sample(int64_t wall_ns, int64_t mono_ns, int64_t
     int64_t s = mono_ns + base;
     return s >= 0 ? s : 0;
 }
+// Lockstep (with its fixed user clock): the steady clock follows the guest clock, so a replay reads no host time through any clock
+uint64_t guest_ns(void);
+static int64_t fixed_mono_ns(void) { return dm_lockstep() ? (int64_t)guest_ns() : (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 static int64_t host_steady_ns(void) {
     int64_t fixed = fixed_time();
-    if (fixed >= 0) return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (fixed >= 0) return fixed_mono_ns();
     if (!atomic_load_explicit(&g_steady_ready, memory_order_acquire)) {
         uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
@@ -106,11 +110,17 @@ static int64_t host_steady_ns(void) {
     int64_t s = (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC) + g_steady_base_ns;
     return s >= 0 ? s : 0;
 }
+// The steady clock as the game reads it: under lockstep a read is a guest clock read (hle_os.c guest_clock_read_wait), as a read of the system counter is, so a game that polls
+// it for time hands the turn on and the clock moves (Ocarina of Time polls clock_gettime(CLOCK_MONOTONIC) before its first frame); without lockstep main's read
+#ifndef DM_THREAD_IMPL
+__attribute__((weak)) void guest_clock_read_wait(void) {}   // a test without the host's clock layer (hle_os.c); one that includes the thread layer brings its own
+#endif
+static int64_t guest_steady_ns(void) { if (dm_lockstep()) guest_clock_read_wait(); return host_steady_ns(); }
 static void write_steady_point(uint8_t *out, int64_t seconds) {
     memcpy(out, &seconds, 8); memcpy(out + 8, STEADY_SOURCE_ID, 16);
 }
 HLE_FORCE("_ZN2nn4time19StandardSteadyClock19GetCurrentTimePointEPNS0_20SteadyClockTimePointE", "steady clock → launch-anchored host monotonic clock (seconds), fixed source ID", Result, h_time_SteadyNow, uint8_t *out) {
-    write_steady_point(out, host_steady_ns() / ns_per_second);
+    write_steady_point(out, guest_steady_ns() / ns_per_second);
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn4time38GetStandardSteadyClockCurrentTimePointEPNS0_20SteadyClockTimePointE", "steady clock (the free function form, SDK 20) → host monotonic clock", Result, h_time_SteadyNowFn, uint8_t *out) { return h_time_SteadyNow(out); }
@@ -146,14 +156,15 @@ HLE_FORCE("_ZN2nn4time41GetStandardUserSystemClockCurrentTimespecEP8timespec", "
 HLE_FORCE("_ZN2nn4time43GetAdjustableUserSystemClockCurrentTimespecEP8timespec", "C library real-time clock from the adjustable user clock → host real time", int, h_time_AdjTimespec, int64_t *ts) { return h_time_timespec(ts); }
 // The C library's monotonic clock (SDK 22): musl's clock_gettime dispatches CLOCK_MONOTONIC to the steady clock through an ifunc over this symbol, whose SDK implementation asks the time service's
 // shared memory, which the host never maps. Unbound, the call fails and std::chrono::steady_clock::now() throws std::system_error: Well Dweller reached that at its first frame timer read (sdk+0x5f2e58
-// → std::terminate). Backed by host_steady_ns() (strictly monotonic within the process), so clock_gettime and StandardSteadyClock agree
+// → std::terminate). Backed by guest_steady_ns() (monotonic within the process), so clock_gettime and StandardSteadyClock agree
 static int h_time_mono_timespec(int64_t *ts) {
-    int64_t ns = host_steady_ns();
+    int64_t ns = guest_steady_ns();
     ts[0] = ns / ns_per_second; ts[1] = ns % ns_per_second; return 0;
 }
 HLE_FORCE("_ZN2nn4time37GetStandardSteadyClockCurrentTimespecEP8timespec", "C library monotonic clock from the steady clock → host monotonic time", int, h_time_MonoTimespec, int64_t *ts) { return h_time_mono_timespec(ts); }
 typedef struct { int64_t wall_ns, steady_ns; } TimeSample;
 static TimeSample sample_clocks(int64_t fixed) {
+    if (fixed >= 0 && dm_lockstep()) return (TimeSample){fixed * ns_per_second, fixed_mono_ns()};
     uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
     uint64_t after = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -248,6 +259,7 @@ HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock20IsAccuracySufficientEv", "ne
 // source ID, so CalculateSpanBetween (below) takes their steady time points; one made on a Switch (a save brought over) has another, and the span comes from the network times
 HLE_FORCE("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_", "snapshot from the time service; the host fills it on the spot (network clock = user clock)", Result, h_time_Snapshot, uint8_t *s) {
     memset(s, 0, 0xd0);
+    if (dm_lockstep()) guest_clock_read_wait();   // lockstep: its steady time point is a steady-clock read (guest_steady_ns)
     int64_t fixed = fixed_time();
     TimeSample sample = read_clock_context(s, fixed);
     int64_t now = fixed >= 0 ? fixed : sample.wall_ns / ns_per_second;

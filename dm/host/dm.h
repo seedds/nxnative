@@ -10,6 +10,12 @@
 #include <unistd.h>
 #include <game_profile.h>   // runtime game profile (loaded from game_profile.tsv; tests may override with -I<fixture>)
 #include "arm32.h"
+// DM_LOCKSTEP=1: exact replays, one game thread at a time in a fixed order with fixed clocks and addresses (hle_thread.c "Lockstep", hle_os.c); inline so every unit and test has it
+static inline int dm_lockstep(void) {   // relaxed atomics: the first calls can come from several threads at once (the GPU encode thread and a game thread)
+    static int v = -1; int r = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (r < 0) { const char *e = getenv("DM_LOCKSTEP"); r = e && atoi(e); __atomic_store_n(&v, r, __ATOMIC_RELAXED); }
+    return r;
+}
 
 // Explicit host work does not occupy a guest core (Metal submission, or a blocked native codec lock). A contended host mutex must count as blocked: a signal's same-core handoff
 // can otherwise wait forever for a peer that needs the signaller's native lock. Uncontended locks retain guest ordering; the counter nests inside existing host work.

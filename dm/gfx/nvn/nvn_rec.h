@@ -160,10 +160,13 @@ static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main co
 static id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence, g_rx_queued;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence); RO_COMMIT buffers queued on the encode thread and not yet committed to g_q4
 static uint64_t g_rx_merged, g_rx_cbs; static int g_rx_last_nb;   // submissions / segments held and committed with a later one; commit calls of main command buffers; command buffers in the last one
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
+// Lockstep: every submission on its own, as with DM_NVN_SUB_MERGE=0: whether one is held, and which commit it goes to the GPU in, depends on how far the GPU has got at host time
+int dm_lockstep_running(void);   // hle_thread.c
 static int rx_merge_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_NVN_SUB_MERGE"); v = e && !strncmp(e, "ab", 2) ? sw_mode("DM_NVN_SUB_MERGE", 0) : !(e && !strcmp(e, "0"));
         if (!v) MLOG("DM_NVN_SUB_MERGE=0: every submission is committed on its own"); }
+    if (dm_lockstep() && dm_lockstep_running()) return 0;
     return sw_on(v);
 }
 static void rx_mark_locked(void) {   // after a commit on g_q4, under g_res_commit_mu

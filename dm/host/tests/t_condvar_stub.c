@@ -18,9 +18,18 @@ void *guest_sym(const char *name) { (void)name; return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 #endif
 #include <mach/mach_time.h>
+#ifdef DM_TEST_LOCKSTEP_CLOCK   // t_lockstep: the guest clock moves only when the run order moves it (hle_os.c dm_det_advance_to in the host)
+#include <stdatomic.h>
+_Atomic uint64_t t_guest_clock = 11000000000ull;
+void dm_det_advance_to(uint64_t g) { uint64_t c = atomic_load(&t_guest_clock); while (c < g && !atomic_compare_exchange_weak(&t_guest_clock, &c, g)) {} }
+#endif
 #ifndef DM_TEST_GUEST_CLOCK
 uint64_t now_ns(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return mach_absolute_time() * tb.numer / tb.denom; }
+#ifdef DM_TEST_LOCKSTEP_CLOCK
+uint64_t guest_ns(void) { return atomic_load(&t_guest_clock); }
+#else
 uint64_t guest_ns(void) { return now_ns(); }
+#endif
 int dm_detclock_enabled(void) { return 0; }
 __thread uint64_t dm_clock_reads;   // guest clock reads per thread (hle_os.c in the host; thr_yield reads it)
 __thread uint64_t dm_clock_ticks[4];

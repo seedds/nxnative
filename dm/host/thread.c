@@ -4,6 +4,7 @@
 // Here each thread gets a zero-initialized object allocated and written in, and its handle once the thread table has one (guest_thread_set_handle)
 #include "dm.h"
 #include <sys/mman.h>
+__attribute__((weak)) void *dm_lockstep_vm(size_t len, int guest_visible) { (void)len; (void)guest_visible; return NULL; }   // hle_thread.c (lockstep); tests without it place memory as usual
 #define TLS_SIZE 8192
 #define TLR_SIZE 0x200
 #define THREAD_OBJ_SIZE 0x400
@@ -56,7 +57,8 @@ __attribute__((noinline)) void guest_gate_stack(int own_stack) {
     uint8_t *top;
     if (own_stack) top = (uint8_t *)__builtin_frame_address(0);   // this function's frame record: everything above it is the caller's frame, everything below is free once the guest runs elsewhere
     else {
-        uint8_t *m = mmap(NULL, GATE_STACK_SIZE + 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *m = dm_lockstep_vm(GATE_STACK_SIZE + 16384, 0);   // lockstep: a fixed address (hle_thread.c)
+        if (!m) m = mmap(NULL, GATE_STACK_SIZE + 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (m == MAP_FAILED || mprotect(m, 16384, PROT_NONE)) die("cannot map a gate stack (errno %d)", errno);   // guard page at the bottom
         top = m + 16384 + GATE_STACK_SIZE;
     }

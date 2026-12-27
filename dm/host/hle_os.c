@@ -78,10 +78,24 @@ uint64_t now_ns(void) {
 // Before the first frame the wall clock is still used (the boot period has waits that poll by time, freezing would hang them); at the switch it continues from the guest clock value at that time, no jump. It does not advance while frozen.
 static _Atomic uint64_t g_gfrozen, g_glag, g_gdet, g_guest_frame; static _Atomic int g_gfz, g_gdet_on; static uint64_t g_gdet_step = 1;
 uint64_t dm_guest_frame(void) { return atomic_load(&g_guest_frame); }
+// DM_LOCKSTEP=1 (dm.h dm_lockstep, hle_thread.c "Lockstep") implies DM_DETCLOCK (one 60 Hz step when that is not set), a guest clock fixed from the main thread's first
+// instruction, a fixed user clock (DM_FIXED_TIME), fixed host addresses (hle_thread.c dm_lockstep_vm, the guest address space and modules, and no ASLR from the launcher)
 static int detclock_cfg(void) {
-    static int c = -1; if (c < 0) { const char *e = getenv("DM_DETCLOCK"); g_gdet_step = e ? strtoull(e, 0, 0) : 0; c = g_gdet_step > 0; }
+    static int c = -1; if (c < 0) { const char *e = getenv("DM_DETCLOCK"); g_gdet_step = e ? strtoull(e, 0, 0) : 0;
+        if (!g_gdet_step && dm_lockstep()) { if (e) LOG("[RED] DM_DETCLOCK=%s does not turn the fixed clock off in lockstep: one 60 Hz step per present", e); g_gdet_step = 16666667; }
+        c = g_gdet_step > 0; }
     return c;
 }
+// Lockstep: the guest clock starts at 10 s when the host starts, not at the Mac's uptime, and is fixed at 11 s from the main thread's first instruction (dm_lockstep_clock_start),
+// so its value, and any seed the game takes from it, is the same in every run; from there only presents and the run order's advances move it
+// (getenv here, not dm_lockstep(): on iOS constructors run before env.txt is applied, and the cached answer would stay 0 for this file)
+__attribute__((constructor)) static void lockstep_clock_origin(void) { const char *e = getenv("DM_LOCKSTEP"); if (e && atoi(e)) atomic_store(&g_glag, now_ns() - 10000000000ull); }
+void dm_lockstep_clock_start(void) {
+    if (!detclock_cfg() || atomic_load(&g_gdet_on)) return;
+    atomic_store(&g_gdet, 11000000000ull); atomic_store(&g_gdet_on, 1);
+    LOG("DM_LOCKSTEP: the guest clock is fixed from the start (11 s), step %llu ns per present", (unsigned long long)g_gdet_step);
+}
+void dm_det_advance_to(uint64_t g) { uint64_t c = atomic_load(&g_gdet); while (c < g && !atomic_compare_exchange_weak(&g_gdet, &c, g)) {} }   // lockstep: the clock to g, never back
 static uint64_t wall_guest_ns(void) { return atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : now_ns() - atomic_load(&g_glag); }
 uint64_t guest_ns(void) { return atomic_load(&g_gdet_on) ? atomic_load(&g_gdet) : wall_guest_ns(); }
 int guest_clock_pinned(void) { return atomic_load(&g_gdet_on) || atomic_load(&g_gfz); }
@@ -101,6 +115,8 @@ uint64_t guest_ticks(void) {
     return t;
 }
 __attribute__((weak)) void dm_cheats_present(void) {}   // strong definition in hle_cheats.c; standalone tests linking hle_os.c without cheats stay no-ops
+__attribute__((weak)) void dm_lockstep_frame(void) {}       // strong definitions in hle_thread.c (lockstep); tests linking hle_os.c alone stay no-ops
+__attribute__((weak)) void dm_thread_clock_read(void) {}
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
 void dm_guest_frame_tick(void) {
     crash_watch_frame();
@@ -111,7 +127,9 @@ void dm_guest_frame_tick(void) {
         atomic_store(&g_gdet, wall_guest_ns()); atomic_store(&g_gdet_on, 1);
         LOG("DM_DETCLOCK: from the first present on, the guest clock advances by presents, step %llu ns", (unsigned long long)g_gdet_step); return;
     }
-    if (!atomic_load(&g_gfz)) atomic_fetch_add(&g_gdet, g_gdet_step);
+    if (atomic_load(&g_gfz)) return;
+    atomic_fetch_add(&g_gdet, g_gdet_step);
+    if (dm_lockstep()) dm_lockstep_frame();   // lockstep: the deadlines the step passed expire
 }
 static void guest_clock_freeze_apply(int on) {
     if (on && !atomic_load(&g_gfz)) { atomic_store(&g_gfrozen, now_ns() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1); }
@@ -144,6 +162,7 @@ __thread uint64_t dm_clock_reads;
 __thread uint64_t dm_clock_ticks[4];
 void guest_clock_read_wait(void) {
     dm_clock_reads++;
+    if (dm_lockstep()) dm_thread_clock_read();   // lockstep: a read takes part in the run order (hle_thread.c)
     if (!atomic_load(&g_gfz_wait)) return;
     guest_wait_for(atomic_load(&dm_host_work) ? GFZ_APPLET : GFZ_WAIT_MASK);
 }
@@ -174,6 +193,7 @@ uint64_t dm_entropy64(void) {
     uint64_t n = atomic_fetch_add(&g_detrng_n, 1) + 1; if (n == 1 || n % 1000 == 0) LOG("DM_DETCLOCK: deterministic entropy call %llu", (unsigned long long)n);
     return z;
 }
+uint64_t dm_entropy_count(void) { return atomic_load(&g_detrng_n); }   // the lockstep fingerprint (hle_thread.c dm_lockstep_frame)
 HLE("getentropy", int, g_getentropy, void *p, size_t n) {
     if (!detclock_cfg()) { arc4random_buf(p, n); return 0; }
     for (size_t i = 0; i < n; i += 8) { uint64_t v = dm_entropy64(); memcpy((uint8_t *)p + i, &v, n - i < 8 ? n - i : 8); }

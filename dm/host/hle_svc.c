@@ -550,7 +550,11 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
         die("guest address-space reservation is too large");
     *stack_out = base_stack;
     *alias_out = base_alias;
-    return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    // Lockstep: at the same address in every run (a hint, honoured when free), so tables the game keys by pointers order the same way
+    void *hint = dm_lockstep() ? (void *)0x8000000000ull : NULL;
+    void *r = mmap(hint, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (hint && r != hint) LOG("[RED] DM_LOCKSTEP: the guest address space is at %p, not at its fixed address %p (taken)", r, hint);
+    return r;
 }
 
 #if !TARGET_OS_IPHONE

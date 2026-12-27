@@ -163,10 +163,10 @@ check_t_rt_sub_depth: t_rt_sub_depth
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RT_SUB_DEPTH=0 ./t_rt_sub_depth
 # The run list: every t_*.c and t_*.m but those in NOT_RUN. `make run` builds them all (in parallel with -j), then runs them one after another, each through its check_
 # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
-# runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_present_queue_front, t_gpu_lost_front, t_link_ticks_screen),
+# runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_lockstep_coalesce_ls, t_present_rescue_focus, t_present_queue_front, t_gpu_lost_front, t_link_ticks_screen),
 # fixtures test_image_atomic_bounds.py and test_global_memory.py build themselves (t_atomic_return, t_global_memory), t_geometry_primitive_id (the GPU half of test_dmsh_geometry.py, which gives it the directory of
 # its translated fixtures), t_compute_loops (test_dmsh_compute_loops.py supplies its rewritten fixtures), t_gpuprof, which CI's CPU subset runs (.github/workflows/tests.yml), t_gpu_fault_kinds, whose cases fault the GPU on purpose, and t_metalwa (the GPU half of test_dmsh_metalwa.py)
-NOT_RUN = t_host_stubs t_present_rescue_focus t_present_queue_front t_gpu_lost_front t_link_ticks_screen t_atomic_return t_global_memory t_geometry_primitive_id t_compute_loops t_gpuprof t_gpu_fault_kinds t_metalwa
+NOT_RUN = t_host_stubs t_lockstep_coalesce_ls t_present_rescue_focus t_present_queue_front t_gpu_lost_front t_link_ticks_screen t_atomic_return t_global_memory t_geometry_primitive_id t_compute_loops t_gpuprof t_gpu_fault_kinds t_metalwa
 RUN_TESTS = $(filter-out $(NOT_RUN),$(basename $(sort $(wildcard t_*.c t_*.m))))
 check_t_%: t_% $(GAME_PROFILE)
 	$(RUN_ENV) ./$<
@@ -1463,6 +1463,23 @@ check_t_sb_snap: t_sb_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_sb_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
+
+# Lockstep and the queue worker's NQ_COMMANDS coalescing: coalesced with lockstep off, each its own Metal submission under DM_LOCKSTEP=1
+t_lockstep_coalesce: $(OBJ_DIR)/t/t_lockstep_coalesce.m.o $(OBJ_DIR)/t/t_lockstep_coalesce_ls.c.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_lockstep_coalesce
+check_t_lockstep_coalesce: t_lockstep_coalesce
+	MTL_DEBUG_LAYER=1 ./t_lockstep_coalesce
+	MTL_DEBUG_LAYER=1 DM_LOCKSTEP=1 ./t_lockstep_coalesce
+
+# Lockstep and the encode thread's submission merging: merged with lockstep off, each its own commit under DM_LOCKSTEP=1 (DM_NVN_SUB_MERGE=0: main's switch, as the reference)
+t_lockstep_merge: $(OBJ_DIR)/t/t_lockstep_merge.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_lockstep_merge
+check_t_lockstep_merge: t_lockstep_merge
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_lockstep_merge
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_SUB_MERGE=0 ./t_lockstep_merge
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_LOCKSTEP=1 ./t_lockstep_merge
 
 # InvalidateMappedRange synchronization with pending GPU writes (issues #4049, #4146)
 t_invalidate_sync: $(OBJ_DIR)/t/t_invalidate_sync.m.o $(MTL_T_NOHLE_OBJ)

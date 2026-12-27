@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #define DM_LOG_IMPL   // dm_log is defined here, not by dm.h's weak definition
 #include "dm.h"
+__attribute__((weak)) void *dm_lockstep_vm(size_t len, int guest_visible) { (void)len; (void)guest_visible; return NULL; }   // hle_thread.c (lockstep); tests without it place memory as usual
 
 int dm_guest_as_contains(uintptr_t a);   // hle_svc.c
 
@@ -34,7 +35,8 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
     pthread_once(&g_bs_once, bs_init);
     uint8_t *top = pthread_getspecific(g_bs_key);
     if (!top) {
-        uint8_t *m = mmap(NULL, BS_SIZE + BS_GUARD, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *m = dm_lockstep_vm(BS_SIZE + BS_GUARD, 0);   // lockstep: a fixed address (hle_thread.c)
+        if (!m) m = mmap(NULL, BS_SIZE + BS_GUARD, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (m == MAP_FAILED) { fputs("[dm] [RED] big stack mapping failed, staying on the guest stack this time\n", stderr); return 0; }   // not LOG: its dm_log comes back here for a stack
         mprotect(m, BS_GUARD, PROT_NONE);   // guard page: running off the host stack itself crashes here instead of quietly corrupting another mapping
         top = m + BS_GUARD + BS_SIZE;

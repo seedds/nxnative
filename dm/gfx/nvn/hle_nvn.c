@@ -322,7 +322,8 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
         uint64_t pg = (uint64_t)getpagesize();
         if (((uintptr_t)o->mem) & (pg - 1)) {
             size_t alen = (size_t)((o->size + pg - 1) & ~(pg - 1));
-            void *al = mmap(NULL, alen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            void *dm_lockstep_vm(size_t len, int guest_visible); void *al = dm_lockstep_vm(alen, 1);   // lockstep: its address reaches the guest
+            if (!al) al = mmap(NULL, alen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
             if (al != MAP_FAILED) { memcpy(al, o->mem, o->size); reback_add(al, o->mem, alen); o->mem = al; }
         }
     }
@@ -1622,12 +1623,20 @@ static NVNsyncWaitResult sync_expired(const sync_t *o, uint64_t timeout, uint64_
             o->fenced == 0 ? "never fenced since its Initialize" : o->fenced == 3 ? "its queue receipt not published" : o->fenced == 4 ? "its acquire wait not satisfied" : "its fence not reached", (unsigned long long)o->fence);
     return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 }
+// Lockstep's state (hle_thread.c, hle_os.c); a GPU test that links this file without the thread module runs without it
+__attribute__((weak)) int dm_lockstep_running(void) { return 0; }
+__attribute__((weak)) void *dm_lockstep_vm(size_t len, int guest_visible) { (void)len; (void)guest_visible; return NULL; }
+__attribute__((weak)) int dm_lockstep_gpu_settle(void) { return 0; }
 NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     const sync_t *o = (const sync_t *)s;
     // Recorded into a command buffer with nvnCommandBufferFenceSync, but that command list has not been submitted to a queue yet: waiting cannot complete until the app submits it.
     // Real NVN returns FAILED so callers either leave the guarded buffer in use (CryEngine CDeviceBufferManager / SBufferPool on Kingdom Come: Deliverance, main+0x1d30450) or flush the
     // command buffer and retry (main+0x1d3b2ac). Returning ALREADY_SIGNALED here let the next frame overwrite dynamic vertex/index/uniform buffers while the previous frame still ran on the GPU
     if (o->fenced == NVN_SYNC_RECORDED) return NVN_SYNC_WAIT_RESULT_FAILED;
+    // Lockstep: a poll (or a short wait) on a GPU fence waits up to 50 ms for the GPU, so the answer comes at a fixed point of the run order and not after however many turns
+    // the GPU's speed allows; past 50 ms the GPU waits on a game thread and the poll answers as without lockstep
+    int ls = dm_lockstep() && dm_lockstep_running();
+    if (ls && timeout < 50000000ull && o->fenced && o->fenced != 4 && o->fenced != NVN_SYNC_GL) timeout = 50000000ull;
     // Never fenced since its Initialize: no GPU work stands behind it, so it is signalled. PRAGMATA initializes its two frame syncs again at a screen change (the Initial Settings
     // menu's Next) and then waits 15 s on the one it has not fenced yet, aborting on TIMEOUT_EXPIRED or FAILED (main+0x4a8cf0) once two frames are in flight: a shipped path,
     // so on the console that wait does not expire. Answered as a timeout (the host's rule from its first version, with no game behind it), the game aborted at once
@@ -1648,10 +1657,13 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
         if (!ok) return sync_expired(o, timeout, now_ns() - t0);
         return waited ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     }
-    if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,timeout); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
+    // Lockstep: the first wait already took the whole (raised) timeout, so a failed one answers at once instead of waiting a second time
+    if(o->fenced==3) { uint64_t t0=now_ns(); if(nvn_sync_wait(o, ls ? timeout : 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; if(ls) return sync_expired(o,timeout,now_ns()-t0); t0=now_ns(); int ok=nvn_sync_wait(o,timeout); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
-    if (w(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    uint64_t t0 = now_ns(); int ok = w(o->fence, timeout); atomic_fetch_add(&g_sync_ns, now_ns() - t0);   // the frame's blocked SyncWait time (@sync_ms)
+    uint64_t t0 = now_ns();
+    if (w(o->fence, ls ? timeout : 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    if (ls) return sync_expired(o, timeout, now_ns() - t0);
+    t0 = now_ns(); int ok = w(o->fence, timeout); atomic_fetch_add(&g_sync_ns, now_ns() - t0);   // the frame's blocked SyncWait time (@sync_ms)
     return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : sync_expired(o, timeout, now_ns() - t0);
 }
 NVN(nvnEventBuilderSetDefaults, void, NVNeventBuilder *b) { memset(b, 0, sizeof(ev_builder_t)); }
@@ -1665,7 +1677,23 @@ NVN(nvnEventInitialize, NVNboolean, NVNevent *e, const NVNeventBuilder *b) {
 NVN_NOPROTO(nvnEventGetMemoryPool, NVNmemoryPool *, const NVNevent *e) { return (NVNmemoryPool *)((const ev_t *)e)->pool; }
 NVN_NOPROTO(nvnEventGetMemoryOffset, int64_t, const NVNevent *e) { return ((const ev_t *)e)->off; }
 NVN(nvnEventFinalize, void, NVNevent *e) { ((ev_t *)e)->magic = 0; }
-NVN(nvnEventGetValue, uint32_t, const NVNevent *e) { return atomic_load_explicit((_Atomic uint32_t *)((const ev_t *)e)->val,memory_order_acquire); }
+NVN(nvnEventGetValue, uint32_t, const NVNevent *e) {
+    void dm_nvn_drain_all(void);
+    if (dm_lockstep() && dm_lockstep_running()) dm_nvn_drain_all();   // lockstep: the value as of all GPU work so far, not as far as the GPU happened to get
+    return atomic_load_explicit((_Atomic uint32_t *)((const ev_t *)e)->val,memory_order_acquire); }
+// Lockstep: the game's queues, so the run order can wait out all GPU work before it moves the clock (dm_nvn_drain_all), at most 100 ms a queue: one that waits on a sync a
+// sleeping game thread signals stays, and the clock moves after all
+#define DRAIN_QMAX 16
+static queue_t *g_drain_q[DRAIN_QMAX]; static pthread_mutex_t g_drain_mu = PTHREAD_MUTEX_INITIALIZER;
+void dm_nvn_drain_all(void) {
+    queue_t *qs[DRAIN_QMAX]; int n = 0;
+    pthread_mutex_lock(&g_drain_mu); for (int i = 0; i < DRAIN_QMAX; i++) if (g_drain_q[i] && g_drain_q[i]->magic == MAGIC('Q', 'U', 'E', 'U')) qs[n++] = g_drain_q[i]; pthread_mutex_unlock(&g_drain_mu);
+    for (int i = 0; i < n; i++) {
+        sync_t sy = {0}; nvn_queue_fence(qs[i], &sy);
+        if (!nvn_sync_wait(&sy, 100000000ull)) { static uint64_t slow; if (++slow <= 5 || slow % 100 == 0) LOG("DM_LOCKSTEP: a queue still ran after 100 ms while every game thread waited (%llu so far)", (unsigned long long)slow); }
+        nvn_sync_release(&sy);
+    }
+}
 static void ev_signal(const ev_t *e, int mode, uint32_t v) { nvn_event_publish(e->val,mode,v); }
 NVN(nvnEventSignal, void, NVNevent *e, NVNeventSignalMode m, uint32_t v) { ev_signal((const ev_t *)e, m, v); }
 
@@ -1709,9 +1737,13 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
     // not rewrite that queue state (Xenoblade 2 creates its queue first).
     *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                             !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
-    OLOG("QueueInitialize %p", (void *)q); return 1;
+    OLOG("QueueInitialize %p", (void *)q);
+    if (dm_lockstep()) { int i; pthread_mutex_lock(&g_drain_mu); for (i = 0; i < DRAIN_QMAX; i++) if (!g_drain_q[i] || g_drain_q[i] == (queue_t *)q) { g_drain_q[i] = (queue_t *)q; break; } pthread_mutex_unlock(&g_drain_mu);
+        if (i == DRAIN_QMAX) LOG("[RED] DM_LOCKSTEP: more than %d NVN queues; queue %p is not waited out before the clock moves", DRAIN_QMAX, (void *)q); }
+    return 1;
 }
 NVN(nvnQueueFinalize, void, NVNqueue *q) {
+    if (dm_lockstep()) { pthread_mutex_lock(&g_drain_mu); for (int i = 0; i < DRAIN_QMAX; i++) if (g_drain_q[i] == (queue_t *)q) g_drain_q[i] = NULL; pthread_mutex_unlock(&g_drain_mu); }
     nvn_queue_forget((queue_t *)q);
     pthread_mutex_lock(&g_sub_mu); mtl_queue_forget(((queue_t *)q)->serial); ((queue_t *)q)->magic = 0; pthread_mutex_unlock(&g_sub_mu);
 }
@@ -4633,8 +4665,8 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     uint64_t len = o->size < (64ull << 30) ? o->size : 64ull << 30;
 #endif
     len = (len + (uint64_t)getpagesize() - 1) & ~((uint64_t)getpagesize() - 1);
-    void *a = MAP_FAILED;
-    if (len >= VRUN_SEG) {   // Align reservation to VRUN_SEG so 4 MiB-aligned MapVirtual requests land on one segment and every boundary aligns to 2 MiB gmem_map hints
+    void *a = dm_lockstep_vm(len, 1); if (a) mprotect(a, len, PROT_NONE); else a = MAP_FAILED;   // lockstep: its range is the guest's buffer address, fixed in every run (1 GB aligned, so VRUN_SEG aligned too)
+    if (a == MAP_FAILED && len >= VRUN_SEG) {   // Align reservation to VRUN_SEG so 4 MiB-aligned MapVirtual requests land on one segment and every boundary aligns to 2 MiB gmem_map hints
         void *raw = mmap(NULL, len + VRUN_SEG, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (raw != MAP_FAILED) {
             uintptr_t r = (uintptr_t)raw, al = (r + VRUN_SEG - 1) & ~((uintptr_t)VRUN_SEG - 1);
@@ -5174,11 +5206,15 @@ static void wb_locked(uint64_t a, uint64_t n) {   // caller holds g_vp_mu
 }
 void nvn_shadow_writeback(uint64_t a, uint64_t n) {
     if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed) || !n) return;
+    int pub = dm_lockstep() && dm_lockstep_running();
     // Fence completion publishes these writes to the CPU. Mapping and
     // teardown release g_vp_mu before waiting for that completion.
     os_unfair_lock_lock(&g_vp_mu);
     wb_locked(a, n);
     os_unfair_lock_unlock(&g_vp_mu);
+    if (pub) {   // lockstep: what the host publishes into guest memory goes into the fingerprint (address, then the bytes as written; nvn_mtl.m dm_pub_fnv)
+        void dm_pub_mix(uint64_t addr, const uint8_t *p, uint64_t n); dm_pub_mix(a, (const uint8_t *)(uintptr_t)a, n);
+    }
 }
 // Sync CPU writes to physical pages behind shadowed sparse mappings at the start of each submission's replay (mtl_sub_begin)
 static uint64_t g_sh_seen_sw, g_sh_seen_adds, g_sh_seen_dirty;

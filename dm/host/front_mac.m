@@ -2760,6 +2760,7 @@ void front_run(void (*guest)(void)) {
         // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty)
         static guest_arg ga; ga.fn = guest;
         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);
+        { void *dm_lockstep_vm(size_t len, int guest_visible); void *st = dm_lockstep_vm(64u << 20, 0); if (st) { mprotect(st, 16384, PROT_NONE); pthread_attr_setstack(&a, st, 64u << 20); } }   // lockstep: a fixed address
         pthread_t th; if (pthread_create(&th, &a, guest_tramp, &ga)) die("pthread_create guest");
         [NSApp run];
     }

@@ -9,9 +9,18 @@ typedef void (*tt_fn)(void *tt);
 static void *need(const char *n) { void *p = guest_sym(n); if (!p) die("host guest thread: missing symbol %s", n); return p; }
 // an entry shim: first register the thread as host-created (hle_thread.c dm_yield_to_core_peers does not wait for them), then run fn
 typedef struct { void (*fn)(void *); void *arg; int prio; } spawn_arg;
-typedef struct { _Alignas(16) uint8_t tt[0x200]; void *stack_alloc; pthread_t host_pt; int is_host_pt; } host_thread;
+typedef struct { _Alignas(16) uint8_t tt[0x200]; void *stack_alloc; pthread_t host_pt; int is_host_pt; void *ls; } host_thread;   // ls: lockstep's thread object (dm_thread_spawn_host)
 void dm_thread_mark_host(void);
 void dm_thread_register_host(int prio);
+void *dm_thread_spawn_host(void *(*fn)(void *), void *arg, int prio, pthread_t *pt);
+void dm_thread_host_done(void);
+void dm_thread_host_join(void *ls);
+// Lockstep (hle_thread.c); a test that includes this file without it runs without lockstep
+#ifndef DM_THREAD_IMPL
+__attribute__((weak)) void *dm_thread_spawn_host(void *(*fn)(void *), void *arg, int prio, pthread_t *pt) { (void)fn; (void)arg; (void)prio; (void)pt; return NULL; }
+__attribute__((weak)) void dm_thread_host_done(void) {}
+__attribute__((weak)) void dm_thread_host_join(void *ls) { (void)ls; }
+#endif
 static void spawn_tramp(void *p) { spawn_arg a = *(spawn_arg *)p; free(p); dm_thread_mark_host(); a.fn(a.arg); }
 static void *host_pt_tramp(void *p) {
     spawn_arg a = *(spawn_arg *)p; free(p);
@@ -21,6 +30,7 @@ static void *host_pt_tramp(void *p) {
         arm32_thread_init(stk + (64 << 10));
     }
     a.fn(a.arg);
+    dm_thread_host_done();   // lockstep: hands the turn on
     return NULL;
 }
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) {
@@ -29,7 +39,8 @@ void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stac
     if (!t) die("host guest thread: allocation failed");
     if (g_is_arm32) {
         t->is_host_pt = 1;
-        if (pthread_create(&t->host_pt, NULL, host_pt_tramp, sa) != 0) die("host guest thread: pthread_create failed");
+        // lockstep: queued for its turn here, on the spawning thread's, with a host stack at a fixed address (dm_thread_spawn_host)
+        if (!(t->ls = dm_thread_spawn_host(host_pt_tramp, sa, prio, &t->host_pt)) && pthread_create(&t->host_pt, NULL, host_pt_tramp, sa) != 0) die("host guest thread: pthread_create failed");
         return t;
     }
     fn = spawn_tramp; arg = sa;
@@ -47,7 +58,9 @@ void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stac
 }
 void dm_guest_thread_join(void *tt) {
     host_thread *t = tt;
-    if (t->is_host_pt) { pthread_join(t->host_pt, NULL); free(t); return; }
+    if (t->is_host_pt) {
+        if (t->ls) dm_thread_host_join(t->ls);   // lockstep: waits for the thread's end on the guest clock, handing the turn on
+        pthread_join(t->host_pt, NULL); free(t); return; }
     ((tt_fn)need("_ZN2nn2os10WaitThreadEPNS0_10ThreadTypeE"))(tt);
     ((tt_fn)need("_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE"))(tt);
     ((void (*)(void *))need("free"))(t->stack_alloc);

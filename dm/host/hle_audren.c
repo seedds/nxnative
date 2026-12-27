@@ -197,6 +197,11 @@ static void render_rt_end(void) {
     if (kr != KERN_SUCCESS) LOG("[RED] audren: cannot restore render thread default policy (%d)", (int)kr);
 }
 
+// Lockstep (hle_thread.c); a test that links this file without it runs without lockstep
+__attribute__((weak)) int dm_lockstep_running(void) { return 0; }
+__attribute__((weak)) uint64_t dm_lockstep_guest_base(void) { return 0; }
+__attribute__((weak)) void dm_lockstep_host_begin(int slot, uint64_t gdl) { (void)slot; (void)gdl; }
+__attribute__((weak)) void dm_lockstep_host_end(int slot) { (void)slot; }
 static void render_main(void *arg) {
     ar_t *a = arg; t_ar = a;
     void (*exec)(void *, void *) = gsym("_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE");
@@ -208,9 +213,30 @@ static void render_main(void *arg) {
     uint64_t next_exec = 0;
     int prefill = NBUF;
     int rt = render_rt();
+    int ls_slot = -2; uint64_t ls_next = 0;
     while (atomic_load(&a->open)) {
         ar_wait_if_paused(a);
         if (!atomic_load(&a->open)) break;
+        {   // lockstep: one render per 5 ms of guest time on its turn, not paced by the output; the samples are dropped (no sound in lockstep)
+            if (dm_lockstep() && dm_lockstep_running()) {
+                if (ls_slot == -2) { ls_slot = -1; ls_next = dm_lockstep_guest_base(); LOG("audren: render thread %d renders every 5 ms of guest time in lockstep", ar_index(a)); }
+                ls_next += 5000000; dm_lockstep_host_begin(ls_slot, ls_next);
+                if (!atomic_load(&a->open)) { dm_lockstep_host_end(ls_slot); break; }
+                dm_host_lock(&a->mu);
+                pthread_mutex_lock(&g_ar_pause_mu);   // the pause handshake of the paced path below: a pause never lands inside exec()
+                int paused = atomic_load_explicit(&g_ar_paused, memory_order_relaxed); if (!paused) g_ar_in_exec++;
+                pthread_mutex_unlock(&g_ar_pause_mu);
+                if (!paused) {
+                    a->frame_n = 0; exec(a->handle[0], a->handle[1]);
+                    pthread_mutex_lock(&g_ar_pause_mu);
+                    if (--g_ar_in_exec == 0 && atomic_load_explicit(&g_ar_paused, memory_order_relaxed)) pthread_cond_broadcast(&g_ar_pause_cv);
+                    pthread_mutex_unlock(&g_ar_pause_mu);
+                }
+                pthread_mutex_unlock(&a->mu);
+                dm_lockstep_host_end(ls_slot);
+                continue;
+            }
+        }
         while (!nfree) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
             aout_buf *b = dm_pcmout_released(out);
             if (b) { free_list[nfree++] = b; break; }

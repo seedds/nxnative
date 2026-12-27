@@ -1291,7 +1291,9 @@ static void mod_span_init(int n) {
         count++;
     }
     if (count) {
-        uint8_t *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        void *hint = dm_lockstep() ? (void *)0x7000000000ull : NULL;   // lockstep: the modules at the same address in every run
+        uint8_t *base = mmap(hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (hint && (void *)base != hint) LOG("[RED] DM_LOCKSTEP: the modules are at %p, not at their fixed address %p (taken)", (void *)base, hint);
         if (base != MAP_FAILED) {
             g_mod_span = base; g_mod_span_page = pg;
             for (int i = 0; i < n; i++) if (lens[i]) { g_mod[i].span_slot = base + offs[i]; g_mod[i].span_len = lens[i]; }

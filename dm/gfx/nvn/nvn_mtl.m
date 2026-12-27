@@ -6513,7 +6513,7 @@ static void sub_haz_tex_(const tex_t *t, unsigned flags) {
 }
 // A submission's CPU-side writes at its end (events, samples-passed and counter reports): run once, by its feedback handler or, when a game's SyncWait wakes on the
 // GPU's own signal of the fence first, by that waiter (DM_NVN_FAST_WAKE, on by default): the feedback handler comes 0.26 ms after the GPU end on an M2 Max
-typedef struct { _Atomic uint64_t fence; _Atomic int claimed; size_t n; post_op *ops; const void *gml; seg_clk *sc; uint32_t seg_last; uint64_t t_commit, t_ready; } post_rec;   // gml: retained write logs; t_commit: guest ns when committed; t_ready: when ready to run (0 = not known)
+typedef struct { _Atomic uint64_t fence; _Atomic int claimed; size_t n; post_op *ops; const void *gml; seg_clk *sc; uint32_t seg_last; uint64_t t_commit, t_ready, t_det; } post_rec;   // gml: retained write logs; t_commit: guest ns when committed; t_ready: when ready to run (0 = not known)
 // One record per submission in flight: mtl_sub_begin lets at most ALLOC_MAX allocators of ALLOC_SHARE submissions each stand uncompleted, so the submission that reuses a slot
 // comes after the one that last held it has completed and run its writes (post_complete runs every record up to a fence before it raises g_done). 128 records, sized for one
 // allocator per submission, wrapped once allocators were shared (PR #2090): Super Mario Party's 70-80 submissions a frame overran them two frames behind the feedback (PR #2469)
@@ -6546,10 +6546,21 @@ static uint64_t sub_place(const post_rec *r, uint64_t c0, uint64_t c1) {
     g_line_fence = fence;
     return off;
 }
+// Lockstep: an FNV-1a hash over what the host publishes into guest memory (counter reports here, shadow writebacks in hle_nvn.c), on the fingerprint line (hle_thread.c).
+// Both publishers mix under one lock, so two at once cannot lose an update and fake a divergence
+_Atomic uint64_t dm_pub_fnv = 0xcbf29ce484222325ull;
+static os_unfair_lock g_pub_mu = OS_UNFAIR_LOCK_INIT;
+void dm_pub_mix(uint64_t addr, const uint8_t *p, uint64_t n) {
+    os_unfair_lock_lock(&g_pub_mu); uint64_t h = atomic_load_explicit(&dm_pub_fnv, memory_order_relaxed);
+    for (int i = 0; i < 8; i++) h = (h ^ ((addr >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+    for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    atomic_store_explicit(&dm_pub_fnv, h, memory_order_relaxed); os_unfair_lock_unlock(&g_pub_mu);
+}
 // Publish a 16-byte NVNcounterData {counter, timestamp} with counter stored before a release store of timestamp:
 // lockless pollers (such as Unreal Engine 4.27's RHIGetRenderQueryResult) spin on timestamp != 0 without nvnSyncWait
 // and immediately read counter, so ARM64 must not expose the new timestamp before the counter value lands.
 static inline void post_counter_publish(uint64_t addr, uint64_t counter, uint64_t ts) {
+    if (dm_lockstep() && dm_lockstep_running()) { uint64_t v[2] = {counter, ts}; dm_pub_mix(addr, (const uint8_t *)v, sizeof v); }
     if (!(addr & 7)) {
         _Atomic uint64_t *dst = (_Atomic uint64_t *)(uintptr_t)addr;
         atomic_store_explicit(&dst[0], counter, memory_order_relaxed);
@@ -6566,6 +6577,9 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
     // MTLBuffer.contents may autorelease its receiver; keep that lifetime inside the completed copy.
     @autoreleasepool {
     size_t n = r->n; post_op *ops = r->ops; seg_clk *sc = r->sc; uint32_t seg_last = r->seg_last;
+    // Lockstep: a counter report carries the guest clock of its submission on the game thread, not the GPU's own timing, which reached the game as real Metal durations (Tears
+    // of the Kingdom chose its present interval from them, main+0x2c1e2a8), nor a clock read on the replay thread
+    int det_ts = dm_lockstep() && dm_lockstep_running() && r->t_commit; uint64_t det_t = r->t_det ? r->t_det : r->t_commit;
     uint64_t off = sub_place(r, c0, c1);
     // GPU stores have already landed in the shadow. Publish the observed
     // writes before synthesizing CPU reports and releasing the fence.
@@ -6589,9 +6603,9 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
                 for (int k = 0; k < l->n; k++) { g_vis_acc += ((const uint64_t *)((__bridge id<MTLBuffer>)l->s[k].buf).contents)[l->s[k].slot]; CFRelease(l->s[k].buf); }
                 free(l);
             }
-            if (ops[i].mode == VIS_REPORT) post_counter_publish(ops[i].addr, g_vis_acc, gpu_ticks());
+            if (ops[i].mode == VIS_REPORT) post_counter_publish(ops[i].addr, g_vis_acc, det_ts ? nvn_timestamp_from_ns(det_t) : gpu_ticks());
         }
-        else { uint64_t t = rep_ticks(&ops[i], sc, seg_last, c0, c1, off); post_counter_publish(ops[i].addr, (uint64_t)ops[i].v, t); }   // counter field is 0 for timestamp reports, (uint64_t)v for ReportValue (see rc_value)
+        else { uint64_t t = det_ts ? nvn_timestamp_from_ns(det_t) : rep_ticks(&ops[i], sc, seg_last, c0, c1, off); post_counter_publish(ops[i].addr, (uint64_t)ops[i].v, t); }   // counter field is 0 for timestamp reports, (uint64_t)v for ReportValue (see rc_value)
     }
     // Forwarded counter values expire once their CPU-visible reports have landed.
     // This precedes event publication so a released CPU writer is never hidden by stale knowledge.
@@ -6640,7 +6654,8 @@ static void post_complete_(uint64_t fence, uint64_t c0, uint64_t c1, int from_fb
 }
 static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) { post_complete_(fence, c0, c1, 1); }
 static uint64_t g_sub_ready;   // mtl_sub_ready, for the submission being encoded
-void mtl_sub_ready(uint64_t t) { g_sub_ready = t; }
+static uint64_t g_sub_det;     // the guest ns of the submission being encoded, kept for all its commits (lockstep counter timestamps)
+void mtl_sub_ready(uint64_t t) { g_sub_ready = t; g_sub_det = t; }
 static void rt_preserve_bound(void);
 static void queue_program_preserve(void);
 static void vc_commit(void);
@@ -6716,7 +6731,7 @@ uint64_t mtl_sub_commit(void) {
     seg_clk *sc = g_sclk; uint32_t seg_last = g_seg; g_sclk = NULL;
     pthread_mutex_lock(&g_post_mu);
     if (!atomic_load(&pr->claimed) && pr->fence) MDIE("post ring: the writes of fence %llu never ran, %d submissions on (more in flight than the allocator pool allows)", (unsigned long long)pr->fence, POST_RING);
-    pr->n = n; pr->ops = ops; pr->gml = CFBridgingRetain(g_gml_writebacks); pr->sc = sc; pr->seg_last = seg_last; pr->t_commit = guest_ns(); pr->t_ready = g_sub_ready; g_sub_ready = 0; atomic_store(&pr->claimed, 0); atomic_store(&pr->fence, fence);
+    pr->n = n; pr->ops = ops; pr->gml = CFBridgingRetain(g_gml_writebacks); pr->sc = sc; pr->seg_last = seg_last; pr->t_commit = guest_ns(); pr->t_det = g_sub_det; pr->t_ready = g_sub_ready; g_sub_ready = 0; atomic_store(&pr->claimed, 0); atomic_store(&pr->fence, fence);
     pthread_mutex_unlock(&g_post_mu);
     int lost_test = gpu_lost_test();
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
@@ -6792,6 +6807,7 @@ int mtl_gpu_write_pending_range(uint64_t lo, uint64_t len) {
         return mtl_completed_fence() < mtl_active_fence();
     return mtl_gpu_write_fence_since(lo, len, atomic_load_explicit(&g_done, memory_order_acquire)) != 0;
 }
+int mtl_sub_is_open(void) { return atomic_load(&g_sub_open) != 0; }   // lockstep's GPU rest (nvn_queue.inc dm_nvn_gpu_settle)
 int mtl_last_commit_error(void) { return atomic_load(&g_last_commit_error); }
 
 static int fast_wake(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_FAST_WAKE"); v = !(e && !strcmp(e, "0")); MLOG("game SyncWaits wake on the GPU's signal of the fence%s (DM_NVN_FAST_WAKE)", v ? "" : ": off, on the feedback handler"); } return v; }

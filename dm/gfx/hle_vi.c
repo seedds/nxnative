@@ -123,6 +123,17 @@ HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the lay
     uint64_t q, d; mtl_present_progress(&q, &d); (void)q;
     uint64_t gnow = guest_ns(), hnow = now_ns(), latest = dm_nvn_frame_count();
     int k = 0;
+    if (dm_lockstep()) {   // lockstep: the history follows the guest clock alone, every frame but the newest shown at the next frame's queue time (its vsync), whatever the Mac showed
+        pthread_mutex_lock(&g_vfh_mu);
+        for (uint64_t f = latest; f > 0 && latest - f < VFH && k < n; f--) {
+            vfh_ent *e = &g_vfh[f % VFH]; if (e->frame != f || !e->queued) continue;
+            vfh_ent *nx = &g_vfh[(f + 1) % VFH]; uint64_t shown = f < latest && nx->frame == f + 1 && nx->queued ? nx->queued_ns : 0;
+            uint64_t *o = (uint64_t *)out + 5 * k++;
+            o[0] = shown ? 2 : 1; o[1] = f; o[2] = vfh_ticks(e->queued_ns); o[3] = o[4] = shown ? vfh_ticks(shown) : 0;
+        }
+        pthread_mutex_unlock(&g_vfh_mu);
+        return k;
+    }
     pthread_mutex_lock(&g_vfh_mu);
     for (uint64_t f = latest; f > 0 && latest - f < VFH && k < n; f--) {
         vfh_ent *e = &g_vfh[f % VFH]; if (e->frame != f || !e->queued) continue;

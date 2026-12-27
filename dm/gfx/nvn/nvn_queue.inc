@@ -72,6 +72,12 @@ typedef struct nq_queue {
 } nq_queue;
 static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
+// Every wake of the replay thread counts a generation; the replay thread notes the generation its last full scan began at and the completed fence when it goes idle. For lockstep
+// (dm_nvn_gpu_settle) the GPU is at rest when that scan saw the current generation, nothing is open and everything committed has completed: every queue is then empty or waits on
+// something only the game can do (a CPU-signalled sync, an event word), a state that follows from the game's own actions alone
+static _Atomic uint64_t nq_gen, nq_scan_gen, nq_idle_done; static _Atomic int nq_idle, nq_idle_mapped;   // nq_idle_mapped: the idle scan left a queue waiting on a mapped event word
+int dm_lockstep_running(void);   // hle_thread.c
+static inline int nq_kick(void) { if (dm_lockstep()) atomic_fetch_add(&nq_gen, 1); return pthread_cond_broadcast(&nq_cv); }   // without lockstep: the broadcast alone
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
 static _Atomic unsigned nq_pending_events;   // published NQ_EVENT or NVN_SYNC_GL waits not yet completed: while > 0, CPU/GL may still write uniforms for later submits before signaling
@@ -180,7 +186,7 @@ static nq_queue *nq_get(queue_t *q) {
     if(!p) { p=calloc(1,sizeof *p); if(!p) die("queue state allocation failed"); p->serial=q->serial; p->origin=q->origin_ll; p->next=nq_queues; nq_queues=p; }
     return p;
 }
-static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; pthread_cond_broadcast(&nq_cv); }
+static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; nq_kick(); }
 static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
 static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
@@ -205,7 +211,7 @@ void nvn_queue_gpu_progress(void) {
     pthread_mutex_lock(&nq_mu); nq_event_write **p=&nq_event_writes;
     while(*p) { nq_event_write *w=*p; if(nq_event_landed(w)) { *p=w->next; free(w); } else p=&w->next; }
     nq_parked_cpu = 0;
-    pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+    nq_kick(); pthread_mutex_unlock(&nq_mu);
 }
 // During post_run(gpu_fence), post_complete has already run every earlier fence on the queue
 // and has not raised g_done yet, so treat <= gpu_fence as landed.
@@ -226,7 +232,7 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
         if(n->kind==NQ_EVENT && n->waiting && n->event==word && (gpu_fence ? nq_gpu_landed(gpu_fence,n->event_predecessor) : nq_event_landed(nq_event_write_of(word))) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)word,memory_order_acquire),n->mode,n->value)) { n->event=NULL; n->wait_fence=gpu_fence; }
     }
     nq_parked_cpu = 0;
-    pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+    nq_kick(); pthread_mutex_unlock(&nq_mu);
 }
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
 void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
@@ -301,6 +307,7 @@ static void *nq_worker(void *unused) {
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL;
         for(;;) {
         scan_again:;
+            uint64_t nq_g0=dm_lockstep()?atomic_load(&nq_gen):0;
             if(nq_test_held) { pthread_cond_wait(&nq_cv,&nq_mu); continue; }
             int mapped_event_wait=0, gpu_event_wait=0, open_job=0;
             for(q=nq_queues;q;q=q->next) {
@@ -337,7 +344,9 @@ static void *nq_worker(void *unused) {
                 }
                 break;
             }
-            if(q) { nq_parked_cpu=0; break; }
+            if(q) { nq_parked_cpu=0; if(dm_lockstep()) atomic_store(&nq_idle,0); break; }
+            if(dm_lockstep()) { atomic_store(&nq_idle_mapped,mapped_event_wait); atomic_store(&nq_scan_gen,nq_g0); atomic_store(&nq_idle_done,mtl_completed_fence()); atomic_store(&nq_idle,1);
+                                pthread_cond_broadcast(&nq_cv); }   // a settle waiting for this scan (one that kicked it) looks now, not after its own 1 ms wait
             // NVN events can also be changed by plain stores through mapped pool memory.
             // A bounded notification poll only while such a word is awaited complements API/callback wakes.
             if(mapped_event_wait) {
@@ -388,14 +397,15 @@ static void *nq_worker(void *unused) {
                 if (cap_on < 0) { const char *e = getenv("DM_NVN_CAPTURE"); cap_on = e && *e; }
                 uint64_t handle=(uintptr_t)n->bytes;
                 nvn_cap_submit(1,&handle);
-                mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
+                mtl_sub_begin(); mtl_sub_ready(dm_lockstep()&&dm_lockstep_running()?j->submitted:j->submitted>q->wait_passed?j->submitted:q->wait_passed);   /* lockstep: the submit time only (wait_passed is this thread's own clock read) */ nvn_ft_poll();
                 uint64_t sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg);
                 mtl_exec_rest(NULL,0);
                 for (nq_node *cur = n; ; ) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
                     mtl_exec(cur->bytes);
                     mtl_sbq_set(NULL); mtl_b2tq_set(NULL, NULL); mtl_ubq_set(NULL);
-                    if (cap_on || cur->signal_count || !mtl_sub_can_coalesce(cur->wreceipt != NULL)) break;
+                    // lockstep: no coalescing; whether the next submission is already queued when this one is encoded is host timing
+                    if (cap_on || cur->signal_count || (dm_lockstep() && dm_lockstep_running()) || !mtl_sub_can_coalesce(cur->wreceipt != NULL)) break;
                     nq_node *nx = NULL;
                     pthread_mutex_lock(&nq_mu);
                     int fenced = 0;
@@ -447,7 +457,7 @@ static void *nq_worker(void *unused) {
             ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
         }
         for (nq_job *ej = j_head; ej; ej = ej->next) { nq_publish(ej->receipt, q->physical); nq_put(ej->receipt); }
-        pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
+        nq_kick(); pthread_mutex_unlock(&nq_mu);
         if (j_head) {
             pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
             for (nq_job *ej = j_head, *nx; ej; ej = nx) { nx = ej->next; nq_job_free(ej); }
@@ -456,7 +466,8 @@ static void *nq_worker(void *unused) {
     }
     return NULL;
 }
-static void nq_start(void) { pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
+static _Atomic int nq_started; static int nq_once_started(void) { return atomic_load(&nq_started); }
+static void nq_start(void) { atomic_store(&nq_started,1); pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
 // Only the producer touches the staged list. The worker takes nodes from first / last.
 static nq_node *nq_append(nq_job *j,unsigned kind) {
     nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed");
@@ -700,7 +711,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
         if(j->open) {
             pthread_mutex_lock(&nq_mu);
             nq_publish_staged(j);
-            pthread_cond_broadcast(&nq_cv);
+            nq_kick();
             pthread_mutex_unlock(&nq_mu);
         }
     } else {
@@ -816,7 +827,7 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
         if(v&CTL_LAST) return;
     }
 }
-static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; nq_parked_cpu=0; pthread_cond_broadcast(&nq_cv); }
+static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; nq_parked_cpu=0; nq_kick(); }
 // Publish the job before copying so the worker can replay closed nodes while
 // the game thread still owns the recording and copies its remaining commands.
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
@@ -842,7 +853,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     nq_cost_end(cost); objc_autoreleasePoolPop(pool);
     nvn_cap_queue(q->serial,j->waits);
     pthread_mutex_lock(&nq_mu); nq_writes_publish_locked(j); nq_publish_staged(j);
-    if(stream) { j->open=0; pthread_cond_broadcast(&nq_cv); }
+    if(stream) { j->open=0; nq_kick(); }
     else nq_enqueue(nq_get(q),j);
     pthread_mutex_unlock(&nq_mu);
     if(!stream) pthread_mutex_unlock(&g_sub_mu);
@@ -859,7 +870,7 @@ uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int cro
     pthread_mutex_lock(&nq_mu); nq_publish_staged(j); j->receipt->refs++; uint64_t ticket=(uintptr_t)j->receipt;
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu); return ticket;
 }
-void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; nq_parked_cpu=0; pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu); }
+void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; nq_parked_cpu=0; nq_kick(); pthread_mutex_unlock(&nq_mu); }
 // What InvalidateMappedRange's wait costs the calling (game) thread, for the 300-frame summary:
 // calls, calls that waited for a writer to be translated, calls that waited for the GPU to run it,
 // nanoseconds in each wait, and the longest single call (reset at each read).
@@ -879,7 +890,12 @@ static void nq_wr_note_max(uint64_t ns) {
 // Wait for any queued or in-flight GPU writes overlapping [lo, hi) so the CPU observes them
 // after InvalidateMappedRange. Waits only on the specific writer receipts (never unrelated later
 // work) and yields immediately if every non-empty queue is parked on an unsignaled CPU event.
+// Lockstep, on the thread on turn: the GPU at rest instead, as before an SVC (hle_thread.c ls_gpu_settle). The game reads the range right after, between SVCs; at rest everything
+// the GPU can write without the game has landed there. A writer still unpublished then waits on the game, so the wait below could only give up at a moment the replay thread
+// chooses (nq_parked_cpu) or, behind a sync, keep the turn with nobody left to signal it
+int dm_lockstep_gpu_settle(void);   // hle_thread.c
 void nvn_queue_wait_range(uint64_t lo, uint64_t hi) {
+    if (dm_lockstep() && dm_lockstep_gpu_settle()) return;
     if (!nq_invalidate_wait_on()) return;
     atomic_fetch_add_explicit(&nq_wr_calls, 1, memory_order_relaxed);
     if (hi <= lo || !atomic_load_explicit(&nq_writes_n, memory_order_acquire)) return;
@@ -1047,3 +1063,28 @@ void nvn_queue_finish(queue_t *q) { sync_t s={0}; nvn_queue_fence(q,&s); nvn_syn
     if(present || copy) mtl_present_wait_texture(present,copy);   // a snapshot present: its copy has run, not the screen (the display link would pace a game that finishes every frame)
 }
 void nvn_queue_forget(queue_t *q) { nvn_queue_finish(q); pthread_mutex_lock(&nq_mu); nq_queue **p=&nq_queues; while(*p && (*p)->serial!=q->serial) p=&(*p)->next; if(*p) { nq_queue *old=*p; *p=old->next; nq_put(old->tail); free(old); } pthread_mutex_unlock(&nq_mu); }
+
+// Lockstep: the game thread on turn waits here, at each SVC and clock read, until the GPU is at rest (above), so whatever the GPU writes into guest memory lands at a fixed
+// point of the run order instead of whenever Metal gets to it (hle_thread.c ls_gpu_settle). A queue that waits on the game counts as at rest, so the wait ends once the GPU has done what it can without the game
+int mtl_sub_is_open(void);
+static int nq_quiet(void) {
+    return atomic_load(&nq_idle) && atomic_load(&nq_scan_gen) == atomic_load(&nq_gen) && atomic_load(&nq_idle_done) == mtl_completed_fence()
+        && mtl_completed_fence() == mtl_last_fence() && !mtl_sub_is_open();
+}
+uint64_t dm_gpu_settles, dm_gpu_settle_ns;
+// A queue waiting on a mapped event word counts as at rest, but the game may have stored to that word since the last scan (a plain store wakes nobody; the worker sees it only at
+// its 1 ms poll): such a settle starts one more scan (nq_kick) and waits for it, so the work behind the store starts here and not between two SVCs. The worker writes the flag
+// before the scan's generation, so a settle that sees the generation sees the flag; under nq_mu the two belong to the same idle scan
+void dm_nvn_gpu_settle(void) {
+    if (!nq_once_started() || (nq_quiet() && !atomic_load(&nq_idle_mapped))) return;
+    uint64_t t0 = now_ns(); int said = 0, kicked = 0;
+    pthread_mutex_lock(&nq_mu);
+    for (;;) {
+        if (nq_quiet()) { if (kicked || !atomic_load(&nq_idle_mapped)) break; nq_kick(); kicked = 1; }
+        struct timespec ts = {0, 1000000}; pthread_cond_timedwait_relative_np(&nq_cv, &nq_mu, &ts);
+        if (!said && now_ns() - t0 > 5000000000ull) { said = 1; LOG("[RED] DM_LOCKSTEP: the GPU has not come to rest for 5 s (idle %d, scan %llu of %llu, done %llu, committed %llu, open %d)",
+            atomic_load(&nq_idle), (unsigned long long)atomic_load(&nq_scan_gen), (unsigned long long)atomic_load(&nq_gen), (unsigned long long)mtl_completed_fence(), (unsigned long long)mtl_last_fence(), mtl_sub_is_open()); }
+    }
+    pthread_mutex_unlock(&nq_mu);
+    dm_gpu_settles++; dm_gpu_settle_ns += now_ns() - t0;
+}

@@ -585,7 +585,7 @@ HLE_FORCE("_ZN2nn3nfp29StartNicknameAndOwnerSettingsEPNS0_12DeviceHandleEPbPNS0_
 // A destroyed binding retires its worker even if another service reuses the same
 // guest storage and handle number before the next tick (MacNativeGames dab728a).
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
-typedef struct vsync_event { void *ev; uint64_t binding; struct vsync_event *next; } vsync_event_t;
+typedef struct vsync_event { void *ev; uint64_t binding; struct vsync_event *next; int ls_slot; uint64_t ls_base; } vsync_event_t;   // ls_*: lockstep (vsync_thread)
 static pthread_mutex_t g_vs_mu = PTHREAD_MUTEX_INITIALIZER;
 static vsync_event_t *g_vs_events;
 static int vsync_tick(vsync_event_t *v) {   // 0: the event is gone and this thread has left the table
@@ -610,11 +610,24 @@ static void vsync_sleep_until(uint64_t dl) {
         nanosleep(&ts, NULL);
     }
 }
+// Lockstep (hle_thread.c host entries): the vsync thread takes part in the run order on the guest clock, one tick a period from the guest time of the game's
+// GetDisplayVsyncEvent, so a game thread waiting on it wakes at a point of the game's own timeline, also before the first present
+int dm_lockstep_host_slot(uint64_t *now); void dm_lockstep_host_begin(int slot, uint64_t gdl); void dm_lockstep_host_end(int slot);   // hle_thread.c
+static void vsync_lockstep(vsync_event_t *v, const char *hz_env, uint64_t period) {
+    for (uint64_t next = v->ls_base;;) {
+        next += period; dm_lockstep_host_begin(v->ls_slot, next);
+        int alive = vsync_tick(v);
+        if (!hz_env) period = nvn_vsync_hz() == 120 ? 1000000000ull / 120 : 1000000000ull / 60;   // read on its turn: the game's own setting
+        dm_lockstep_host_end(v->ls_slot);
+        if (!alive) return;
+    }
+}
 static void *vsync_thread(void *arg) {
     vsync_event_t *v = arg;
     dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // the game paces frames on this event
     const char *e = getenv("DM_VSYNC_HZ"); double hz = e ? atof(e) : 60.0; if (hz <= 0) hz = 60.0;
     uint64_t period = (uint64_t)(1e9 / hz), next = now_ns() + period, seen = 0;
+    if (dm_lockstep() && v->ls_slot >= 0) { vsync_lockstep(v, e, e ? period : 1000000000ull / 60); free(v); return NULL; }
     for (;;) {
         if (!e) period = nvn_vsync_hz() == 120 ? 1000000000ull / 120 : 1000000000ull / 60;   // follows 120 fps (a game that waits for each vblank is held to its rate)
         uint64_t lt = period > 1000000000ull / 60 ? 2 * period : 2 * (1000000000ull / 60);   // never less than two 60 Hz periods: a moved 120 Hz ProMotion callback (17-29 ms) is not a silent link
@@ -637,6 +650,7 @@ HLE_FORCE("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7Displa
     if (!running) {
         vsync_event_t *v = calloc(1, sizeof *v); if (!v) die("cannot allocate a vsync event");
         v->ev = ev; v->binding = binding; v->next = g_vs_events; g_vs_events = v;
+        if (dm_lockstep()) v->ls_slot = dm_lockstep_host_slot(&v->ls_base);   // lockstep: taken here, on the game thread, at a fixed point of the run order
         pthread_t th; if (pthread_create(&th, NULL, vsync_thread, v)) die("cannot start the vsync thread"); pthread_detach(th);
     }
     pthread_mutex_unlock(&g_vs_mu);

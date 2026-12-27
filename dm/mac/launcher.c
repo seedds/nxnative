@@ -418,7 +418,12 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
     char *host_argv[] = {host, dm, NULL};
-    int err = posix_spawn(&g_child, host, NULL, NULL, host_argv, environ);
+    // DM_LOCKSTEP=1 (exact replays) starts the host without address space randomization: its image and the main thread's stack at the same addresses in every run, as
+    // host addresses end up in guest memory (stale stack contents the game copies). xzone malloc keeps its own randomization
+    posix_spawnattr_t spa, *sap = NULL; const char *ls = getenv("DM_LOCKSTEP");
+    if (ls && atoi(ls)) { posix_spawnattr_init(&spa); posix_spawnattr_setflags(&spa, 0x0100 /* _POSIX_SPAWN_DISABLE_ASLR */); sap = &spa; }
+    int err = posix_spawn(&g_child, host, NULL, sap, host_argv, environ);
+    if (sap) posix_spawnattr_destroy(sap);
     if (err) { fprintf(stderr, "[RED] launcher: cannot start %s: %s\n", host, strerror(err)); boot_failed(id); return 1; }
     int status;
     while (waitpid(g_child, &status, 0) < 0) if (errno != EINTR) return 1;

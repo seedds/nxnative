@@ -123,7 +123,7 @@ static void host_preload(int argc, char **argv) {
     // Time zone: a game gets local time from nn::time (ToCalendarTime / ToPosixTime, hle_time.c), which converts with the host's zone, so its screens show this machine's time.
     // The guest C library's localtime / mktime stay UTC, as on a Switch. Only deterministic comparison (DM_FIXED_TIME) pins the host to UTC: the same replay must convert to the same
     // calendar time on this machine (UTC+8) and on the second Mac (UTC+9)
-    if (getenv("DM_FIXED_TIME")) setenv("TZ", "UTC", 1);
+    if (getenv("DM_FIXED_TIME") || dm_lockstep()) setenv("TZ", "UTC", 1);   // lockstep fixes the user clock too (hle_time.c fixed_time)
     // Open file limit: the soft limit starts at 256 on iOS (and in a default macOS shell), while the game's file handles, the RomFS archives, save transactions and Metal caches share it. Raise it to 4096 (as far as the hard limit allows)
     struct rlimit rl; if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < 4096) {
         rlim_t was = rl.rlim_cur; rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;

@@ -11,6 +11,7 @@
 // All waits hang on one global lock G, with one condition variable per thread; correctness first, performance to be measured later.
 #include <unistd.h>
 #include "dm.h"
+#define DM_THREAD_IMPL   // hle_guestthread.c: the lockstep hooks for host-spawned threads are defined here, not by its weak defaults
 #include <errno.h>
 #include <ctype.h>
 #include <sched.h>
@@ -114,7 +115,14 @@ typedef struct thr {
     int ctx_ok; uint64_t ctx_x[29], ctx_fp, ctx_lr, ctx_sp, ctx_pc; uint32_t ctx_pstate, ctx_fpcr, ctx_fpsr; __uint128_t ctx_v[32];
     pthread_cond_t pcv;
     _Atomic int sig_pend;   // wakes of this thread signalled after G is let go and not signalled yet (g_unlock): thr_free waits for them
+    uint64_t ls_clk_svc, ls_clk_streak;   // lockstep: the SVC count at the last guest clock read and the reads since (dm_thread_clock_read)
+    struct ls_turn { struct ls_turn *next; pthread_cond_t cv; int queued, init, gtimer, gexp, lone; uint64_t gdl; uint32_t key; void *thr; } turn;   // lockstep (below block())
 } thr_t;
+typedef struct ls_turn ls_turn;
+static int g_ls_on;   // DM_LOCKSTEP is running (from the main thread's first instruction); relaxed atomics, GPU and encode threads read it (dm_lockstep_running)
+static inline int ls_on(void) { return __atomic_load_n(&g_ls_on, __ATOMIC_RELAXED); }
+static void ls_init(ls_turn *e, void *thr, uint32_t key); static void ls_release(ls_turn *e); static void ls_acquire(ls_turn *e); static void ls_enqueue(ls_turn *e);
+static int ls_lock_turn(void); static void ls_yield_here(void); static void ls_poll_time(void); static void ls_gpu_settle(void); static void ls_note_wake(thr_t *t, void *ra);
 static thr_t *g_all;
 extern __thread _Atomic int dm_host_work;   // declared in hle.h too; defined in hle_nvn.c
 static _Atomic uint64_t g_preempt_n, g_preempt_ns;   // same-core handoffs: count and total wait (svc_thread)
@@ -191,6 +199,29 @@ static thr_t *cur(void) {
 // the caller's core runs until it blocks before the signalling thread continues.
 // See docs/reference/threads.md, "Same-core wake handoffs", for the movie lifetime failure this prevents.
 // svc_thread calls it after waking such a thread. Wait for guest blocking, not a host dispatch snapshot or a wall-clock deadline: neither establishes that the work has finished.
+// DM_LOCKSTEP: host memory whose address can reach guest memory comes from fixed regions in allocation order, so it is the same in every run. Host code leaves frame addresses
+// in stack slots the game later copies (uninitialised fields, padding), so the host stacks of game threads (pthread, gate and big stacks) are among it: with the kernel's
+// placement they differed per run even without ASLR, as host threads come up in a different order, and one such value decided a race in Tears of the Kingdom's job system.
+// guest_visible: a range whose address the guest is given as a GPU address (a virtual memory pool), kept below 40 bits from 0x4000000000 in 1 GB steps; else host stacks from
+// 2 TB. mmap with the address as a hint places a free range exactly there and never overwrites a taken one (then it is unmapped and the next spot tried), the same way in
+// every run while the host's own layout is the same.
+// NULL when lockstep is off or no room was found
+void *dm_lockstep_vm(size_t len, int guest_visible) {
+    if (!dm_lockstep()) return NULL;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t next_low = 0x4000000000ull, next_high = 0x20000000000ull;
+    uint64_t sz = (len + 0x3fff) & ~0x3fffull; void *r = NULL; int tries = 0;
+    pthread_mutex_lock(&mu);
+    for (; tries < 512 && !r; tries++) {
+        uint64_t *next = guest_visible ? &next_low : &next_high; uint64_t at = *next;
+        if (guest_visible && at + sz > (1ull << 40)) break;   // a GPU address the guest keeps in 40 bits
+        *next = guest_visible ? (at + sz + (1ull << 30) - 1) & ~((1ull << 30) - 1) : at + sz + 0x100000;   // 1 GB aligned; stacks with a 1 MB gap
+        void *p = mmap((void *)(uintptr_t)at, (size_t)sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (p == (void *)(uintptr_t)at) r = p; else if (p != MAP_FAILED) munmap(p, (size_t)sz);
+    }
+    pthread_mutex_unlock(&mu);
+    if (!r) LOG("[RED] DM_LOCKSTEP: no fixed room for %#zx bytes of host memory: the kernel places them, at a different address in every run", len);
+    return r;
+}
 void dm_thread_mark_host(void) { thr_t *t = pthread_getspecific(g_keythr); if (t) t->host_owned = 1; }
 // Holding G. wake() clears wkind before the pthread resumes; it must already count as runnable in that window, even if Mach still reports WAITING / STOPPED.
 // Explicit host GPU work and contended native codec locks do not occupy a guest core. Ordinary host dispatch delays and HLE calls do, until a guest wait / sleep / exit or a service request (dm_thread_service_request) says otherwise.
@@ -272,6 +303,7 @@ void dm_thread_native_wait(int entering) {
     g_lock();
     if (entering) { t->native_wait++; hand_leave(t); }
     else { if (!t->native_wait) die("unbalanced native HLE wait"); t->native_wait--; }
+    if (ls_on() && t->native_wait == !!entering) { ls_turn *e = &t->turn; ls_init(e, t, t->handle); if (entering) ls_release(e); else ls_acquire(e); }   // lockstep: a host wait hands the turn on, at the outermost entry and back at the outermost exit
     g_unlock();
 }
 
@@ -289,6 +321,7 @@ void dm_thread_native_wait(int entering) {
 #define HANDOFF_BACKSTOP_NS 50000
 int dm_yield_to_core_peers(int all) {
     thr_t *self = pthread_getspecific(g_keythr); if (!self) return 0;
+    if (ls_on()) return 0;   // lockstep decides who runs
     uint64_t bit = 1ull << (__atomic_load_n(&self->core, __ATOMIC_RELAXED) & 63); int waited = 0;   // read without G, as GetCurrentProcessorNumber does
     if (__atomic_load_n(&self->mask, __ATOMIC_RELAXED) & ~bit) return 0;
     g_lock();
@@ -328,6 +361,9 @@ int dm_yield_to_core_peers(int all) {
 // which was itself waiting for that lock (hle_movie.c md_pump)
 void dm_host_lock(pthread_mutex_t *m) {
     if (!pthread_mutex_trylock(m)) return;
+    // Lockstep: a game thread on turn waits for the holder in turn (the holder needs a turn to get on), not in a host wait whose wake-up decided where it rejoined the queue
+    // (Tears of the Kingdom's audio render thread against an update holding the renderer lock)
+    if (ls_on()) while (ls_lock_turn()) if (!pthread_mutex_trylock(m)) return;
     dm_thread_native_wait(1);
     pthread_mutex_lock(m);
     dm_thread_native_wait(0);
@@ -383,8 +419,242 @@ static void wake_queue(thr_t *t) {
     if (t_nwdef < WDEF) { atomic_fetch_add_explicit(&t->sig_pend, 1, memory_order_relaxed); t_wdef[t_nwdef++] = t; }
     else pthread_cond_signal(&t->cv);
 }
+// ---------- Lockstep (DM_LOCKSTEP=1): one game thread at a time, in an order the game's own actions decide ----------
+// From the main thread's first instruction, a game thread runs guest code only on its turn. It hands the turn on only at fixed points: a wait, a sleep, a yield, a spin-wait pass,
+// every 64th clock read of a busy wait, a host wait, its exit, an SVC that woke a higher-priority thread pinned to its core (ls_core_handoff). A thread joins the queue when another wakes or starts it (at that point of the order), when its timeout or sleep
+// expires, or when it yields (at the back). The turn goes round six cores: after the core that had it last, the next core with a thread queued, and on that core the first one
+// in Horizon priority order. A thread alone on its core gets its turns while higher-priority threads on other cores keep working, as on the console (with one queue for all,
+// Tears of the Kingdom's main thread loaded a table only after its boot worker had sized an array from it, and the world load crashed on the empty array). Timeouts and sleeps run
+// on the guest clock: when nobody is queued, the GPU's work is waited out and the clock moves to the earliest deadline. Before a thread on turn does anything that can hand the
+// turn on, the GPU comes to rest (dm_nvn_gpu_settle), so what the GPU writes into guest memory lands at a fixed point of the order. A run in lockstep is the same in every run
+// given the same input; it is also slower (one core, the GPU waited for), so it is for exact replays (DM_REC / DM_KEYS) and comparisons, not for play or benchmarks
+static const char *thr_name(thr_t *t, char *buf, size_t n);
+// Lockstep's other parts (hle_os.c: the clock and the entropy count; nvn_queue.inc and hle_nvn.c: the GPU's rest and drain; nvn_mtl.m: the publish hash). A test that links
+// this file without them runs without lockstep (DM_LOCKSTEP is not set there), and these defaults are never called
+__attribute__((weak)) void dm_det_advance_to(uint64_t g) { (void)g; }
+__attribute__((weak)) void dm_lockstep_clock_start(void) {}
+__attribute__((weak)) uint64_t dm_entropy_count(void) { return 0; }
+__attribute__((weak)) void dm_nvn_drain_all(void) {}
+__attribute__((weak)) void dm_nvn_gpu_settle(void) {}
+__attribute__((weak)) _Atomic uint64_t dm_pub_fnv;
+__attribute__((weak)) uint64_t dm_gpu_settles, dm_gpu_settle_ns;
+__attribute__((weak)) uint64_t dm_guest_frame(void) { return 0; }
+static ls_turn *g_ls_holder, *g_ls_head, *g_ls_tail; static int g_ls_lastcore;
+static uint64_t g_ls_handoffs, g_ls_adv, g_ls_yields, g_ls_hostwakes, g_ls_seq = 0xcbf29ce484222325ull;   // g_ls_seq: FNV-1a over the order of turns (thread handles)
+#define LS_HOST_MAX 16
+static ls_turn g_ls_host[LS_HOST_MAX]; static int g_ls_nhost;
+int dm_lockstep_running(void) { return ls_on(); }
+static void ls_init(ls_turn *e, void *thr, uint32_t key) { if (!e->init) { pthread_cond_init(&e->cv, NULL); e->init = 1; } e->thr = thr; if (key) e->key = key; }
+static int ls_prio(const ls_turn *e) { return e->thr ? ((const thr_t *)e->thr)->prio : -1; }   // a host entry before every game thread
+#define LS_CORES 6   // Switch 2 titles use cores 4 and 5 (core mask 0x3f, threads.md); a Switch 1 game leaves them empty, and the rotation skips empty cores
+static int ls_core(const ls_turn *e) { const thr_t *t = e->thr; return t ? (int)((unsigned)t->core % LS_CORES) : -1; }
+static void ls_enqueue_back(ls_turn *e) {   // holding G: behind everybody, whatever its priority (a yield, a poll)
+    if (e->queued || g_ls_holder == e) return;
+    e->next = NULL; e->queued = 1; if (g_ls_tail) g_ls_tail->next = e; else g_ls_head = e; g_ls_tail = e;
+}
+static void ls_enqueue_at(ls_turn *e, int front) {   // holding G: by Horizon priority (lower value first); within one, after its equals or (front) before them
+    if (e->queued || g_ls_holder == e) return;
+    e->next = NULL; e->queued = 1;
+    ls_turn **pp = &g_ls_head; int p = ls_prio(e);
+    while (*pp && (front ? ls_prio(*pp) < p : ls_prio(*pp) <= p)) pp = &(*pp)->next;
+    e->next = *pp; *pp = e; if (!e->next) g_ls_tail = e;
+}
+static void ls_enqueue(ls_turn *e) { ls_enqueue_at(e, 0); }
+static void ls_unlink(ls_turn **pp, ls_turn *prev) { ls_turn *e = *pp; *pp = e->next; if (g_ls_tail == e) g_ls_tail = prev; e->queued = 0; e->next = NULL; }
+static ls_turn *ls_pop_head(void) { ls_turn *e = g_ls_head; if (e) ls_unlink(&g_ls_head, NULL); return e; }
+static ls_turn *ls_pop_next(void) {   // holding G: host entries first, then round the cores
+    if (!g_ls_head || ls_core(g_ls_head) < 0) return ls_pop_head();
+    for (int k = 1; k <= LS_CORES; k++) {
+        int c = (g_ls_lastcore + k) % LS_CORES; ls_turn **pp = &g_ls_head, *prev = NULL;
+        for (; *pp; prev = *pp, pp = &(*pp)->next) if (ls_core(*pp) == c) { ls_turn *e = *pp; ls_unlink(pp, prev); g_ls_lastcore = c; return e; }
+    }
+    return ls_pop_head();
+}
+static int ls_earlier(const ls_turn *a, const ls_turn *b) { return a->gdl < b->gdl || (a->gdl == b->gdl && a->key < b->key); }
+static ls_turn *ls_next_deadline(void) {   // holding G: the earliest pending deadline (ties by key: thread handle, host entries after)
+    ls_turn *m = NULL;
+    for (thr_t *t = g_all; t; t = t->all) if (t->turn.gtimer && !t->turn.gexp && (!m || ls_earlier(&t->turn, m))) m = &t->turn;
+    for (int i = 0; i < g_ls_nhost; i++) if (g_ls_host[i].gtimer && !g_ls_host[i].gexp && (!m || ls_earlier(&g_ls_host[i], m))) m = &g_ls_host[i];
+    return m;
+}
+static void ls_expire(uint64_t g) {   // holding G: every deadline at or before g expires and joins the queue, earliest first
+    for (ls_turn *m; (m = ls_next_deadline()) && m->gdl <= g; ) {
+        m->gexp = 1; ls_enqueue(m);
+        if (m->thr) pthread_cond_signal(&((thr_t *)m->thr)->cv); else pthread_cond_signal(&m->cv);
+    }
+}
+// DM_LOCKSTEP_TRACE=<file>[:<first frame>]: 60000 handoffs from that frame (previous holder, next, the code that handed the turn on, guest ns, what the previous holder waits on),
+// written at the first present after it is full; diff two runs for the first handoff that differs (host addresses in the wait column differ per process)
+typedef struct { uint32_t from, to; uintptr_t why; uint64_t g, waddr; int wkind; } ls_trace_ent;
+static ls_trace_ent *g_ls_tr; static uint32_t g_ls_trn, g_ls_from; static uint64_t g_ls_waddr, g_ls_tr_from; static int g_ls_wkind; static char g_ls_tr_path[512];
+static void ls_trace(ls_turn *n, void *why) {
+    static int on = -1; static uint64_t from; static char path[512];
+    if (on < 0) { const char *v = getenv("DM_LOCKSTEP_TRACE"); on = v && *v; if (on) { strlcpy(path, v, sizeof path); char *c = strrchr(path, ':'); if (c && c[1] >= '0' && c[1] <= '9') { from = strtoull(c + 1, NULL, 10); *c = 0; } } }
+    if (on && dm_guest_frame() >= from && g_ls_trn < 60000) {
+        if (!g_ls_tr && !(g_ls_tr = calloc(60000, sizeof *g_ls_tr))) on = 0;
+        else { g_ls_tr[g_ls_trn++] = (ls_trace_ent){g_ls_from, n->key, (uintptr_t)why, guest_ns(), g_ls_waddr, g_ls_wkind};
+            if (g_ls_trn == 60000) { g_ls_tr_from = from; strlcpy(g_ls_tr_path, path, sizeof g_ls_tr_path); } }   // full: written at the next present (ls_trace_write)
+    }
+    g_ls_from = n->key; g_ls_waddr = 0; g_ls_wkind = 0;
+}
+static void ls_trace_write(void) {   // holding G, from a present: not on a thread's exit stack, which may be small
+    if (g_ls_trn < 60000 || !*g_ls_tr_path) return;
+    FILE *f = fopen(g_ls_tr_path, "w");
+    if (!f) LOG("[RED] DM_LOCKSTEP_TRACE: cannot write %s", g_ls_tr_path);
+    for (uint32_t i = 0; f && i < g_ls_trn; i++) { Dl_info a = {0}; dladdr((void *)g_ls_tr[i].why, &a);
+        fprintf(f, "%u %#x>%#x %s+%#lx %llu w%d:%llx\n", i, g_ls_tr[i].from, g_ls_tr[i].to, a.dli_sname ? a.dli_sname : "?", a.dli_saddr ? (unsigned long)(g_ls_tr[i].why - (uintptr_t)a.dli_saddr) : 0,
+                (unsigned long long)g_ls_tr[i].g, g_ls_tr[i].wkind, (unsigned long long)g_ls_tr[i].waddr); }
+    if (f) { fclose(f); LOG("DM_LOCKSTEP_TRACE: 60000 handoffs from frame %llu written to %s", (unsigned long long)g_ls_tr_from, g_ls_tr_path); }
+    *g_ls_tr_path = 0;
+}
+static void ls_pass(void) {   // holding G: the turn is free; give it to the next queued thread, or move the clock to the next deadline when nobody is queued
+    if (g_ls_holder) return;
+    ls_turn *n = ls_pop_next();
+    if (!n) {   // nobody queued: first wait out all GPU work (a thread waiting on it with a timeout must not see the clock jump past it), with the turn reserved meanwhile
+        static ls_turn drain;
+        g_ls_holder = &drain; g_unlock(); dm_nvn_drain_all(); g_lock(); g_ls_holder = NULL;
+        n = ls_pop_head();
+    }
+    if (!n) for (thr_t *t = g_all; t; t = t->all) if (t->started && !t->exited && t->native_wait) return;   // a game thread in a host wait comes back by itself: no clock jump meanwhile
+    if (!n) { ls_turn *m = ls_next_deadline();
+        if (m) { uint64_t g = guest_ns(); if (m->gdl > g) { g_ls_adv++; dm_det_advance_to(m->gdl); } ls_expire(guest_ns()); n = ls_pop_head(); } }
+    if (n) { ls_trace(n, __builtin_return_address(0)); g_ls_holder = n; g_ls_handoffs++; g_ls_seq = (g_ls_seq ^ n->key) * 0x100000001b3ull; pthread_cond_signal(&n->cv); }
+}
+static void ls_release(ls_turn *e) {   // holding G: hand the turn on; a thread that blocks while queued gives up its place
+    e->lone = 0; if (e->thr) { g_ls_waddr = ((thr_t *)e->thr)->waddr; g_ls_wkind = ((thr_t *)e->thr)->wkind; }
+    if (g_ls_holder == e) { g_ls_holder = NULL; ls_pass(); return; }
+    if (e->queued) { ls_turn **pp = &g_ls_head, *prev = NULL; while (*pp && *pp != e) { prev = *pp; pp = &(*pp)->next; } if (*pp) ls_unlink(pp, prev); }
+}
+// Where the thread on turn is now (a guest loop that never hands the turn on names itself: module+offset); its pc is read while it runs, as the hitch dump does
+static void ls_holder_pc(const thr_t *o, char *b, size_t n) {
+    arm_thread_state64_t st; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT; Dl_info di = {0}; *b = 0;
+    if (!o->mport || thread_get_state(o->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &c) != KERN_SUCCESS) return;
+    uint64_t pc = __darwin_arm_thread_state64_get_pc(st); module_t *m = module_of((void *)pc);
+    if (m) snprintf(b, n, " at %s+%#llx", m->name, (unsigned long long)(pc - (uint64_t)m->base));
+    else if (dladdr((void *)pc, &di) && di.dli_sname) snprintf(b, n, " at %s (host)", di.dli_sname);
+    else snprintf(b, n, " at %#llx", (unsigned long long)pc);
+}
+static void ls_wait_turn(ls_turn *e) {   // holding G: until e has the turn
+    int warned = 0;
+    while (g_ls_holder != e) {
+        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 2;
+        if (g_cond_wait(&e->cv, &dl) == ETIMEDOUT && !warned && g_ls_holder != e) { warned = 1; thr_t *o = g_ls_holder && g_ls_holder->thr ? g_ls_holder->thr : NULL;
+            char pc[160] = ""; if (o) ls_holder_pc(o, pc, sizeof pc);
+            LOG("[RED] DM_LOCKSTEP: %#x has waited 2 s for its turn, held by %s%#x%s", e->key, o ? "" : "a host entry or nobody, ", o ? o->handle : (g_ls_holder ? g_ls_holder->key : 0), pc); }
+    }
+}
+static void ls_acquire(ls_turn *e) {   // holding G
+    if (g_ls_holder == e) return;
+    if (!g_ls_holder && !g_ls_head) { g_ls_holder = e; return; }
+    ls_enqueue(e); if (!g_ls_holder) ls_pass();
+    ls_wait_turn(e);
+}
+// Holding G, nobody else queued: a thread that waits alone moves the clock 100 µs, at most to the next deadline, which then expires. Without it a thread that spins alone
+// on something a guest-clock sleeper does would spin forever, as nothing else moves the clock between presents. Only while a deadline is pending and no game thread is in a
+// host wait: a spin on something host-timed (a host wait's return) leaves the clock alone, as ls_pass does, so its length never reaches the clock
+static void ls_lone_time(void) {
+    ls_turn *m = ls_next_deadline(); if (!m) return;
+    for (thr_t *t = g_all; t; t = t->all) if (t->started && !t->exited && t->native_wait) return;
+    uint64_t g = guest_ns() + 100000; if (m->gdl < g) g = m->gdl;
+    g_ls_adv++; dm_det_advance_to(g); ls_expire(guest_ns());
+}
+static void ls_yield(ls_turn *e) {   // holding G: to the back of the queue, when anybody else is queued; 64 yields alone with no handoff between move the clock (ls_lone_time)
+    if (g_ls_holder != e) { ls_acquire(e); return; }
+    if (!g_ls_head) { if (++e->lone < 64) return; ls_lone_time(); if (!g_ls_head) { e->lone = 0; return; } }
+    e->lone = 0; g_ls_yields++; g_ls_holder = NULL; ls_enqueue_back(e); ls_pass(); ls_wait_turn(e);
+}
+// Holding G, at an SVC's return: the caller woke or started a higher-priority thread pinned to its own core (yield_pending, note_runnable). Horizon runs that thread first
+// (dm_yield_to_core_peers, the same-core handoff) and resumes the caller before the other threads of its priority (a preempted thread stays at the front of its level): the turn
+// goes on with the caller's core next, where the woken thread is the first in priority order, and the caller queues at the front of its priority, so on its core it runs next
+// once the higher-priority threads there have handed the turn on. Only while such a thread is still queued: one the caller woke before it blocked in the same SVC has had its turn
+static void ls_core_handoff(thr_t *me) {
+    ls_turn *e = &me->turn, *q = g_ls_head; uint64_t bit = 1ull << (me->core & 63);
+    if (g_ls_holder != e) return;
+    for (; q; q = q->next) { const thr_t *t = q->thr; if (t && t->mask == bit && t->prio < me->prio) break; }
+    if (!q) return;
+    g_ls_lastcore = (ls_core(e) + LS_CORES - 1) % LS_CORES; e->lone = 0; g_ls_holder = NULL; ls_enqueue_at(e, 1); ls_pass(); ls_wait_turn(e);
+}
+static ls_turn *ls_me(void) { thr_t *me = pthread_getspecific(g_keythr); if (!me) return NULL; ls_init(&me->turn, me, me->handle); return &me->turn; }
+static void ls_yield_here(void) { ls_turn *e = ls_me(); if (!e) return; g_lock(); ls_yield(e); g_unlock(); }
+// A thread that waits for time by polling (a yield whose pass read the clock, a busy clock read): before the first present the clock moves 100 µs on each such poll; after
+// it the presents move it, and a poll with nobody else queued moves it as a lone wait does (ls_lone_time)
+static void ls_poll_time(void) {
+    ls_turn *e = ls_me(); if (!e) return;
+    g_lock();
+    if (!dm_guest_frame()) dm_det_advance_to(guest_ns() + 100000);
+    else if (g_ls_holder == e && !g_ls_head) ls_lone_time();
+    ls_yield(e); g_unlock();
+}
+// dm_host_lock's turn: to the back of the queue; when nobody else is queued, the clock first moves to the next deadline (the lock's holder may sleep). 0: not a game thread on
+// turn, or nobody queued and no deadline. A lock held by a host thread outside the run order makes the number of passes host timing: such locks are not lockstep-safe
+static int ls_lock_turn(void) {
+    ls_turn *e = ls_me(); if (!e) return 0;
+    g_lock();
+    if (g_ls_holder != e) { g_unlock(); return 0; }
+    if (!g_ls_head) { ls_turn *m = ls_next_deadline(); if (!m) { g_unlock(); return 0; }   // no sleeper to wait for: the caller blocks on the lock (a host wait)
+        if (m->gdl > guest_ns()) { g_ls_adv++; dm_det_advance_to(m->gdl); } ls_expire(guest_ns()); }
+    if (g_ls_head) { g_ls_yields++; g_ls_holder = NULL; ls_enqueue_back(e); ls_pass(); ls_wait_turn(e); }
+    g_unlock(); return 1;
+}
+// The GPU comes to rest before the thread on turn does anything that can hand the turn on (an SVC, a clock read): not under G, Metal's completion path can take it
+static void ls_gpu_settle(void) {
+    thr_t *g = pthread_getspecific(g_keythr); if (!g || g_ls_holder != &g->turn) return;
+    dm_nvn_gpu_settle();
+}
+// An NVN call the game reads GPU results after (nvn_queue_wait_range): 1 when the caller is the thread on turn and the GPU is now at rest
+int dm_lockstep_gpu_settle(void) { thr_t *g = pthread_getspecific(g_keythr); if (!ls_on() || !g || g_ls_holder != &g->turn) return 0; dm_nvn_gpu_settle(); return 1; }
+static __thread ls_turn *t_ls_host;   // the host entry this host thread runs as (dm_lockstep_host_begin to _end)
+static void ls_note_wake(thr_t *t, void *ra) {   // a wake by anybody but the thread or host entry on turn (a host thread, at a host-chosen moment): counted, the first 20 named
+    thr_t *self = pthread_getspecific(g_keythr);
+    if ((self && g_ls_holder == &self->turn) || (t_ls_host && g_ls_holder == t_ls_host)) return;
+    if (++g_ls_hostwakes <= 20) { Dl_info di = {0}; dladdr(ra, &di); char nm[64] = ""; pthread_getname_np(pthread_self(), nm, sizeof nm);
+        LOG("[RED] DM_LOCKSTEP: wake of %#x not by the thread on turn: from %s+%#lx on host thread '%s'", t->handle, di.dli_sname ? di.dli_sname : "?", di.dli_saddr ? (unsigned long)((uintptr_t)ra - (uintptr_t)di.dli_saddr) : 0, nm); }
+}
+// Each present (dm_guest_frame_tick, after the clock's step): expire the deadlines it passed. DM_LOCKSTEP_FINGERPRINT=<frames> (default 30, 0 off): a line every that many frames
+// with the handoff count, the order's hash, the guest clock, the entropy calls, the hash of what the GPU wrote into guest memory, the yields and the clock moves, identical in
+// two runs up to the first that differs; the GPU waits and their milliseconds after them are host timing
+void dm_lockstep_frame(void) {
+    if (!ls_on()) return;
+    g_lock();
+    ls_expire(guest_ns()); ls_trace_write();
+    static long fp = -1; if (fp < 0) { const char *v = getenv("DM_LOCKSTEP_FINGERPRINT"); fp = v ? atol(v) : 30; }
+    uint64_t f = dm_guest_frame();
+    if (fp > 0 && f % (uint64_t)fp == 0) LOG("[lockstep] frame %llu handoffs %llu seq %016llx guest %llu entropy %llu pub %016llx yields %llu adv %llu gpu-waits %llu %.0fms",
+        (unsigned long long)f, (unsigned long long)g_ls_handoffs, (unsigned long long)g_ls_seq, (unsigned long long)guest_ns(), (unsigned long long)dm_entropy_count(),
+        (unsigned long long)atomic_load(&dm_pub_fnv), (unsigned long long)g_ls_yields, (unsigned long long)g_ls_adv, (unsigned long long)dm_gpu_settles, dm_gpu_settle_ns / 1e6);
+    g_unlock();
+}
+// Host entries (the audio renderer on a host thread): wait for a guest-clock deadline and the turn, run, hand it on. On a game thread it sleeps on the guest clock instead
+int dm_lockstep_host_slot(uint64_t *now) {   // a host entry, and the guest clock now (its first deadline's base)
+    g_lock(); int i = g_ls_nhost < LS_HOST_MAX ? g_ls_nhost++ : -1; if (i >= 0) ls_init(&g_ls_host[i], NULL, 0x10000u + (uint32_t)i); *now = guest_ns(); g_unlock();
+    if (i < 0) LOG("[RED] DM_LOCKSTEP: more than %d host entries; this one runs outside the run order, at host-chosen moments", LS_HOST_MAX); return i; }
+uint64_t dm_lockstep_guest_base(void) { g_lock(); uint64_t g = guest_ns(); g_unlock(); return g; }   // a game thread's first deadline's base (the audio renderers): no host slot, as its host_begin sleeps on the guest clock
+void dm_lockstep_host_begin(int slot, uint64_t gdl) {
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (me) {
+        g_lock(); ls_turn *t = &me->turn; ls_init(t, me, me->handle);
+        if (guest_ns() < gdl) { t->gdl = gdl; t->gexp = 0; t->gtimer = 1; me->sleeping = 1; ls_release(t); while (!t->gexp) g_cond_wait(&me->cv, NULL); t->gtimer = 0; me->sleeping = 0; }
+        ls_acquire(t); g_unlock(); return;
+    }
+    if (slot < 0) return;
+    ls_turn *e = &g_ls_host[slot];
+    g_lock(); e->gdl = gdl; e->gexp = 0; e->gtimer = 1;
+    while (!e->gexp) g_cond_wait(&e->cv, NULL);   // expired only at a fixed point of the order (ls_expire), never when its host thread happens to see the clock past gdl
+    e->gtimer = 0; ls_acquire(e); t_ls_host = e; g_unlock();
+}
+void dm_lockstep_host_end(int slot) { if (slot < 0 || pthread_getspecific(g_keythr)) return; g_lock(); t_ls_host = NULL; ls_release(&g_ls_host[slot]); g_unlock(); }
+// A guest clock read (hle_os.c guest_clock_read_wait): before the first present each read moves the clock 2 µs, so spans the game measures in start-up are not zero; a run of
+// 64 reads with no SVC between is a busy wait on the clock, which polls for time (ls_poll_time)
+void dm_thread_clock_read(void) {
+    thr_t *me = pthread_getspecific(g_keythr); if (!me || !ls_on()) return;
+    ls_gpu_settle();
+    if (!dm_guest_frame()) dm_det_advance_to(guest_ns() + 2000);
+    if (me->ls_clk_svc != me->nsvc) { me->ls_clk_svc = me->nsvc; me->ls_clk_streak = 0; }
+    if (++me->ls_clk_streak % 64 == 0) ls_poll_time();
+}
 static void wake(thr_t *t, int64_t res) {
     wait_unlink(t); t->wkind = 0; t->woke = 1; t->wres = res; wake_queue(t);
+    if (ls_on()) { ls_init(&t->turn, t, t->handle); ls_enqueue(&t->turn); ls_note_wake(t, __builtin_return_address(0)); }   // lockstep: queued in the order of the wakes
     note_runnable(t);
 }
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT.
@@ -393,6 +663,16 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->wseq = ++g_wseq; wait_link(t);
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t);
+    if (ls_on()) {   // lockstep: hand the turn on; a timeout runs on the guest clock
+        ls_turn *e = &t->turn; ls_init(e, t, t->handle);
+        if (ns > 0) { e->gdl = guest_ns() + (uint64_t)ns; e->gexp = 0; e->gtimer = 1; }
+        ls_release(e);
+        while (!t->woke && !(ns > 0 && e->gexp)) g_cond_wait(&t->cv, NULL);
+        e->gtimer = 0; int to = !t->woke;
+        if (to) { wait_unlink(t); t->wkind = 0; }
+        ls_acquire(e);
+        return to ? R_TIMEOUT : t->wres;
+    }
     struct timespec dl;
     if (ns > 0) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000;
                   if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
@@ -485,6 +765,7 @@ static void *thread_main(void *p) {
 #if defined(__aarch64__)
     __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"((uint64_t)t->init_fpcr), "r"((uint64_t)t->init_fpsr) : "memory");
 #endif
+    if (ls_on()) { g_lock(); ls_init(&t->turn, t, t->handle); ls_acquire(&t->turn); g_unlock(); }   // lockstep: guest code only on its turn
     if (g_is_arm32) {
         arm32_thread_init((uint32_t)(t->stack_top - (uintptr_t)g_guest32_base));
         arm32_call((uint32_t)(t->entry - (uintptr_t)g_guest32_base), (uint32_t)t->arg, 0, 0, 0);
@@ -524,6 +805,7 @@ static void thread_exit(thr_t *t) {
     if (atomic_load(&t->pause_req)) pthread_cond_broadcast(&t->pcv);   // wake an in-flight SetThreadActivity wait at once
     hand_signal(t);         // a handoff it held ends here
     wake_sync_waiters(t);   // Complete synchronization waits on this thread
+    if (ls_on()) ls_release(&t->turn);   // lockstep: after its waiters joined the queue, as the thread on turn
     pthread_setspecific(g_keythr, NULL);
     if (t->closed && !t->refs) thr_free(t);
     g_unlock();
@@ -776,20 +1058,61 @@ uint32_t svc_thread_main_init(void) {
     guest_thread_set_handle(t->handle);   // main.c ran guest_thread_init before this, and no guest code has run yet
     pthread_setname_np("0x1001 main thread");
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);
+    if (dm_lockstep()) { dm_lockstep_clock_start(); g_lock(); ls_init(&t->turn, t, t->handle); g_ls_holder = &t->turn; __atomic_store_n(&g_ls_on, 1, __ATOMIC_RELAXED); g_unlock();
+        LOG("DM_LOCKSTEP: one game thread at a time from the main thread's first instruction"); }
     return t->handle;
+}
+// DM_LOCKSTEP and a guest thread the host spawns on a 32-bit game (hle_guestthread.c dm_guest_thread_spawn: the audio renderers' threads, the movie's deferred events): a plain
+// pthread that registers itself (dm_thread_register_host) at a moment the host chooses. So the spawning thread, on its turn, queues it where it was started, as StartThread queues
+// a game thread, and gives it a host stack at a fixed address, as CreateThread does; the pthread takes its handle, its guest stack and its AArch32 context on that turn and keeps
+// the turn into its function, as a thread the SDK starts does (thread_main). NULL: lockstep is off, and the caller starts the pthread itself; else the thread's object, for
+// dm_thread_host_join
+static __thread thr_t *t_host_queued;   // lockstep: the thread object dm_thread_spawn_host queued for this pthread
+typedef struct { void *(*fn)(void *); void *arg; thr_t *t; } host_spawn;
+static void *host_spawn_main(void *p) { host_spawn s = *(host_spawn *)p; free(p); t_host_queued = s.t; return s.fn(s.arg); }
+void *dm_thread_spawn_host(void *(*fn)(void *), void *arg, int prio, pthread_t *pt) {
+    if (!ls_on()) return NULL;
+    thr_t *t = calloc(1, sizeof *t); host_spawn *s = malloc(sizeof *s); if (!t || !s) die("host thread calloc");
+    pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
+    t->prio = prio; t->core = 0; t->mask = 1;
+    g_lock(); ls_init(&t->turn, t, 0); ls_enqueue(&t->turn); g_unlock();
+    *s = (host_spawn){fn, arg, t};
+    pthread_attr_t a; pthread_attr_init(&a);
+    { void *st = dm_lockstep_vm(1 << 20, 0); if (st) { mprotect(st, 16384, PROT_NONE); pthread_attr_setstack(&a, st, 1 << 20); } }
+    int rc = pthread_create(pt, &a, host_spawn_main, s); if (rc) die("pthread_create for a host guest thread: %s", strerror(rc));
+    pthread_attr_destroy(&a);
+    return t;
 }
 // Register a host-spawned pthread (e.g. dm_guest_thread_spawn on 32-bit ARM) as a host-owned guest thread
 // so re-entrant SDK calls (nn::os::SignalEvent, locks, etc.) can invoke Horizon SVCs on it cleanly.
 void dm_thread_register_host(int prio) {
-    thr_t *t = calloc(1, sizeof *t); if (!t) die("host thread calloc");
-    pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
+    thr_t *t = t_host_queued;   // lockstep: made, with its priority and core, and queued at the spawn (dm_thread_spawn_host)
+    if (!t) { t = calloc(1, sizeof *t); if (!t) die("host thread calloc");
+        pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
+        t->prio = prio; t->core = 0; t->mask = 1; }
     t->started = t->entered = t->host_owned = 1;
-    t->prio = prio; t->core = 0; t->mask = 1;
     t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt); t->host_work = &dm_host_work;
     t->born_ns = now_ns();
-    g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_unlock();
+    g_lock();
+    if (t_host_queued) ls_acquire(&t->turn);   // lockstep: its handle on its turn
+    t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t;
+    if (t_host_queued) t->turn.key = t->handle;
+    g_unlock();
     pthread_setspecific(g_keythr, t);
     guest_thread_init(); guest_thread_set_handle(t->handle);
+}
+// Lockstep: the end of a pthread dm_thread_spawn_host started marks it exited and hands the turn on, as ExitThread does for a game thread
+void dm_thread_host_done(void) {
+    thr_t *t = t_host_queued; if (!t) return;
+    g_lock(); t->exited = 1; thr_epoch_bump(); ls_release(&t->turn); g_unlock();
+}
+// Lockstep: joining a pthread dm_thread_spawn_host started (its object). A host join on the thread on turn would keep the turn while the joined thread waits for it, or for a
+// guest-clock deadline only a handoff reaches, so the joiner sleeps 1 ms of guest time at a time (handing the turn on) until the thread has ended; the host join that follows
+// then waits only for the pthread's return
+void dm_guest_sleep_ns(int64_t ns);
+void dm_thread_host_join(void *p) {
+    thr_t *t = p;
+    for (;;) { g_lock(); int done = t->exited; g_unlock(); if (done) return; dm_guest_sleep_ns(1000000); }
 }
 
 static uint64_t g_main_yield_n, g_main_yield_ns;   // Written only by the guest main thread; the diagnostic line reads it on the same thread
@@ -1107,6 +1430,8 @@ static int g_lock_spin_ab;
 static void lock_spin_init(void) {
     const char *e = getenv("DM_LOCK_SPIN");
     g_lock_spin_ns = 20000; g_lock_spin_ab = 0; int custom = 0;
+    if (dm_lockstep()) {   // lockstep: the owner cannot run while the caller holds the turn, so a poll only runs out on host time; the wait hands the turn on
+        g_lock_spin_ns = 0; if (e && *e) LOG("DM_LOCK_SPIN=%s is ignored in lockstep: a contended lock is waited for asleep from the start", e); return; }
     if (e && !strncmp(e, "ab", 2)) {
         g_lock_spin_ab = mtl_sw_mode("DM_LOCK_SPIN", 0);
         if (g_lock_spin_ab < 2) { if (!g_lock_spin_ab) g_lock_spin_ns = 0; g_lock_spin_ab = 0; }
@@ -1162,7 +1487,7 @@ static uint64_t yield_backoff_ns(uint64_t run_ns, int clock) {
 }
 static void sleep_precise(uint64_t dl);
 // One back-off sleep of bo ns, counted for the power line
-static void backoff_sleep(thr_t *me, uint64_t bo) { me->nbackoff++; me->sleeping = 1; struct timespec ts = {(time_t)(bo / 1000000000ull), (long)(bo % 1000000000ull)}; nanosleep(&ts, 0); me->sleeping = 0; }
+static void backoff_sleep(thr_t *me, uint64_t bo) { if (ls_on()) { ls_yield_here(); return; } me->nbackoff++; me->sleeping = 1; struct timespec ts = {(time_t)(bo / 1000000000ull), (long)(bo % 1000000000ull)}; nanosleep(&ts, 0); me->sleeping = 0; }
 // A guest yield gives up the core without giving up the thread's priority. Darwin's sched_yield is swtch_pri(0): when anything else waits for the core it lowers the caller to
 // the lowest priority there is until it next runs, for a scheduler quantum (10 ms) at most. With the Mac's cores busy with other programs' threads, even ones of lower priority,
 // the yielding thread then ran again only when that time was up: Ocarina of Time's job threads and main thread wait for each other in yield loops (about 180 yields a frame), and
@@ -1177,6 +1502,7 @@ static void yield_cpu(int any) {
 // A yield of the core (any: one that lets threads of lower priority run too), or a short sleep once the wait has lasted run_ns past the back-off's start
 static void yield_for_(thr_t *me, uint64_t run_ns, int clock, int any) {
     uint64_t bo = yield_backoff_ns(run_ns, clock);
+    if (ls_on()) { ls_yield_here(); return; }   // lockstep: every yield hands the turn on
     if (bo) backoff_sleep(me, bo); else yield_cpu(any);
 }
 static void yield_for(thr_t *me, uint64_t run_ns, int clock) { yield_for_(me, run_ns, clock, 0); }
@@ -1239,6 +1565,9 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
 static void thr_yield(thr_t *me, const uint64_t *regs) {
     int any = (int64_t)regs[0] == -2;   // YieldToAnyThread
     if (!me) { yield_cpu(any); return; }
+    if (ls_on()) { me->nyield++;   // lockstep: a yield hands the turn on; one whose pass read the clock polls for time
+        if (dm_clock_reads != me->yrun_clk) { me->yrun_clk = dm_clock_reads; ls_poll_time(); return; }
+        ls_yield_here(); return; }
     uint64_t y0 = now_ns(), sig = yield_sig(regs);
     int clk_read = dm_clock_reads != me->yrun_clk;
     int masked = 0;
@@ -1320,6 +1649,7 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
 void dm_spin_wait(uint64_t gate, uint64_t site) {
     thr_t *me = pthread_getspecific(g_keythr);
     if (!me) return;
+    if (ls_on()) { me->nspin++; ls_yield_here(); return; }   // lockstep: every spin pass hands the turn on
     uint64_t now = now_ns();
     if (me->srun_svc != me->nsvc || now - me->spin_ret > SPIN_GAP_NS) me->srun_t0 = now;   // a new wait
     me->srun_svc = me->nsvc; me->nspin++;
@@ -1368,7 +1698,7 @@ void dm_clock_poll(uint64_t site, const uint64_t *regs) {
 // back-off's start its timeout becomes the back-off's sleep (yield_backoff_ns), which, unlike the sleep, ends at once when the wait is signalled. The yields' register test does not
 // apply: at the SVC the SDK's own frames hold the time left (SDK 3.5.1 InternalConditionVariableImplByHorizon::TimedWait, x21). → the timeout to wait with
 static int64_t poll_wait_begin(thr_t *me, int64_t ns) {
-    if (ns <= 0 || ns >= 20000 || !me) return ns;
+    if (ns <= 0 || ns >= 20000 || !me || ls_on()) return ns;
     uint64_t now = now_ns();
     if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) { me->yrun_t0 = now; me->yrun_nsig = 0; me->yrun_ntsig = 0; }   // a new run
     me->yrun_svc = me->nsvc;
@@ -1391,6 +1721,7 @@ static int64_t poll_wait_begin(thr_t *me, int64_t ns) {
 // for a real waiter, never inflates SignalToAddress type 2's waiter count, never consumes CancelSynchronization, and the answer stays Horizon's. A poll that does not time out ends the run
 static void poll_wait_end(thr_t *me, int64_t ns, int64_t r, const uint64_t *regs, uint64_t target_sig) {
     if (ns < 0 || ns >= 20000 || !me) return;
+    if (ls_on()) { if (r == R_TIMEOUT) ls_yield_here(); return; }   // lockstep: a poll that timed out hands the turn on
     if (r != R_TIMEOUT) { me->yrun_svc = 0; return; }
     if (ns) { me->poll_ret = now_ns(); return; }
     uint64_t now = now_ns(), sig = fnv_mix(yield_sig(regs), target_sig);
@@ -1411,6 +1742,7 @@ static void poll_wait_end(thr_t *me, int64_t ns, int64_t r, const uint64_t *regs
 // guest's own sleep. Not a clock wait (clock_wait): a loop that sleeps until a time it reads is lengthened the same way, up to the cap late (no such game is known)
 void dm_guest_sleep_ns(int64_t ns);
 static void poll_sleep(thr_t *me, int64_t ns) {
+    if (ls_on()) { dm_guest_sleep_ns(ns); return; }
     uint64_t now = now_ns();
     if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) { me->yrun_t0 = now; me->yrun_nsig = 0; me->yrun_ntsig = 0; }   // a new run
     me->yrun_svc = me->nsvc;
@@ -1479,7 +1811,11 @@ static void sleep_precise(uint64_t dl) {
 // Also used by host hooks that block on hardware (hle_net.c: Poll / Select with nothing to wait on).
 void dm_guest_sleep_ns(int64_t ns) {
     if (ns <= 0) return;
-    thr_t *me = pthread_getspecific(g_keythr); if (me) me->sleeping = 1;
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (me && ls_on()) {   // lockstep: a sleep on the guest clock, the turn handed on meanwhile
+        g_lock(); ls_turn *e = &me->turn; ls_init(e, me, me->handle); me->sleeping = 1; e->gdl = guest_ns() + (uint64_t)ns; e->gexp = 0; e->gtimer = 1;
+        ls_release(e); while (!e->gexp) g_cond_wait(&me->cv, NULL); e->gtimer = 0; me->sleeping = 0; ls_acquire(e); g_unlock(); return; }
+    if (me) me->sleeping = 1;
     if (ns < 100000) {
         struct timespec ts = {0, (long)ns};
         nanosleep(&ts, 0);
@@ -1490,14 +1826,22 @@ void dm_guest_sleep_ns(int64_t ns) {
 }
 // A host hook's bounded wait on a host condition variable (m held), a sleep to a garbage collector's pause like dm_guest_sleep_ns; the caller checks its condition and the clock
 void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) {
-    thr_t *me = pthread_getspecific(g_keythr); if (me) me->sleeping = 1;
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (me && ls_on() && ns > 0) { pthread_mutex_unlock(m); dm_guest_sleep_ns(ns); pthread_mutex_lock(m); return; }   // lockstep: a guest-clock sleep (the caller checks its condition again)
+    if (me) me->sleeping = 1;
     struct timespec ts = {ns / 1000000000, ns % 1000000000};
     pthread_cond_timedwait_relative_np(c, m, &ts);
     if (me) me->sleeping = 0;
 }
 int svc_thread(int num, uint64_t *regs) {
+    if (ls_on()) {   // lockstep: the GPU at rest first; a game thread in an SVC off its turn would run beside the thread on turn
+        ls_gpu_settle();
+        thr_t *g = pthread_getspecific(g_keythr); static _Atomic uint64_t off;
+        if (g && g_ls_holder != &g->turn && atomic_fetch_add(&off, 1) < 20) { char nb[32]; LOG("[RED] DM_LOCKSTEP: thread %#x '%s' entered SVC %#x off its turn", g->handle, thr_name(g, nb, sizeof nb), num); }
+    }
     thr_t *me = pthread_getspecific(g_keythr);
     int r = svc_thread_impl(num, regs, me);
+    int ls_hand = me && me->yield_pending && ls_on();   // lockstep: the same-core handoff below, as a fixed point of the order, once the handoff's epoch has moved
     // The default path hands off only after a wake. The optional broader mode
     // also checks peers that were already runnable, without serializing every
     // game's SVCs behind unrelated busy workers by default.
@@ -1513,6 +1857,7 @@ int svc_thread(int num, uint64_t *regs) {
             atomic_store_explicit(&me->hand_epoch, ep + 1, memory_order_release);
         }
     }   // the handoff is complete: threads this one made runnable no longer hold it
+    if (ls_hand) { g_lock(); ls_core_handoff(me); g_unlock(); }
     return r;
 }
 // A lock word whose owner handle names no thread, seen by ArbitrateLock or SignalProcessWideKey: log the first eight
@@ -1550,6 +1895,7 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
         t->born_ns = now_ns(); t->born_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
         g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; g_unlock();
         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
+        { void *st = dm_lockstep_vm(1 << 20, 0); if (st) { mprotect(st, 16384, PROT_NONE); pthread_attr_setstack(&a, st, 1 << 20); } }   // lockstep: its host stack at a fixed address
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);   // Host resources are reclaimed on exit (the guest waits through the handle, no join)
         pthread_t pt; int rc = pthread_create(&pt, &a, thread_main, t); if (rc) die("pthread_create for guest thread %#x: %s", t->handle, strerror(rc));   // EAGAIN: no room for its 1 MB stack or a thread limit (the crash's address space line)
         pthread_attr_destroy(&a);
@@ -1563,6 +1909,7 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
         thr_t *t = h_get((uint32_t)regs[0], O_THREAD);
         if (t) {
             t->started = 1; wake_queue(t); note_runnable(t);
+            if (ls_on()) { ls_init(&t->turn, t, t->handle); ls_enqueue(&t->turn); }   // lockstep: queued where it was started
             if (me && me->yield_pending) { t->start_by = me; t->start_epoch = atomic_load_explicit(&me->hand_epoch, memory_order_relaxed); me->hand_dirty = 1; }   // this start holds its caller: dm_thread_service_request
         }
         g_unlock();

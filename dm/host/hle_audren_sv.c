@@ -382,8 +382,35 @@ static void sv_to_48k(sv_rnd *r, int16_t *dst) {   // a renderer below 48 kHz (3
     r->up_pos = pos - r->samples;
     r->up_last[0] = r->frame[2 * (r->samples - 1)]; r->up_last[1] = r->frame[2 * (r->samples - 1) + 1];
 }
+// Lockstep (hle_thread.c); a test that includes this file without it runs without lockstep
+int dm_lockstep_running(void); uint64_t dm_lockstep_guest_base(void); void dm_lockstep_host_begin(int slot, uint64_t gdl); void dm_lockstep_host_end(int slot);
+#ifndef DM_THREAD_IMPL
+__attribute__((weak)) int dm_lockstep_running(void) { return 0; }
+__attribute__((weak)) uint64_t dm_lockstep_guest_base(void) { return 0; }
+__attribute__((weak)) void dm_lockstep_host_begin(int slot, uint64_t gdl) { (void)slot; (void)gdl; }
+__attribute__((weak)) void dm_lockstep_host_end(int slot) { (void)slot; }
+#endif
+// Lockstep: one frame per frame of guest time (samples / rate) on its turn, as hle_audren.c's render_main renders, not paced by the output; the samples are dropped (no sound
+// in lockstep). The output's waits are host waits that never hand the turn on
+static void sv_render_lockstep(sv_rnd *r) {
+    uint64_t next = dm_lockstep_guest_base(), step = (uint64_t)r->samples * 1000000000ull / (uint64_t)r->rate;
+    int slot = -1;   // a game thread: its host_begin sleeps on the guest clock and needs no host slot
+    LOG("audren:u: render thread renders every %llu µs of guest time in lockstep", (unsigned long long)(step / 1000));
+    while (atomic_load(&r->open)) {
+        next += step; dm_lockstep_host_begin(slot, next);
+        if (!atomic_load(&r->open)) { dm_lockstep_host_end(slot); break; }
+        pthread_mutex_lock(&r->mu);
+        int started = r->started;
+        if (started) sv_render(r, r->frame);
+        pthread_mutex_unlock(&r->mu);
+        atomic_fetch_add(&r->frames, 1);
+        if (started) hle_signal_event_handle(r->ev_w);
+        dm_lockstep_host_end(slot);
+    }
+}
 static void sv_render_main(void *arg) {
     sv_rnd *r = arg;
+    if (dm_lockstep() && dm_lockstep_running()) { sv_render_lockstep(r); return; }
     void *out = dm_pcmout_open(2);
     aout_buf *free_list[NBUF]; int nfree = NBUF, n = sv_out_frames(r);
     for (int i = 0; i < NBUF; i++) { r->bufs[i] = (aout_buf){.ptr = r->pcm[i], .cap = sizeof r->pcm[i], .size = 0}; free_list[i] = &r->bufs[i]; }

@@ -78,12 +78,19 @@ run-audio-aux: $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_audio_stats
 	$(B)/t_audio_stats
 run-condvar-old: $(B)/t_condvar_old
 	$(B)/t_condvar_old
-run-sched: $(B)/t_thread_leak $(B)/t_condvar $(B)/t_pollwait $(B)/t_clockwait $(B)/t_yield_pri $(B)/t_preempt $(B)/t_pause $(B)/t_pause_stress $(B)/t_hitch_dump $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_system_event
+run-sched: $(B)/t_thread_leak $(B)/t_condvar $(B)/t_pollwait $(B)/t_clockwait $(B)/t_yield_pri $(B)/t_lockstep $(B)/t_lockstep_paths $(B)/t_lockstep_cntpct $(B)/t_lockstep_audren_sv $(B)/t_lockstep_audren_close $(B)/t_lockstep_time $(B)/t_lockstep_order $(B)/t_preempt $(B)/t_pause $(B)/t_pause_stress $(B)/t_hitch_dump $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_system_event
 	$(B)/t_thread_leak
 	$(B)/t_condvar
 	$(B)/t_pollwait
 	$(B)/t_clockwait
 	$(B)/t_yield_pri
+	$(B)/t_lockstep
+	$(B)/t_lockstep_paths
+	$(B)/t_lockstep_cntpct
+	$(B)/t_lockstep_audren_sv
+	$(B)/t_lockstep_audren_close
+	$(B)/t_lockstep_time
+	$(B)/t_lockstep_order
 	$(B)/t_preempt
 	$(B)/t_preempt --all-peers
 	$(B)/t_pause
@@ -516,6 +523,22 @@ $(B)/t_clockwait: t_clockwait.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_clockwait.c t_condvar_stub.c
 $(B)/t_yield_pri: t_yield_pri.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_yield_pri.c t_condvar_stub.c
+$(B)/t_lockstep: t_lockstep.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_LOCKSTEP_CLOCK -I.. $(GINC) -o $@ t_lockstep.c t_condvar_stub.c
+$(B)/t_lockstep_cntpct: t_lockstep_cntpct.c ../hle_arm32.c ../arm32.h ../hle.h ../dm.h ../gen/arm32_bridges_gen.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -I../gen $(GINC) -o $@ t_lockstep_cntpct.c
+../gen/arm32_bridges_gen.h: FORCE
+	$(MAKE) -C .. gen/arm32_bridges_gen.h
+$(B)/t_lockstep_audren_close: t_lockstep_audren_close.c t_condvar_stub.c ../hle_thread.c ../hle_guestthread.c ../hle_sf.c ../hle_audren_sv.c ../hle.h ../dm.h ../arm32.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_LOCKSTEP_CLOCK -I.. $(GINC) -o $@ t_lockstep_audren_close.c t_condvar_stub.c
+$(B)/t_lockstep_audren_sv: t_lockstep_audren_sv.c t_condvar_stub.c ../hle_thread.c ../hle_guestthread.c ../hle_sf.c ../hle_audren_sv.c ../hle.h ../dm.h ../arm32.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_LOCKSTEP_CLOCK -I.. $(GINC) -o $@ t_lockstep_audren_sv.c t_condvar_stub.c
+$(B)/t_lockstep_time: t_lockstep_time.c t_condvar_stub.c ../hle_thread.c ../hle_time.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_LOCKSTEP_CLOCK -I.. $(GINC) -o $@ t_lockstep_time.c t_condvar_stub.c -framework CoreFoundation
+$(B)/t_lockstep_order: t_lockstep_order.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_LOCKSTEP_CLOCK -I.. $(GINC) -o $@ t_lockstep_order.c t_condvar_stub.c
+$(B)/t_lockstep_paths: t_lockstep_paths.c t_condvar_stub.c ../hle_thread.c ../hle_guestthread.c ../hle.h ../dm.h ../arm32.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_LOCKSTEP_CLOCK -I.. $(GINC) -o $@ t_lockstep_paths.c t_condvar_stub.c
 $(B)/t_scheduler_config: t_scheduler_config.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_scheduler_config.c t_condvar_stub.c
 .PHONY: scheduler-config scheduler-config-tsan

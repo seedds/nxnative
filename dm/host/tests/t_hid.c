@@ -727,6 +727,18 @@ static void t_rec(void) {
         }
         CHECK(!wrong, "every stick value the recorder writes reads back exactly");
         if (wrong) fprintf(stderr, "%d stick values read back differently, the first %d\n", wrong, first);
+    }
+    {   // lockstep's read steps (r<read>:<keys>~r<reads>, as DM_REC writes them in lockstep) parse onto the read clock; frame steps and read steps do not mix in one script
+        g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse("r40:A~r3,R50:B~R1,");
+        CHECK(g_nsteps == 2 && g_keys_reads && g_steps[0].at == 40 && g_steps[0].hold == 3 && g_steps[0].frame && g_steps[0].fhold && g_steps[1].at == 50 && g_steps[1].hold == 1 && g_steps[1].fhold,
+              "read steps parse onto the read clock, R as r");
+        g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse("f4:A~f2,r40:B~r1,");
+        CHECK(g_nsteps == 1 && !g_keys_reads && g_steps[0].btn == DM_BTN_A, "a read step after frame steps is dropped, the frame steps stay");
+        g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse("r40:B~r1,f4:A~f2,");
+        CHECK(g_nsteps == 1 && g_keys_reads && g_steps[0].btn == DM_BTN_B, "a frame step after read steps is dropped, the read steps stay");
+        g_keys_reads = g_keys_fsteps = 0;
+    }
+    {
         g_nsteps = 0; keys_parse(text);
     }
     touch_downs = 0; keys_sync_reset(); atomic_store(&g_sync_on, 1);
@@ -2732,6 +2744,69 @@ static void t_joycon_hold(void) {
     h_hid_JoyDual(&no1); dm_joy_attach(0, 0); buttons_of(no1, STYLE_FULLKEY); dm_pad_players(1);
 }
 
+// Lockstep's read clock with two players (DM_LOCKSTEP + DM_REC + DM_KEYS): in lockstep DM_REC stamps every player's state with player 1's read count (g_vread, rec_read), player 2's
+// steps as "p2:r<read>:<keys>~r<reads>"; the replay must apply both players' steps at those reads (keys_sync on the reading thread), not on the frame clock and not on a host
+// thread's clock (keys_player_main). The reads are simulated: this test runs without DM_LOCKSTEP (the DM_REC cases above write frame steps), so the read clock is set by hand
+// before each round of reads (player 1, then player 2) while the frame clock stands still; the same script written as frame steps is the neighbour, played with the frame clock
+// moving and the read clock standing still
+static void lockstep_players_play(int reads, uint64_t got[2][24]) {
+    keys_sync_reset(); atomic_store(&g_sync_on, 1);
+    for (int k = 0; k < 24; k++) {
+        if (reads) { atomic_store(&g_vread, (uint64_t)k); test_frame = 0; } else { atomic_store(&g_vread, 0); test_frame = (uint64_t)k; }
+        got[0][k] = buttons_of(0, STYLE_FULLKEY); got[1][k] = buttons_of(1, STYLE_FULLKEY);
+    }
+}
+static int lockstep_players_seen(uint64_t got[2][24]) {   // player 1: A at 10..12; player 2: B at 11..12, X at 14; nothing else
+    for (int k = 0; k < 24; k++) {
+        uint64_t p1 = k >= 10 && k <= 12 ? DM_BTN_A : 0, p2 = k == 11 || k == 12 ? DM_BTN_B : k == 14 ? DM_BTN_X : 0;
+        if (got[0][k] != p1 || got[1][k] != p2) { fprintf(stderr, "  (at %d: player 1 %#llx, player 2 %#llx)\n", k, (unsigned long long)got[0][k], (unsigned long long)got[1][k]); return 0; }
+    }
+    return 1;
+}
+static void t_lockstep_players(void) {
+    g_mode = 1; ids((const uint32_t[]){0, 1, 2, NPAD_HANDHELD}, 4);
+    atomic_store(&g_script_players, 0); dm_pad_players(0x1);
+    script_set_player(0, 0, 0, 0, 0, 0); script_set_player(1, 0, 0, 0, 0, 0); buttons_of(0, STYLE_FULLKEY); buttons_of(1, STYLE_FULLKEY);
+    uint64_t got[2][24];
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0;
+    keys_parse("r10:A~r3,\np2:r11:B~r2,\np2:r14:X~r1,\n");
+    keys_connect_players();
+    int parsed = g_nsteps == 3 && g_keys_reads && keys_framed() && g_keys_players == 0x3
+        && g_steps[0].player == 0 && g_steps[0].at == 10 && g_steps[0].hold == 3 && g_steps[0].frame && g_steps[0].fhold && g_steps[0].btn == DM_BTN_A
+        && g_steps[1].player == 1 && g_steps[1].at == 11 && g_steps[1].hold == 2 && g_steps[1].frame && g_steps[1].fhold && g_steps[1].btn == DM_BTN_B
+        && g_steps[2].player == 1 && g_steps[2].at == 14 && g_steps[2].hold == 1 && g_steps[2].frame && g_steps[2].fhold && g_steps[2].btn == DM_BTN_X;
+    lockstep_players_play(1, got);
+    CHECK(parsed && lockstep_players_seen(got) && !atomic_load(&g_sync_on), "a two-player recording with read stamps replays player 2's steps at their reads");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0;
+    // neighbour: the same steps on the frame clock play at the game's reads of their frames, whatever the read clock says
+    keys_parse("f10:A~f3,\np2:f11:B~f2,\np2:f14:X~f1,\n");
+    parsed = g_nsteps == 3 && !g_keys_reads && keys_framed() && g_steps[1].player == 1 && g_steps[1].at == 11 && g_steps[1].hold == 2;
+    lockstep_players_play(0, got);
+    CHECK(parsed && lockstep_players_seen(got) && !atomic_load(&g_sync_on), "the same two-player script in frame steps plays both players at their frames, not on the read clock");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0;
+    // neighbour: steps held in seconds are played by keys_player_main, one host thread per player (main's timed path), not at the reads
+    keys_parse("0:A~0.5,p2:0:B~0.5");
+    CHECK(g_nsteps == 2 && !keys_framed() && g_keys_players == 0x3, "a two-player script held in seconds keeps main's per-player threads");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0;
+    atomic_store(&g_sync_on, 0); atomic_store(&g_vread, 0); test_frame = 0;
+    script_set_player(0, 0, 0, 0, 0, 0); script_set_player(1, 0, 0, 0, 0, 0); buttons_of(0, STYLE_FULLKEY); buttons_of(1, STYLE_FULLKEY);
+    atomic_store(&g_script_players, 0); dm_pad_players(0x1);
+}
+
+// A DM_KEYS read step without ~r ("r100:A"): in lockstep it must be held in reads (an implied read hold) or refused, never make the script one for the host-timed player
+// threads, which would press it about 5 ms after frame 100 is presented and hold it 0.15 s of host time. Pinned: either no step, or a step held in reads that keeps the script
+// framed (keys_framed). Neighbour: a frame step without a frame hold ("f100:A") keeps main's timed path (not framed)
+static void t_read_step_without_hold(void) {
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; g_keys_players = 0;
+    keys_parse("r100:A");
+    int held_in_reads = g_nsteps == 1 && g_steps[0].frame && g_steps[0].fhold && g_steps[0].at == 100 && g_steps[0].hold >= 1 && keys_framed();
+    CHECK(g_nsteps == 0 || held_in_reads, "in lockstep a read step without ~r is held in reads, not sent to the timed player threads");
+    if (g_nsteps && !held_in_reads) fprintf(stderr, "  (r100:A: frame %d, frame hold %d, hold %g, framed %d)\n", g_steps[0].frame, g_steps[0].fhold, g_steps[0].hold, keys_framed());
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; g_keys_players = 0;
+    keys_parse("f100:A");
+    CHECK(g_nsteps == 1 && g_steps[0].frame && !g_steps[0].fhold && !keys_framed(), "a frame step without a frame hold keeps main's timed path");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; g_keys_players = 0;
+}
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
@@ -2778,6 +2853,8 @@ int main(void) {
     t_six_log();
     t_touch_sampling();
     t_rec();
+    t_lockstep_players();
+    t_read_step_without_hold();
     {
         const uint32_t id = NPAD_NO1;
         uint64_t handle = UINT64_MAX;

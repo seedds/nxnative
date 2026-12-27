@@ -180,7 +180,7 @@ class Program(Inputs):
         with self.assertRaises(nsp.pack_dump.Error):
             nsp.pack_dump.pack_version(bad_dump, APP, self.dst, say=lambda s: None)
         bad_nup = self.make_nup('bad.nup', tid=APP + 0x2000)
-        with nsp.pack_nup.Nup(bad_nup) as n:
+        with nsp.pack_nup.Game(bad_nup) as n:
             _, base, vers, _ = nsp.pack_nup.scan(n)
             with self.assertRaises(nsp.pack_nup.Error):
                 nsp.pack_nup.pack_version(n, vers[VER], base, APP, self.dst, say=lambda s: None)
@@ -203,7 +203,7 @@ class Program(Inputs):
 
         # NUP writer fails after updating ExeFS: same clean invalidation and retry.
         nup_path = self.make_nup('fail.nup')
-        with nsp.pack_nup.Nup(nup_path) as n:
+        with nsp.pack_nup.Game(nup_path) as n:
             _, base, vers, _ = nsp.pack_nup.scan(n)
             with mock.patch.object(nsp.pack_nup, 'pack', side_effect=nsp.pack_nup.Error('disk full')), self.assertRaises(nsp.pack_nup.Error):
                 nsp.pack_nup.pack_version(n, vers[VER], base, APP, self.dst, say=lambda s: None)

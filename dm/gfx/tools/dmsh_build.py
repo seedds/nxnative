@@ -1285,9 +1285,23 @@ def plan_rt():
         for mod_key, err in unparsed:
             print(f'[RED] RT module {mod_key:016x} skipped: {err}', flush=True)
             skips.append((f'{dmsh_rt_compile.KEY}:{mod_key:016x}', err))
-    multi = len(groups) > 1 or bool(unparsed)
-    seen_keys = set()
+    # One library per ray-tracing pipeline the game ships (the shader map's source of its modules, up to the GLSLC output): a program's modules must
+    # all come from one library, and the game makes each pipeline one program. Metal compiles a library's pipeline on one core, in time that grows
+    # with its size: Indiana Jones and the Great Circle's two pipelines (58 modules each) as one library took minutes at its first RT program
+    def pipeline_of(record):
+        source = globals().get('pc_of', {}).get(f"{record['key']:016x}", '')
+        cut = min((i for i in (source.find('#GLSLC@'), source.find('#RT')) if i >= 0), default=len(source))
+        return source[:cut]
+    split = {}
     for fp, group in groups.items():
+        parts = {}
+        for record in group: parts.setdefault(pipeline_of(record), []).append(record)
+        if len(parts) > 1 and all(parts):
+            for source, part in sorted(parts.items()): split[fp + b'\0' + source.encode()] = part
+        else: split[fp] = group
+    multi = len(split) > 1 or bool(unparsed)
+    seen_keys = set()
+    for fp, group in split.items():
         requested = bool(want_int) and any(r['key'] in want_int for r in group)
         key = dmsh_rt_compile.library_key(fp) if multi else dmsh_rt_compile.KEY
         if key in seen_keys: sys.exit(f'[RED] RT library inputs: duplicate library key {key}')

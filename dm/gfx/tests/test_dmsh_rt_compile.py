@@ -405,6 +405,23 @@ class RtCompile(unittest.TestCase):
         self.assertEqual(env['plan_rt'](), ([], []))
         self.assertEqual(seen, [])
 
+    def test_one_library_per_pipeline_of_one_rtcore_build(self):
+        # A program's modules come from one library and the game makes each pipeline one program: one library per pipeline source
+        keys = ['0' * 15 + c for c in 'abc']
+        sources = {keys[0]: '/x.res#p@0x10#GLSLC@0x4#RT0', keys[1]: '/x.res#p@0x10#GLSLC@0x4#RT1', keys[2]: '/x.res#p@0x90#GLSLC@0x4#RT0'}
+        env = lift('plan_rt', BUILD_RT=True, RT_KEYS=set(keys), want=set(), pc_of=sources,
+                   rec_of=lambda key: ('rt_base.bin', key.encode()),
+                   dmsh_rt_compile=SimpleNamespace(KEY=rt.KEY, library_key=rt.library_key, package_record=lambda key, rec: dict(key=key)),
+                   dmsh_rt_build=SimpleNamespace(group_records=lambda recs: ({bytes(16): [dict(key=int(r['key'], 16)) for r in recs]}, []),
+                                                 make_job=lambda group: sorted(r['key'] for r in group)), sys=sys)
+        plans, skips = env['plan_rt']()
+        self.assertEqual(skips, [])
+        self.assertEqual(sorted(job for _, job in plans), [[0xa, 0xb], [0xc]])
+        self.assertEqual({key for key, _ in plans}, {rt.library_key(bytes(16) + b'\0/x.res#p@0x10'), rt.library_key(bytes(16) + b'\0/x.res#p@0x90')})
+        # One pipeline: the single library keeps its name
+        env['pc_of'] = {k: '/x.res#p@0x10#GLSLC@0x4#RT0' for k in keys}
+        self.assertEqual([key for key, _ in env['plan_rt']()[0]], [rt.KEY])
+
     def test_unsupported_rt_skips_only_rt_in_full_build_and_fails_when_requested(self):
         ka = '0' * 15 + 'a'
         def make_plan_env(*, want, make_job, package_record=lambda key, rec: dict(key=key, control=b'', code=b'')):

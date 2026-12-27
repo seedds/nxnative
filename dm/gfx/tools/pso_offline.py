@@ -1065,6 +1065,11 @@ def groups_of(bases, computes, batch_size, compute_size=COMPUTE_BATCH):
     """The groups compile_batches compiles, [(folder name, bases, compute pipelines)]: the bases in groups of batch_size (00001, ...), then the compute pipelines in groups of compute_size
     of their own (c00001, ...), so that a change to either leaves the other's groups as they are. 0: one group of each"""
     groups = []
+    # A ray-tracing library's pipeline (rt_libraries) takes minutes on one core: each in a group of its own, queued before the other compute groups
+    # (run_pool starts them in order), numbered apart (c9NNNN) so the ordinary groups keep their folders and caches
+    rt = [c for c in computes if c[0].startswith('rt_library')]
+    computes = [c for c in computes if not c[0].startswith('rt_library')]
+    groups.extend((f'c9{index:04d}', [], [c]) for index, c in enumerate(rt, 1))
     for prefix, items, size in (('', bases, batch_size), ('c', computes, compute_size)):
         size = size or len(items) or 1
         for index, start in enumerate(range(0, len(items), size), 1):
@@ -1243,6 +1248,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
             if cancelled_err is not None: raise cancelled_err
             return results
     base_groups, compute_groups = [g for g in groups if g[1]], [g for g in groups if not g[1]]
+    if any(name.startswith('c9') for name, _, _ in compute_groups): jobs = max(jobs, 1 + sum(name.startswith('c9') for name, _, _ in compute_groups))   # every RT library at once, plus one ordinary group
     results = run_pool('render', base_groups, base_jobs) + run_pool('compute', compute_groups, jobs)
     pieces = [p for p, _, _ in results]
     failed = ([b for _, fb, _ in results for b in fb], [c for _, _, fc in results for c in fc])

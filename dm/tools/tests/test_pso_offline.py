@@ -313,6 +313,13 @@ class Compute(unittest.TestCase):
         self.assertEqual(pipes, [('c1_b', 'main0'), ('rt_library_b', 'main0')])
         self.assertEqual(sum(left.values()), 0)
 
+    def test_ray_tracing_libraries_get_groups_of_their_own_first(self):
+        computes = [(f'k{i}_b', 'main0') for i in range(20)] + [('rt_library_aa_b', 'main0'), ('rt_library_bb_b', 'main0')]
+        groups = po.groups_of([], computes, 0, 16)
+        self.assertEqual([(n, c) for n, _, c in groups[:2]], [('c90001', [('rt_library_aa_b', 'main0')]), ('c90002', [('rt_library_bb_b', 'main0')])])
+        self.assertEqual([n for n, _, _ in groups[2:]], ['c00001', 'c00002'])   # the ordinary groups keep their names
+        self.assertEqual(sum(len(c) for _, _, c in groups[2:]), 20)
+
     def test_border_constant_kernel_is_specialized(self):   # host constants (border, KK3): specialized as cps_new looks up the common dispatch's pipeline (cps_new_b)
         self.shader('kb', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off',))]})
         self.shader('km', {'stage': 'cs'}, {'_b': [('main0', ('dm_mwa3_fc',))]})

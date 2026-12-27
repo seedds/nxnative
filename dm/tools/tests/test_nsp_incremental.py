@@ -2086,6 +2086,77 @@ class GlslcCapture(Base):
             with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
                 nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src))
 
+    def test_capture_glslc_collects_supplemental_gl_shaders_and_skips_empty_ones(self):
+        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
+        out = bytearray(0x48); out[:4] = b'\x91\x68\x86\x19'; out[0x44:0x48] = (0x48).to_bytes(4, 'little')
+        seen = {}
+        def boot(host, patched, henv, rd, log, secs, done):
+            seen.update(henv)
+            cap = Path(henv['DM_GLSLC_CAPTURE']); cap.mkdir(parents=True)
+            (cap / 'fe26ff659b48d300.glslc').write_bytes(out)
+            gcap = Path(henv['DM_GL_CAPTURE'])
+            (gcap / '5af104ec5292c8b1.vert').write_text('#version 330\nvoid main() {}\n')
+            (gcap / 'b415201fc53812c3.frag').write_text('#version 330\nvoid main() {}\n')
+            (gcap / 'e3b0c44298fc1c14.frag').write_bytes(b'')
+            (gcap / '5af104ec5292c8b1.vert.123.tmp').write_text('partial')
+            return None
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'):
+            nsp.capture_glslc(REPO, {'v0': ex}, 'v0', self.tmp / 'patched', self.tmp / 'work', {}, logs, g, capture_gl=True)
+        self.assertIn('DM_GL_CAPTURE', seen)
+        self.assertNotIn('DM_GL_CAPTURE_COMPILER', seen)
+        self.assertEqual(sorted(p.name for p in (ex / 'gl_capture').iterdir()), ['5af104ec5292c8b1.vert', 'b415201fc53812c3.frag'])
+        self.assertEqual(nsp.capture_wanted(g, 'gl'), {'5af104ec5292c8b1.vert', 'b415201fc53812c3.frag'})
+        self.assertFalse((ex / 'gl_capture.partial').exists())
+
+    def test_capture_glslc_leaves_nvn_only_profile_without_gl_capture(self):
+        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
+        out = bytearray(0x48); out[:4] = b'\x91\x68\x86\x19'; out[0x44:0x48] = (0x48).to_bytes(4, 'little')
+        def boot(host, patched, henv, rd, log, secs, done):
+            cap = Path(henv['DM_GLSLC_CAPTURE']); cap.mkdir(parents=True)
+            (cap / '0123456789abcdef.glslc').write_bytes(out)
+            (Path(henv['DM_GL_CAPTURE']) / 'e3b0c44298fc1c14.frag').write_bytes(b'')
+            return None
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'):
+            nsp.capture_glslc(REPO, {'v0': ex}, 'v0', self.tmp / 'patched', self.tmp / 'work', {}, logs, g, capture_gl=True)
+        self.assertFalse((ex / 'gl_capture').exists())
+        self.assertFalse((ex / 'gl_capture.partial').exists())
+        self.assertFalse((g.dir / 'gl_capture.tsv').exists())
+
+    def test_capture_glslc_cleans_gl_partial_on_failure(self):
+        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
+        def boot(host, patched, henv, rd, log, secs, done):
+            (Path(henv['DM_GL_CAPTURE']) / '5af104ec5292c8b1.vert').write_text('#version 330\nvoid main() {}\n')
+            log.write_text('stopped\n')
+            return 1
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'):
+            with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
+                nsp.capture_glslc(REPO, {'v0': ex}, 'v0', self.tmp / 'patched', self.tmp / 'work', {}, logs, g, capture_gl=True)
+        self.assertFalse((ex / 'gl_capture').exists())
+        self.assertFalse((ex / 'gl_capture.partial').exists())
+        self.assertFalse((g.dir / 'gl_capture.tsv').exists())
+
+    def test_glslc_log_gl_detection_and_default_keys(self):
+        log = self.tmp / 'glslc_capture.log'
+        self.assertFalse(nsp.glslc_log_saw_gl_shaders(log))
+        log.write_text('[dm] [gl] [RED] fragment shader e3b0c44298fc1c14 (0 bytes of GLSL) is not in the library (DM_GL_CAPTURE collects it)\n')
+        self.assertFalse(nsp.glslc_log_saw_gl_shaders(log))
+        log.write_text('[dm] [gl] [RED] vertex shader 5af104ec5292c8b1 (279 bytes of GLSL) is not in the library (DM_GL_CAPTURE collects it)\n')
+        self.assertTrue(nsp.glslc_log_saw_gl_shaders(log))
+
+        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
+        seen = {}
+        def boot(host, patched, henv, rd, blog, secs, done, *, group=False):
+            seen.update(henv)
+            (Path(henv['DM_GL_CAPTURE']) / '5af104ec5292c8b1.vert').write_text('#version 330\nvoid main() {}\n')
+            return None
+        with (mock.patch.object(nsp, 'require_glslang'), mock.patch.object(nsp, 'build_mac_host'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'),
+              mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout='', stderr=''))):
+            cap = nsp.capture_shaders(REPO, ex, self.tmp / 'patched', self.tmp / 'work', {}, logs, g, 'gl', default_keys=nsp.GLSLC_KEYS)
+        self.assertEqual(seen['DM_KEYS'], nsp.GLSLC_KEYS)
+        self.assertEqual(nsp.record_gl_capture(g, cap, 'at run time'), ['5af104ec5292c8b1.vert'])
+        self.assertEqual(nsp.capture_wanted(g, 'gl'), {'5af104ec5292c8b1.vert'})
+
 
 class GlslcCacheCoverage(Base):
     KEY = '0123456789abcdef'

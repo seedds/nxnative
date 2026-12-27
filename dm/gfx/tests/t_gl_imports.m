@@ -2357,8 +2357,15 @@ static int test_capture_shaders(void) {
                          "void main() { gl_Position = vec4(position.x, position.y * vpFlip, 0.0, 1.0); }";
     const GLchar *frag = "#version 120\nuniform vec4 color;\nvoid main() { gl_FragColor = color; }";
     const GLchar *invalid = "#version 120\nuniform float guess;\nvoid main() { invalid; }";
+    const GLchar *empty = "";
     GLuint vs = h_glCreateShader(GL_VERTEX_SHADER), fs = h_glCreateShader(GL_FRAGMENT_SHADER), pr = h_glCreateProgram();
     GLint status;
+    // Empty GLSL source cannot translate and must not write a 0-byte capture file.
+    h_glShaderSource(fs, 1, &empty, NULL); h_glCompileShader(fs);
+    h_glGetShaderiv(fs, GL_COMPILE_STATUS, &status); assert(!status);
+    char empty_path[PATH_MAX];
+    snprintf(empty_path, sizeof empty_path, "%s/e3b0c44298fc1c14.frag", g_capture_dir);
+    assert(access(empty_path, F_OK) != 0);
     h_glShaderSource(vs, 1, &invalid, NULL); h_glCompileShader(vs); h_glAttachShader(pr, vs); h_glLinkProgram(pr);
     h_glGetShaderiv(vs, GL_COMPILE_STATUS, &status); assert(!status);
     h_glGetProgramiv(pr, GL_LINK_STATUS, &status); assert(!status);

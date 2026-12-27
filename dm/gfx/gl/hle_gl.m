@@ -4405,6 +4405,7 @@ static void sh_compile_capture(shader_t *s, const char *stage, const char *sourc
 #endif
 
 static void sh_capture(shader_t *s) {
+    if (!s->len) return;   // 0 bytes of GLSL cannot translate (gl_shaders.py)
     const char *stage = s->type == GL_VERTEX_SHADER ? "vert" : "frag";
     char path[PATH_MAX], temp[sizeof path + 32];
     if (snprintf(path, sizeof path, "%s/%s.%s", g_capture_dir, s->key, stage) >= (int)sizeof path) {

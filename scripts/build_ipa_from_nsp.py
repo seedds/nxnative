@@ -2760,12 +2760,56 @@ def host_stopped(log, rc, secs):   # a capture run whose host stopped by itself 
              + tail)
 
 
-def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
+def gl_capture_keys(d):
+    """Sorted non-empty GL capture filenames (<16 hex>.vert / .frag) in d."""
+    out = []
+    for k in sorted(capture_done(d, 'gl')):
+        try:
+            if (d / k).stat().st_size > 0: out.append(k)
+        except OSError: pass
+    return out
+
+
+def record_gl_capture(g, cap, reason='during GLSLC boot'):
+    """Record captured non-empty GLSL stage filenames into a provisional or derived profile's gl_capture.tsv."""
+    keys = gl_capture_keys(cap)
+    if not keys: return []
+    atomic_text(g.dir / 'gl_capture.tsv',
+                f'# GLSL shader stages captured {reason} (scripts/build_ipa_from_nsp.py)\n'
+                '# <key>.vert / <key>.frag, key = sha256(GLSL)[:16]\n'
+                + '\n'.join(keys) + '\n')
+    return keys
+
+
+def glslc_log_saw_gl_shaders(log):
+    """True when a glslc_capture.log recorded non-empty OpenGL shaders missing from the library."""
+    try: text = Path(log).read_text(errors='replace')
+    except OSError: return False
+    return bool(re.search(r'\[gl\] \[RED\] (?:vertex|fragment) shader [0-9a-f]{16} \([1-9]\d* bytes of GLSL\) is not in the library', text))
+
+
+def _finish_glslc_gl_capture(gl_cap, d, g):
+    keys = gl_capture_keys(gl_cap)
+    if not keys:
+        rmtree(gl_cap)
+        return []
+    keep = set(keys)
+    for p in list(gl_cap.iterdir()):
+        if p.name not in keep: rmtree(p)
+    swap_in(gl_cap, d / 'gl_capture')
+    record_gl_capture(g, d / 'gl_capture')
+    say(f'captured {len(keys)} supplemental GLSL shader{"s" if len(keys) != 1 else ""} during GLSLC boot → {d / "gl_capture"}')
+    return keys
+
+
+def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g, *, capture_gl=False):
     """A game that compiles some shaders at run time with its own GLSLC (Fire Emblem: Three Houses; profile_guess.py shader_sources), so no game file holds them. The game boots in the Mac host
     (headless and silent) with DM_GLSLC_CAPTURE (dm/host/hle_glslc.c), which writes each output to <version dir>/glslc_capture, where shader_split.py reads them; the outputs are the same on every run.
     dirs: {shader version: its extraction}; a folder that already holds every file the profile's shader map names is reused.
     The source/import heuristic can also detect a compiler used only on cache misses. With no output captured in a surviving boot, return the submitted shader keys for
-    verification against the offline split (check_glslc_coverage). Known capture files remain required. This proves coverage of the observed boot only, not later gameplay"""
+    verification against the offline split (check_glslc_coverage). Known capture files remain required. This proves coverage of the observed boot only, not later gameplay.
+    When capture_gl is set (a provisional or derived profile with no gl_capture.tsv yet), DM_GL_CAPTURE runs alongside DM_GLSLC_CAPTURE so hybrid NVN+OpenGL games (Carbon Engine, SWD3engine)
+    capture their startup GLSL stages in the same boot without affecting NVN-only games."""
     want = glslc_wanted(g)
     todo = [v for v, d in dirs.items() if not (glslc_done(d / 'glslc_capture') >= want if want else glslc_done(d / 'glslc_capture'))]
     PROG.stage('GLSLC capture')
@@ -2784,7 +2828,9 @@ def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
     PROG.set(step='building the Mac host')
     host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
     d = dirs[pkg_ver]; cap, rd, log = d / 'glslc_capture.partial', work / 'tmp/glslc_run', logs / 'glslc_capture.log'
+    gl_cap = (d / 'gl_capture.partial') if capture_gl else None
     rmtree(cap); rmtree(rd)
+    if gl_cap is not None: rmtree(gl_cap); gl_cap.mkdir(parents=True)
     for s in ('save', 'temp'): (rd / s).mkdir(parents=True)
     # Only builds with no required captures can prove offline coverage. An empty map exposes submitted keys even if a previous split knows them.
     shmap = g.table('shader_map.tsv')
@@ -2793,6 +2839,7 @@ def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
         shmap.write_text('# GLSLC capture: observe submitted shaders\n')
     # everything the run writes stays in <id>_build (DM_ROOT is already there): a fresh save and temporary storage, no shader libraries yet, the observation map (the host looks beside itself by default)
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(shmap), DM_GLSLC_CAPTURE=str(cap), DM_KEYS=keys)
+    if gl_cap is not None: henv['DM_GL_CAPTURE'] = str(gl_cap)
     if keyboard: henv['DM_KBD'] = keyboard
     PROG.set(step='booting the game', done=0, total=len(want) if want else None, unit='shaders')
     say(f'booting the game in the Mac host to capture the shaders it compiles at run time → {d / "glslc_capture"}')
@@ -2800,26 +2847,31 @@ def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
     def done():   # every file the profile names is there (Three Houses: within its first frames)
         got = glslc_done(cap); PROG.set(done=len(got & want if want else got))
         return bool(want and got >= want)
-    rc = boot_mac(host, patched, henv, rd, log, secs, done)
-    got = glslc_done(cap)
-    if rc is not None and not (want and got >= want): host_stopped(log, rc, time.time() - t0)
-    if not route and not want and not got and rc is None and not any(cap.glob('*.glslc')):
-        text = log.read_text(errors='replace')
-        observed = set(re.findall(r'\[RED\] shader ([0-9a-f]{16}) is not in the shader map', text))
-        if observed and '[RED] glslc:' not in text:
-            rmtree(cap); rmtree(rd)
-            PROG.end(f'no run-time outputs captured, {len(observed)} submitted shader keys to check against the offline split')
-            say('the GLSL/import heuristic can also select a compiler used only on cache misses. The build continues only if the offline split covers every shader observed in this boot. Later gameplay is unverified')
-            return observed
-    if not got or (want and not got >= want):
-        PROG.end(ok=False)
-        with open(log, errors='replace') as f: tail = ''.join(collections.deque(f, maxlen=40)).rstrip('\n')
-        PROG.say(f'---- last lines of {log} ----\n' + tail)
-        raise BuildError(f'captured only {len(got)} run-time shaders'
-                         + (f', the profile needs {len(want)}' if want else '') + f' (host output: {log})')
-    if want and got - want: say(f'[RED] captured files the profile\'s shader map does not name: {", ".join(sorted(got - want))}')
-    swap_in(cap, d / 'glslc_capture'); rmtree(rd)
-    PROG.end(f'{len(got)} shaders in {hms(time.time() - t0)}')
+    try:
+        rc = boot_mac(host, patched, henv, rd, log, secs, done)
+        got = glslc_done(cap)
+        if rc is not None and not (want and got >= want): host_stopped(log, rc, time.time() - t0)
+        if not route and not want and not got and rc is None and not any(cap.glob('*.glslc')):
+            text = log.read_text(errors='replace')
+            observed = set(re.findall(r'\[RED\] shader ([0-9a-f]{16}) is not in the shader map', text))
+            if observed and '[RED] glslc:' not in text:
+                if gl_cap is not None: _finish_glslc_gl_capture(gl_cap, d, g)
+                rmtree(cap); rmtree(rd)
+                PROG.end(f'no run-time outputs captured, {len(observed)} submitted shader keys to check against the offline split')
+                say('the GLSL/import heuristic can also select a compiler used only on cache misses. The build continues only if the offline split covers every shader observed in this boot. Later gameplay is unverified')
+                return observed
+        if not got or (want and not got >= want):
+            PROG.end(ok=False)
+            with open(log, errors='replace') as f: tail = ''.join(collections.deque(f, maxlen=40)).rstrip('\n')
+            PROG.say(f'---- last lines of {log} ----\n' + tail)
+            raise BuildError(f'captured only {len(got)} run-time shaders'
+                             + (f', the profile needs {len(want)}' if want else '') + f' (host output: {log})')
+        if want and got - want: say(f'[RED] captured files the profile\'s shader map does not name: {", ".join(sorted(got - want))}')
+        if gl_cap is not None: _finish_glslc_gl_capture(gl_cap, d, g)
+        swap_in(cap, d / 'glslc_capture'); rmtree(rd)
+        PROG.end(f'{len(got)} shaders in {hms(time.time() - t0)}')
+    finally:
+        if gl_cap is not None and gl_cap.exists(): rmtree(gl_cap)
 
 
 def check_glslc_coverage(observed, g):
@@ -3144,7 +3196,7 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     return out
 
 
-def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=None):
+def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=None, default_keys=''):
     """Shaders no game file holds, made at run time: a Vulkan game without SPIR-V files (Super Mario Galaxy: Hagi's GX shaders, from its pipeline database) or an OpenGL game whose GLSL is put
     together at run time (Balatro: LÖVE adds its header and its built-in code to each of the game's shader files, in Lua). The game boots in the Mac host (headless and silent, starting with
     no packed shader library) with DM_VK_CAPTURE or DM_GL_CAPTURE. GL compiles any missing stage before handing control back to the game. Both save the sources to <version dir>/vk_capture
@@ -3163,7 +3215,7 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=Non
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     # Everything the run writes stays in <id>_build, including the temporary GL compiler outputs.
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(msl or rd / 'msl'), **{C['env']: str(cap)})
-    if route := g.get(f'{api}_capture_route', ''): henv['DM_KEYS'] = route
+    if route := g.get(f'{api}_capture_route', '') or default_keys: henv['DM_KEYS'] = route
     if msl: henv['DM_NVN_SHMAP'] = str(g.table('shader_map.tsv'))
     if aoc: henv['DM_AOC_DIR'] = str(aoc)
     if api == 'gl':   # id Tech 4's BFG renderer: every render program converted by the game itself (exit 1: main has no such renderer)
@@ -5228,7 +5280,13 @@ def _main(args, cleanup):
     if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
     if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
         PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)
-    observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
+    observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g,
+                                   capture_gl=bool((provisional or derived) and not gl_want)) if glslc else None
+    if glslc and not nvn_gl and (provisional or derived):
+        gl_want = capture_wanted(g, 'gl')
+        if gl_want or glslc_log_saw_gl_shaders(logs / 'glslc_capture.log'):
+            nvn_gl = True
+            PROG.add(2)
     dlc_uedec = not uedec and gfx == 'nvn' and _dlc_has_ue_archives(dlc_roms, game / 'ExeFS/main', repo)
     if dlc_uedec: PROG.add(1)
     if uedec or dlc_uedec:
@@ -5303,7 +5361,11 @@ def _main(args, cleanup):
         ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt), prepare_xcode, env))
         if nvn_gl:
             mac_out = ios if mac else sh / 'cache'
-            cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl', msl=mac_out, aoc=aoc)
+            cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl', msl=mac_out, aoc=aoc,
+                                  default_keys=GLSLC_KEYS if (provisional or derived) and not gl_want else '')
+            if (provisional or derived) and not gl_want:
+                if not record_gl_capture(g, cap, 'at run time'):
+                    raise BuildError(f'captured only empty GLSL shaders in {cap}')
             build_gl_shaders(py, repo, [cap], sh, env, logs, g, mac=mac, mac_out=mac_out)
     motion = MOTION if args.motion is None else args.motion
     jit = uses_jit(game / 'ExeFS')

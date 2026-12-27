@@ -2791,6 +2791,15 @@ int main(void) {
         CHECK(h_hid_MouseStatesHandle(state, 1, &handle) == 0, "a disconnected mouse has no history by handle");
         CHECK(!memcmp(state, (uint64_t[]){1, 2, 3, 4, 5}, sizeof state), "zero mouse samples leave the caller's history untouched");
     }
+    {   // Single mouse state by handle (SDK 22, e.g. Ooe / libunas.nro): zeroes 0x28 bytes and advances the sampling number.
+        const uint32_t handle = 0;
+        uint64_t first[5] = {1, 2, 3, 4, 5}, second[5] = {9, 9, 9, 9, 9};
+        h_hid_MouseStateHandle(first, &handle);
+        h_hid_MouseStateHandle(second, &handle);
+        CHECK(first[0] > 0 && second[0] == first[0] + 1, "single mouse state by handle advances the sampling number");
+        CHECK(!first[1] && !first[2] && !first[3] && !first[4] && !second[1] && !second[2] && !second[3] && !second[4],
+              "single mouse state by handle zeroes all fields after the sampling number");
+    }
     {   // Nmouse with no device (SDK 21's forms): the pointer range is kept, the merged handle 0 takes settings, the standard mouse and the handle queries report nothing
         int w = 0, h = 0; uint64_t std = 7; uint32_t npad = 9;
         h_hid_NmouseInitT(NULL, 0, 1920, 1080, 1); h_hid_NmouseGetRange(&w, &h);

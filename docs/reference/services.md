@@ -1856,6 +1856,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Origins:** diagnosis and Mac–iPhone Super Smash Bros. Ultimate 13.0.5 verification by [moomof, PR #4020](https://github.com/seedds/nxnative/pull/4020).
 - **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) 13.0.5 (Mac–iPhone 16 Pro Local Wireless match verified by the contributor on a `12809b7`-based build with `DM_LAN_PEERS`; live two-device retest on `main` pending).
 
+### Local wireless: a room's answer that comes as `Connect` gives up
+
+- **Symptom:** under `DM_NETWORK=lan`, `nn::ldn::Connect` fails (`0x82CB`; the log has `ldn: connect to … failed (no SyncNetwork)`), yet `GetState` says `StationConnected` and stays there. `GetNetworkInfo` describes the room, the state event was signaled, and every further `Connect` fails with `0x40CB` (invalid state) until the game calls `Disconnect` or `CloseStation`.
+- **Cause:** `ldn_connect` waits 2 s for the host's first `SyncNetwork`, then stops the station thread and answers "failed". `ldn_stop_sta_locked` releases the lock while it waits for that thread to end, and the thread checked `sta_stop` only at the top of its loop. A `SyncNetwork` it had just read, or that came before it woke, was still handled: state `StationConnected`, room and node changes stored, event signaled, with no thread and no socket behind them. In the other callers the same late packet did less: `Disconnect`, `CloseStation` and `Finalize` set the state after the wait, so it only signaled the event once more, and a `Connect` still waiting on another thread returned success for a station that was just closed.
+- **Fix:** the station thread checks `sta_stop` under the lock before it handles a `SyncNetwork`, and drops the packet when it is set. The Sync now either comes before the decision, and `Connect` succeeds, or it changes nothing. The access point needs no such check: its thread never sets the state, and whoever stops it clears the room afterwards.
+- **Check:** `t_ldn` (ASan/UBSan and TSan) holds the station thread with a `SyncNetwork` just read while `Disconnect` stops it and while `Connect` gives up, then checks the state, `GetNetworkInfo`, the room's peers, the signals and that the next `Connect` joins.
+- **Found on:** reading the code; no game is known to show it.
+
 ### Network mode: the game's sockets on the host's own
 
 - **Symptom:** with every socket served inside the process, a game's LAN mode finds no other console: `Socket` works, but nothing it sends leaves the Mac, and `nifm` reports no network, so a LAN menu stays empty or refuses to open.

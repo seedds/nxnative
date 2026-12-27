@@ -54,7 +54,8 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_pso_ds.h"
 #include "msl_image.h"
 #include "../../host/programs_tsv.h"
-#include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
+const char *dm_sh_chain(void);   // defined in dmsh_chain.c (the sole consumer of dmsh_chain.h) so a chain bump does not invalidate nvn_mtl.m or the gfx tests that include it
+#define DMSH_CHAIN dm_sh_chain()
 #include <game_profile.h>   // runtime game profile (profile id, the profile's switches)
 // Texture slot table per stage: 0-127 the combined handles (nvnCommandBufferBindTexture), 128-255 the separate texture binds (NVN_SEPTEX_SLOT0, nvn_obj.h)
 #define NTEX 256
@@ -14956,7 +14957,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     if (sib) msl_sib_tables_load(sib);
     NSData *jd = msl_data([NSString stringWithFormat:@"%@/%@.json", dir, pc]);
     NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
-    if (j && stage == 2 && [j[@"gs_slice"] isKindOfClass:[NSDictionary class]] && [j[@"chain"] isEqual:@DMSH_CHAIN]) {   // a slice-writing geometry shader has no library: a stub prog_fold_gs replaces
+    if (j && stage == 2 && [j[@"gs_slice"] isKindOfClass:[NSDictionary class]] && [j[@"chain"] isEqual:@(DMSH_CHAIN)]) {   // a slice-writing geometry shader has no library: a stub prog_fold_gs replaces
         NvShader *o = [[NvShader alloc] initCompact]; o->stage = 2; o->lay_loc = -1; o->msl_lib = lib_idx; strlcpy(o->key, pc.UTF8String, sizeof o->key);
         o->gs_loc = [j[@"gs_slice"][@"loc"] intValue]; o->gs_comp = [[j[@"gs_slice"][@"comp"] description] UTF8String][0];
         return o;
@@ -14965,7 +14966,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
     id<MTLLibrary> lib = lib_from_file(lp, &e);
     if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
-    if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
+    if (![j[@"chain"] isEqual:@(DMSH_CHAIN)]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
     if (layer && !j[@"entry_layer"]) { MLOG("[RED] vertex shader %s has no layer entry points", pc.UTF8String); return nil; }
     NvShader *o = [[NvShader alloc] initCompact]; o->gs_loc = o->lay_loc = -1; o->msl_lib = lib_idx;
     if (stage == NVN_RT_RESOURCE_STAGE && [j[@"rt"] isKindOfClass:NSDictionary.class]) o->rtMetadata = [j[@"rt"] copy];
@@ -22970,7 +22971,7 @@ static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString st
 static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) {
     NSDictionary *vj = pre_json(vk), *fj = pre_json(fk);
     if ((!vj && pre_lib_absent(vk, @"_b.json")) || (!fj && pre_lib_absent(fk, @"_b.json"))) return nil;
-    if (!vj || !fj || ![vj[@"chain"] isEqual:@DMSH_CHAIN] || ![fj[@"chain"] isEqual:@DMSH_CHAIN]) return nil;
+    if (!vj || !fj || ![vj[@"chain"] isEqual:@(DMSH_CHAIN)] || ![fj[@"chain"] isEqual:@(DMSH_CHAIN)]) return nil;
     if (vj[@"mesh_stage"]) return nil;   // a mesh shader's pair (shader_pairs.tsv holds them for its padding): mesh pipelines are built at the draw (nvn_geometry.inc mtk_pso), no base
     NSString *ventry = zero && vj[@"entry_z"] ? vj[@"entry_z"] : vj[@"entry"], *fentry = fj[@"entry"] ?: @"main0";
     int pull = [vj[@"pull"] isKindOfClass:[NSDictionary class]];
@@ -23776,8 +23777,9 @@ static int warm_keys_env_hash(uint8_t out[32]) {
 #endif
     if (!g_msl_dir.length) return 0;
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
-    const char tag[] = "DMWARMK3:" DMSH_CHAIN;
-    CC_SHA256_Update(&ctx, tag, (CC_LONG)sizeof tag);
+    const char *ch = DMSH_CHAIN;
+    CC_SHA256_Update(&ctx, "DMWARMK3:", 9);
+    CC_SHA256_Update(&ctx, ch, (CC_LONG)(strlen(ch) + 1));
     uint64_t flags[7] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on(), (uint64_t)(pool_mark_skip_mode() != 0), (uint64_t)bc_sw_mode(), (uint64_t)pso_whole_on()};
     CC_SHA256_Update(&ctx, flags, sizeof flags);
     size_t bclen = 0; const void *bcb = host_msl_bytes("bias_clamp", &bclen);
@@ -25206,7 +25208,7 @@ static int pre_export_lists(NSArray<NSString *> *paths, int threads, NSString *o
     NSMutableDictionary *fds = [NSMutableDictionary dictionaryWithObject:ex->lfns_arr forKey:@"library_function_descriptors"];
     if (ex->sfns_arr.count) fds[@"specialized_function_descriptors"] = ex->sfns_arr;
     NSString *depth = atomic_load(&g_depth_zero) ? @"near=0" : @"near=-w";
-    NSDictionary *doc = @{@"format": @1, @"chain": @DMSH_CHAIN, @"depth": depth, @"lines": @(lines),
+    NSDictionary *doc = @{@"format": @1, @"chain": @(DMSH_CHAIN), @"depth": depth, @"lines": @(lines),
                           @"libraries": ex->libs_arr, @"function_descriptors": fds, @"pipelines": ex->pipelines};
     NSError *je = nil; NSData *jdata = [NSJSONSerialization dataWithJSONObject:doc options:NSJSONWritingSortedKeys error:&je];
     if (!jdata || ![jdata writeToFile:[out_dir stringByAppendingPathComponent:@"prewarm_export.json"] atomically:YES]) {

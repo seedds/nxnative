@@ -80,7 +80,7 @@ static int fixtures(NSString *dir) {
     for (NSString *stage in @[@"vs", @"fs", @"ms", @"cs", @"cs-pm"]) {
         NSString *entry = [stage isEqualToString:@"cs-pm"] ? @"cs_pm" : stage;
         NSArray *binds = [stage isEqualToString:@"cs-pm"] ? @[@{@"kind": @"tex_pool", @"arg_id": @0, @"elem": @"texture2d<float>"}] : @[];
-        NSMutableDictionary *reflection = [@{@"chain": @DMSH_CHAIN, @"route": @"B", @"entry": entry, @"entry_z": entry, @"bindings": binds, @"vertex_inputs": @[]} mutableCopy];
+        NSMutableDictionary *reflection = [@{@"chain": @(DMSH_CHAIN), @"route": @"B", @"entry": entry, @"entry_z": entry, @"bindings": binds, @"vertex_inputs": @[]} mutableCopy];
         if ([stage isEqualToString:@"ms"]) { reflection[@"mesh_stage"] = @{@"kind": @"ms", @"threads": @1}; reflection[@"entry_z"] = @"ms_z"; reflection[@"entry_object"] = @"ms_o"; }
         NSData *json = [NSJSONSerialization dataWithJSONObject:reflection options:0 error:nil];
         if (![json writeToFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"warm-%@.json", stage]] atomically:YES]) return 0;
@@ -228,7 +228,7 @@ static void singleflight(NSString *dir) {
     // Missing geometry reflection returns nil quietly. Warm callers share its negative result;
     // a later demand caller still retries, and succeeds once real reflection appears.
     EXPECT("failed warm load", 1, warm_shader(@"retry-gs", 2) == nil);
-    NSDictionary *reflection = @{@"chain": @DMSH_CHAIN, @"gs_slice": @{@"loc": @0, @"comp": @"x"}};
+    NSDictionary *reflection = @{@"chain": @(DMSH_CHAIN), @"gs_slice": @{@"loc": @0, @"comp": @"x"}};
     NSString *path = [dir stringByAppendingPathComponent:@"retry-gs.json"];
     EXPECT("retry reflection written", 1, [[NSJSONSerialization dataWithJSONObject:reflection options:0 error:nil] writeToFile:path atomically:YES]);
     EXPECT("failure stays cached for this warm phase", 1, warm_shader(@"retry-gs", 2) == nil);

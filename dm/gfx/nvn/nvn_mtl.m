@@ -6996,12 +6996,14 @@ static void hm_rel(void *v) { CFRelease(v); }   // hm_get_id, hm_put_id and hm_d
 // own_alias_drop_pool_locked (nvn_owner.h), and so are retirement's waiting objects (own_retire_locked). What stays here under g_smu: the shared packaged textures
 // (g_pkg_share, weak, partitioned by pool) and the image descriptions (g_image_desc)
 static nvn_hmap g_pkg_share = {.klen = 8};   // pool address → malloc'ed nvn_hmap (alias_key → NvPkgRef)
-// Live GPU-only image descriptions, including those not used yet. A dynamic-resolution family declares its largest image before any particular resolution is used.
-// Keeping only descriptions here lets its first allocation cover that family exactly, without allocating every resolution or rounding to a power of two.
-// Indexed by both serial (for O(1) delete on Finalize) and pool (for O(k) pool finalize and resolution-family lookup) under g_smu.
-typedef struct image_desc_ent { tex_t t; struct image_desc_ent *prev, *next; } image_desc_ent;
-static nvn_hmap g_image_desc = {.klen = 8};        // serial → malloc'ed image_desc_ent, under g_smu
-static nvn_hmap g_image_desc_pool = {.klen = 8};   // pool → head of image_desc_ent list, under g_smu
+// Live image descriptions eligible for resolution families, including those not used yet. A dynamic-resolution family declares its largest image before any particular
+// resolution is used. Keeping only descriptions here lets its first allocation cover that family exactly, without allocating every resolution or rounding to a power of two.
+// Indexed by serial (O(1) delete on Finalize), pool (O(k) pool finalize), and {pool, off} (O(siblings) family lookup) under g_smu.
+typedef struct { uint64_t pool; int64_t off; } image_desc_loc;
+typedef struct image_desc_ent { tex_t t; struct image_desc_ent *pool_prev, *pool_next, *loc_prev, *loc_next; } image_desc_ent;
+static nvn_hmap g_image_desc = {.klen = 8};                         // serial → malloc'ed image_desc_ent, under g_smu
+static nvn_hmap g_image_desc_pool = {.klen = 8};                    // pool → head of pool_next list, under g_smu
+static nvn_hmap g_image_desc_loc = {.klen = sizeof(image_desc_loc)}; // {pool, off} → head of loc_next list, under g_smu
 // GPU-written compressible images and render targets, with or without the image flag: Ocarina of Time's dynamic-resolution depth buffer (COMPRESSIBLE alone, a VIRTUAL pool) made
 // 15 live Depth32Float descriptions of 1,882-1,920 pixels at one offset, 14.5 MB each, until they shared a heap. Display, video, linear and sparse images keep their own path
 enum { IMAGE_NOT_SHARED = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET };
@@ -7009,22 +7011,41 @@ static int image_shape(const tex_t *t) {
     return t && t->pool && !t->has_layout && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(t->d.flags & IMAGE_NOT_SHARED)
         && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride;
 }
+// The descriptions a resolution family may gather (image_texture): image_shape's compressible targets plus uncompressed writable images without COMPRESSIBLE, in
+// GPU-only or CPU-visible pools. Indiana Jones and the Great Circle registers each dynamic-resolution target at up to 64 sizes over one offset with IMAGE alone in
+// CPU_UNCACHED pools (6,652 extra textures, 9.6 GB, where the console holds one allocation). Block-compressed formats cannot be render targets or storage images.
+static int family_shape(const tex_t *t) {
+    return t && t->pool && !t->has_layout && (t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE)) && !(t->d.flags & IMAGE_NOT_SHARED)
+        && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride
+        && !fmt_compressed(t->d.format);
+}
 static void image_desc_unlink_locked(image_desc_ent *e) {
     uint64_t pk = (uint64_t)(uintptr_t)e->t.pool;
-    if (e->prev) e->prev->next = e->next;
-    else if (e->next) nvn_hm_put(&g_image_desc_pool, &pk, e->next);
+    if (e->pool_prev) e->pool_prev->pool_next = e->pool_next;
+    else if (e->pool_next) nvn_hm_put(&g_image_desc_pool, &pk, e->pool_next);
     else nvn_hm_del(&g_image_desc_pool, &pk);
-    if (e->next) e->next->prev = e->prev;
-    e->prev = e->next = NULL;
+    if (e->pool_next) e->pool_next->pool_prev = e->pool_prev;
+    e->pool_prev = e->pool_next = NULL;
+    image_desc_loc lk = {pk, e->t.off};
+    if (e->loc_prev) e->loc_prev->loc_next = e->loc_next;
+    else if (e->loc_next) nvn_hm_put(&g_image_desc_loc, &lk, e->loc_next);
+    else nvn_hm_del(&g_image_desc_loc, &lk);
+    if (e->loc_next) e->loc_next->loc_prev = e->loc_prev;
+    e->loc_prev = e->loc_next = NULL;
 }
 static void image_desc_put_locked(image_desc_ent *e) {
     image_desc_ent *old = nvn_hm_put(&g_image_desc, &e->t.serial, e);
     if (old) { image_desc_unlink_locked(old); free(old); }
     uint64_t pk = (uint64_t)(uintptr_t)e->t.pool;
-    image_desc_ent *head = nvn_hm_get(&g_image_desc_pool, &pk);
-    e->prev = NULL; e->next = head;
-    if (head) head->prev = e;
+    image_desc_ent *phead = nvn_hm_get(&g_image_desc_pool, &pk);
+    e->pool_prev = NULL; e->pool_next = phead;
+    if (phead) phead->pool_prev = e;
     nvn_hm_put(&g_image_desc_pool, &pk, e);
+    image_desc_loc lk = {pk, e->t.off};
+    image_desc_ent *lhead = nvn_hm_get(&g_image_desc_loc, &lk);
+    e->loc_prev = NULL; e->loc_next = lhead;
+    if (lhead) lhead->loc_prev = e;
+    nvn_hm_put(&g_image_desc_loc, &lk, e);
 }
 static void image_desc_del_locked(uint64_t serial) {
     image_desc_ent *e = nvn_hm_del(&g_image_desc, &serial);
@@ -7035,7 +7056,9 @@ static void image_desc_del_locked(uint64_t serial) {
 static void image_desc_drop_pool(const void *pool) {   // caller holds g_smu
     uint64_t pk = (uint64_t)(uintptr_t)pool;
     for (image_desc_ent *e = nvn_hm_del(&g_image_desc_pool, &pk); e;) {
-        image_desc_ent *nx = e->next;
+        image_desc_ent *nx = e->pool_next;
+        image_desc_loc lk = {pk, e->t.off};
+        nvn_hm_del(&g_image_desc_loc, &lk);
         nvn_hm_del(&g_image_desc, &e->t.serial);
         free(e);
         e = nx;
@@ -7062,7 +7085,7 @@ uint64_t own_hook_frame(void) { return atomic_load(&g_cur_frame); }
 void mtl_tex_init(const tex_t *t) {
     if (!t->serial) return;
     movie_tex_reinit(t);
-    image_desc_ent *desc = image_shape(t) ? calloc(1, sizeof *desc) : NULL; if (desc) desc->t = *t;
+    image_desc_ent *desc = family_shape(t) ? calloc(1, sizeof *desc) : NULL; if (desc) desc->t = *t;
     os_unfair_lock_lock(&g_smu);
     own_tex_live_put_locked(t);
     if (desc) image_desc_put_locked(desc);
@@ -11432,10 +11455,10 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage
         MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
         if (sz.size > capacity) { capacity = sz.size; largest = d; }
     });
-    { uint64_t pk = (uint64_t)(uintptr_t)t->pool;
-      for (const image_desc_ent *e = nvn_hm_get(&g_image_desc_pool, &pk); e; e = e->next) {
+    { image_desc_loc lk = {(uint64_t)(uintptr_t)t->pool, t->off};
+      for (const image_desc_ent *e = nvn_hm_get(&g_image_desc_loc, &lk); e; e = e->loc_next) {
           const tex_t *other = &e->t;
-          if (other->off != t->off || other->d.format != t->d.format) continue;
+          if (other->d.format != t->d.format) continue;
           MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
           if (other->d.samples <= 1) od.usage |= add_usage | (((add_usage & MTLTextureUsageShaderWrite) && pf_atomic(od.pixelFormat)) ? MTLTextureUsageShaderAtomic : 0);
           od.allowGPUOptimizedContents = NO;
@@ -11512,12 +11535,13 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage
     static int logged;
     if (logged++ < 8) MLOG("resolution family decompressed for bindless image writes: pool=%p+%#llx format %#x (%lu sibling(s), %.1f MB)", (const void *)t->pool, (unsigned long long)t->off, t->d.format, (unsigned long)old_list.count, capacity / 1048576.0);
 }
-// Distinct compressible image descriptions at one NVN address alias physical memory, even while all their descriptor objects are live (LM3's resolution families).
+// Distinct compressible or writable image descriptions at one NVN address alias physical memory, even while all their descriptor objects are live (LM3's resolution families).
 // Single-description storage keeps the ordinary allocation. Families share an exact-sized placement heap, found through the existing alias table rather than a pool-lifetime owner.
-// Different formats, offsets, CPU-visible, sparse-tiled, linear, display, layered and multisample images keep their existing path. A virtual pool can hold ordinary images too.
+// Different formats, offsets, block-compressed, sparse-tiled, linear, display, layered and multisample images keep their existing path. A virtual pool can hold ordinary images too.
+// A CPU-visible pool's images join only a family (sizes that differ at one offset, or a family heap already there): one description alone is filled from its storage as before (tex_init_fill).
 // A changed layout is initialized by its GPU writer. Creating its descriptor must not zero another alias's live content in the earlier upload batch.
 static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
-    if (!image_shape(t) || !t->pool->mem || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return nil;
+    if (!family_shape(t) || !t->pool->mem) return nil;
     // Resolution families keep Metal's lossless compression by default (DM_NVN_FAMILY_NOCOMPRESS=1 forces uncompressed). Each family heap tracks the geometry whose compressed blocks
     // currently live in it (valid_wh): cross-size render-pass loads clear to 0 instead of decoding another size's compressed blocks (ASTRAL CHAIN's 1600x900 HDR glow after the 1440x810
     // pause menu, and Ocarina of Time's bloom chain), partial cross-size writes zero first, and cross-size reads return zeros without disturbing the live size
@@ -11544,15 +11568,20 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     });
     if (owner && !nocomp && !owner->compressed && du) d = du;
     if (!owner) {
-        uint64_t pk = (uint64_t)(uintptr_t)t->pool;
-        for (const image_desc_ent *e = nvn_hm_get(&g_image_desc_pool, &pk); e; e = e->next) {
-            const tex_t *other = &e->t;
-            if (other->off != t->off || other->d.format != t->d.format) continue;
-            family |= other->d.width != t->d.width || other->d.height != t->d.height;
-            MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
-            if (nocomp) od.allowGPUOptimizedContents = NO;
-            MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
-            if (sz.size > capacity) { capacity = sz.size; largest = od; }
+        image_desc_loc lk = {(uint64_t)(uintptr_t)t->pool, t->off};
+        const image_desc_ent *head = nvn_hm_get(&g_image_desc_loc, &lk);
+        for (const image_desc_ent *e = head; e; e = e->loc_next) {
+            if (e->t.d.format == t->d.format && (e->t.d.width != t->d.width || e->t.d.height != t->d.height)) { family = 1; break; }
+        }
+        if (family) {
+            for (const image_desc_ent *e = head; e; e = e->loc_next) {
+                const tex_t *other = &e->t;
+                if (other->d.format != t->d.format) continue;
+                MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
+                if (nocomp) od.allowGPUOptimizedContents = NO;
+                MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
+                if (sz.size > capacity) { capacity = sz.size; largest = od; }
+            }
         }
     }
     os_unfair_lock_unlock(&g_smu);

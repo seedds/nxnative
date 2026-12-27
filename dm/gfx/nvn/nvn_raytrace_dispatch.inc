@@ -62,8 +62,9 @@ static void rtd_table_say(const char *name, id<MTLBuffer> buf, rtd_view v, uint3
         bad++;
         if (ns++ < 6) used += (size_t)snprintf(shown + used, used < sizeof shown ? sizeof shown - used : 0, " [%llu] %08x %08x %08x %08x", (unsigned long long)i, w[0], w[1], w[2], w[3]);
     }
-    MLOG("ray tracing: %s %#llx stride %#llx, %llu records: %llu handles of this program, %llu without a closest hit, %llu zero, %llu other%s", name, (unsigned long long)v.address,
-         (unsigned long long)v.stride, (unsigned long long)n, (unsigned long long)ok, (unsigned long long)null_, (unsigned long long)zero, (unsigned long long)bad, shown);
+    MLOG("ray tracing: %s %#llx stride %#llx, %llu records: %llu handles of this program, %llu without a closest hit, %llu zero, %llu other%s; the GPU reads %s", name, (unsigned long long)v.address,
+         (unsigned long long)v.stride, (unsigned long long)n, (unsigned long long)ok, (unsigned long long)null_, (unsigned long long)zero, (unsigned long long)bad, shown,
+         (const void *)(c + v.off) == (const void *)(uintptr_t)v.address ? "the game's own memory" : "a copy of the game's memory");
 }
 static void dispatch_rays(const p_rt_dispatch *given) {
     if (!given->width || !given->height || !given->depth) return;

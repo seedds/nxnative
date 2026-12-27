@@ -171,7 +171,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 return (sum, upper);
             }
             // allowNull: a hit group with no closest hit (an any-hit module alone) has the handle of logical ID 0 (mtl_rt_group_handle)
-            Operand ReadHandle(int baseOffset, Operand byteOffset, RayTracingStage stage, int extentWord, bool allowNull = false)
+            // allowZero: an all-zero record is a null shader (a miss table entry the game leaves empty, as DXR and Vulkan allow): ID 0
+            Operand ReadHandle(int baseOffset, Operand byteOffset, RayTracingStage stage, int extentWord, bool allowNull = false, bool allowZero = false)
             {
                 Require(Equal(And(byteOffset, Const(31)), Const(0)), 3, byteOffset);
                 if (extentWord >= 0)
@@ -190,12 +191,13 @@ namespace Ryujinx.Graphics.Shader.Translation
                 }
                 Operand header = Word(0), reserved = Word(1), tagLow = Word(2), tagHigh = Word(3);
                 Operand id = And(header, Const(0xffff));
-                Require(And(Equal(c.ShiftRightU32(header, Const(16)), Const((int)stage)),
-                    And(Equal(reserved, Const(0)), And(Equal(tagLow, P(0)), Equal(tagHigh, P(1))))), 4, header);
+                Operand zero = allowZero ? Equal(Or(Or(header, reserved), Or(tagLow, tagHigh)), Const(0)) : Const(0);
+                Require(Or(And(Equal(c.ShiftRightU32(header, Const(16)), Const((int)stage)),
+                    And(Equal(reserved, Const(0)), And(Equal(tagLow, P(0)), Equal(tagHigh, P(1))))), zero), 4, header);
                 Operand primary = Const(0);
                 foreach (RayTracingEntry entry in program.Entries.Where(e => e.Stage == stage && e.OwnerId == e.LogicalId))
                     primary = Or(primary, Equal(id, Const(entry.LogicalId)));
-                Operand none = allowNull ? Equal(id, Const(0)) : Const(0);
+                Operand none = allowNull ? Equal(id, Const(0)) : zero;
                 Require(Or(primary, none), 4, id);
                 Operand maskWord = DynamicP(c.IAdd(Const(RayTracingProgram.MembershipBase), c.ShiftRightU32(id, Const(5))));
                 Require(Or(c.ICompareNotEqual(And(c.ShiftRightU32(maskWord, And(id, Const(31))), Const(1)), Const(0)), none), 4, id);
@@ -279,7 +281,10 @@ namespace Ryujinx.Graphics.Shader.Translation
             SetR(21, skipTo);
             c.Branch(loop);
             c.MarkLabel(miss);
-            SetR(21, ReadHandle(0x40, R(20), RayTracingStage.Miss, 8));
+            // A null miss record: no miss shader runs, and the trace returns to the ray-gen as with no closest hit
+            Operand missed = ReadHandle(0x40, R(20), RayTracingStage.Miss, 8, allowZero: true);
+            c.BranchIfTrue(noClosest, Equal(missed, Const(0)));
+            SetR(21, missed);
             c.Branch(loop);
 
             c.MarkLabel(resume);

@@ -304,6 +304,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                     .Select(e => nativeFunctions[_program.GetFunctionByAddress(e.Address).Id]).ToArray();
                 var complete = new RayTracingHitContext.CompleteSuccessorSet(successors, nativeFunctions, Continuations.Fault);
                 foreach (RayTracingEntry entry in RayTracingProgram.Entries.Where(e => e.Stage == RayTracingStage.ClosestHit))
+                    RayTracingSharedSpills.Forward(cfgs[_program.GetFunctionByAddress(entry.Address).Id].Blocks);
+                foreach (RayTracingEntry entry in RayTracingProgram.Entries.Where(e => e.Stage == RayTracingStage.ClosestHit))
                     RayTracingHitContext.Lower(cfgs[_program.GetFunctionByAddress(entry.Address).Id].Blocks,
                         Continuations.Registers, Continuations.Hit, new(18, 19, 40), complete);
             }

@@ -27,7 +27,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             _resources = resources;
             foreach (RayTracingModuleRange module in program.Modules) _accelerationSlots.Add(module.Address, new());
             Registers = NativeFunctionState.Allocate(resources);
-            Hit = resources.Properties.AddLocalMemory(new MemoryDefinition("current_hit", AggregateType.Array | AggregateType.U32, 22));
+            Hit = resources.Properties.AddLocalMemory(new MemoryDefinition("current_hit", AggregateType.Array | AggregateType.U32, 34));
             Fault = resources.Properties.AddLocalMemory(new MemoryDefinition("continuation_fault", AggregateType.Array | AggregateType.U32, 1));
             // Fixed fields, eight runtime image classes, then a membership bit
             // per backend logical ID. No image format is guessed at build time.
@@ -238,23 +238,31 @@ namespace Ryujinx.Graphics.Shader.Translation
             c.MarkLabel(trace);
             Require(executedRaygen, 6, selected); // Trace depth one.
             Require(Equal(Or(c.BitwiseExclusiveOr(R(18), P(2)), c.BitwiseExclusiveOr(R(19), P(3))), Const(0)), 7, R(18));
-            // Supported native trace variant: mask in8..15, zero SBT offset/
-            // stride and no unknown high flags. Never guess those encodings.
-            Require(Equal(And(R(37), Const(unchecked((int)0xffff00ff))), Const(0)), 6, R(37));
-            c.Add(new Operation(Instruction.RayQueryTrace, null, Const(resources.Hit), Const(1),
+            // Native trace word: SBT stride in 0..7, mask in 8..15, Vulkan ray flags in 16..23 (Indiana Jones and the
+            // Great Circle's ray-gen GLSL: traceRayEXT(..., gl_RayFlagsOpaqueEXT | CullBackFacingTriangles, 0x15, 0, 2, 0, ...)
+            // is 0x111502). A zero high byte; the SBT offset is not established. Opaque is required (no any-hit runs) and only
+            // Opaque, TerminateOnFirstHit and the triangle-facing culls are supported.
+            Operand rayFlags = And(c.ShiftRightU32(R(37), Const(16)), Const(255));
+            Require(Equal(c.ShiftRightU32(R(37), Const(24)), Const(0)), 6, R(37));
+            Require(Equal(And(rayFlags, Const(~0x35 & 0xff)), Const(0)), 6, R(37));
+            Require(c.ICompareNotEqual(And(rayFlags, Const(1)), Const(0)), 6, R(37));
+            Operand sbtStride = And(R(37), Const(255));
+            c.Add(new Operation(Instruction.RayQueryTrace, null, Const(resources.Hit), rayFlags,
                 And(c.ShiftRightU32(R(37), Const(8)), Const(255)), R(10), R(11), R(12), R(13), R(14), R(15), R(16), R(17)));
             Require(Equal(Hit(21), Const(0)), 8, Hit(0));
             Operand miss = Label();
             c.BranchIfFalse(miss, Equal(Hit(0), Const(1)));
-            Require(Equal(Hit(3), Const(0)), 6, Hit(3)); // Native geometry-index join is not established yet.
             Require(c.ICompareLessUnsigned(Hit(4), P(6)), 7, Hit(4));
             Operand contribution = c.Load(StorageKind.StorageBuffer, RayTracingResources.InstanceSbtBinding, Const(0), Hit(4));
-            Require(Equal(contribution, Const(0)), 6, contribution);
             Require(c.ICompareLessOrEqualUnsigned(Hit(2), Const(0x3fffffff)), 6, Hit(2));
-            SetR(17, Hit(1)); SetR(20, Const(0)); SetR(38, Hit(2));
+            // Hit record: instance contribution + geometry index * SBT stride; R20 carries its byte offset into closest-hit
+            Require(c.ICompareLessUnsigned(Hit(3), Const(0x10000)), 6, Hit(3));
+            Require(c.ICompareLessUnsigned(contribution, Const(0x1000000)), 6, contribution);
+            Operand record = c.IMultiply(c.IAdd(contribution, c.IMultiply(Hit(3), sbtStride)), Core(0x64));
+            SetR(17, Hit(1)); SetR(20, record); SetR(38, Hit(2));
             SetR(39, c.ConditionalSelect(c.ICompareNotEqual(Hit(6), Const(0)), Const(unchecked((int)0xfe000000)), Const(unchecked((int)0xff000000))));
             SetR(40, Hit(4)); SetR(41, Hit(7)); SetR(42, Hit(8));
-            SetR(21, ReadHandle(0x48, Const(0), RayTracingStage.ClosestHit, 10));
+            SetR(21, ReadHandle(0x48, record, RayTracingStage.ClosestHit, 10));
             c.Branch(loop);
             c.MarkLabel(miss);
             SetR(21, ReadHandle(0x40, R(20), RayTracingStage.Miss, 8));

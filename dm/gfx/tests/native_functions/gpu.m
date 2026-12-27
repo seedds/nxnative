@@ -76,13 +76,16 @@ int main(int argc,const char **argv) { @autoreleasepool {
         for(unsigned i=0;i<rays;i++) {
             unsigned base=GUARD+i*stride;
             if(trace) {
-                uint32_t *hit=expected+base+16;memset(hit,0,22*4);
+                uint32_t *hit=expected+base+16;memset(hit,0,34*4);
                 if(i==3)hit[21]=1; // Procedural candidates are diagnosed, not silently accepted/missed.
                 if(i<2) {
                     hit[0]=1;hit[1]=bits(1);hit[4]=i;hit[5]=i?0x76543:0x12345;
                     hit[6]=0;hit[7]=bits(.25f);hit[8]=bits(.25f);
                     const float inverse[2][12]={{1,0,0,0,0,1,0,0,0,0,1,0},{.5f,0,0,-2,0,.25f,0,0,0,0,1,0}};
                     for(unsigned j=0;j<12;j++)hit[9+j]=bits(inverse[i][j]);
+                    // Object-to-world after the fault word: the inverse of the instance's world-to-object rows
+                    const float forward[2][12]={{1,0,0,0,0,1,0,0,0,0,1,0},{2,0,0,4,0,4,0,0,0,0,1,0}};
+                    for(unsigned j=0;j<12;j++)hit[22+j]=bits(forward[i][j]);
                 }
             }else {
                 expected[base+7]=initial[base]+13;expected[base+3]=expected[base+7]+19;
@@ -103,7 +106,7 @@ int main(int argc,const char **argv) { @autoreleasepool {
             BOOL floating=NO;
             if(trace && i>=GUARD && i<words-GUARD) {
                 unsigned field=(i-GUARD)%stride;
-                floating=field==17 || field==23 || field==24 || (field>=25 && field<=36);
+                floating=field==17 || field==23 || field==24 || (field>=25 && field<=36) || (field>=38 && field<=49);
             }
             BOOL equal=floating?(isfinite(number(got[i])) && fabsf(number(got[i])-number(expected[i]))<1e-6f):got[i]==expected[i];
             if(!equal){fprintf(stderr,"%s word%u: got%#x expected%#x\n",stem.UTF8String,i,got[i],expected[i]);bad++;}

@@ -42,13 +42,13 @@ static class Program
 
         if (trace)
         {
-            int hit = resources.Properties.AddLocalMemory(new MemoryDefinition("current_hit", AggregateType.Array | AggregateType.U32, 22));
+            int hit = resources.Properties.AddLocalMemory(new MemoryDefinition("current_hit", AggregateType.Array | AggregateType.U32, 34));
             resources.Properties.RayQueryBinding = new(0, 2); // Support UBO0 and test storage1 keep their bindings.
             Operand first = main.IMultiply(invocation, Const(64));
             Operand Word(int word) => main.Load(StorageKind.StorageBuffer, 1, Const(0), main.IAdd(first, Const(word)));
             main.Add(new Operation(Instruction.RayQueryTrace, null, Const(hit), Const(1), Const(255),
                 Word(0), Word(1), Word(2), Word(3), Word(4), Word(5), Word(6), Word(7)));
-            for (int word = 0; word < 22; word++)
+            for (int word = 0; word < 34; word++)
                 main.Store(StorageKind.StorageBuffer, 1, Const(0), main.IAdd(first, Const(16 + word)),
                     main.Load(StorageKind.LocalMemory, hit, Const(word)));
             main.Return();

@@ -16,16 +16,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         // tmin, direction.xyz, tmax. The software scheduler admits only opaque
         // triangles; a procedural/nonopaque candidate is an explicit fault.
         // Context words: type,t,primitive,geometry,instance,customID,front,u,v,
-        // inverse[12] (row-major 3x4), fault. No opaque BVH representation leaks.
+        // inverse[12] (row-major 3x4), fault, object-to-world[12] (row-major 3x4). No opaque BVH representation leaks.
         private static OperationResult GenerateRayQueryTrace(CodeGenContext context, AstOperation operation)
         {
             if (operation.SourcesCount != 11 || context.RayQueryScene == null ||
-                operation.GetSource(1) is not AstOperand { Type: OperandType.Constant, Value: 1 } ||
                 operation.GetSource(0) is not AstOperand { Type: OperandType.Constant } memory ||
                 !context.Properties.LocalMemories.TryGetValue(memory.Value, out MemoryDefinition definition) ||
-                definition.ArrayLength < 22 || definition.Type != (AggregateType.Array | AggregateType.U32))
+                definition.ArrayLength < 34 || definition.Type != (AggregateType.Array | AggregateType.U32))
             {
-                throw new InvalidOperationException("RayQueryTrace requires a scene and a 22-word private hit context.");
+                throw new InvalidOperationException("RayQueryTrace requires a scene and a 34-word private hit context.");
             }
 
             SpvInstruction u32 = context.TypeU32(), f32 = context.TypeFP32(), boolean = context.TypeBool();
@@ -42,7 +41,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction Vector(int first) => context.CompositeConstruct(context.TypeVector(f32, 3),
                 Src(first, AggregateType.FP32), Src(first + 1, AggregateType.FP32), Src(first + 2, AggregateType.FP32));
 
-            for (int word = 0; word < 22; word++) Store(word, zero);
+            for (int word = 0; word < 34; word++) Store(word, zero);
             context.RayQueryInitializeKHR(query, context.Load(context.TypeAccelerationStructureKHR(), context.RayQueryScene),
                 Src(1, AggregateType.U32), Src(2, AggregateType.U32), Vector(3), Src(6, AggregateType.FP32),
                 Vector(7), Src(10, AggregateType.FP32));
@@ -79,11 +78,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Store(8, Bits(context.CompositeExtract(f32, barycentric, 1)));
             SpvInstruction inverse = context.RayQueryGetIntersectionWorldToObjectKHR(
                 context.TypeMatrix(context.TypeVector(f32, 3), 4), query, committed);
+            SpvInstruction forward = context.RayQueryGetIntersectionObjectToWorldKHR(
+                context.TypeMatrix(context.TypeVector(f32, 3), 4), query, committed);
             for (int row = 0; row < 3; row++)
             {
                 for (int column = 0; column < 4; column++)
                 {
                     Store(9 + row * 4 + column, Bits(context.CompositeExtract(f32, inverse, column, row)));
+                    Store(22 + row * 4 + column, Bits(context.CompositeExtract(f32, forward, column, row)));
                 }
             }
             context.Branch(merge);

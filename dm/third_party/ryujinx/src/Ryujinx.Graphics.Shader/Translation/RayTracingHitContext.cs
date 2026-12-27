@@ -19,7 +19,9 @@ namespace Ryujinx.Graphics.Shader.Translation
         private const ulong InverseIndexAddress = 0x180 + 12;
         private const ulong InverseMatrixAddress = 0x180 + 16;
         private const int InstanceRecordBytes = 64;
-        private const int HitIdWord = 5, HitInverseMatrixWord = 9;
+        // Instance record +0x10: its object-to-world rows (three of four floats), read straight from the record
+        private const ulong ForwardMatrixAddress = 0x180 + 16;
+        private const int HitPrimitiveWord = 2, HitIdWord = 5, HitInverseMatrixWord = 9, HitForwardMatrixWord = 22, PrimitiveSlot = 38;
 
         public readonly record struct ClosestEntrySeed(int RootLowSlot, int RootHighSlot, int InstanceIndexSlot);
         public sealed record FunctionCfg(int Id, BasicBlock[] Blocks);
@@ -136,12 +138,16 @@ namespace Ryujinx.Graphics.Shader.Translation
                 }
             }
 
-            public HashSet<Operand> Needed(HashSet<INode> deleted = null, HashSet<INode> replaced = null, bool ignoreTerminalFaultFlushes = false)
+            public HashSet<Operand> Needed(HashSet<INode> deleted = null, HashSet<INode> replaced = null, bool ignoreTerminalFaultFlushes = false,
+                                           int passThroughState = -1)
             {
                 HashSet<Operand> needed = new();
                 Stack<Operand> work = new();
                 foreach (var (_, node) in Nodes)
                 {
+                    // passThroughState: writing a value back to the shared state is not a use of it (the next function's own reads are checked)
+                    if (passThroughState >= 0 && node.Value is Operation { Inst: Instruction.Store, StorageKind: StorageKind.LocalMemory } back &&
+                        back.SourcesCount == 3 && TryStateSlot(back, passThroughState, out _)) continue;
                     if (deleted?.Contains(node.Value) != true && (!ignoreTerminalFaultFlushes || !_terminalFaultFlushes.Contains(node.Value)) && IsObservable(node.Value))
                         foreach (Operand source in Sources(node.Value)) work.Push(source);
                 }
@@ -154,13 +160,13 @@ namespace Ryujinx.Graphics.Shader.Translation
                 return needed;
             }
 
-            public HashSet<int> LiveInputs(int stateMemory)
+            public HashSet<int> LiveInputs(int stateMemory, bool callsKeepAll = true)
             {
                 if (Imports.Count != NativeFunctionState.Words) throw Unsupported("incomplete native entry import bank");
-                HashSet<Operand> needed = Needed(ignoreTerminalFaultFlushes: true);
+                HashSet<Operand> needed = Needed(ignoreTerminalFaultFlushes: true, passThroughState: callsKeepAll ? -1 : stateMemory);
                 foreach (var (block, node) in Nodes)
                 {
-                    if (node.Value is not Operation { Inst: Instruction.Call }) continue;
+                    if (!callsKeepAll || node.Value is not Operation { Inst: Instruction.Call }) continue;
                     HashSet<int> flushed = new();
                     for (var prior = node.Previous; prior != null; prior = prior.Previous)
                     {
@@ -369,6 +375,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             private readonly int _instance;
             private bool _changed;
             public readonly Dictionary<INode, int> Replacements = new();
+            // Nodes that become constants: the AS root's flag bits above its 48-bit address (the host checks root < 2^48)
+            public readonly Dictionary<INode, uint> Constants = new();
             public readonly HashSet<INode> Deleted = new(), DeadCone = new(), Kept = new();
             public readonly SortedSet<int> RemovedSlots = new();
 
@@ -447,7 +455,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             private Wide? Address(Operation operation) => operation.SourcesCount >= 2 &&
                 _pairs.TryGetValue((_expressions.Get(operation.GetSource(0)), _expressions.Get(operation.GetSource(1))), out Wide value) ? value : null;
 
-            public void Run(int stateMemory, HashSet<int> liveSuccessorInputs)
+            public void Run(int stateMemory, HashSet<int> liveSuccessorInputs, HashSet<int> readSuccessorInputs = null)
             {
                 // Native calls use the shared bank implicitly. Propagating an
                 // AS pointer through another callable body requires an explicit
@@ -462,6 +470,29 @@ namespace Ryujinx.Graphics.Shader.Translation
                         _deltas.Add(_expressions.Get(load.Dest), load);
                 }
                 Discover();
+                // RTCore sets bit 23 of the root's high word for an AS whose leaves hold primitive indices indirectly:
+                // a closest hit then loads the index from [R38 & ~7 : root.hi & 0x1ffff] (Indiana Jones and the Great
+                // Circle's closest hits test it first). Our roots are 48-bit addresses, so those bits are zero and R38 is
+                // the index itself; the load reads the scheduler's primitive word.
+                bool RootAnd(Operation op, out uint mask)
+                {
+                    mask = 0;
+                    if (op is not { Inst: Instruction.BitwiseAnd, SourcesCount: 2 }) return false;
+                    for (int i = 0; i < 2; i++)
+                        if (op.GetSource(i) == _rootHigh && op.GetSource(1 - i).Type == OperandType.Constant) { mask = (uint)op.GetSource(1 - i).Value; return true; }
+                    return false;
+                }
+                _graph.Imports.TryGetValue(PrimitiveSlot, out Operand primitive);
+                foreach (var (_, node) in _graph.Nodes)
+                {
+                    if (node.Value is Operation and && RootAnd(and, out uint mask) && (mask & 0xffff) == 0) Constants.Add(and, 0);
+                    if (node.Value is not Operation { Inst: Instruction.Load, StorageKind: StorageKind.GlobalMemory, SourcesCount: 2 } indirect || primitive == null) continue;
+                    if (indirect.GetSource(1).AsgOp is Operation high && RootAnd(high, out uint hm) && hm == 0x1ffff &&
+                        indirect.GetSource(0).AsgOp is Operation { Inst: Instruction.BitwiseAnd, SourcesCount: 2 } low &&
+                        ((low.GetSource(0) == primitive && low.GetSource(1) is { Type: OperandType.Constant, Value: unchecked((int)0xfffffff8) }) ||
+                         (low.GetSource(1) == primitive && low.GetSource(0) is { Type: OperandType.Constant, Value: unchecked((int)0xfffffff8) })))
+                        Replacements.Add(indirect, HitPrimitiveWord);
+                }
                 foreach (var (_, node) in _graph.Nodes)
                 {
                     if (node.Value is not Operation { Inst: Instruction.Load, StorageKind: StorageKind.GlobalMemory } load || Address(load) is not Wide address) continue;
@@ -469,6 +500,9 @@ namespace Ryujinx.Graphics.Shader.Translation
                     else if (address is { Root: 1, Instance: InstanceRecordBytes, DeltaScale: InstanceRecordBytes } && address.Delta != null &&
                         address.Constant >= InverseMatrixAddress && address.Constant < InverseMatrixAddress + 48 && (address.Constant & 3) == 0)
                         Replacements.Add(load, HitInverseMatrixWord + (int)((address.Constant - InverseMatrixAddress) / 4));
+                    else if (address is { Root: 1, Instance: InstanceRecordBytes, Delta: null } &&
+                        address.Constant >= ForwardMatrixAddress && address.Constant < ForwardMatrixAddress + 48 && (address.Constant & 3) == 0)
+                        Replacements.Add(load, HitForwardMatrixWord + (int)((address.Constant - ForwardMatrixAddress) / 4));
                 }
                 HashSet<Operand> taint = new() { _rootLow, _rootHigh };
                 bool changed;
@@ -477,7 +511,11 @@ namespace Ryujinx.Graphics.Shader.Translation
                     changed = false;
                     foreach (var (_, node) in _graph.Nodes)
                     {
-                        if (Replacements.ContainsKey(node.Value) || !Sources(node.Value).Any(taint.Contains)) continue;
+                        // Not through a phi: RTCore reuses R18:R19, so the root meets later data pointers in phis on paths the
+                        // program never takes with the root (Indiana Jones and the Great Circle). Such a read is of the game's own
+                        // AS buffer, an ordinary pool; the fields the closest hits use are recognized above.
+                        if (node.Value is PhiNode) continue;
+                        if (Replacements.ContainsKey(node.Value) || Constants.ContainsKey(node.Value) || !Sources(node.Value).Any(taint.Contains)) continue;
                         foreach (Operand dest in Dests(node.Value)) changed |= taint.Add(dest);
                     }
                 } while (changed);
@@ -491,6 +529,10 @@ namespace Ryujinx.Graphics.Shader.Translation
                         // address and R40 the instance's index in the game's own record order,
                         // so the carry out of an AS-offset add computes the console's bit.
                         // It stays as written; an address itself never reaches a successor.
+                        // Live only because a successor makes a direct call (a call keeps every unflushed slot live): no
+                        // successor reads it before writing it. Keep the scratch value unchanged; it is never an address there.
+                        // Indiana Jones and the Great Circle's closest hits leave instance-record addresses in R18:R19.
+                        if (readSuccessorInputs != null && !readSuccessorInputs.Contains(slot)) { Kept.Add(store); continue; }
                         if (!IsSeedCarry(store.GetSource(2))) throw Unsupported($"AS-derived boundary slot {slot} is live in a successor");
                         Kept.Add(store);
                     }
@@ -499,7 +541,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 foreach (var (_, node) in _graph.Nodes)
                 {
                     INode value = node.Value;
-                    if (Replacements.ContainsKey(value) || Deleted.Contains(value) || Kept.Contains(value) || !Sources(value).Any(taint.Contains)) continue;
+                    if (Replacements.ContainsKey(value) || Constants.ContainsKey(value) || Deleted.Contains(value) || Kept.Contains(value) || !Sources(value).Any(taint.Contains)) continue;
                     if (IsObservable(value) || value is Operation { Inst: Instruction.Load } load &&
                         IsGlobal(load.StorageKind) && Dests(value).Any(needed.Contains))
                         throw Unsupported("unrecognized AS-derived observable operation");
@@ -552,24 +594,32 @@ namespace Ryujinx.Graphics.Shader.Translation
                     ValidateClosure(callee);
                 }
             }
-            HashSet<int> live = new();
+            HashSet<int> live = new(), read = new();
             foreach (FunctionCfg successor in successors.Entries)
             {
                 ValidateClosure(successor);
                 live.UnionWith(GetGraph(successor.Blocks).LiveInputs(stateMemoryId));
             }
+            // What a successor and the helpers it calls read before writing, without the call rule
+            foreach (int id in visited) read.UnionWith(GetGraph(successors.Functions[id].Blocks).LiveInputs(stateMemoryId, callsKeepAll: false));
             Graph entry = GetGraph(closest);
             if (entry.Imports.Count != NativeFunctionState.Words) throw Unsupported("incomplete closest entry import bank");
             Analysis analysis = new(entry, seed);
-            analysis.Run(stateMemoryId, live);
+            analysis.Run(stateMemoryId, live, read);
             // No mutation before all proofs succeed. The private analysis and
             // node snapshots cannot be applied to a later/different SSA graph.
             foreach (Graph graph in graphs.Values) graph.ValidateUnchanged();
             int ids = analysis.Replacements.Values.Count(x => x == HitIdWord);
-            int matrices = analysis.Replacements.Count - ids;
+            int matrices = analysis.Replacements.Values.Count(x => x >= HitInverseMatrixWord && x != HitPrimitiveWord);
             foreach (var (block, node) in entry.Nodes)
             {
                 if (analysis.Deleted.Contains(node.Value)) Optimizer.RemoveNode(block, node);
+                else if (analysis.Constants.TryGetValue(node.Value, out uint constant))
+                {
+                    Operation old = (Operation)node.Value;
+                    foreach (Operand source in Sources(old)) if (source.Type == OperandType.LocalVariable) source.UseOps.Remove(old);
+                    node.Value = new Operation(Instruction.Copy, old.Dest, Const(unchecked((int)constant)));
+                }
                 else if (analysis.Replacements.TryGetValue(node.Value, out int word))
                 {
                     Operation old = (Operation)node.Value;

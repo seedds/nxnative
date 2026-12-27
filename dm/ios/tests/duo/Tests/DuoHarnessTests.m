@@ -1,4 +1,5 @@
 #import <XCTest/XCTest.h>
+#import <AVFAudio/AVFAudio.h>
 #import <GameController/GameController.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
@@ -14,6 +15,7 @@
 #import "DuoHarnessRuntime.h"
 #import "DmRotation.h"
 #include "dm_input.h"
+#include "haptics_apple.h"
 #include "hle.h"
 #include <math.h>
 #include <stdio.h>
@@ -27,6 +29,7 @@ void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
 void dm_gamepad_inactive(void);           // DmGamepad.m
 int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap);   // front_ios.m (dm/host/front.h)
 int front_message(const char *title, const char *text);   // front_ios.m (dm/host/front.h)
+void front_ios_focus_event(int ev);       // front_ios.m, called by main.m's scene delegate
 
 static NSArray<GCController *> *gDuoHarnessControllers;
 static BOOL gDuoHarnessControllerSwizzleInstalled;
@@ -213,6 +216,7 @@ typedef void (^DuoLiveHandler)(id<GCDevicePhysicalInput>, id<GCPhysicalInputElem
 - (NSString *)vendorName { return self.productCategory; }
 - (GCExtendedGamepad *)extendedGamepad { return nil; }
 - (GCMotion *)motion { return nil; }
+- (GCDeviceHaptics *)haptics { return nil; }
 @end
 
 #if DUO_HARNESS_HAS_NATIVE_POSE_API
@@ -270,6 +274,9 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 }
 
 #endif
+
+static float gDuoRumble;   // what the vibration output plays for player 1; written on the rumble queue, read after settledRumble has emptied it
+static void DuoRumbleSink(const dm_haptic_state *state) { gDuoRumble = state->motor[0].amplitude_low; }
 
 @interface DuoHarnessTests : XCTestCase
 @property (nonatomic, strong) id savedLayout;
@@ -1180,8 +1187,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         [root.view layoutIfNeeded];
     }
 
-    dm_setting_live("DM_RUMBLE", "0"); XCTAssertEqual(duo_harness_rumble(), 0);
-    dm_setting_live("DM_RUMBLE", "1"); XCTAssertEqual(duo_harness_rumble(), 1);
+    dm_setting_live("DM_RUMBLE", "0"); XCTAssertEqual(dm_haptics_enabled(), 0);
+    dm_setting_live("DM_RUMBLE", "1"); XCTAssertEqual(dm_haptics_enabled(), 1);
     dm_setting_live("DM_AUDIO_MUTE", "1"); XCTAssertEqual(dm_audio_muted(), 1);
     dm_setting_live("DM_AUDIO_MUTE", "0"); XCTAssertEqual(dm_audio_muted(), 0);
     dm_setting_live("DM_OPMODE", "1"); XCTAssertEqual(dm_opmode(), 1);
@@ -1190,6 +1197,70 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     UILabel *fps = [root valueForKey:@"fps"];
     XCTAssertNotNil(fps); XCTAssertFalse(fps.hidden);
     dm_setting_live("DM_SHOW_FPS", "0"); XCTAssertTrue(fps.hidden);
+}
+
+// Sound (front_ios.m) and vibration (haptics_apple.m) through a call or an alarm, as iOS reports them: an audio session interruption, and the app inactive meanwhile. iOS does not
+// always say that an interruption ended; becoming active again ends it then, for the vibration as for the sound
+- (float)settledRumble {
+    dm_haptics_apple_set_sink(DM_PLAYERS - 1, NULL);   // waits for what is queued before it
+    return gDuoRumble;
+}
+- (void)interruption:(AVAudioSessionInterruptionType)type {
+    [NSNotificationCenter.defaultCenter postNotificationName:AVAudioSessionInterruptionNotification object:AVAudioSession.sharedInstance
+                                                    userInfo:@{AVAudioSessionInterruptionTypeKey: @(type)}];
+}
+- (void)appActive:(BOOL)active {   // as main.m's scene delegate and UIKit report it
+    front_ios_focus_event(active ? 3 : 0);
+    [NSNotificationCenter.defaultCenter postNotificationName:active ? UIApplicationDidBecomeActiveNotification : UIApplicationWillResignActiveNotification
+                                                      object:UIApplication.sharedApplication];
+}
+- (void)expectVibration:(BOOL)vibration sound:(BOOL)sound after:(NSString *)what {
+    dm_vibration_update off = {0, 0, {0, 160, 0, 320}}, on = {0, 0, {0.5, 160, 0, 320}};
+    dm_haptics_send(&off, 1); dm_haptics_send(&on, 1);   // the game's next effect
+    XCTAssertEqual([self settledRumble], vibration ? 0.5f : 0, @"vibration after: %@", what);
+    XCTAssertEqual(duo_harness_audio_suspended(), !sound, @"sound suspended after: %@", what);
+}
+- (void)testVibrationComesBackAfterAnInterruptionWithoutAnEnd {
+    XCTAssertNotNil([self harnessRootViewController]);
+    dm_haptics_apple_set_sink(0, DuoRumbleSink);
+    @try {
+        [self appActive:YES];
+        [self expectVibration:YES sound:YES after:@"start"];
+
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        XCTAssertEqual([self settledRumble], 0, @"the effect that played stops");
+        [self expectVibration:NO sound:NO after:@"an interruption while the app stays active"];
+        [self interruption:AVAudioSessionInterruptionTypeEnded];
+        [self expectVibration:YES sound:YES after:@"its end"];
+
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        [self appActive:NO];
+        [self interruption:AVAudioSessionInterruptionTypeEnded];
+        XCTAssertEqual([self settledRumble], 0);
+        dm_vibration_update on = {0, 0, {0.5, 160, 0, 320}}; dm_haptics_send(&on, 1);
+        XCTAssertEqual([self settledRumble], 0, @"no vibration while the app is inactive");
+        [self appActive:YES];
+        [self expectVibration:YES sound:YES after:@"an interruption that ended, then active"];
+
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        [self appActive:NO];
+        [self appActive:YES];
+        [self expectVibration:YES sound:YES after:@"an interruption with no end, then active"];
+        [self interruption:AVAudioSessionInterruptionTypeEnded];
+        [self expectVibration:YES sound:YES after:@"its end, late"];
+
+        [self appActive:NO];
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        [self appActive:YES];
+        [self expectVibration:YES sound:YES after:@"an interruption with no end while inactive, then active"];
+
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        [self expectVibration:NO sound:NO after:@"the next interruption"];
+    } @finally {
+        [self interruption:AVAudioSessionInterruptionTypeEnded];
+        [self appActive:YES];
+        dm_haptics_apple_set_sink(0, NULL);
+    }
 }
 
 - (void)testGameViewDrawableHonoursAPixelCap {

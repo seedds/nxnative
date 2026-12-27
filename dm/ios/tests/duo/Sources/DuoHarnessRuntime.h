@@ -32,7 +32,7 @@ typedef struct {
 } DuoHarnessState;
 
 DuoHarnessInput duo_harness_input(void);
-int duo_harness_rumble(void);   // the in-game menu's rumble switch (dm_haptics_set_enabled)
+int duo_harness_audio_suspended(void);   // what front_ios.m last told the sound (dm_audio_suspend)
 void dm_set_opmode(int mode);
 int dm_opmode(void);
 DuoHarnessState duo_harness_state(void);

@@ -17,9 +17,12 @@ targets:
       - path: ../../Sources/LauncherSettings.swift
       - path: ../../Sources/DmGamepad.m
       - path: ../../Sources/front_ios.m
+      - path: ../../../host/haptics_apple.m
+      - path: ../../../host/hle_haptics.c
     dependencies:
       - sdk: UIKit.framework
       - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
       - sdk: SwiftUI.framework
       - sdk: CoreMotion.framework
       - sdk: CoreText.framework

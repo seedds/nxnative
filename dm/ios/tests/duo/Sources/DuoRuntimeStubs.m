@@ -99,12 +99,6 @@ uint32_t dm_player_npad(int player) { return player == 0 ? 0x20 : (uint32_t)play
 static int g_opmode;   // handheld, until a test or the in-game menu docks it
 int dm_opmode(void) { return g_opmode; }
 void dm_set_opmode(int mode) { g_opmode = mode; }
-static int g_rumble = 1;
-void dm_haptics_set_enabled(int on) { g_rumble = on; }
-int duo_harness_rumble(void) { return g_rumble; }
-void dm_haptics_apple_init(void) {}
-void dm_haptics_apple_controller(int player, GCController *controller) { (void)player; (void)controller; }
-void dm_haptics_apple_set_sink(int player, void (*sink)(const dm_haptic_state *state)) { (void)player; (void)sink; }
 void dm_joy_set(int player, int side, uint64_t buttons, int32_t sx, int32_t sy) { (void)player; (void)side; (void)buttons; (void)sx; (void)sy; }
 int dm_switch2_start(const dm_switch2_front *front) { (void)front; return 0; }
 void dm_switch2_active(int on) { (void)on; }
@@ -124,8 +118,9 @@ void mtl_present_edr(float potential, float live) { (void)potential; (void)live;
 __thread _Atomic int dm_host_work;
 void dm_gfx_suspend(int on) { (void)on; }
 void dm_fstep_settle(void) {}
-static int g_audio_muted;
-void dm_audio_suspend(int on) { (void)on; }
+static int g_audio_muted, g_audio_suspended;
+void dm_audio_suspend(int on) { g_audio_suspended = on; }
+int duo_harness_audio_suspended(void) { return g_audio_suspended; }
 void dm_audio_mute_set(int on) { g_audio_muted = on ? 1 : 0; }
 int dm_audio_muted(void) { return g_audio_muted; }
 void dm_audio_reset(void) {}

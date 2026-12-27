@@ -44,3 +44,5 @@ settings. It backports NXNative swap-chain image selection (8bd608faa),
 texture edge hashing (7a2c6988c), host timing and wait buckets (b0ce0a639),
 thread scheduling through 319ec4bdd and clock-wait isolation (650aeb8f4).
 The game data is unchanged. This is a runtime update for the existing game.
+Movie playback uses the NXNative e3e0bac65 Winograd kernels by default.
+Set DM_NDVE_WINO=0 to select the previous kernels for comparison.

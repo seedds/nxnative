@@ -179,6 +179,7 @@ kernel void ref_resample(device const half *luma [[buffer(0)]], device const hal
 
 RUNNER = r'''#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <math.h>
 #include <stdlib.h>
 static id<MTLDevice> dev; static id<MTLCommandQueue> q; static id<MTLLibrary> eng, ref;
 static uint64_t rng = 0x9e3779b97f4a7c15ull;
@@ -213,6 +214,11 @@ static void fill_tex(id<MTLTexture> t, int mask10) {
     for (size_t i = 0; i < n; i++) p[i] = mask10 ? (rnd() & 0x3fffffff) | (3u << 30) : rnd();
     [t replaceRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0 withBytes:p bytesPerRow:t.width * 4]; free(p);
 }
+static void fill_tex_f16(id<MTLTexture> t) {
+    size_t n = t.width * t.height; uint16_t *p = malloc(n * 8);
+    for (size_t i = 0; i < n * 4; i++) p[i] = f2h((rnd() % 10001) / 10000.0f);
+    [t replaceRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0 withBytes:p bytesPerRow:t.width * 8]; free(p);
+}
 typedef void (^enc_fn)(id<MTLComputeCommandEncoder>);
 static void run(enc_fn f) {
     id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; f(ce); [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -226,6 +232,118 @@ static void same(const char *what, const void *a, const void *b, size_t n, int e
 }
 typedef struct { uint32_t W, H, tiles_x, tiles_y; } LayerArgs;
 typedef struct { uint32_t W, H; } Dims;
+static void same_f16(const char *what, const uint16_t *a, const uint16_t *b, size_t n, float tol) {
+    float maxd = 0.0f; size_t over = 0, first = 0;
+    for (size_t i = 0; i < n; i++) {
+        float d = fabsf(h2f(a[i]) - h2f(b[i]));
+        if (d > maxd) maxd = d;
+        if (d > tol) { if (!over) first = i; over++; }
+    }
+    if (over) { fails++; printf("FAIL %s: %zu of %zu exceed %.4f (max %.5f, first at %zu)\n", what, over, n, tol, maxd, first); }
+    else printf("ok   %s: %zu within %.4f (max %.5f)\n", what, n, tol, maxd);
+}
+static void check_border_zero(const char *what, const uint16_t *p, int W, int H, int C) {
+    size_t bad = 0;
+    for (int y = 0; y < H + 2 + 16; y++) for (int x = 0; x < W + 2; x++) {
+        if (y >= 1 && y <= H && x >= 1 && x <= W) continue;
+        for (int c = 0; c < C; c++) if (p[((size_t)y * (W + 2) + x) * C + c]) bad++;
+    }
+    if (bad) { fails++; printf("FAIL %s border: %zu non-zero border/spare halves\n", what, bad); }
+}
+static void same_rgba10(const char *what, const uint32_t *a, const uint32_t *b, size_t n, int tol10) {
+    int maxd = 0, maxa = 0; size_t over = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t va = a[i], vb = b[i];
+        int d0 = abs((int)(va & 1023) - (int)(vb & 1023));
+        int d1 = abs((int)((va >> 10) & 1023) - (int)((vb >> 10) & 1023));
+        int d2 = abs((int)((va >> 20) & 1023) - (int)((vb >> 20) & 1023));
+        int da = abs((int)(va >> 30) - (int)(vb >> 30));
+        int d = d0 > d1 ? d0 : d1; if (d2 > d) d = d2;
+        if (d > maxd) maxd = d;
+        if (da > maxa) maxa = da;
+        if (d > tol10 || da > 1) over++;
+    }
+    if (over) { fails++; printf("FAIL %s: %zu of %zu exceed rgb %d/1023 or a 1/3 (max rgb %d/1023, a %d/3)\n", what, over, n, tol10, maxd, maxa); }
+    else printf("ok   %s: %zu within rgb %d/1023, a 1/3 (max rgb %d/1023, a %d/3)\n", what, n, tol10, maxd, maxa);
+}
+typedef struct { uint32_t K, N; } WinoXformArgs;
+static id<MTLBuffer> wino_xform_buf(id<MTLBuffer> w, int K, int N) {
+    id<MTLBuffer> wt = [dev newBufferWithLength:(size_t)16 * K * N * 2 options:MTLResourceStorageModePrivate];
+    WinoXformArgs xa = {(uint32_t)K, (uint32_t)N};
+    run(^(id<MTLComputeCommandEncoder> ce) {
+        [ce setComputePipelineState:pso(eng, @"wino_xform")]; [ce setBuffer:w offset:0 atIndex:0]; [ce setBuffer:wt offset:0 atIndex:1]; [ce setBytes:&xa length:sizeof xa atIndex:2];
+        [ce dispatchThreadgroups:MTLSizeMake(((uint32_t)(K * N) + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    });
+    return wt;
+}
+static void wino_layer(const char *ek, const char *rk, int C, int rt, int W, int H) {
+    id<MTLBuffer> in = tensor(W, H, C, 1), oe = tensor(W, H, C, 0), orf = tensor(W, H, C, 0);
+    id<MTLBuffer> w = weights(9 * C * C, 3.0f / (9 * C)), b = weights(C, 0.5f), wt = wino_xform_buf(w, C, C);
+    uint32_t th = 4u * (uint32_t)rt;
+    LayerArgs wa = {(uint32_t)W, (uint32_t)H, ((uint32_t)W + 31u) / 32u, ((uint32_t)H + th - 1u) / th}; Dims d = {(uint32_t)W, (uint32_t)H};
+    id<MTLComputePipelineState> pe = pso(eng, @(ek)), pr = pso(ref, @(rk));
+    run(^(id<MTLComputeCommandEncoder> ce) {
+        [ce setComputePipelineState:pe]; [ce setBuffer:in offset:0 atIndex:0]; [ce setBuffer:oe offset:0 atIndex:1]; [ce setBuffer:wt offset:0 atIndex:2]; [ce setBuffer:b offset:0 atIndex:3];
+        [ce setBytes:&wa length:sizeof wa atIndex:4];
+        [ce dispatchThreadgroups:MTLSizeMake(wa.tiles_x * wa.tiles_y, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [ce setComputePipelineState:pr]; [ce setBuffer:orf offset:0 atIndex:1]; [ce setBuffer:w offset:0 atIndex:2]; [ce setBytes:&d length:sizeof d atIndex:4];
+        [ce setBuffer:in offset:0 atIndex:5]; [ce setBuffer:nil offset:0 atIndex:6];
+        uint32_t tiles = (uint32_t)(W / 16) * (C / 8) * H;
+        [ce dispatchThreadgroups:MTLSizeMake((tiles + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    });
+    char what[160]; snprintf(what, sizeof what, "%s (%dx%dx%d)", ek, W, H, C);
+    check_border_zero(what, oe.contents, W, H, C);
+    same_f16(what, oe.contents, orf.contents, oe.length / 2, 0.002f);
+}
+static void wino_in_layer(const char *label, MTLPixelFormat fmt) {
+    id<MTLTexture> rgba = tex(fmt, 1920, 1080);
+    if (fmt == MTLPixelFormatRGBA16Float) fill_tex_f16(rgba); else fill_tex(rgba, 0);
+    id<MTLBuffer> packed = tensor(960, 540, 16, 0), oe = tensor(960, 540, 16, 0), orf = tensor(960, 540, 16, 0);
+    id<MTLBuffer> w = weights(9 * 16 * 16, 3.0f / 144), b = weights(16, 0.5f), wt = wino_xform_buf(w, 16, 16);
+    LayerArgs pa = {960, 540, 0, 0}, wa = {960, 540, 30, 68}; Dims d = {960, 540};
+    run(^(id<MTLComputeCommandEncoder> ce) {
+        [ce setComputePipelineState:pso(eng, @"win_2f")]; [ce setTexture:rgba atIndex:0]; [ce setBuffer:oe offset:0 atIndex:1]; [ce setBuffer:wt offset:0 atIndex:2];
+        [ce setBuffer:b offset:0 atIndex:3]; [ce setBytes:&wa length:sizeof wa atIndex:4];
+        [ce dispatchThreadgroups:MTLSizeMake(wa.tiles_x * wa.tiles_y, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [ce setComputePipelineState:pso(eng, @"pack_input")]; [ce setTexture:rgba atIndex:0]; [ce setBuffer:packed offset:0 atIndex:1]; [ce setBytes:&pa length:sizeof pa atIndex:4];
+        [ce dispatchThreadgroups:MTLSizeMake(30, 135, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [ce setComputePipelineState:pso(ref, @"ref_conv3_16_16")]; [ce setBuffer:packed offset:0 atIndex:0]; [ce setBuffer:orf offset:0 atIndex:1]; [ce setBuffer:w offset:0 atIndex:2];
+        [ce setBuffer:b offset:0 atIndex:3]; [ce setBytes:&d length:sizeof d atIndex:4]; [ce setBuffer:packed offset:0 atIndex:5]; [ce setBuffer:nil offset:0 atIndex:6];
+        [ce dispatchThreadgroups:MTLSizeMake(960 / 16 * 2 * 540 / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    });
+    check_border_zero(label, oe.contents, 960, 540, 16);
+    same_f16(label, oe.contents, orf.contents, oe.length / 2, 0.002f);
+}
+static void wino_out_layer(const char *label, MTLPixelFormat in_fmt, MTLPixelFormat out_fmt) {
+    id<MTLBuffer> in = tensor(960, 540, 16, 1), w = weights(9 * 16 * 16, 3.0f / 144), b = weights(16, 0.05f), wt = wino_xform_buf(w, 16, 16);
+    id<MTLBuffer> dr = [dev newBufferWithLength:960 * 540 * 16 * 2 options:MTLResourceStorageModeShared];
+    id<MTLTexture> rgba = tex(in_fmt, 1920, 1080), oe = tex(out_fmt, 1920, 1080), orf = tex(out_fmt, 1920, 1080);
+    if (in_fmt == MTLPixelFormatRGBA16Float) fill_tex_f16(rgba); else fill_tex(rgba, 0);
+    LayerArgs wa = {960, 540, 30, 68}; Dims d = {960, 540};
+    run(^(id<MTLComputeCommandEncoder> ce) {
+        [ce setComputePipelineState:pso(eng, @"wout_2f")]; [ce setBuffer:in offset:0 atIndex:0]; [ce setBuffer:wt offset:0 atIndex:2]; [ce setBuffer:b offset:0 atIndex:3];
+        [ce setBytes:&wa length:sizeof wa atIndex:4]; [ce setTexture:rgba atIndex:0]; [ce setTexture:oe atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(wa.tiles_x * wa.tiles_y, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [ce setComputePipelineState:pso(ref, @"ref_conv3_raw")]; [ce setBuffer:in offset:0 atIndex:0]; [ce setBuffer:in offset:0 atIndex:1]; [ce setBuffer:w offset:0 atIndex:2];
+        [ce setBuffer:b offset:0 atIndex:3]; [ce setBytes:&d length:sizeof d atIndex:4]; [ce setBuffer:in offset:0 atIndex:5]; [ce setBuffer:dr offset:0 atIndex:6];
+        [ce dispatchThreadgroups:MTLSizeMake(960 / 16 * 2 * 540 / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [ce setComputePipelineState:pso(ref, @"ref_unpack")]; [ce setBuffer:dr offset:0 atIndex:0]; [ce setTexture:orf atIndex:1];
+        [ce dispatchThreads:MTLSizeMake(1920, 1080, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    });
+    if (out_fmt == MTLPixelFormatRGB10A2Unorm) {
+        uint32_t *pa = malloc(1920 * 1080 * 4), *pb = malloc(1920 * 1080 * 4);
+        [oe getBytes:pa bytesPerRow:1920 * 4 fromRegion:MTLRegionMake2D(0, 0, 1920, 1080) mipmapLevel:0];
+        [orf getBytes:pb bytesPerRow:1920 * 4 fromRegion:MTLRegionMake2D(0, 0, 1920, 1080) mipmapLevel:0];
+        same_rgba10(label, pa, pb, 1920 * 1080, 2); free(pa); free(pb);
+    } else {
+        uint16_t *pa = malloc(1920 * 1080 * 8), *pb = malloc(1920 * 1080 * 8);
+        [oe getBytes:pa bytesPerRow:1920 * 8 fromRegion:MTLRegionMake2D(0, 0, 1920, 1080) mipmapLevel:0];
+        [orf getBytes:pb bytesPerRow:1920 * 8 fromRegion:MTLRegionMake2D(0, 0, 1920, 1080) mipmapLevel:0];
+        same_f16(label, pa, pb, 1920 * 1080 * 4, 0.002f); free(pa); free(pb);
+    }
+}
 // a convolution layer: engine kernel (its dispatch as nvn_ndve.inc encodes it) and reference, on the same input; KS 3 or 2 (stride 2), up: the transposed one
 static void layer(const char *ek, const char *rk, int KS, int up, int K, int N, int ry, int W, int H, int staged) {
     // W, H: the output's size (the input's for up)
@@ -316,6 +434,14 @@ int main(int argc, char **argv) {
             [oe getBytes:pa bytesPerRow:2560 * 4 fromRegion:MTLRegionMake2D(0, 0, 2560, 1440) mipmapLevel:0]; [orf getBytes:pb bytesPerRow:2560 * 4 fromRegion:MTLRegionMake2D(0, 0, 2560, 1440) mipmapLevel:0];
             same("resample (RGB10A2 1920x1080 -> RGBA8 2560x1440)", pa, pb, 2560 * 1440, 4); free(pa); free(pb);
         }
+        // Winograd F(2x2, 3x3) kernels (wino_xform + win_2f, w_s16_2f, w_s32_2f, w_s64_1f, wout_2f) across RGBA8/RGB10A2/RGBA16F
+        wino_in_layer("win_2f (RGBA8 1920x1080 -> 960x540x16)", MTLPixelFormatRGBA8Unorm);
+        wino_in_layer("win_2f (RGBA16F 1920x1080 -> 960x540x16)", MTLPixelFormatRGBA16Float);
+        wino_layer("w_s16_2f", "ref_conv3_16_16", 16, 2, 960, 540);
+        wino_layer("w_s32_2f", "ref_conv3_32_32", 32, 2, 480, 270);
+        wino_layer("w_s64_1f", "ref_conv3_64_64", 64, 1, 240, 135);
+        wino_out_layer("wout_2f (RGBA8 -> RGB10A2)", MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGB10A2Unorm);
+        wino_out_layer("wout_2f (RGBA16F -> RGBA16F)", MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Float);
         printf("%d failed\n", fails);
         return fails != 0;
     }
@@ -324,17 +450,20 @@ int main(int argc, char **argv) {
 
 
 def kernels_bound():   # the kernels nvn_ndve.inc binds by name
-    m = re.search(r'k_ndve_kern\[NK_N\] = \{([^}]*)\}', INC.read_text())
-    return re.findall(r'"(\w+)"', m.group(1))
+    src = INC.read_text()
+    stock = re.findall(r'"(\w+)"', re.search(r'k_ndve_kern\[NK_N\] = \{([^}]*)\}', src).group(1))
+    wino = re.findall(r'"(\w+)"', re.search(r'k_ndve_wkern\[NWK_N\] = \{([^}]*)\}', src).group(1))
+    return stock, wino
 
 
 class EngineSource(unittest.TestCase):
     def test_every_kernel_the_host_binds_is_in_the_source(self):
         src = ENGINE.read_text()
-        defined = set(re.findall(r'\bkernel void (\w+)\(', src)) | set(re.findall(r'^(?:CONV|CONV3S|UP)\((\w+),', src, re.M))
-        bound = kernels_bound()
-        self.assertEqual(len(bound), 12)
-        self.assertEqual(sorted(set(bound) - defined), [])
+        defined = set(re.findall(r'\bkernel void (\w+)\(', src)) | set(re.findall(r'^(?:CONV|CONV3S|UP|WINO_STAGED)\((\w+),', src, re.M))
+        stock, wino = kernels_bound()
+        self.assertEqual(len(stock), 12)
+        self.assertEqual(len(wino), 6)
+        self.assertEqual(sorted((set(stock) | set(wino)) - defined), [])
 
     def test_weight_offsets_follow_from_the_layers(self):
         """ndve_offsets' rules on the include's layer, shape and model tables give the offsets at which the games bind every network dispatch's weights and biases

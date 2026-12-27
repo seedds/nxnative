@@ -89,7 +89,7 @@ def build(gid, patched, control, other_programs=()):
     g = game.load(gid)
     macros = dict(re.findall(r'^#define (DM_GAME_\w+) (.*)$', game.header_one(g), re.M))   # the host's own defaults, as it is compiled for this game
     keys = fixups_keys(Path(patched) / 'main.fixups.tsv')
-    mac_mic = platform == 'mac' and nso_syms.audio_input_capable(
+    audio_mic = nso_syms.audio_input_capable(
         p for folder in (patched, *other_programs) for p in Path(folder).glob('*.bin') if not p.name.endswith('.tr.bin'))
     vi_hdr, vi_res = [], []   # read once, when a row asks: main is large
     have = nacp.languages(control)
@@ -102,7 +102,7 @@ def build(gid, patched, control, other_programs=()):
     def shown(cond, n):
         if '&' in cond: return all(shown(c, n) for c in cond.split('&'))
         if cond == 'always': return True
-        if cond == 'mac-mic': return mac_mic
+        if cond == 'audio-mic': return audio_mic
         if cond == 'vi-hdr':
             if not vi_hdr: vi_hdr.append(nso_syms.imports_prefix((m for folder in (patched, *other_programs) for m in game_modules(folder)), '_ZN2nn2vi21QueryDisplayHdrStatus'))
             return vi_hdr[0]

@@ -270,6 +270,8 @@ void dm_audio_input_platform_close(void) {
     pthread_mutex_unlock(&g_input_lock);
 }
 
+void dm_audio_input_platform_session_release(void) { }
+
 void dm_audio_input_platform_info(char name[0x100], char uid[0x100], double *sample_rate, int *channels) {
     pthread_mutex_lock(&g_input_lock);
     if (name) strlcpy(name, g_input.name[0] ? g_input.name : "unknown", 0x100);

@@ -265,6 +265,12 @@ fi
 [ "${DM_COPY_ROMFS:-YES}" != NO ] || [ "$PREPARE_XCODE" != YES ] || echo "DM_COPY_ROMFS = NO" >> Gen/dm.xcconfig
 xcodegen generate -q > /dev/null || die "xcodegen"
 plutil -replace DMTitleID -string "$TITLE_ID" -- Gen/Info.plist || die "DMTitleID"
+MIC_DIRS=("$PATCHED"); [ -z "${PROGRAMS_TSV:-}" ] || MIC_DIRS=("${XP[@]}")
+if "${DM_PYTHON:-python3}" -c 'import pathlib, sys; sys.path.insert(0, sys.argv[1]); import nso_syms; sys.exit(0 if nso_syms.audio_input_capable(p for d in sys.argv[2:] for p in pathlib.Path(d).glob("*.bin")) else 1)' \
+  "$DM/tools" "${MIC_DIRS[@]}"; then
+  plutil -replace NSMicrophoneUsageDescription -string "$DM_DISPLAY_NAME uses the microphone for in-game audio input." -- Gen/Info.plist || die "NSMicrophoneUsageDescription"
+  t "microphone: NSMicrophoneUsageDescription stamped"
+fi
 PREWARM_URL=${DM_PREWARM_UPLOAD_URL-}
 if [ -z "${DM_PREWARM_UPLOAD_URL+x}" ] && [ -f "$DM/services/prewarm-inbox/endpoint.txt" ]; then
   PREWARM_URL=$(<"$DM/services/prewarm-inbox/endpoint.txt")

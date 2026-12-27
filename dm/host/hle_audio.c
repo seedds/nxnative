@@ -1020,8 +1020,8 @@ HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a play
 }
 
 // ---------- Legacy nn::audio::AudioIn (the audin service) ----------
-// Opt-in Mac microphone capture (DM_MIC=1, launcher-granted macOS consent) backed by the shared capture core in audio_input.c.
-// Off, denied, or on iOS: ListAudioIns returns 0 and every open fails without touching the guest object, matching the no-microphone path.
+// Opt-in host microphone capture (DM_MIC=1, launcher-granted OS consent) backed by the shared capture core in audio_input.c.
+// Off or denied: ListAudioIns returns 0 and every open fails without touching the guest object, matching the no-microphone path.
 // The buffer descriptor functions (SetAudioInBufferInfo, GetAudioInBufferDataPointer / Size) run in the sdk on the same 40-byte layout as AudioOutBuffer (aout_buf, hle.h).
 enum { AIN_QMAX = 32, AIN_STREAM_FRAMES = 8192 };
 typedef struct {
@@ -1169,7 +1169,7 @@ static Result ai_open_at(void *g, void *ev, const char *name, const uint8_t *par
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn5audio26InitializeAudioInParameterEPNS0_16AudioInParameterE", "audio input parameter defaults", void, h_ai_InitParam, uint8_t *p) { memset(p, 0, 8); }
-HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; 1 when DM_MIC=1 and macOS granted access, else 0", int, h_ai_List, void *info, int n) {
+HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; 1 when DM_MIC=1 and OS microphone permission is granted, else 0", int, h_ai_List, void *info, int n) {
     if (!info || n <= 0 || !dm_audio_input_available()) return 0;
     dm_audio_input_device_name(info);
     LOG("audio input: ListAudioIns returns 1 virtual device");
@@ -1563,7 +1563,7 @@ static Result is_open(void *g, void *ev, const char *dev, const void *fmt, int f
         f.format, f.channels, f.rate, frames, ev ? ", event" : "", muted ? ", muted" : "");
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", "list the Switch 2's built-in microphone without prompting; the Mac launcher requests permission before play", int, h_is_List, void *names, int n) {
+HLE_FORCE("_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", "list the Switch 2's built-in microphone without prompting; packed launchers request permission before play", int, h_is_List, void *names, int n) {
     if (!names || n <= 0) return 0;
     in_devname(names);
     static _Atomic int once;

@@ -2803,7 +2803,6 @@ void front_web_attach(NSView *box) { NSView *v = g_win.contentView; box.frame = 
 void front_web_detach(NSView *box) { if (box.window && box.window.firstResponder != box.window.contentView) [box.window makeFirstResponder:box.window.contentView]; }
 
 // Software keyboard input box (front.h): the main thread shows an NSAlert + text field and the guest thread waits synchronously for the result. Not shown in windowless mode (returns -1, the caller treats it as cancel)
-extern int g_swkbd_min_chars;   // hle_swkbd.c: this input's minimum length from ShowKeyboardArg; the applet keeps OK disabled until the text is long enough
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
     if (!g_layer) return FRONT_USER_CANCEL;
     __block int result = FRONT_USER_CANCEL;
@@ -2814,7 +2813,7 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
     });
     return result;
 }
-int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap) {
     if (!g_layer) return -1;
     __block int r = 0;
     __block NSString *text = nil;
@@ -2823,7 +2822,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
         // while it is up, or the game reads the stuck button / touch the moment the box closes (Stardew Valley's character creation re-opened the keyboard endlessly)
         input_modal_begin();
         dm_touch_set(NULL, 0);
-        int min_chars = g_swkbd_min_chars > 0 ? g_swkbd_min_chars : 0;
+        int min_len = min_chars > 0 ? min_chars : 0;
         NSString *info = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
         for (;;) {
             NSAlert *a = [NSAlert new];
@@ -2836,9 +2835,9 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
             a.accessoryView = f; a.window.initialFirstResponder = f;
             r = modal_alert_run(a, g_win) == NSAlertFirstButtonReturn;
             text = f.stringValue;
-            if (!r || (int)text.length >= min_chars) break;
+            if (!r || (int)text.length >= min_len) break;
             // On hardware the applet would not have accepted the shorter text (OK stayed disabled); a game that rejects it re-opens the keyboard for ever, so the box comes back with the rule instead
-            info = [info stringByAppendingFormat:@"\nAt least %d characters are needed here.", min_chars];
+            info = [info stringByAppendingFormat:@"\nAt least %d characters are needed here.", min_len];
         }
         input_modal_end();
     });

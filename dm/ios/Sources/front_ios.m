@@ -672,19 +672,39 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
     return result;
 }
 
+// The software keyboard's box for a game that asks for a minimum length (ShowKeyboardArg's, in UTF-16 units): OK works once the text is long enough, as on the Switch, and so does Return.
+// With OK only disabled, Return ran Cancel; with OK the preferred action, Return ran it although it was disabled (iOS 27.2)
+@interface DmTextMinimum : NSObject <UITextFieldDelegate>
+@property (nonatomic) NSUInteger chars;
+@property (nonatomic, weak) UIAlertAction *ok;
+- (void)check:(UITextField *)field;
+@end
+@implementation DmTextMinimum
+- (void)check:(UITextField *)field { self.ok.enabled = field.text.length >= self.chars; }
+- (BOOL)textFieldShouldReturn:(UITextField *)field { return field.text.length >= self.chars; }
+@end
+
 // Software keyboard: show a UIAlertController on the main thread, the calling thread waits for the result
-int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap) {
     (void)max_chars;
     if (!g_layer) return -1;
     __block int r = 0; __block NSString *text = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
     NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
+    NSUInteger min_len = min_chars > 0 ? (NSUInteger)min_chars : 0;
+    if (min_len > 1) m = [m stringByAppendingFormat:@"%sAt least %lu characters are needed here.", m.length ? "\n" : "", (unsigned long)min_len];   // why OK is disabled
     front_ios_present_alert(true, ^UIAlertController *{
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
         [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = init; f.placeholder = ph; }];
         UITextField *field = ac.textFields.firstObject;
-        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; r = 1; text = field.text; dispatch_semaphore_signal(done); }]];
+        UIAlertAction *ok = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; r = 1; text = field.text; dispatch_semaphore_signal(done); }];
+        if (min_len) {
+            DmTextMinimum *rule = [DmTextMinimum new]; rule.chars = min_len; rule.ok = ok;
+            [rule check:field]; field.delegate = rule;
+            [field addAction:[UIAction actionWithHandler:^(UIAction *x) { [rule check:x.sender]; }] forControlEvents:UIControlEventEditingChanged];   // also keeps rule while the box is up: a delegate is weak
+        }
+        [ac addAction:ok];
         [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
         return ac;
     }, ^{

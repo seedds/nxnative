@@ -25,9 +25,10 @@ static BOOL DuoRectsMatch(CGRect a, CGRect b) {
     return fabs(a.origin.x - b.origin.x) < 0.001 && fabs(a.origin.y - b.origin.y) < 0.001 &&
            fabs(a.size.width - b.size.width) < 0.001 && fabs(a.size.height - b.size.height) < 0.001;
 }
+Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, int, char *, int));   // hle_swkbd.c: ShowKeyboard
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
 void dm_gamepad_inactive(void);           // DmGamepad.m
-int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap);   // front_ios.m (dm/host/front.h)
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap);   // front_ios.m (dm/host/front.h)
 int front_message(const char *title, const char *text);   // front_ios.m (dm/host/front.h)
 void front_ios_focus_event(int ev);       // front_ios.m, called by main.m's scene delegate
 
@@ -2815,7 +2816,7 @@ static void *duo_invoke_exit_done(void *arg) {
     XCTestExpectation *answered = [[XCTestExpectation alloc] initWithDescription:@"the keyboard's caller got its answer"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char out[64] = "";
-        result = front_text_input("Name", "", "", "Link", 8, out, sizeof out);
+        result = front_text_input("Name", "", "", "Link", 0, 8, out, sizeof out);
         typed = @(out);
         [answered fulfill];
     });
@@ -2835,6 +2836,158 @@ static void *duo_invoke_exit_done(void *arg) {
     [self waitForExpectations:@[down] timeout:5];
 }
 
+// The software keyboard's minimum length, from the game's side: the argument block as the SDK writes it, the production ShowKeyboard (hle_swkbd.c) and input box (front_ios.m), and
+// what the game reads back. Calls `answered` on the main thread with the Result and the text
+- (void)askGameKeyboardMin:(int32_t)min max:(int32_t)max initial:(NSString *)initial answered:(void (^)(Result r, NSString *text))answered {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint8_t arg[0x580] = {0}, text[0x7d4] = {0}; uint16_t work[0x400] = {0}, *workBuf = work;
+        int32_t offset = 0x14, length = (int32_t)initial.length;
+        [@"Name" getCharacters:(unichar *)(arg + 0x24) range:NSMakeRange(0, 4)];
+        [initial getCharacters:work + offset / 2 range:NSMakeRange(0, initial.length)];
+        memcpy(arg + 0x3ac, &max, 4); memcpy(arg + 0x3b0, &min, 4); arg[0x3bd] = 1;   // UTF-8 output
+        memcpy(arg + 0x3c0, &offset, 4); memcpy(arg + 0x3c4, &length, 4); memcpy(arg + 0x4d0, &workBuf, sizeof workBuf);
+        struct { uint8_t *p; uint64_t n; } out = {text, sizeof text};
+        Result r = swkbd_show(&out, arg, front_text_input);
+        NSString *got = @((const char *)text);
+        dispatch_async(dispatch_get_main_queue(), ^{ answered(r, got); });
+    });
+}
+
+- (UIAlertController *)waitForKeyboardBox {
+    UIViewController *root = [self harnessRootViewController];
+    BOOL shown = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = [self topAlertFrom:root withTextField:YES]; return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown, @"the keyboard's box is on screen");
+    UIAlertController *box = shown ? [self topAlertFrom:root withTextField:YES] : nil;
+    [box.textFields.firstObject becomeFirstResponder];
+    return box;
+}
+
+// A tap on one of the box's buttons: a disabled one does nothing, any other closes the box and runs its handler
+- (void)tapAction:(NSUInteger)index of:(UIAlertController *)box {
+    UIAlertAction *action = box.actions[index];
+    if (!action.enabled || !box.presentingViewController) return;
+    void (^handler)(UIAlertAction *) = [action valueForKey:@"handler"];
+    XCTestExpectation *closed = [self expectationWithDescription:@"the box closed"];
+    [box.presentingViewController dismissViewControllerAnimated:NO completion:^{ handler(action); [closed fulfill]; }];
+    [self waitForExpectations:@[closed] timeout:5];
+}
+
+// ShowKeyboardArg's minimum length: on the Switch OK stays disabled until the text is long enough, so a game never reads a shorter one
+- (void)testSoftwareKeyboardKeepsOKDisabledUntilTheTextIsLongEnough {
+    __block int answers = 0; __block Result result = 0; __block NSString *text = nil;
+    void (^answered)(Result, NSString *) = ^(Result r, NSString *t) { result = r; text = t; answers++; };
+
+    [self askGameKeyboardMin:3 max:8 initial:@"" answered:answered];
+    UIAlertController *box = [self waitForKeyboardBox];
+    UITextField *field = box.textFields.firstObject;
+    UIAlertAction *ok = box.actions.firstObject;
+    XCTAssertFalse(ok.enabled, @"nothing typed yet, 3 characters needed");
+    [field insertText:@"A"];
+    XCTAssertFalse(ok.enabled, @"1 character of 3");
+    [self tapAction:0 of:box];
+    [self waitUntil:0.5 condition:^BOOL { return answers > 0; }];
+    XCTAssertEqual(answers, 0, @"the game asked for at least 3 characters and got '%@' (Result %#x)", text, result);
+    if (answers) return;
+    [field insertText:@"B"];
+    XCTAssertFalse(ok.enabled, @"2 characters of 3");
+    [field insertText:@"C"];
+    XCTAssertTrue(ok.enabled, @"3 characters of 3");
+    [field deleteBackward];
+    XCTAssertFalse(ok.enabled, @"back to 2 characters");
+    [field setMarkedText:@"\u304B\u306A" selectedRange:NSMakeRange(2, 0)];   // two kana being composed: OK would take them as they are
+    XCTAssertEqual(field.text.length, 4);
+    XCTAssertTrue(ok.enabled, @"text being composed counts as the game would get it");
+    [field setMarkedText:@"" selectedRange:NSMakeRange(0, 0)];
+    XCTAssertFalse(ok.enabled, @"the composition was dropped");
+    [field insertText:@"D"];
+    [self tapAction:0 of:box];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 1; }]);
+    XCTAssertEqual(result, 0);
+    XCTAssertEqualObjects(text, @"ABD");
+}
+
+// The keyboard's Return key: it asks the field's delegate first, then types the line break, which a text field answers by ending its editing (UIAlertController runs a button for that).
+// insertText: alone does not ask the delegate
+- (void)pressReturnIn:(UITextField *)field {
+    id<UITextFieldDelegate> delegate = field.delegate;
+    if ([delegate respondsToSelector:@selector(textFieldShouldReturn:)] && ![delegate textFieldShouldReturn:field]) return;
+    [field insertText:@"\n"];
+}
+
+// Return in the box's field answers it, as OK does, so it needs the minimum length too: a shorter text neither reaches the game nor closes the box
+- (void)testSoftwareKeyboardReturnKeyNeedsTheMinimumLength {
+    __block int answers = 0; __block Result result = 0; __block NSString *text = nil;
+    [self askGameKeyboardMin:3 max:8 initial:@"" answered:^(Result r, NSString *t) { result = r; text = t; answers++; }];
+    UIAlertController *box = [self waitForKeyboardBox];
+    UITextField *field = box.textFields.firstObject;
+    [field insertText:@"A"];
+    [self pressReturnIn:field];
+    [self waitUntil:1.5 condition:^BOOL { return answers > 0; }];
+    XCTAssertEqual(answers, 0, @"Return with 1 character of 3 answered the game: Result %#x, '%@'", result, text);
+    if (answers) return;
+    XCTAssertNotNil(box.presentingViewController, @"the box is still up");
+    [field insertText:@"BC"];
+    [self pressReturnIn:field];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 1; }], @"Return with 3 characters answers the game");
+    if (!answers) [self tapAction:1 of:box];
+    XCTAssertEqual(result, 0);
+    XCTAssertEqualObjects(text, @"ABC");
+}
+
+// The text the game starts from counts, and characters are UTF-16 units, as the SDK and the Mac's box count them
+- (void)testSoftwareKeyboardCountsTheInitialTextInUTF16Units {
+    struct { int32_t min; NSString *initial; BOOL enabled; } cases[] = {
+        {3, @"Li", NO}, {3, @"Lin", YES}, {3, @"Link", YES},
+        {2, @"\u540D", NO},             // one unit, three UTF-8 bytes
+        {2, @"\U0001F600", YES},        // one character on screen, two units
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        __block int answers = 0; __block Result result = 0; __block NSString *text = nil;
+        [self askGameKeyboardMin:cases[i].min max:8 initial:cases[i].initial answered:^(Result r, NSString *t) { result = r; text = t; answers++; }];
+        UIAlertController *box = [self waitForKeyboardBox];
+        XCTAssertEqualObjects(box.textFields.firstObject.text, cases[i].initial);
+        XCTAssertEqual(box.actions.firstObject.enabled, cases[i].enabled, @"'%@', at least %d", cases[i].initial, cases[i].min);
+        [self tapAction:cases[i].enabled ? 0 : 1 of:box];
+        XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 1; }]);
+        XCTAssertEqual(result, cases[i].enabled ? 0u : 0x29Fu);
+        XCTAssertEqualObjects(text, cases[i].enabled ? cases[i].initial : @"");
+    }
+}
+
+// Cancel works whatever was typed, and a keyboard without a minimum (0, or the inline keyboard's box, which has none) takes an empty text, also right after one with a minimum
+- (void)testSoftwareKeyboardCancelAndNoMinimumLength {
+    __block int answers = 0; __block Result result = 0; __block NSString *text = nil;
+    void (^answered)(Result, NSString *) = ^(Result r, NSString *t) { result = r; text = t; answers++; };
+    [self askGameKeyboardMin:3 max:8 initial:@"" answered:answered];
+    UIAlertController *box = [self waitForKeyboardBox];
+    [box.textFields.firstObject insertText:@"A"];
+    XCTAssertTrue(box.actions.lastObject.enabled);
+    [self tapAction:1 of:box];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 1; }]);
+    XCTAssertEqual(result, 0x29Fu, @"the SDK's cancelled Result");
+    XCTAssertEqualObjects(text, @"");
+
+    __block int inlineResult = -2;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{   // as InlineKeyboard::Calc calls it
+        char out[64] = "x";
+        int r = front_text_input("", "", "", "", 0, 8, out, sizeof out);
+        dispatch_async(dispatch_get_main_queue(), ^{ inlineResult = r; });
+    });
+    box = [self waitForKeyboardBox];
+    XCTAssertTrue(box.actions.firstObject.enabled, @"inline keyboard has no minimum even right after one with a minimum");
+    [self tapAction:0 of:box];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return inlineResult != -2; }]);
+    XCTAssertEqual(inlineResult, 1);
+
+    [self askGameKeyboardMin:0 max:8 initial:@"" answered:answered];
+    box = [self waitForKeyboardBox];
+    XCTAssertTrue(box.actions.firstObject.enabled, @"no minimum: an empty text is fine");
+    [self tapAction:0 of:box];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 2; }]);
+    XCTAssertEqual(result, 0);
+    XCTAssertEqualObjects(text, @"");
+}
+
 // An animated alert ("Save failed") that is mid-presentation or mid-dismissal must neither deadlock nor spuriously cancel the keyboard or error dialog:
 // front_ios_present_alert waits for the active transition to finish and presents on the settled top controller.
 - (void)testAlertsWaitForPresentationAndDismissalTransitions {
@@ -2852,7 +3005,7 @@ static void *duo_invoke_exit_done(void *arg) {
     XCTestExpectation *answered1 = [[XCTestExpectation alloc] initWithDescription:@"keyboard answered after presentation transition"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char out[64] = "";
-        result = front_text_input("Name", "", "", "Mario", 8, out, sizeof out);
+        result = front_text_input("Name", "", "", "Mario", 0, 8, out, sizeof out);
         typed = @(out);
         [answered1 fulfill];
     });
@@ -2872,7 +3025,7 @@ static void *duo_invoke_exit_done(void *arg) {
     XCTestExpectation *answered2 = [[XCTestExpectation alloc] initWithDescription:@"keyboard answered after dismissal transition"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char out[64] = "";
-        result = front_text_input("Name", "", "", "Peach", 8, out, sizeof out);
+        result = front_text_input("Name", "", "", "Peach", 0, 8, out, sizeof out);
         typed = @(out);
         [answered2 fulfill];
     });

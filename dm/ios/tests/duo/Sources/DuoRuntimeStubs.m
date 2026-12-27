@@ -199,3 +199,8 @@ int save_sync_flush(int timeout_ms) {
 }
 int front_web_touch(void) { return 0; }
 void dm_session_events_end_boot_failed(void) {}
+// hle_swkbd.c's surroundings: ShowKeyboard's focus change (hle_oe.c) and the SDK the argument block is laid out for (loader.c), 16 here: its work buffer pointer at +0x4d0
+void dm_applet_enter(const char *name) { (void)name; }
+void dm_applet_leave(void) {}
+int dm_sdk_major(void) { return 16; }
+size_t dm_sdk_swkbd_workbuf_offset(void) { return 0; }

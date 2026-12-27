@@ -64,10 +64,9 @@ size_t swkbd_u8_to_u16(const char *s, size_t max_units, uint16_t *out, size_t ca
 // hle_charname.c also lets bytes ≥0x80 through (Chinese names), so the rule becomes: English letters or Chinese characters, at most 15 UTF-8 bytes in total (3 bytes per Chinese character, at most 5).
 // While the naming panel is open the front end blocks on the spot by this rule and writes the rule in the dialog. diag.c maintains this flag from UI messages.
 int g_swkbd_name_panel;
-int g_swkbd_min_chars = -1;     // ≥0 = this input needs at least that many characters (ShowKeyboardArg's minimum length; the applet keeps OK disabled until the text is long enough, so the front end's box keeps itself up until then)
 int g_swkbd_numeric_max = -1;   // ≥0 = this input is a quantity box, value = upper limit (set by dm_textinput.c, read by the front end input box, set back to -1 after use)
 int (*g_swkbd_unfilter)(void);   // registered by the host (dm_charname_unfilter in hle_charname.c; NULL in unit tests): keyboard requests from the naming panel bypass the game's ASCII typing filter
-typedef int (*swkbd_input_fn)(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap);
+typedef int (*swkbd_input_fn)(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap);
 static size_t swkbd_workbuf_offset(void) {
     size_t off = dm_sdk_swkbd_workbuf_offset();
     if (off) return off;
@@ -101,9 +100,8 @@ Result swkbd_show(void *out, const void *arg_, swkbd_input_fn input) {
     // (monsters should not attack while the player typed), which left the threads that wait on the clock spinning: Octopath Traveler 0's sound stuttered and the input box lagged on an iPhone
     // (5,035 wakeups a second while the box was up, about 1,800 otherwise; 7,936 on the Mac with the box held 8 s). The iOS input box froze it a second time around its own wait (front_ios.m),
     // which kept the stutter until that went too. The inline keyboard below still freezes it: there the host's input box blocks a game that on hardware keeps running and steps by real time (Monster Hunter Rise)
-    int r = script ? (snprintf(text, sizeof text, "%s", script), 1) : (g_swkbd_min_chars = minlen > 0 ? minlen : -1, input(title, sub, guide, init, maxlen > 0 ? maxlen : 0, text, sizeof text));
+    int r = script ? (snprintf(text, sizeof text, "%s", script), 1) : input(title, sub, guide, init, minlen > 0 ? minlen : 0, maxlen > 0 ? maxlen : 0, text, sizeof text);
     g_swkbd_numeric_max = -1;   // the numeric box mark applies to this one time only (set by dm_textinput.c before bringing up the keyboard)
-    g_swkbd_min_chars = -1;     // the minimum length applies to this one time only
     LOG("swkbd: title '%s' initial '%s' limit %d min %d → %s%s%s", title, init, maxlen, minlen,
         r > 0 ? "OK '" : r == 0 ? "cancel" : "no window, treated as cancel", r > 0 ? text : "", r > 0 ? "'" : "");
     if (r <= 0) return SWKBD_RESULT_CANCELED;
@@ -219,7 +217,7 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame upda
         else {
             char init_utf8[501 * 3 + 1] = "";
             if (a.length > 0) swkbd_u16_to_u8(a.str, (size_t)a.length, init_utf8, sizeof init_utf8);
-            guest_clock_freeze_for(2, 1); r = front_text_input("", "", "", init_utf8, max, text, sizeof text); guest_clock_freeze_for(2, 0);
+            guest_clock_freeze_for(2, 1); r = front_text_input("", "", "", init_utf8, 0, max, text, sizeof text); guest_clock_freeze_for(2, 0);
         }
     }
     LOG("swkbd: inline keyboard %p → %s%s%s", kb, r > 0 ? "OK '" : enter ? "cancel" : "no enter callback, cancel", r > 0 ? text : "", r > 0 ? "'" : "");

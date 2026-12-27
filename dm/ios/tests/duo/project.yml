@@ -11,6 +11,7 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: ../../../host/hle_swkbd.c
       - path: ../../Sources/DmHostingController.swift
       - path: ../../Sources/GameMenu.swift
       - path: ../../Sources/PrewarmUpload.swift

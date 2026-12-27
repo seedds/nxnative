@@ -56,7 +56,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 91 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 92 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -153,6 +153,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Trails in the Sky 1st Chapter (Asia)](#trails-in-the-sky-1st-chapter-asia) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [Uncharted Waters IV with Power-Up Kit HD Version](#uncharted-waters-iv-with-power-up-kit-hd-version) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` |
 | [Undertale](#undertale) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Unravel TWO](#unravel-two) | 0 | 0 | 2 | 0 | 0 | `game` | `structural` |
 | [Valkyria Chronicles 4](#valkyria-chronicles-4) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Wargroove](#wargroove) | 1 | 0 | 0 | 0 | 0 | `build` → `engine` | `fixed` |
 | [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 6 | 0 | 0 | `game` ×2 | `structural` |
@@ -1065,6 +1066,14 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: one matching GEN8 reader and the same clock setter in 1.09 and 1.11: Undertale GameMaker startup rate. Undertale opts in to a faster simulation, which also advances frame-counted game logic faster. The function fingerprint avoids a build ID, and the 30 fps selection runs the original reader.
 
 - **function-matched** (`fingerprint`, `main` of builds without CUTS): Undertale GameMaker startup rate: 1 function, 1 cut
+
+### Unravel TWO
+
+[Unravel TWO](../../dm/games/0100E5D00CC0C000/README.md), `0100E5D00CC0C000`, [patches.py](../../dm/games/0100E5D00CC0C000/patches.py).
+
+- **`game`**, rendering, at goal, checked: 1.0.1 (v65536) main: both sites match uniquely with 0 red lines; ARM64 stub execution verified at 0.0..2.0x in test_unravel_render_scale.py: render scale. PhyreEngine's 3D GBuffer size table (1440x900 docked / 1066x600 handheld) and 192 MiB NVN RT pool allocation, located structurally across main.text with no build-ID dependency; default 1.0 keeps stock sizes and pool
+
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): render scale: unique 1440x900/1066x600 GBuffer selector and 192 MiB NVN RT pool allocation, its sites checked in each build's code; on the reviewed builds `+0xb0`, `+0x3396b0` in it
 
 ### Valkyria Chronicles 4
 

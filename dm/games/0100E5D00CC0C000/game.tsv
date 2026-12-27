@@ -20,6 +20,10 @@ modules	main subsdk0 sdk
 romfs_marker	NVN/Sounds/Switch/Music Bank.bank
 zip_store	.0:.1:.10:.11:.2:.3:.4:.5:.6:.7:.8:.9:.bank:.kit:.mp4:.metallib
 
+# ---- Graphics ----
+# The render scale stub (patches.py) scales the 3D scene GBuffer (1440x900 docked / 1066x600 handheld) by DM_RENDER_SCALE (0.5 to 2.0)
+render_base	1440x900 1066x600
+
 # ---- Memory ----
 # The 2.98 GiB heap fits in the 3 GiB left after the alias, stacks and maps.
 mem_reserve	0xf0000000

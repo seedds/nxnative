@@ -889,6 +889,23 @@ class SplitShaders(Base):
         self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 1)
         self.redump(image); self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 2)
 
+    def test_a_split_without_shaders_names_the_unknown_files(self):   # a report of it often holds nothing else (GitHub issue #1088)
+        import romfs_image
+        self.log = 'shaders: 0 ()\n'
+        (self.ex / 'RomFS/a.bin').write_bytes(b'BKHD' + bytes(60)); (self.ex / 'RomFS/a.nro').write_bytes(bytes(64))
+        with self.assertRaises(nsp.BuildError) as media_only: self.go(self.own())
+        self.assertTrue(str(media_only.exception).endswith('and add a reader'), media_only.exception)   # only media / NRO files: nothing to name
+        (self.ex / 'RomFS/b.pak').write_bytes(b'VFS2' + bytes(60))   # an archive the split reads, and found nothing in
+        (self.ex / 'RomFS/d.cpk').write_bytes(b'CPK ' + bytes(92))   # a MAGICS container the split also found nothing in
+        src = self.tmp / 'dlc_src'; src.mkdir(); (src / 'c.bin').write_bytes(b'DLC1' * 32)
+        romfs_image.pack(src, self.tmp / 'dlc.img')
+        with self.assertRaises(nsp.BuildError) as unknown: self.go(self.own(), dlc_roms=[self.tmp / 'dlc.img'])
+        first, *rest = str(unknown.exception).splitlines()
+        self.assertEqual(first, str(media_only.exception))
+        self.assertEqual(rest[3:], ['| 1 | 0.1 KB | `/c.bin` | `444c4331 444c4331 444c4331 444c4331` | `DLC1DLC1DLC1DLC1` |',
+                                    '| 1 | 0.1 KB | `/d.cpk` | `43504b20 00000000 00000000 00000000` | `CPK ............` |',
+                                    '| 1 | 0.1 KB | `/b.pak` | `56465332 00000000 00000000 00000000` | `VFS2............` |'])
+
     def test_dlc_shaders_are_passed_and_invalidate_the_split(self):
         g = self.own(); self.go(g); self.assertEqual(self.splits, 1)
         dlc = self.tmp / 'work/aoc/7'; dlc.mkdir(parents=True)

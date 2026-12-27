@@ -114,7 +114,7 @@ run-media: $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_movie_vpx $(B)/t_codec_opu
 	$(B)/t_codec_opus
 	$(B)/t_codec_video
 	$(B)/t_movie_avc
-run-input: $(B)/t_motion $(B)/t_motion_apple $(B)/t_pad_apple $(B)/t_home_quit $(B)/t_home_quit_mac $(B)/t_err_dialog_mac $(B)/t_user_select_mac $(B)/t_ctrl_prompt $(B)/t_motion_pro $(B)/t_motion_pro_mac $(B)/t_jc1 $(B)/t_hid $(B)/t_pad_hid $(B)/t_pad_gip $(B)/t_pad_xusb $(B)/t_pad_steam $(B)/t_pad_ds3 $(B)/t_pad_hid_mac $(B)/t_kbd_hid_mac $(B)/t_pad_gip_mac $(B)/t_pad_pro $(B)/t_stick_deadzone $(B)/t_switch2 $(B)/t_gmem_map $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_front_role $(B)/t_front_input $(B)/t_input_map $(B)/t_front_present $(B)/t_front_hdr | $(B)
+run-input: $(B)/t_motion $(B)/t_motion_apple $(B)/t_pad_apple $(B)/t_home_quit $(B)/t_home_quit_mac $(B)/t_err_dialog_mac $(B)/t_user_select_mac $(B)/t_ctrl_prompt $(B)/t_motion_pro $(B)/t_motion_pro_mac $(B)/t_jc1 $(B)/t_hid $(B)/t_hid_ctl $(B)/t_pad_hid $(B)/t_pad_gip $(B)/t_pad_xusb $(B)/t_pad_steam $(B)/t_pad_ds3 $(B)/t_pad_hid_mac $(B)/t_kbd_hid_mac $(B)/t_pad_gip_mac $(B)/t_pad_pro $(B)/t_stick_deadzone $(B)/t_switch2 $(B)/t_gmem_map $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_front_role $(B)/t_front_input $(B)/t_input_map $(B)/t_front_present $(B)/t_front_hdr | $(B)
 	$(B)/t_motion
 	$(B)/t_motion_apple
 	$(B)/t_pad_apple
@@ -127,6 +127,7 @@ run-input: $(B)/t_motion $(B)/t_motion_apple $(B)/t_pad_apple $(B)/t_home_quit $
 	$(B)/t_motion_pro_mac
 	$(B)/t_jc1
 	TMPDIR="$(abspath $(B))" $(B)/t_hid
+	TMPDIR="$(abspath $(B))" $(B)/t_hid_ctl
 	$(B)/t_pad_hid
 	$(B)/t_pad_gip
 	$(B)/t_pad_xusb
@@ -481,6 +482,8 @@ $(B)/t_motion_pro_mac: t_motion_pro_mac.m ../motion_pro_mac.h ../motion_pro.h ..
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_motion_pro_mac.m -framework Foundation -framework GameController -framework IOKit
 $(B)/t_hid: t_hid.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../dm_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_hid.c ../hle_haptics.c ../hle_bigstack.c
+$(B)/t_hid_ctl: t_hid_ctl.c t_hid.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../dm_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_hid_ctl.c ../hle_haptics.c ../hle_bigstack.c
 $(B)/t_hid_tsan: t_hid.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../dm_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_hid.c ../hle_haptics.c ../hle_bigstack.c
 # The default application task role lifts the QoS ceiling for a Mac host without a window.

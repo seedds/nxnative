@@ -32,6 +32,7 @@ static _Atomic int g_watch_started;
 static void (*g_dump_hook)(void);
 static void (*g_wait_dump)(void);
 __attribute__((weak)) void dm_session_events_end_crash_sig(int sig) { (void)sig; }   // session_events.c provides the strong definition (standalone tests link crash.c alone)
+__attribute__((weak)) int dm_ctl_paused(void) { return 0; }                         // hle_hid.c: DM_CTL stands the game at a read in lockstep
 #ifndef dm_focus_seen
 __attribute__((weak)) int dm_focus_seen(void) { return 1; }                          // hle_oe.c: 1 in focus with no library applet open
 #endif
@@ -128,11 +129,12 @@ static void *watchdog_main(void *arg) {
         uint64_t frame_last = atomic_load_explicit(&g_frame_last_ns, memory_order_relaxed);
         uint64_t last = atomic_load(&g_watch_last_ns), now = watch_now_ns();
         uint64_t sl_el = 0;
-        if (stall_log_check(&sl, frames, frame_last, now, sl_ns, dm_focus_seen() == 1 && !guest_clock_frozen(), &sl_el)) {
+        if (stall_log_check(&sl, frames, frame_last, now, sl_ns, dm_focus_seen() == 1 && !guest_clock_frozen() && !dm_ctl_paused(), &sl_el)) {
             LOG("[RED] freeze: no frame presented for %.1f s while focused (frames %llu); dumping state",
                 (double)sl_el / 1e9, (unsigned long long)frames);
             crash_dump_now("no frame presented while focused");
         }
+        if (dm_ctl_paused()) { atomic_store(&g_watch_last_ns, now); continue; }   // DM_CTL stands the game at a read (lockstep): no progress by design; the count starts again when it goes on
         if (last > now) continue;
         // Second-scale stall (progress has stopped for more than 1 second but has not yet reached the kill threshold): do not exit, dump what each thread is waiting on. When hitting a case of "only one frame every 2 seconds", the 15-second threshold cannot catch it and the log has nothing on what it is waiting for.
         // Dump only after entering a run; at most 3 dumps per process, at least 10 seconds between two dumps (the loading screen and the pause menu also stop ticks, do not let them flood the log)

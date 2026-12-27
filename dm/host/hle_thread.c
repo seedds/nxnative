@@ -432,6 +432,7 @@ static const char *thr_name(thr_t *t, char *buf, size_t n);
 // Lockstep's other parts (hle_os.c: the clock and the entropy count; nvn_queue.inc and hle_nvn.c: the GPU's rest and drain; nvn_mtl.m: the publish hash). A test that links
 // this file without them runs without lockstep (DM_LOCKSTEP is not set there), and these defaults are never called
 __attribute__((weak)) void dm_det_advance_to(uint64_t g) { (void)g; }
+__attribute__((weak)) int dm_ctl_paused(void) { return 0; }   // hle_hid.c: DM_CTL stands the game at a read (no turn moves meanwhile, by design)
 __attribute__((weak)) void dm_lockstep_clock_start(void) {}
 __attribute__((weak)) uint64_t dm_entropy_count(void) { return 0; }
 __attribute__((weak)) void dm_nvn_drain_all(void) {}
@@ -538,7 +539,7 @@ static void ls_wait_turn(ls_turn *e) {   // holding G: until e has the turn
     int warned = 0;
     while (g_ls_holder != e) {
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 2;
-        if (g_cond_wait(&e->cv, &dl) == ETIMEDOUT && !warned && g_ls_holder != e) { warned = 1; thr_t *o = g_ls_holder && g_ls_holder->thr ? g_ls_holder->thr : NULL;
+        if (g_cond_wait(&e->cv, &dl) == ETIMEDOUT && !warned && g_ls_holder != e && !dm_ctl_paused()) { warned = 1; thr_t *o = g_ls_holder && g_ls_holder->thr ? g_ls_holder->thr : NULL;
             char pc[160] = ""; if (o) ls_holder_pc(o, pc, sizeof pc);
             LOG("[RED] DM_LOCKSTEP: %#x has waited 2 s for its turn, held by %s%#x%s", e->key, o ? "" : "a host entry or nobody, ", o ? o->handle : (g_ls_holder ? g_ls_holder->key : 0), pc); }
     }

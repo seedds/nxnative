@@ -182,7 +182,8 @@ static int keys_sync_player(int p, uint64_t f) {
     }
 }
 static void keys_sync(void) {
-    if (!atomic_load_explicit(&g_sync_on, memory_order_acquire)) return;
+    // Lockstep: always under the lock, so a DM_CTL press stamped under it (ctl_press) lands before or after this read's scan, never between its count and its scan
+    if (!atomic_load_explicit(&g_sync_on, memory_order_acquire) && !dm_lockstep()) return;
     pthread_mutex_lock(&g_sync_mu);
     if (atomic_load_explicit(&g_sync_on, memory_order_relaxed)) {
         uint64_t f = g_keys_reads ? atomic_load(&g_vread) : dm_guest_frame(); int active = 0;
@@ -196,8 +197,9 @@ static const char *const key_names[] = {
     "A", "B", "X", "Y", "LS", "RS", "L", "R", "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down",
     [26] = "SL", [27] = "SR",
 };
-// The keys of one step, "key[+key]" (the hold and repeat already cut off), into st
-static void parse_keys(char *spec, key_step *st) {
+// The keys of one step, "key[+key]" (the hold and repeat already cut off), into st; cuts spec at each '+'. Returns how many names it did not know
+static int parse_keys(char *spec, key_step *st) {
+    int unknown = 0;
     for (char *k = spec; k && *k;) { char *plus = strchr(k, '+'); if (plus) *plus = 0;
         int found = 0; for (size_t b = 0; b < sizeof key_names / sizeof *key_names; b++) if (key_names[b] && !strcasecmp(k, key_names[b])) { st->btn |= 1ull << b; found = 1; }
         // left stick fully pushed: LLeft LUp LRight LDown (for games that move on the map by stick only, such as Super Mario 3D World)
@@ -215,8 +217,9 @@ static void parse_keys(char *spec, key_step *st) {
         // a touch: T<x>x<y> with x, y normalized on the picture, origin top left ("f3000:T0.31x0.62", Super Mario Galaxy's file select in handheld mode)
         float tx, ty; if ((k[0] == 'T' || k[0] == 't') && sscanf(k + 1, "%fx%f", &tx, &ty) == 2) { st->tap = 1; st->tx = tx; st->ty = ty; found = 1; }
         if (!strcasecmp(k, "Shake")) { st->btn |= DM_BTN_SHAKE; found = 1; }   // the six-axis sensor shaken (Super Mario Odyssey's cap throw)
-        if (!found) LOG("[RED] DM_KEYS unknown key name: %s", k);
+        if (!found) { LOG("[RED] DM_KEYS unknown key name: %s", k); unknown++; }
         k = plus ? plus + 1 : NULL; }
+    return unknown;
 }
 static int step_cmp(const void *a, const void *b) { double x = ((const key_step *)a)->at, y = ((const key_step *)b)->at; return (x > y) - (x < y); }
 // A DM_KEYS list into g_steps, in time order
@@ -238,7 +241,7 @@ static void keys_parse(const char *spec) {
         int rep = 1; double every = 0;
         char *r = strchr(c + 1, '*'); if (r) { *r = 0; rep = atoi(r + 1); char *sl = strchr(r + 1, '/'); every = sl ? atof(sl + 1) : 1; if (rep < 1) rep = 1; }
         char *h = strchr(c + 1, '~'); if (h) { *h = 0; st.fhold = h[1] == 'f' || h[1] == 'F' || h[1] == 'r' || h[1] == 'R'; st.hold = atof(h + 1 + st.fhold); }
-        if (rd && !st.fhold) {   // a read step is held in reads (10 when not given): a hold in seconds would send the script to the host-timed player threads
+        if (rd && !st.fhold) {   // a read step is held in reads (10 when not given, as a DM_CTL press): a hold in seconds would send the script to the host-timed player threads
             if (h) { LOG("[RED] DM_KEYS step %s: a read step's hold is in reads (~r<reads>); dropped", tok); continue; }
             st.fhold = 1; st.hold = 10; }
         parse_keys(c + 1, &st);
@@ -270,6 +273,7 @@ static char *keys_file(const char *path) {
 }
 static void ctl_start(void);
 static void rec_start(void);
+static FILE *g_cp_rec;   // DM_CTL_REC (below, at DM_CTL)
 void hid_keys_init(void) {
     const char *stick_motion = getenv("DM_STICK_MOTION");
     if (stick_motion && !strcmp(stick_motion, "1")) dm_stick_motion_set(1);
@@ -278,8 +282,8 @@ void hid_keys_init(void) {
     const char *e = getenv("DM_KEYS"); if (!e || !*e) return;
     if (e[0] == '@') {
         char *text = keys_file(e + 1); if (!text) { LOG("[RED] DM_KEYS: cannot read %s", e + 1); return; }
-        keys_parse(text); free(text);
-    } else keys_parse(e);
+        keys_parse(text); if (g_cp_rec) { size_t n = strlen(text); fputs(text, g_cp_rec); if (n && text[n - 1] != '\n') fputc('\n', g_cp_rec); fflush(g_cp_rec); } free(text);
+    } else { keys_parse(e); if (g_cp_rec) { fprintf(g_cp_rec, "%s\n", e); fflush(g_cp_rec); } }
     keys_connect_players();
     if (keys_framed()) { keys_sync_reset(); atomic_store(&g_sync_on, 1); LOG("DM_KEYS: %d steps, all in frames: applied at the game's input reads of their frames", g_nsteps); return; }
     clock_gettime(CLOCK_MONOTONIC, &g_keys_t0);
@@ -290,6 +294,69 @@ void hid_keys_init(void) {
     if (started) LOG("DM_KEYS: %d steps", g_nsteps);
 }
 
+// DM_CTL in lockstep (an agent that plays): the game stops at player 1's input read and stands there holding its turn, so no other game thread runs; "run" lets it go on, to a
+// read or a frame, "look <path>" to its next picture. A press lands at the read the game stands at (its next read while it runs), or where the press before it lets go, as a read step on the path a DM_KEYS
+// replay takes, and DM_CTL_REC=<file> writes it as one after the DM_KEYS script the run started with: the session replays exactly with DM_KEYS=@<file>
+static pthread_mutex_t g_cp_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cp_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int g_cp_armed, g_cp_paused;   // armed: a pause or a run target is set (the read looks only then); paused: the game stands at a read
+static int g_cp_req; static uint64_t g_cp_read, g_cp_frame;   // pause at the next read; at that read; at the first read of that frame
+int dm_ctl_paused(void) { return atomic_load(&g_cp_paused); }
+static void ctl_pause_point(uint64_t r) {   // the game thread at player 1's read r, before the read's steps are played
+    if (!atomic_load_explicit(&g_cp_armed, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_cp_mu);
+    if (g_cp_req || (g_cp_read && r >= g_cp_read) || (g_cp_frame && dm_guest_frame() >= g_cp_frame)) {
+        g_cp_req = 0; g_cp_read = g_cp_frame = 0; atomic_store(&g_cp_armed, 0); atomic_store(&g_cp_paused, 1);
+        LOG("DM_CTL: the game stands at read %llu, frame %llu", (unsigned long long)r, (unsigned long long)dm_guest_frame());
+        while (atomic_load(&g_cp_paused)) pthread_cond_wait(&g_cp_cv, &g_cp_mu);
+    }
+    pthread_mutex_unlock(&g_cp_mu);
+}
+static void ctl_pause(void) { pthread_mutex_lock(&g_cp_mu); g_cp_req = 1; atomic_store(&g_cp_armed, 1); pthread_mutex_unlock(&g_cp_mu); }
+// "run": go on; "run r<N>" / "run +r<N>": to read N (or N reads on), "run f<N>" / "run +f<N>": to the first read of frame N (or N frames on), and stand there
+static int ctl_run(const char *a) {
+    while (*a == ' ') a++;
+    int rel = *a == '+'; if (rel) a++;
+    char u = *a; if (u && u != 'r' && u != 'f') return 0;
+    uint64_t n = u ? strtoull(a + 1, NULL, 10) : 0;
+    pthread_mutex_lock(&g_cp_mu);
+    if (u == 'r') g_cp_read = rel ? atomic_load(&g_vread) + n : n;
+    if (u == 'f') g_cp_frame = rel ? dm_guest_frame() + n : n;
+    if (u) atomic_store(&g_cp_armed, 1);
+    atomic_store(&g_cp_paused, 0); pthread_cond_broadcast(&g_cp_cv);
+    pthread_mutex_unlock(&g_cp_mu);
+    return 1;
+}
+// "status <path>": paused, read, frame and guest clock, written whole (a temporary file renamed), so a reader never sees half of it
+static void ctl_status(const char *path) {
+    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w"); if (!f) { LOG("[RED] DM_CTL: cannot write the status to %s", path); return; }
+    fprintf(f, "paused %d\nread %llu\nframe %llu\nguest_ns %llu\n", dm_ctl_paused(), (unsigned long long)atomic_load(&g_vread), (unsigned long long)dm_guest_frame(), (unsigned long long)guest_ns());
+    fclose(f); if (rename(tmp, path)) LOG("[RED] DM_CTL: cannot write the status to %s", path);
+}
+// A press in lockstep: "<keys>[~r<reads>]" (hold 10 reads when not given) as a read step at read r or where the last step lets go. r = CTL_LIVE: the read the game plays it
+// at first, taken under g_sync_mu, which keys_sync holds across its scan in lockstep: standing, the game is at read r before its steps are played, so a step at r plays there;
+// running, read r's steps were played or wait for the lock, so the press first plays at r + 1 (a replay plays a step at its own read). Only the DM_CTL thread lets a stood
+// game go on, so the paused flag holds while the press is stamped. 1: added; 0: refused (said why)
+#define CTL_LIVE UINT64_MAX
+static int ctl_press_at(char *line, uint64_t r) {
+    key_step st = {0, 10, 0}; char *h = strchr(line, '~');
+    if (h) { *h = 0; if (h[1] != 'r' && h[1] != 'R') { LOG("[RED] DM_CTL: in lockstep a hold is in reads (~r<reads>): %s", line); return 0; }
+             char *e; unsigned long long n = strtoull(h + 2, &e, 10);   // whole reads: a fraction would be recorded rounded and played cut
+             if (h[2] < '0' || h[2] > '9' || *e) { LOG("[RED] DM_CTL: a hold is a whole number of reads (~r<reads>): %s~%s", line, h + 1); return 0; } st.hold = (double)n; }
+    char keys[1100]; snprintf(keys, sizeof keys, "%s", line);   // parse_keys cuts its text at each '+': the log and the record keep the whole combination
+    if (parse_keys(keys, &st)) { LOG("[RED] DM_CTL: the press %s is dropped", line); return 0; }
+    pthread_mutex_lock(&g_sync_mu);
+    if (g_keys_fsteps) { pthread_mutex_unlock(&g_sync_mu); LOG("[RED] DM_CTL: the run plays frame steps (DM_KEYS f...): a read-step press does not mix with them"); return 0; }
+    if (r == CTL_LIVE) r = atomic_load(&g_vread) + !dm_ctl_paused();
+    double at = (double)r; if (g_nsteps) { const key_step *p = &g_steps[g_nsteps - 1]; if (p->at + p->hold > at) at = p->at + p->hold; }
+    st.at = at; st.frame = st.fhold = 1; int ok = step_add(&st);
+    if (ok) { g_keys_reads = 1; g_keys_players |= 1u; atomic_store_explicit(&g_sync_on, 1, memory_order_release); }   // player 1's step: keys_sync plays only the players g_keys_players names
+    pthread_mutex_unlock(&g_sync_mu);
+    if (!ok) { LOG("[RED] DM_CTL: more than %d steps, the press is dropped", KEY_STEPS); return 0; }
+    LOG("DM_CTL: press %s at read %.0f for %.0f reads", line, at, st.hold);
+    if (g_cp_rec) { fprintf(g_cp_rec, "r%.0f:%s~r%.0f,\n", at, line, st.hold); fflush(g_cp_rec); }
+    return 1;
+}
 // DM_CTL=<file> (for driving a game step by step from a shell on the Mac, or on an iPhone by pushing a longer copy over the file in Documents: it is opened again at
 // every poll and read on from the last offset, docs/agents/05-debugging.md): the host reads the lines appended to the file (polled every 100 ms) and acts on each at once:
 //   "key[+key][~hold]" presses as a DM_KEYS step does (hold 0.15 s by default), "shot <path>" saves the next presented frame as a PNG (dm_gfx_shot_at), "passdump <n>" dumps the
@@ -344,11 +411,22 @@ static void *ctl_main(void *arg) {
                 if (!strncmp(line, "texdump ", 8)) { void dm_gfx_texdump_next(const char *path); dm_gfx_texdump_next(line + 8); LOG("DM_CTL: colour targets of the next frame → %s (as DM_NVN_TEXDUMP)", line + 8); continue; }
                 if (!strncmp(line, "passdump ", 9)) { void dm_gfx_passdump_next(long n); dm_gfx_passdump_next(atol(line + 9)); LOG("DM_CTL: passes of the next %ld frames (as DM_NVN_PASSDUMP)", atol(line + 9)); continue; }
                 if (!strncmp(line, "drag ", 5)) {   // one finger, a step every 8 ms
+                    if (dm_lockstep()) { LOG("[RED] DM_CTL drag: host-timed, not exact in lockstep and not recorded; a touch press (T<x>x<y>~r<reads>) is"); continue; }
                     float x0, y0, x1, y1, s = 0.3f; if (sscanf(line + 5, "%f %f %f %f %f", &x0, &y0, &x1, &y1, &s) < 4) { LOG("[RED] DM_CTL drag wants x0 y0 x1 y1 [seconds]"); continue; }
                     int n = (int)(s / 0.008f); if (n < 2) n = 2;
                     LOG("DM_CTL: drag (%.3f,%.3f) → (%.3f,%.3f) over %.2f s", x0, y0, x1, y1, s);
                     for (int i = 0; i <= n; i++) { dm_touch t = {0, x0 + (x1 - x0) * (float)i / (float)n, y0 + (y1 - y0) * (float)i / (float)n}; dm_touch_script(&t, 1); usleep((useconds_t)(s * 1e6f / (float)n)); }
                     dm_touch_script(NULL, 0); continue;
+                }
+                if (!strcmp(line, "pause") || !strncmp(line, "run", 3) || !strncmp(line, "look ", 5) || !strncmp(line, "status ", 7) || dm_lockstep()) {   // lockstep's agent control
+                    if (!strncmp(line, "status ", 7)) { ctl_status(line + 7); continue; }
+                    if (!dm_lockstep()) { LOG("[RED] DM_CTL %s: wants DM_LOCKSTEP=1", line); continue; }
+                    if (!strcmp(line, "pause")) { ctl_pause(); continue; }
+                    if (!strncmp(line, "look ", 5)) { dm_gfx_shot_at(1, line + 5); ctl_run("+f1"); LOG("DM_CTL: look: the next frame → %s, then stand", line + 5); continue; }
+                    if (!strncmp(line, "run", 3) && (!line[3] || line[3] == ' ')) { if (!ctl_run(line + 3)) LOG("[RED] DM_CTL: run [r<read> | +r<reads> | f<frame> | +f<frames>]: %s", line); continue; }
+                    if (line[0] == 'P' && line[1] >= '2' && line[1] <= '0' + DM_PLAYERS && line[2] == ' ') {   // P<n> <keys>: a timed press, not a read step
+                        LOG("[RED] DM_CTL: presses for player %c are not exact in lockstep; agent control drives player 1", line[1]); continue; }
+                    ctl_press_at(line, CTL_LIVE); continue;
                 }
                 key_step st = {0, 0.15, 0}; char *h = strchr(line, '~'); if (h) { *h = 0; st.hold = atof(h + 1); }
                 if (line[0] == 'P' && line[1] >= '2' && line[1] <= '0' + DM_PLAYERS && line[2] == ' ') {   // P<n> <keys>: player n's controller, for games that need a second player (Orbitals)
@@ -371,6 +449,9 @@ static void *ctl_main(void *arg) {
     return NULL;
 }
 static void ctl_start(void) {
+    const char *rec = getenv("DM_CTL_REC");
+    if (rec && *rec) { if (!dm_lockstep()) LOG("[RED] DM_CTL_REC wants DM_LOCKSTEP=1"); else if (!(g_cp_rec = fopen(rec, "w"))) LOG("[RED] DM_CTL_REC: cannot write %s", rec);
+                       else LOG("DM_CTL_REC: the run's DM_KEYS script and every DM_CTL press as read steps → %s", rec); }
     const char *e = getenv("DM_CTL"); if (!e || !*e) return;
     pthread_t th; if (!pthread_create(&th, NULL, ctl_main, strdup(e))) { pthread_detach(th); LOG("DM_CTL: reading key presses and screenshot requests from %s", e); }
 }
@@ -982,7 +1063,7 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     // Player 1: keyboard / touch, its controller, the players merged into it and its scripted path; another player: its own controller and scripted paths
     uint32_t src = pad_sources(pl);
     uint64_t b = 0; int32_t a[4] = {0};
-    if (!pl && dm_lockstep()) atomic_fetch_add(&g_vread, 1);   // lockstep's read clock: player 1's reads
+    if (!pl && dm_lockstep()) ctl_pause_point(atomic_fetch_add(&g_vread, 1) + 1);   // lockstep's read clock: this read's number (player 1's reads); DM_CTL can stand the game here
     keys_sync();   // DM_KEYS frame steps due in this frame, before the read
     if (!pl) {
         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);

@@ -2793,6 +2793,87 @@ static void t_lockstep_players(void) {
     atomic_store(&g_script_players, 0); dm_pad_players(0x1);
 }
 
+// DM_CTL in lockstep (an agent that plays): presses become read steps at the read the game stands at or where the last step lets go, recorded as DM_KEYS reads them; the game
+// stands at exactly the read a run asks for, "+r" counts from there, and "pause" stands it at the next read
+static _Atomic uint64_t ctl_test_r; static _Atomic int ctl_test_go;
+static void *ctl_reader(void *arg) {   // the game thread: reads 1..200, each through the pause point as fill() does
+    (void)arg; while (!atomic_load(&ctl_test_go)) usleep(100);
+    for (uint64_t r = 1; r <= 200; r++) { atomic_store(&g_vread, r); atomic_store(&ctl_test_r, r); ctl_pause_point(r); if (r > 55) usleep(500); }   // after the runs to a read: a read every 0.5 ms, as a game reads
+    return NULL;
+}
+static int ctl_wait_paused(void) { for (int i = 0; i < 2000 && !dm_ctl_paused(); i++) usleep(1000); return dm_ctl_paused(); }
+static size_t read_back(FILE *f, char *buf, size_t cap) {   // a session record read back from its start (fseek checked, so a failed seek reads as empty)
+    buf[0] = 0; if (!f || fseek(f, 0, SEEK_SET) != 0) return 0;
+    size_t n = fread(buf, 1, cap - 1, f); buf[n] = 0; return n;
+}
+static void t_ctl(void) {
+    g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_sync_reset();
+    FILE *rec = tmpfile(); if (!rec) { CHECK(0, "a session record file can be made (tmpfile)"); return; } g_cp_rec = rec;
+    char l1[] = "A~r5", l2[] = "B", l3[] = "X~0.5";
+    CHECK(ctl_press_at(l1, 100) && g_nsteps == 1 && g_steps[0].at == 100 && g_steps[0].hold == 5 && g_steps[0].btn == DM_BTN_A && g_keys_reads && atomic_load(&g_sync_on),
+          "a press lands as a read step at the read the game stands at");
+    CHECK(ctl_press_at(l2, 102) && g_nsteps == 2 && g_steps[1].at == 105 && g_steps[1].hold == 10, "a press during a hold starts where the hold lets go (default hold 10 reads)");
+    CHECK(!ctl_press_at(l3, 120) && g_nsteps == 2, "a hold in seconds is refused in lockstep");
+    char text[256]; read_back(rec, text, sizeof text);
+    CHECK(!strcmp(text, "r100:A~r5,\nr105:B~r10,\n"), "the session record holds the presses as read steps");
+    g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse(text);
+    CHECK(g_nsteps == 2 && g_keys_reads && g_steps[0].at == 100 && g_steps[0].hold == 5 && g_steps[0].btn == DM_BTN_A && g_steps[1].at == 105 && g_steps[1].hold == 10 && g_steps[1].btn == DM_BTN_B,
+          "DM_KEYS reads the session record back as the same steps");
+    g_cp_rec = NULL; fclose(rec);
+    g_nsteps = 0; g_keys_reads = 0; g_keys_fsteps = 1; char l4[] = "A~r3";
+    CHECK(!ctl_press_at(l4, 10) && g_nsteps == 0, "a read-step press does not mix with a frame-step script");
+    g_keys_fsteps = 0; atomic_store(&g_sync_on, 0);
+    CHECK(ctl_run("r50") && atomic_load(&g_cp_armed) && !ctl_run("x3"), "run takes r<read>, refuses other units");
+    pthread_t th; pthread_create(&th, NULL, ctl_reader, NULL); atomic_store(&ctl_test_go, 1);
+    CHECK(ctl_wait_paused() && atomic_load(&ctl_test_r) == 50, "the game stands at exactly the read the run asked for");
+    usleep(20000); CHECK(atomic_load(&ctl_test_r) == 50, "standing, it reads no further");
+    ctl_run("+r5"); usleep(2000);
+    CHECK(ctl_wait_paused() && atomic_load(&ctl_test_r) == 55, "+r counts from the read it stood at");
+    ctl_run(""); usleep(5000); ctl_pause();
+    CHECK(ctl_wait_paused() && atomic_load(&ctl_test_r) < 200, "pause stands it at the next read");
+    uint64_t at = atomic_load(&ctl_test_r); usleep(20000);
+    CHECK(atomic_load(&ctl_test_r) == at, "and it stays there until run");
+    ctl_run(""); pthread_join(th, NULL);
+    CHECK(atomic_load(&ctl_test_r) == 200 && !dm_ctl_paused() && !atomic_load(&g_cp_armed), "run with no target lets it go to its end");
+    atomic_store(&g_vread, 0);
+}
+static void t_ctl_played(void) {   // a DM_CTL press with no DM_KEYS script is played at its reads by keys_sync
+    g_mode = 1; ids((const uint32_t[]){0, 1, 2, NPAD_HANDHELD}, 4);
+    atomic_store(&g_script_players, 0); dm_pad_players(0x1); script_set_player(0, 0, 0, 0, 0, 0); buttons_of(0, STYLE_FULLKEY);
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; g_keys_players = 0; keys_sync_reset();
+    char l[] = "A~r2"; int ok = ctl_press_at(l, 5); uint64_t got[12];
+    for (int k = 0; k < 12; k++) { atomic_store(&g_vread, (uint64_t)k); got[k] = buttons_of(0, STYLE_FULLKEY); }
+    int seen = 1; for (int k = 0; k < 12; k++) seen &= got[k] == ((k == 5 || k == 6) ? DM_BTN_A : 0);
+    CHECK(ok && seen && !atomic_load(&g_sync_on), "a DM_CTL press with no DM_KEYS script is pressed at reads 5 and 6 and let go");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = 0; atomic_store(&g_vread, 0); script_set_player(0, 0, 0, 0, 0, 0); buttons_of(0, STYLE_FULLKEY);
+}
+// DM_CTL_REC with a key combination: ctl_press_at records the press as the agent sent it, all keys, so DM_KEYS=@<record> plays the same chord (the docs' own example presses
+// LUp+A). The step it plays live holds both buttons; the record, read back by keys_parse, gives the same step
+static void t_ctl_chord(void) {
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; g_keys_players = 0; keys_sync_reset();
+    FILE *rec = tmpfile(); if (!rec) { CHECK(0, "a session record file can be made (tmpfile)"); return; } g_cp_rec = rec;
+    char l[] = "LUp+A~r7"; int ok = ctl_press_at(l, 100);
+    int live = ok && g_nsteps == 1 && g_steps[0].at == 100 && g_steps[0].hold == 7 && g_steps[0].btn == DM_BTN_A && g_steps[0].ly == 32767;
+    char text[256]; read_back(rec, text, sizeof text);
+    g_cp_rec = NULL; fclose(rec);
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse(text);
+    int back = g_nsteps == 1 && g_steps[0].at == 100 && g_steps[0].hold == 7 && g_steps[0].btn == DM_BTN_A && g_steps[0].ly == 32767;
+    CHECK(live && !strcmp(text, "r100:LUp+A~r7,\n") && back, "a DM_CTL key combination is recorded whole");
+    if (strcmp(text, "r100:LUp+A~r7,\n")) fprintf(stderr, "  (recorded: %s)\n", text);
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; g_keys_players = 0; atomic_store(&g_sync_on, 0);
+}
+// A DM_CTL hold of ~r-1: strtoull takes the sign and wraps, so the hold would be about 1.8e19 reads and every later press would queue behind it unplayed; it must be refused
+// (no step). The neighbour ~r3 is accepted
+static void t_ctl_negative_hold(void) {
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; g_keys_players = 0; keys_sync_reset();
+    char bad[] = "A~r-1", good[] = "A~r3";
+    int refused = !ctl_press_at(bad, 10) && g_nsteps == 0;
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = 0; keys_sync_reset();   // the neighbour on its own, whatever the bad press left
+    int accepted = ctl_press_at(good, 10) && g_nsteps == 1 && g_steps[0].at == 10 && g_steps[0].hold == 3;
+    CHECK(refused, "a hold of ~r-1 is refused");
+    CHECK(accepted, "a hold of ~r3 is accepted");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0; g_keys_reads = g_keys_fsteps = 0; g_keys_players = 0; atomic_store(&g_sync_on, 0);
+}
 // A DM_KEYS read step without ~r ("r100:A"): in lockstep it must be held in reads (an implied read hold) or refused, never make the script one for the host-timed player
 // threads, which would press it about 5 ms after frame 100 is presented and hold it 0.15 s of host time. Pinned: either no step, or a step held in reads that keeps the script
 // framed (keys_framed). Neighbour: a frame step without a frame hold ("f100:A") keeps main's timed path (not framed)
@@ -2854,6 +2935,10 @@ int main(void) {
     t_touch_sampling();
     t_rec();
     t_lockstep_players();
+    t_ctl();
+    t_ctl_played();
+    t_ctl_chord();
+    t_ctl_negative_hold();
     t_read_step_without_hold();
     {
         const uint32_t id = NPAD_NO1;

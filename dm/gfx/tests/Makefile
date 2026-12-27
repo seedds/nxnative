@@ -16,7 +16,7 @@ CLANG = $(CCACHE) clang
 DEBUG ?= -g
 CFLAGS=-O1 $(DEBUG) -Wall -Wno-unused-function -I../../host -I../nvn/include -I$(dir $(MSL_H))
 GFX=$(filter-out ../nvn/hle_nvn.c,$(sort $(wildcard ../nvn/*.c ../nvn/*.m ../nvn/*.S ../tex/*.c ../tex/*.m)))
-GFX_H=$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) ../../host/hle.h ../../host/registration.h $(GAME_H) $(MSL_H)
+GFX_H=$(filter-out ../nvn/dmsh_chain.h,$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h)) ../../host/hle.h ../../host/registration.h $(GAME_H) $(MSL_H)
 .DEFAULT_GOAL := t_nvn   # keep the default goal explicit before generated-header rules
 $(MSL_H): $(wildcard ../msl/*.metal) ../tools/host_msl.py host_msl_force
 	$(MAKE) -C ../../host host_msl
@@ -116,6 +116,7 @@ $(OBJ_DIR)/reg-asan/t/t_registration.m.o: t_registration.m ../vk/hle_vk.m Makefi
 $(OBJ_DIR)/reg-asan/t/t_registration_dylib.m.o: t_registration.m ../vk/hle_vk.m Makefile $(MTL_T_DEP)
 	@mkdir -p $(dir $@)
 	$(CLANG) $(REG_ASAN_FLAGS) -DDM_REGISTRATION_DYLIB -c $< -o $@
+$(OBJ_DIR)/up/nvn/dmsh_chain.c.o $(OBJ_DIR)/tsan/up/nvn/dmsh_chain.c.o $(OBJ_DIR)/asan-ng/up/nvn/dmsh_chain.c.o $(OBJ_DIR)/reg/up/nvn/dmsh_chain.c.o $(OBJ_DIR)/reg-asan/up/nvn/dmsh_chain.c.o: ../nvn/dmsh_chain.h
 t_registration: $(OBJ_DIR)/reg/t/t_registration.m.o $(REGISTRATION_OBJ)
 	clang $(REG_FLAGS) -o $@ $^ $(FW)
 t_registration_host: Makefile t_registration.m ../../host/registration.h

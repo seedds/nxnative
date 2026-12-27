@@ -342,17 +342,33 @@ static int backups(const char *save, const char *side) {   // how many backups o
 }
 
 int main(int argc, char **argv) {
+    int shard = -1;
     if (argc == 3 && !strcmp(argv[1], "--check-lock")) {
         setenv("DM_SAVE", argv[2], 1);
         unsetenv("DM_SAVE_SYNC");
         Result r = h_fs_MountSave("save", NULL);
         return r == RES_OK ? 0 : r == RES_TARGET_LOCKED ? 2 : 3;
     }
+    if (argc == 3 && !strcmp(argv[1], "--shard")) {
+        char *end = NULL;
+        long v = strtol(argv[2], &end, 10);
+        if (!argv[2][0] || (end && *end) || v < 0 || v >= 5) {
+            fprintf(stderr, "invalid --shard %s (expected 0..4)\n", argv[2]);
+            return 2;
+        }
+        shard = (int)v;
+    } else if (argc != 1) {
+        fprintf(stderr, "usage: %s [--shard 0..4 | --check-lock <dir>]\n", argv[0]);
+        return 2;
+    }
     char root[1024]; const char *sp = getenv("TMPDIR"); snprintf(root, sizeof root, "%s/t_save_sync.XXXXXX", sp ? sp : "/private/tmp");
     if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
-    char p[1400], q[1400], u[1400], bundle[1400];
+    char p[1400], q[1400], u[1400], bundle[1400], back[1400], id[24];
+    char A[1200] = "", B[1200] = "", cloud[1200] = "", cf[1400] = "";
     ss_meta m, m2;
+    for (size_t i = 0; i <= strlen(DM_GAME_ID); i++) id[i] = (char)toupper((unsigned char)DM_GAME_ID[i]);
 
+    if (shard < 0 || shard == 0) {
     printf("(1) packing\n");
     char P[1200]; snprintf(P, sizeof P, "%s/pack/save", root);
     snprintf(p, sizeof p, "%s/sub", P); mkd(p); snprintf(p, sizeof p, "%s/empty", P); mkd(p); snprintf(p, sizeof p, "%s_device", P); mkd(p);
@@ -422,10 +438,8 @@ int main(int argc, char **argv) {
     CHECK(ss_decide("L", "", "", 0, 0, 1, &both) == SS_PUSH && !both, "a front end asks: nothing in the cloud and never synced: send");
     CHECK(ss_decide("B", "B", "", 0, 0, 0, &both) == SS_PUSH && both, "no front end: no save in the cloud though this device synced one: send, as before");
 
-    char A[1200], B[1200], cloud[1200], cf[1400], id[24], back[1400];
     snprintf(A, sizeof A, "%s/mac/save", root); snprintf(B, sizeof B, "%s/iphone/save", root); snprintf(cloud, sizeof cloud, "%s/iCloud Drive/nxnative Saves", root);
     mkd(A); mkd(B); mkd(cloud);
-    for (size_t i = 0; i <= strlen(DM_GAME_ID); i++) id[i] = (char)toupper((unsigned char)DM_GAME_ID[i]);
     snprintf(cf, sizeof cf, "%s/%s/save.dmsync", cloud, id);
 
     printf("(3) Mac -> cloud -> iPhone\n");
@@ -474,7 +488,9 @@ int main(int argc, char **argv) {
           "the player chooses this one: it goes out");
     backup_of(A, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
     CHECK(*back && same(q, "v7b"), "the iPhone's save it replaced in the cloud is kept on the Mac (%s)", back);
+    }
 
+    if (shard < 0 || shard == 1) {
     printf("(6b) a choice is used once: retired on execve and ignored outside conflicts\n");
     {   // nn::oe::RequestToRelaunchApplication / RestartProgram / ExecuteProgram: save_sync_choice_used() tells hle_oe.c to hand off "ask",
         // and mount_once_user only applies cloud:/local: when ss_decide returned SS_ASK (even if the same env is reused directly)
@@ -527,7 +543,9 @@ int main(int argc, char **argv) {
         snprintf(once, sizeof once, "%s", choice_of("cloud", cf8));
         CHECK(run(S, cloud8, NULL, NULL, once, NULL, READABLE) == 0 && same(p, "mac2"), "an unused choice still resolves a conflict");
     }
+    }
 
+    if (shard < 0 || shard == 0) {
     printf("(7) the Mac launcher after the host\n");
     snprintf(p, sizeof p, "%s/game.dat", A); put(p, "v8");
     setenv("DM_SAVE_SYNC", cloud, 1);
@@ -613,7 +631,9 @@ int main(int argc, char **argv) {
     CHECK(launcher_send(u, 0) == 1 && cloud_has(cf, root, "game.dat", "v10"), "it goes out");
     snprintf(p, sizeof p, "%s/.sync", C); CHECK(!exists(p), "and the sync state is beside the save, not inside it");
     unsetenv("DM_SAVE_SYNC");
+    }
 
+    if (shard < 0 || shard == 2) {
     printf("(11) the cloud cannot be read at the start\n");
     char M[1200], N[1200], P2[1200], cloud2[1200], cf2[1400];
     snprintf(M, sizeof M, "%s/mac3/save", root); snprintf(N, sizeof N, "%s/mac4/save", root); snprintf(P2, sizeof P2, "%s/iphone2/save", root);
@@ -685,7 +705,9 @@ int main(int argc, char **argv) {
         backup_of(N, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save.dmsync", back);
         CHECK(*back && same(q, "DMSYNC1\nnot a save 2"), "the damaged file is kept (%s)", back);
     }
+    }
 
+    if (shard < 0 || shard == 1) {
     printf("(14) no front end asks: the newer one wins\n");
     char X[1200], Y[1200], cloud3[1200], cf3[1400];
     snprintf(X, sizeof X, "%s/mac5/save", root); snprintf(Y, sizeof Y, "%s/iphone3/save", root); snprintf(cloud3, sizeof cloud3, "%s/iCloud Drive/Third Saves", root);
@@ -792,6 +814,9 @@ int main(int argc, char **argv) {
         unsetenv("DM_SAVE_SYNC");
 #undef CLOUD_DEVICE
     }
+    }
+
+    if (shard < 0 || shard == 3) {
     printf("(17) no save in the cloud, though this device synced one there\n");
     {   char W[1200], V[1200], cloud6[1200], cf6[1400], hid[1500], ln6[2048];
         snprintf(W, sizeof W, "%s/iphone5/save", root); snprintf(V, sizeof V, "%s/mac8/save", root);
@@ -1071,7 +1096,9 @@ int main(int argc, char **argv) {
 
         unsetenv("DM_SAVE"); unsetenv("DM_CONTROL_NACP");
     }
+    }
 
+    if (shard < 0 || shard == 2) {
     printf("(21) save store ownership: competing processes, crash release, aliases, independent roots/users, pre-mount extend, launcher defer, exec\n");
     {
         char lroot[1200], LA[1200], LB[1200], lcloud[1200], lcf[1200], nacp_l[1200];
@@ -1311,7 +1338,9 @@ int main(int argc, char **argv) {
 
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_CONTROL_NACP");
     }
+    }
 
+    if (shard < 0 || shard == 4) {
     printf("(22) atomic committed save snapshot: deterministic 1/1 -> 2/1 -> 2/2 barrier\n");
     {
         char sroot[1200], SS[1200], scloud[1200], scf[1200], nacp_s[1200];
@@ -1856,6 +1885,7 @@ int main(int argc, char **argv) {
             }
             CHECK(child_status(mp) == 0, "multi-prog: Switch 2 child program 0400965017338001 resolves dm_save_title() to 0100965017338000");
         }
+    }
     }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
     if (!fails) rm_tree(root);

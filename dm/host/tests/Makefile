@@ -11,7 +11,12 @@ QUIET = $(if $(findstring -fsanitize,$(SAN)),,2>/dev/null)
 GINC = -I..
 $(B)/t_fs $(B)/t_fs_case $(B)/t_fs_commit_list $(B)/t_fs_commit_list_tsan: ../romfs_image.h ../programs_tsv.h
 GAME_H = ../game_profile.h
-run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_friends $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_crash_diag $(B)/t_memstat $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_clockwait $(B)/t_yield_pri $(B)/t_pause $(B)/t_pause_stress $(B)/t_hitch_dump $(B)/t_pctl $(B)/t_sf $(B)/t_audren_sv $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid $(B)/t_switch2
+SAVE_SYNC_SHARDS = 0 1 2 3 4
+RUN_SAVE_SYNC_SHARDS = $(addprefix run-save-sync-,$(SAVE_SYNC_SHARDS))
+TSAN_SAVE_SYNC_SHARDS = $(addprefix tsan-run-save-sync-,$(SAVE_SYNC_SHARDS))
+.PHONY: run-core run-fs run-save-sync-aux $(RUN_SAVE_SYNC_SHARDS) run-audio run-audio-aux run-condvar-old run-sched run-net run-media run-input
+run: run-core run-fs run-save-sync-aux $(RUN_SAVE_SYNC_SHARDS) run-audio run-audio-aux run-condvar-old run-sched run-net run-media run-input
+run-core: $(B)/t_game_profile $(B)/t_language $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_friends $(B)/t_mii $(B)/t_fpslock $(B)/t_uecvar $(B)/t_oodle $(B)/t_ue_heap_span $(B)/t_audren_work $(B)/t_audren_layout $(B)/t_swkbd $(B)/t_err $(B)/t_altstack $(B)/t_crash_diag $(B)/t_memstat $(B)/t_bigstack $(B)/t_pctl $(B)/t_sf $(B)/t_audren_sv $(B)/t_time $(B)/t_shared_font $(B)/t_nv $(B)/t_objmap $(B)/t_stack_alloc $(B)/t_vi_history $(B)/t_account $(B)/t_fs_archive $(B)/t_nro $(B)/t_jit_capture $(B)/t_symbols $(B)/t_gates $(B)/t_server_environment $(B)/t_arm32_xlate $(B)/arm32_xlate | $(B)
 	$(B)/t_game_profile
 	$(B)/t_language
 	$(B)/t_heap_size
@@ -19,21 +24,7 @@ run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_mo
 	$(B)/t_gesture
 	$(B)/t_oe $(QUIET)
 	$(B)/t_friends
-	$(B)/t_fs $(QUIET)
-	$(B)/t_fs_mutation $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_fs_commit_list
-	$(B)/t_thread_leak
-	TMPDIR="$(abspath $(B))" $(B)/t_fs_case $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_mii_sysdata $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_metadata $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_store_locks $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_apple $(QUIET)
-	$(B)/t_audio
-	$(B)/t_output_stream
 	$(B)/t_mii
-	$(B)/t_audio_spsc
-	$(B)/t_audio_stats
 	$(B)/t_fpslock
 	$(B)/t_uecvar
 	$(B)/t_oodle
@@ -46,8 +37,50 @@ run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_mo
 	$(B)/t_crash_diag
 	TMPDIR="$(abspath $(B))" $(B)/t_memstat
 	$(B)/t_bigstack
-	$(B)/t_condvar
+	$(B)/t_pctl
+	$(B)/t_sf
+	$(B)/t_audren_sv
+	$(B)/t_time
+	$(B)/t_shared_font
+	$(B)/t_nv
+	$(B)/t_objmap
+	$(B)/t_stack_alloc
+	$(B)/t_vi_history $(QUIET)
+	$(B)/t_account
+	$(B)/t_fs_archive
+	$(B)/t_nro
+	$(B)/t_jit_capture
+	$(B)/t_symbols
+	$(B)/t_gates
+	$(B)/t_server_environment
+	$(B)/t_arm32_xlate $(B)/arm32_xlate
+run-fs: $(B)/t_fs $(B)/t_fs_mutation $(B)/t_fs_commit_list $(B)/t_fs_case $(B)/t_mii_sysdata $(B)/t_nfc $(B)/t_album $(B)/t_cheats | $(B)
+	$(B)/t_fs $(QUIET)
+	$(B)/t_fs_mutation $(QUIET)
+	TMPDIR="$(abspath $(B))" $(B)/t_fs_commit_list
+	TMPDIR="$(abspath $(B))" $(B)/t_fs_case $(QUIET)
+	TMPDIR="$(abspath $(B))" $(B)/t_mii_sysdata $(QUIET)
+	TMPDIR="$(abspath $(B))" $(B)/t_nfc
+	TMPDIR="$(abspath $(B))" $(B)/t_album $(QUIET)
+	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
+run-save-sync-aux: $(B)/t_save_sync_metadata $(B)/t_save_store_locks $(B)/t_save_sync_apple | $(B)
+	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_metadata $(QUIET)
+	TMPDIR="$(abspath $(B))" $(B)/t_save_store_locks $(QUIET)
+	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_apple $(QUIET)
+$(RUN_SAVE_SYNC_SHARDS): run-save-sync-%: $(B)/t_save_sync | $(B)
+	@mkdir -p "$(abspath $(B))/tmp-save-sync-$*"
+	TMPDIR="$(abspath $(B))/tmp-save-sync-$*" $(B)/t_save_sync --shard $* $(QUIET)
+run-audio: $(B)/t_audio
+	$(B)/t_audio
+run-audio-aux: $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_audio_stats
+	$(B)/t_output_stream
+	$(B)/t_audio_spsc
+	$(B)/t_audio_stats
+run-condvar-old: $(B)/t_condvar_old
 	$(B)/t_condvar_old
+run-sched: $(B)/t_thread_leak $(B)/t_condvar $(B)/t_pollwait $(B)/t_clockwait $(B)/t_yield_pri $(B)/t_preempt $(B)/t_pause $(B)/t_pause_stress $(B)/t_hitch_dump $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_system_event
+	$(B)/t_thread_leak
+	$(B)/t_condvar
 	$(B)/t_pollwait
 	$(B)/t_clockwait
 	$(B)/t_yield_pri
@@ -56,7 +89,10 @@ run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_mo
 	$(B)/t_pause
 	$(B)/t_pause_stress --seconds 1
 	$(B)/t_hitch_dump
-	$(B)/t_pctl
+	$(B)/t_sync_wait $(QUIET)
+	$(B)/t_arbitrate_lock
+	$(B)/t_system_event
+run-net: $(B)/t_net_eventfd $(B)/t_net_loopback $(B)/t_net $(B)/t_net_resolve $(B)/t_ldn $(B)/t_lan_discovery
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback
 	$(B)/t_net
@@ -64,29 +100,17 @@ run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_mo
 	$(B)/t_net_resolve
 	$(B)/t_ldn
 	$(B)/t_lan_discovery
-	$(B)/t_sf
-	$(B)/t_audren_sv
-	$(B)/t_time
-	$(B)/t_sync_wait $(QUIET)
-	$(B)/t_arbitrate_lock
-	$(B)/t_shared_font
-	$(B)/t_system_event
+run-media: $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_movie_vpx $(B)/t_codec_opus $(B)/t_codec_video $(B)/t_movie_avc
 	$(B)/t_vorbis
 	$(B)/t_vorbis_divides
 	$(B)/t_movie_vpx
 	$(B)/t_codec_opus
 	$(B)/t_codec_video
 	$(B)/t_movie_avc
-	$(B)/t_nv
-	$(B)/t_objmap
-	$(B)/t_stack_alloc
-	$(B)/t_vi_history $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_nfc
+run-input: $(B)/t_motion $(B)/t_motion_apple $(B)/t_pad_apple $(B)/t_home_quit $(B)/t_home_quit_mac $(B)/t_err_dialog_mac $(B)/t_user_select_mac $(B)/t_ctrl_prompt $(B)/t_motion_pro $(B)/t_motion_pro_mac $(B)/t_jc1 $(B)/t_hid $(B)/t_pad_hid $(B)/t_pad_gip $(B)/t_pad_xusb $(B)/t_pad_steam $(B)/t_pad_ds3 $(B)/t_pad_hid_mac $(B)/t_kbd_hid_mac $(B)/t_pad_gip_mac $(B)/t_pad_pro $(B)/t_stick_deadzone $(B)/t_switch2 $(B)/t_gmem_map $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_front_role $(B)/t_front_input $(B)/t_input_map $(B)/t_front_present $(B)/t_front_hdr | $(B)
 	$(B)/t_motion
 	$(B)/t_motion_apple
 	$(B)/t_pad_apple
-	$(B)/t_account
-	TMPDIR="$(abspath $(B))" $(B)/t_album $(QUIET)
 	$(B)/t_home_quit
 	$(B)/t_home_quit_mac
 	$(B)/t_err_dialog_mac
@@ -115,14 +139,6 @@ run: $(B)/t_game_profile $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_mo
 	$(B)/t_input_map
 	$(B)/t_front_present
 	$(B)/t_front_hdr
-	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
-	$(B)/t_fs_archive
-	$(B)/t_nro
-	$(B)/t_jit_capture
-	$(B)/t_symbols
-	$(B)/t_gates
-	$(B)/t_server_environment
-	$(B)/t_arm32_xlate $(B)/arm32_xlate
 run: $(B)/t_arm32_xlate $(B)/arm32_xlate
 $(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
 	$(CLANG) -O2 -Wall -Werror -Wno-unused-function -I.. -o $@ ../../tools/arm32_xlate.c
@@ -257,11 +273,7 @@ $(B)/t_save_store_locks: t_save_store_locks.c ../save_sync.c ../save_sync.h | $(
 $(B)/t_save_sync_apple: t_save_sync_apple.m ../save_sync.c ../save_sync_apple.m ../save_sync.h | $(B)
 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_save_sync_apple.m ../save_sync.c ../save_sync_apple.m -framework Foundation
 .PHONY: save-sync
-save-sync: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_store_locks $(B)/t_save_sync_apple
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_metadata $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_store_locks $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_apple $(QUIET)
+save-sync: $(RUN_SAVE_SYNC_SHARDS) run-save-sync-aux
 AUDIO_INPUT_STUB = ../audio_input.c audio_input_platform_stub.c
 AUDIO_INPUT_DEPS = $(AUDIO_INPUT_STUB) ../audio_input.h
 $(B)/t_audio: t_audio.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
@@ -601,14 +613,16 @@ $(B)/t_svc_memory_tsan: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=thread -o $@ t_svc_memory.c
 $(B)/t_svc_memory_dirty: $(MEM_DEPS) ../../gfx/nvn/nvn_dirty.c ../../gfx/nvn/nvn_dirty.h | $(B)
 	$(CLANG) $(MEM_FLAGS) -DTEST_REAL_DIRTY -o $@ t_svc_memory.c ../../gfx/nvn/nvn_dirty.c
-.PHONY: memory memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-tsan memory-dirty memory-profile
-memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_39bit
+.PHONY: memory memory-base memory-default memory-39bit memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-tsan memory-dirty memory-profile
+memory-default: $(B)/t_svc_memory
 	$(B)/t_svc_memory
+memory-39bit: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_39bit
 	$(B)/t_svc_memory_39bit
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_39bit --alias-probe
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory --stack-probe
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_aligned --alias-probe
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_aligned --stack-probe
+memory-base: memory-default memory-39bit
 memory-unlimited: $(B)/t_svc_memory_unlimited
 	$(B)/t_svc_memory_unlimited
 memory-ounce: $(B)/t_svc_memory_ounce
@@ -663,7 +677,7 @@ run: handoff-wait
 # Sanitizer builds (../../sanitizers/sanitizers.mk): make asan runs every test of run under ASan and UBSan; make tsan-threads runs the tests that start threads under TSan
 # (t_audio_spsc, t_hid and t_svc_memory have their own TSan targets above: tsan, memory-tsan)
 include ../../sanitizers/sanitizers.mk
-.PHONY: asan tsan-threads tsan-threads-run tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-movie tsan-run-sched
+.PHONY: asan tsan-threads tsan-threads-run tsan-run-save-sync $(TSAN_SAVE_SYNC_SHARDS) tsan-run-net tsan-run-fs tsan-run-audio tsan-run-movie tsan-run-sched
 asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
@@ -672,9 +686,10 @@ TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
-tsan-run-save-sync: $(B)/t_save_sync | $(B)
-	@mkdir -p "$(abspath $(B))/tmp-save-sync"
-	TMPDIR="$(abspath $(B))/tmp-save-sync" $(B)/t_save_sync
+$(TSAN_SAVE_SYNC_SHARDS): tsan-run-save-sync-%: $(B)/t_save_sync | $(B)
+	@mkdir -p "$(abspath $(B))/tmp-save-sync-$*"
+	TMPDIR="$(abspath $(B))/tmp-save-sync-$*" $(B)/t_save_sync --shard $*
+tsan-run-save-sync: $(TSAN_SAVE_SYNC_SHARDS)
 tsan-run-net: $(B)/t_net_eventfd $(B)/t_net_loopback $(B)/t_net $(B)/t_net_resolve $(B)/t_ssl $(B)/t_ldn
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback
@@ -716,7 +731,7 @@ tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $
 	$(B)/t_ue_heap_span
 	DM_QOS_MAP=1 $(B)/t_notify_sched
 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers
-tsan-threads-run: tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-movie tsan-run-sched
+tsan-threads-run: $(TSAN_SAVE_SYNC_SHARDS) tsan-run-net tsan-run-fs tsan-run-audio tsan-run-movie tsan-run-sched
 $(B)/t_pad_hid: t_pad_hid.c ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_hid.c
 run: $(B)/t_pad_gip $(B)/t_pad_xusb $(B)/t_pad_gip_mac

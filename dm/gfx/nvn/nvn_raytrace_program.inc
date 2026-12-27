@@ -74,7 +74,7 @@ static int rtp_library_name(NSString *moduleKey, NSString **outName) {
     uint32_t version = 0;
     if (![j isKindOfClass:NSDictionary.class] || !rtp_u32(j[@"version"], &version) || version != 1)
         return rtp_error("rt_library_b_index.json is invalid or unsupported");
-    if (![j[@"chain"] isEqual:@DMSH_CHAIN])
+    if (![j[@"chain"] isEqual:@(DMSH_CHAIN)])
         return rtp_error("rt_library_b_index.json has translation chain version %s, but this host expects %s",
                          [[j[@"chain"] description] UTF8String], DMSH_CHAIN);
     NSDictionary *libs = j[@"libraries"];

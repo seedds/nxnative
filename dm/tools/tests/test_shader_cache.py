@@ -182,14 +182,14 @@ class Entries(Base):
         self.assertEqual(os.listdir(self.root), ['cas.db']); self.assertEqual(self.store.readers, {})   # their connections closed with it: one file is left
 
     def test_a_read_in_another_thread_waits_for_a_batch_and_a_batch_reads_what_it_wrote(self):
-        started, read = threading.Event(), []
-        def reader(): started.wait(20); t = time.time(); read.append((self.store.get('in/batch'), time.time() - t))
+        started, reading, read, releasing = threading.Event(), threading.Event(), [], []
+        def reader(): started.wait(20); reading.set(); read.append((self.store.get('in/batch'), time.monotonic()))
         def writer():
             with self.store.batch():
                 self.store.put('in/batch', b'whole'); self.assertEqual(self.store.get('in/batch'), b'whole')   # its own write, on the one connection
-                started.set(); time.sleep(0.3)
+                started.set(); reading.wait(20); time.sleep(0.1); releasing.append(time.monotonic())
         with cf.ThreadPoolExecutor(2) as pool: a, b = pool.submit(reader), pool.submit(writer); b.result(); a.result()
-        self.assertEqual(read[0][0], b'whole'); self.assertGreater(read[0][1], 0.2)   # not "absent": the read came after the batch, as on one connection
+        self.assertEqual(read[0][0], b'whole'); self.assertGreaterEqual(read[0][1], releasing[0])   # not "absent": the read completed after the batch released, as on one connection
 
     def test_recovery_waits_for_readers_being_opened_or_queried(self):
         # A reader's connection belongs to this database until its query finishes. Recovery used to clear the registry between registration and lookup (KeyError), close a

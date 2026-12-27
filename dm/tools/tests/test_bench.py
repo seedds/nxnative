@@ -447,7 +447,10 @@ while True: signal.pause()
         p = subprocess.Popen([sys.executable, REPO / 'scripts/bench.py', self.build, '--runs', '1', '--no-hud', '--out', self.out, '--lock', self.lock,
                               '--variant', f'base:host={self.host}'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            time.sleep(0.4)
+            end = time.monotonic() + self.BOUND
+            while not (self.out / '.bench.lock').exists():   # made once the signal handlers are set: a SIGTERM before that ends Python with -15
+                self.assertLess(time.monotonic(), end, 'bench.py did not start'); time.sleep(0.02)
+            time.sleep(0.4)   # time for a host that ignored the lock to start
             self.assertIsNone(p.poll(), 'bench.py should wait on another live holder')
             self.assertFalse(self.marker.exists(), 'host must not start while lock is held')
             p.send_signal(signal.SIGTERM)

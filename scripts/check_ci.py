@@ -1213,12 +1213,12 @@ def build_job_steps(
         if scope.gfx_tests:
             if covered_gfx_targets and {'host-tests', 'sanitizers'} <= jobs_set:
                 gfx_targets = [t for t in all_gfx_targets if t not in covered_gfx_targets]
-                gfx_label = f'Compile {len(gfx_targets)} remaining gfx tests (no -g)'
+                gfx_label = f'Compile {len(gfx_targets)} remaining gfx tests (-O0, no -g)'
             else:
                 gfx_targets = list(all_gfx_targets)
-                gfx_label = f'Compile all {len(gfx_targets)} gfx tests (no -g)'
+                gfx_label = f'Compile all {len(gfx_targets)} gfx tests (-O0, no -g)'
             if gfx_targets:
-                steps.append(Step(gfx_label, ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'DEBUG=', *gfx_targets], env=cc_env))
+                steps.append(Step(gfx_label, ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *ccache_args, 'DEBUG=', 'OPT=-O0', *gfx_targets], env=cc_env))
         if 'ios-build' not in jobs_set:
             ios_cmd = [sys.executable, 'dm/ios/tools/compile_check.py']
             if scope.skip_third_party_ios:

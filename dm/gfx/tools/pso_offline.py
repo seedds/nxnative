@@ -296,6 +296,15 @@ def plan(lib_dir, chain, pairs, zero):
     return bases, rest, left
 
 
+def rt_libraries(lib_dir):
+    """The ray-tracing libraries (rt_library_b, or rt_library<fingerprint>_b with several RTCore builds: dmsh_rt_compile.library_key) in lib_dir.
+    The host makes each one compute pipeline with cps_new (nvn_raytrace_program.inc rtp_library) when the game initializes its first RT program, so
+    without it in the archive the game waits on the whole library's compile there (Indiana Jones and the Great Circle: minutes)"""
+    try: names = [x.name for x in romfs.Path(lib_dir).iterdir()]
+    except OSError: return []
+    return sorted(n[:-5] for n in names if n.startswith('rt_library') and n.endswith('_b.json'))
+
+
 def plan_compute(lib_dir, chain, shaders, pool_mark_off_shaders=None):
     """The compute pipelines the archive holds, [(library, entry)] (plus (library, entry, 'pool_mark_off') for manifest C shaders declaring dm_pool_mark_off): each of shaders (<key>_b)
     with its reflection's entry; and counts of the shaders left out as the host would not find their pipeline (reflection, library, entry point, function constants)"""
@@ -303,7 +312,7 @@ def plan_compute(lib_dir, chain, shaders, pool_mark_off_shaders=None):
     for pc in shaders:
         try: j = json.loads((lib_dir / f'{pc}.json').read_bytes())
         except (OSError, ValueError): j = None
-        if not isinstance(j, dict) or j.get('chain') != chain or j.get('stage', 'cs') != 'cs': left['reflection'] += 1; continue
+        if not isinstance(j, dict) or j.get('chain') != chain or j.get('stage', 'cs') not in ('cs', 'rt'): left['reflection'] += 1; continue
         entry = j.get('entry') or 'main0'
         try: fs = constants(lib_dir / f'{pc}.metallib')
         except (OSError, ValueError): left['library'] += 1; continue
@@ -1956,7 +1965,7 @@ def build(a, lib_dir, out, work, scratch):
     (work / 'run.key').unlink(missing_ok=True)   # written again at the end of a run that succeeds
     pairs = read_pairs_files(a.pairs)
     bases, rest, left = plan(lib_dir, chain, pairs, zero)
-    shaders = [] if a.no_compute else read_computes(a.shader_map, a.manifest)
+    shaders = [] if a.no_compute else read_computes(a.shader_map, a.manifest) + rt_libraries(lib_dir)
     manifest_computes = set() if a.no_compute else read_manifest_computes(a.manifest)
     computes, cleft = plan_compute(lib_dir, chain, shaders, pool_mark_off_shaders=manifest_computes)
     work.mkdir(parents=True, exist_ok=True); out.mkdir(parents=True, exist_ok=True)

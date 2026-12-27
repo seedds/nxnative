@@ -305,6 +305,14 @@ class Compute(unittest.TestCase):
         self.assertEqual(pipes, [('c1_b', 'main0'), ('c2_b', 'main0')])   # each once
         self.assertEqual(left, {'reflection': 3, 'library': 1, 'entry': 1, 'constants': 1})
 
+    def test_ray_tracing_library_is_a_compute_pipeline(self):   # the host makes it with cps_new on the first RT program (rtp_library)
+        self.shader('rt_library', {'stage': 'rt'}, {'_b': [('main0', ('dm_pool_mark_off',))]})
+        self.shader('c1', {'stage': 'cs'}, {'_b': [('main0', False)]})
+        self.assertEqual(po.rt_libraries(self.d), ['rt_library_b'])
+        pipes, left = po.plan_compute(self.d, CHAIN, ['c1_b', *po.rt_libraries(self.d)])
+        self.assertEqual(pipes, [('c1_b', 'main0'), ('rt_library_b', 'main0')])
+        self.assertEqual(sum(left.values()), 0)
+
     def test_border_constant_kernel_is_specialized(self):   # host constants (border, KK3): specialized as cps_new looks up the common dispatch's pipeline (cps_new_b)
         self.shader('kb', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off',))]})
         self.shader('km', {'stage': 'cs'}, {'_b': [('main0', ('dm_mwa3_fc',))]})

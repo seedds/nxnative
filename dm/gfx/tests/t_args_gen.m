@@ -231,7 +231,7 @@ int main(void) { @autoreleasepool {
             s->rf.b[1] = no_binds[k];
             CHECK(args_cbuf_only(s) == 0, "disallowed bindless/UBO kind stays excluded from patching");
         }
-        {   // Up to 8 writable SBUFU/SBUFQ bindings stay patchable (matching ab_sbufu_rw_addr[8]); 9+ stay excluded.
+        {   // Up to 8 writable SBUFU/SBUFQ bindings stay patchable (matching sh_ab_rw.sbufu_addr[8]); 9+ stay excluded.
             NvShader *s8 = [NvShader new]; s8->rf.nb = 9;
             s8->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
             for (int k = 0; k < 8; k++) s8->rf.b[1 + k] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 2, .off = 8 * k, .aid = 1 + k};

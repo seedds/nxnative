@@ -14072,6 +14072,12 @@ static void shmap_read(void) {
     MLOG("shader route B (translated Switch originals): shader map %lu entries (%s), metallib directory %s", n_entries, path.UTF8String, g_msl_dir.UTF8String);
 }
 
+typedef struct {
+    uint64_t sbufu_addr[8], sbufu_len[8];   // last writable SBUFU/SBUFQ/linear-IMG ranges for sbw_note replay on block reuse/patch
+    uint64_t sbufp_addr[8], sbufp_len[8];   // last writable SBUFP ranges for sbw_note replay on block reuse/patch
+    uint8_t sbufp_reg[8];
+} sh_ab_rw;
+
 @interface NvShader : NSObject { @public
     id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn;
     NSString *u_name; id<MTLLibrary> ulib; NSMutableDictionary *ufn;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
@@ -14097,8 +14103,7 @@ static void shmap_read(void) {
     uint64_t fbd_agen, fbd_fgen, fbd_dser, fbd_ugen, fbd_rcg, fbd_ubdv, fbd_pgen; int fbd_np, fbd_tb;   // per-shader negative cache for fb_depth_rule (no depth-attachment read at g_args_gen[1], g_fbc_gen, R.rt.depth->serial, and TEXU UBOs)
     uint64_t fb_c_pass, fb_c_setrt, fb_c_agen, fb_c_fgen, fb_c_spass, fb_c_ugen, fb_c_rcg, fb_c_ubdv, fb_c_pgen; int fb_c_np, fb_c_tb;   // per-shader negative fast path for fb_prepare within an open pass
     uint64_t cbs_seen;   // the command buffer that listed this shader last (cbs_note)
-    uint64_t ab_sbufu_rw_addr[8], ab_sbufu_rw_len[8];   // last writable SBUFU/SBUFQ/linear-IMG ranges for sbw_note replay on block reuse/patch
-    uint64_t ab_sbufp_rw_addr[8], ab_sbufp_rw_len[8];   // last writable SBUFP ranges for sbw_note replay on block reuse/patch
+    sh_ab_rw *ab_rw;     // lazily allocated only for shaders that record writable SBUFU/SBUFQ/SBUFP/linear-IMG ranges for sbw_note replay
     uint64_t ab_hu_dgen, ab_hu_pgen;   // g_hu_gen and pool_gen_cur() when the shader's last full encode read its ab_hu_mask handles
     uint8_t *ab_drv0_cpu; uint64_t ab_drv0_epoch;   // last graphics c0 driver-constant block for base-instance patching in encode_args_patch_cb
     uint64_t ab_cbs_gen, ab_cbs_epoch;   // g_cbsize_gen and g_arena_epoch when the shader's last CBSIZE slot was written
@@ -14129,7 +14134,7 @@ static void shmap_read(void) {
     int16_t lists_nb;   // rf.nb it was made for + 1, 0 = not made
     char key[24];
     uint8_t ubd_nu, ubd_ix[23];   // rf.b indices that read a uniform slot (ubd_conflict_ubo); 0 unbuilt, 1..24 = n + 1, 0xff overflow (full stage scan)
-    uint8_t ab_sp_tex_ix[24], ab_sp_sampt_ix[24], ab_sp_samp_ix[16], ab_sp_ssbo_ix[16], ab_sbufp_rw_reg[8];
+    uint8_t ab_sp_tex_ix[24], ab_sp_sampt_ix[24], ab_sp_samp_ix[16], ab_sp_ssbo_ix[16];
     uint8_t ab_push_aid[4], ab_push_sbufq_ix[24];
     uint8_t ab_np, ab_ix[23], ab_pool_ix[8], ab_cb_bix[16], ab_gnp, ab_gix[23];   // rf.b indices for encode_args_patch_cb, encode_args_patch_pool, and g_args_geo_only patching
     int8_t stage, layer_out, viewport_mask, gs_loc, lay_loc;   // gs_loc / lay_loc: -1 = none
@@ -14168,6 +14173,7 @@ static void shmap_read(void) {
 }
 - (void)dealloc {
     nvn_refl_free(&rf);
+    free(ab_rw);
     free(lists_buf);
     free(cb_ext);
     free(geo_slot);
@@ -29615,9 +29621,15 @@ static inline void encode_args_patch_cb_slots(uint64_t *p, __unsafe_unretained N
         za_check(p[sh->ab_gmem_aid], "argument block address slot", sh->ab_gmem_aid);
     }
 }
+static inline sh_ab_rw *sh_ab_rw_ensure(__unsafe_unretained NvShader *sh) {
+    if (!sh->ab_rw) sh->ab_rw = calloc(1, sizeof *sh->ab_rw);
+    return sh->ab_rw;
+}
 static inline void ab_note_sbufu_rw(__unsafe_unretained NvShader *sh) {
-    for (int i = 0; i < sh->ab_sbufu_rw_n; i++) sbw_note(sh->ab_sbufu_rw_addr[i], sh->ab_sbufu_rw_len[i], SBW_GPU);
-    for (int i = 0; i < sh->ab_sbufp_rw_n; i++) if (sh->ab_sbufp_rw_len[i]) sbw_note(sh->ab_sbufp_rw_addr[i], sh->ab_sbufp_rw_len[i], SBW_GPU);
+    const sh_ab_rw *rw = sh->ab_rw;
+    if (!rw) return;
+    for (int i = 0; i < sh->ab_sbufu_rw_n; i++) sbw_note(rw->sbufu_addr[i], rw->sbufu_len[i], SBW_GPU);
+    for (int i = 0; i < sh->ab_sbufp_rw_n; i++) if (rw->sbufp_len[i]) sbw_note(rw->sbufp_addr[i], rw->sbufp_len[i], SBW_GPU);
 }
 static inline int ab_has_rw_replay(__unsafe_unretained NvShader *sh) { return sh->ab_sbufu_rw_n != 0 || sh->ab_sbufp_rw_n != 0; }
 // Whether sh has any binding that accesses g_treg / g_sreg / g_psnap / htab under g_rmu during encode_args_slow.
@@ -29894,6 +29906,7 @@ static __attribute__((noinline)) int encode_args_patch_push(__unsafe_unretained 
         za_check(sat.gpu, "argument block address slot", sh->ab_push_sblen_aid);
     }
     int rw_n = 0;
+    sh_ab_rw *rw = NULL;
     for (int j = 0; j < nq; j++) {
         const nvn_rbind *b = &sh->rf.b[sh->ab_push_sbufq_ix[j]];
         p[b->aid] = q_gpu[j];
@@ -29902,12 +29915,15 @@ static __attribute__((noinline)) int encode_args_patch_push(__unsafe_unretained 
         if (b->rw && q_addr[j]) {
             uint64_t wlen = q_blen[j] > q_mo[j] ? q_blen[j] - q_mo[j] : 0;
             sbw_note(q_addr[j], wlen, SBW_GPU);
-            sh->ab_sbufu_rw_addr[rw_n] = q_addr[j]; sh->ab_sbufu_rw_len[rw_n] = wlen; rw_n++;
+            if (!rw) rw = sh_ab_rw_ensure(sh);
+            if (rw) { rw->sbufu_addr[rw_n] = q_addr[j]; rw->sbufu_len[rw_n] = wlen; rw_n++; }
+            else sh->ab_sbufp_rw_over = 1;
         }
     }
     sh->ab_sbufu_rw_n = (uint8_t)rw_n;
-    if (__builtin_expect(sh->ab_sbufp_rw_n != 0, 0)) {
-        for (int i = 0; i < sh->ab_sbufp_rw_n; i++) if (sh->ab_sbufp_rw_len[i]) sbw_note(sh->ab_sbufp_rw_addr[i], sh->ab_sbufp_rw_len[i], SBW_GPU);
+    if (__builtin_expect(sh->ab_sbufp_rw_n != 0 && sh->ab_rw != NULL, 0)) {
+        const sh_ab_rw *prw = sh->ab_rw;
+        for (int i = 0; i < sh->ab_sbufp_rw_n; i++) if (prw->sbufp_len[i]) sbw_note(prw->sbufp_addr[i], prw->sbufp_len[i], SBW_GPU);
     }
     encode_args_patch_cb_slots(p, sh, nvn_stage, kept_ugen, dirty_cb, cbs_dirty, ix_ok);
     if (__builtin_expect(binst_dirty, 0)) {
@@ -30091,9 +30107,10 @@ static __attribute__((noinline)) int encode_args_patch_slots(__unsafe_unretained
         const nvn_rbind *b = &sh->rf.b[sh->ab_sp_ssbo_ix[j]];
         p[b->aid] = ssbo_val[j];
         za_check(ssbo_val[j], "argument block address slot", b->aid);
-        if (ssbo_is_rw[j]) {
+        if (ssbo_is_rw[j] && sh->ab_rw) {
+            sh_ab_rw *rw = sh->ab_rw;
             for (int k = 0; k < sh->ab_sbufp_rw_n; k++) {
-                if (sh->ab_sbufp_rw_reg[k] == (uint8_t)b->reg) { sh->ab_sbufp_rw_addr[k] = ssbo_waddr[j]; sh->ab_sbufp_rw_len[k] = ssbo_wlen[j]; }
+                if (rw->sbufp_reg[k] == (uint8_t)b->reg) { rw->sbufp_addr[k] = ssbo_waddr[j]; rw->sbufp_len[k] = ssbo_wlen[j]; }
             }
         }
     }
@@ -30988,10 +31005,19 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     sh->ab_sbuf_epoch = has_sparse_buf ? sbuf_epoch : 0;
     sh->ab_sbuf_gen = g_args_sparse_seen;
     sh->ab_used_sbq = (uint8_t)used_sbq;
-    sh->ab_sbufu_rw_n = (uint8_t)sbufu_rw_n;
-    for (int i = 0; i < sbufu_rw_n; i++) { sh->ab_sbufu_rw_addr[i] = sbufu_rw_addr[i]; sh->ab_sbufu_rw_len[i] = sbufu_rw_len[i]; }
-    sh->ab_sbufp_rw_n = (uint8_t)sbufp_rw_n; sh->ab_sbufp_rw_over = (uint8_t)sbufp_rw_over;
-    for (int i = 0; i < sbufp_rw_n; i++) { sh->ab_sbufp_rw_reg[i] = sbufp_rw_reg[i]; sh->ab_sbufp_rw_addr[i] = sbufp_rw_addr[i]; sh->ab_sbufp_rw_len[i] = sbufp_rw_len[i]; }
+    if (sbufu_rw_n || sbufp_rw_n) {
+        sh_ab_rw *rw = sh_ab_rw_ensure(sh);
+        if (rw) {
+            sh->ab_sbufu_rw_n = (uint8_t)sbufu_rw_n;
+            for (int i = 0; i < sbufu_rw_n; i++) { rw->sbufu_addr[i] = sbufu_rw_addr[i]; rw->sbufu_len[i] = sbufu_rw_len[i]; }
+            sh->ab_sbufp_rw_n = (uint8_t)sbufp_rw_n; sh->ab_sbufp_rw_over = (uint8_t)sbufp_rw_over;
+            for (int i = 0; i < sbufp_rw_n; i++) { rw->sbufp_reg[i] = sbufp_rw_reg[i]; rw->sbufp_addr[i] = sbufp_rw_addr[i]; rw->sbufp_len[i] = sbufp_rw_len[i]; }
+        } else {
+            sh->ab_sbufu_rw_n = 0; sh->ab_sbufp_rw_n = 0; sh->ab_sbufp_rw_over = 1;
+        }
+    } else {
+        sh->ab_sbufu_rw_n = 0; sh->ab_sbufp_rw_n = 0; sh->ab_sbufp_rw_over = (uint8_t)sbufp_rw_over;
+    }
     sh->ab_drv0_cpu = drv0_cpu; sh->ab_drv0_epoch = drv0_cpu ? g_arena_epoch : 0;
     sh->ab_hu_dgen = g_hu_gen;
     sh->ab_hu_pgen = pgen;

@@ -292,6 +292,20 @@ static void nq_worker_sample_frame(int detailed) {
         thr_counts(&p_ins, &p_cyc);
     }
 }
+static int nq_node_ready_locked(const nq_node *n) {
+    if (!n) return 0;
+    if (n->kind == NQ_EVENT && n->event) {
+        nq_event_write *pw = nq_event_write_of(n->event);
+        nq_event_write *queued = !nq_event_landed(pw) ? pw : NULL;
+        if (queued && queued->exact && nq_predicate(queued->value, n->mode, n->value)) return 1;
+        return nq_event_landed(pw) && nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event, memory_order_acquire), n->mode, n->value);
+    }
+    if (n->kind == NQ_SYNC) {
+        if (n->receipt && !n->receipt->published) return 0;
+        if (n->next_receipt && !n->next_receipt->published) return 0;
+    }
+    return 1;
+}
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay"); { void mtl_pc_claim(void); mtl_pc_claim(); }   // its address-to-pool cache needs no thread-local lookup (nvn_mtl.m pc_tab)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
@@ -372,7 +386,8 @@ static void *nq_worker(void *unused) {
             dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
             if(!atomic_load_explicit(&nq_prepared,memory_order_acquire)) { dm_host_work++; mtl_prepare(); dm_host_work--; atomic_store_explicit(&nq_prepared,1,memory_order_release); }
             gfx_enter(); nq_cost cost=nq_cost_begin();
-            if(frame!=j->frame) { frame=j->frame; mtl_set_frame(frame); nq_worker_sample_frame(cost.detailed); }
+            uint64_t j_frame = j->frame;
+            if(frame==UINT64_MAX || j_frame>frame) { frame=j_frame; mtl_set_frame(frame); nq_worker_sample_frame(cost.detailed); }
             mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
             if (wait_gl) {
                 mtl_wait_gl_event(dm_gl_event(), n->wait_fence);
@@ -405,8 +420,8 @@ static void *nq_worker(void *unused) {
                         ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
                     }
                     int other_ready = 0;
-                    for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && oq->first->first) { other_ready = 1; break; }
-                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
+                    for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && nq_node_ready_locked(oq->first->first)) { other_ready = 1; break; }
+                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == j_frame) {
                         nx = q->first->first; q->first->first = nx->next; if (!q->first->first) q->first->last = NULL;
                         nx->next = NULL; b_tail->next = nx; b_tail = nx;
                     }

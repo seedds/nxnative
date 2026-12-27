@@ -315,7 +315,7 @@ class Pack(Base):
         ed_out = self.dump.parent / 'edition_out'
         nup_path = self.dump.parent / 'edition.nup'
         test_nsp_nup.write_nup(nup_path, test_nsp_nup.edition())
-        with nsp.pack_nup.Nup(nup_path) as n:
+        with nsp.pack_nup.Game(nup_path) as n:
             app, base, _, _ = nsp.pack_nup.scan(n)
             nsp.pack_nup.pack_version(n, base, base, app, ed_out, say=lambda s: None)
         (ed_out / 'romfs_programs/0.img.formats').write_text('0 0\n')

@@ -4962,7 +4962,7 @@ def idcl_shaders(path, rel, entries, kind=None):
     """Decode the renderer's resource members and read their GLSLC sections (kind idcl.RAY: ray pipeline members)."""
     import idcl
     kind = kind or idcl.MAGIC
-    found = []
+    found, source_only = [], 0
     with open(path, 'rb') as archive:
         for name, offset, stored, size in entries:
             label = f'/{rel}#{name}@{offset:#x}'
@@ -4974,7 +4974,13 @@ def idcl_shaders(path, rel, entries, kind=None):
                 data = oodle(data, size)
             if len(data) != size:
                 red(f'{label}: IDCL shader payload length does not match its directory')
+            if kind == idcl.MAGIC and GLSLC_MAGIC not in data:
+                # GLSL source only, no GPU code (Indiana Jones and the Great Circle: 204 path-tracing and tool permutations it never builds for the Switch). A
+                # red line here used to drop the whole batch of members this job reads (up to 144), and with them the shaders the game draws with
+                source_only += 1
+                continue
             found.extend(glslc_shaders(data, label) if kind == idcl.MAGIC else idcl_ray_shaders(data, label))
+    if source_only: print(f'/{rel}: {source_only} renderer member(s) hold GLSL source and no GPU code, left out', flush=True)
     return found
 
 

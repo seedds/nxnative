@@ -118,6 +118,18 @@ class Idcl(unittest.TestCase):
                 self.assertEqual(extra[0], 'unreadable')
                 self.assertIn(error, extra[1])
 
+    def test_source_only_member_leaves_the_others_of_its_batch(self):
+        # Indiana Jones and the Great Circle: a member with GLSL source and no GPU code used to drop every member of its job
+        source = b'#version 460 core\nvoid main() {}\n'
+        self.path.write_bytes(self.raw + source + self.raw)
+        entries = [('a', 0, len(self.raw), len(self.raw)), ('source', len(self.raw), len(source), len(source)),
+                   ('b', len(self.raw) + len(source), len(self.raw), len(self.raw))]
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            _, keys, pairs, extra = ss.scan_file((str(self.path), self.path.name, (idcl.MAGIC, entries)))
+        self.assertEqual(set(keys), {ss.skey(*fz.VS), ss.skey(*fz.PS)})
+        self.assertEqual(extra, {})
+        self.assertIn('1 renderer member(s) hold GLSL source and no GPU code', said.getvalue())
+
     def test_version_13_selects_its_shader_members(self):
         packed = b'\x8c\x06compressed'
         self.path.write_bytes(archive(packed, len(self.raw), version=13))

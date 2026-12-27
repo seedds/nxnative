@@ -8,15 +8,32 @@ static void rtd_range(uint64_t address, uint64_t size, const char *name) {
     if (!address || !size || address > UINT64_MAX - size || !mtl_gpu_addr(address, size, &buffer, &offset, &gpu))
         MDIE("[RED] ray-tracing %s %#llx + %#llx is outside a memory pool", name, (unsigned long long)address, (unsigned long long)size);
 }
-static void rtd_table(const nvn_rt_table *table, const char *name) {
+// The size of a table past the end of its memory pools is cut where they stop: Indiana Jones and the Great Circle gives its hit table as
+// 512 MB, and its records run on from a 4 MB pool into the pools after it (record 76,266 at +0x4a7a80; the shaders read guest addresses,
+// so any mapped pool), but not to the end. Its shaders read only the records they index, each checked on the GPU against the size given here
+static void rtd_table(nvn_rt_table *table, const char *name) {
     if (!table->size) {
         if (table->address || table->stride) MDIE("[RED] ray-tracing %s has an unsupported zero-size sentinel", name);
         return;
     }
     if ((table->address & (DMSH_RT_RECORD_ALIGN - 1)) || table->stride < DMSH_RT_RECORD_ALIGN ||
-        (table->stride & (DMSH_RT_RECORD_ALIGN - 1)) || table->stride > UINT32_MAX || table->size > UINT32_MAX || table->size < DMSH_RT_HANDLE_BYTES)
+        (table->stride & (DMSH_RT_RECORD_ALIGN - 1)) || table->stride > UINT32_MAX || table->size < DMSH_RT_HANDLE_BYTES)
         MDIE("[RED] ray-tracing %s has an invalid record alignment, stride or token extent", name);
-    rtd_range(table->address, table->size, name);
+    void *buffer; uint64_t offset, gpu, length = 0;
+    if (!mtl_gpu_addr_len(table->address, DMSH_RT_HANDLE_BYTES, &buffer, &offset, &gpu, &length) || length < offset + DMSH_RT_HANDLE_BYTES)
+        MDIE("[RED] ray-tracing %s %#llx + %#llx is outside a memory pool", name, (unsigned long long)table->address, (unsigned long long)table->size);
+    uint64_t room = length - offset;
+    while (room < table->size) {   // the pools that follow without a gap, each made resident as it is looked up
+        uint64_t next_off = 0, next_len = 0;
+        if (!mtl_gpu_addr_len(table->address + room, DMSH_RT_HANDLE_BYTES, &buffer, &next_off, &gpu, &next_len) || next_len <= next_off) break;
+        room += next_len - next_off;
+    }
+    if (table->size > room) {
+        static int noted; if (!noted++) MLOG("ray tracing: %s %#llx + %#llx runs past its memory pools, %#llx bytes used", name,
+                                         (unsigned long long)table->address, (unsigned long long)table->size, (unsigned long long)room);
+        table->size = room;
+    }
+    if (table->size > UINT32_MAX) table->size = UINT32_MAX & ~(uint64_t)(DMSH_RT_RECORD_ALIGN - 1);
 }
 static uint8_t rtd_image_class(unsigned slot) { // registration lock held
     int tid = bound_tex_id(bound_img(NVN_RT_RESOURCE_STAGE, (int)slot));
@@ -26,8 +43,9 @@ static uint8_t rtd_image_class(unsigned slot) { // registration lock held
     int dpf = mtl_pf_dpf(texture.pixelFormat);
     return dpf == NVN_DPF_FLOAT ? 0 : dpf == NVN_DPF_SINT ? 1 : dpf == NVN_DPF_UINT ? 2 : 3;
 }
-static void dispatch_rays(const p_rt_dispatch *dp) {
-    if (!dp->width || !dp->height || !dp->depth) return;
+static void dispatch_rays(const p_rt_dispatch *given) {
+    if (!given->width || !given->height || !given->depth) return;
+    p_rt_dispatch checked = *given; const p_rt_dispatch *dp = &checked;   // its table sizes cut to their pools (rtd_table)
     unsigned xb = rtd_bits(dp->width), zb = rtd_bits(dp->depth);
     if (dp->width > 0x40000000 || dp->height > 0x40000000 || dp->depth > 0x40000000 ||
         (uint64_t)dp->width * dp->height > 0x40000000ull / dp->depth || xb + zb + rtd_bits(dp->height) > 32)
@@ -42,7 +60,7 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
         MDIE("[RED] ray-tracing library has an invalid or unsupported threadgroup size");
     if ((dp->raygen & (DMSH_RT_RECORD_ALIGN - 1))) MDIE("[RED] ray-generation record is not aligned");
     rtd_range(dp->raygen, DMSH_RT_HANDLE_BYTES, "ray-generation record");
-    rtd_table(&dp->miss, "miss table"); rtd_table(&dp->hit, "hit table"); rtd_table(&dp->callable, "callable table");
+    rtd_table(&checked.miss, "miss table"); rtd_table(&checked.hit, "hit table"); rtd_table(&checked.callable, "callable table");
     if (dp->callable.size) MDIE("[RED] callable ray-tracing shaders are not supported");
 
     // Raw pointers can read any bound pool. Deferred uniform updates and pending

@@ -640,6 +640,7 @@ class DlcOnlyShaders(Base):
         cases = [
             ('removed DLC and reindexed base', base.replace('\t8\t', '\t0\t'), 'base\t{"local":[8,1,1]}\n', True),
             ('added DLC', base + dlc + 'pkg.bin\t9\tpixel\tnew-dlc\t/aoc/7/new.shader\n', old_facts, True),
+            ('added mod', base + dlc + 'pkg.bin\t9\tpixel\tnew-mod\t/mods/new.shader\n', old_facts, True),
             ('shaderless DLC', base + dlc, old_facts, False),
             ('changed base key', base.replace('\tbase\t', '\tother\t'), old_facts, False),
             ('changed base source', base.replace('/base.shader', '/different.shader'), old_facts, False),
@@ -685,11 +686,26 @@ class DlcOnlyShaders(Base):
         self.assertTrue(nsp.optional_shader_change(g, tables))
 
     def test_partial_build_includes_new_gameplay_captures(self):
-        known, captured = 'a' * 16, 'b' * 16
+        known, captured, modded = 'a' * 16, 'b' * 16, 'c' * 16
         (self.src / 'shader_map.tsv').write_text(f'vs_other.bin\t0\tvertex\t{known}\t/base.shader\n'
-                                                f'ps_other.bin\t0\tpixel\t{captured}\t/glslc_play/capture.glslc#GLSLC@0x0\n')
+                                                f'ps_other.bin\t0\tpixel\t{captured}\t/glslc_play/capture.glslc#GLSLC@0x0\n'
+                                                f'ps_other.bin\t1\tpixel\t{modded}\t/mods/mod.bin#GLSLC@0x0\n')
         (self.src / 'shader_seen.tsv').write_text(f'{known}\n')
-        self.assertEqual(nsp.seen_keys(game.Game(self.src), self.tmp / 'shader', []), [known, captured])
+        self.assertEqual(nsp.seen_keys(game.Game(self.src), self.tmp / 'shader', []), [known, captured, modded])
+
+    def test_mod_pair_can_change_with_the_same_shader_map(self):
+        tables = self.tmp / 'new-tables'; tables.mkdir()
+        base = 'vs_other.bin\t0\tvertex\tbase\t/base.shader\nps_other.bin\t0\tpixel\tknown\t/known.shader\n'
+        modded = 'vs_other.bin\t1\tvertex\tmodded\t/mods/mod.bin#BNSH@0x0#var0\n'
+        for d in (self.src, tables):
+            (d / 'shader_map.tsv').write_text(base + modded)
+            (d / 'shader_facts.tsv').write_text('')
+        (self.src / 'shader_pairs.tsv').write_text('')
+        (tables / 'shader_pairs.tsv').write_text('modded\tknown\n')
+        g = game.Game(self.src)
+        self.assertTrue(nsp.optional_shader_change(g, tables))
+        (tables / 'shader_pairs.tsv').write_text('base\tknown\n')
+        self.assertFalse(nsp.optional_shader_change(g, tables))
 
 
 class ComputeReaderAdditions(Base):
@@ -766,20 +782,31 @@ class SplitShaders(Base):
             p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1')
         self.pkg = self.tmp / 'work/shader/pkg'; self.logs = self.tmp / 'logs'; self.logs.mkdir()
         self.splits, self.rows, self.log = 0, 'derived', 'shaders: 3 (3 vertex)\n'
+        self.mod_scans, self.mod_digest, self.mods_readable = 0, '', True
         cm = mock.patch.object(nsp, 'run', self.split); cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
-    def split(self, cmd, log, env=None, cwd=None, on_line=None):   # shader_split.py: the package and the four tables, deterministic for the same rows
-        self.splits += 1; self.last_cmd = cmd; out = Path(cmd[5]); out.mkdir(parents=True); (out / 'main.bin').write_bytes(self.rows.encode())
-        for n, t in zip(self.NAMES, cmd[6:]): Path(t).write_text(self.table(n))
-        Path(cmd[8]).with_name('geo_pairs.tsv').write_text(self.table('geo_pairs.tsv'))   # written beside shader_pairs.tsv
+    def scan_mods(self, cmd, log):
+        self.mod_scans += 1
+        dig = f'; digest: {self.mod_digest}' if self.mod_digest else ''
+        Path(log).write_text(f'mod shaders: {1 if self.mod_digest else 0}; deferred: 0; unread: 0{dig}\n')
+        return int(not self.mods_readable)
+
+    def split(self, cmd, log, env=None, cwd=None, on_line=None, fatal=True):   # shader_split.py: the package and the four tables, deterministic for the same rows
+        if '--check-mods' in cmd: return self.scan_mods(cmd, log)
+        self.splits += 1; self.last_cmd = list(cmd)
+        args = list(cmd)
+        if '--mods' in args: at = args.index('--mods'); del args[at:at + 2]
+        out = Path(args[5]); out.mkdir(parents=True); (out / 'main.bin').write_bytes(self.rows.encode())
+        for n, t in zip(self.NAMES, args[6:]): Path(t).write_text(self.table(n))
+        Path(args[8]).with_name('geo_pairs.tsv').write_text(self.table('geo_pairs.tsv'))   # written beside shader_pairs.tsv
         Path(log).write_text(self.log)
 
     def table(self, n):   # tests that set their own tables need not name geo_pairs.tsv
         if hasattr(self, 'tables'): return self.tables[n] if n != 'geo_pairs.tsv' else self.tables.get(n, '# none\n')
         return f'# split header\n{n}\t{self.rows}\n'
 
-    def go(self, g, own=True, oodle=None, dlc_roms=(), derive_dlc=None, derive_compute=None, env=None, glslc_play=()):
-        return nsp.split_shaders(sys.executable, self.repo, [self.ex / 'RomFS'], [self.ex / 'ExeFS/main'], self.pkg, env or {}, self.logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play)
+    def go(self, g, own=True, oodle=None, dlc_roms=(), derive_dlc=None, derive_compute=None, env=None, glslc_play=(), mods=()):
+        return nsp.split_shaders(sys.executable, self.repo, [self.ex / 'RomFS'], [self.ex / 'ExeFS/main'], self.pkg, env or {}, self.logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play, mods=mods)
 
     def compute_addition(self):
         self.tables = {'shader_map.tsv': 'vs_data.bin\t0\tvertex\tbase\t/original\ncs_data.bin\t0\tcompute\tadded\t/assets#Compute#run.0\n',
@@ -918,6 +945,36 @@ class SplitShaders(Base):
         asset.write_bytes(b'updated DLC shader')
         self.go(g, dlc_roms=[dlc]); self.assertEqual(self.splits, 3)
         self.go(g); self.assertEqual(self.splits, 4)   # removing the DLC removes its shaders from the union
+
+    def mod_folder(self):
+        folder = self.tmp / 'mod/romfs'; folder.mkdir(parents=True)
+        (folder / 'texture').write_bytes(b'texture')
+        return folder
+
+    def test_mods_without_shaders_keep_the_split(self):
+        g = self.own(); self.go(g); mod = self.mod_folder()
+        self.go(g, mods=[mod]); self.go(g, mods=[mod])
+        self.assertEqual((self.splits, self.mod_scans), (1, 1))
+        (mod / 'texture').write_bytes(b'another texture')
+        self.go(g, mods=[mod]); self.assertEqual((self.splits, self.mod_scans), (1, 2))
+
+    def test_only_the_shaders_of_mods_split_again(self):
+        g = self.own(); self.go(g); mod = self.mod_folder()
+        self.mod_digest = 'a' * 32
+        self.go(g, mods=[mod]); self.assertEqual(self.splits, 2)
+        self.assertIn('--mods', self.last_cmd)
+        (mod / 'texture').write_bytes(b'another texture')
+        self.go(g, mods=[mod]); self.assertEqual((self.splits, self.mod_scans), (2, 2))
+        self.mod_digest = 'b' * 32
+        (mod / 'shader').write_bytes(b'shader')
+        self.go(g, mods=[mod]); self.assertEqual((self.splits, self.mod_scans), (3, 3))
+        self.go(g); self.assertEqual((self.splits, self.mod_scans), (4, 3))
+        self.assertNotIn('--mods', self.last_cmd)
+
+    def test_unreadable_mods_leave_the_game_building(self):
+        g = self.own(); self.go(g); mod = self.mod_folder(); self.mods_readable = False
+        self.go(g, mods=[mod]); self.go(g, mods=[mod])
+        self.assertEqual((self.splits, self.mod_scans), (1, 2))
 
     def test_gameplay_capture_content_invalidates_the_split(self):
         g = self.own(); self.go(g)
@@ -1781,6 +1838,47 @@ class LayerShaders(Base):
                     (loose_dlc / rel).write_bytes(second); self.redump(loose_dlc / rel)
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
+
+    def test_vk_and_gl_mods_only_rebuild_when_mod_shaders_change(self):
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir(); runs = []
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            out = Path(cmd[-1]) / api
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f'{api}_shaders.metallib').write_bytes(b'MTLB')
+            (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\n'); runs.append(list(cmd))
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            cases = (
+                ('gl', nsp.build_gl_shaders, 'shaders/mod.frag', b'#version 330\nvoid main(){int a=1;}\n', b'#version 330\nvoid main(){int b=2;}\n'),
+                ('vk', nsp.build_vk_shaders, 'shaders/mod.spv', b'\x03\x02\x23\x07AAAA', b'\x03\x02\x23\x07BBBB'),
+            )
+            for api, build, rel, first, second in cases:
+                with self.subTest(api=api):
+                    base = self.tmp / f'{api}_mod_base'; (base / 'shaders').mkdir(parents=True)
+                    (base / rel).write_bytes(first)
+                    mod = self.tmp / f'{api}_mod_overlay'; mod.mkdir()
+                    (mod / 'texture.bin').write_bytes(b'tex')
+                    sh = self.tmp / f'{api}_mod_sh'
+                    roots = [base, self.ex / 'ExeFS/main']
+                    def go(mods=(), build=build, roots=roots, sh=sh):
+                        build(sys.executable, REPO, roots, sh, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=False, mods=mods)
+                    runs.clear()
+                    go(); self.assertEqual(len(runs), 1)
+                    go([mod]); self.assertEqual(len(runs), 1)   # shaderless mod keeps the cache
+                    (mod / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (mod / rel).write_bytes(first)
+                    go([mod]); self.assertEqual(len(runs), 2)
+                    self.assertIn(mod, runs[-1])
+                    (mod / 'texture.bin').write_bytes(b'edited tex')
+                    go([mod]); self.assertEqual(len(runs), 2)   # non-shader mod edit keeps the cache
+                    (mod / rel).write_bytes(second)
+                    go([mod]); self.assertEqual(len(runs), 3)
+                    go(); self.assertEqual(len(runs), 4)
+                    self.assertNotIn(mod, runs[-1])
 
     def test_copied_packed_base_and_dlc_images_keep_vk_and_gl_libraries(self):
         import romfs_image

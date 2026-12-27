@@ -11,10 +11,8 @@
 //   No DM_AOC_DIR: none (on a Switch 2 Mario 1.2.1 uses it to tell whether the upgrade pack is owned, and the user has no Mario add-on content files).
 //   DM_AOC_OWNED=0: always none (test switch, for runs without the DLC).
 // Room for every index the scan accepts (1..2000): Super Smash Bros. Ultimate has 99 DLC, and a cap below the folder count dropped whichever readdir returned last (fighters among them).
-static int g_aoc[2000], g_naoc = -1;
-static void aoc_load(void) {
-    if (g_naoc >= 0) return;
-    g_naoc = 0;
+static int g_aoc[2000], g_naoc;
+static void aoc_scan(void) {
     const char *e = getenv("DM_AOC_OWNED"), *dir = getenv("DM_AOC_DIR"); const char *why = "no DM_AOC_DIR";
     if (e && !strcmp(e, "0")) why = "DM_AOC_OWNED=0";
     else if (dir && *dir) {
@@ -31,6 +29,8 @@ static void aoc_load(void) {
     static char list[2000 * 5 + 1]; list[0] = 0; for (int i = 0; i < g_naoc; i++) snprintf(list + strlen(list), sizeof list - strlen(list), "%s%d", i ? "," : "", g_aoc[i]);
     LOG("aoc: reporting %d add-on contents {%s} (%s)", g_naoc, list, why);
 }
+// Threads that ask while the first query still reads the folder wait for its list: none of them may see it empty or half filled, or read the folder a second time
+static void aoc_load(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, aoc_scan); }
 // On the big host stack: the first query lists DM_AOC_DIR and logs, a few KB, and Digimon Story Cyber Sleuth asks from a thread with little stack left (SIGBUS in __vfprintf
 // under aoc_load, a store right below a page of the guest thread's stack)
 HLE_FORCE("_ZN2nn3aoc17CountAddOnContentEv", "add-on content count: length of the owned index list (DM_AOC_DIR)", int, h_aoc_Count, void) { aoc_load(); return g_naoc; }

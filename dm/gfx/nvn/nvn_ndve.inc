@@ -205,16 +205,17 @@ static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, void *wb, uint6
     id<MTL4ArgumentTable> at = g_nd.at;
     if (wino) {
         const uint64_t fcur = atomic_load_explicit(&g_fence, memory_order_relaxed);
-        const uint64_t pgen = pool_gen_cur(), sgen = nvn_sparse_gen_fast();
+        const uint64_t pgen = pool_gen_cur(), sgen = nvn_sparse_gen();
         const ndve_model *M = &k_ndve_m[m];
         const int sub_dirty = pend_hits(g_nd.w0, M->wbytes) || g_sbw_over || sbw_hits(g_nd.w0, g_nd.w0 + M->wbytes);
-        const int prev_dirty = g_nd.wino_valid && gw_fence_since(g_nd.w0, g_nd.w0 + M->wbytes, g_nd.wino_fence) > g_nd.wino_fence;
         const int live_gpu = sub_dirty || gw_live(g_nd.w0, g_nd.w0 + M->wbytes);
         id<MTLBuffer> wbuf = (__bridge id<MTLBuffer>)wb;
         const int cpu_ok = !live_gpu && wbuf && wbuf.storageMode != MTLStorageModePrivate && wbuf.contents && wo + M->wbytes <= wbuf.length;
+        // Ascension has no historical GPU-write fence query. Only reuse the transform
+        // when the current weights are CPU-readable, idle and hash-identical.
         const uint64_t whash = cpu_ok ? ndve_weight_hash((const uint8_t *)wbuf.contents + wo, M->wbytes) : 0;
         if (!g_nd.wino_valid || g_nd.wino_w0 != g_nd.w0 || g_nd.wino_wgpu != wgpu || g_nd.wino_model != m ||
-            g_nd.wino_pgen != pgen || g_nd.wino_sgen != sgen || sub_dirty || prev_dirty ||
+            g_nd.wino_pgen != pgen || g_nd.wino_sgen != sgen || !cpu_ok ||
             (cpu_ok && (!g_nd.wino_hash_valid || g_nd.wino_hash != whash))) {
             [ce setComputePipelineState:g_nd.wps[NWK_XFORM]];
             for (int i = 0; i < NDVE_NL; i++) {

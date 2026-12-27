@@ -206,12 +206,12 @@ class HostMSL(unittest.TestCase):
             nsp.build_mac_host(self.root, out, self.env, logs, NS(id=GAME))
             self.assertEqual(len(builds), 3)
 
-    def test_decoder_identity_normalizes_only_chain_and_verifies_executable(self):
+    def test_mac_host_is_reused_only_as_the_program_its_inputs_made(self):
         nsp = script('build_ipa_from_nsp')
         self.host_dirs(nsp.HOST_DIRS)
         out = self.root / 'packed/dmhost'; logs = self.root / 'logs'; logs.mkdir()
         chain = self.root / nsp.CHAIN_H; chain.write_text('#define DMSH_CHAIN "aaaaaaaaaaaa"\n')
-        decoder = self.root / 'dm/host/hle_oodle.c'; decoder.write_text('void decode(void) {}\n')
+        source = self.root / 'dm/host/main.c'; source.write_text('int main(void) { return 0; }\n')
         profile_tsv = self.root / f'dm/host/gen/{GAME}/game_profile.tsv'; profile_tsv.parent.mkdir(parents=True); profile_tsv.write_text('[program 0]\nid\t' + GAME + '\n')
         toolchain, builds = ['compiler 1'], []
         def run(cmd, log, env=None, cwd=None):
@@ -223,35 +223,18 @@ class HostMSL(unittest.TestCase):
         with patch.object(nsp, 'apple_silicon', return_value=True), patch.object(nsp, 'run', side_effect=run), patch.object(nsp.subprocess, 'run', side_effect=command):
             def build(): return nsp.build_mac_host(self.root, out, self.env, logs, NS(id=GAME))
             build()
-            record = out.with_name(out.name + '.decoder.json')
-            self.assertTrue(record.is_file(), 'a managed host needs verified decoder provenance')
             self.assertEqual(out.with_name('game_profile.tsv').read_text(), profile_tsv.read_text())
-            first = nsp.decoder_host_key(out)
-            self.assertIsNotNone(first)
-            # Editing game_profile.tsv updates the sidecar TSV without recompiling dmhost or changing decoder identity.
+            # Editing game_profile.tsv updates the sidecar TSV without recompiling dmhost.
             profile_tsv.write_text('[program 0]\nid\t' + GAME + '\nfps_max\t120\n'); build()
             self.assertEqual(len(builds), 1, 'profile-only edits must not recompile universal dmhost')
-            self.assertEqual(nsp.decoder_host_key(out), first)
             self.assertIn('fps_max\t120', out.with_name('game_profile.tsv').read_text())
-            chain.write_text('#define DMSH_CHAIN "bbbbbbbbbbbb"\n'); build()
-            self.assertEqual(nsp.decoder_host_key(out), first)
-            self.assertEqual(len(builds), 2, 'the runtime host still rebuilds for a new chain')
-            for change in (lambda: decoder.write_text('void decode(void) { fixed(); }\n'),
-                           lambda: toolchain.__setitem__(0, 'compiler 2'),
-                           lambda: chain.write_text(chain.read_text() + '#define OTHER_INPUT 1\n')):
-                before = nsp.decoder_host_key(out)
-                change(); build()
-                self.assertNotEqual(nsp.decoder_host_key(out), before)
-            before = nsp.decoder_host_key(out)
-            out.write_bytes(b'replaced without rebuilding')
-            self.assertIsNone(nsp.decoder_host_key(out))
-            build(); self.assertEqual(nsp.decoder_host_key(out), before)
-            record.write_text('[]')
-            self.assertIsNone(nsp.decoder_host_key(out))
-            build(); self.assertEqual(nsp.decoder_host_key(out), before)
-            record.unlink()
-            self.assertIsNone(nsp.decoder_host_key(out))
-            build(); self.assertEqual(nsp.decoder_host_key(out), before)
+            for n, (what, change) in enumerate({'chain': lambda: chain.write_text('#define DMSH_CHAIN "bbbbbbbbbbbb"\n'),
+                                                'source': lambda: source.write_text('int main(void) { return 1; }\n'),
+                                                'compiler': lambda: toolchain.__setitem__(0, 'compiler 2'),
+                                                'replaced program': lambda: out.write_bytes(b'replaced without rebuilding')}.items(), 2):
+                with self.subTest(what):
+                    change(); build(); self.assertEqual(len(builds), n); self.assertEqual(out.read_bytes(), f'host {n}'.encode())
+                    build(); self.assertEqual(len(builds), n)
 
     def test_build_mac_host_tracks_cpp_spirv_cross_header_bytes_and_clears_ccache_on_dry_run(self):
         nsp = script('build_ipa_from_nsp')

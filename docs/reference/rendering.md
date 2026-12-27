@@ -3230,6 +3230,15 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** Well Dweller, the same scripted input that crashed at the pause menu: the OPTIONS, GRAPHICS, STATS and PAGES screens open and the game returns to play (`[gl] frame 15300`, 35 draws per frame).
 - **Found on:** [Well Dweller](../../dm/games/0100217023F6C000/README.md).
 
+### A loop on `GL_QUERY_RESULT_AVAILABLE` without a `glFlush`
+
+- **Symptom:** an OpenGL game hangs in the frame that draws an occlusion query while it asks for `GL_QUERY_RESULT_AVAILABLE` again and again: the answer stays 0, and no `[RED]` line appears.
+- **Cause:** the host only compared the query's command buffer with the last completed one. That command buffer was still being recorded, and nothing in the loop submitted it. `ARB_occlusion_query` says the application needs no flush here: the first poll of a result that is not ready flushes, so that a loop ends in finite time.
+- **Fix:** the poll that finds the query in the open command buffer answers 0 and submits it (`query_result` in `dm/gfx/gl/hle_gl.m`). That is one commit, whatever the number of queries in it and of polls after it, and it ends the open render pass, as `glFlush` does. A query of an earlier frame is submitted already and costs nothing.
+- **Not changed:** `glGetSynciv(GL_SYNC_STATUS)`, and `glClientWaitSync` with a zero timeout and no `GL_SYNC_FLUSH_COMMANDS_BIT`, do not submit the fence's command buffer: `ARB_sync` leaves that flush to the application.
+- **Check:** `test_query_polling` in `t_gl_imports` (its GPU run) polls with a limit of 5 s, and counts the commits.
+- **Found on:** reading the code; no game is known to do this.
+
 ### Direct GL imports use the same implementations as the loader
 
 - **Symptom:** `UNIMPL glCreateShader` returns 0, followed by `UNIMPL glShaderSource`, `glCompileShader`, `glGetShaderiv` and `glGetShaderInfoLog`; the game crashes in `sdk` with a null shader handle even though EGL initialized.

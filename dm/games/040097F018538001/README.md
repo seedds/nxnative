@@ -42,6 +42,10 @@ Unlike the original Switch version (which paces at 30 fps stock), the Switch 2 e
 
 Build the Mac development host and shaders with `scripts/build_ipa_from_nsp.py "<game folder>" --platform mac`, then run its printed `dmhost` command (`DM_WINDOW=1 DM_AUDIO=1`). On a fresh save, press `A` to dismiss the DLC notices and select **New Game**, hold `B` (`B~3`) once the skip prompt appears in the opening cutscene, press `A` through Cobra's boat dialogue, move right (`LRight`) to the arrow, and hold `X` (`X~2`) to dive into the Blue Hole.
 
+## Found on this game
+
+- [An end of stream without a picture came at time 0](../../../docs/reference/movies.md#an-end-of-stream-without-a-picture-came-at-time-0) ([PR #4512](https://github.com/seedds/nxnative/pull/4512): empty EOS at `ts = 0` tripped Unity's 5-frame overdue seek check at `main+0x1cef91c..0x1cef974`, hanging on the last frame of the logo movie in 11 of 32 starts).
+
 ## Open
 
 - Extended gameplay past the opening of the first Blue Hole dive (harpoon/fish catching, sushi bar service, later chapters, and DLC stories), save reload, final Mac `.app` and iOS `.ipa` builds, and iPhone/iPad device validation remain untested.

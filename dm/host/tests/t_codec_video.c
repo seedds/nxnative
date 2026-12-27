@@ -351,11 +351,13 @@ int main(void) {
     settle(dec); assert(ev_set(spt) && !SPT(spt)->armed && h_gs_trywait(&sync));
     assert(!ev_by_me(spt));   // the picture came from the decoder's thread, not from inside the submission
 
-    // End of stream with no data: the next released buffer carries it, with no picture
-    assert(!h_cv_vp9submit(&id, dec, NULL, 0, 0, true));
-    settle(dec); assert(d->eos_pending);
-    h_cv_vp9rel(dec, 2, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 2 && h_gs_trywait(&sync));
-    assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 2) && eos && w == 0 && h == 0);
+    // End of stream with no data: the next released buffer carries it, with no picture and no earlier time than the last picture's (DAVE THE DIVER's packet has -1000), or its own later one
+    for (int k = 0; k < 2; k++) {
+        assert(!h_cv_vp9submit(&id, dec, NULL, 0, k ? 3500 : -1000, true));
+        settle(dec); assert(d->eos_pending);
+        h_cv_vp9rel(dec, 2, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 2 && h_gs_trywait(&sync));
+        assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 2) && eos && w == 0 && h == 0 && ts == (k ? 3500 : 3000));
+    }
 
     // A pool finalized while its buffer is still registered: the buffer keeps working, its picture has nowhere to go (ASan checks no freed pool is written)
     h_cv_poolfin(pool[1]); assert(!pool_of(pool[1]) && d->buf[1].pool == NULL);
@@ -368,13 +370,19 @@ int main(void) {
     for (int round = 0; round < 8; round++) {
         for (int i = 0; i < 6; i++) assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 5000 + i, false));
         if (round & 1) usleep(100u * (unsigned)round);   // some rounds catch the thread inside a packet, some before or after
-        assert(!h_cv_vp9flush(dec) && d->nheld == 0 && !d->qcount && ev_set(ev));
+        assert(!h_cv_vp9flush(dec) && d->nheld == 0 && !d->qcount && d->last_ts == 0 && ev_set(ev));
         settle(dec); assert(d->nheld == 0 && !d->eos_pending);
         h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1 && !h_gs_trywait(&sync));
         assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 6000 + round, false));
         settle(dec); assert(d->vpx_ok && !d->reopen && h_gs_trywait(&sync));
         assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 1) && ts == 6000 + round && w == 16 && d->nheld == 0);
     }
+    // Flush resets last_ts so a subsequent empty EOS does not carry a prior stream's timestamp
+    assert(!h_cv_vp9flush(dec) && d->last_ts == 0);
+    assert(!h_cv_vp9submit(&id, dec, NULL, 0, -1000, true));
+    settle(dec); assert(d->eos_pending);
+    h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1 && h_gs_trywait(&sync));
+    assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 1) && eos && w == 0 && h == 0 && ts == 0);
     // The frame step's movie signal (hle_movie.c dm_movie_hz): times microseconds apart give no rate, and nn::codec does not count a stream without one; two pictures
     // 1/60 s apart after a gap of a second (the rate is taken anew) make a 60-picture movie, a flush (a seek, a loop) keeps it and a stop ends it at once
     assert(dm_movie_hz() == 0);

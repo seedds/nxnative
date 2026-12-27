@@ -755,6 +755,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Found on:** [NieR:Automata](../../dm/games/010056B015FE8000/README.md#arena-allocation-policy-pr-2862), originally reported by kencalx in NX18 and ported in PR #2862. The game note separates the fork measurements from the current-main comparison. On Apple M4 Pro, macOS 27.2.1, the allocator tests pass in all four modes (25, 25, 22 and 20 checks), and the existing argument-generation tests pass 42 checks. No iPhone run.
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_arena_trim`, with the encode thread off and on, `DM_NVN_ARENA_TRIM=0` and `DM_NVN_ARENA_SHARE=0`, with Metal validation. A zero-age trim exercises the completion guard while 24 blocks are pending; after completion and 604 small submissions the pool falls to four blocks, releasing 80 MB. Shared writers preserve their own bytes, and a filled block whose first writer has completed cannot be reset while its last writer remains gated. A current submission's block remains resident during a trim. A retired block above 32 MB is counted in release totals and its weak reference clears even with its shader cache still alive. The address-rollover regressions stay in `t_args_gen`.
 
+### Every new fill value kept a 64 KB buffer
+
+- **Symptom:** graphics memory grows by 64 KB each time a game clears a buffer to a value other than the last one (`nvnCommandBufferClearBuffer`), and the residency set by one allocation, for the rest of the run: about 110 MB a minute for one change a frame at 30 fps.
+- **Cause:** Metal fills with one byte. A value whose four bytes differ (1.0, -1.0) was copied from a 64 KB buffer of that value, which `sub_fill_buffer` (`nvn_mtl.m`) kept for the next fill. A fill with another value made a new buffer and never took the old one out of the residency set, which holds a reference to it.
+- **Fix:** the pattern is written to the frame arena (`arena_alloc`), as long as the fill and at most 64 KB. The arena is resident already and keeps the bytes until the submission completes. A changed value also no longer costs a buffer and a residency commit: 1 to 5 µs a fill instead of 50 to 65 µs on an M2 Max. A fill of 64 KB or more that repeats the last value writes its pattern again, about 2 µs.
+- **Check:** `make -C dm/gfx/tests check_t_copy_alias` (`fill_values`): 512 fills with two values in turn left 32 MB and 512 resident allocations before, and leave none now; ten fills with several values and sizes in one submission, encoded while the GPU is held, each write their own bytes.
+- **Found on:** reading the code. No game is known to change the value often.
+
 ### GPU readback without an autorelease pool
 
 - **Symptom:** GPU memory grows with repeated `nvnTextureReadTexels` calls on a long-lived game thread, even after each readback completes.

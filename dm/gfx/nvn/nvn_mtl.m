@@ -6101,7 +6101,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
     g_ubs_off += need;
 }
 
-// In-order buffer fill within the submission: all four bytes equal → fillBuffer; otherwise copied in chunks from a 64 KiB pattern buffer
+// In-order buffer fill within the submission: all four bytes equal → fillBuffer; otherwise copied in chunks from up to 64 KiB of the value
 static void sub_fill_buffer(uint64_t dst, uint64_t n, uint32_t value, void *db, uint64_t dof) {
     sub_haz_span(dst, n, SUB_HAZ_STORAGE);
     rc_write(dst,n,&value,4);
@@ -6109,10 +6109,11 @@ static void sub_fill_buffer(uint64_t dst, uint64_t n, uint32_t value, void *db, 
     pend_add(dst, n, 3); g_mdx_epoch++;
     uint8_t b0 = (uint8_t)value;
     if (value == (uint32_t)b0 * 0x01010101u) { [blit_buf(0, 0, dst, dst + n) fillBuffer:(__bridge id<MTLBuffer>)db range:NSMakeRange(dof, n) value:b0]; return; }
-    enum { PAT = 64 << 10 }; static __strong id<MTLBuffer> pat; static uint32_t pat_v; static int pat_ok;
-    if (!pat_ok || pat_v != value) { uint32_t *tmp = malloc(PAT); for (unsigned i = 0; i < PAT / 4; i++) tmp[i] = value;
-        pat = [g_dev newBufferWithBytes:tmp length:PAT options:MTLResourceStorageModeShared]; free(tmp); pat_v = value; pat_ok = 1; res_add(pat); }
-    for (uint64_t off = 0; off < n; off += PAT) { uint64_t k = n - off < PAT ? n - off : PAT; enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), pat, 0, (__bridge id<MTLBuffer>)db, dof + off, k); }
+    // The pattern lives in the frame arena, resident already and kept until the submission completes. A buffer of its own per value was never taken out of the residency set again:
+    // 64 KiB more GPU memory for each change of the value, for the rest of the run
+    enum { PAT = 64 << 10 }; size_t len = (size_t)MIN(n, (uint64_t)PAT);
+    id<MTLBuffer> pat; size_t po = arena_alloc(len, &pat); memset_pattern4((uint8_t *)pat.contents + po, &value, len);
+    for (uint64_t off = 0; off < n; off += PAT) { uint64_t k = n - off < PAT ? n - off : PAT; enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), pat, po, (__bridge id<MTLBuffer>)db, dof + off, k); }
 }
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     if (!n) return;

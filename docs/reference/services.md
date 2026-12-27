@@ -761,6 +761,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_hid` (`t_joycon_hold`): a pair, both halves of a split pair, and a press made while the game does not read. No controller was used.
 - **Found on:** reading the code.
 
+### One half of a split Joy-Con pair changed player when another controller joined or left
+
+- **Symptom:** two people share a Joy-Con pair, one Joy-Con each, and a third controller joins: the person on the second Joy-Con becomes another player, and the new controller takes over their place. The same when a controller that was there before the split leaves. In a game for two, that person had no player at all.
+- **Cause:** the npad of a split pair's second half was not kept: every read worked it out again as the lowest one no controller has. The front ends give a joining controller the lowest free player and know nothing of the split, so it landed on the half's npad and the half moved on. The npad the game was told by `SetNpadJoyAssignmentModeSingle` was then another controller's. The half's single assignment stayed behind with its old number, so it also turned from `JoyRight` into a half-connected `JoyDual`.
+- **Fix:** general (`hle_hid.c`): `g_seats` also holds the npad of each split pair's second half, chosen once, when the pair is split (`seats_settle`). It stays until the pair is one controller again, one of its Joy-Cons leaves, the game swaps npads or stops supporting it. A controller that joins goes to its own npad if that is free, otherwise to the lowest free one the game supports; in a game for two it waits until the pair is one controller again. When the pair is one again the others stay where they are, until the controller applet numbers the players anew. `g_npad_single` has a bit of its own for the second half. A change to handheld mode, or player 1 losing a swapped npad, now moves only player 1 back to No1. The log says `controller is on No3: No2 is taken`.
+- **Open:** a GameController or raw HID pad's player light still shows its slot, not its npad, as after `SwapNpadAssignment`. When the Joy-Con that stayed on the pair's npad leaves, the other one still takes that npad.
+- **Check:** `t_hid` (`t_split_half_npad`): the npad on which the game reads each controller's button, with the front ends' own slots (`pad_slots.h`). No controller was used.
+- **Found on:** reading the code.
+
 ### A controller applet that does not take Handheld
 
 - **Symptom:** in handheld mode, the game opens the controller applet again every few seconds. The log repeats `hid controller applet: 1 to 1 players wanted, 1 connected`, with focus 2 and 1 around it, after `hid supported controller styles 0x1a`.

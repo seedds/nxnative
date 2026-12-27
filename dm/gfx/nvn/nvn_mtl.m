@@ -641,7 +641,7 @@ static int small_working_set(uint64_t working_set) { return working_set && worki
 // warn/critical events while Metal's residency set approaches recommendedMaxWorkingSetSize, leaving
 // idle uploaded textures, recycled render-target heaps and staging slabs resident until command buffers
 // fail with kIOGPUCommandBufferCallbackErrorOutOfMemory (GitHub issue #3940).
-// Returns 0 below 75%, 1 at [75%, 85%) (periodic idle-texture sweep), 2 at [85%, 92%) (rate-limited trim
+// Returns 0 below 75%, 1 at [75%, 85%) (periodic idle-texture sweep and 0.5 s drawn-over render-target pass), 2 at [85%, 92%) (rate-limited trim
 // at warn cutoff), and 3 at >= 92% (rate-limited trim at critical cutoff).
 static int res_budget_pressure(uint64_t res_bytes, uint64_t working_set) {
     if (!working_set || !res_bytes) return 0;
@@ -27145,10 +27145,7 @@ static int pool_mark_off(void) {
 }
 static int g_tu_manual;   // the tests keep the clock themselves and call tu_pass
 static int tu_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_RT_DEAD", 1); return m; }
-static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
-    if (g_tu_manual) return;
-    static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
-    g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
+static void tu_tick_step(void) {
     if (g_tu_now - g_tu_last >= 10) {
         if (g_pm_skipped_since_tu && !g_pm_tu_probe_frame && (!g_pm_probe_tu || g_tu_now - g_pm_probe_tu >= 15)) {
             // Run one complete frame with pool read marks enabled if no periodic/warm probe ran in the last 1.5 s (half of TU_IDLE).
@@ -27166,7 +27163,7 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
         if (sw_on(tu_mode())) {
             int bp = mp_act_level() ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
             int os_mp = mp_act_level() ? atomic_load_explicit(&g_mp_cur, memory_order_relaxed) : 0;
-            if (bp >= 2 || (mp_act_level() && os_mp >= mp_act_level()))
+            if (bp >= 1 || (mp_act_level() && os_mp >= mp_act_level()))
                 (void)tu_pass_pressure(bp >= 3 || os_mp >= 2);
             else tu_pass();
         }
@@ -27176,6 +27173,12 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
             if (own_alias_buf_any()) { os_unfair_lock_lock(&g_smu); own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu); }
         }
     }
+}
+static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
+    if (g_tu_manual) return;
+    static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
+    g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
+    tu_tick_step();
 }
 static id<MTLBuffer> dummy_buf(void) { static id<MTLBuffer> b; if (!b) { b = [g_dev newBufferWithLength:64 << 10 options:MTLResourceStorageModeShared]; res_add(b); } return b; }
 static uint64_t dummy_buf_gpu(void) { static uint64_t gpu; if (!gpu) gpu = dummy_buf().gpuAddress; return gpu; }

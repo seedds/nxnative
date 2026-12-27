@@ -179,6 +179,37 @@ int main(void) { @autoreleasepool {
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
         CHECK(!pool_mark_off(), "pool_mark_off stays disabled at >=75% working set");
 
+        // At 74% (bp == 0), tu_tick_step keeps TU_IDLE (3 s); at 76% (bp == 1), it uses the 0.5 s warn cutoff
+        // without waiting for 85% mem_trim, while sparing targets still below 0.5 s (critical-only 0.2 s).
+        {
+            g_pm_skipped_since_tu = 0; g_pm_probe_tu = 0;
+            g_budget_trim_last = 0; g_budget_trim_lv = 0;
+            at(390);
+            tex_t t1a = target(&pool, 97026, (6 << 20) + (512 << 10), NVN_FORMAT_RGBA8, 64), t1b = target(&pool, 97027, (6 << 20) + (512 << 10), NVN_FORMAT_R32F, 64);
+            id<MTLTexture> mt1a = tex_mtl(&t1a); drawn(mt1a);
+            at(391);
+            id<MTLTexture> mt1b = tex_mtl(&t1b); drawn(mt1b);
+            at(393);
+            tex_t t2a = target(&pool, 97028, (6 << 20) + (640 << 10), NVN_FORMAT_RGBA8, 64), t2b = target(&pool, 97029, (6 << 20) + (640 << 10), NVN_FORMAT_R32F, 64);
+            id<MTLTexture> mt2a = tex_mtl(&t2a); drawn(mt2a);
+            at(394);
+            id<MTLTexture> mt2b = tex_mtl(&t2b); drawn(mt2b);
+            atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bp==1 tick setup submission completes");
+            mtl_sub_begin();
+            at(396);   // t1a idle 0.6 s (>= 0.5 s warn, < 3 s), t2a idle 0.3 s (< 0.5 s warn)
+            g_tu_last = 385;
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 74ull);
+            tu_tick_step();
+            CHECK(shared(mt1a) && shared(mt2a), "74% (bp==0) tu_tick_step keeps 0.6 s idle target under 3 s TU_IDLE");
+            g_tu_last = 385;
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+            tu_tick_step();
+            CHECK(!shared(mt1a) && shared(mt1b) && shared(mt2a) && g_budget_trim_lv == 0,
+                  "76% (bp==1) tu_tick_step evicts 0.6 s drawn-over target while sparing 0.3 s target and without triggering 85% mem_trim");
+            mtl_tex_release(&t1a); mtl_tex_release(&t1b); mtl_tex_release(&t2a); mtl_tex_release(&t2b);
+        }
+
         g_pm_skipped_since_tu = 0; g_pm_probe_tu = 0;
         g_budget_trim_last = 0; g_budget_trim_lv = 0;
         at(400);

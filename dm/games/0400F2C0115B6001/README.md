@@ -41,6 +41,12 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 - Whether any movie or resolution uses the 5 roulibr compute shaders that failed to translate until the two entries above; none of the movie's 13 shaders is among them, and no game log has asked for them.
 - Whether the scene before the opening cutscene was too dark only because of the missing effect shaders. Not rechecked since they render.
 
+## Ultrahand and Recall
+
+A 1.4.3 Mac run on ed7b0df crashed in ExecutePlayerUltraHand at `main+0x502dfc` reading address `0x4b`. The object reference held `0x3`. This is consistent with a stale selection, though the log does not establish who wrote that value.
+
+The two editions have separate profiles. This profile opts into the [original game's ScreenPicker lifetime rule](../0100F2C0115B6000/patches.py) for [#4232](https://github.com/seedds/nxnative/issues/4232). It keeps models alive through readback and clears stale selections. All seven sites match 1.4.3. Test repeated Ultrahand selections across area transitions to check whether the crash recurs.
+
 ## Found on this game
 
 - [A game started from the Mac GUI ends at its first Bluetooth request](../../../docs/reference/services.md#a-game-started-from-the-mac-gui-ends-at-its-first-bluetooth-request): with Switch 2 controllers on, started from the GUI on an M4 Max ([issue #3799](https://github.com/seedds/nxnative/issues/3799)).

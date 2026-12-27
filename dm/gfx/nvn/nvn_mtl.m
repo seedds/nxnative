@@ -7009,6 +7009,13 @@ static int image_shape(const tex_t *t) {
     return t && t->pool && !t->has_layout && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(t->d.flags & IMAGE_NOT_SHARED)
         && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride;
 }
+// The descriptions a resolution family may gather (image_texture): image_shape's, and also writable images without COMPRESSIBLE. Indiana Jones and the Great
+// Circle registers each of its dynamic-resolution targets at up to 64 sizes over one offset (1920x1080 down to about 1050x440), most with IMAGE alone, in CPU-visible
+// (CPU_UNCACHED) pools; one Metal texture per size took 6,652 extra textures, 9.6 GB, at its first ray dispatch, where the console holds one allocation
+static int family_shape(const tex_t *t) {
+    return t && t->pool && !t->has_layout && (t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE)) && !(t->d.flags & IMAGE_NOT_SHARED)
+        && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride;
+}
 static void image_desc_unlink_locked(image_desc_ent *e) {
     uint64_t pk = (uint64_t)(uintptr_t)e->t.pool;
     if (e->prev) e->prev->next = e->next;
@@ -7062,7 +7069,7 @@ uint64_t own_hook_frame(void) { return atomic_load(&g_cur_frame); }
 void mtl_tex_init(const tex_t *t) {
     if (!t->serial) return;
     movie_tex_reinit(t);
-    image_desc_ent *desc = image_shape(t) ? calloc(1, sizeof *desc) : NULL; if (desc) desc->t = *t;
+    image_desc_ent *desc = family_shape(t) ? calloc(1, sizeof *desc) : NULL; if (desc) desc->t = *t;
     os_unfair_lock_lock(&g_smu);
     own_tex_live_put_locked(t);
     if (desc) image_desc_put_locked(desc);
@@ -11514,10 +11521,11 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage
 }
 // Distinct compressible image descriptions at one NVN address alias physical memory, even while all their descriptor objects are live (LM3's resolution families).
 // Single-description storage keeps the ordinary allocation. Families share an exact-sized placement heap, found through the existing alias table rather than a pool-lifetime owner.
-// Different formats, offsets, CPU-visible, sparse-tiled, linear, display, layered and multisample images keep their existing path. A virtual pool can hold ordinary images too.
+// Different formats, offsets, sparse-tiled, linear, display, layered and multisample images keep their existing path. A virtual pool can hold ordinary images too. A CPU-visible
+// pool's images join only a family (sizes that differ at one offset, or a family heap already there): one description alone is filled from its storage as before (tex_init_fill)
 // A changed layout is initialized by its GPU writer. Creating its descriptor must not zero another alias's live content in the earlier upload batch.
 static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
-    if (!image_shape(t) || !t->pool->mem || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return nil;
+    if (!family_shape(t) || !t->pool->mem) return nil;
     // Resolution families keep Metal's lossless compression by default (DM_NVN_FAMILY_NOCOMPRESS=1 forces uncompressed). Each family heap tracks the geometry whose compressed blocks
     // currently live in it (valid_wh): cross-size render-pass loads clear to 0 instead of decoding another size's compressed blocks (ASTRAL CHAIN's 1600x900 HDR glow after the 1440x810
     // pause menu, and Ocarina of Time's bloom chain), partial cross-size writes zero first, and cross-size reads return zeros without disturbing the live size

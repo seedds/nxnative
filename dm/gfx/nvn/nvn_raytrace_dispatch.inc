@@ -43,6 +43,28 @@ static uint8_t rtd_image_class(unsigned slot) { // registration lock held
     int dpf = mtl_pf_dpf(texture.pixelFormat);
     return dpf == NVN_DPF_FLOAT ? 0 : dpf == NVN_DPF_SINT ? 1 : dpf == NVN_DPF_UINT ? 2 : 3;
 }
+// What a shader table holds, for a fault report: its records by what their handle says (rtd_table_say). The buffer is retained by the caller's block
+typedef struct { __unsafe_unretained id<MTLBuffer> buf; uint64_t off, size, stride, address; } rtd_view;
+static rtd_view rtd_view_of(const nvn_rt_table *t) {
+    rtd_view v = {nil, 0, t->size, t->stride, t->address}; void *b = NULL; uint64_t gpu = 0;
+    if (t->size && mtl_gpu_addr(t->address, DMSH_RT_HANDLE_BYTES, &b, &v.off, &gpu)) v.buf = (__bridge id<MTLBuffer>)b;
+    return v;
+}
+static void rtd_table_say(const char *name, id<MTLBuffer> buf, rtd_view v, uint32_t kind, uint64_t tag) {
+    if (!buf || !v.stride) { MLOG("ray tracing: %s %#llx: no CPU view", name, (unsigned long long)v.address); return; }
+    const uint8_t *c = (const uint8_t *)buf.contents; if (!c) { MLOG("ray tracing: %s: GPU-only memory", name); return; }
+    uint64_t n = v.size / v.stride, ok = 0, zero = 0, bad = 0, null_ = 0; char shown[512] = ""; int ns = 0; size_t used = 0;
+    uint64_t room = buf.length > v.off ? buf.length - v.off : 0;
+    for (uint64_t i = 0; i < n && i * v.stride + 16 <= room; i++) {
+        const uint32_t *w = (const uint32_t *)(const void *)(c + v.off + i * v.stride);
+        if (!w[0] && !w[1] && !w[2] && !w[3]) { zero++; continue; }
+        if (w[0] >> 16 == kind && !w[1] && w[2] == (uint32_t)tag && w[3] == (uint32_t)(tag >> 32)) { if (w[0] & 0xffff) ok++; else null_++; continue; }
+        bad++;
+        if (ns++ < 6) used += (size_t)snprintf(shown + used, used < sizeof shown ? sizeof shown - used : 0, " [%llu] %08x %08x %08x %08x", (unsigned long long)i, w[0], w[1], w[2], w[3]);
+    }
+    MLOG("ray tracing: %s %#llx stride %#llx, %llu records: %llu handles of this program, %llu without a closest hit, %llu zero, %llu other%s", name, (unsigned long long)v.address,
+         (unsigned long long)v.stride, (unsigned long long)n, (unsigned long long)ok, (unsigned long long)null_, (unsigned long long)zero, (unsigned long long)bad, shown);
+}
 static void dispatch_rays(const p_rt_dispatch *given) {
     if (!given->width || !given->height || !given->depth) return;
     p_rt_dispatch checked = *given; const p_rt_dispatch *dp = &checked;   // its table sizes cut to their pools (rtd_table)
@@ -130,8 +152,14 @@ static void dispatch_rays(const p_rt_dispatch *given) {
     if (g_nbcp) bcp_flush();   // image stores reach their compressed aliases before the next command
     if (g_nua_pend) ua_flush(0);
     uint64_t tag = rt->tag;
+    rtd_view hv = rtd_view_of(&dp->hit), mv = rtd_view_of(&dp->miss); id<MTLBuffer> hb = hv.buf, mb = mv.buf;   // the block keeps them
+    uint32_t inst = scene.instance_count;
     [g_commit_blocks addObject:^{
         const uint32_t *fault = (const void *)((const uint8_t *)errors.contents + eo);
+        if (fault[0]) {
+            MLOG("ray tracing: shader fault %u in a dispatch of %u instances; the tables as the GPU left them:", fault[0], inst);
+            rtd_table_say("hit table", hb, hv, 7, tag); rtd_table_say("miss table", mb, mv, 8, tag);
+        }
         if (fault[0]) MDIE("[RED] ray-tracing shader fault %u at packed invocation %#x (detail %#x, function/aux %#x, program %llu)", fault[0], fault[1], fault[2], fault[3], (unsigned long long)tag);
     }];
     static int first; if (!first++) MLOG("ray tracing: first native module dispatch %ux%ux%u, AS slot %d, %u instances, %u private bytes", dp->width, dp->height, dp->depth, rt->asSlot, scene.instance_count, library->localBytes);

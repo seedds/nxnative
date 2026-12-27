@@ -23,6 +23,11 @@ po = importlib.util.module_from_spec(spec); spec.loader.exec_module(po)
 CHAIN = '0123456789ab'
 
 
+def setUpModule():   # the trimmer is built here, before the tests replace subprocess.run; it refuses their made-up archives, which are published whole
+    fixed = mock.patch.object(po.native_c, 'load', return_value=po.native_c.load(po.ARCH_TRIM))
+    fixed.start(); unittest.addModuleCleanup(fixed.stop)
+
+
 def tag(name, data): return name + struct.pack('<H', len(data)) + data
 
 

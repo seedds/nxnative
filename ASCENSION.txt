@@ -36,3 +36,11 @@ The offline pipeline archive is specific to the selected Apple GPU.
 
 Installer source and setup: dm/mac/ascension-installer/README.md
 Upstream project: https://github.com/seedds/nxnative
+
+BUILD 23
+--------
+This Mac update keeps the build 22 shader chain, camera, audio and save
+settings. It backports NXNative swap-chain image selection (8bd608faa),
+texture edge hashing (7a2c6988c), host timing and wait buckets (b0ce0a639),
+thread scheduling through 319ec4bdd and clock-wait isolation (650aeb8f4).
+The game data is unchanged. This is a runtime update for the existing game.

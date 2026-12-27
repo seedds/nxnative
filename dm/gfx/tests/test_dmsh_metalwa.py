@@ -286,9 +286,12 @@ kernel void main0(device uint* o [[buffer(0)]])
             sec = m[m.index(fn_head):]
             sec = sec[:sec.index('\n}\n')]
             self.assertIn('fc_set_mwa(', sec, fn_head)
+        mask_sec = m[m.index('static uint32_t fc_host_mask('):]
+        mask_sec = mask_sec[:mask_sec.index('\n}\n')]
+        self.assertIn('case DMSH_MWA_FC:', mask_sec)
         fd_sec = m[m.index('static int fd_host_fc('):]
         fd_sec = fd_sec[:fd_sec.index('\n}\n')]
-        self.assertIn('@"dm_mwa3_fc"', fd_sec)
+        self.assertIn('fc_host_mask(', fd_sec)
 
 
 REPRO = (Path(__file__).resolve().parent / 't_metalwa.metal').read_text()

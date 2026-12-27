@@ -68,7 +68,7 @@ static id<MTLRenderPipelineState> tf_pso(NvShader *vs) {
     pso_key k; static const uint32_t cf[8]; pso_key_fill(&k, vs, nil, cf, 0, 0, 1, 0); k.fsfn = TF_MARK;
     id<MTLRenderPipelineState> cached = hm_get_id(&g_pso, &k);
     if (cached || hm_get_id(&g_pso_fail, &k)) return cached;
-    NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);
+    NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build_ex_sb(pso_desc(&k, vs, nil, nil, 0), pso_off(&k, nil, 0), sb_pair_of(&k, vs, nil), &e, 1, NULL);
     if (!ps) { MLOG("[RED] transform feedback pipeline %s: %s", vs->key, e.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null); }
     else hm_put_id(&g_pso, &k, ps);
     return ps;
@@ -197,7 +197,9 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     id<MTL4RenderCommandEncoder> en=g_tf_enc;enc_r_pso(en,ps);
     {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){RED_ONCE(158,"vertex stream %d's buffer %#llx is in no memory pool; draw skipped",bad,(unsigned long long)S.vbuf[bad].address);tf_pass_end();return;}}
     vconv_bind(en,vs,1,dw,NULL);
-    args_dirty_all();encode_args(en,vs,0,1);enc_r_vbuf(en,14,job);
+    g_sb_flip=0;args_dirty_all();encode_args(en,vs,0,1);
+    if(__builtin_expect(g_sb_flip,0)){g_sb_flip=0;id<MTLRenderPipelineState> rps=tf_pso(vs);if(rps)enc_r_pso(en,rps);}
+    enc_r_vbuf(en,14,job);
     for(int b=0;b<4;b++)if(vs->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
     enc_r_draw_instanced(en,MTLPrimitiveTypePoint,dw->first,dw->count,instances,dw->base_instance);
     if(cpu){for(int k=0;k<nw;k++){g_tf_w[g_tf_nw].lo=wl[k];g_tf_w[g_tf_nw].hi=wh[k];g_tf_nw++;}   // what later captures of this pass must wait for (tf_order)
@@ -212,7 +214,9 @@ static void tf_geometry(NvShader *reader,uint64_t indices,uint64_t args,uint32_t
     uint64_t dst[4]={0};uint64_t job=tf_prepare(reader,args,indices,0,primitive,0,0,base_instance,dst);if(!job)return;
     tf_pass_end();
     MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
-    id<MTL4RenderCommandEncoder> en=enc_r_begin(rd);enc_r_pso(en,ps);args_dirty_all();encode_args(en,reader,0,1);enc_r_vbuf(en,14,job);
+    id<MTL4RenderCommandEncoder> en=enc_r_begin(rd);enc_r_pso(en,ps);g_sb_flip=0;args_dirty_all();encode_args(en,reader,0,1);
+    if(__builtin_expect(g_sb_flip,0)){g_sb_flip=0;id<MTLRenderPipelineState> rps=tf_pso(reader);if(rps)enc_r_pso(en,rps);}
+    enc_r_vbuf(en,14,job);
     for(int b=0;b<4;b++)if(reader->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
     enc_r_draw_indirect(en,MTLPrimitiveTypePoint,job+16);enc_r_end(en);tf_note(reader);
 }

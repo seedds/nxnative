@@ -33,7 +33,7 @@ static id<MTLRenderPipelineState> wl_pso(NvProg *pr) {
     if (h || hm_get_id(&g_pso_wl_fail, &k)) return h;
     MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, g_pso_fsfn, g_pso_lmap != NULL);
     d.vertexFunction = vs->wlfn; d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
-    NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(d, !k.border, &e);
+    NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build_ex_sb(d, pso_off(&k, fs, g_pso_lmap != NULL), sb_pair_of(&k, vs, fs), &e, 1, NULL);
     if (!ps) { hm_put_id(&g_pso_wl_fail, &k, NSNull.null); MLOG("[RED] wide-line pipeline (vertex %s fragment %s): %s", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String); return nil; }
     hm_put_id(&g_pso_wl, &k, ps);
     return ps;

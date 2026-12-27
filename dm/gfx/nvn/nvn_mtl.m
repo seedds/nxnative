@@ -14090,7 +14090,7 @@ static void shmap_read(void) {
     id<MTLLibrary> pv_lib, pvm_lib; id<MTLFunction> pvm_fn;   // pv_lib / pvm_lib: pre-Apple10 LDTRAM fallback (<key>_bpv / <key>_bm, nvn_pv_mesh.inc)
     nvn_refl rf;
     _Atomic uint32_t sb_live;   // per-binding bitmask of bounded storage slots (bit min(sbx-1, 31)) that saw a non-fitting / partially-mapped binding (sb_note / sb_note_addr): those slots keep their length-table tests while fitted slots still drop them
-    uint32_t sb_ro;
+    uint32_t sb_ro, geo_pso_sb;
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride, geo_words;
     uint32_t tess_out_cp, tess_in_bytes, tess_md, tess_mask;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md / tess_mask: declared mode bits & presence mask (dmsh_tess.mode_bits_mask)
     uint32_t cbs_runs, ab_binst, vs_dev_gen;
@@ -14114,7 +14114,7 @@ static void shmap_read(void) {
     uint8_t ab_cbuf_only, ab_pool_ok, ab_pool_n, ad_sh_flags, ab_sbufu_rw_n, ab_no_rmu, ab_used_sbq, ab_sblen_skipped;
     uint8_t ab_sp_ok, ab_sp_tex_n, ab_sp_sampt_n, ab_sp_samp_n, ab_sp_ssbo_n, ab_sbufp_rw_n, ab_sbufp_rw_over;
     uint8_t ab_has_cbsize, ab_cb_other, ab_cb_direct, ab_cbs_aid, ab_gmem_aid, ab_drv0_aid, ab_sblen_aid, ab_sblen_ok;
-    uint8_t bd_sampu, vc_tf, vc_any, depth_zero, msl_lib, noop_depth, c1_zero;
+    uint8_t bd_sampu, vc_tf, vc_any, depth_zero, msl_lib, noop_depth, c1_zero, geo_pso_gwide;
     char gs_comp, lay_comp;
 } @end
 @implementation NvShader
@@ -14772,8 +14772,34 @@ static int mwa_on(void) {
     });
     return v;
 }
+enum {
+    FC_HOST_BORDER = 1u << 0, FC_HOST_BZ = 1u << 1, FC_HOST_ROP = 1u << 2,
+    FC_HOST_BIAS_Z0 = 1u << 3, FC_HOST_POOL_MARK = 1u << 4, FC_HOST_SPARSE = 1u << 5,
+    FC_HOST_SB_FITS = 1u << 6, FC_HOST_GMEM_WIDE = 1u << 7, FC_HOST_MWA = 1u << 8,
+    FC_HOST_OTHER = 1u << 31,
+};
+// Identify host-specialized function constants by their ABI index (dmsh_abi.h) so namespace-qualified constants
+// (e.g. composed dmsh_mesh.py libraries whose parts live in namespace dm_v / dm_g) match identically to file-scope ones.
+static uint32_t fc_host_mask(NSDictionary<NSString *, MTLFunctionConstant *> *fc) {
+    uint32_t m = 0;
+    for (MTLFunctionConstant *c in fc.allValues) {
+        switch (c.index) {
+            case DMSH_BORDER_FC:      m |= FC_HOST_BORDER; break;
+            case DMSH_BLEND_ZERO_FC:  m |= FC_HOST_BZ; break;
+            case DMSH_BLEND_ROUND_FC: m |= FC_HOST_ROP; break;
+            case DMSH_BIAS_Z0_FC:     m |= FC_HOST_BIAS_Z0; break;
+            case DMSH_POOL_MARK_FC:   m |= FC_HOST_POOL_MARK; break;
+            case DMSH_SPARSE_OFF_FC:  m |= FC_HOST_SPARSE; break;
+            case DMSH_SB_FITS_FC:     m |= FC_HOST_SB_FITS; break;
+            case DMSH_GMEM_WIDE_FC:   m |= FC_HOST_GMEM_WIDE; break;
+            case DMSH_MWA_FC:         m |= FC_HOST_MWA; break;
+            default:                  m |= FC_HOST_OTHER; break;
+        }
+    }
+    return m;
+}
 static void fc_set_mwa(MTLFunctionConstantValues *cv, NSDictionary *fc) {
-    if (fc[@"dm_mwa3_fc"]) fc_set_bool(cv, DMSH_MWA_FC, mwa_on() ? YES : NO);
+    if (fc_host_mask(fc) & FC_HOST_MWA) fc_set_bool(cv, DMSH_MWA_FC, mwa_on() ? YES : NO);
 }
 // Loads an entry point from lib and records its Metal 4 descriptor in one step, specializing defaults before touching g_fn4 so no concurrent thread ever sees an unspecialized
 // descriptor for a function that declares function constants. Sets dm_bz_fc = DMSH_BLEND_FC_DYNAMIC, dm_rop_fc = DMSH_BLEND_FC_DYNAMIC and dm_mwa3_fc = mwa_on() explicitly when declared
@@ -14784,14 +14810,15 @@ static id<MTLFunction> fn_load(id<MTLLibrary> lib, NSString *name, NSError **e) 
     if (!f) return nil;
     NSDictionary *fc = f.functionConstantsDictionary;
     if (!fc.count) return fn4_note(f, lib, name, nil);
+    uint32_t hm = fc_host_mask(fc);
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    if (fc[@"dm_bz_fc"]) fc_set_uint(cv, DMSH_BLEND_ZERO_FC, DMSH_BLEND_FC_DYNAMIC);
-    if (fc[@"dm_rop_fc"]) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, DMSH_BLEND_FC_DYNAMIC);
-    if (fc[@"dm_bc_z0"]) fc_set_bool(cv, DMSH_BIAS_Z0_FC, NO);
-    if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
-    if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, NO);
-    if (fc[@"dm_sb_fits"]) fc_set_uint(cv, DMSH_SB_FITS_FC, 0u);
-    if (fc[@"dm_gmem_wide"]) fc_set_bool(cv, DMSH_GMEM_WIDE_FC, NO);
+    if (hm & FC_HOST_BZ) fc_set_uint(cv, DMSH_BLEND_ZERO_FC, DMSH_BLEND_FC_DYNAMIC);
+    if (hm & FC_HOST_ROP) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, DMSH_BLEND_FC_DYNAMIC);
+    if (hm & FC_HOST_BIAS_Z0) fc_set_bool(cv, DMSH_BIAS_Z0_FC, NO);
+    if (hm & FC_HOST_POOL_MARK) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
+    if (hm & FC_HOST_SPARSE) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, NO);
+    if (hm & FC_HOST_SB_FITS) fc_set_uint(cv, DMSH_SB_FITS_FC, 0u);
+    if (hm & FC_HOST_GMEM_WIDE) fc_set_bool(cv, DMSH_GMEM_WIDE_FC, NO);
     fc_set_mwa(cv, fc);
     return fn_spec(lib, name, cv, e);
 }
@@ -14866,9 +14893,10 @@ static FnOff *fn_off_sb(id<MTLFunction> f, uint64_t off, uint32_t sb_mask) {
         MTL4LibraryFunctionDescriptor *ld = [fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] ? (MTL4LibraryFunctionDescriptor *)fd : nil;
         // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): the descriptor's name is set when it is made (fn4_note refuses a nil name, pre_fn takes the name its function was made from) and never changed
         NSDictionary *fc = ld ? [ld.library newFunctionWithName:ld.name].functionConstantsDictionary : nil;   // the entry's, not f's: a specialized f lists no constants
-        uint32_t sbm = fc[@"dm_sb_fits"] ? sb_mask : 0u;
-        int border = (off & FN_OFF_BORDER) && fc[@"dm_border_off"], bz0 = (off & FN_OFF_BIAS_Z0) && fc[@"dm_bc_z0"], pmark = (off & FN_OFF_POOL_MARK) && fc[@"dm_pool_mark_off"], sparse = (off & FN_OFF_SPARSE) && fc[@"dm_sparse_off"], gwide = (off & FN_OFF_GMEM_WIDE) && fc[@"dm_gmem_wide"];
-        int bz_sp = (off & FN_SPEC_BZ) && fc[@"dm_bz_fc"], rop_sp = (off & FN_SPEC_ROP) && fc[@"dm_rop_fc"];
+        uint32_t hm = fc_host_mask(fc);
+        uint32_t sbm = (hm & FC_HOST_SB_FITS) ? sb_mask : 0u;
+        int border = (off & FN_OFF_BORDER) && (hm & FC_HOST_BORDER), bz0 = (off & FN_OFF_BIAS_Z0) && (hm & FC_HOST_BIAS_Z0), pmark = (off & FN_OFF_POOL_MARK) && (hm & FC_HOST_POOL_MARK), sparse = (off & FN_OFF_SPARSE) && (hm & FC_HOST_SPARSE), gwide = (off & FN_OFF_GMEM_WIDE) && (hm & FC_HOST_GMEM_WIDE);
+        int bz_sp = (off & FN_SPEC_BZ) && (hm & FC_HOST_BZ), rop_sp = (off & FN_SPEC_ROP) && (hm & FC_HOST_ROP);
         if (!border && !bz0 && !pmark && !sparse && !sbm && !gwide && !bz_sp && !rop_sp) { o->none = 1; return nil; }
         if (!cv) { cv = [MTLFunctionConstantValues new]; fc_set_mwa(cv, fc); }
         if (border) fc_set_bool(cv, DMSH_BORDER_FC, YES);
@@ -14893,7 +14921,7 @@ static int fn_has_pool_mark(id<MTLFunction> f) {
     if (![fd isKindOfClass:MTL4LibraryFunctionDescriptor.class]) return 0;
     MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)fd;
     // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): fn4_note refuses a nil name
-    return [ld.library newFunctionWithName:ld.name].functionConstantsDictionary[@"dm_pool_mark_off"] != nil;
+    return (fc_host_mask([ld.library newFunctionWithName:ld.name].functionConstantsDictionary) & FC_HOST_POOL_MARK) != 0;
 }
 // The function an MTLDevice pipeline is built from (fn_dev), specialized per host spec through its library, once. A failed specialization keeps the defaults
 static id<MTLFunction> fn_dev_b_sb(id<MTLFunction> f, uint64_t off, uint32_t sb_mask) {
@@ -21753,9 +21781,8 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
     MTL4LibraryFunctionDescriptor *l = (MTL4LibraryFunctionDescriptor *)ld;
     // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): the descriptor's name is set when it is made (fn4_note refuses a nil name, pre_fn takes the name its function was made from) and never changed
     NSDictionary *fc = [l.library newFunctionWithName:l.name].functionConstantsDictionary;
-    if (!fc.count) return 0;
-    for (NSString *k in fc) if (![k isEqualToString:@"dm_border_off"] && ![k isEqualToString:@"dm_bz_fc"] && ![k isEqualToString:@"dm_rop_fc"] && ![k isEqualToString:@"dm_pool_mark_off"] && ![k isEqualToString:@"dm_sparse_off"] && ![k isEqualToString:@"dm_sb_fits"] && ![k isEqualToString:@"dm_gmem_wide"] && ![k isEqualToString:@"dm_mwa3_fc"]) return 0;
-    return 1;
+    uint32_t hm = fc_host_mask(fc);
+    return hm != 0 && !(hm & (FC_HOST_OTHER | FC_HOST_BIAS_Z0));
 }
 static id<MTLComputePipelineState> cps_new_b_sb(id<MTLFunction> f, int off, uint32_t sb_mask, NSError **e, int *archived_out) {   // off: without the border corrections (fn_off), the common dispatch's; sb_mask: per-binding dm_sb_fits bitmask
     if (archived_out) *archived_out = 0;
@@ -22510,6 +22537,25 @@ static inline uint32_t cps_sb_mask(__unsafe_unretained NvShader *cs) {
 static inline int cps_off(NvShader *cs, int border, int pmark, int sparse) {
     return (border ? 0 : FN_OFF_BORDER) | (pmark && cs->rf.tex_pool ? FN_OFF_POOL_MARK : 0) | (sparse ? 0 : FN_OFF_SPARSE) | (cps_sb_mask(cs) == 0xFFFFFFFFu ? FN_OFF_SB : 0) | (atomic_load_explicit(&g_gmem_need_radix, memory_order_relaxed) ? FN_OFF_GMEM_WIDE : 0);
 }
+// Build or reuse sh->geo_pso (compute geometry kernel / hull kernel) specialized with sh's current dm_sb_fits mask and gmem_wide state
+// so it agrees with encode_args's sblen_skip contract (keeping border/sparse checks on, as before). Rebuilds automatically if sb_live flips.
+static id<MTLComputePipelineState> geo_pso_for(NvShader *sh, const char *label, uint32_t min_threads, int sticky_fail) {
+    if (!sh || !sh->fn || (sticky_fail && sh->geo_pso_failed)) return nil;
+    uint32_t sb = cps_sb_mask(sh);
+    uint8_t gw = atomic_load_explicit(&g_gmem_need_radix, memory_order_relaxed) != 0;
+    if (!sh->geo_pso || sh->geo_pso_sb != sb || sh->geo_pso_gwide != gw) {
+        NSError *e = nil;
+        uint64_t off = (sb == 0xFFFFFFFFu ? FN_OFF_SB : 0u) | (gw ? FN_OFF_GMEM_WIDE : 0u);
+        id<MTLComputePipelineState> ps = dev_cps(fn_dev_b_sb(sh->fn, off, sb), &e);
+        if (!ps || ps.maxTotalThreadsPerThreadgroup < min_threads) {
+            if (sticky_fail) { sh->geo_pso = nil; sh->geo_pso_failed = 1; }
+            MLOG("[RED] %s %s: %s", label, sh->key, ps ? "threadgroup limit too small" : e ? e.localizedDescription.UTF8String : "pipeline build failed");
+            return nil;
+        }
+        sh->geo_pso = ps; sh->geo_pso_sb = sb; sh->geo_pso_gwide = gw;
+    }
+    return sh->geo_pso.maxTotalThreadsPerThreadgroup >= min_threads ? sh->geo_pso : nil;
+}
 // Early tests can count a discarded fragment or update its attachments before the discard.
 // With only a read-only depth comparison and no observed query, its rejection is invisible to the game.
 static int g_pso_pred;   // set while pso_predict_rest_ fills predicted keys (uses predicted dfmt instead of live R.rt.depth)
@@ -22907,14 +22953,15 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     MTL4LibraryFunctionDescriptor *ld = [MTL4LibraryFunctionDescriptor new]; ld.library = lib; ld.name = name;
     NSDictionary *fc = f.functionConstantsDictionary;
     if (!fc.count) return ld;
+    uint32_t hm = fc_host_mask(fc);
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    if (fc[@"dm_border_off"]) fc_set_bool(cv, DMSH_BORDER_FC, YES);
-    if (fc[@"dm_bz_fc"]) fc_set_uint(cv, DMSH_BLEND_ZERO_FC, DMSH_BLEND_FC_DYNAMIC);
-    if (fc[@"dm_rop_fc"]) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, DMSH_BLEND_FC_DYNAMIC);
-    if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
-    if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
-    if (fc[@"dm_sb_fits"]) fc_set_uint(cv, DMSH_SB_FITS_FC, sw_on(sb_fits_mode()) ? 0xFFFFFFFFu : 0u);
-    if (fc[@"dm_gmem_wide"]) fc_set_bool(cv, DMSH_GMEM_WIDE_FC, NO);
+    if (hm & FC_HOST_BORDER) fc_set_bool(cv, DMSH_BORDER_FC, YES);
+    if (hm & FC_HOST_BZ) fc_set_uint(cv, DMSH_BLEND_ZERO_FC, DMSH_BLEND_FC_DYNAMIC);
+    if (hm & FC_HOST_ROP) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, DMSH_BLEND_FC_DYNAMIC);
+    if (hm & FC_HOST_POOL_MARK) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
+    if (hm & FC_HOST_SPARSE) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
+    if (hm & FC_HOST_SB_FITS) fc_set_uint(cv, DMSH_SB_FITS_FC, sw_on(sb_fits_mode()) ? 0xFFFFFFFFu : 0u);
+    if (hm & FC_HOST_GMEM_WIDE) fc_set_bool(cv, DMSH_GMEM_WIDE_FC, NO);
     fc_set_mwa(cv, fc);
     return fn4_spec_desc(ld, cv);
 }
@@ -28002,6 +28049,7 @@ static inline __attribute__((always_inline)) void args_sync_dirty(void) {
 }
 static int g_args_hull;   // nonzero: stage 3 is a hull shader run as a kernel (nvn_tess.inc), not a task shader: its arguments go to the compute table
 static int g_args_geo_only;   // geo_mesh_encode: only g_geo_bind / UBO / SSBO changed since the shader's last block (encode_args_full patches it)
+static int g_args_sblen_keep;   // force live sblen allocation when a merged stage shares dm_sb_fits with a partner whose sb_live != 0
 static NSUInteger g_args_mesh;   // nonzero: geometry-stage arguments go to this slot of the vertex table, which the mesh stage shares (geo_mesh_draw)
 static inline __attribute__((always_inline)) void bind_args(__unsafe_unretained id<MTLCommandEncoder> en, int nvn_stage, int metal_vertex, __unsafe_unretained id<MTLBuffer> ab, uint64_t gpu, size_t off, NSUInteger ai) {
     if (g_args_mesh && nvn_stage == 2) { enc_r_vbuf((id<MTL4RenderCommandEncoder>)en, g_args_mesh, gpu); return; }
@@ -29573,6 +29621,7 @@ static inline __attribute__((always_inline)) int args_slot_patchable(__unsafe_un
 }
 static inline __attribute__((always_inline)) int ab_block_live(__unsafe_unretained NvShader *sh, int nvn_stage) {
     if (!sh->ab_buf || sh->ab_sbufp_rw_over) return 0;
+    if ((g_args_sblen_keep || nvn_stage == NVN_RT_RESOURCE_STAGE) && sh->ab_sblen_skipped) return 0;
     if (nvn_stage == 5) return sh->ab_epoch == g_arena_epoch && sh->ab_ubs_gen == g_ubs_gen && !sh->rf.drv_read[0] && (!sh->ab_used_sbq || sh->ab_hu_dgen == g_hu_gen);
     return sh->ab_pass == g_pass.serial;
 }
@@ -30032,8 +30081,8 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     if (sh->rf.tbias_n) { arena_at at = arena_take_u(sh->rf.tbias_n * 4u, &tbias_buf); tbias = (uint32_t *)(void *)at.cpu; tbias_gpu = at.gpu; memset(tbias, 0, sh->rf.tbias_n * 4u); }
     // The length table of the bounded storage buffers (dmsh_abi.h DMSH_SBLEN_BANK, sblen_put), filled as they are encoded; 0 for a slot with no buffer, which reads nothing.
     // When dm_sb_fits compiled out all length-table reads (rf.sblen_fits && sb_fits_mode() && sb_live == 0), skip allocating and zeroing the 128-byte table; if sb_note flips sb_live
-    // during this encode, retry encode_args_slow once with sblen allocated.
-    int sblen_skip = sh->rf.sblen && sh->rf.sblen_fits && sw_on(sb_fits_mode()) && !atomic_load_explicit(&sh->sb_live, memory_order_relaxed);
+    // during this encode, retry encode_args_slow once with sblen allocated. Never skip on NVN_RT_RESOURCE_STAGE (whose pipeline uses cps_new(..., off=0)) or when g_args_sblen_keep is set.
+    int sblen_skip = !g_args_sblen_keep && nvn_stage != NVN_RT_RESOURCE_STAGE && sh->rf.sblen && sh->rf.sblen_fits && sw_on(sb_fits_mode()) && !atomic_load_explicit(&sh->sb_live, memory_order_relaxed);
     uint32_t *sblen = NULL; uint64_t sblen_gpu = 0; __unsafe_unretained id<MTLBuffer> sblen_buf = nil;
     if (sh->rf.sblen && !sblen_skip) { arena_at at = arena_take_u(DMSH_SBLEN_BYTES, &sblen_buf); sblen = (uint32_t *)(void *)at.cpu; sblen_gpu = at.gpu; memset(sblen, 0, DMSH_SBLEN_BYTES); }
     uint64_t sbuf_epoch = g_sbuf_epoch;
@@ -32257,8 +32306,8 @@ static int fb_tile_ready(NvShader *vs, NvShader *fs, id<MTLFunction> fn, const u
         return 1; }
     if (g_fb_tp_n >= FB_TP_MAX) { os_unfair_lock_unlock(&g_fb_tp_lock); static int once; if (!once++) MLOG("same-pass feedback sampling: %d tile-reading pipelines built; later ones keep the snapshot", FB_TP_MAX); return 0; }
     g_fb_tp[i].k = k; g_fb_tp[i].ps = nil; g_fb_tp[i].done = 0; g_fb_tp_n++; os_unfair_lock_unlock(&g_fb_tp_lock);
-    MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, fn, 1); uint64_t off = pso_off(&k, fs, 1);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(d, off, &e);
+    MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, fn, 1); uint64_t off = pso_off(&k, fs, 1); sb_pair sb = sb_pair_of(&k, vs, fs);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build_ex_sb(d, off, sb, &e, 1, NULL);
         if (!ps) MLOG("[RED] same-pass feedback sampling: no tile-reading pipeline for vertex %s fragment %s: %s (its draws keep the snapshot)", vs->key, fs->key, e.localizedDescription.UTF8String);
         os_unfair_lock_lock(&g_fb_tp_lock); g_fb_tp[i].ps = ps; g_fb_tp[i].done = 1; os_unfair_lock_unlock(&g_fb_tp_lock); } });
     return 0;
@@ -36032,7 +36081,7 @@ static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t
         os_unfair_lock_unlock(&g_pbase_lock);
         if (have_base) {
             NSError *e = nil;
-            ps = pso_build_ex_a(d, off, &e, 0, &archived);
+            ps = pso_build_ex_sb(d, off, sb_pair_of(&k, vs, fs), &e, 0, &archived);
             if (ps) {
                 pso_gen_put(cache, evict, warm, &k, ps, archived);
                 if (use_pull) g_hy_made++;
@@ -36318,11 +36367,21 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     int early_read_only = bc ? 0 : pso_early_read_only(pr->sh[1]);
     int pool_rd = bc ? (pr->sh[0] && pr->sh[0]->rf.pool) : ((pr->sh[0] && pr->sh[0]->rf.pool) || (pr->sh[1] && pr->sh[1]->rf.pool));
     int img_rw = bc ? (pr->sh[0] && pr->sh[0]->rf.img_pool_rw) : ((pr->sh[0] && pr->sh[0]->rf.img_pool_rw) || (pr->sh[1] && pr->sh[1]->rf.img_pool_rw));
+    int sparse = bc ? sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) : (sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) || sbuf_sparse_need_sh(pr->sh[1], 1));
+    if (g_geo_mesh.on && g_geo_mesh.lean) {
+        NvShader *gl = g_geo_mesh.lean;
+        border = border || border_need(gl, 2);
+        pool_rd = pool_rd || gl->rf.pool;
+        img_rw = img_rw || gl->rf.img_pool_rw;
+        sparse = sparse || sbuf_sparse_need_sh(gl, 2);
+    }
     int pm_off = pool_rd && !img_rw && pool_mark_off();
     int pm_split = !bc && pool_rd && !pm_off && pm_depth_late(pr, early_read_only) && pm_split_ok(pr);
     if (pm_split) pm_off = 1;
-    int sparse = bc ? sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) : (sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) || sbuf_sparse_need_sh(pr->sh[1], 1));
-    uint8_t sb_checked = bc ? sb_checked_need(pr->sh[0], NULL) : (g_mtk.on ? sb_checked_need3(g_mtk.ts, g_mtk.ms, pr->sh[1]) : sb_checked_need(pr->sh[0], pr->sh[1]));
+    uint8_t sb_checked = bc ? sb_checked_need(pr->sh[0], NULL)
+                       : g_mtk.on ? sb_checked_need3(g_mtk.ts, g_mtk.ms, pr->sh[1])
+                       : g_geo_mesh.on ? sb_checked_need3(pr->sh[0], g_geo_mesh.lean, pr->sh[1])
+                       : sb_checked_need(pr->sh[0], pr->sh[1]);
     uint16_t pso_flags = (uint16_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3) | ((bc & 3) << 4) | ((uint16_t)sb_checked << 8));
     static uint16_t cur_pso_flags;
     static uint32_t cur_vbuf_bias;
@@ -36466,7 +36525,11 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     }
     g_kd_force = kd_draw(pr, dw, di);
     g_sb_flip = 0;
+    int geo_sb_keep = g_geo_mesh.on && ((pr->sh[0] && atomic_load_explicit(&pr->sh[0]->sb_live, memory_order_relaxed) != 0) ||
+                                        (g_geo_mesh.lean && atomic_load_explicit(&g_geo_mesh.lean->sb_live, memory_order_relaxed) != 0));
+    if (geo_sb_keep) g_args_sblen_keep = 1;
     if (pr->sh[0]) encode_args(en, pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0, 1);
+    if (geo_sb_keep) g_args_sblen_keep = 0;
     if (g_enc == en && g_tess_buf) { enc_r_vbuf(en, 14, g_tess_buf); enc_r_vbuf(en, 15, g_tess_info); }   // the hull's outputs for the domain (nvn_tess.inc)
     int ks_w = (__builtin_expect(g_ks_left != 0, 0) && g_enc == en && pr->sh[1] && !S.rast_discard && !bc) ? ks_begin_draw(pr->sh[1]) : 0;
     if (g_enc == en && pr->sh[1] && !S.rast_discard && !bc) encode_args(en, pr->sh[1], 1, 0);
@@ -36475,7 +36538,12 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (g_mtk.ts) encode_args(en, g_mtk.ts, 3, 0);
         if (g_enc == en) encode_args(en, g_mtk.ms, 4, 1);
     }
-    if (g_enc == en && g_geo_mesh.on) geo_mesh_bind(en);
+    if (g_enc == en && g_geo_mesh.on) {
+        int lean_sb_keep = geo_sb_keep || (pr->sh[0] && atomic_load_explicit(&pr->sh[0]->sb_live, memory_order_relaxed) != 0);
+        if (lean_sb_keep) g_args_sblen_keep = 1;
+        geo_mesh_bind(en);
+        if (lean_sb_keep) g_args_sblen_keep = 0;
+    }
     // Binding a texture view can upgrade its texture first (tex_upgrade: a format view of a texture made without PixelFormatView), and the upgrade's copy goes through blit(),
     // which ends the render pass: en is then an ended encoder, and drawing on it crashed in the driver (AGX reads its released context: Need for Speed: Hot Pursuit Remastered,
     // a 4096x1024 texture sampled through another format's view at its first loading screen; Monster Hunter Stories 3, a task/mesh shader upgrading a texture before
@@ -36500,9 +36568,23 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                 if (!rps) { g_geo_mesh.miss = 1; return; }   // checked variant building in background: fall back to compute path for this draw
                 cur_ps = ps = rps;
                 if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
+                int keep = (pr->sh[0] && atomic_load_explicit(&pr->sh[0]->sb_live, memory_order_relaxed) != 0) ||
+                           (g_geo_mesh.lean && atomic_load_explicit(&g_geo_mesh.lean->sb_live, memory_order_relaxed) != 0);
+                if (keep) {
+                    g_args_sblen_keep = 1;
+                    if (pr->sh[0] && pr->sh[0]->ab_sblen_skipped) encode_args(en, pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0, 1);
+                    if (g_enc == en && g_geo_mesh.lean && g_geo_mesh.lean->ab_sblen_skipped) geo_mesh_bind(en);
+                    g_args_sblen_keep = 0;
+                    if (g_enc != en) { g_geo_mesh.miss = 1; return; }
+                }
             } else if (g_pvm.on) {
                 id<MTLRenderPipelineState> rps = pv_mesh_pso(pr);
                 if (!rps) { g_pvm.miss = 1; return; }
+                cur_ps = ps = rps;
+                if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
+            } else if (g_wl.on) {
+                id<MTLRenderPipelineState> rps = wl_pso(pr);
+                if (!rps) { g_wl.miss = 1; return; }
                 cur_ps = ps = rps;
                 if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
             } else if (cur_pr == pr) {

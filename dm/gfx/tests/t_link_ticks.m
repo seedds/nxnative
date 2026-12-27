@@ -11,6 +11,7 @@ static uint64_t test_now = 10000000000ull;
 static unsigned test_waits, test_spurious;
 static int test_silent;
 static uint64_t test_tick_delay;   // a callback the system moved: its tick comes this long after the wait began (0: 2 ms, as the others)
+static uint64_t test_refresh;      // the screen's refresh period: ticks come on its multiples (0: 2 ms after the wait began, as above)
 static int test_clock_gettime(clockid_t clock, struct timespec *t) {
     (void)clock;
     *t = (struct timespec){.tv_sec = test_now / 1000000000ull, .tv_nsec = test_now % 1000000000ull};
@@ -45,7 +46,7 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
     if (cond != &g_link_cv || mutex != &g_link_mu) { fprintf(stderr, "unexpected timed wait\n"); abort(); }
     test_waits++;
     if (test_spurious) { test_spurious--; return 0; }
-    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec, delay = test_tick_delay ? test_tick_delay : 2000000ull;
+    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec, delay = test_refresh ? test_refresh - test_now % test_refresh : test_tick_delay ? test_tick_delay : 2000000ull;
     if (test_silent || test_now + delay >= end) { test_now = end; return ETIMEDOUT; }
     test_now += delay; g_link_tick_n++;
     return 0;
@@ -139,6 +140,54 @@ static void deferred_acquire_sync(void) {
     CHECK(h_nvnSyncWait(&s, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED && g_link_tick_n == t0 && test_waits == w0, "SyncWait after WindowFinalize is signaled with zero waits");
     h_nvnSyncFinalize(&s);
 }
+// The frame step with present snapshots judges a frame by when the screen showed it, 8 presents later. Those times go by Metal's present number, which counts on when the game
+// makes its window again, while the window's own count starts over. The real acquire, present and frame step run here against a 60 Hz screen: only the refreshes and the times
+// the drawables were shown are the test's. A present of image -1 records the frame without giving the GPU a picture
+#define REFRESH 16666667ull
+static uint64_t screen_n, screen_at;   // Metal's number of the last present, and when the screen showed it
+static int screen_long, screen_hold;   // frames that stayed on screen longer than their hold; the hold of the last present
+static void screen_frame(win_t *win, double work, int dropped) {   // work: refreshes from the frame's start to its present
+    int idx; h_nvnWindowAcquireTexture((NVNwindow *)win, NULL, &idx);
+    uint64_t t = test_now; test_now += (uint64_t)(work * REFRESH); g_link_tick_n += test_now / REFRESH - t / REFRESH;
+    h_nvnQueuePresentTexture(NULL, (NVNwindow *)win, -1);
+    uint64_t at = (test_now / REFRESH + 1) * REFRESH, due = screen_at + (uint64_t)screen_hold * REFRESH;
+    if (at < due) at = due;
+    screen_long += screen_n && at > due; screen_at = at; screen_hold = present_itv(win);
+    nvn_present_history_put(&g_present_history, ++screen_n, dropped ? -1 : at / 1e9);
+}
+static void screen_calm(win_t *win, int frames) { for (int i = 0; i < frames; i++) screen_frame(win, 0.6, 0); }
+// Frames until the frame step holds two refreshes (0: not within most). late: 5 of every 16 frames take 1.9 refreshes; else the queue drops 4 of every 16, each made on time
+static int screen_until_30(win_t *win, int late, int most) {
+    for (int i = 0; i < most; i++) {
+        screen_frame(win, late && i % 16 < 5 ? 1.9 : 0.6, !late && i % 16 < 4);
+        if (atomic_load(&g_fs_k) == 2) return i + 1;
+    }
+    return 0;
+}
+static void snap_new_window(void) {
+    _Alignas(8) float state[32] = {60}; dm_fps_state = (uint8_t *)state; g_present_cap = -1; test_screen_hz = 60; test_refresh = REFRESH; g_link_mode = 1;
+    setenv("DM_FPS_HOLD", "on", 1); nvn_present_config(60, 0); g_fs_start = g_fs_wait = 0;
+    NVNwindowBuilder wb = {0}; NVNtexture *tex[2] = {NULL, NULL}; win_t win; int late[2], dropped[2], shown_long = 0;
+    h_nvnWindowBuilderSetDefaults(&wb); h_nvnWindowBuilderSetTextures(&wb, 2, tex);
+    for (int w = 0; w < 2; w++) {
+        h_nvnWindowInitialize((NVNwindow *)&win, &wb);
+        screen_calm(&win, w ? 60 : 1500);
+        CHECK(atomic_load(&g_fs_k) == 1, "snapshots: frames of 10 ms hold 60 fps");
+        screen_long = 0; late[w] = screen_until_30(&win, 1, 4000); shown_long = screen_long;
+        screen_calm(&win, 1000);
+        CHECK(atomic_load(&g_fs_k) == 1, "  and do so again after late frames");
+        dropped[w] = screen_until_30(&win, 0, 4000);
+        screen_calm(&win, 1000);
+        CHECK(atomic_load(&g_fs_k) == 1, "  and after frames the screen never showed");
+        h_nvnWindowFinalize((NVNwindow *)&win);   // the game makes its window again
+    }
+    printf("snapshots: late frames hold 30 fps after %d frames in the first window, %d in the second (%d of them shown too long); dropped ones after %d and %d (0: never)\n",
+           late[0], late[1], shown_long, dropped[0], dropped[1]);
+    CHECK(late[0] && late[0] <= 16 && dropped[0] && dropped[0] <= 16, "snapshots: 16 frames with late or dropped ones among them step the hold up");
+    CHECK(late[1] && late[1] <= 16, "snapshots, a window made again: late frames step the hold up as soon");
+    CHECK(dropped[1] && dropped[1] <= 16, "snapshots, a window made again: dropped frames step the hold up as soon");
+    test_refresh = 0; test_screen_hz = 0; dm_fps_state = NULL;
+}
 // Present snapshots (mtl_snap_on, fixed for the process: run as "t_link_ticks snap"): the acquire takes the display link's wait as without them, the ring slot wait only on top.
 // It used to wait for a free slot alone, and the link frees slots by dropping frames, so a game ran ahead of its present interval (Donkey Kong Bananza at the 30 fps cap: 43-65 fps).
 // While the link is stalled the slot time paces instead (no link wait)
@@ -151,6 +200,7 @@ static int snap_case(void) {
     g_stall_t0 = 1;
     acquire_ticks(60, 0, 2, 0, "snapshots with the link stalled: no link wait");
     g_stall_t0 = 0;
+    snap_new_window();
     printf("t_link_ticks snap: %d checks, %d failed\n", checks, failed); return failed != 0;
 }
 // DM_FPS_HOLD=off at 120 fps (fstep_hold caches the setting once per process: run as "t_link_ticks hold-off"):

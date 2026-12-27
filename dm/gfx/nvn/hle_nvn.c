@@ -4103,8 +4103,10 @@ static void fstep_tick(const win_t *o, int c) {
     uint64_t span = prev && st > prev ? st - prev : 0, raw = span;
     int settled = prev && (f_at != seen_focus || s_at != seen_settle);
     seen_focus = f_at; seen_settle = s_at;
+    // This present as Metal and g_hold_ring number it: the screen state kept from frame to frame outlives the window, whose own count (o->presents) starts over when the game makes it again
+    const uint64_t pres = g_frame + 1;
     static uint64_t screen_since = 1;
-    if (settled) screen_since = o->presents;
+    if (settled) screen_since = pres;
     uint8_t *state = dm_fps_state;
     int fixed = state ? (int)__atomic_load_n((uint32_t *)(state + 0x24), __ATOMIC_RELAXED) : 0;
     span = nvn_fstep_drain_cut(span, (uint64_t)((g_fs.k ? g_fs.k : fstep_hz() / c) * v), fs_drain, drain_before, &pw);
@@ -4130,8 +4132,8 @@ static void fstep_tick(const win_t *o, int c) {
     // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30.
     // Intervals at or before the hold-change present (pn <= g_fscr.k_at, including the straddling P − 1 → P interval) belong to the previous hold and count as on time until
     // P → P + 1 reaches the screen (nvn_fstep_screen_verdict), preventing immediate 2 → 3 / 4 → 6 cascades from pre-step late frames.
-    if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && !mtl_link_screen_slow(c) && o->presents > 9) {   // (frames the stall fallback or a slower screen drops say nothing about the game: judged by cost then)
-        uint64_t pn = o->presents - 8; int k = g_fs.k ? g_fs.k : kmin;
+    if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && !mtl_link_screen_slow(c) && pres > 9) {   // (frames the stall fallback or a slower screen drops say nothing about the game: judged by cost then)
+        uint64_t pn = pres - 8; int k = g_fs.k ? g_fs.k : kmin;
         double current, previous;
         mtl_frame_pacing_times(pn, screen_since, &current, &previous);
         g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, current, previous, pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
@@ -4146,7 +4148,7 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.gpu_on = gpu_on; g_fs.gpu = gpu;   // an idle GPU's late frames do not step up; a hold the GPU does not explain is probed (nvn_fstep.h)
     g_fs.gpu_to = gto;
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow ? FSTEP_SLOW_FAST : gslow);
-    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);
+    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, pres);
     if (state) __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_k, g_fs.k);
     int fine = g_fs.fine && c == 30 && !fps_high(), fine0 = atomic_exchange(&g_fs_fine, fine);   // only a 30 fps cap's link runs slower than the vsyncs

@@ -21,17 +21,18 @@ UPDATE_COMPUTE = '0000000000000007_b'
 UPDATE_BUILD = 'a' * 32
 
 
-def key(shader, stage=0, fragment='', fs_stage=1, cfmt0=0, dfmt=0, sfmt=0, *, cfmt=None, merged=0, fz=0, fz_kind=0, fbmask=0):
+def key(shader, stage=0, fragment='', fs_stage=1, cfmt0=0, dfmt=0, sfmt=0, *, cfmt=None, merged=0, fz=0, fz_kind=0, fbmask=0, sparse=0):
     # Shader names in the vertex and optional fragment slots of pso_skey, with optional attachment formats and tile-read metadata.
     body = bytearray(462)
     # pso_skey layout: header (50 bytes before body): body[0]=merged, body[1]=fz, body[2]=fz_desc.kind, body[3]=fz_desc.fbmask,
-    # then 54 bytes to k.cfmt[0] (offset 104), 86 to dfmt (136), 90 to sfmt (140).
+    # then 54 bytes to k.cfmt[0] (offset 104), 86 to dfmt (136), 90 to sfmt (140), 460 to k.sparse (510).
     body[0], body[1], body[2], body[3] = merged, fz, fz_kind, fbmask
     formats = list(cfmt) if cfmt is not None else [cfmt0]
     for index, fmt in enumerate(formats):
         body[54 + index * 4:58 + index * 4] = fmt.to_bytes(4, 'little')
     body[86:90] = dfmt.to_bytes(4, 'little')
     body[90:94] = sfmt.to_bytes(4, 'little')
+    body[460] = sparse
     return (shader.encode().ljust(24, b'\0') + fragment.encode().ljust(24, b'\0')
             + bytes([stage, fs_stage if fragment else 0]) + bytes(body)).hex()
 
@@ -812,3 +813,37 @@ class ImportSeeds(unittest.TestCase):
                                   text=True, capture_output=True).stderr
         if '--path-walk' in help_out:
             self.assertLess(wire.stat().st_size, total_bytes // 10)
+
+    def test_legacy_sparse_flag_deduplicates_rewrites_on_import_and_prune(self):
+        # sparse=1 duplicates an existing sparse=0 row; an unpaired sparse=1 row is rewritten to 00;
+        # sparse=2 is preserved as distinct; sparse=3 is rejected as invalid.
+        dup_r = f'R\t{key(VERTEX, sparse=1)}'
+        new_r_legacy = f'R\t{key(SECOND_VERTEX, sparse=1)}'
+        new_r_norm = f'R\t{key(SECOND_VERTEX, sparse=0)}'
+        new_r_sparse2 = f'R\t{key(SECOND_VERTEX, sparse=2)}'
+        bad_r_sparse3 = f'R\t{key(SECOND_VERTEX, sparse=3)}'
+        new_m_legacy = f'M\t{TASK}\t{key(MESH, 4, sparse=1)}'
+        new_m_norm = f'M\t{TASK}\t{key(MESH, 4, sparse=0)}'
+        new_m_sparse2 = f'M\t{TASK}\t{key(MESH, 4, sparse=2)}'
+
+        self.upload(dup_r, new_r_legacy, new_r_norm, new_r_sparse2, bad_r_sparse3, new_m_legacy, new_m_sparse2)
+        applied = self.run_import('--apply').stdout
+        self.assertIn('4 added, 2 duplicate, 1 invalid pipeline', applied)
+        text = self.read_manifest()
+        self.assertIn(new_r_norm, text)
+        self.assertNotIn(new_r_legacy, text)
+        self.assertIn(new_r_sparse2, text)
+        self.assertNotIn(bad_r_sparse3, text)
+        self.assertIn(new_m_norm, text)
+        self.assertNotIn(new_m_legacy, text)
+        self.assertIn(new_m_sparse2, text)
+
+        # --prune must also rewrite an unpaired sparse=1 row in place even when 0 rows are removed.
+        unpaired_seed = f'# Original header\n{new_r_legacy}\n{new_m_sparse2}\n'
+        self.manifest.write_bytes(gzip.compress(unpaired_seed.encode('utf-8'), compresslevel=6, mtime=0))
+        pruned = subprocess.run(
+            [sys.executable, self.repo / SCRIPT, '--prune', '--apply'],
+            env=self.env, text=True, capture_output=True, check=True,
+        ).stdout
+        self.assertIn('kept 2, removed 0, normalized 1', pruned)
+        self.assertEqual(self.read_manifest(), f'# Original header\n{new_r_norm}\n{new_m_sparse2}\n')

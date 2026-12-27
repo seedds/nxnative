@@ -2,6 +2,7 @@
 // HLE regions verbatim with test-only spies for the backend and recording.
 #define mtl_rt_program_set spy_rt_program_set
 #define mtl_rt_group_handle spy_rt_group_handle
+#define mtl_rt_scratch_bytes_per_warp spy_rt_scratch_bytes_per_warp
 #include "nvn_obj.h"
 #include "nvn_capture.h"
 #include <setjmp.h>
@@ -18,6 +19,7 @@ static int checks, failures;
 #define NVN(name,ret,...) static ret h_##name(__VA_ARGS__); \
     static const NVNT_##name signature_##name __attribute__((unused))=h_##name; \
     static ret h_##name(__VA_ARGS__)
+#define NVN_NOPROTO(name,ret,...) static ret h_##name(__VA_ARGS__)
 
 static jmp_buf fatal;
 static int expecting_fatal;
@@ -68,6 +70,10 @@ const prog_t *own_prog_record(const prog_t *program) {
     program_records++;
     recorded_program = *program;
     return &recorded_program;
+}
+uint64_t mtl_rt_scratch_bytes_per_warp(const prog_t *program) {
+    require_submit_lock();
+    program_seen=(prog_t *)program;return 0x2400;
 }
 void mtl_rt_group_handle(const prog_t *program,const int32_t indices[3],void *out16) {
     require_submit_lock();
@@ -153,6 +159,7 @@ static void group(void) {
     CHECK(indices_seen[0]==-7 && indices_seen[1]==101 && indices_seen[2]==INT32_MIN);
     CHECK(!memcmp(output+8,handle_prefix,16));
     for(unsigned i=0;i<sizeof output;i++)if(i<8 || i>=24)CHECK(output[i]==0xa7);
+    program_seen=NULL;CHECK(h_nvnProgramGetScratchBytesPerWarp(&program)==0x2400 && program_seen==(prog_t *)&program);
 }
 
 static void dispatch(void) {

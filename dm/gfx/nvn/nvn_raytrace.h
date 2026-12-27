@@ -19,6 +19,7 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
 // The backend writes its opaque 16-byte token prefix; the following 16 bytes of
 // the device's 32-byte record remain untouched. This API has no return value.
 void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *out16);
+uint64_t mtl_rt_scratch_bytes_per_warp(const prog_t *program);
 
 // Recovered SDK-only signatures absent from the legacy generated nvn_protos.h.
 typedef void (*NVNT_nvnProgramBuilderSetDefaults)(void *);

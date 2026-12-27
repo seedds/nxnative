@@ -5712,6 +5712,12 @@ NVN(nvnProgramInitializeFromBuilder, NVNboolean, NVNprogram *p, const void *b) {
     else program_track_device(p, NULL);
     return ok!=0;
 }
+NVN_NOPROTO(nvnProgramGetScratchBytesPerWarp, uint64_t, const NVNprogram *p) {
+    pthread_mutex_lock(&g_sub_mu);
+    uint64_t n = mtl_rt_scratch_bytes_per_warp((const prog_t *)p);
+    pthread_mutex_unlock(&g_sub_mu);
+    return n;
+}
 NVN(nvnProgramGetShaderGroupHandle, void, const NVNprogram *p, nvn_rt_group group, void *out16) {
     pthread_mutex_lock(&g_sub_mu);
     mtl_rt_group_handle((const prog_t *)p,group.indices,out16);

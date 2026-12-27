@@ -133,8 +133,11 @@ static void success_and_handles(void) {
         CHECK(words[1]==0 && words[2]==(uint32_t)p.serial && words[3]==(uint32_t)(p.serial>>32));
         for(unsigned j=16;j<32;j++)CHECK(token[j]==0x9d);
     }
-    int32_t invalid[][3]={{-1,-1,-1},{3,-1,-1},{0,0,-1},{0,-1,0}};
-    for(unsigned i=0;i<4;i++) { uint8_t token[32];memset(token,0x9d,32);int caught=0;
+    // A group's module may sit in any of its three slots; the others -1 (or any-hit modules, which the opaque traces never run)
+    { uint8_t a_[16],b_[16];int32_t first_[3]={0,-1,-1},moved[3]={-1,-1,0};mtl_rt_group_handle(&copy,first_,a_);mtl_rt_group_handle(&copy,moved,b_);CHECK(!memcmp(a_,b_,16)); }
+    CHECK(mtl_rt_scratch_bytes_per_warp(&p)==(uint64_t)rt->library->localBytes*32 && mtl_rt_scratch_bytes_per_warp(NULL)==0);
+    int32_t invalid[][3]={{-1,-1,-1},{3,-1,-1},{0,0,-1},{0,-1,0},{0,-2,-1}};
+    for(unsigned i=0;i<5;i++) { uint8_t token[32];memset(token,0x9d,32);int caught=0;
         @try {mtl_rt_group_handle(&p,invalid[i],token);}@catch(NSException *e){(void)e;caught=1;}
         CHECK(caught);for(unsigned j=0;j<32;j++)CHECK(token[j]==0x9d);
     }

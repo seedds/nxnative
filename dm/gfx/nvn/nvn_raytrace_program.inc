@@ -263,17 +263,48 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
     }
 }
 
+uint64_t mtl_rt_scratch_bytes_per_warp(const prog_t *program) {
+    NvProg *object = program && program->serial ? serial_get(program->serial) : nil;
+    NvRayProgram *rt = [object isKindOfClass:NvProg.class] ? object->raytracing : nil;
+    // The guest's scratch is never used: each thread's stack and continuation frames are the library's private arena. The size the
+    // hardware would want for it (32 threads of that arena) keeps the game's sizing arithmetic as on the Switch
+    return rt ? (uint64_t)rt->library->localBytes * 32 : 0;
+}
+
 void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *out16) {
     if (!program || !indices || !out16 || !program->serial) MDIE("[RED] shader-group handle requires an initialized RT program and output");
     NvProg *object = serial_get(program->serial); NvRayProgram *rt = [object isKindOfClass:NvProg.class] ? object->raytracing : nil;
-    if (!rt || indices[0] < 0 || (NSUInteger)indices[0] >= rt->modules.count || indices[1] != -1 || indices[2] != -1)
-        MDIE("[RED] unsupported RT shader-group tuple or program");
-    NSArray *entries = rt->modules[(NSUInteger)indices[0]][@"entries"]; NSDictionary *primary = nil;
-    for (NSDictionary *entry in entries) if ([entry[@"region_index"] unsignedIntValue] == 0) {
-        if (primary) MDIE("[RED] shader-group module contains multiple primary entries; tuple selection is unsupported");
-        primary = entry;
+    if (!rt) MDIE("[RED] shader-group handle for a program that is not an RT program");
+    // A group names up to three modules (-1: none). Hit groups pair a closest hit with an any-hit module (Indiana Jones and the
+    // Great Circle). Traces are opaque (the trace checks its flags), so an any-hit module never runs: the handle is the other
+    // module's. The any-hit ones are noted once per group.
+    NSDictionary *primary = nil, *kinds[3] = {nil, nil, nil}; int anyhit = 0;
+    for (int i = 0; i < 3; i++) {
+        if (indices[i] == -1) continue;
+        if (indices[i] < 0 || (NSUInteger)indices[i] >= rt->modules.count)
+            MDIE("[RED] RT shader-group module index %d of (%d, %d, %d) outside the program's %lu modules", indices[i], indices[0], indices[1], indices[2], (unsigned long)rt->modules.count);
+        NSDictionary *own = nil;
+        for (NSDictionary *entry in rt->modules[(NSUInteger)indices[i]][@"entries"]) if ([entry[@"region_index"] unsignedIntValue] == 0) {
+            if (own) MDIE("[RED] shader-group module contains multiple primary entries; tuple selection is unsupported");
+            own = entry;
+        }
+        if (!own) MDIE("[RED] shader-group module %d has no primary entry", indices[i]);
+        kinds[i] = own;
+        if ([own[@"kind"] unsignedIntValue] == 5) { anyhit++; continue; }
+        if (primary) MDIE("[RED] RT shader group (%d, %d, %d) has two modules that are not any-hit", indices[0], indices[1], indices[2]);
+        primary = own;
     }
-    if (!primary) MDIE("[RED] shader-group module has no primary entry");
+    if (!primary) MDIE("[RED] RT shader group (%d, %d, %d): no closest-hit, miss, ray-generation or callable module (kinds %d %d %d)",
+                       indices[0], indices[1], indices[2], kinds[0] ? [kinds[0][@"kind"] intValue] : -1,
+                       kinds[1] ? [kinds[1][@"kind"] intValue] : -1, kinds[2] ? [kinds[2][@"kind"] intValue] : -1);
+    if (anyhit) {
+        static NSMutableSet *noted; if (!noted) noted = [NSMutableSet set];
+        NSString *tuple = [NSString stringWithFormat:@"%llu:%d:%d:%d", (unsigned long long)rt->tag, indices[0], indices[1], indices[2]];
+        if (![noted containsObject:tuple]) {
+            [noted addObject:tuple];
+            MLOG("RT shader group (%d, %d, %d): %d any-hit module(s) not run (opaque traces only)", indices[0], indices[1], indices[2], anyhit);
+        }
+    }
     uint32_t id_ = [primary[@"id"] unsignedIntValue], kind = [primary[@"kind"] unsignedIntValue];
     uint32_t words[4] = {id_ | kind << 16, 0, (uint32_t)rt->tag, (uint32_t)(rt->tag >> 32)};
     memcpy(out16, words, sizeof words);   // Device integer 0x7a is 32; native writer owns only this 16-byte prefix.

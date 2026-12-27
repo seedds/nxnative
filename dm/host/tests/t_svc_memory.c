@@ -1095,6 +1095,7 @@ static size_t helper_size;
 static int helper_started, helper_destroyed, helper_freed;
 void dm_thread_mark_host(void) {}
 void dm_thread_register_host(int prio) { (void)prio; }
+void dm_thread_exit_host(void) {}
 uint32_t thr_cur_handle(void) { return 0x1001; }
 static void *helper_malloc(size_t n) {
     assert(n < 0x200000); assert(!resize(0x200000));

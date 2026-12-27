@@ -85,6 +85,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Fix:** service shared memory maps only into free guest ASLR pages outside the heap and alias regions. The mapping table prevents collisions with live stacks and reports read-only `Shared` memory until unmap releases it.
 - **Found on:** [DELTARUNE](../../dm/games/0400303021AAC000/README.md) (SDK 19.3.7, Ounce), during the statically linked JCMS client's HID initialization.
 
+### System fonts and movie input in the same memory of a 32-bit game
+
+- **Symptom:** in a 32-bit game that uses the system fonts and plays a movie, text is missing or drawn with broken glyphs once a movie has played, or a movie breaks up when the fonts are loaded while it is open. Nothing is logged.
+- **Cause:** a 32-bit game reaches only its 4 GiB window, so the host puts there what it hands to the game. `arm32_alloc_aux` gave out `0x0B000000..0x10000000` from the bottom, and `arm32_mirror_host_buf` copied each system font from `0x0C000000` up without telling it, so the first 16 MiB were the only ones safe. A movie decoder takes 4 MiB per input buffer (`MD_INCAP`, `hle_movie.c`): ten for H.264 and four for its AAC sound make 56 MiB, right across the fonts (13 MiB with the stand-in set).
+- **Fix:** general (`hle_arm32.c`): the fonts come from `arm32_alloc_aux` like everything else, so no two owners share an address. The pool grew from 80 to 96 MiB to hold them (`arm32.h`): it starts at `0x0A000000`, and the thread pages moved down into the unused `0x09000000..0x0A000000`. Its limit check adds in 64 bits, as a large size could wrap past it, and the stop names the size asked for.
+- **Check:** `t_arm32_memory` (fonts then a movie, a movie then fonts): before, 4 of 6 fonts, or 4 of 14 packets, came back damaged.
+- **Found on:** reading the code; no game is known to show it.
+
 ## Heap and application pool
 
 ### Provisional Unreal layout leaves no heap

@@ -26,7 +26,7 @@ Remaining validation: extended Story Mode / Mission Mode / Bingo Battle gameplay
   - `VDUP.32/16/8` swapped `B` (bit 22) and `Q` (bit 21) decoding fixed (corrupted `sdk` `__floatscanl`), and dead bogus `a64_bfm` removed from `VMRS Rt, FPSCR`.
   - Plain `LDREX`/`STREX` emitted as acquire/release `LDAXR`/`STLXR` so Apple Silicon's wider OOO load speculation cannot read stale critical-section state past `sead::mc::JobQueue` spinlock acquires that omit a trailing `DMB` (resolved a frame-42 `JobQueue::waitAll` deadlock).
 - **ARM32 host, audio, and movie support:**
-  - Expanded `ARM32_HEAP_SIZE` to `0xCE000000` (`dm/host/arm32.h`) and `ARM32_AUX_SIZE` to `0x05000000` (80 MiB, `0x0B000000..0x10000000`).
+  - Expanded `ARM32_HEAP_SIZE` to `0xCE000000` (`dm/host/arm32.h`) and `ARM32_AUX_SIZE` to `0x05000000` (80 MiB); since then 96 MiB, `0x0A000000..0x10000000`, shared with the system fonts ([why](../../../docs/reference/memory.md#system-fonts-and-movie-input-in-the-same-memory-of-a-32-bit-game)).
   - Added 32-bit `svc 0x34` (`WaitForAddress`), `svc 0x35` (`SignalToAddress`), `svc 0x45` (`CreateEvent`), `custom_nvnMemoryPoolMapVirtual` (32-bit `physicalPool` pointer inside 40-byte `NVNmappingRequest`), and re-entrant `arm32_call` / `arm32_call6` (`dm/host/hle_arm32.c`).
   - Auto-generated ARM32 bridges for empty `g_nops[]` NVN functions including `nvnCommandBufferSetShaderScratchMemory` (`dm/tools/gen_arm32_bridges.py`).
   - Added `audren:u` REV7 `MixInParameterDirtyOnlyUpdate` (`0x20`-byte `{0xcafebabe, dirty_count}` prefix + dirty mixes indexed by `mix_id`) in `dm/host/hle_audren_sv.c`.

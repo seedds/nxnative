@@ -96,6 +96,14 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 - **Check:** `t_sync_wait` closed-unstarted: 24 real `CreateThread` / `CloseHandle` pairs return the object count and `thr_limit_used` to where they were (under ASan and TSan); before, they stayed 24 higher.
 - **Found on:** a code audit, with host unit tests; no game failure is known.
 
+### A 32-bit game stops once it has started 4,096 threads
+
+- **Symptom:** a 32-bit game that starts a thread per job stops with `[dm] FATAL arm32: TLS pool exhausted`, however few threads are alive; or, after opening an audio renderer some 1,200 times, with `arm32: aux pool exhausted`.
+- **Cause:** a thread's ThreadLocalRegion page came from a 16 MiB pool through a counter that only grew, so the 4,097th thread ended the game. A host helper thread (`dm_guest_thread_spawn`) also kept its 64 KiB guest stack, its handle and its thread record for good.
+- **Fix:** general: a thread's page goes back to the pool in the destructor of a pthread key (`tls32_give`, `hle_arm32.c`), as `thread.c` frees a 64-bit thread's region. That runs after the thread's last guest code and last SVC, whether it leaves by ExitThread, a return or cancellation, and no other thread reads the page: a wait on the thread goes by its handle. `arm32_thread_init` clears a page before its next use. The stack of a helper that has ended goes to the next helper (`hle_guestthread.c`), and the helper closes its handle and exits as a thread of the game's does (`dm_thread_exit_host`). 4,096 threads alive at once still stop the game.
+- **Check:** `t_arm32_memory`: 5,000 guest threads through CreateThread, StartThread, WaitSynchronization, CloseHandle and ExitThread with 32 others alive, 5,000 that return, call `pthread_exit` or are cancelled, and 5,000 helpers. Before, the first two stopped at 4,096 threads in all and the helpers at 1,280.
+- **Found on:** reading the code; no game is known to reach it.
+
 ### Pausing threads and reading their context for garbage collectors
 
 - **Symptom:** in garbage-collected titles (Unity / IL2CPP), live objects freed, with their finalizers releasing native resources.

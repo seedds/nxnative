@@ -12,15 +12,32 @@ typedef struct { void (*fn)(void *); void *arg; int prio; } spawn_arg;
 typedef struct { _Alignas(16) uint8_t tt[0x200]; void *stack_alloc; pthread_t host_pt; int is_host_pt; } host_thread;
 void dm_thread_mark_host(void);
 void dm_thread_register_host(int prio);
+void dm_thread_exit_host(void);
 static void spawn_tramp(void *p) { spawn_arg a = *(spawn_arg *)p; free(p); dm_thread_mark_host(); a.fn(a.arg); }
+// 32-bit games: the helper is a host thread whose guest calls run on a 64 KiB stack in the 4 GiB window. The aux pool takes nothing back, so the stack of a helper that has ended goes to
+// the next one
+enum { STACK32 = 64 << 10 };
+static uint32_t g_stack32_free[ARM32_AUX_SIZE / STACK32], g_stack32_nfree;   // as many as the pool can hold
+static pthread_mutex_t g_stack32_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t stack32_take(void) {
+    pthread_mutex_lock(&g_stack32_mu);
+    uint32_t s = g_stack32_nfree ? g_stack32_free[--g_stack32_nfree] : 0;
+    pthread_mutex_unlock(&g_stack32_mu);
+    return s ? s : arm32_alloc_aux(STACK32, 16);
+}
+static void stack32_give(uint32_t s) {
+    pthread_mutex_lock(&g_stack32_mu);
+    g_stack32_free[g_stack32_nfree++] = s;
+    pthread_mutex_unlock(&g_stack32_mu);
+}
 static void *host_pt_tramp(void *p) {
     spawn_arg a = *(spawn_arg *)p; free(p);
-    if (g_is_arm32) {
-        dm_thread_register_host(a.prio);
-        uint32_t stk = arm32_alloc_aux(64 << 10, 16);
-        arm32_thread_init(stk + (64 << 10));
-    }
+    dm_thread_register_host(a.prio);
+    uint32_t stk = stack32_take();
+    arm32_thread_init(stk + STACK32);
     a.fn(a.arg);
+    stack32_give(stk);   // the thread runs no guest code from here on
+    dm_thread_exit_host();
     return NULL;
 }
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) {

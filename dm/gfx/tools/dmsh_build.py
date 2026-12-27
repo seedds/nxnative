@@ -920,13 +920,16 @@ def geometry_finish(key, w, j, c1):
         dmsh_geometry.flatten_sets(spv)
         r = dmsh_pch.spawn_run([SPIRV_CROSS, *XC, spv], capture_output=True, text=True)
         if r.returncode: return 'geometry MSL failed', r.stderr.strip()[:160], None
+        res = json.load(open(os.path.join(w, k + '.res.json')))
         try:
             selected = dmsh_rewrite.storage_subword_msl(dmsh_atomic.check_msl(r.stdout))
-            selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply(dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.const_subgroup_shuffle(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(selected))))))[0], 'gs')
+            selected = dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.const_subgroup_shuffle(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(selected)))))
+            if any(b['flags'] & 2 for b in res['sbufs']):
+                selected = dmsh_rewrite.sb_fits(selected)
+            selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply(selected)[0], 'gs')
         except ValueError as e: return 'geometry MSL failed', str(e)[:160], None
         plain = dmsh_geometry.topology_pointer(dmsh_reflect.pool_arrays(selected))
         src = dmsh_geometry.capture_input(plain)
-        res = json.load(open(os.path.join(w, k + '.res.json')))
         refl = {'key': key + '_bg' + str(t), 'route': 'B', 'chain': CHAIN, 'dm_ctl': key,
                 'source': f'{loc[key][0]}#{loc[key][1]}', 'pc_paired': pc_of[key], 'stage': 'gs',
                 'entry': 'main0', 'msl_entry_kind': 'kernel', 'threadgroup_size': [32, 1, 1],

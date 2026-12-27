@@ -252,6 +252,81 @@ int main(void) { @autoreleasepool {
         const uint32_t *o = out.contents; int zeros = 1; for (int i = 0; i < 64; i++) zeros &= o[i] == 0;
         CHECK("every word reads 0", zeros); }
 
+    // 4. shader_load_z must clear rf.sblen_fits when the compiled MTLFunction lacks DMSH_SB_FITS_FC (so encode_args never skips
+    //    sblen and binds zero_bank_gpu() against unconditional length-table checks, #4533), and keep it when DMSH_SB_FITS_FC is present.
+    {   char tmpl[] = "/tmp/t_storage_bounds.XXXXXX";
+        char *td = mkdtemp(tmpl);
+        CHECK("mkdtemp for shader_load_z sblen_fits check", td != NULL);
+        if (td) {
+            NSString *dir = @(td);
+            NSString *src = [NSString stringWithFormat:
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                "constant uint dm_sb_fits [[function_constant(%u)]];\n"
+                "constant uint dm_sb_fits_mask = is_function_constant_defined(dm_sb_fits) ? dm_sb_fits : 0u;\n"
+                "struct _dm_sblen { uint4 _m0[1]; };\n"
+                "struct spvDescriptorSetBuffer0 { device uint* s0 [[id(0)]]; constant _dm_sblen* c27 [[id(1)]]; };\n"
+                "kernel void main_nofc(constant spvDescriptorSetBuffer0& a [[buffer(0)]]) {\n"
+                "    if ((uint(0) + (*a.c27)._m0[0].x) < (*a.c27)._m0[0].y)\n"
+                "        atomic_fetch_add_explicit((device atomic_uint*)a.s0, 1u, memory_order_relaxed);\n"
+                "}\n"
+                "kernel void main_withfc(constant spvDescriptorSetBuffer0& a [[buffer(0)]]) {\n"
+                "    if ((((dm_sb_fits_mask & 1u) != 0u) || (uint(0) + (*a.c27)._m0[0].x) < (*a.c27)._m0[0].y))\n"
+                "        atomic_fetch_add_explicit((device atomic_uint*)a.s0, 1u, memory_order_relaxed);\n"
+                "}\n", (unsigned)DMSH_SB_FITS_FC];
+            NSString *metal_path = [dir stringByAppendingPathComponent:@"sb.metal"];
+            NSString *nofc_lib = [dir stringByAppendingPathComponent:@"sb_nofc.metallib"];
+            NSString *withfc_lib = [dir stringByAppendingPathComponent:@"sb_withfc.metallib"];
+            [src writeToFile:metal_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            NSTask *cc = [NSTask new];
+            cc.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"];
+            cc.arguments = @[@"-sdk", @"macosx", @"metal", metal_path, @"-o", nofc_lib];
+            NSError *ce = nil; int ok_cc = [cc launchAndReturnError:&ce];
+            if (ok_cc) [cc waitUntilExit];
+            CHECK("compile sblen_fits fixture metallib", ok_cc && cc.terminationStatus == 0);
+            if (ok_cc && cc.terminationStatus == 0) {
+                [NSFileManager.defaultManager copyItemAtPath:nofc_lib toPath:withfc_lib error:nil];
+                NSArray *binds = @[
+                    @{@"kind": @DMSH_KIND_SBUF, @"reg": @0, @"arg_id": @0, @"rw": @YES, @"sbx": @0, @"msl_name": @"s0"},
+                    @{@"kind": @DMSH_KIND_SBLEN, @"arg_id": @1, @"msl_name": @"c27"},
+                ];
+                for (NSArray *pair in @[@[@"sb_nofc", @"main_nofc"], @[@"sb_withfc", @"main_withfc"]]) {
+                    NSDictionary *meta = @{@"chain": @(DMSH_CHAIN), @"route": @"B", @"entry": pair[1], @"bindings": binds, @"vertex_inputs": @[]};
+                    NSData *jd = [NSJSONSerialization dataWithJSONObject:meta options:0 error:nil];
+                    [jd writeToFile:[dir stringByAppendingPathComponent:[pair[0] stringByAppendingString:@".json"]] atomically:YES];
+                }
+                NSString *saved_dir = g_msl_dir;
+                g_msl_dir = dir;
+                NvShader *sh_no = shader_load_z(@"sb_nofc", 2, 0, 0, 0);
+                NvShader *sh_yes = shader_load_z(@"sb_withfc", 2, 0, 0, 0);
+                g_msl_dir = saved_dir;
+                CHECK("shader without dm_sb_fits clears rf.sblen_fits while keeping rf.sblen", sh_no && sh_no->rf.sblen == 1 && sh_no->rf.sblen_fits == 0);
+                CHECK("shader with dm_sb_fits keeps rf.sblen_fits == 1", sh_yes && sh_yes->rf.sblen == 1 && sh_yes->rf.sblen_fits == 1);
+                if (sh_no && sh_yes) {
+                    uint32_t *pm; if (posix_memalign((void **)&pm, (size_t)getpagesize(), POOL)) abort();
+                    memset(pm, 0, POOL); mtl_pool_add(pm, POOL);
+                    uint32_t *c_no = pm + 16, *c_yes = pm + 32;
+                    mtl_sub_begin();
+                    id<MTL4ComputeCommandEncoder> enc = enc_c_begin();
+                    S.ssbo[2][0] = (p_bind_buf){.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)c_no, .size = 64};
+                    args_dirty_all(); encode_args((id)enc, sh_no, 2, 0);
+                    id<MTLComputePipelineState> p_no = geo_pso_for(sh_no, "t_storage_bounds nofc", 1, 0);
+                    CHECK("nofc shader populates sblen instead of skipping", p_no && sh_no->ab_sblen_skipped == 0);
+                    if (p_no) { enc_c_pso(enc, p_no); enc_c_dispatch(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); }
+                    S.ssbo[2][0] = (p_bind_buf){.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)c_yes, .size = 64};
+                    args_dirty_all(); encode_args((id)enc, sh_yes, 2, 0);
+                    id<MTLComputePipelineState> p_yes = geo_pso_for(sh_yes, "t_storage_bounds withfc", 1, 0);
+                    CHECK("withfc shader skips sblen and specializes dm_sb_fits", p_yes && sh_yes->ab_sblen_skipped == 1);
+                    if (p_yes) { enc_c_pso(enc, p_yes); enc_c_dispatch(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); }
+                    enc_c_end(enc); mtl_sub_commit(); mtl_finish();
+                    CHECK("nofc shader bounded atomic writes with populated sblen", *c_no == 1u);
+                    CHECK("withfc shader bounded atomic writes with dm_sb_fits=0xFFFFFFFFu", *c_yes == 1u);
+                    mtl_pool_del(pm); free(pm);
+                }
+            }
+            [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        }
+    }
+
     printf("t_storage_bounds: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }}

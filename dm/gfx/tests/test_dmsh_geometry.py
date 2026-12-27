@@ -522,6 +522,35 @@ class MeshPassthrough(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'conflicting function_constant'):
             dmsh_mesh.compose(vs_fc, bad_gs, reads)
 
+    def test_sb_fits_before_lean_and_compose(self):
+        # geometry_finish runs dmsh_rewrite.sb_fits on the full geometry kernel before dmsh_geometry.lean and dmsh_mesh.compose;
+        # verify the wrapped length-table check and dm_sb_fits survive both transforms and compile cleanly.
+        import dmsh_abi, dmsh_rewrite
+        b = dmsh_abi.SBLEN_BANK
+        full_gs = (MESH_HEAD + 'struct _dm_sblen { uint4 _m0[1]; };\n' + LEAN_KERNEL
+                   .replace('device uint* gp_s0 [[id(4)]];',
+                            f'device uint* gp_s0 [[id(4)]];\n    constant _dm_sblen* gp_c{b} [[id(5)]];', 1)
+                   .replace('uint _28 = atomic_fetch_add_explicit((device atomic_uint*)spvDescriptorSet0.gp_s0, 1u, memory_order_relaxed);',
+                            f'if ((uint(0) + (*spvDescriptorSet0.gp_c{b})._m0[0].x) < (*spvDescriptorSet0.gp_c{b})._m0[0].y)\n'
+                            '        atomic_fetch_add_explicit((device atomic_uint*)spvDescriptorSet0.gp_s0, 1u, memory_order_relaxed);', 1))
+        wrapped = dmsh_rewrite.sb_fits(full_gs)
+        self.assertIn(f'[[function_constant({dmsh_abi.SB_FITS_FC})]]', wrapped)
+        self.assertIn('(((dm_sb_fits_mask & 0x1u) != 0u) ||', wrapped)
+        lean, reads = dmsh_geometry.lean(wrapped, 134)
+        self.assertIn(f'[[function_constant({dmsh_abi.SB_FITS_FC})]]', lean)
+        self.assertIn('(((dm_sb_fits_mask & 0x1u) != 0u) ||', lean)
+        composed = dmsh_mesh.compose(MESH_VS, lean, reads)
+        tag = f'[[function_constant({dmsh_abi.SB_FITS_FC})]]'
+        self.assertEqual(composed.count(tag), 1)
+        self.assertLess(composed.index(tag), composed.index('namespace dm_v {'))
+        self.assertIn('(((dm_sb_fits_mask & 0x1u) != 0u) ||', composed)
+        if shutil.which('xcrun') and sys.platform == 'darwin':
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, 'm.metal').write_text(composed)
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-fmodules-cache-path=' + d + '/modules',
+                                    str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+
     def test_large_vertices_take_fewer_triangles(self):
         # Donkey Kong Bananza's vertex output: 24 float4 and the point size, 388 bytes; 32 triangles (37,248 bytes) exceed Metal's 32 KB
         self.assertEqual(dmsh_mesh.out_bytes('struct main0_out\n{\n' + ''.join(f'    float4 m_{i} [[user(locn{i})]];\n' for i in range(23)) +

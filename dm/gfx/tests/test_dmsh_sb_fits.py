@@ -143,6 +143,16 @@ class SbFits(unittest.TestCase):
         with self.assertRaises(ValueError):
             dmsh_rewrite.sb_fits(bad)
 
+    def test_geometry_finish_runs_sb_fits(self):
+        # geometry_finish returns early before finish()'s sb_fits pass, so it must run dmsh_rewrite.sb_fits itself
+        # before lean/capture/compose (otherwise nvn_refl sets sblen_fits on geometry kernels lacking dm_sb_fits).
+        build = (TOOLS / 'dmsh_build.py').read_text()
+        gf_start = build.index('def geometry_finish(')
+        gf_end = build.index('\ndef cross_msl(', gf_start)
+        gf = build[gf_start:gf_end]
+        self.assertIn('dmsh_rewrite.sb_fits(', gf)
+        self.assertLess(gf.index('dmsh_rewrite.sb_fits('), gf.index('dmsh_geometry.lean('))
+
 
 if __name__ == '__main__':
     unittest.main()

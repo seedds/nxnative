@@ -14945,14 +14945,15 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) { return fn_off_sb(f, off,
 // f's Metal 4 descriptor, specialized per host function-constant spec (FN_OFF_* / FN_SPEC_* + per-binding dm_sb_fits mask)
 static MTL4FunctionDescriptor *fn4_of_b_sb(id<MTLFunction> f, uint64_t off, uint32_t sb_mask) { FnOff *o = fn_off_sb(f, off, sb_mask); return o ? o->d4 : fn4_of(f); }
 static MTL4FunctionDescriptor *fn4_of_b(id<MTLFunction> f, uint64_t off) { FnOff *o = fn_off(f, off); return o ? o->d4 : fn4_of(f); }
-static int fn_has_pool_mark(id<MTLFunction> f) {
+static uint32_t fn_host_mask(id<MTLFunction> f) {
     MTL4FunctionDescriptor *fd = fn4_of(f);
     if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) fd = ((MTL4SpecializedFunctionDescriptor *)fd).functionDescriptor;
     if (![fd isKindOfClass:MTL4LibraryFunctionDescriptor.class]) return 0;
     MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)fd;
     // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): fn4_note refuses a nil name
-    return (fc_host_mask([ld.library newFunctionWithName:ld.name].functionConstantsDictionary) & FC_HOST_POOL_MARK) != 0;
+    return fc_host_mask([ld.library newFunctionWithName:ld.name].functionConstantsDictionary);
 }
+static int fn_has_pool_mark(id<MTLFunction> f) { return (fn_host_mask(f) & FC_HOST_POOL_MARK) != 0; }
 // The function an MTLDevice pipeline is built from (fn_dev), specialized per host spec through its library, once. A failed specialization keeps the defaults
 static id<MTLFunction> fn_dev_b_sb(id<MTLFunction> f, uint64_t off, uint32_t sb_mask) {
     FnOff *o = fn_off_sb(f, off, sb_mask);
@@ -15038,6 +15039,8 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     NSError *fe = nil;
     o->fn = fn_load(lib, entry, &fe);
     if (!o->fn && fe) { MLOG("[RED] shader %s: specializing its function constants failed: %s", pc.UTF8String, fe.localizedDescription.UTF8String); o->fn = [lib newFunctionWithName:entry]; }
+    // Never let encode_args's sblen_skip bind zero_bank_gpu() unless the compiled Metal function actually declares DMSH_SB_FITS_FC.
+    if (o->rf.sblen_fits && !(fn_host_mask(o->fn) & FC_HOST_SB_FITS)) o->rf.sblen_fits = 0;
     o->stage = stage; strlcpy(o->key, pc.UTF8String, sizeof o->key); o->ventry = entry;
     if (stage == 0 && !layer) {   // the same entry point in the side libraries <key>_bp, <key>_bv and <key>_bd (pull_load, vin_fn, bc_vs_fn), by the names the reflection gives them
         o->pentry = side_entry(j[@"pull"], ez ? @"entry_z" : @"entry", entry);

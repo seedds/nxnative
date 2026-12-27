@@ -10,8 +10,10 @@ using namespace metal;
 struct V { float4 p [[position]]; float2 uv; };
 vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
 // 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); x: the paper white W in nits, which both HDR routes divide by, then spare
+// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, which both HDR routes divide by; pq.y: screen filter mode
+// (0 off, 1 sharp, 2 cas, 3 crt, 4 crt_flat, 5 lcd, 6 dmg, 7 gba, 8 vhs, 9 vibrance, 10 warm, 11 mono); pq.zw: logical cropped source size before any MetalFX upscale
 struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
+static int present_filter_mode(constant Crop& c) { return int(round(c.pq.y)); }
 // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
 // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
 constant float MINIFY_SCALE_MAX = 3;
@@ -48,29 +50,234 @@ static float4 sample_row(texture2d<float> t, sampler s, float3 px, float3 wx, fl
     if (wx.z > 0.0) r += wx.z * t.sample(s, float2(px.z, py));
     return r;
 }
-// A picture shown at its size or larger takes one bilinear tap. One shown smaller (e.g. a 2560x1440 frame in a 1920x1080
-// rectangle or a 1280x720 window) is filtered over each pixel's footprint with a separable tent kernel stretched by the
-// scale, two texels an axis per bilinear fetch: one bilinear tap weighs texels unevenly by pixel-centre phase, so edges
-// stair-step and crawl as they move (minification aliasing), and past 2:1 texels are skipped entirely. Fetches stay within
-// the crop (edge: its first and last texel centres in uv). Output alpha is forced to 1.0: Switch scan-out ignores swapchain
-// alpha, and a non-opaque CAMetalLayer (DM_MAC_COMPOSITED / mirrored fullscreen) composites against the window backing.
-// Every route samples through it, so the HDR routes filter the window's stored values (sRGB or PQ codes) as fs does
-static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) {
-    float2 uv = in.uv * c.rect.zw + c.rect.xy;
-    float2 size = float2(t.get_width(), t.get_height());
-    float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;   // texels per pixel: uv is linear over the triangle, so the derivatives are exact
-    if (step.x < 1.001 && step.y < 1.001) return float4(t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)).rgb, 1.0);
-    float2 inv_size = 1.0 / size, p = uv * size;
+// Core sample (bilinear when magnified, exact separable tent when minified), staying within the crop edges.
+static float3 src_sample_raw(float2 uv, float2 size, float2 step, texture2d<float> t, sampler s, constant Crop& c) {
+    if (step.x < 1.001f && step.y < 1.001f) return t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)).rgb;
+    float2 inv_size = 1.0f / size, p = uv * size;
     float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;   // first and last texel centres of the crop, texel units
     float3 px, wx, py, wy;
     minify_axis(step.x, p.x, lo.x, hi.x, inv_size.x, px, wx);
     minify_axis(step.y, p.y, lo.y, hi.y, inv_size.y, py, wy);
     float4 sum = wy.x * sample_row(t, s, px, wx, py.x);
-    if (wy.y > 0.0) sum += wy.y * sample_row(t, s, px, wx, py.y);
-    if (wy.z > 0.0) sum += wy.z * sample_row(t, s, px, wx, py.z);
-    return float4(sum.rgb, 1.0);
+    if (wy.y > 0.0f) sum += wy.y * sample_row(t, s, px, wx, py.y);
+    if (wy.z > 0.0f) sum += wy.z * sample_row(t, s, px, wx, py.z);
+    return sum.rgb;
 }
-fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) { return src_sample(in, t, s, c); }
+// CRT barrel distortion (curved glass tube) and smooth rounded corner bezel mask.
+static float2 crt_warp(float2 uv) {
+    float2 c = uv * 2.0f - 1.0f;
+    float2 o = c.yx / float2(5.2f, 4.2f);
+    c = c + c * o * o;
+    return c * 0.5f + 0.5f;
+}
+static float crt_bezel(float2 cuv) {
+    float2 q = abs(cuv * 2.0f - 1.0f) - float2(0.955f, 0.945f);
+    float d = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - 0.045f;
+    return 1.0f - smoothstep(-0.008f, 0.004f, d);
+}
+// RGB <-> YIQ conversion for analog VHS chroma bandwidth limiting and horizontal Y/C shift.
+static float3 rgb_to_yiq(float3 c) {
+    return float3(dot(c, float3(0.299f, 0.587f, 0.114f)),
+                  dot(c, float3(0.596f, -0.274f, -0.322f)),
+                  dot(c, float3(0.211f, -0.523f, 0.312f)));
+}
+static float3 yiq_to_rgb(float3 yiq) {
+    return float3(yiq.x + 0.956f * yiq.y + 0.621f * yiq.z,
+                  yiq.x - 0.272f * yiq.y - 0.647f * yiq.z,
+                  yiq.x - 1.106f * yiq.y + 1.703f * yiq.z);
+}
+// Sampling filters (1=sharp, 2=cas, 3=crt, 4=crt_flat, 8=vhs) run here; flt == 0 is the exact original path.
+static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) {
+    int flt = present_filter_mode(c);
+    float2 base_uv = flt == 3 ? crt_warp(in.uv) : in.uv;
+    if (flt == 8) base_uv.x += sin(in.uv.y * 42.0f) * 0.0007f;   // subtle analog VHS horizontal tape wobble
+    float2 uv = base_uv * c.rect.zw + c.rect.xy;
+    float2 size = float2(t.get_width(), t.get_height());
+    float2 duv = abs(float2(dfdx(uv.x), dfdy(uv.y)));
+    float2 step = duv * size;   // texels per pixel: uv is linear over the triangle (except CRT/VHS warp), so the derivatives are exact
+    if (flt == 1) {   // Sharp Pixel: anti-aliased 1-output-pixel transition between texels (bit-exact nearest at integer scales, shimmer-free at fractional scales)
+        float2 q = uv * size - 0.5f, qi = floor(q), qf = q - qi;
+        float2 sharp_qf = clamp((qf - 0.5f) / max(step, float2(1e-4f)) + 0.5f, 0.0f, 1.0f);
+        float2 sharp_uv = (qi + sharp_qf + 0.5f) / size;
+        uv = select(uv, sharp_uv, step < float2(1.001f));
+        return float4(src_sample_raw(uv, size, step, t, s, c), 1.0f);
+    }
+    if (flt == 3) {   // CRT Scanlines (curved): barrel-warped coordinates + edge RGB phosphor convergence + warm halation glow
+        float2 radial = (base_uv - 0.5f) * 0.0032f * abs(c.rect.zw);
+        float r_ch = t.sample(s, clamp(uv + radial, c.edge.xy, c.edge.zw)).r;
+        float g_ch = src_sample_raw(uv, size, step, t, s, c).g;
+        float b_ch = t.sample(s, clamp(uv - radial, c.edge.xy, c.edge.zw)).b;
+        float3 col = float3(r_ch, g_ch, b_ch);
+        float2 gd = max(1.5f / size, duv * 1.5f);
+        float3 glow = 0.25f * (
+            t.sample(s, clamp(uv + float2(-gd.x, -gd.y), c.edge.xy, c.edge.zw)).rgb +
+            t.sample(s, clamp(uv + float2( gd.x, -gd.y), c.edge.xy, c.edge.zw)).rgb +
+            t.sample(s, clamp(uv + float2(-gd.x,  gd.y), c.edge.xy, c.edge.zw)).rgb +
+            t.sample(s, clamp(uv + float2( gd.x,  gd.y), c.edge.xy, c.edge.zw)).rgb);
+        return float4(saturate(col + glow * glow * 0.22f), 1.0f);
+    }
+    if (flt == 4) {   // CRT Flat (PVM): razor-sharp unwarped sampling + clean studio phosphor halation
+        float3 col = src_sample_raw(uv, size, step, t, s, c);
+        float2 gd = max(1.25f / size, duv * 1.25f);
+        float3 glow = 0.25f * (
+            t.sample(s, clamp(uv + float2(-gd.x, -gd.y), c.edge.xy, c.edge.zw)).rgb +
+            t.sample(s, clamp(uv + float2( gd.x, -gd.y), c.edge.xy, c.edge.zw)).rgb +
+            t.sample(s, clamp(uv + float2(-gd.x,  gd.y), c.edge.xy, c.edge.zw)).rgb +
+            t.sample(s, clamp(uv + float2( gd.x,  gd.y), c.edge.xy, c.edge.zw)).rgb);
+        return float4(saturate(col + glow * glow * 0.14f), 1.0f);
+    }
+    if (flt == 8) {   // VHS Retro: sharp luma Y + horizontally smeared & shifted analog Y/C chroma bleed
+        float3 sharp = src_sample_raw(uv, size, step, t, s, c);
+        float dx = max(2.2f / size.x, duv.x * 2.2f);
+        float3 c1 = t.sample(s, clamp(uv + float2( dx * 1.4f, 0.0f), c.edge.xy, c.edge.zw)).rgb;
+        float3 c2 = t.sample(s, clamp(uv + float2( dx * 3.0f, 0.0f), c.edge.xy, c.edge.zw)).rgb;
+        float3 c3 = t.sample(s, clamp(uv - float2( dx * 1.0f, 0.0f), c.edge.xy, c.edge.zw)).rgb;
+        float3 yiq_s = rgb_to_yiq(sharp);
+        float3 yiq_c = rgb_to_yiq(0.25f * sharp + 0.35f * c1 + 0.25f * c2 + 0.15f * c3);
+        return float4(saturate(yiq_to_rgb(float3(yiq_s.x, yiq_c.yz * 1.15f))), 1.0f);
+    }
+    float3 e = src_sample_raw(uv, size, step, t, s, c);
+    if (flt == 2) {   // CAS Sharpen: 5-tap Contrast Adaptive Sharpening, identity on flat regions and halo-free on edges
+        float2 d = max(1.0f / size, duv);
+        float3 b = t.sample(s, clamp(uv + float2(0.0f, -d.y), c.edge.xy, c.edge.zw)).rgb;
+        float3 l = t.sample(s, clamp(uv + float2(-d.x, 0.0f), c.edge.xy, c.edge.zw)).rgb;
+        float3 r = t.sample(s, clamp(uv + float2( d.x, 0.0f), c.edge.xy, c.edge.zw)).rgb;
+        float3 h = t.sample(s, clamp(uv + float2(0.0f,  d.y), c.edge.xy, c.edge.zw)).rgb;
+        float3 mn = min(min(min(b, l), min(r, h)), e);
+        float3 mx = max(max(max(b, l), max(r, h)), e);
+        float3 amp = sqrt(saturate(min(mn, 1.0f - mx) / max(mx, float3(1e-5f))));
+        float3 w = amp * -0.195f;
+        e = saturate(((b + l + r + h) * w + e) / (1.0f + 4.0f * w));
+    }
+    return float4(e, 1.0f);
+}
+// Halve logical game lines until at least min_px output pixels cover each line (and at most max_lines for classic retro pitch, zero moire).
+static float moire_free_lines(float src_n, float vp_n, float min_px, float max_lines) {
+    float n = max(src_n, 1.0f), cap = min(max(vp_n / min_px, 1.0f), max_lines);
+    for (int i = 0; i < 6 && n > cap; i++) n *= 0.5f;
+    return max(n, 1.0f);
+}
+static float2 square_grid_n(float2 src_sz, float2 vp_size, float min_px, float2 max_cells) {
+    float2 n = max(src_sz, float2(1.0f)), cap = min(max(vp_size / min_px, float2(1.0f)), max_cells);
+    for (int i = 0; i < 6 && (n.x > cap.x || n.y > cap.y); i++) n *= 0.5f;
+    return max(n, float2(1.0f));
+}
+// Spatial modulation factor for CRT curved (3), CRT flat PVM (4), and LCD subpixel grid (5), in perceptual units.
+static float3 post_spatial_mod(int flt, V in, constant Crop& c, float2 vp_size, float luma) {
+    float2 src_sz = float2(c.pq.z > 0.5f ? c.pq.z : vp_size.x, c.pq.w > 0.5f ? c.pq.w : vp_size.y);
+    if (flt == 3) {   // CRT Scanlines: curved PVM scanlines with beam bloom + Trinitron RGB aperture grille + tube vignette + rounded bezel
+        float2 cuv = crt_warp(in.uv);
+        float lines = moire_free_lines(src_sz.y, vp_size.y, 3.5f, 360.0f);
+        float wave = 0.5f - 0.5f * cos(6.2831853f * fract(cuv.y * lines));
+        float scan = mix(mix(0.26f, 0.52f, saturate(luma)), 1.24f, wave);
+        int mx = int(floor(in.p.x)) % 3;
+        float3 mask = mx == 0 ? float3(1.16f, 0.88f, 0.88f) : mx == 1 ? float3(0.88f, 1.16f, 0.88f) : float3(0.88f, 0.88f, 1.16f);
+        float2 vc = cuv * 2.0f - 1.0f;
+        float vig = clamp(1.0f - 0.22f * dot(vc, vc), 0.55f, 1.0f);
+        return mask * (scan * vig * 1.18f * crt_bezel(cuv));
+    }
+    if (flt == 4) {   // CRT Flat (PVM): flat broadcast monitor scanlines + crisp aperture grille, no curvature or bezel
+        float lines = moire_free_lines(src_sz.y, vp_size.y, 3.5f, 360.0f);
+        float wave = 0.5f - 0.5f * cos(6.2831853f * fract(in.uv.y * lines));
+        float scan = mix(mix(0.32f, 0.60f, saturate(luma)), 1.20f, wave);
+        int mx = int(floor(in.p.x)) % 3;
+        float3 mask = mx == 0 ? float3(1.12f, 0.90f, 0.90f) : mx == 1 ? float3(0.90f, 1.12f, 0.90f) : float3(0.90f, 0.90f, 1.12f);
+        float2 vc = in.uv * 2.0f - 1.0f;
+        float vig = clamp(1.0f - 0.06f * dot(vc, vc), 0.88f, 1.0f);
+        return mask * (scan * vig * 1.12f);
+    }
+    // LCD Grid (flt == 5): square handheld dot-matrix pixel grid with visible R/G/B subpixel columns
+    float2 grid_n = square_grid_n(src_sz, vp_size, 4.0f, float2(640.0f, 360.0f));
+    float2 gf = fract(in.uv * grid_n);
+    float2 cell = sin(3.14159265f * gf);
+    float gap = mix(0.38f, 1.16f, smoothstep(0.14f, 0.62f, cell.x * cell.y));
+    float sub_r = smoothstep(0.0f, 0.12f, gf.x) * (1.0f - smoothstep(0.28f, 0.42f, gf.x));
+    float sub_g = smoothstep(0.26f, 0.38f, gf.x) * (1.0f - smoothstep(0.62f, 0.74f, gf.x));
+    float sub_b = smoothstep(0.58f, 0.72f, gf.x) * (1.0f - smoothstep(0.88f, 1.0f, gf.x));
+    float3 sub = mix(float3(0.82f), float3(1.28f), float3(sub_r, sub_g, sub_b));
+    float2 vc = in.uv * 2.0f - 1.0f;
+    float vig = clamp(1.0f - 0.08f * dot(vc, vc), 0.86f, 1.0f);
+    return sub * (gap * vig);
+}
+// Classic 4-shade olive-green Game Boy DMG dot-matrix palette with 2x2 Bayer dithering.
+static float3 dmg_filter(float y, V in, constant Crop& c, float2 vp_size) {
+    float2 src_sz = float2(c.pq.z > 0.5f ? c.pq.z : vp_size.x, c.pq.w > 0.5f ? c.pq.w : vp_size.y);
+    float2 grid_n = square_grid_n(src_sz, vp_size, 4.0f, float2(480.0f, 270.0f));
+    float2 gp = in.uv * grid_n;
+    int2 ci = int2(floor(gp));
+    float bayer = float(((ci.x & 1) * 2 + (ci.y & 1) * 3) & 3) * 0.25f - 0.375f;
+    float q = clamp(floor(saturate(y) * 3.0f + 0.5f + bayer * 0.45f), 0.0f, 3.0f);
+    float3 pal = q < 0.5f ? float3(0.059f, 0.220f, 0.059f)
+               : q < 1.5f ? float3(0.188f, 0.384f, 0.188f)
+               : q < 2.5f ? float3(0.545f, 0.675f, 0.059f)
+                          : float3(0.608f, 0.737f, 0.059f);
+    float2 cell = sin(3.14159265f * fract(gp));
+    float dot_mask = smoothstep(0.10f, 0.55f, cell.x * cell.y);
+    float3 bg = float3(0.576f, 0.706f, 0.059f);   // reflective olive DMG glass between LCD dots
+    float2 vc = in.uv * 2.0f - 1.0f;
+    float vig = clamp(1.0f - 0.10f * dot(vc, vc), 0.85f, 1.0f);
+    return mix(bg, pal, mix(0.28f, 1.0f, dot_mask)) * vig;
+}
+// Post-sampling filters (3..11) in perceptual [0, 1] SDR space.
+static float3 apply_post_filter(float3 rgb, V in, constant Crop& c) {
+    int flt = present_filter_mode(c);
+    if (flt < 3) return rgb;
+    float2 vp_size = 1.0f / max(abs(float2(dfdx(in.uv.x), dfdy(in.uv.y))), float2(1e-6f));
+    float y = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    if (flt == 3 || flt == 4 || flt == 5) return saturate(rgb * post_spatial_mod(flt, in, c, vp_size, y));
+    if (flt == 6) return dmg_filter(y, in, c, vp_size);
+    if (flt == 7) {   // GBA SP: authentic warm handheld color matrix + raised matte LCD floor + crisp fine pixel grid
+        float3 g = pow(saturate(rgb), float3(1.08f));
+        float3 col = float3(0.84f * g.r + 0.14f * g.g + 0.02f * g.b,
+                            0.08f * g.r + 0.80f * g.g + 0.14f * g.b,
+                            0.04f * g.r + 0.16f * g.g + 0.82f * g.b);
+        col = pow(saturate(col), float3(0.92f)) * 0.95f + float3(0.028f, 0.032f, 0.022f);
+        float2 src_sz = float2(c.pq.z > 0.5f ? c.pq.z : vp_size.x, c.pq.w > 0.5f ? c.pq.w : vp_size.y);
+        float2 grid_n = square_grid_n(src_sz, vp_size, 3.0f, float2(640.0f, 360.0f));
+        float2 cell = sin(3.14159265f * fract(in.uv * grid_n));
+        float grid = mix(0.76f, 1.06f, smoothstep(0.12f, 0.55f, cell.x * cell.y));
+        return saturate(col * grid);
+    }
+    if (flt == 8) {   // VHS Retro: warm analog shadow floor, NTSC tape scanlines, subtle static tape grain & soft vignette
+        float2 src_sz = float2(c.pq.z > 0.5f ? c.pq.z : vp_size.x, c.pq.w > 0.5f ? c.pq.w : vp_size.y);
+        float lines = moire_free_lines(src_sz.y, vp_size.y, 3.5f, 240.0f);
+        float scan = mix(0.80f, 1.06f, 0.5f - 0.5f * cos(6.2831853f * fract(in.uv.y * lines)));
+        float3 v = saturate(rgb) * 0.91f + float3(0.048f, 0.032f, 0.056f);
+        v = mix(v, float3(dot(v, float3(0.2126f, 0.7152f, 0.0722f))), 0.08f);
+        float noise = fract(sin(dot(floor(in.p.xy), float2(12.9898f, 78.233f))) * 43758.5453f) - 0.5f;
+        float2 vc = in.uv * 2.0f - 1.0f;
+        float vig = clamp(1.0f - 0.24f * dot(vc, vc), 0.58f, 1.0f);
+        return saturate((v * scan + noise * 0.055f) * vig);
+    }
+    if (flt == 9) {   // Vibrance: vivid OLED-style selective saturation + subtle S-curve contrast, keeping neutral greys neutral
+        float sat = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
+        float3 v = saturate(mix(float3(y), rgb, 1.0f + 0.80f * (1.0f - sat)));
+        return saturate(mix(v, v * v * (3.0f - 2.0f * v), 0.18f));
+    }
+    if (flt == 10) {   // Warm Cinema: 35mm golden highlights + cool teal shadows split-toning + filmic contrast & vignette
+        float3 s = saturate(rgb);
+        s = mix(s, s * s * (3.0f - 2.0f * s), 0.26f);
+        float sy = dot(s, float3(0.2126f, 0.7152f, 0.0722f));
+        float hi = smoothstep(0.35f, 0.95f, sy);
+        float lo = 1.0f - smoothstep(0.05f, 0.55f, sy);
+        s += hi * float3(0.075f, 0.032f, -0.055f) + lo * float3(-0.035f, 0.012f, 0.055f);
+        s = mix(float3(sy), s, 1.15f);
+        float2 vc = in.uv * 2.0f - 1.0f;
+        float vig = clamp(1.0f - 0.16f * dot(vc, vc), 0.70f, 1.0f);
+        return saturate(s * vig);
+    }
+    if (flt == 11) {   // Noir (B&W): dramatic high-contrast cinema monochrome + vignette
+        float sy = saturate(y);
+        float c_y = mix(sy, sy * sy * (3.0f - 2.0f * sy), 0.55f);
+        float2 vc = in.uv * 2.0f - 1.0f;
+        float vig = clamp(1.0f - 0.28f * dot(vc, vc), 0.48f, 1.0f);
+        return float3(saturate(c_y * vig));
+    }
+    return rgb;
+}
+fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+    return float4(apply_post_filter(src_sample(in, t, s, c).rgb, in, c), 1.0f);
+}
 
 // BT.2446-A's SDR white is L_SDR = 100 nits (input 1.0)
 constant float P_SDR = 5.6969577f;   // 1 + 32 * (L_SDR / 10000)^(1/2.4)
@@ -111,7 +318,7 @@ static float bt2446_a(float y_sdr, float4 u) {
 // the Switch's scan-out ignores the window's alpha. The numbers behind ITM_SMOOTH and the ranges: docs/reference/rendering.md, HDR output
 constant float ITM_SMOOTH = 0.12f;   // ln luminance: under the smallest gap of Method A over SDR at L_HDR 1000 for an 8-bit grey code (0.134 at code 1; wider above 1000)
 fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
-    float3 lin = srgb_eotf(saturate(src_sample(in, t, s, c).rgb));
+    float3 lin = srgb_eotf(apply_post_filter(saturate(src_sample(in, t, s, c).rgb), in, c));
     float w = c.pq.x, y = max(dot(lin, float3(0.2126f, 0.7152f, 0.0722f)), 1e-20f), ys = y * w, ya = max(bt2446_a(y, c.itm), 1e-30f);
     float k = clamp(c.itm.x / w - 1.0f, 0.0f, ITM_SMOOTH), a = log(ys), b = log(ya);
     if (b <= a - k) return float4(lin, 1);
@@ -120,11 +327,41 @@ fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]],
     float3 ictcp = M_LMS_PQ_TO_ICTCP * pq_oetf(M_BT709_TO_LMS * (lin * w));
     return float4(max(M_LMS_TO_BT709 * pq_eotf(M_ICTCP_TO_LMS_PQ * (ictcp * r)), 0.0f) / w, 1);
 }
+// Post-sampling filters in extended linear BT.709 space (fs_pq_linear), preserving EDR highlights above 1.0.
+static float3 apply_post_filter_linear(float3 lin, V in, constant Crop& c) {
+    int flt = present_filter_mode(c);
+    if (flt < 3) return lin;
+    float2 vp_size = 1.0f / max(abs(float2(dfdx(in.uv.x), dfdy(in.uv.y))), float2(1e-6f));
+    float y = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+    if (flt == 3 || flt == 4 || flt == 5) {
+        float3 m = post_spatial_mod(flt, in, c, vp_size, saturate(y));
+        return lin * (m * m);
+    }
+    if (flt == 6) return srgb_eotf(dmg_filter(srgb_oetf(float3(saturate(y))).x, in, c, vp_size)) * max(1.0f, y);
+    if (flt == 7 || flt == 8 || flt == 10) {   // apply perceptual grade in SDR range while scaling EDR highlights smoothly
+        float peak = max(max(lin.r, max(lin.g, lin.b)), 1.0f);
+        float3 graded = srgb_eotf(apply_post_filter(srgb_oetf(saturate(lin / peak)), in, c));
+        return graded * peak;
+    }
+    if (flt == 9) {
+        float peak = max(max(lin.r, max(lin.g, lin.b)), 1e-5f);
+        float sat = saturate((peak - min(lin.r, min(lin.g, lin.b))) / peak);
+        return mix(float3(y), lin, 1.0f + 0.65f * (1.0f - sat));
+    }
+    if (flt == 11) {
+        float2 vc = in.uv * 2.0f - 1.0f;
+        float vig = clamp(1.0f - 0.28f * dot(vc, vc), 0.48f, 1.0f);
+        return float3(max(y, 0.0f) * vig);
+    }
+    return lin;
+}
 // The PQ window in linear BT.709 values, which the HDR layer (kCGColorSpaceExtendedLinearSRGB, as for fs_hdr_itm) shows as the SDR present shows its bytes. A colour
 // outside BT.709 keeps its negative values, which the extended colour space shows as the colour the game drew
 fragment float4 fs_pq_linear(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
-    return float4(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x), 1);
+    float3 lin = M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x);
+    return float4(apply_post_filter_linear(lin, in, c), 1);
 }
 fragment float4 fs_pq_to_sdr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
-    return float4(srgb_oetf(saturate(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x))), 1);
+    float3 sdr = srgb_oetf(saturate(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x)));
+    return float4(apply_post_filter(sdr, in, c), 1);
 }

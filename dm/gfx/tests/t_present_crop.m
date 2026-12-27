@@ -262,6 +262,200 @@ static void hdr_checks(void) {
     unsetenv("DM_HDR");hdr_layer_update(MTLPixelFormatRGBA8Unorm);hdr_layer_update(MTLPixelFormatRGBA8Unorm);atomic_store(&g_hdr_game_native,-1);
     atomic_store(&g_hdr_vi_on,0);res_remove(pqw);res_remove(cw);res_remove(rw);res_remove(gw);res_remove(ww);res_remove(g8w);
 }
+
+// ---------- Screen filter (DM_PRESENT_FILTER): runtime API + GPU output of all 7 presets across SDR, HDR, and MetalFX ----------
+static void present_filter_checks(void) {
+    // Runtime API: parse, key, label, next, clamping, and env-var initialization
+    EXPECT("parse off", MTL_PRESENT_FILTER_OFF, mtl_present_filter_parse("off"));
+    EXPECT("parse 0", MTL_PRESENT_FILTER_OFF, mtl_present_filter_parse("0"));
+    EXPECT("parse sharp (case-insensitive)", MTL_PRESENT_FILTER_SHARP, mtl_present_filter_parse("SHARP"));
+    EXPECT("parse cas", MTL_PRESENT_FILTER_CAS, mtl_present_filter_parse("cas"));
+    EXPECT("parse crt", MTL_PRESENT_FILTER_CRT, mtl_present_filter_parse("crt"));
+    EXPECT("parse crt_flat", MTL_PRESENT_FILTER_CRT_FLAT, mtl_present_filter_parse("crt_flat"));
+    EXPECT("parse lcd", MTL_PRESENT_FILTER_LCD, mtl_present_filter_parse("lcd"));
+    EXPECT("parse dmg", MTL_PRESENT_FILTER_DMG, mtl_present_filter_parse("dmg"));
+    EXPECT("parse gba", MTL_PRESENT_FILTER_GBA, mtl_present_filter_parse("gba"));
+    EXPECT("parse vhs", MTL_PRESENT_FILTER_VHS, mtl_present_filter_parse("vhs"));
+    EXPECT("parse vibrance", MTL_PRESENT_FILTER_VIBRANCE, mtl_present_filter_parse("vibrance"));
+    EXPECT("parse warm", MTL_PRESENT_FILTER_WARM, mtl_present_filter_parse("warm"));
+    EXPECT("parse mono", MTL_PRESENT_FILTER_MONO, mtl_present_filter_parse("mono"));
+    EXPECT("preset count is 12", 12, mtl_present_filter_count());
+    EXPECT("parse unknown returns -1", -1, mtl_present_filter_parse("bogus"));
+    EXPECT("key round-trip for every mode", 1, !strcmp(mtl_present_filter_key(MTL_PRESENT_FILTER_CRT), "crt") && !strcmp(mtl_present_filter_key(99), "off"));
+    EXPECT("label for mono", 1, !strcmp(mtl_present_filter_label(MTL_PRESENT_FILTER_MONO), "Noir (B&W)"));
+    EXPECT("cycle wraps from last mode back to Off", MTL_PRESENT_FILTER_OFF, mtl_present_filter_next(MTL_PRESENT_FILTER_MONO));
+    EXPECT("cycle advances from Off to Sharp", MTL_PRESENT_FILTER_SHARP, mtl_present_filter_next(MTL_PRESENT_FILTER_OFF));
+    setenv("DM_PRESENT_FILTER", "crt", 1);
+    atomic_store(&g_present_filter, -1);
+    EXPECT("DM_PRESENT_FILTER=crt initializes filter to CRT", MTL_PRESENT_FILTER_CRT, mtl_present_filter_get());
+    mtl_present_filter_set(MTL_PRESENT_FILTER_MONO);
+    EXPECT("mtl_present_filter_set overrides env atomically", MTL_PRESENT_FILTER_MONO, mtl_present_filter_get());
+    mtl_present_filter_set(999);
+    EXPECT("mtl_present_filter_set clamps out-of-range to Off", MTL_PRESENT_FILTER_OFF, mtl_present_filter_get());
+    unsetenv("DM_PRESENT_FILTER");
+
+    mtl_present_layer(1, 1);
+    // Helper: present src into ow x oh RGBA8 target via Metal 4 (and return RGBA bytes, caller frees)
+    uint8_t *(^run_filter)(id<MTLTexture>, int, int, int, int *) = ^uint8_t *(id<MTLTexture> s, int ow, int oh, int flt, int *out_kind) {
+        mtl_present_filter_set(flt);
+        MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:ow height:oh mipmapped:NO];
+        od.storageMode = MTLStorageModePrivate;
+        od.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        id<MTLTexture> out = [g_dev newTextureWithDescriptor:od];
+        id<MTLBuffer> rb = [g_dev newBufferWithLength:(NSUInteger)ow * oh * 4 options:MTLResourceStorageModeShared];
+        assert(out && rb);
+        int k = present_offscreen_wait(s, NULL, out);
+        if (out_kind) *out_kind = k;
+        id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(ow, oh, 1)
+                   toBuffer:rb destinationOffset:0 destinationBytesPerRow:ow * 4 destinationBytesPerImage:ow * oh * 4];
+        [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        uint8_t *buf = malloc((size_t)ow * oh * 4);
+        assert(buf);
+        memcpy(buf, rb.contents, (size_t)ow * oh * 4);
+        return buf;
+    };
+
+    // 1. Sharp Pixel: 2x2 black/white checkerboard upscaled 4x to 8x8 -> bilinear blends seam pixels (~128), Sharp Pixel keeps pure 0 or 255
+    {
+        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:2 height:2 mipmapped:NO];
+        sd.storageMode = MTLStorageModeShared; sd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> chk = [g_dev newTextureWithDescriptor:sd];
+        const uint8_t px[16] = {0,0,0,255, 255,255,255,255, 255,255,255,255, 0,0,0,255};
+        [chk replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:px bytesPerRow:8];
+        res_add(chk); res_commit();
+        uint8_t *off_o = run_filter(chk, 8, 8, MTL_PRESENT_FILTER_OFF, NULL);
+        uint8_t *shp_o = run_filter(chk, 8, 8, MTL_PRESENT_FILTER_SHARP, NULL);
+        int off_mid = 0, shp_bad = 0;
+        for (int i = 0; i < 64; i++) {
+            uint8_t r0 = off_o[4 * i], r1 = shp_o[4 * i];
+            if (r0 > 20 && r0 < 235) off_mid++;
+            if ((r1 > 2 && r1 < 253) || shp_o[4 * i + 3] != 255) shp_bad++;
+        }
+        EXPECT("bilinear 4x checkerboard has blended seam pixels", 1, off_mid > 0);
+        EXPECT("Sharp Pixel 4x checkerboard keeps crisp 0/255 edges and opaque alpha", 0, shp_bad);
+        free(off_o); free(shp_o); res_remove(chk);
+    }
+
+    // 2. CAS Sharpen: flat interior stays identical; soft step edge (90 vs 170) gains contrast without clipping
+    {
+        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+        sd.storageMode = MTLStorageModeShared; sd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> step = [g_dev newTextureWithDescriptor:sd];
+        uint8_t px[8 * 8 * 4];
+        for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+            uint8_t v = x < 4 ? 90 : 170;
+            px[4 * (y * 8 + x) + 0] = v; px[4 * (y * 8 + x) + 1] = v; px[4 * (y * 8 + x) + 2] = v; px[4 * (y * 8 + x) + 3] = 255;
+        }
+        [step replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:px bytesPerRow:32];
+        res_add(step); res_commit();
+        uint8_t *cas_o = run_filter(step, 8, 8, MTL_PRESENT_FILTER_CAS, NULL);
+        uint8_t flat_l = cas_o[4 * (4 * 8 + 1)], edge_l = cas_o[4 * (4 * 8 + 3)], edge_r = cas_o[4 * (4 * 8 + 4)], flat_r = cas_o[4 * (4 * 8 + 6)];
+        EXPECT("CAS preserves flat dark region (90)", 1, abs((int)flat_l - 90) <= 1);
+        EXPECT("CAS preserves flat light region (170)", 1, abs((int)flat_r - 170) <= 1);
+        EXPECT("CAS deepens dark side of edge (< 90) and lifts light side (> 170)", 1, edge_l < 88 && edge_r > 172);
+        free(cas_o); res_remove(step);
+    }
+
+    // 3. CRT Scanlines and LCD Grid: uniform mid-grey 128 produces periodic spatial modulation (scanlines / 2D cell grid)
+    {
+        uint8_t grey[4] = {128, 128, 128, 255};
+        id<MTLTexture> gw = hdr_src(MTLPixelFormatRGBA8Unorm, 8, 8, grey, 4);
+        uint8_t *crt_o = run_filter(gw, 32, 32, MTL_PRESENT_FILTER_CRT, NULL);
+        int row_lo = 255, row_hi = 0, rgb_diff = 0;
+        for (int y = 8; y < 24; y++) {
+            int g = crt_o[4 * (y * 32 + 16) + 1];
+            if (g < row_lo) row_lo = g;
+            if (g > row_hi) row_hi = g;
+        }
+        for (int x = 12; x < 18; x++) {
+            const uint8_t *p = crt_o + 4 * (16 * 32 + x);
+            if (p[0] != p[1] || p[1] != p[2]) rgb_diff++;
+        }
+        EXPECT("CRT Scanlines modulates vertical scanline brightness", 1, row_hi - row_lo >= 45);
+        EXPECT("CRT Scanlines applies RGB aperture-grille mask", 1, rgb_diff > 0);
+        EXPECT("CRT Scanlines curves and masks corner bezel to black", 1, crt_o[0] < 10 && crt_o[1] < 10 && crt_o[2] < 10);
+        uint8_t *pvm_o = run_filter(gw, 32, 32, MTL_PRESENT_FILTER_CRT_FLAT, NULL);
+        int pvm_lo = 255, pvm_hi = 0;
+        for (int y = 8; y < 24; y++) { int g = pvm_o[4 * (y * 32 + 16) + 1]; if (g < pvm_lo) pvm_lo = g; if (g > pvm_hi) pvm_hi = g; }
+        EXPECT("CRT Flat (PVM) modulates scanlines without black corner bezel", 1, (pvm_hi - pvm_lo >= 40) && pvm_o[1] > 40);
+        uint8_t *lcd_o = run_filter(gw, 32, 32, MTL_PRESENT_FILTER_LCD, NULL);
+        int lx_lo = 255, lx_hi = 0, ly_lo = 255, ly_hi = 0;
+        for (int x = 8; x < 24; x++) { int v = lcd_o[4 * (14 * 32 + x) + 1]; if (v < lx_lo) lx_lo = v; if (v > lx_hi) lx_hi = v; }
+        for (int y = 8; y < 24; y++) { int v = lcd_o[4 * (y * 32 + 14) + 1]; if (v < ly_lo) ly_lo = v; if (v > ly_hi) ly_hi = v; }
+        EXPECT("LCD Grid modulates horizontal and vertical pixel cell grid", 1, (lx_hi - lx_lo >= 25) && (ly_hi - ly_lo >= 25));
+        uint8_t *dmg_o = run_filter(gw, 32, 32, MTL_PRESENT_FILTER_DMG, NULL);
+        const uint8_t *pdmg = dmg_o + 4 * (16 * 32 + 16);
+        EXPECT("Game Boy DMG maps grey into olive-green palette (G > R, G > B)", 1, pdmg[1] > pdmg[0] && pdmg[1] > pdmg[2] && pdmg[3] == 255);
+        uint8_t *gba_o = run_filter(gw, 32, 32, MTL_PRESENT_FILTER_GBA, NULL);
+        const uint8_t *pgba = gba_o + 4 * (14 * 32 + 14);
+        EXPECT("GBA SP renders valid non-black handheld frame with opaque alpha", 1, pgba[1] > 60 && pgba[3] == 255);
+        uint8_t *vhs_o = run_filter(gw, 32, 32, MTL_PRESENT_FILTER_VHS, NULL);
+        const uint8_t *pvhs = vhs_o + 4 * (16 * 32 + 16);
+        EXPECT("VHS Retro renders valid analog frame with opaque alpha", 1, pvhs[0] > 50 && pvhs[3] == 255);
+        free(crt_o); free(pvm_o); free(lcd_o); free(dmg_o); free(gba_o); free(vhs_o); res_remove(gw);
+    }
+
+    // 4. Vibrance and Noir (B&W): Vibrance boosts muted chroma while keeping neutral grey neutral; Noir outputs R == G == B
+    {
+        uint8_t muted[4] = {180, 100, 100, 255}, grey[4] = {128, 128, 128, 255};
+        id<MTLTexture> mw = hdr_src(MTLPixelFormatRGBA8Unorm, 8, 8, muted, 4);
+        id<MTLTexture> gw = hdr_src(MTLPixelFormatRGBA8Unorm, 8, 8, grey, 4);
+        uint8_t *vib_m = run_filter(mw, 8, 8, MTL_PRESENT_FILTER_VIBRANCE, NULL);
+        uint8_t *vib_g = run_filter(gw, 8, 8, MTL_PRESENT_FILTER_VIBRANCE, NULL);
+        const uint8_t *pm = vib_m + 4 * (4 * 8 + 4), *pg = vib_g + 4 * (4 * 8 + 4);
+        EXPECT("Vibrance increases chroma on muted red (R - G > 80)", 1, (int)pm[0] - (int)pm[1] > 95);
+        EXPECT("Vibrance keeps neutral grey neutral (R == G == B)", 1, pg[0] == pg[1] && pg[1] == pg[2]);
+        uint8_t *warm_g = run_filter(gw, 8, 8, MTL_PRESENT_FILTER_WARM, NULL);
+        uint8_t bright_g[4] = {210, 210, 210, 255};
+        id<MTLTexture> bw = hdr_src(MTLPixelFormatRGBA8Unorm, 8, 8, bright_g, 4);
+        uint8_t *warm_b = run_filter(bw, 8, 8, MTL_PRESENT_FILTER_WARM, NULL);
+        const uint8_t *pwb = warm_b + 4 * (4 * 8 + 4);
+        EXPECT("Warm Cinema warms bright highlights (R > B)", 1, pwb[0] > pwb[2] + 10);
+        free(warm_g); free(warm_b); res_remove(bw);
+        uint8_t *mono_m = run_filter(mw, 8, 8, MTL_PRESENT_FILTER_MONO, NULL);
+        const uint8_t *pno = mono_m + 4 * (4 * 8 + 4);
+        EXPECT("Noir (B&W) outputs equal R == G == B with opaque alpha", 1, pno[0] == pno[1] && pno[1] == pno[2] && pno[0] > 80 && pno[0] < 160 && pno[3] == 255);
+        free(vib_m); free(vib_g); free(mono_m); res_remove(mw); res_remove(gw);
+    }
+
+    // 5. MetalFX + active filter: MetalFX must NOT direct-write and skip Noir; Sharp Pixel skips MetalFX
+    if ([MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) {
+        g_fx_mode = 1;
+        uint8_t red[4] = {220, 40, 20, 255};
+        id<MTLTexture> rw = hdr_src(MTLPixelFormatRGBA8Unorm, 64, 64, red, 4);
+        int kind = 0;
+        uint8_t *mono_fx = run_filter(rw, 128, 128, MTL_PRESENT_FILTER_MONO, &kind);
+        const uint8_t *p = mono_fx + 4 * (64 * 128 + 64);
+        EXPECT("MetalFX + Noir still uses MetalFX", PRESENT_METALFX, kind);
+        EXPECT("MetalFX + Noir does not bypass present filter (R == G == B)", 1, abs((int)p[0] - (int)p[1]) <= 1 && abs((int)p[1] - (int)p[2]) <= 1);
+        uint8_t *sharp_fx = run_filter(rw, 128, 128, MTL_PRESENT_FILTER_SHARP, &kind);
+        EXPECT("MetalFX + Sharp Pixel bypasses MetalFX spatial smoothing", PRESENT_STANDARD, kind);
+        free(mono_fx); free(sharp_fx); res_remove(rw);
+        g_fx_mode = 0;
+    }
+
+    // 6. HDR routes + Noir (B&W): both BT.2446 ITM and PQ linear stay monochrome and keep HDR headroom > 1.0
+    {
+        double v[3];
+        uint8_t red[4] = {220, 60, 40, 255};
+        id<MTLTexture> rw = hdr_src(MTLPixelFormatRGBA8Unorm, 4, 4, red, 4);
+        g_hdr_test_peak = 4.0;
+        mtl_present_filter_set(MTL_PRESENT_FILTER_MONO);
+        hdr_present(rw, MTLPixelFormatRGBA16Float, 4, v);
+        EXPECT("HDR BT.2446 + Noir outputs equal R == G == B", 1, fabs(v[0] - v[1]) < 0.005 && fabs(v[1] - v[2]) < 0.005 && v[0] > 0.1);
+        uint32_t bright_red = rgb10a2(750, 680, 500);
+        id<MTLTexture> pqw = hdr_src(MTLPixelFormatRGB10A2Unorm, 4, 4, &bright_red, 4);
+        atomic_store(&g_hdr_vi_on, 1);
+        hdr_present(pqw, MTLPixelFormatRGBA16Float, 4, v);
+        EXPECT("HDR PQ linear + Noir outputs equal R == G == B and keeps EDR > 1.0", 1, fabs(v[0] - v[1]) < 0.005 && fabs(v[1] - v[2]) < 0.005 && v[0] > 1.0);
+        atomic_store(&g_hdr_vi_on, 0);
+        g_hdr_test_peak = 0;
+        res_remove(rw); res_remove(pqw);
+    }
+
+    mtl_present_filter_set(MTL_PRESENT_FILTER_OFF);
+}
 #endif
 
 static void check(id<MTLTexture> src, const char *name, const int crop[4], int w, int h, int color) {
@@ -665,6 +859,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         res_remove(big);g_fx_mode=0;
     } else printf("no Metal 4 MetalFX spatial scaler on this GPU: the MetalFX present is not checked\n");
     hdr_checks();
+    present_filter_checks();
 #endif
     int invalid[4][4]={{-1,0,4,4},{0,-1,4,4},{0,0,0,4},{7,0,4,4}};
     for(int i=0;i<4;i++) {

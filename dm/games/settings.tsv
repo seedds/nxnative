@@ -26,6 +26,7 @@ DM_DISPLAY_RES	choice	auto=Automatic,720=720p,1080=1080p,1440=1440p,2160=4K	auto
 DM_PRESENT_UPSCALE	choice	off=Standard,metalfx=MetalFX	off	always	Game	Upscaling	Uses more GPU time and can increase heat.
 DM_UPSCALER	choice	game=Game's own,metalfx=MetalFX	game	DM_GAME_UPSCALER_N!=0	Game	Game's upscaler
 DM_HDR	choice	0=Off,1=BT.2446,2=Game's HDR?vi-hdr	0	always	Game	HDR	Brighter picture on an HDR (EDR) screen. A brighter screen uses more power.
+DM_PRESENT_FILTER	choice	off=Off,sharp=Sharp Pixel,cas=CAS Sharpen,crt=CRT Scanlines,crt_flat=CRT Flat (PVM),lcd=LCD Grid,dmg=Game Boy DMG,gba=GBA SP,vhs=VHS Retro,vibrance=Vibrance,warm=Warm Cinema,mono=Noir (B&W)	off	always	Game	Screen filter	Post-processing filter applied at presentation. Switchable while playing without restarting.
 DM_NVN_ANISO	choice	0=Game default,2=2x,4=4x,8=8x,16=16x	0	platform:mac&gfxapi:nvn	Game	Texture filtering	Sharper ground and walls seen at an angle. 16x costs little on a Mac.
 DM_LANG	choice	languages	build:DM_LANG	languages>1	Game	Game language		level=basic
 DM_AUDIO_MUTE	toggle	-	0	always	Game	Mute sound

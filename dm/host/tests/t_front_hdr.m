@@ -103,6 +103,7 @@ int main(void) {
             @"]}";
         NSString *withNative = @"{\"schema\":1,\"game\":\"0100000000000000\",\"settings\":["
             @"{\"env\":\"DM_HDR\",\"kind\":\"choice\",\"default\":\"0\",\"options\":[[\"0\",\"Off\"],[\"1\",\"BT.2446\"],[\"2\",\"Game's HDR\"]]},"
+            @"{\"env\":\"DM_PRESENT_FILTER\",\"kind\":\"choice\",\"default\":\"off\",\"options\":[[\"off\",\"Off\"],[\"crt\",\"CRT Scanlines\"],[\"mono\",\"Noir (B&W)\"]]},"
             @"{\"env\":\"DM_AUDIO_MUTE\",\"kind\":\"toggle\",\"default\":\"0\",\"on\":\"1\",\"off\":\"0\"}"
             @"]}";
         NSString *(^readPref)(CFStringRef) = ^NSString *(CFStringRef key) {
@@ -137,12 +138,20 @@ int main(void) {
         CHECK(front_mac_save_choice(jsonURL, dom, "DM_AUDIO_MUTE", nil, nil) == FRONT_MAC_SAVE_PERSISTED, "unmute clears stored preference");
         CHECK(readPref(CFSTR("launcher.DM_AUDIO_MUTE")) == nil, "launcher.DM_AUDIO_MUTE removed on unmute");
 
+        CHECK(front_mac_save_choice(jsonURL, dom, "DM_PRESENT_FILTER", @"crt", @"crt") == FRONT_MAC_SAVE_PERSISTED, "screen filter crt persists from launcher.json");
+        CHECK([readPref(CFSTR("launcher.DM_PRESENT_FILTER")) isEqualToString:@"crt"], "launcher.DM_PRESENT_FILTER stored as crt");
+        CHECK(front_mac_save_choice(jsonURL, dom, "DM_PRESENT_FILTER", @"bogus", @"bogus") == FRONT_MAC_SAVE_UNLISTED, "unlisted screen filter is rejected");
+        CHECK([readPref(CFSTR("launcher.DM_PRESENT_FILTER")) isEqualToString:@"crt"], "rejected screen filter keeps stored value");
+        CHECK(front_mac_save_choice(jsonURL, dom, "DM_PRESENT_FILTER", @"off", nil) == FRONT_MAC_SAVE_PERSISTED, "screen filter off clears stored preference");
+        CHECK(readPref(CFSTR("launcher.DM_PRESENT_FILTER")) == nil, "launcher.DM_PRESENT_FILTER removed when off");
+
         NSURL *missingURL = [NSURL fileURLWithPath:[tmpPath stringByAppendingPathComponent:@"missing.json"]];
         CHECK(front_mac_save_choice(missingURL, dom, "DM_HDR", @"1", @"1") == FRONT_MAC_SAVE_UNLISTED, "missing launcher.json returns unlisted");
         CHECK(front_mac_save_choice(jsonURL, NULL, "DM_HDR", @"1", @"1") == FRONT_MAC_SAVE_UNLISTED, "NULL bundle domain returns unlisted");
 
         CFPreferencesSetAppValue(CFSTR("launcher.DM_HDR"), NULL, dom);
         CFPreferencesSetAppValue(CFSTR("launcher.DM_AUDIO_MUTE"), NULL, dom);
+        CFPreferencesSetAppValue(CFSTR("launcher.DM_PRESENT_FILTER"), NULL, dom);
         CFPreferencesAppSynchronize(dom);
         [[NSFileManager defaultManager] removeItemAtURL:tmpDir error:nil];
 

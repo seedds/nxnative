@@ -292,6 +292,43 @@ static void hdr_choose(int mode, const char *how) {
 - (void)menuNeedsUpdate:(NSMenu *)menu { (void)menu; hdr_menu_log("opened"); }
 @end
 static void hdr_menu_screen(void) { if (!g_hdr_menu) return; [g_hdr_menu update]; hdr_menu_log("screen"); }   // main thread: a screen change
+// The Window menu's Screen Filter submenu (DM_PRESENT_FILTER), cycling live with ⌥⌘F.
+// A choice calls mtl_present_filter_set (atomic, takes effect on the next frame) and persists as launcher.DM_PRESENT_FILTER (Off removes the saved choice).
+int mtl_present_filter_count(void); int mtl_present_filter_get(void); void mtl_present_filter_set(int mode); int mtl_present_filter_next(int mode);   // nvn_mtl.h
+const char *mtl_present_filter_key(int mode); const char *mtl_present_filter_label(int mode);
+static NSMenu *g_filter_menu;
+static void filter_toast(NSString *text);
+static void filter_save_choice(int mode) {
+    if (mode < 0 || mode >= mtl_present_filter_count()) return;
+    const char *label = mtl_present_filter_label(mode), *key = mtl_present_filter_key(mode);
+    CFBundleRef b = CFBundleGetMainBundle(); CFStringRef dom = b ? CFBundleGetIdentifier(b) : NULL;
+    NSString *v = @(key);
+    front_mac_save_result r = front_mac_save_choice(launcher_json_url(), dom, "DM_PRESENT_FILTER", v, mode ? v : nil);
+    if (r == FRONT_MAC_SAVE_IGNORED) { LOG("front end: screen filter %s for this run (DM_SAVED_CHOICES=0)", label); return; }
+    if (r != FRONT_MAC_SAVE_PERSISTED) { LOG("front end: screen filter %s for this run (the app's settings do not list it to keep)", label); return; }
+    if (env_key_listed(getenv("DM_ENV_FILE_KEYS"), "DM_PRESENT_FILTER") || env_key_listed(getenv("DM_ENV_LAUNCH_KEYS"), "DM_PRESENT_FILTER"))
+        LOG("front end: screen filter %s kept as the saved choice; the next start still takes DM_PRESENT_FILTER from env.txt or its launch environment", label);
+    else LOG("front end: screen filter %s kept as the saved choice for the next start", label);
+}
+static void filter_choose(int mode, const char *how) {
+    mtl_present_filter_set(mode);
+    const char *label = mtl_present_filter_label(mode), *key = mtl_present_filter_key(mode);
+    LOG("front end: screen filter %s (%s): DM_PRESENT_FILTER=%s", label, how, key);
+    filter_save_choice(mode);
+    [g_filter_menu update];
+    filter_toast([NSString stringWithFormat:@"Screen Filter: %s", label]);
+}
+@interface DmFilterMenu : NSObject <NSMenuItemValidation>
+@end
+@implementation DmFilterMenu
+- (void)pick:(NSMenuItem *)item { int m = (int)item.tag; if (m != mtl_present_filter_get()) filter_choose(m, "menu"); }
+- (void)cycle:(id)sender { (void)sender; filter_choose(mtl_present_filter_next(mtl_present_filter_get()), "⌥⌘F"); }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(cycle:)) return YES;
+    item.state = item.tag == mtl_present_filter_get() ? NSControlStateValueOn : NSControlStateValueOff;
+    return YES;
+}
+@end
 void front_edr_poll(void) {
     static _Atomic int pending; if (atomic_exchange(&pending, 1)) return;
     dispatch_async(dispatch_get_main_queue(), ^{ atomic_store(&pending, 0); hdr_screen(g_win.screen); });
@@ -1649,7 +1686,7 @@ static NSString *shot_dir(void) {
     if (env && *env) return @(env);
     return [NSHomeDirectory() stringByAppendingFormat:@"/Pictures/nxnative/%016llX", (unsigned long long)DM_GAME_PROGRAM_ID];
 }
-static void shot_toast(NSString *text, int flash) {
+static void overlay_toast(NSString *symbol, NSString *fallback, NSString *text, int flash, double duration) {
     NSView *cv = g_win.contentView; if (!cv) return;
     if (flash) {
         NSView *f = [[DmShotOverlay alloc] initWithFrame:cv.bounds]; f.wantsLayer = YES; f.layer.backgroundColor = NSColor.whiteColor.CGColor; f.alphaValue = 0.55;
@@ -1659,7 +1696,7 @@ static void shot_toast(NSString *text, int flash) {
     [g_shot_toast removeFromSuperview];
     CGFloat k = hq_scale(cv.bounds.size);
     NSTextField *t = hq_label(text, 15 * k, NSFontWeightSemibold, NSColor.whiteColor, 0);
-    NSImageView *icon = hq_glyph(@"camera.fill", @"camera", 15 * k, NSColor.whiteColor);
+    NSImageView *icon = hq_glyph(symbol, fallback, 15 * k, NSColor.whiteColor);
     NSStackView *row = [NSStackView stackViewWithViews:@[icon, t]]; row.spacing = 8 * k; row.translatesAutoresizingMaskIntoConstraints = NO;
     NSView *pill = [DmShotOverlay new]; pill.wantsLayer = YES; pill.layer.cornerRadius = 20 * k; pill.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.7].CGColor;
     pill.translatesAutoresizingMaskIntoConstraints = NO; [pill addSubview:row]; [cv addSubview:pill];
@@ -1667,8 +1704,10 @@ static void shot_toast(NSString *text, int flash) {
         [row.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor], [pill.heightAnchor constraintEqualToConstant:40 * k],
         [pill.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:16 * k], [pill.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-16 * k]]];
     g_shot_toast = pill; hq_fade(pill, 1);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (g_shot_toast == pill) { hq_fade(pill, 0); g_shot_toast = nil; } });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (g_shot_toast == pill) { hq_fade(pill, 0); g_shot_toast = nil; } });
 }
+static void shot_toast(NSString *text, int flash) { overlay_toast(@"camera.fill", @"camera", text, flash, 2.2); }
+static void filter_toast(NSString *text) { overlay_toast(@"camera.filters", @"slider.horizontal.3", text, 0, 1.6); }
 static void shot_toast_main(NSString *text, int flash) {
     if ([NSThread isMainThread]) { shot_toast(text, flash); return; }
     dispatch_async(dispatch_get_main_queue(), ^{ shot_toast(text, flash); });
@@ -2649,6 +2688,19 @@ void front_run(void (*guest)(void)) {
             [wm addItem:[NSMenuItem separatorItem]];
             [[wm addItemWithTitle:@"HDR" action:nil keyEquivalent:@""] setSubmenu:hm];
             g_hdr_menu = hm;
+        }
+        {   // Screen Filter (DmFilterMenu above): ⌥⌘F cycles presets live while playing
+            static DmFilterMenu *fltm; fltm = [DmFilterMenu new];
+            NSMenu *fm = [[NSMenu alloc] initWithTitle:@"Screen Filter"];
+            for (int i = 0; i < mtl_present_filter_count(); i++) {
+                NSMenuItem *it = [fm addItemWithTitle:@(mtl_present_filter_label(i)) action:@selector(pick:) keyEquivalent:@""];
+                it.tag = i; it.target = fltm;
+            }
+            [fm addItem:[NSMenuItem separatorItem]];
+            NSMenuItem *cy = [fm addItemWithTitle:@"Next Screen Filter" action:@selector(cycle:) keyEquivalent:@"f"];
+            cy.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand; cy.target = fltm;
+            [[wm addItemWithTitle:@"Screen Filter" action:nil keyEquivalent:@""] setSubmenu:fm];
+            g_filter_menu = fm;
         }
         NSMenu *controls = [[NSMenu alloc] initWithTitle:@"Controls"];
         NSMenuItem *stickMotion = [controls addItemWithTitle:@"Right Stick Motion" action:@selector(toggleStickMotion:) keyEquivalent:@"g"];

@@ -55,6 +55,18 @@ class LauncherSettingsTests(unittest.TestCase):
                     self.assertEqual((s['kind'], s['section'], s['default']), ('choice', 'Game', '0'))
                     self.assertEqual(s['options'], [['0', 'Off'], ['1', 'BT.2446']])
 
+    def test_screen_filter_is_opt_in_on_both_platforms(self):   # present.metal runs for NVN, Vulkan, and OpenGL alike
+        want = [
+            ['off', 'Off'], ['sharp', 'Sharp Pixel'], ['cas', 'CAS Sharpen'], ['crt', 'CRT Scanlines'],
+            ['crt_flat', 'CRT Flat (PVM)'], ['lcd', 'LCD Grid'], ['dmg', 'Game Boy DMG'], ['gba', 'GBA SP'],
+            ['vhs', 'VHS Retro'], ['vibrance', 'Vibrance'], ['warm', 'Warm Cinema'], ['mono', 'Noir (B&W)'],
+        ]
+        for platform in ('ios', 'mac'):
+            for api, gid in [('nvn', BOTW), ('vulkan', '0100535012974000'), ('gl', '010014E00DB56000')]:
+                with self.subTest(platform=platform, api=api):
+                    s = build(gid, api, platform)['DM_PRESENT_FILTER']
+                    self.assertEqual((s['kind'], s['section'], s['default'], s['options']), ('choice', 'Game', 'off', want))
+
     def test_games_hdr_is_listed_only_when_main_or_an_nro_imports_the_hdr_query(self):
         """vi-hdr: main or an NRO nro.tsv lists imports nn::vi::QueryDisplayHdrStatus, as the host's dm_game_imports reads them (nvn_mtl.m mtl_hdr_game_native)"""
         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))

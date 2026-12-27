@@ -50,6 +50,9 @@ static void screen_refresh(void);
 static void front_ios_audio_watch(void);
 static void front_ios_audio_mute_changed(void);
 static UILabel *front_ios_fps_label(void);
+int mtl_present_filter_parse(const char *s);   // nvn_mtl.h
+const char *mtl_present_filter_label(int mode);
+void mtl_present_filter_set(int mode);
 
 @interface DmGameView : UIView
 @property (nonatomic) CGFloat maxPixelWidth;   // 0: the screen's own pixels; a TV caps the drawable at 1920 across (tv_attach)
@@ -405,6 +408,15 @@ bool dm_setting_live(const char *env, const char *value) {
         return true;
     }
     if (!strcmp(env, "DM_ROTATION")) { if (value) dm_rotation_set(value); return true; }
+    if (!strcmp(env, "DM_PRESENT_FILTER")) {
+        if (value) {
+            int m = mtl_present_filter_parse(value);
+            if (m < 0) m = 0;
+            mtl_present_filter_set(m);
+            LOG("front end: screen filter %s (in-game menu)", mtl_present_filter_label(m));
+        }
+        return true;
+    }
     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }

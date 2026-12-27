@@ -115,6 +115,9 @@ uint64_t dm_gfx_capture_next(void (*cb)(void *cgimage, void *ctx), void *ctx) { 
 void dm_gfx_capture_cancel(uint64_t id) { (void)id; }
 uint64_t mtl_present_count(void) { return 0; }
 void mtl_present_edr(float potential, float live) { (void)potential; (void)live; }
+int mtl_present_filter_parse(const char *s) { (void)s; return 0; }
+const char *mtl_present_filter_label(int mode) { (void)mode; return "Off"; }
+void mtl_present_filter_set(int mode) { (void)mode; }
 __thread _Atomic int dm_host_work;
 void dm_gfx_suspend(int on) { (void)on; }
 void dm_fstep_settle(void) {}

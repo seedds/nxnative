@@ -3,7 +3,7 @@
 The screen before the game starts shows the settings the game supports. A setting that only matters while another is on appears under it and disappears when that one is turned off. Tap **Play** to start; the app remembers your choices for the next start. All settings are on one scrollable screen, under **Game**, **Controls** and **Performance**. Tap a menu or move a slider there; no settings page needs opening. **Upscaling** is in **Game**, beside **Console mode**. A Mac app shows the same settings in a [window of its own](#the-mac-settings-window).
 
 - [Tested defaults](#tested-defaults)
-- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Mute sound](#mute-sound), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
+- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Screen filter](#screen-filter), [Texture filtering](#texture-filtering), [Game language](#game-language), [Mute sound](#mute-sound), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Buttons by letter](#buttons-by-letter), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus), [Keep the game window on top](#keep-the-game-window-on-top)
@@ -101,6 +101,23 @@ For a screen that shows HDR (Apple calls it EDR: a MacBook Pro's or an iPad Pro'
 - **On a screen without HDR** nothing changes: the picture is the same as with Off. Moving the window to such a screen goes back to SDR within about a second, and back to the chosen mode on an HDR screen.
 - **While you play (Mac):** Window › HDR switches between Off, BT.2446 and Game's HDR at once, and **Next HDR Mode** (⌃⌘H) steps through them. The current mode is ticked. Game's HDR is greyed out for a game that cannot render HDR, and both HDR modes and Next HDR Mode while the window is on a screen without HDR (your choice stays and comes back on an HDR screen). The choice is kept for the next start, as the settings window keeps it.
 - **Cost:** bright pictures use more of the screen's power, which matters on a battery; the GPU time is a fraction of a millisecond.
+
+### Screen filter
+
+Post-processing filter applied in the present pass for every game (NVN, Vulkan and OpenGL, SDR and HDR). **Off**, the default, leaves the picture unchanged.
+
+- **Sharp Pixel:** crisp pixel-art scaling with 1-screen-pixel anti-aliased transitions (bit-exact nearest at integer scales, shimmer-free at fractional scales; bypasses MetalFX spatial smoothing while active).
+- **CAS Sharpen:** 5-tap Contrast Adaptive Sharpening that sharpens soft 3D edges without halos or ringing.
+- **CRT Scanlines:** curved CRT glass distortion with rounded corner bezel, luminance-dependent scanlines, phosphor halation glow, subtle edge RGB convergence and Trinitron aperture-grille mask.
+- **CRT Flat (PVM):** flat broadcast monitor scanlines, crisp Trinitron aperture grille and studio phosphor glow without screen curvature.
+- **LCD Grid:** handheld dot-matrix pixel grid with R/G/B subpixel columns aligned to the game's logical pixels.
+- **Game Boy DMG:** 4-shade olive-green dot-matrix palette with ordered 2x2 dithering and classic reflective LCD dot borders.
+- **GBA SP:** authentic warm handheld LCD color response with a fine pixel grid.
+- **VHS Retro:** analog tape look with horizontally smeared Y/C chroma bleed, warm lifted blacks, 240-line scanlines and subtle tape grain.
+- **Vibrance:** OLED-style selective saturation and contrast boost while leaving neutral whites and greys untouched.
+- **Warm Cinema:** 35mm split-tone film grade with golden highlights, cool teal shadows and soft vignette.
+- **Noir (B&W):** high-contrast Rec.709 cinema monochrome with vignette.
+- **While you play:** switch presets live without restarting from **Window › Screen Filter** (or cycle with **⌥⌘F**) on the Mac, or from **Screen filter** in the iPhone and iPad in-game menu. Your choice is saved for the next start; `DM_PRESENT_FILTER` in `env.txt` or the launch environment takes precedence.
 
 ### Texture filtering
 
@@ -395,6 +412,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |
 | Game's upscaler | `DM_UPSCALER` | `game`, `metalfx` |
 | HDR | `DM_HDR` | `0` Off, `1` BT.2446, `2` Game's HDR |
+| Screen filter | `DM_PRESENT_FILTER` | `off`, `sharp`, `cas`, `crt`, `crt_flat`, `lcd`, `dmg`, `gba`, `vhs`, `vibrance`, `warm`, `mono` |
 | Texture filtering (Mac, NVN) | `DM_NVN_ANISO` | `0` game default, or `2` to `16` |
 | Frame buffering | `DM_PRESENT_SNAP` | `1`, `0` |
 | Metal 4 pipelines | `DM_PSO_MTL4` | `1`, `0` |

@@ -149,6 +149,29 @@ int mtl_hdr_mode_allowed(int mode, int game_native, int screen_edr); // Off alwa
 int mtl_hdr_mode_next(int shown, int game_native, int screen_edr);  // the next allowed mode after shown (a cycling shortcut)
 int mtl_hdr_vi(uint16_t *peak);   // vi::QueryDisplayHdrStatus (hle_vi.c): 1 = HDR output with that peak in nits (DM_HDR=2 on a screen with EDR headroom), 0 = SDR
 int mtl_hdr_vi_answer(void);   // the last answer mtl_hdr_vi gave the game, taken on the game's thread when it queues a present (nvn_queue_present, mtl_present_ext)
+// Screen filter (DM_PRESENT_FILTER), applied in the present pass across NVN, Vulkan, and OpenGL. Any thread
+enum {
+    MTL_PRESENT_FILTER_OFF = 0,
+    MTL_PRESENT_FILTER_SHARP,
+    MTL_PRESENT_FILTER_CAS,
+    MTL_PRESENT_FILTER_CRT,
+    MTL_PRESENT_FILTER_CRT_FLAT,
+    MTL_PRESENT_FILTER_LCD,
+    MTL_PRESENT_FILTER_DMG,
+    MTL_PRESENT_FILTER_GBA,
+    MTL_PRESENT_FILTER_VHS,
+    MTL_PRESENT_FILTER_VIBRANCE,
+    MTL_PRESENT_FILTER_WARM,
+    MTL_PRESENT_FILTER_MONO,
+    MTL_PRESENT_FILTER_N
+};
+int mtl_present_filter_count(void);                  // number of screen filter presets (MTL_PRESENT_FILTER_N)
+int mtl_present_filter_parse(const char *s);         // case-insensitive key -> mode, or -1 if unknown
+const char *mtl_present_filter_key(int mode);        // canonical key string for mode (out-of-range clamps to "off")
+const char *mtl_present_filter_label(int mode);      // UI display label for mode
+int mtl_present_filter_get(void);                    // active mode (reads DM_PRESENT_FILTER once until overridden)
+void mtl_present_filter_set(int mode);               // change mode while the game runs (0..MTL_PRESENT_FILTER_N-1, else Off)
+int mtl_present_filter_next(int mode);               // next mode in cycle (wraps to Off)
 void mtl_present_wait(uint64_t ticket);   // as in nvn_obj.h: wait until that present has been handed to the GPU
 int mtl_present_texture_ready(uint64_t ticket, uint64_t copy);   // non-blocking readiness check (copy == 0 checks ticket only)
 int mtl_present_wait_timeout(uint64_t ticket, uint64_t timeout_ns);   // bounded ticket wait: 1 ready, 0 timed out

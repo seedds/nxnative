@@ -42050,6 +42050,52 @@ static _Atomic int g_hdr_req = -1;
 static int hdr_mode_parse(const char *e) { return e && (!strcmp(e, "1") || !strcmp(e, "2")) ? e[0] - '0' : 0; }
 static int hdr_mode(void) { int m = atomic_load_explicit(&g_hdr_req, memory_order_relaxed); return m >= 0 ? m : hdr_mode_parse(getenv("DM_HDR")); }
 void mtl_hdr_set_requested(int mode) { atomic_store_explicit(&g_hdr_req, mode >= 0 && mode <= 2 ? mode : 0, memory_order_relaxed); }
+// Screen filter (DM_PRESENT_FILTER): off by default; applied in the present pass across NVN, Vulkan, and OpenGL, and switchable while the game runs without restarting.
+static const char *const k_present_filter_keys[MTL_PRESENT_FILTER_N] = {
+    "off", "sharp", "cas", "crt", "crt_flat", "lcd", "dmg", "gba", "vhs", "vibrance", "warm", "mono"
+};
+static const char *const k_present_filter_labels[MTL_PRESENT_FILTER_N] = {
+    "Off", "Sharp Pixel", "CAS Sharpen", "CRT Scanlines", "CRT Flat (PVM)", "LCD Grid",
+    "Game Boy DMG", "GBA SP", "VHS Retro", "Vibrance", "Warm Cinema", "Noir (B&W)"
+};
+static _Atomic int g_present_filter = -1;
+int mtl_present_filter_count(void) { return MTL_PRESENT_FILTER_N; }
+int mtl_present_filter_parse(const char *s) {
+    if (!s || !*s) return -1;
+    if (!strcmp(s, "0")) return MTL_PRESENT_FILTER_OFF;
+    for (int i = 0; i < MTL_PRESENT_FILTER_N; i++) if (!strcasecmp(s, k_present_filter_keys[i])) return i;
+    return -1;
+}
+const char *mtl_present_filter_key(int mode) {
+    return (mode >= 0 && mode < MTL_PRESENT_FILTER_N) ? k_present_filter_keys[mode] : k_present_filter_keys[0];
+}
+const char *mtl_present_filter_label(int mode) {
+    return (mode >= 0 && mode < MTL_PRESENT_FILTER_N) ? k_present_filter_labels[mode] : k_present_filter_labels[0];
+}
+int mtl_present_filter_get(void) {
+    int m = atomic_load_explicit(&g_present_filter, memory_order_relaxed);
+    if (m >= 0) return m;
+    const char *e = getenv("DM_PRESENT_FILTER");
+    int v = MTL_PRESENT_FILTER_OFF;
+    if (e && *e) {
+        int p = mtl_present_filter_parse(e);
+        if (p >= 0) v = p;
+        else MLOG("[RED] DM_PRESENT_FILTER=%s: unknown screen filter; keeping off", e);
+    }
+    int exp = -1;
+    if (atomic_compare_exchange_strong_explicit(&g_present_filter, &exp, v, memory_order_relaxed, memory_order_relaxed)) {
+        if (v != MTL_PRESENT_FILTER_OFF) MLOG("present filter (DM_PRESENT_FILTER): %s (%s)", k_present_filter_labels[v], k_present_filter_keys[v]);
+        return v;
+    }
+    return exp;
+}
+void mtl_present_filter_set(int mode) {
+    int v = (mode >= 0 && mode < MTL_PRESENT_FILTER_N) ? mode : MTL_PRESENT_FILTER_OFF;
+    atomic_store_explicit(&g_present_filter, v, memory_order_relaxed);
+}
+int mtl_present_filter_next(int mode) {
+    return (mode >= 0 && mode < MTL_PRESENT_FILTER_N) ? (mode + 1) % MTL_PRESENT_FILTER_N : MTL_PRESENT_FILTER_OFF;
+}
 // Whether the game can render HDR itself: its modules import nn::vi::QueryDisplayHdrStatus (dm_game_imports: main and the NROs), the call a game makes to learn the display
 // has HDR. Worked out at the first call and kept: the modules are loaded before the front end starts (main.c host_preload, then front_run), and dm_game_imports counts the
 // game's NROs loaded or not. A game without it takes the inverse tone map when Game's HDR is asked for (logged at the first present with DM_HDR set, hdr_layer_update)
@@ -42150,8 +42196,9 @@ static double hdr_itm_lhdr(void) {
     return fmin(HDR_ITM_MAX, fmax(h, 1.0) * MTL_HDR_PAPER_WHITE);
 }
 // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
-// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white
-static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
+// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x = paper white, pq.y = screen filter
+// mode (MTL_PRESENT_FILTER_*), pq.zw = logical cropped source dimensions before any MetalFX upscale (so CRT scanlines and LCD grid stay aligned to the game's resolution).
+static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route, int flt, NSUInteger src_cw, NSUInteger src_ch) {
     NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
     u[0] = (float)cx / tw; u[1] = (float)cy / th; u[2] = (float)cw / tw; u[3] = (float)ch / th;
@@ -42167,6 +42214,9 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
         u[8] = (float)l; u[9] = (float)p; u[10] = (float)log2(p); u[11] = (float)(1 / (p - 1));
     }
     u[12] = MTL_HDR_PAPER_WHITE;
+    u[13] = (float)flt;
+    u[14] = (float)(src_cw ? src_cw : cw);
+    u[15] = (float)(src_ch ? src_ch : ch);
 }
 // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
 static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
@@ -42291,7 +42341,8 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
     [en setViewport:vp];
     [en setRenderPipelineState:ps]; [en setFragmentTexture:present_raw_src(src) atIndex:0]; [en setFragmentSamplerState:g_blit_samp atIndex:0];
-    float uv[PRESENT_UNIFORMS]; present_uniforms(uv, src, r, t_present_origin_ll, route);
+    int flt = mtl_present_filter_get();
+    float uv[PRESENT_UNIFORMS]; present_uniforms(uv, src, r, t_present_origin_ll, route, flt, cw, ch);
     [en setFragmentBytes:uv length:sizeof uv atIndex:0];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [en endEncoding];
@@ -42689,15 +42740,19 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     MTLViewport vp = present_viewport(pw, ph, dw, dh);
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     int flipped = t_present_origin_ll, wrote = 0;
+    int flt = mtl_present_filter_get();
+    NSUInteger src_cw = r[2], src_ch = r[3];
     static int direct_ok = -1; if (direct_ok < 0) { const char *e = getenv("DM_FX_DIRECT"); direct_ok = !(e && !strcmp(e, "0")); }
-    // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
-    // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
+    // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route (MetalFX scales the window's
+    // own perceptual values, which the route's pass then decodes) and not while a screen filter is active (the pass applies the filter after scaling). Sharp Pixel skips MetalFX so
+    // it operates directly on the crisp source texels.
     MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
-    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
+    id<MTLTexture> fx_canvas = direct_ok && full && !flipped && route == ROUTE_COPY && flt == MTL_PRESENT_FILTER_OFF ? dst : nil;
+    id<MTLTexture> tex = present_raw_src(src), up = (fx && flt != MTL_PRESENT_FILTER_SHARP) ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, fx_canvas, &wrote) : nil;
     if (wrote) return PRESENT_METALFX;
     if (up && fx == &g_fx_present) { static int once; if (!once++)
         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",
-             !direct_ok ? "DM_FX_DIRECT=0" : route != ROUTE_COPY ? "the HDR route converts it" : !full ? "the picture does not fill it" : flipped ? "the lower-left origin flips it" : "the scaler cannot write it",
+             !direct_ok ? "DM_FX_DIRECT=0" : route != ROUTE_COPY ? "the HDR route converts it" : flt != MTL_PRESENT_FILTER_OFF ? "a screen filter is active" : !full ? "the picture does not fill it" : flipped ? "the lower-left origin flips it" : "the scaler cannot write it",
              (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat, (unsigned long)dst.usage, (unsigned long)up.width, (unsigned long)up.height); }
     if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
     MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
@@ -42711,7 +42766,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
     [g_present_args setTexture:tex.gpuResourceID atIndex:0];
     [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
-    present_uniforms(uvb.contents, tex, r, flipped, route);
+    present_uniforms(uvb.contents, tex, r, flipped, route, flt, src_cw, src_ch);
     at_addr(g_present_args, uvb.gpuAddress, 0, "present table slot", 1);
     [en setViewport:vp]; [en setRenderPipelineState:ps];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

@@ -64,8 +64,25 @@ def _params(s):
     return out + ([cur.strip()] if cur.strip() else [])
 
 
-def _strip_head(src):
-    keep = [l for l in src.split('\n') if not re.match(r'\s*#include\b|\s*using namespace metal;', l)]
+_HOST_FC = re.compile(r'^\s*(constant\s+\w+\s+(\w+)\s+\[\[function_constant\((\d+)\)\]\];)(?:\s*//.*)?$')
+
+
+def _strip_head(src, hoisted):
+    """Drop repeated headers and move top-level [[function_constant(N)]] declarations to file
+    scope so Metal exposes plain names (not dm_v:: / dm_g::) and a constant used by both stages
+    is declared once instead of failing with a duplicate function_constant index."""
+    keep = []
+    for l in src.split('\n'):
+        if re.match(r'\s*#include\b|\s*using namespace metal;', l): continue
+        m = _HOST_FC.match(l)
+        if m:
+            decl, idx = m[1], int(m[3])
+            prev = hoisted.get(idx)
+            if prev is not None and prev != decl:
+                raise ValueError(f'mesh: conflicting function_constant({idx}): {prev!r} vs {decl!r}')
+            hoisted[idx] = decl
+            continue
+        keep.append(l)
     return '\n'.join(keep)
 
 
@@ -141,10 +158,14 @@ def compose(vs_src, gs_src, reads):
         return '0x3f800000u' if w in (3, 4) or (w >= 19 and w % 4 == 3) else '0u'
     n = len(reads)
     stores = ' '.join(f'dm_rec[dm_t * {n}u + {i}u] = as_type<float>({word(w)});' for i, w in enumerate(reads))
+    hoisted = {}
+    v_body = _strip_head(pulled, hoisted)
+    g_body = _strip_head(gfn, hoisted)
     out = ['#include <metal_stdlib>', '#include <simd/simd.h>', '#include <metal_atomic>', 'using namespace metal;',
+           *(hoisted[k] for k in sorted(hoisted)),
            # a helper under an include guard (#ifndef X / #define X: dmsh_rewrite.UWORD) is written once per translated shader; in one file the vertex part's copy defines the
            # macro, so the kernel's copy was skipped and its calls named a helper only dm_v holds. Each guard the vertex part defines is undefined, so each namespace has its own
-           'namespace dm_v {', _strip_head(pulled), '}', *(f'#undef {m}' for m in guards(pulled)), 'namespace dm_g {', _strip_head(gfn), '}', 'using namespace dm_v;',
+           'namespace dm_v {', v_body, '}', *(f'#undef {m}' for m in guards(pulled)), 'namespace dm_g {', g_body, '}', 'using namespace dm_v;',
            'struct dm_mesh_draw { device const uchar* ib; uint itype; uint first; uint count; int base_vertex; uint base_instance; };',
            'struct dm_mesh_prim { bool culled [[primitive_culled]]; };',
            f'struct dm_mesh_rec {{ constant uchar* slot[{RUN_SLOTS}]; dm_mesh_draw d; uint group_end; uint n; }};']

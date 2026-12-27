@@ -202,33 +202,42 @@ static void specialization_cases(void) {
         }
     }
     // dm_sb_fits (DMSH_SB_FITS_FC / FN_OFF_SB): 0u in fn_load (checked), 0xFFFFFFFFu in pre_fn and when FN_OFF_SB is set (matching offline archives), and custom per-binding bitmask via fn_dev_b_sb.
-    {
-        NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
-            "constant uint dm_sb_fits [[function_constant(%u)]];\n"
-            "constant uint dm_sb_fits_mask = is_function_constant_defined(dm_sb_fits) ? dm_sb_fits : 0u;\n"
-            "kernel void probe_sb(device uint *out [[buffer(0)]]) { out[0] = dm_sb_fits_mask; }\n", (unsigned)DMSH_SB_FITS_FC];
+    // Test both plain file-scope dm_sb_fits and namespace-qualified dm_g::dm_sb_fits (fc_host_mask matches by ABI index).
+    for (int ns = 0; ns < 2; ns++) {
+        NSString *name = ns ? @"probe_sb_ns" : @"probe_sb";
+        NSString *src = ns
+            ? [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+                "namespace dm_g {\n"
+                "constant uint dm_sb_fits [[function_constant(%u)]];\n"
+                "constant uint dm_sb_fits_mask = is_function_constant_defined(dm_sb_fits) ? dm_sb_fits : 0u;\n"
+                "static inline uint read_sb() { return dm_sb_fits_mask; }\n}\n"
+                "kernel void probe_sb_ns(device uint *out [[buffer(0)]]) { out[0] = dm_g::read_sb(); }\n", (unsigned)DMSH_SB_FITS_FC]
+            : [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+                "constant uint dm_sb_fits [[function_constant(%u)]];\n"
+                "constant uint dm_sb_fits_mask = is_function_constant_defined(dm_sb_fits) ? dm_sb_fits : 0u;\n"
+                "kernel void probe_sb(device uint *out [[buffer(0)]]) { out[0] = dm_sb_fits_mask; }\n", (unsigned)DMSH_SB_FITS_FC];
         NSError *error = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&error];
-        CHECK(lib != nil, "sb_fits fixture compiles: %s", error.localizedDescription.UTF8String);
+        CHECK(lib != nil, "sb_fits fixture compiles (ns=%d): %s", ns, error.localizedDescription.UTF8String);
         if (lib) {
-            id<MTLFunction> f = fn_load(lib, @"probe_sb", &error);
-            MTL4SpecializedFunctionDescriptor *pre = (MTL4SpecializedFunctionDescriptor *)pre_fn(lib, @"probe_sb");
+            id<MTLFunction> f = fn_load(lib, name, &error);
+            MTL4SpecializedFunctionDescriptor *pre = (MTL4SpecializedFunctionDescriptor *)pre_fn(lib, name);
             MTL4SpecializedFunctionDescriptor *rt = (MTL4SpecializedFunctionDescriptor *)fn4_of_b(f, FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB);
-            CHECK(pre && rt && [pre.constantValues isEqual:rt.constantValues], "pre_fn matches fn4_of_b(FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB) for dm_sb_fits");
-            id<MTLFunction> warm = pre ? fn_lib_spec(lib, @"probe_sb", pre.constantValues, &error) : nil;
+            CHECK(pre && rt && [pre.constantValues isEqual:rt.constantValues], "pre_fn matches fn4_of_b(FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB) for dm_sb_fits (ns=%d)", ns);
+            id<MTLFunction> warm = pre ? fn_lib_spec(lib, name, pre.constantValues, &error) : nil;
             id<MTLFunction> fns[4] = { fn_dev_b(f, 0), fn_dev_b(f, FN_OFF_SB), warm ? fn_dev(warm) : nil, fn_dev_b_sb(f, FN_OFF_BORDER, 0xFFFFFFFDu) };
             uint32_t wants[4] = { 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFDu };
             for (int i = 0; i < 4; i++) {
-                CHECK(fns[i] != nil, "sb_fits variant %d exists", i);
+                CHECK(fns[i] != nil, "sb_fits variant %d exists (ns=%d)", i, ns);
                 if (!fns[i]) continue;
                 id<MTLComputePipelineState> p = [g_dev newComputePipelineStateWithFunction:fns[i] error:&error];
                 id<MTLBuffer> out = p ? [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared] : nil;
-                CHECK(p && out, "sb_fits variant %d builds", i);
+                CHECK(p && out, "sb_fits variant %d builds (ns=%d)", i, ns);
                 if (!p || !out) continue;
                 id<MTLCommandBuffer> cb = q_cb(); id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
                 [e setComputePipelineState:p]; [e setBuffer:out offset:0 atIndex:0];
                 [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 CHECK(cb.status == MTLCommandBufferStatusCompleted && *(uint32_t *)out.contents == wants[i],
-                      "sb_fits variant %d: got %#x, want %#x", i, *(uint32_t *)out.contents, wants[i]);
+                      "sb_fits variant %d (ns=%d): got %#x, want %#x", i, ns, *(uint32_t *)out.contents, wants[i]);
             }
         }
     }

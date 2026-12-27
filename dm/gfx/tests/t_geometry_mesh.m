@@ -17,10 +17,10 @@ static const unsigned mr_first[MR_DRAWS] = {0, 5, 60, 37, 41, 61}, mr_count[MR_D
 static int mr_bit(unsigned v) { return v % 5 != 2; }
 static int mr_discard(unsigned k) { return k == 2; }   // the fragment case: draws whose fragment uniform discards   // the kernel keeps triangle t of a draw when vertex (first + t)'s bit is set
 static NvProg *mr_nolib;   // the test pair's kernel after another vertex shader, which has no mesh library
-enum { MR_DEPTH_RESTART = 3 };
+enum { MR_DEPTH_RESTART = 3, MR_SB_FLIP = 4 };
 static int dbnd_sent;
 static void dbnd_take(float lo, float hi) { (void)lo; (void)hi; dbnd_sent++; }
-// bounds: 0 none, 1 on a GPU taken as having the depth bounds test, 2 on one without; updates: 0 none, 1 stage-2 SSBO counter, 2 indexed draw index buffer
+// bounds: 0 none, 1 on a GPU taken as having the depth bounds test, 2 on one without; updates: 0 none, 1 stage-2 SSBO counter, 2 indexed draw index buffer, 3 depth-only restart, 4 non-fitting SSBO size (flips sb_live)
 static int run_case(NSString *directory, int pass, int counting, int frag, int bounds, int updates) {
     NSError *error = nil;
     id<MTLLibrary> vl = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"vertex.metallib"]] error:&error];
@@ -36,9 +36,12 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
         NvShader *fs = shader(vl, @"depth_only", 1, NULL, 0);
         NvShader *gs = shader(ll, @"main0", 2, NULL, 0); strcpy(gs->key, "7e57000000000b00_b"); gs->geo_vertices = 3; gs->geo_invocations = 1; gs->geo_output = 3; gs->geo_stride = 134; gs->geo_index_stride = 6;
         NvShader *lean = shader(ll, @"main0", 2, NULL, 0); strcpy(lean->key, "7e57000000000b00_bl3"); lean->geo_vertices = 3; lean->geo_invocations = 1;
-        // slots by member order (the block is a plain struct: the translator numbers its ids 0, 1, 2 ...; the test kernel's 1, 2, 4 are only names)
-        lean->rf.nb = 3; lean->rf.b[0] = (nvn_rbind){.kind = NVN_RB_GEOMETRY, .reg = 0, .aid = 0}; lean->rf.b[1] = (nvn_rbind){.kind = NVN_RB_GEOMETRY, .reg = 1, .aid = 1};
-        lean->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 2, .rw = 1};
+        lean->fn = fn_load(ll, @"main0", &error);
+        // slots by member order (the block is a plain struct: the translator numbers its ids 0, 1, 2, 3 ...; the test kernel's 1, 2, 4, 5 are only names)
+        lean->rf.nb = 4; lean->rf.b[0] = (nvn_rbind){.kind = NVN_RB_GEOMETRY, .reg = 0, .aid = 0}; lean->rf.b[1] = (nvn_rbind){.kind = NVN_RB_GEOMETRY, .reg = 1, .aid = 1};
+        lean->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 2, .rw = 1, .sbx = 1};
+        lean->rf.b[3] = (nvn_rbind){.kind = NVN_RB_SBLEN, .reg = DMSH_SBLEN_BANK, .aid = 3};
+        lean->rf.sblen = 1; lean->rf.sblen_fits = 1;
         lean->ae = [lean->fn newArgumentEncoderWithBufferIndex:0]; lean->arg_len = lean->ae.encodedLength;
         lean->geo_slot = malloc(GEO_CAPTURE_WORDS * sizeof *lean->geo_slot); for (int k = 0; k < GEO_CAPTURE_WORDS; k++) lean->geo_slot[k] = -1;
         lean->geo_slot[36] = 0; lean->geo_words = 1;   // reads.json: [36]
@@ -105,7 +108,7 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
             used += z;
         }
         p_bind_buf u = {.stage = 0, .index = 0, .addr = (uint64_t)(uni + 64 * k), .size = 16}; EMIT(OP_BIND_UBO, u);
-        p_bind_buf c = {.stage = 2, .index = 0, .addr = (uint64_t)(ctr + 4 * k), .size = 16}; EMIT(OP_BIND_SSBO, c);
+        p_bind_buf c = {.stage = 2, .index = 0, .addr = (uint64_t)(ctr + 4 * k), .size = updates == MR_SB_FLIP ? 131072 : 16}; EMIT(OP_BIND_SSBO, c);
         if (frag && (!k || mr_discard(k) != mr_discard(k - 1))) { p_bind_buf f = {.stage = 1, .index = 0, .addr = (uint64_t)(fu + 64 * mr_discard(k)), .size = 16}; EMIT(OP_BIND_UBO, f); }
         if (updates == 2 || depth_restart) {
             p_draw_idx d = {.prim = 4, .itype = 2, .count = (int32_t)(3 * mr_count[k]), .instances = 1, .ibuf = (uint64_t)(idx + 3 * mr_first[k])}; EMIT(OP_DRAW_IDX, d);
@@ -151,6 +154,31 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
     res_remove(b); mtl_tex_release(&depth); mtl_pool_del(mem); mtl_drain(); free(mem);
     return bad ? -1 : ready;
 }
+static void test_geo_pso_sb_fits(int non_fitting) {
+    NvShader *lean = g_shcache[@"7e57000000000b00_bl3"];
+    EXPECT("lean shader cached", 1, lean != nil); if (!lean) return;
+    uint8_t *mem; if (posix_memalign((void **)&mem, getpagesize(), 65536)) abort(); memset(mem, 0, 65536); mtl_pool_add(mem, 65536);
+    id<MTLBuffer> scratch = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared]; res_add(scratch);
+    memset(scratch.contents, 0, 256);
+    uint32_t *ctr = (uint32_t *)(mem + 4096);
+    state_reset(); memset(&R, 0, sizeof R);
+    g_geo_bind[0] = scratch.gpuAddress; g_geo_bind[1] = scratch.gpuAddress + 128;
+    S.ssbo[2][0] = (p_bind_buf){.stage = 2, .index = 0, .addr = (uint64_t)ctr, .size = non_fitting ? 131072 : 16};
+    mtl_sub_begin();
+    id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
+    args_dirty_all(); encode_args((id)ce, lean, 2, 0);
+    id<MTLComputePipelineState> ps = geo_pso_for(lean, "geometry compute", 0, 0);
+    EXPECT("geo_pso_for built", 1, ps != nil);
+    if (ps) {
+        EXPECT("geo_pso sb_live matches fit", non_fitting ? 1 : 0, atomic_load(&lean->sb_live) != 0);
+        EXPECT("geo_pso sblen_skip matches fit", non_fitting ? 0 : 1, lean->ab_sblen_skipped);
+        enc_c_pso(ce, ps);
+        enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    }
+    enc_c_end(ce); finish();
+    EXPECT("compute geo_pso bounded SSBO atomic ran", 1, ctr[0]);
+    res_remove(scratch); mtl_pool_del(mem); mtl_drain(); free(mem);
+}
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc != 2) return 2;
     char record[256]; snprintf(record, sizeof record, "%s/t_geometry_mesh_record_%d.tsv", NSTemporaryDirectory().UTF8String, (int)getpid()); unlink(record);
@@ -160,6 +188,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int pass = 0; pass < 40 && !(r = run_case(@(argv[1]), pass, 0, 0, 0, 0)); pass++) usleep(100000);   // until the mesh pipelines (single and run) are built
     if (r < 0 || failed) return 1;
     if (!r) { fprintf(stderr, "the mesh pipelines were never ready\n"); return 1; }
+    test_geo_pso_sb_fits(0);   // compute geometry path with fitting SSBO (sblen_skip=1 -> geo_pso_for specializes dm_sb_fits=0xFFFFFFFFu)
     if ((r = run_case(@(argv[1]), 40, 1, 0, 0, 0)) <= 0 || failed) { if (!r) fprintf(stderr, "with counting on, the draws did not join runs\n"); return 1; }
     r = 0; for (int pass = 41; pass < 81 && !(r = run_case(@(argv[1]), pass, 0, 1, 0, 0)); pass++) usleep(100000);   // the fragment case's pipelines
     if (r <= 0 || failed) { if (!r) fprintf(stderr, "the fragment case's mesh pipelines were never ready\n"); return 1; }
@@ -169,6 +198,10 @@ int main(int argc, char **argv) { @autoreleasepool {
         if ((r = run_case(@(argv[1]), 83 + updates, 0, 0, 0, updates)) <= 0 || failed) { if (!r) fprintf(stderr, "the deferred-update case %d did not use mesh draws\n", updates); return 1; }
     r = 0; for (int pass = 100; pass < 140 && !(r = run_case(@(argv[1]), pass, 1, 0, 0, MR_DEPTH_RESTART)); pass++) usleep(100000);
     if (r <= 0 || failed) { if (!r) fprintf(stderr, "depth-only restart-enabled draws did not use the mesh pipeline\n"); return 1; }
+    // Non-fitting SSBO size (131072 > pool room -> sb_live flips, sblen populated with real Metal buffer bounds): checked compute path and checked mesh pipeline both keep word-0 atomics alive.
+    r = 0; for (int pass = 140; pass < 180 && !(r = run_case(@(argv[1]), pass, 0, 0, 0, MR_SB_FLIP)); pass++) usleep(100000);
+    if (r <= 0 || failed) { if (!r) fprintf(stderr, "checked mesh pipeline after sb_live flip was never ready\n"); return 1; }
+    test_geo_pso_sb_fits(1);
     {   // the log's compute-path line (mtl_geocomp_stats): the first passes drew while the mesh pipelines were built, the test pair's vertex and geometry keys among the most
         char gc[768]; uint64_t n = mtl_geocomp_stats(gc, sizeof gc); printf("geometry compute path: %s\n", gc);
         EXPECT("the compute path's draws are counted", 1, n > 0);

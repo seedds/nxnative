@@ -7,7 +7,11 @@
 #include <VideoToolbox/VideoToolbox.h>
 static OSStatus synthetic_decode(VTDecompressionSessionRef, CMSampleBufferRef, VTDecodeFrameFlags, void *, VTDecodeInfoFlags *);
 #define VTDecompressionSessionDecodeFrame synthetic_decode
+#include "../hle_movie_avc.h"
+static mavc *held_mavc_new(struct movie_vt_control *);   // configure_lock
+#define mavc_new held_mavc_new
 #include "../hle_movie.c"
+#undef mavc_new
 #include "../hle_movie_avc.c"
 #undef VTDecompressionSessionDecodeFrame
 #include <assert.h>
@@ -26,7 +30,14 @@ static _Thread_local pthread_mutex_t *flush_reset_mutex;
 static _Thread_local int flush_after_reset;
 static int flush_reset_waiting, flush_reset_continue, flush_fence_entered, flush_done;
 static int pause_flush_fence, flush_fence_continue;
+// A thread that finds contended_mutex taken says so before it waits (configure_lock). Relaxed: ThreadSanitizer must not take it for an order between the threads.
+static pthread_mutex_t *contended_mutex;
+static _Atomic int contended;
 void dm_host_lock(pthread_mutex_t *m) {
+    if (m == contended_mutex) {
+        if (!pthread_mutex_trylock(m)) return;
+        atomic_store_explicit(&contended, 1, memory_order_relaxed);
+    }
     if (m == flush_reset_mutex) {
         // The initial deferred-event drop is complete; pause before reset.
         pthread_mutex_lock(&flush_mu); flush_reset_waiting = 1; pthread_cond_broadcast(&flush_cv);
@@ -48,6 +59,7 @@ void dm_host_lock(pthread_mutex_t *m) {
     pthread_mutex_lock(m);
 }
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
+module_t *module_of(const void *p) { (void)p; return NULL; }   // md_syms: a build without inlining keeps its call
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) { (void)fn; (void)arg; (void)prio; (void)stack_size; return NULL; }   // fixtures start the signaller explicitly or inspect its queue
 
 typedef struct { uint8_t p[512]; unsigned bit; } writer;
@@ -903,7 +915,7 @@ static void save_mime(void *md, const char *key, const char *mime) {
 }
 static void frame_rate_format(void) {
     mdec_t d = {.type = MD_TYPE_VP9, .fmt = MD_FMT_NV12, .w = 1920, .h = 1080};
-    pthread_mutex_init(&d.mu, NULL);
+    pthread_mutex_init(&d.mu, NULL); pthread_mutex_init(&d.dmu, NULL);
     void *self[2] = {NULL, &d};
     G.find_i32 = find_fps_i32;
     G.find_buf = find_no_buf;
@@ -932,8 +944,73 @@ static void frame_rate_format(void) {
     d.type = MD_TYPE_AAC;
     m = (fps_md){0};
     assert(!h_movie_OutFmt(self, &m) && !m.saw_out_fps);
-    pthread_mutex_destroy(&d.mu);
+    pthread_mutex_destroy(&d.mu); pthread_mutex_destroy(&d.dmu);
     puts("movie frame-rate metadata: Configure propagates frame-rate into output format and defaults to 30");
+}
+// Configure for the next movie while a packet of the last one is decoded: the client reset the decoder and then sent an input it still held. The packet must find the decoder as it was before
+// Configure or as Configure leaves it, and what Configure was given must be there afterwards. The order that broke it is forced here, not waited for.
+static _Atomic int hold_open;   // 1: hold the decoder thread once it has made its next H.264 decoder, before it is stored; 2: held, until contended
+static mavc *held_mavc_new(struct movie_vt_control *control) {
+    mavc *a = mavc_new(control); int want = 1;
+    if (atomic_compare_exchange_strong_explicit(&hold_open, &want, 2, memory_order_relaxed, memory_order_relaxed))
+        while (!atomic_load_explicit(&contended, memory_order_relaxed)) sched_yield();
+    return a;
+}
+typedef struct { native_buffer csd[2]; int ch, rate; void *late; pthread_t feeder; } next_movie;   // Configure's MediaData; late: the decoder that gets the held packet while Configure reads it
+static _Atomic int late_sent;
+static void *late_packet(void *self) {
+    assert(!h_movie_SendIn(self, 0, 0, 6, 0, 0));
+    atomic_store_explicit(&late_sent, 1, memory_order_relaxed); return NULL;
+}
+static int next_find_buf(const void *md, const char *key, void **buf) {
+    next_movie *m = (next_movie *)md; int i = !strcmp(key, "csd-0") ? 0 : !strcmp(key, "csd-1") ? 1 : -1;
+    if (m->late) {   // decoded now, or kept waiting by Configure
+        assert(!pthread_create(&m->feeder, NULL, late_packet, m->late)); m->late = NULL;
+        while (!atomic_load_explicit(&late_sent, memory_order_relaxed) && !atomic_load_explicit(&contended, memory_order_relaxed)) sched_yield();
+    }
+    if (i < 0 || !m->csd[i].object) return 0;
+    *buf = &m->csd[i]; return 1;
+}
+static int next_find_i32(const void *md, const char *key, int *value) {
+    const next_movie *m = md; int v = !strcmp(key, "channel-count") ? m->ch : !strcmp(key, "sample-rate") ? m->rate : 0;
+    if (v) *value = v;
+    return v != 0;
+}
+static void configure_lock(void) {
+    static uint8_t packet[] = {0, 0, 0, 1, 0x65, 16}, sps_ab[] = {0, 0, 0, 1, 0x67, 66, 0, 10, 0xd9, 0x0d}, pps_ab[] = {0, 0, 0, 1, 0x68, 0xcb, 0x81, 0x12, 0xc8}, he_aac[] = {0x13, 0x10, 0x56, 0xe5, 0x98};
+    int failed = 0;
+    for (int audio = 0; audio < 2; audio++) {
+        static mdec_t d; d = (mdec_t){.type = audio ? MD_TYPE_AAC : MD_TYPE_AVC, .fmt = audio ? MD_FMT_PCM16 : MD_FMT_NV12, .mode = MD_MODE_CPU, .nout = 4, .started = 1, .w = 16, .h = 16, .ch = 2, .rate = 24000};
+        pthread_mutex_init(&d.mu, NULL); pthread_mutex_init(&d.dmu, NULL); pthread_mutex_init(&d.wmu, NULL); pthread_cond_init(&d.wcv, NULL);
+        pthread_mutex_init(&d.pkm, NULL); pthread_cond_init(&d.pkc, NULL);
+        d.ninfree = md_input_count(&d); for (int i = 0; i < d.ninfree; i++) { d.in[i] = packet; d.infree[i] = i; }
+        G.data = native_data; G.size = native_capacity; G.find_buf = next_find_buf; G.find_i32 = next_find_i32; g_dfthr = 1;
+        contended_mutex = &d.dmu; contended = 0; late_sent = 0;
+        assert(!pthread_create(&d.wk, NULL, md_worker, &d));
+        if (!audio) { assert(!pthread_create(&d.pk, NULL, md_pump_thread, &d)); d.pk_on = 1; }
+        void *self[2] = {NULL, &d}; int idx, left;
+        assert(!h_movie_AcqIn(self, &idx, &left) && !idx && !h_movie_Reset(self));
+        next_movie next = {.csd = {{sps_ab, sizeof sps_ab}, {pps_ab, sizeof pps_ab}}};
+        if (audio) next = (next_movie){.csd = {{he_aac, sizeof he_aac}}, .ch = 2, .rate = 24000, .late = self};
+        else {
+            hold_open = 1; late_packet(self);
+            while (atomic_load_explicit(&hold_open, memory_order_relaxed) != 2) sched_yield();
+        }
+        assert(!h_movie_Configure(self, &next));
+        atomic_store_explicit(&contended, 1, memory_order_relaxed);
+        if (audio) pthread_join(next.feeder, NULL);
+        dm_host_lock(&d.dmu); pthread_mutex_unlock(&d.dmu);   // the late packet is done
+        if (audio && md_out_rate(&d) != 48000) { failed++; printf("FAIL Configure (AAC): the decoder gives %d Hz, not the 48000 of the configuration: it was opened without it\n", md_out_rate(&d)); }   // AAC-LC with SBR
+        if (!audio && (!d.avc->nsps || !d.avc->npps)) { failed++; printf("FAIL Configure (H.264): the decoder has an SPS of %d bytes and a PPS of %d: the movie stays black\n", d.avc->nsps, d.avc->npps); }
+        if (!audio) { pthread_mutex_lock(&d.pkm); d.pk_quit = 1; pthread_cond_signal(&d.pkc); pthread_mutex_unlock(&d.pkm); pthread_join(d.pk, NULL); }
+        contended_mutex = NULL; md_defer_drop(&d); md_job(&d, MDJ_QUIT); pthread_join(d.wk, NULL);
+        for (int i = 0; i < MD_NOUT; i++) free(d.out[i].frm);
+        for (int k = 0; k < 2; k++) free(d.vhdr[k]);
+        pthread_mutex_destroy(&d.mu); pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.wmu); pthread_cond_destroy(&d.wcv); pthread_mutex_destroy(&d.pkm); pthread_cond_destroy(&d.pkc);
+    }
+    memset(&G, 0, sizeof G); fflush(stdout);
+    assert(!failed);
+    puts("movie Configure: a packet sent late, after Reset, is decoded before or after it; the next movie keeps its H.264 parameter sets and its AAC configuration");
 }
 static void color_keys(void) {
     mdec_t d = {.type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .w = 1920, .h = 1080, .avc = mavc_new(NULL)};
@@ -970,6 +1047,8 @@ static void color_keys(void) {
 }
 
 int main(void) {
+    configure_lock();
+    if (getenv("CONFIGURE_ONLY")) return 0;   // the ThreadSanitizer run (tsan-run-movie)
     output_notifications(); output_flush_fence(); output_after_flush_reset();
     dpb_order(); dpb_reordered_b(); dpb_limits(); dpb_adaptive_and_long_term(); pump_due();
     puts("AVC DPB: reference occupancy (sliding-window, adaptive MMCO 1–6, long-term) drives output, with variable/zero PTS, POC and frame_num wraps, IDR/Flush, reordered B-pictures, MBAFF frames, gaps and slot-release pumping");

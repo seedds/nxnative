@@ -646,12 +646,12 @@ run: handoff-wait
 # Sanitizer builds (../../sanitizers/sanitizers.mk): make asan runs every test of run under ASan and UBSan; make tsan-threads runs the tests that start threads under TSan
 # (t_audio_spsc, t_hid and t_svc_memory have their own TSan targets above: tsan, memory-tsan)
 include ../../sanitizers/sanitizers.mk
-.PHONY: asan tsan-threads tsan-threads-run tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-sched
+.PHONY: asan tsan-threads tsan-threads-run tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-movie tsan-run-sched
 asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
 TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_preempt t_hitch_dump t_system_event t_notify_sched t_handoff_wait t_sync_wait t_arbitrate_lock t_ue_heap_span
-TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account t_nfc
+TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account t_nfc t_movie_avc
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
@@ -677,6 +677,9 @@ tsan-run-audio: $(B)/t_audio $(B)/t_audio_in $(B)/t_audio_stats $(B)/t_audio_dev
 	$(B)/t_audio_in
 	$(B)/t_audio_stats
 	$(B)/t_audio_device
+# Configure against a late packet only: output_notifications in the same test counts events exactly, and TSan's timing can deliver one twice
+tsan-run-movie: $(B)/t_movie_avc
+	CONFIGURE_ONLY=1 $(B)/t_movie_avc
 tsan-run-sched: $(B)/t_oe $(B)/t_condvar $(B)/t_preempt $(B)/t_hitch_dump $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_ue_heap_span
 	$(B)/t_oe
 	$(B)/t_condvar
@@ -693,7 +696,7 @@ tsan-run-sched: $(B)/t_oe $(B)/t_condvar $(B)/t_preempt $(B)/t_hitch_dump $(B)/t
 	$(B)/t_ue_heap_span
 	DM_QOS_MAP=1 $(B)/t_notify_sched
 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers
-tsan-threads-run: tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-sched
+tsan-threads-run: tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-movie tsan-run-sched
 $(B)/t_pad_hid: t_pad_hid.c ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_hid.c
 run: $(B)/t_pad_gip $(B)/t_pad_xusb $(B)/t_pad_gip_mac

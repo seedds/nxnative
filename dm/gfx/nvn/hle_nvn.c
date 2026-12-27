@@ -1718,6 +1718,13 @@ NVN(nvnQueueFinalize, void, NVNqueue *q) {
 NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *info) {
     (void)q; if (info) memset(info, 0, sizeof *info); return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
 }
+// The queue's usage counters: what of its command, control, compute and ray-tracing memory the driver used since the last reset. The host keeps its queue state in Metal and
+// writes nothing into that memory (nvnQueueBuilderGetQueueMemorySize), so all four are 0. Indiana Jones and the Great Circle and Super Mario Party Jamboree read them for statistics
+NVN(nvnQueueGetTotalCommandMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
+NVN(nvnQueueGetTotalControlMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
+NVN(nvnQueueGetTotalComputeMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
+NVN_NOPROTO(nvnQueueGetTotalRayTracingMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
+NVN(nvnQueueResetMemoryUsageCounts, void, NVNqueue *q) { (void)q; }
 NVN(nvnQueueFlush, void, NVNqueue *q) { (void)q; }
 NVN(nvnQueueFinish, void, NVNqueue *q) { nvn_queue_finish((queue_t *)q); }
 
@@ -6473,6 +6480,11 @@ NVN_NOPROTO(nvnCommandBufferComputeDirtyTileMap, void, NVNcommandBuffer *c, cons
     h_nvnCommandBufferComputeDirtyTileMapEx(c, &p);
 }
 
+// Compute enable (NVN2): dispatches run while it is on, which is the state a command buffer starts in. Indiana Jones and the Great Circle only turns it on; turning it off is not
+// recorded yet, so later dispatches still run
+NVN_NOPROTO(nvnCommandBufferSetComputeEnable, void, NVNcommandBuffer *c, uint32_t en) {
+    (void)c; if (!(en & 0xff)) { static int once; if (!once++) LOG("[RED] nvnCommandBufferSetComputeEnable 0: dispatches are not skipped"); }
+}
 // Render enable: recorded and evaluated at replay, as the GPU does (OP_RENDER_COND in nvn_mtl.m)
 NVN(nvnCommandBufferSetRenderEnable, void, NVNcommandBuffer *c, uint32_t en) { *REC(c, OP_RENDER_COND, p_render_cond) = (p_render_cond){(en & 0xff) ? 2 : 3, 0, 0}; }
 NVN(nvnCommandBufferSetRenderEnableConditional, void, NVNcommandBuffer *c, NVNconditionalRenderMode m, NVNbufferAddress a) {

@@ -1211,10 +1211,12 @@ static int tex_image_cube_face(GLenum target) { return target >= GL_TEXTURE_CUBE
 static tex_t *tex_image_bound(GLenum target) {
     return target == GL_TEXTURE_2D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_3D || tex_image_cube_face(target) ? bound_tex(target) : NULL;
 }
+static void tex_clear_flush(const tex_t *t);
 // glTexImage2D / glTexImage3D / glCompressedTexImage2D / glCompressedTexImage3D: the level's bytes, converted
 static void tex_image(tex_t *t, GLenum target, GLint level, GLint ifmt, int f, uint32_t w, uint32_t h, uint32_t depth, void *conv, size_t pitch) {
     int face = tex_image_cube_face(target) ? (int)(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
     if (!t || level < 0 || level >= MAXLV) { RED1("glTexImage target %#x level %d with no texture bound", target, level); free(conv); return; }
+    if (conv) tex_clear_flush(t);
     uint32_t w0 = level ? w << level : w, h0 = level ? h << level : h, d0 = target == GL_TEXTURE_3D && level ? depth << level : depth;
     if (level == 0 && (t->fmt != f || t->w != w || t->h != h || t->d != depth) && (t->made || t->defined)) tex_drop(t);   // level 0 respecified: a new texture
     if (!t->made && !t->defined) { t->fmt = f; t->w = level ? umax(w0, 1) : w; t->h = level ? umax(h0, 1) : h; t->d = target == GL_TEXTURE_3D && level ? umax(d0, 1) : depth; }
@@ -1380,6 +1382,15 @@ static int pass_ensure(void) {
 // Clears no draw followed: a pass that only clears
 static void clears_flush(void) {
     if (g_pend_clear.bits) { GLuint keep = S.fb; S.fb = g_pend_clear.fb; pass_end(); pass_begin(-1); pass_end(); S.fb = keep; }
+}
+// Before the CPU writes texture t or mipmaps are made from it: a clear that waits for the next pass and covers t comes first in GL's order, so it is encoded now. Later it would wipe the
+// upload. A clear of the window or of other images goes on waiting: clearing and then uploading is common, and costs no pass of its own
+static void tex_clear_flush(const tex_t *t) {
+    const fb_t *f = g_pend_clear.bits ? fb_of(g_pend_clear.fb) : NULL;
+    if (!f) return;
+    int hit = (g_pend_clear.bits & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && (f->depth.tex == t || f->stencil.tex == t);
+    for (int i = 0; i < NGL_COLORS; i++) if ((g_pend_clear.colors >> i & 1) && f->draw[i]) hit |= f->col[f->draw[i] - 1].tex == t;
+    if (hit) clears_flush();
 }
 // Detach a deleted texture (kind=1) or renderbuffer (kind=2) from a currently bound framebuffer,
 // flushing any pending clear on that framebuffer and closing an open pass first.
@@ -3271,6 +3282,7 @@ static void teximg_impl(const teximg_args *a) {
             size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
             if (!unpack_resolve(a->pixels, need, &src)) return;
             size_t pitch; void *conv = pixels_convert(src, a->w, a->h, a->format, a->type, f, cv, &pitch);
+            tex_clear_flush(t);
             if (!t->made) {   // into a level not made yet: patch the pending copy
                 level_t *l = &t->pend[face][a->level < MAXLV ? a->level : 0];
                 if (l->data && a->x + a->w <= (GLint)l->w && a->y + a->h <= (GLint)l->h && g_fmt[f].kind != K_BLOCK)
@@ -3517,6 +3529,7 @@ static void tex3d_impl(const tex3d_args *a) {
         if (!unpack_resolve(a->pixels, need, &src) || !src) return;
         size_t pitch; void *conv = pixels_convert(src, a->w, a->h * a->d, a->format, a->type, f, cv, &pitch);   // the layers one after the other
         size_t layer = pitch * fmt_rows(f, a->h);
+        tex_clear_flush(t);
         // Before the Metal texture is made, patch the pending level in place so levels defined afterwards (allocate + fill level 0, then level 1, ...) are kept
         if (!t->made && !t->slevels) {
             level_t *l = &t->pend[0][a->level];
@@ -3635,7 +3648,9 @@ GL_SPLIT_STACK(glCompressedTextureSubImage2D, void, 8, GLuint name, GLint level,
 }
 // Mipmaps from level 0, in command order (after the draws that rendered level 0 this frame): a texture of one level gets its full chain first, level 0 copied over
 static void tex_generate_mipmap(tex_t *t) {
-    if (!t || (!t->made && !tex_make(t, 0)) || !t->tex) return;
+    if (!t) return;
+    tex_clear_flush(t);
+    if ((!t->made && !tex_make(t, 0)) || !t->tex) return;
     if (g_fmt[t->fmt].kind != K_COL) { RED1("glGenerateMipmap of a %s texture not implemented", g_fmt[t->fmt].name); return; }
     id<MTLCommandBuffer> cb;
     if (t->use >= g_serial) { pass_end(); cb = cb_get(); } else { cb = [g_q commandBuffer]; cb.label = @"gl mipmaps"; }

@@ -3522,6 +3522,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `t_gl_imports` (`test_fate_calls`): Metal readback of float-to-RGBA8, BGRA ordering, normalized single-channel data, byte-to-half-float, NULL, unpack-state independence and the two ordered clears.
 - **Found on:** synthetic readback cases while reviewing [Fate/hollow ataraxia REMASTERED's new texture-clear entry](https://github.com/seedds/nxnative/pull/2819).
 
+### A GL clear wipes a texture upload that came after it
+
+- **Symptom:** a texture that the game clears as a render target and then writes with the CPU (an atlas, a minimap, a glyph page) shows only the clear colour. Or a mipmapped render target keeps its old picture in the small levels after a clear and `glGenerateMipmap`. No red line.
+- **Cause:** a whole-image `glClear` waits to become the next pass's load action. `glTexImage2D` and `glTexImage3D` with data, their `Sub` forms and `glGenerateMipmap` worked on the attached texture at once, so the clear landed on top of the upload, and the mipmaps came from the content before the clear. `glClearTexImage`, copies, blits and readbacks already encoded the clear first.
+- **Fix:** `tex_clear_flush` encodes the waiting clear before such a call when it covers that texture (one of its cleared colour, depth or stencil images). A clear of the window or of other images goes on waiting, so clearing and then uploading costs no pass of its own. Compressed textures need nothing: they are never render targets.
+- **Check:** `t_gl_imports` (`test_upload_after_clear`, its GPU run): eleven writes after a clear, each compared with the same calls and a `glFlush` between, and three clears that have to go on waiting.
+- **Found on:** reading the code; no game is known to hit it.
+
 ### GLSL source translated offline and found by hash
 
 - Shaders are GLSL source compiled at run time with `glShaderSource` / `glCompileShader`. `gl_shaders.py` translates them offline: glslang (`-V -R`: relaxed Vulkan rules gather the loose uniforms into one `gl_DefaultUniformBlock`, whose member offsets the table lists) → SPIR-V → SPIRV-Cross. The host finds each shader by the hash of its text and its stage. Varyings are matched by name, as GL links them: `[[user(locnN)]]` becomes `[[user(<name>)]]`, so a vertex and a fragment shader translated apart still meet. `--fixup-clipspace` maps GL's clip z to Metal's.

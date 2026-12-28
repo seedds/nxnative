@@ -3078,6 +3078,92 @@ static void test_delete_framebuffer_flushes_deferred_clear(void) {
     h_glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
+// A whole-image glClear waits to become the next pass's load action. What writes the cleared texture from the CPU meanwhile, and glGenerateMipmap, which reads it, come after the clear in GL's
+// order: each case has to give the picture it gives with a glFlush right after the clear. The cleared texture is 4x4; an upload into a part covers its 2x2 corner
+static int test_upload_after_clear(void) {
+    enum { SUB, SUB_NAMED, IMAGE, IMAGE_RESIZE, SECOND, FACE, LAYER, LAYERS, DEPTH, MIPMAP };
+    enum { GREY = 0xff808080u, RED = 0xff0000ffu, BLUE = 0xffff0000u, D25 = 0x3e800000u /* 0.25f */, D75 = 0x3f400000u /* 0.75f */ };
+    static const struct { const char *name; int how; GLenum target, fmt; uint32_t corner, rest; } cases[] = {
+        {"glTexSubImage2D", SUB, GL_TEXTURE_2D, GL_RGBA8, BLUE, RED},
+        {"glTexSubImage2D, sRGB texture", SUB, GL_TEXTURE_2D, GL_SRGB8_ALPHA8, BLUE, RED},
+        {"glTextureSubImage2D", SUB_NAMED, GL_TEXTURE_2D, GL_RGBA8, BLUE, RED},
+        {"glTexImage2D of the same size", IMAGE, GL_TEXTURE_2D, GL_RGBA8, BLUE, BLUE},
+        {"glTexImage2D of another size", IMAGE_RESIZE, GL_TEXTURE_2D, GL_RGBA8, BLUE, BLUE},
+        {"glTexSubImage2D into the second colour image", SECOND, GL_TEXTURE_2D, GL_RGBA8, BLUE, RED},
+        {"glTexSubImage2D into a cube face", FACE, GL_TEXTURE_CUBE_MAP, GL_RGBA8, BLUE, RED},
+        {"glTexSubImage3D into an array layer", LAYER, GL_TEXTURE_2D_ARRAY, GL_RGBA8, BLUE, RED},
+        {"glTexImage3D of the same size", LAYERS, GL_TEXTURE_2D_ARRAY, GL_RGBA8, BLUE, BLUE},
+        {"glTexSubImage2D into a depth texture", DEPTH, GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, D75, D25},
+        {"glGenerateMipmap, level 1", MIPMAP, GL_TEXTURE_2D, GL_RGBA8, RED, RED},
+    };
+    dev_init();
+    EGLContext ctx = h_eglCreateContext(NULL, NULL, NULL, NULL); assert(ctx);
+    assert(h_eglMakeCurrent(NULL, NULL, NULL, ctx));
+    uint32_t grey[2 * 16], up[64]; GLuint tex[2], fb;
+    for (int i = 0; i < 32; i++) grey[i] = GREY;
+    h_glClearColor(1, 0, 0, 1); h_glClearDepthf(0.25f);
+    unsigned bad = 0, n = sizeof cases / sizeof *cases;
+    for (unsigned i = 0; i < n; i++) for (int flush = 1; flush >= 0; flush--) {
+        const int how = cases[i].how, array = how == LAYER || how == LAYERS, size = how == IMAGE_RESIZE ? 8 : 4, level = how == MIPMAP, slice = how == FACE ? 2 : array;
+        const GLenum target = cases[i].target, fmt = cases[i].fmt, image = how == FACE ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + 2 : target;
+        const GLenum format = how == DEPTH ? GL_DEPTH_COMPONENT : GL_RGBA, type = how == DEPTH ? GL_FLOAT : GL_UNSIGNED_BYTE;
+        for (int k = 0; k < 64; k++) up[k] = cases[i].corner;
+        h_glGenTextures(2, tex); h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        for (int k = how == SECOND; k >= 0; k--) {   // tex[0] is the one written to
+            const GLenum slot = how == DEPTH ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0 + (how == SECOND && !k);
+            h_glBindTexture(target, tex[k]);
+            if (array) h_glTexImage3D(target, 0, (GLint)fmt, 4, 4, 2, 0, format, type, grey);
+            else for (GLenum f = 0; f < (how == FACE ? 6 : 1); f++) h_glTexImage2D(how == FACE ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : target, 0, (GLint)fmt, 4, 4, 0, format, type, grey);
+            if (array) h_glFramebufferTextureLayer(GL_FRAMEBUFFER, slot, tex[k], 0, slice);
+            else h_glFramebufferTexture2D(GL_FRAMEBUFFER, slot, image, tex[k], 0);
+        }
+        if (how == SECOND) { const GLenum both[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1}; h_glDrawBuffers(2, both); }
+        h_glClear(how == DEPTH ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT); assert(g_pend_clear.bits);
+        if (flush) h_glFlush();
+        switch (how) {
+            case SUB_NAMED: h_glTextureSubImage2D(tex[0], 0, 0, 0, 2, 2, format, type, up); break;
+            case IMAGE: case IMAGE_RESIZE: h_glTexImage2D(target, 0, (GLint)fmt, size, size, 0, format, type, up); break;
+            case LAYER: h_glTexSubImage3D(target, 0, 0, 0, slice, 2, 2, 1, format, type, up); break;
+            case LAYERS: h_glTexImage3D(target, 0, (GLint)fmt, 4, 4, 2, 0, format, type, up); break;
+            case MIPMAP: h_glGenerateMipmap(target); break;
+            default: h_glTexSubImage2D(image, 0, 0, 0, 2, 2, format, type, up); break;
+        }
+        h_glFinish(); assert(tex_make(tex_of(tex[0]), 0));   // storage of another size is made at its first use
+        const int w = size >> level; uint32_t wrong = 0, corner, rest;
+        id<MTLBuffer> out = [g_dev newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared]; const uint32_t *px = out.contents;
+        id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:tex_of(tex[0])->tex sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, w, 1)
+                  toBuffer:out destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * w * 4];
+        [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        corner = px[0]; rest = px[w * w - 1];
+        for (int y = 0; y < w; y++) for (int x = 0; x < w; x++) wrong += px[y * w + x] != (x < 2 && y < 2 ? cases[i].corner : cases[i].rest);
+        if (wrong) {
+            fprintf(stderr, "clear, %s%s: corner %08x, rest %08x; expected %08x, %08x\n", flush ? "glFlush, " : "", cases[i].name, corner, rest, cases[i].corner, cases[i].rest);
+            bad++;
+        }
+        h_glBindTexture(target, 0); h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(2, tex);
+    }
+
+    // A clear that does not cover the texture goes on waiting: one of the window, one of another texture, and one that leaves the texture out by glDrawBuffers
+    EGLSurface win = h_eglCreateWindowSurface(NULL, NULL, NULL, NULL); assert(win);
+    h_glGenTextures(2, tex); h_glGenFramebuffers(1, &fb);
+    for (int k = 0; k < 2; k++) { h_glBindTexture(GL_TEXTURE_2D, tex[k]); h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, grey); }   // tex[1] stays bound
+    for (int k = 0; k < 3; k++) {
+        h_glBindFramebuffer(GL_FRAMEBUFFER, k ? fb : 0);
+        if (k) h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k - 1, GL_TEXTURE_2D, tex[k - 1], 0);
+        h_glClear(GL_COLOR_BUFFER_BIT); assert(g_pend_clear.bits);
+        uint64_t passes = g_n_pass;
+        h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, up); h_glGenerateMipmap(GL_TEXTURE_2D);
+        assert(g_pend_clear.bits && g_n_pass == passes);
+    }
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0); h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(2, tex);
+    assert(h_glGetError() == GL_NO_ERROR);
+    assert(h_eglDestroySurface(NULL, win));
+    assert(h_eglReleaseThread());
+    assert(h_eglDestroyContext(NULL, ctx));
+    printf("GL uploads and mipmaps after a clear: %u of %u right\n", 2 * n - bad, 2 * n); return bad != 0;
+}
+
 static void test_framebuffer_attachment_ownership(void) {
     dev_init();
     const uint8_t green[4]   = {0, 255, 0, 255};
@@ -3833,6 +3919,7 @@ int main(int argc, char **argv) {
     test_doom3();
     test_packed_uploads();
     test_unpack_skip();
+    if (!cpu && test_upload_after_clear()) return 1;
     if (!cpu && test_framebuffer_srgb()) return 1;
     if (!cpu) test_lod_bias();
     test_sampler_objects(!cpu);

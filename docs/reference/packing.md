@@ -911,11 +911,11 @@
 
 ### A generated profile omits the OpenGL library from the app
 
-- **Symptom:** the Mac or iOS build reports that it translated the OpenGL shaders for an NVN game, but the installed app has no supplemental GL library and its OpenGL draws are missing.
-- **Cause:** the packer generates a working profile when the registered profile has no committed NVN shader map. That derivation copied the build and settings but dropped `gl_capture.tsv`. Both packers use the list to decide whether the game needs the GL library alongside its NVN shaders.
-- **Fix:** a shader-only derivation keeps the registered GL capture list. A derivation for another build still starts without it. Refreshing copied files updates or removes the list without discarding the generated NVN shader tables.
-- **Check:** `test_nsp_incremental` covers copying, updating, removing and excluding the list for another build.
-- **Found on:** [NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO 1.1.0](../../dm/games/01003F800CF5C000/README.md), during app packaging.
+- **Symptom:** the Mac or iOS app lacks the supplemental OpenGL library for an NVN game despite a previous GL capture. Rebuilding a derived profile after a prewarm list update can also repeat the GL capture.
+- **Cause:** both packers look for `gl_capture.tsv`. A shader-only derivation dropped the registered list. For an unregistered build, refreshing copied files discarded the list generated during that build's GLSLC boot. With the NVN capture cached, the missing GL shaders in `logs/glslc_capture.log` usually triggered another boot. Without that log the packer could miss GL altogether. If the list survived but the captured files were gone, the GL boot lost the default button presses.
+- **Fix:** a shader-only derivation follows updates and removals of the registered list. A different build starts without that list and records its own stages. When the split key still matches, `derive_profile` keeps that generated list alongside the NVN tables. A provisional or derived build uses the default presses even when recapturing a listed stage, while registered builds (including shader-only derivations) do not. An explicit `gl_capture_route` still takes precedence.
+- **Check:** `test_nsp_incremental` covers changes to the registered list, its exclusion from another build, keeping a derived build's generated `gl_capture.tsv` across copied-file refreshes (and wiping it when split inputs change), and passing default keys on recapture for derived/provisional builds only (with `gl_capture_route` taking precedence).
+- **Found on:** [NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO 1.1.0](../../dm/games/01003F800CF5C000/README.md) during app packaging (shader-only derivation). The copied-file refresh and recapture cases were reproduced with packer fixtures.
 
 ### A program of a multi-program game mounts the wrong DLC
 

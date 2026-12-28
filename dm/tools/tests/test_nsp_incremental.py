@@ -274,6 +274,32 @@ class DeriveProfile(Base):
         self.derive()
         self.assertFalse(copied.exists())
 
+    def test_derived_profile_keeps_generated_gl_capture_list_across_copied_file_refresh(self):
+        self.derive()
+        self.later_stages()
+        generated = '# GLSL shader stages captured during GLSLC boot\n5af104ec5292c8b1.vert\nb415201fc53812c3.frag\n'
+        (self.pdir / 'gl_capture.tsv').write_text(generated)
+
+        # Updating or removing a copied file keeps both the NVN split tables and the derived build's own GL capture list.
+        (self.src / 'pso_manifest.tsv').write_text('S\tk3\tpixel\n')
+        self.derive()
+        self.assert_kept()
+        self.assertEqual((self.pdir / 'gl_capture.tsv').read_text(), generated)
+        self.assertEqual((self.pdir / 'pso_manifest.tsv').read_text(), 'S\tk3\tpixel\n')
+
+        (self.src / 'pso_manifest.tsv').unlink()
+        (self.src / 'gl_capture.tsv').write_text('0123456789abcdef.vert\n')   # registered list stays ignored by another build
+        self.derive()
+        self.assert_kept()
+        self.assertEqual((self.pdir / 'gl_capture.tsv').read_text(), generated)
+        self.assertFalse((self.pdir / 'pso_manifest.tsv').exists())
+
+        # Changing a split input still starts fresh without carrying the previous build's capture list.
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'pad_layout\tfull\n')
+        self.derive()
+        self.assert_fresh()
+        self.assertFalse((self.pdir / 'gl_capture.tsv').exists())
+
     def test_derived_main_without_frame_step_stubs_keeps_the_games_step(self):
         source = self.src / 'game.tsv'; source.write_text(source.read_text() + 'fps_target\t60\n')
         (self.src / 'patches.py').write_text(f'def frame_step(ctx): pass\nFRAME_STEP = {{"{BID}": frame_step}}\n')   # stubs for the registered main only, never run
@@ -2325,6 +2351,75 @@ class GlslcCapture(Base):
         self.assertEqual(seen['DM_KEYS'], nsp.GLSLC_KEYS)
         self.assertEqual(nsp.record_gl_capture(g, cap, 'at run time'), ['5af104ec5292c8b1.vert'])
         self.assertEqual(nsp.capture_wanted(g, 'gl'), {'5af104ec5292c8b1.vert'})
+
+        # An explicit gl_capture_route still takes precedence over default_keys.
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'gl_capture_route\t24:Down,25:A\n')
+        shutil.rmtree(ex / 'gl_capture')
+        seen.clear()
+        with (mock.patch.object(nsp, 'require_glslang'), mock.patch.object(nsp, 'build_mac_host'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'),
+              mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout='', stderr=''))):
+            nsp.capture_shaders(REPO, ex, self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src), 'gl', default_keys=nsp.GLSLC_KEYS)
+        self.assertEqual(seen['DM_KEYS'], '24:Down,25:A')
+
+    def test_nvn_gl_recapture_default_keys_follow_own_profile(self):
+        class Stop(Exception): pass
+        dump = self.tmp / 'dump'; (dump / 'base/exefs').mkdir(parents=True); (dump / 'base/romfs').mkdir(parents=True)
+        npdm = bytearray(0xa0); npdm[0:4] = b'META'; npdm[0xc] = 1
+        npdm[0x70:0x78] = (0x80).to_bytes(4, 'little') + (0x20).to_bytes(4, 'little')
+        npdm[0x80:0x84] = b'ACI0'; npdm[0x90:0x98] = TID.to_bytes(8, 'little')
+        (dump / 'base/exefs/main.npdm').write_bytes(bytes(npdm))
+        (dump / 'base/romfs/placeholder').write_bytes(b'x')
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'ipa\tTest.ipa\n')
+        src_stub = {'graphics': ('nvn', 'NVN'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''),
+                    'gl_capture': (False, ''), 'gl_fixed': (False, ''), 'ue_decode': (False, ''),
+                    'oodle_packs': (False, ''), 'ue_legacy': (False, '')}
+
+        def run_to_gl_capture(label, bid, *, preseed_derived=False, trigger_shader_only=False):
+            work = self.tmp / f'work_{label}'
+            nso(dump / 'base/exefs/main', bid)
+            seen = {}
+            def fake_extract(ex, ver, src, app, total=None):
+                d = ex / ver; (d / 'ExeFS').mkdir(parents=True, exist_ok=True); (d / 'RomFS').mkdir(exist_ok=True)
+                nso(d / 'ExeFS/main', bid)
+                if preseed_derived:
+                    pdir = work / 'profile' / f'{TID:016X}'
+                    nsp.derive_profile(game.Game(self.src), pdir, ver, d, ['main'])
+                    (pdir / 'gl_capture.tsv').write_text('5af104ec5292c8b1.vert\n')
+                return d
+            def fake_split(*a, **k):
+                if trigger_shader_only:
+                    a[11]()   # derive_dlc -> derive_shader_tables sets derived on a registered shader-only build
+                return 'pkey'
+            def fake_capture(*a, **k):
+                seen['default_keys'] = k.get('default_keys', '')
+                return work / 'extract/v0/gl_capture'
+            args = nsp.parse_args([str(dump), '--platform', 'mac', '--work-dir', str(work), '--title-id', f'{TID:016X}'])
+            with mock.patch.dict(os.environ, {'DM_GAMES_DIR': str(self.tmp / 'games')}), \
+                 mock.patch.multiple(
+                     nsp, find_repo=mock.Mock(return_value=REPO), WORK_DIR='', PROD_KEYS='', PROFILE_OUT='',
+                     apple_silicon=mock.Mock(return_value=True), check_prereqs=mock.Mock(), check_metal=mock.Mock(),
+                     extract_dump=mock.Mock(side_effect=fake_extract), check_formats=mock.Mock(),
+                     check_versions_aarch64=mock.Mock(), build_sources=mock.Mock(return_value=src_stub),
+                     extract_aoc=mock.Mock(return_value=None), rewrite=mock.Mock(side_effect=lambda *a, **k: a[6]),
+                     chain_header=mock.Mock(), split_shaders=mock.Mock(side_effect=fake_split),
+                     build_shaders=mock.Mock(return_value=work / 'shader'),
+                     capture_shaders=mock.Mock(side_effect=fake_capture),
+                     record_gl_capture=mock.Mock(side_effect=AssertionError('should not overwrite existing gl_capture.tsv')),
+                     build_gl_shaders=mock.Mock(side_effect=Stop()),
+                     ask=mock.Mock(side_effect=AssertionError('asked')),
+                 ):
+                with self.assertRaises(Stop): nsp.main(args)
+            return seen
+
+        # Derived build (own=True) whose generated gl_capture.tsv survived a fresh extraction still gets GLSLC_KEYS.
+        got_derived = run_to_gl_capture('derived', BID2, preseed_derived=True)
+        self.assertEqual(got_derived['default_keys'], nsp.GLSLC_KEYS)
+
+        # Registered build (own=False) that derives shader-only tables mid-split keeps empty default_keys.
+        (self.src / 'gl_capture.tsv').write_text('5af104ec5292c8b1.vert\n')
+        got_shader_only = run_to_gl_capture('shader_only', BID, trigger_shader_only=True)
+        self.assertEqual(got_shader_only['default_keys'], '')
 
 
 class GlslcCacheCoverage(Base):

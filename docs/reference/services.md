@@ -2387,6 +2387,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Check:** `t_web_apple` runs `web_apple.m`'s `SHIM` (`close()`, `window.close()`, duplicate `close()` and `nx.endApplet()`) through `DmWebBox`'s `script:` handler; `t_web_stack` checks exit reason 4 with no last URL through `ShowOfflineHtmlPage`; a standalone `WKWebView` check verified `close()` and `window.close()` end with reason 4 end-to-end. On BioShock Remastered (M1 Pro, [PR #3262](https://github.com/seedds/nxnative/pull/3262)), `DM_SAVE` pointing at an empty APFS folder accepts `termsofservice.html` and `privacypolicy.html` (both logging `the page ended: exit reason 4`), writes `FirstRun.nx` and reaches the title at 30 fps.
 - **Found on:** BioShock Remastered (`0100AD10102B2000`, [PR #3247](https://github.com/seedds/nxnative/pull/3247)) and BioShock 2 Remastered (`01002620102C6000`, [PR #3261](https://github.com/seedds/nxnative/pull/3261)), diagnosed by Stephen Schloesser in [PR #3262](https://github.com/seedds/nxnative/pull/3262); [BioShock Infinite: The Complete Edition](../../dm/games/0100D560102C8000/README.md) ships the same bare-`close()` `termsofservice.js` / `privacypolicy.js` pair.
 
+### An offline page that failed to load stayed over the game
+
+- **Symptom:** the log has `[RED] web: the page could not be shown (…); the stand-in answers` for a page that was already shown. The game goes on, but on the Mac its window takes no more clicks and on the iPhone and iPad touches beside the controls do nothing, until another page opens or the game is quit. Nothing is seen: a page that did not load is transparent.
+- **Cause:** `dm_web_failed` hands the session to the stand-in (`g_web_real` = 0), and `web_return` closed the view only of a page that is still real. So nobody closed it, and it kept its place over the game, its hold on touches (`front_web_touch`) and its 60 Hz input timer.
+- **Fix:** `dm_web_failed` closes the view as it gives the page up, shown or still hidden. The load error is the page's last report (`failed:` in `web_apple.m`), as each of its other ends is. The game still gets exit reason 0 for it; which reason a console gives is not known.
+- **Check:** `t_web_stack` (`failed_pages`: shown, hidden, after the end, started again, and the call that waits) and `t_web_apple` (one report). What WebKit reports as a load error was checked with a real `WKWebView` in a window that was not shown (macOS 26.6): a file type the host does not name (`.xhtml`, no extension; "Frame load interrupted") and `window.stop()` while loading; not a page whose script goes on to another page.
+- **Found on:** reading the code; no game is known to show it.
+
 ### Every undrawn extension code point is a ring
 
 - **Symptom:** a crash in the font engine at boot with the null glyph, from a code point no message uses (`main+0x62d20` on 1.0.0, `main+0x63780` on 1.1.4); `?` in text for an icon the stand-in does not draw.

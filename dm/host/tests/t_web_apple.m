@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <stdio.h>
 
-static int ended, url_set;
+static int ended, failed, url_set;
 static uint32_t last_reason;
 
 void *front_metal_layer(void) { return NULL; }
@@ -13,7 +13,7 @@ void front_web_detach(DmView *box) { (void)box; }
 void dm_input_peek(uint64_t *b, int32_t a[4]) { *b = 0; a[0] = a[1] = a[2] = a[3] = 0; }
 void dm_web_message(const char *msg, size_t n) { (void)msg; (void)n; }
 void dm_web_ended(uint32_t reason, const char *url) { ended++; last_reason = reason; url_set = url != NULL; }
-void dm_web_failed(const char *why) { (void)why; }
+void dm_web_failed(const char *why) { (void)why; failed++; }
 int dm_audio_muted(void) { return 0; }
 
 @interface FakeScriptMessage : NSObject
@@ -51,6 +51,18 @@ static void run_js_close(NSString *js, uint32_t want_reason) {
     assert(box.closed && !box.shown && !front_web_touch());
 }
 
+// A load error is the page's last report: what its scripts or WebKit still send belongs to no session of the game
+static void load_error_reported_once(void) {
+    DmWebBox *box = [DmWebBox new]; WKWebView *wv = box.web; WKNavigation *nav = nil;
+    ended = failed = 0;
+    NSError *e = [NSError errorWithDomain:@"WebKitErrorDomain" code:102 userInfo:nil];
+    [box webView:wv didFailProvisionalNavigation:nav withError:e];
+    [box webView:wv didFailNavigation:nav withError:e];
+    FakeScriptMessage *m = [FakeScriptMessage new]; m.body = @{@"k": @"end", @"r": @0};
+    [box script:(WKScriptMessage *)m];
+    assert(failed == 1 && ended == 0);
+}
+
 int main(void) {
     @autoreleasepool {
         run_js_close(@"close();", 4);
@@ -63,7 +75,8 @@ int main(void) {
                       "nx.footer.setAssign('R', 'Next', function () { seen += 'R'; });"
                       "nx.footer.setAssign('A', 'OK', function () { if (seen === 'LR') close(); });"
                       "__dm.pad(64,0,0,0,0); __dm.pad(128,0,0,0,0); __dm.pad(1,0,0,0,0);", 4);
-        puts("t_web_apple: close(), window.close(), duplicate close, nx.endApplet() and footer assignments passed");
+        load_error_reported_once();
+        puts("t_web_apple: close(), window.close(), duplicate close, nx.endApplet(), footer assignments and load errors passed");
     }
     return 0;
 }

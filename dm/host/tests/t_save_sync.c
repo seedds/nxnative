@@ -30,6 +30,8 @@
 //        or when there is no save; the oldest beyond 10 go while sync's backups and player folders stay; an unwritable backups folder does not stop the game;
 //        with sync on, the copy is the save the game starts from (the cloud's when it came in); after a pull that did not finish, the copy is this device's save put back,
 //        and a save the mount refuses (a journal that cannot be put back or read) is not copied
+//   (20b) the game calls ExtendSaveData (or ExtendDeviceSaveData) before its first save mount: the cloud's newer save comes in all the same and stays in the cloud, with a
+//        front end that asks and without one, for a user the front end did not pick and for the device save; the size the game was given stays; a pull cut short is put back first
 #include "../save_sync.h"
 static int test_snapshot_committed_unlocked(const char *save, const char *snap);
 #define ss_snapshot_committed_unlocked test_snapshot_committed_unlocked
@@ -326,6 +328,25 @@ static int run_unsent(const char *save, const char *cloud, const char *file, con
     int st = child_status(p);
     if (reach != READABLE && cf) chmod(cf, 0644);
     return st;
+}
+// A start in which the game extends its save (user -1: the device save) before it mounts any, then with `mount` mounts it and flushes. In a child as every start is: the first
+// use of a save in a process syncs it, once. 1: the extension failed, 2: the mount failed, plus NOT_SENT; -1 or anything else: the host stopped the game
+static int extend_start(const char *save, const char *cloud, const char *choice, int user, int size_mb, int journal_mb, int mount) {
+    fflush(stdout); fflush(stderr);
+    pid_t p = fork();
+    if (!p) {
+        const uint64_t uid[2] = {DM_UID0 + (uint64_t)(user < 0 ? 0 : user), DM_UID1};
+        t_game_imports = dual_save_imports;
+        setenv("DM_SAVE", save, 1);
+        if (cloud) setenv("DM_SAVE_SYNC", cloud, 1); else unsetenv("DM_SAVE_SYNC");
+        if (choice) setenv("DM_SAVE_SYNC_CHOICE", choice, 1); else unsetenv("DM_SAVE_SYNC_CHOICE");
+        int64_t size = (int64_t)size_mb << 20, journal = (int64_t)journal_mb << 20;
+        int bad = (user < 0 ? h_fs_ExtendDeviceSave(size, journal) : h_fs_ExtendSave(uid, size, journal)) != RES_OK;
+        if (mount && (user < 0 ? h_fs_MountDeviceSave("save") : h_fs_MountSave("save", uid)) != RES_OK) bad += 2;
+        if (mount && cloud && save_sync_flush(10000) != 1) bad += NOT_SENT;
+        fflush(stdout); fflush(stderr); _exit(bad);
+    }
+    return child_status(p);
 }
 // DM_SAVE_SYNC_CHOICE for the cloud's save as it is now: "<side>:<its hash>"
 static const char *choice_of(const char *side, const char *cf) {
@@ -972,10 +993,9 @@ int main(int argc, char **argv) {
         // Account extension (96/4) + progress file round-trips through ss_pack/ss_read without inventing a device record
         snprintf(src, sizeof src, "%s/src/save", croot); mkd(src);
         snprintf(p, sizeof p, "%s/progress.dat", src); put(p, "slot1"); set_mtime(p, 1000000100);
-        setenv("DM_SAVE", src, 1);
         ss_meta m0, m1, mdev;
         CHECK(!ss_scan(src, &m0) && m0.files == 1, "cap: initial scan before extend");
-        CHECK(h_fs_ExtendSave(uid1, 96 << 20, 4 << 20) == RES_OK, "cap: extend account save to 96/4 MiB");
+        CHECK(extend_start(src, NULL, NULL, 0, 96, 4, 0) == 0, "cap: extend account save to 96/4 MiB");
         CHECK(!ss_scan(src, &m1) && m1.files == 1 && m1.bytes == m0.bytes && strcmp(m1.hash, m0.hash) != 0,
               "cap: account capacity-only change alters hash without changing file count or bytes");
         snprintf(bnd, sizeof bnd, "%s/acc.dmsync", croot);
@@ -991,8 +1011,7 @@ int main(int argc, char **argv) {
         CHECK(!ss_scan(p, &m2) && !strcmp(m2.hash, m1.hash), "cap: restored directory scans to the same hash");
 
         // Independent device extension (48/4) even with no save_device/ directory (ACNH layout)
-        setenv("DM_SAVE", src, 1);
-        CHECK(h_fs_ExtendDeviceSave(48 << 20, 4 << 20) == RES_OK, "cap: extend device save to 48/4 MiB");
+        CHECK(extend_start(src, NULL, NULL, -1, 48, 4, 0) == 0, "cap: extend device save to 48/4 MiB");
         CHECK(!ss_scan(src, &mdev) && mdev.files == 1 && strcmp(mdev.hash, m1.hash) != 0,
               "cap: device capacity-only change alters hash independently");
         snprintf(bnd, sizeof bnd, "%s/both.dmsync", croot);
@@ -1007,8 +1026,7 @@ int main(int argc, char **argv) {
         // Device-only extension (no account .size) round-trips without affecting account size
         snprintf(devonly, sizeof devonly, "%s/devonly/save", croot); mkd(devonly);
         snprintf(p, sizeof p, "%s/island.dat", devonly); put(p, "island");
-        setenv("DM_SAVE", devonly, 1);
-        CHECK(h_fs_ExtendDeviceSave(48 << 20, 4 << 20) == RES_OK, "cap: device-only extend");
+        CHECK(extend_start(devonly, NULL, NULL, -1, 48, 4, 0) == 0, "cap: device-only extend");
         snprintf(bnd, sizeof bnd, "%s/devonly.dmsync", croot);
         CHECK(!ss_pack(devonly, DM_GAME_ID, bnd, &m2), "cap: pack device-only extended save");
         snprintf(dst3, sizeof dst3, "%s/dst3", croot); mkd(dst3);
@@ -1066,7 +1084,7 @@ int main(int argc, char **argv) {
         snprintf(q, sizeof q, "%s/.hash", back); unlink(q);
         CHECK(session(CB, NULL, NULL, NULL) == 0 && backups(CB, "start") == 2, "cap sync: start backup deduplicates via ss_scan with save.size");
         // Extending device capacity offline triggers a new start copy on next start (capacity-only change detected)
-        CHECK(h_fs_ExtendDeviceSave(48 << 20, 4 << 20) == RES_OK, "cap sync: extend device save offline on Device B");
+        CHECK(extend_start(CB, NULL, NULL, -1, 48, 4, 0) == 0, "cap sync: extend device save offline on Device B");
         CHECK(session(CB, NULL, NULL, NULL) == 0 && backups(CB, "start") == 3, "cap sync: device capacity-only change creates a new start backup");
         backup_of(CB, "start", back, sizeof back);
         snprintf(p, sizeof p, "%s/save.size", back); snprintf(q, sizeof q, "%s/save_device.size", back);
@@ -1093,6 +1111,69 @@ int main(int argc, char **argv) {
         backup_of(CB, "start", back, sizeof back);
         snprintf(p, sizeof p, "%s/save.size", back); snprintf(q, sizeof q, "%s/save_device.size", back);
         CHECK(*back && !exists(p) && !exists(q), "cap sync: start backup of restored older bundle holds no stale size records");
+
+        printf("(20b) ExtendSaveData before the first save mount\n");
+        static const struct { const char *what, *choice; int user, ext, jrn; } first[] = {
+            {"a front end that asks", "ask", 0, 96, 4},   // the size the cloud's save already has
+            {"no front end", NULL, 0, 96, 4},
+            {"no front end, larger than the cloud's", NULL, 0, 112, 4},
+            {"user 2, not the one picked", "ask", 1, 96, 4},
+            {"the device save", NULL, -1, 48, 4},
+        };
+        for (size_t k = 0; k < sizeof first / sizeof *first; k++) {
+            const char *what = first[k].what, *folder = first[k].user < 0 ? "_device" : first[k].user ? "_user2" : "";
+            const int user = first[k].user, slot = user < 0 ? 0 : user, was = user < 0 ? 40 : 64, now = user < 0 ? 48 : 96;
+            const uint64_t uid[2] = {DM_UID0 + (uint64_t)slot, DM_UID1};
+            char R[1300], XA[1310], XB[1310], base[1320], xcloud[1310], xcf[1400], fa[1400], fb[1400], rep[1024] = "", plays[16] = "", holds[16] = ""; ss_meta before, after;
+            snprintf(R, sizeof R, "%s/first%zu", croot, k);
+            snprintf(XA, sizeof XA, "%s/A", R); mkd(XA); snprintf(XA, sizeof XA, "%s/A/save", R);
+            snprintf(XB, sizeof XB, "%s/B", R); mkd(XB); snprintf(XB, sizeof XB, "%s/B/save", R);
+            snprintf(xcloud, sizeof xcloud, "%s/cloud", R); mkd(xcloud);
+            snprintf(xcf, sizeof xcf, "%s/%s/%s", xcloud, id, slot ? "save_user2.dmsync" : "save.dmsync");
+            snprintf(base, sizeof base, "%s%s", XB, slot ? folder : "");
+            snprintf(p, sizeof p, "%s%s", XA, folder); mkd(p);
+            snprintf(fa, sizeof fa, "%s%s/progress.dat", XA, folder); snprintf(fb, sizeof fb, "%s%s/progress.dat", XB, folder);
+            if (slot) for (int d = 0; d < 2; d++) { setenv("DM_SAVE", d ? XB : XA, 1); CHECK(dm_account_create_user(slot) == 0, "extend first, %s: registered on device %c", what, "AB"[d]); }
+            // Both devices in step at v1; then A plays on to v2 and extends its save. Only the cloud's save changed since B last synced
+            put(fa, "v1"); set_mtime(fa, 1000000000);
+            CHECK(extend_start(XA, xcloud, NULL, user, was, 2, 1) == 0 && extend_start(XB, xcloud, NULL, user, was, 2, 1) == 0 && same(fb, "v1"), "extend first, %s: both devices hold v1", what);
+            put(fa, "v2"); set_mtime(fa, time(NULL) - 60);
+            CHECK(extend_start(XA, xcloud, NULL, user, now, 4, 1) == 0 && !ss_read(xcf, NULL, &before) &&
+                  !launcher_report(base, xcloud, slot, 2000, rep, sizeof rep) && strstr(rep, "conflict=0"), "extend first, %s: A sent v2, and B is not in conflict with it", what);
+            int w = extend_start(XB, xcloud, first[k].choice, user, first[k].ext, first[k].jrn, 1);
+            read_small(fb, plays, sizeof plays);
+            CHECK(!strcmp(plays, "v2") && w == 0, "extend first, %s: B plays v2 and is in step with the cloud (plays %s, status %d)", what, plays, w);
+            snprintf(p, sizeof p, "%s/peek", R); int whole = !ss_read(xcf, p, &after);
+            snprintf(q, sizeof q, "%s/%s/progress.dat", p, user < 0 ? "save_device" : "save"); read_small(q, holds, sizeof holds);
+            CHECK(whole && !strcmp(holds, "v2") && !backups(base, "cloud") && (first[k].ext > now || !strcmp(before.hash, after.hash)), "extend first, %s: the cloud still holds v2 (holds %s)", what, holds);
+            setenv("DM_SAVE", XB, 1);
+            CHECK((user < 0 ? h_fs_DeviceSaveSize(&sz, &jrn) : h_fs_SaveSize(&sz, &jrn, uid)) == RES_OK && sz == (int64_t)first[k].ext << 20 && jrn == (int64_t)first[k].jrn << 20,
+                  "extend first, %s: the save has the size the game asked for (%lld MB)", what, (long long)(sz >> 20));
+            CHECK(!launcher_report(base, xcloud, slot, 2000, rep, sizeof rep) && strstr(rep, "conflict=0"), "extend first, %s: the next start has nothing to ask", what);
+        }
+        {   // a device with no save yet, and a cloud save without a size record: the extension the game was told of outlives the mount
+            char N[1300], ncloud[1300], ncf[1400];
+            snprintf(N, sizeof N, "%s/firstnew/save", croot); snprintf(ncloud, sizeof ncloud, "%s/firstnew/cloud", croot);
+            snprintf(ncf, sizeof ncf, "%s/%s", ncloud, id); mkd(ncf); snprintf(ncf, sizeof ncf, "%s/%s/save.dmsync", ncloud, id);
+            CHECK(!ss_pack(older_src, DM_GAME_ID, ncf, &m2) && extend_start(N, ncloud, "ask", 0, 96, 4, 1) == 0, "extend first, a new device: the game starts");
+            setenv("DM_SAVE", N, 1); snprintf(p, sizeof p, "%s/progress.dat", N);
+            CHECK(same(p, "older-v0") && h_fs_SaveSize(&sz, &jrn, uid1) == RES_OK && sz == (96 << 20) && jrn == (4 << 20),
+                  "extend first, a new device: the cloud's save came in and the extension stays (%lld MB)", (long long)(sz >> 20));
+        }
+        {   // a pull cut short after the save's folder moved and before its size record did: put back before the record is written again, or it could never be
+            char C[1200], K[1300], KS[1400], J[1300]; struct stat fst, zst;
+            snprintf(C, sizeof C, "%s/firstcut/save", croot); mkd(C); snprintf(p, sizeof p, "%s/progress.dat", C); put(p, "cloud");
+            snprintf(K, sizeof K, "%s-backups/2001-01-01 00.00.00 local", C); snprintf(KS, sizeof KS, "%s/save", K); mkd(KS);
+            snprintf(q, sizeof q, "%s/progress.dat", KS); put(q, "mine"); stat(KS, &fst);
+            snprintf(q, sizeof q, "%s.size", C); put(q, "67108864 2097152\n"); stat(q, &zst);
+            snprintf(J, sizeof J, "%s.pull", C); FILE *jf = fopen(J, "w");
+            fprintf(jf, "kept\t%s\nfolder\t0\t2\t%llu\t%llu\nfolder\t1\t0\t0\t0\nsize\t0\t1\t%llu\t%llu\nsize\t1\t0\t0\t0\n", K,
+                    (unsigned long long)fst.st_dev, (unsigned long long)fst.st_ino, (unsigned long long)zst.st_dev, (unsigned long long)zst.st_ino); fclose(jf);
+            int w = extend_start(C, NULL, NULL, 0, 96, 4, 1), next = session(C, NULL, NULL, NULL);
+            CHECK(w == 0 && !exists(J) && same(p, "mine"), "extend first, a pull cut short: this device's save is put back and mounted (status %d)", w);
+            setenv("DM_SAVE", C, 1);
+            CHECK(next == 0 && h_fs_SaveSize(&sz, &jrn, uid1) == RES_OK && sz == (96 << 20) && jrn == (4 << 20), "extend first, a pull cut short: so does the next start, with the extension (status %d)", next);
+        }
 
         unsetenv("DM_SAVE"); unsetenv("DM_CONTROL_NACP");
     }
@@ -1124,7 +1205,7 @@ int main(int argc, char **argv) {
         setenv("DM_SAVE", LA, 1);
         CHECK(dm_account_create_user(1) == 0, "lock: register second local user on LA");
 
-        // Pre-mount capacity extension acquires lock transiently and releases it for another process
+        // A capacity extension before the first mount takes the store's lock as a mount does; another process gets it once this one has exited
         {
             char pre_save[1200];
             snprintf(pre_save, sizeof pre_save, "%s/pre_extend", lroot);

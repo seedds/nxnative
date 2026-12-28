@@ -1,0 +1,44 @@
+# Neon Abyss 2 1.0.2 (Switch, v131072), Unity 6000.0.73f1 IL2CPP, FMOD, NintendoSDK_movie, Nintendo SDK 21.4.7, NVN.
+
+# ---- Identity ----
+title_id	010052002641E000
+program_id	010052002641E000
+
+# ---- App ----
+name	Neon Abyss 2
+ipa	NeonAbyss2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=469291c83492e5edc9b731052187208f	subsdk0=92a5f1a1e8d50e4d05b2212f564bf226	sdk=ab3835b2a37b1916e296f27e82dd4e36
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/rendering_gen.bundle
+zip_store	.assets:.bank:.bundle:.dat:.png:.resource:.ress:.usym:.metallib
+
+# ---- Memory ----
+# main.npdm declares 16 MiB of system resources. Under the compact iOS-sized alias layout
+# (0x118000000 = 4.375 GiB), Unity's address regions reach +2.50 GB (1.76 GB mapped out of
+# the 3.21 GB application pool) through the opening dungeon room, leaving 1.88 GB headroom.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Neon Abyss 2 shaders
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero
+
+# ---- Frame rate ----
+# Native Switch present interval is 2 (30 fps). The host's Unity internal-call matcher
+# switches QualitySettings.vSyncCount (2 -> 1) for locked 60 fps at 1.0x game speed.
+fps_target	60

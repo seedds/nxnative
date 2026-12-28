@@ -309,11 +309,11 @@ static int fg_setup(NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh, 
          (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh, (unsigned long)cvf, (now_ns() - t0) / 1e6, (iw * ih * (8 * 3 + 4 * 3) + ow * oh * (8 + 4)) / 1048576.0);
     return 1;
 }
-static void fg_barrier(void) {   // as up_mfx_encode: MetalFX opens encoders of its own, which take no barrier
-    id<MTL4ComputeCommandEncoder> ce = [g_cb computeCommandEncoder];
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
-    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
-    [ce endEncoding];
+static void fg_barrier(void) {
+    // Interpolation and scaling open their own encoders. An empty encoder
+    // between them cannot carry a dependency. Use the same one-word blit
+    // as the real scene scaler, including its consumer barrier bookkeeping.
+    mfx_order(g_cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil);
 }
 // Sample the existing MetalFX command stream without splitting it or
 // introducing a GPU wait. A single heap stays alive for the renderer's

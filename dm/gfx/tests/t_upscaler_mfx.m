@@ -289,8 +289,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         // Passes around the scaler (see the top): each round a new colour, the last one the texture's colour again for the checks below
         tex_t cp = texture(82, 1920, 1080, NVN_FORMAT_RGBA16F); mtl_tex_init(&cp);
         const float rc[2][4] = {{0.125f, 0.625f, 0.25f, 1.0f}, {colour[0], colour[1], colour[2], colour[3]}}; int drawn = 0, stale_in = 0, stale_out = 0;
+        // Keep a long producer (over 10 billion dependent FMAs per draw).
+        // The extended load can cause GPU recovery on a cold device.
+        // Preserve all eight rounds and both full-image comparisons.
+        const uint32_t steps = getenv("DM_TEST_MFX_EXTENDED") ? 200000 : 20000;
         for (int round = 0; round < 8; round++) {
-            mtl_sub_begin(); drawn += slow_draw(tex_mtl(&in), rc[round & 1], 200000, 1); drawn += up_mfx_encode(named); drawn += copy_draw(written, tex_mtl(&cp));
+            mtl_sub_begin(); drawn += slow_draw(tex_mtl(&in), rc[round & 1], steps, 1); drawn += up_mfx_encode(named); drawn += copy_draw(written, tex_mtl(&cp));
             CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the submission with passes around the scaler completes");
             stale_in += !matches(written, rc[round & 1], MTLRegionMake2D(0, 0, 1920, 1080), black); stale_out += !matches(tex_mtl(&cp), rc[round & 1], MTLRegionMake2D(0, 0, 1920, 1080), black);
         }

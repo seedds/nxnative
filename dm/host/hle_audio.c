@@ -55,6 +55,7 @@ typedef struct {
     _Atomic uint64_t under_n, under_b; // underruns: times the pending queue was empty when the callback needed data / zero-filled bytes
     uint64_t st_calls, st_count, st_qsum, st_u0, st_ub0; uint32_t st_fmin, st_fmax;   // callback-owned accumulators
     audio_stats st_report; _Atomic int st_pending; // one snapshot, consumed by the watchdog or Close under g_aos_lock
+    audio_stats st_backlog;            // last complete window behind a full mailbox, private to the callback until disposal
     FILE *dump; int dump_tried, dump_ch;           // DM_AUDIO_DUMP: this output's own file (audio_dump), opened at its first accepted block; dump_ch latched at open
     _Atomic uint64_t cb_n;             // device callbacks of this output (the watchdog's evidence that the device still plays it)
     uint64_t wd_n, wd_t;               // watchdog: callback count last seen and when it last moved (under g_aos_lock)
@@ -265,12 +266,19 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         uint32_t qd = queued_pcm_blocks(a);
         if (!a->st_calls || frames < a->st_fmin) a->st_fmin = frames; if (frames > a->st_fmax) a->st_fmax = frames; a->st_qsum += qd;
         a->st_count++;
-        if (++a->st_calls % 2000 == 0 && !atomic_load_explicit(&a->st_pending, memory_order_acquire)) {
+        if (++a->st_calls % 2000 == 0) {
             uint64_t un = atomic_load(&a->under_n), ubb = atomic_load(&a->under_b);
-            a->st_report = (audio_stats){a->st_calls, a->st_count, a->st_qsum, un - a->st_u0, ubb - a->st_ub0, a->st_fmin, a->st_fmax};
-            atomic_store_explicit(&a->st_pending, 1, memory_order_release);
-            a->st_fmin = ~0u; a->st_fmax = 0; a->st_qsum = a->st_count = 0; a->st_u0 = un; a->st_ub0 = ubb;
-        } }
+            audio_stats snapshot = {a->st_calls, a->st_count, a->st_qsum, un - a->st_u0, ubb - a->st_ub0, a->st_fmin, a->st_fmax};
+            if (atomic_load_explicit(&a->st_pending, memory_order_acquire)) {
+                // Keep the last complete boundary for Close. Later partial callbacks and silent-sink pulls do not belong to it.
+                a->st_backlog = snapshot;
+            } else {
+                a->st_report = snapshot;
+                atomic_store_explicit(&a->st_pending, 1, memory_order_release);
+                a->st_fmin = ~0u; a->st_fmax = 0; a->st_qsum = a->st_count = 0; a->st_u0 = un; a->st_ub0 = ubb;
+            }
+        }
+    }
     // Dekker handoff with au_quiesce_device: mark pulling before reading hold_device so a stall handoff
     // to null_sink cannot race an in-flight pull_device, without blocking this real-time callback.
     atomic_store_explicit(&a->device_pulling, 1, memory_order_seq_cst);
@@ -571,12 +579,22 @@ static void au_replace(aout *a, int route) {
     a->unit_lost = st != 0;
     a->reset_pending = 0;
 }
+typedef struct { audio_stats stats; int id, ch, rate; } audio_report;
+static int stats_take(aout *a, audio_report *r);
+static void stats_log(const audio_report *r);
 static void aout_free(aout *a) {
     if (a->au) au_dispose(a->au);
+    // Close unregistered the output, but callbacks could still publish until the worker stopped the unit.
+    audio_report reports[2];
+    int n = stats_take(a, reports);
+    // A later publication includes all earlier missed checkpoints, even if the watchdog already took it.
+    if (a->st_backlog.calls > a->st_report.calls)
+        reports[n++] = (audio_report){a->st_backlog, a->id, a->ch, a->rate ? a->rate : RATE};
     if (a->notify_sem) dispatch_release(a->notify_sem);
     if (a->rel_sem) dispatch_release(a->rel_sem);
     if (a->dump) fclose(a->dump);
     pthread_mutex_destroy(&a->m); free(a);
+    for (int i = 0; i < n; i++) stats_log(&reports[i]);
 }
 static void au_request_start(aout *a);
 // A HAL stop can block for seconds just like start (issue #1030): when an AudioUnit stalls, calling
@@ -657,8 +675,7 @@ static void au_route_recover(aout *a) {
     if (a->backend == BK_NONE) null_start(a);
     au_request_start(a);
 }
-typedef struct { audio_stats stats; int id, ch, rate; } audio_report;
-// Both consumers hold g_aos_lock. A local copy owns every log argument, so a slow log cannot hold up registry changes or retain a closed output.
+// Take under g_aos_lock or after unregistration and disposal. Each local copy owns every log argument.
 static int stats_take(aout *a, audio_report *r) {
     if (!atomic_load_explicit(&a->st_pending, memory_order_acquire)) return 0;
     *r = (audio_report){a->st_report, a->id, a->ch, a->rate ? a->rate : RATE};

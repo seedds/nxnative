@@ -419,7 +419,7 @@ static NSString *mime(NSString *ext) {
     for (NSString *m in _pending) [self deliver:m];
     [_pending removeAllObjects];
 }
-- (void)failed:(NSError *)e { if (!_loaded && !_closed) dm_web_failed(e.localizedDescription.UTF8String); }
+- (void)failed:(NSError *)e { if (!_loaded && !_closed) { _closed = YES; dm_web_failed(e.localizedDescription.UTF8String); } }   // its last report: dm_web_failed closes it
 - (void)webView:(WKWebView *)wv didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }
 - (void)webView:(WKWebView *)wv didFailNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv { (void)wv; LOG("[RED] web: the page's process ended"); if (!_closed) { _closed = YES; [self stopInput]; dm_web_ended(4, NULL); } }

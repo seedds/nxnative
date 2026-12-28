@@ -108,7 +108,7 @@ void dm_web_failed(const char *why) {   // the page did not load: the stand-in t
     pthread_mutex_lock(&g_web_mu);
     if (g_web_real && (g_web_state == 1 || g_web_state == 2)) {
         LOG("[RED] web: the page could not be shown (%s); the stand-in answers", why ?: "?");
-        g_web_real = 0;
+        g_web_real = 0; front_web_close();   // the view goes with it: web_return closes only the view of a page that is still real
         if (g_web_state == 1) msg_push("", 0); else web_end_locked(0, NULL);
     }
     pthread_mutex_unlock(&g_web_mu);

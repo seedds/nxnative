@@ -6265,6 +6265,150 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(build(bad_init_ws, r_ok))
 
+    def test_unity_fmod_output_stream_double_start_locator(self):
+        import engine_patches
+        import nso_asm
+        from nso_match import MatchError
+
+        rules = [
+            r for r in engine_patches.MATCH_CUTS['main']
+            if r.get('locate') is engine_patches._locate_unity_fmod_output_stream_double_start
+        ]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        locate = rule['locate']
+
+        open_sym = '_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi'
+        state_sym = '_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE'
+        start_sym = '_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE'
+
+        open_plt, state_plt, start_plt = 0x100, 0x120, 0x140
+        poll_fn, other_fn = 0x300, 0x340
+        cb_fn, init_fn, init2_fn = 0x400, 0x500, 0x600
+        mov_w0_wzr = 0x2a1f03e0
+        cmp_w0_1 = 0x7100041f
+        bne_12 = 0x54000061
+        ret = 0xd65f03c0
+
+        def build(*, init_ws=None, cb_ws=None, extra_init_ws=None, drop_import=None,
+                  init_poll=poll_fn, cb_poll=poll_fn, cb_tail=True, reg_setup_stream=None,
+                  reg_setup_poll=None, init_ret_zero=True, ext_branch_to_interior=False):
+            if reg_setup_stream is None:
+                reg_setup_stream = nso_asm.MOVX(0, 21)
+            if reg_setup_poll is None:
+                reg_setup_poll = nso_asm.MOVX(0, 19)
+            if init_ws is None:
+                # 0x00: optional external branch into interior (+0x18) or nop
+                # 0x04: bl OpenOutputStream
+                # 0x08: bl GetOutputStreamState  (cut start, +0x08)
+                # 0x0c: cmp w0, #1
+                # 0x10: b.ne +0xc
+                # 0x14: mov x0, x21
+                # 0x18: bl StartOutputStream
+                # 0x1c: mov x0, x19
+                # 0x20: bl poll_fn
+                # 0x24: mov w0, wzr
+                # 0x28: ret
+                head = nso_asm.BEQ(init_fn, init_fn + 0x18) if ext_branch_to_interior else nso_asm.NOP
+                init_ws = [
+                    head,
+                    nso_asm.BL(init_fn + 0x04, open_plt),
+                    nso_asm.BL(init_fn + 0x08, state_plt),
+                    cmp_w0_1,
+                    bne_12,
+                    reg_setup_stream,
+                    nso_asm.BL(init_fn + 0x18, start_plt),
+                    reg_setup_poll,
+                    nso_asm.BL(init_fn + 0x20, init_poll),
+                    mov_w0_wzr if init_ret_zero else nso_asm.NOP,
+                    ret,
+                ]
+            if cb_ws is None:
+                cb_branch = (nso_asm.B if cb_tail else nso_asm.BL)(cb_fn + 0x20, cb_poll)
+                cb_ws = [
+                    nso_asm.BL(cb_fn + 0x00, state_plt),
+                    cmp_w0_1,
+                    bne_12,
+                    nso_asm.MOVX(0, 20),
+                    nso_asm.BL(cb_fn + 0x10, start_plt),
+                    nso_asm.MOVX(0, 19),
+                    nso_asm.NOP,
+                    nso_asm.NOP,
+                    cb_branch,
+                    ret,
+                ]
+            funcs = {
+                poll_fn: poll_fn + 8,
+                other_fn: other_fn + 8,
+                cb_fn: cb_fn + 4 * len(cb_ws),
+                init_fn: init_fn + 4 * len(init_ws),
+            }
+            code_writes = [
+                (poll_fn, [nso_asm.NOP, ret]),
+                (other_fn, [nso_asm.NOP, ret]),
+                (cb_fn, cb_ws),
+                (init_fn, init_ws),
+            ]
+            if extra_init_ws is not None:
+                funcs[init2_fn] = init2_fn + 4 * len(extra_init_ws)
+                code_writes.append((init2_fn, extra_init_ws))
+            imps = [(open_plt, open_sym), (state_plt, state_sym), (start_plt, start_sym)]
+            if drop_import is not None:
+                imps = [p for p in imps if p[1] != drop_import]
+            return _synth_module(funcs=funcs, code_writes=code_writes, imports=imps)
+
+        # Canonical Unity 6000.0 layout matches and cuts the 7 premature start instructions (5 + 2).
+        mod = build()
+        start, cuts = locate(mod)
+        self.assertEqual(start, init_fn)
+        self.assertEqual(len(cuts), 2)
+        self.assertEqual((cuts[0][0], len(bytes.fromhex(cuts[0][1])), cuts[0][2]), (0x08, 20, '1f2003d5' * 5))
+        self.assertEqual((cuts[1][0], len(bytes.fromhex(cuts[1][1])), cuts[1][2]), (0x1c, 8, '1f2003d5' * 2))
+        matched = mod.match(rule)
+        self.assertEqual([(o, n) for o, _, n, _ in matched], [
+            (init_fn + 0x08, '1f2003d5' * 5),
+            (init_fn + 0x1c, '1f2003d5' * 2),
+        ])
+
+        # Register / addressing variation (`add x0, x19, #0x38`, non-tail `bl` in startCallback).
+        mod_var = build(
+            reg_setup_stream=_add_imm_enc(0, 22, 0x3b8),
+            reg_setup_poll=nso_asm.MOVX(0, 20),
+            cb_tail=False,
+        )
+        start_v, cuts_v = locate(mod_var)
+        self.assertEqual(start_v, init_fn)
+        self.assertEqual([(c[0], c[2]) for c in cuts_v], [(0x08, '1f2003d5' * 5), (0x1c, '1f2003d5' * 2)])
+
+        # Fail-closed cases: Unity 6000.3 fixed build (no StartOutputStream in init), mismatched target,
+        # missing mov w0, wzr, external branch into cut interior, missing import, or duplicate init match.
+        fixed_init = [nso_asm.NOP, nso_asm.BL(init_fn + 0x04, open_plt), mov_w0_wzr, ret]
+        dup_init = [
+            nso_asm.NOP,
+            nso_asm.BL(init2_fn + 0x04, open_plt),
+            nso_asm.BL(init2_fn + 0x08, state_plt),
+            cmp_w0_1,
+            bne_12,
+            nso_asm.MOVX(0, 21),
+            nso_asm.BL(init2_fn + 0x18, start_plt),
+            nso_asm.MOVX(0, 19),
+            nso_asm.BL(init2_fn + 0x20, poll_fn),
+            mov_w0_wzr,
+            ret,
+        ]
+        bad_cases = {
+            'unity_6000_3_fixed': build(init_ws=fixed_init),
+            'different_poll_target': build(cb_poll=other_fn),
+            'missing_mov_w0_wzr': build(init_ret_zero=False),
+            'external_branch_into_interior': build(ext_branch_to_interior=True),
+            'missing_open_import': build(drop_import=open_sym),
+            'duplicate_init_match': build(extra_init_ws=dup_init),
+        }
+        for label, bad_mod in bad_cases.items():
+            with self.subTest(bad=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

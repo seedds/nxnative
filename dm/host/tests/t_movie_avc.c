@@ -975,8 +975,8 @@ static void frame_rate_format(void) {
     pthread_mutex_destroy(&d.mu); pthread_mutex_destroy(&d.dmu);
     puts("movie frame-rate metadata: Configure propagates frame-rate into output format and defaults to 30");
 }
-// Configure for the next movie while a packet of the last one is decoded: the client reset the decoder and then sent an input it still held. The packet must find the decoder as it was before
-// Configure or as Configure leaves it, and what Configure was given must be there afterwards. The order that broke it is forced here, not waited for.
+// Configure for the next movie while a packet of the last one is decoded: the client reset the decoder, started it (a stopped one drops the packet, second_movie) and then sent an input it still held.
+// The packet must find the decoder as it was before Configure or as Configure leaves it, and what Configure was given must be there afterwards. The order that broke it is forced here, not waited for.
 static _Atomic int hold_open;   // 1: hold the decoder thread once it has made its next H.264 decoder, before it is stored; 2: held, until contended
 static mavc *held_mavc_new(struct movie_vt_control *control) {
     mavc *a = mavc_new(control); int want = 1;
@@ -1017,7 +1017,7 @@ static void configure_lock(void) {
         assert(!pthread_create(&d.wk, NULL, md_worker, &d));
         if (!audio) { assert(!pthread_create(&d.pk, NULL, md_pump_thread, &d)); d.pk_on = 1; }
         void *self[2] = {NULL, &d}; int idx, left;
-        assert(!h_movie_AcqIn(self, &idx, &left) && !idx && !h_movie_Reset(self));
+        assert(!h_movie_AcqIn(self, &idx, &left) && !idx && !h_movie_Reset(self) && !h_movie_Start(self));
         next_movie next = {.csd = {{sps_ab, sizeof sps_ab}, {pps_ab, sizeof pps_ab}}};
         if (audio) next = (next_movie){.csd = {{he_aac, sizeof he_aac}}, .ch = 2, .rate = 24000, .late = self};
         else {
@@ -1038,7 +1038,7 @@ static void configure_lock(void) {
     }
     memset(&G, 0, sizeof G); fflush(stdout);
     assert(!failed);
-    puts("movie Configure: a packet sent late, after Reset, is decoded before or after it; the next movie keeps its H.264 parameter sets and its AAC configuration");
+    puts("movie Configure: a packet sent late, after Reset and Start, is decoded before or after it; the next movie keeps its H.264 parameter sets and its AAC configuration");
 }
 static void color_keys(void) {
     mdec_t d = {.type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .w = 1920, .h = 1080, .avc = mavc_new(NULL)};
@@ -1075,7 +1075,7 @@ static void color_keys(void) {
 }
 
 // One decoder playing two H.264 movies of different sizes or colour matrices, each configured with its size and parameter sets as a demuxer gives them, on the real VideoToolbox. After Stop or Reset the
-// client must see the second as a new decoder shows it. Synthetic key frames, 48x32 red, 96x64 blue and a 48x32 red one that declares BT.709 (ffmpeg's
+// client must see the second as a new decoder shows it, also when it still sends an input of the first. Synthetic key frames, 48x32 red, 96x64 blue and a 48x32 red one that declares BT.709 (ffmpeg's
 // libx264, SEI removed): SPS, PPS, one IDR slice; no game data
 static uint8_t red_48x32[] = {
     0x00,0x00,0x00,0x01,0x67,0x42,0xc0,0x0a,0xd9,0x0d,0x6c,0x04,0x40,0x00,0x00,0x03,0x00,0x40,0x00,0x00,0x0f,0x03,0xc4,0x89,0x92,
@@ -1102,13 +1102,15 @@ static mc_movie play_avc(mc *c, const avc_movie *m) {
 }
 static int second_movie(void) {
     int failed = 0; encoded_media = 1;
-    for (int pair = 0; pair < 6; pair++) for (int reset = 0; reset < 2; reset++) {
+    for (int pair = 0; pair < 6; pair++) for (int reset = 0; reset < 2; reset++) for (int late = 0; late < 2; late++) {
         const avc_movie *one = &movies[pair / 2], *two = &movies[(pair / 2 + 1 + pair % 2) % 3]; char what[96];
-        snprintf(what, sizeof what, "%s after %s, %s", two->name, one->name, reset ? "Reset" : "Stop");
+        snprintf(what, sizeof what, "%s after %s, %s%s", two->name, one->name, reset ? "Reset" : "Stop", late ? " and an input sent late" : "");
         mc a, b; mc_open(&a, MD_TYPE_AVC, MD_FMT_NV12, MD_MODE_CPU);
         mc_movie before = play_avc(&a, one);
         assert(before.format.w == one->w && before.format.h == one->h && before.format.color == one->color && before.pictures == 2 && before.formats == 1);
+        int held = late ? mc_put(&a, one->data, one->n) : -1;
         assert(!(reset ? h_movie_Reset(a.self) : h_movie_Stop(a.self)));
+        if (late) mc_send(&a, held, one->n, 0);
         mc_movie got = play_avc(&a, two); mc_close(&a);
         mc_open(&b, MD_TYPE_AVC, MD_FMT_NV12, MD_MODE_CPU);
         mc_movie want = play_avc(&b, two); mc_close(&b);
@@ -1118,7 +1120,7 @@ static int second_movie(void) {
         free(before.px); free(got.px); free(want.px);
     }
     encoded_media = 0;
-    if (!failed) puts("AVC: a decoder used again after Stop or Reset shows the second movie at its own size and colours, as a new decoder does");
+    if (!failed) puts("AVC: a decoder used again after Stop or Reset shows the second movie at its own size and colours, as a new decoder does; an input sent after either is dropped");
     return failed;
 }
 // One thread asks for the output format while the decoder thread lets go of the H.264 session: at Stop, at Reset, and in the middle of a movie at a packet with other parameter sets. A format read that has

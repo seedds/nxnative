@@ -539,23 +539,25 @@ int nvn_host_write_texture(const void *tex, const void *src, int w, int h, size_
     return 0x25;
 }
 int nvn_host_signal_sync(void *sync) { (void)sync; return 0; }
-enum { BY_STOP, BY_RESET, BY_STOP_THEN_LATE_SEND };
+enum { BY_STOP, BY_RESET, LATE_SEND };   // how the first movie ends; + LATE_SEND: and the client then sends an input it still held
 static int second_movie(const key_frame *one, const key_frame *two, int end, int sized, int texture) {
     int fmt = texture ? MD_FMT_ABGR : MD_FMT_NV12, mode = texture ? MD_MODE_TEX : MD_MODE_CPU, ok = 1; void *tex = texture ? &tex_written : NULL;
-    static const char *const ends[] = {"Stop", "Reset", "Stop and an input sent late"};
+    static const char *const ends[] = {"Stop", "Reset", "Stop and an input sent late", "Reset and an input sent late"};
     char what[160]; snprintf(what, sizeof what, "%s after %s%s, %s, size from %s", two->name, one->name, texture ? " in a texture" : "", ends[end], sized ? "Configure" : "the key frame");
     mc_conf c1 = {.w = sized ? one->w : 0, .h = sized ? one->h : 0}, c2 = {.w = sized ? two->w : 0, .h = sized ? two->h : 0};
     mc a, b; mc_open(&a, one->type, fmt, mode);
     mc_movie first = mc_play(&a, &c1, one->data, one->n, 2, tex);
     assert(first.format.w == one->w && first.format.h == one->h && first.formats == 1 && first.pictures == 2);
-    int held = end == BY_STOP_THEN_LATE_SEND ? mc_put(&a, one->data, one->n) : -1;
-    assert(!(end == BY_RESET ? h_movie_Reset(a.self) : h_movie_Stop(a.self)));
+    int held = end & LATE_SEND ? mc_put(&a, one->data, one->n) : -1, idx, left;
+    assert(!(end & BY_RESET ? h_movie_Reset(a.self) : h_movie_Stop(a.self)));
     if (held >= 0) {   // a player's worker thread still sends the input it had acquired: a stopped decoder neither decodes it nor signals
         uint64_t before[4]; for (int i = 0; i < 4; i++) before[i] = mc_count(&a, i);
         mc_send(&a, held, one->n, 0);
-        for (int i = 0; i < 4; i++) if (mc_count(&a, i) != before[i]) { printf("FAIL %s: event %d after Stop\n", what, i); ok = 0; }
-        if (g_ndfq) { printf("FAIL %s: %d events pending after Stop\n", what, g_ndfq); ok = 0; }
+        for (int i = 0; i < 4; i++) if (mc_count(&a, i) != before[i]) { printf("FAIL %s: event %d signalled\n", what, i); ok = 0; }
     }
+    if (g_ndfq) { printf("FAIL %s: %d events pending\n", what, g_ndfq); ok = 0; }
+    if (h_movie_AcqIn(a.self, &idx, &left) != MD_NO_INPUT) { printf("FAIL %s: input %d handed out before the next Start\n", what, idx); ok = 0; }
+    if (dm_movie_hz()) { printf("FAIL %s: the frame step still follows a movie of %d pictures a second\n", what, dm_movie_hz()); ok = 0; }
     mc_movie got = mc_play(&a, &c2, two->data, two->n, 2, tex); __typeof__(tex_written) got_tex = tex_written;
     mc_close(&a);
     mc_open(&b, two->type, fmt, mode);
@@ -598,23 +600,24 @@ static void aac_packets(unsigned ch, unsigned rate, uint8_t packets[][8192], uns
     AudioConverterDispose(encoder); free(input);
 }
 // Audio: the second track's channels and rate come from its own AudioSpecificConfig when Configure's MediaData does not name them
-static int second_audio(int keys) {
+static int second_audio(int keys, int reset) {
     static uint8_t p1[4][8192], p2[4][8192]; unsigned l1[4], l2[4]; aac_packets(2, 48000, p1, l1, 4); aac_packets(1, 44100, p2, l2, 4);
     uint8_t asc1[] = {0x11, 0x90}, asc2[] = {0x12, 0x08};   // AAC-LC: 48 kHz stereo, 44.1 kHz mono
     mc_conf c1 = {.ch = keys ? 2 : 0, .rate = keys ? 48000 : 0, .csd = {{asc1, 2, 2}}}, c2 = {.ch = keys ? 1 : 0, .rate = keys ? 44100 : 0, .csd = {{asc2, 2, 2}}};
     mc a, b; mc_open(&a, MD_TYPE_AAC, MD_FMT_PCM16, MD_MODE_CPU);
     mc_movie first = mc_play(&a, &c1, p1[3], l1[3], 1, NULL);
     assert(first.format.ch == 2 && first.format.rate == 48000 && first.pictures == 1);
-    int late = mc_put(&a, p1[3], l1[3]), ok = 1;   // sent after the Stop, as in second_movie: an audio decoder signals on the thread that sends
-    assert(!h_movie_Stop(a.self)); uint64_t in = mc_count(&a, 0), out = mc_count(&a, 1), fmt = mc_count(&a, 2);
+    int late = mc_put(&a, p1[3], l1[3]), ok = 1;   // sent after the Stop or Reset, as in second_movie: an audio decoder signals on the thread that sends
+    assert(!(reset ? h_movie_Reset(a.self) : h_movie_Stop(a.self))); uint64_t in = mc_count(&a, 0), out = mc_count(&a, 1), fmt = mc_count(&a, 2);
     mc_send(&a, late, l1[3], 0);
     if (mc_count(&a, 0) != in || mc_count(&a, 1) != out || mc_count(&a, 2) != fmt) {
-        printf("FAIL AAC, an input sent after Stop: the game's events are signalled (%d input, %d output, %d format)\n", (int)(mc_count(&a, 0) - in), (int)(mc_count(&a, 1) - out), (int)(mc_count(&a, 2) - fmt)); ok = 0; }
+        printf("FAIL AAC, an input sent after %s: the game's events are signalled (%d input, %d output, %d format)\n", reset ? "Reset" : "Stop", (int)(mc_count(&a, 0) - in), (int)(mc_count(&a, 1) - out), (int)(mc_count(&a, 2) - fmt)); ok = 0; }
     mc_movie got = mc_play(&a, &c2, p2[3], l2[3], 1, NULL); mc_close(&a);
     mc_open(&b, MD_TYPE_AAC, MD_FMT_PCM16, MD_MODE_CPU);
     mc_movie want = mc_play(&b, &c2, p2[3], l2[3], 1, NULL); mc_close(&b);
     assert(want.format.ch == 1 && want.format.rate == 44100 && want.n == 2048 && !want.refused);
-    ok &= mc_same(keys ? "AAC 44.1 kHz mono after 48 kHz stereo, Stop" : "AAC 44.1 kHz mono after 48 kHz stereo, Stop, both from csd-0 alone", &got, &want);
+    char what[96]; snprintf(what, sizeof what, "AAC 44.1 kHz mono after 48 kHz stereo, %s%s", reset ? "Reset" : "Stop", keys ? "" : ", both from csd-0 alone");
+    ok &= mc_same(what, &got, &want);
     free(first.px); free(got.px); free(want.px);
     return ok;
 }
@@ -622,7 +625,7 @@ static void decoder_used_again(void) {
     int failed = 0;
     for (int vp8s = 0; vp8s < 6; vp8s += 3) {
         const key_frame *k = frames + vp8s;   // 16x16, 32x24, 8x8 of one codec
-        for (int end = BY_STOP; end <= BY_STOP_THEN_LATE_SEND; end++) for (int sized = 1; sized >= 0; sized--) for (int texture = 0; texture < 2; texture++) {
+        for (int end = BY_STOP; end <= (BY_RESET | LATE_SEND); end++) for (int sized = 1; sized >= 0; sized--) for (int texture = 0; texture < 2; texture++) {
             failed += !second_movie(k, k + 1, end, sized, texture);       // a larger picture
             failed += !second_movie(k + 1, k + 2, end, sized, texture);   // a smaller one
         }
@@ -631,10 +634,10 @@ static void decoder_used_again(void) {
     static const key_frame bt709 = {"VP9 32x24 BT.709", MD_TYPE_VP9, 32, 24, 32, vp9_bt709, sizeof vp9_bt709};
     failed += !second_movie(&bt709, frames + 1, BY_STOP, 1, 0);   // the colours before the first packet
     failed += !second_movie(frames + 1, &bt709, BY_STOP, 1, 0);
-    failed += !second_audio(1); failed += !second_audio(0);
+    for (int reset = 0; reset < 2; reset++) { failed += !second_audio(1, reset); failed += !second_audio(0, reset); }
     if (failed) printf("a decoder used again: %d cases failed\n", failed);
     assert(!failed);
-    puts("a decoder used again after Stop or Reset shows the second movie as a new decoder does: size, stride, planes, pixels, colours, format event; an input sent after Stop is dropped");
+    puts("a decoder used again after Stop or Reset shows the second movie as a new decoder does: size, stride, planes, pixels, colours, format event; an input sent after either is dropped");
 }
 int main(void) {
     movie_buffer_exports();

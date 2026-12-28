@@ -396,6 +396,14 @@ The yield back-off (`DM_YIELD_BACKOFF`) and the rewriter's spin waits (`patch_ns
 - **Check:** check such a change on [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) outdoors: its `PlacementMgr` and `RadarMgr` turned out to yield per item too, and a `sched_yield` on each of their 200,000 yields a second cost a third of a core more than the back-off had; with no host call, CPU energy fell instead (numbers in [development.md](../development.md) "Yield loops").
 - **Note:** a temporary log of which of x19–x28 move at each yield, per thread, is what told the two kinds apart.
 
+### Every yield of a 32-bit game counted as a wait
+
+- **Symptom:** a 32-bit game loads slowly or stutters where one of its threads yields between steps of work: each yield is a back-off sleep of 250 µs or more.
+- **Cause:** a yield is progress when the caller's x19–x28 changed ([Yields that make progress return at once](#yields-that-make-progress-return-at-once-thr_yield)). `arm32_svc_dispatch` handed the 64-bit code a register array with only the arguments in it, so those registers were always 0, and every run of yields or zero-timeout waits looked like a wait. The caller's return address was missing too, so the state dump and the `[RED]` lines about lock words named no place.
+- **Fix:** general (`loop_regs` in `hle_arm32.c`): at a yield or a wait, r4–r11, which a 32-bit caller keeps across a call, go to x19–x26; lr goes to x30 at every system call. A loop that reads the counter in its passes is left as before, a wait: it may keep the time passed in a register, new at every pass, and the counter reads of a 32-bit game are not counted in `dm_clock_reads`, by which a 64-bit clock wait is told.
+- **Check:** `t_arm32_memory` ("loops that yield"): a loop with a moving r4 makes several hundred thousand yields in 50 ms, before about 100, each with a sleep. Loops that wait still sleep, with yields, zero-timeout waits or both, also when they keep the counter value or the time passed.
+- **Found on:** reading the code; no game was run. Open: a 32-bit loop that works and reads the counter in each pass is still slowed down; and whether the SDK's 32-bit `YieldThread` reaches the system call with the loop's own registers, as the 64-bit one does.
+
 ### A wait at two yields is not progress
 
 - **Symptom:** one guest thread keeps a host core at 100% with about a billion yields a minute (`SVC 0xb` in `DM_HLECOUNT`), none of them a back-off sleep, while the game itself plays normally.

@@ -215,9 +215,20 @@ static inline uint32_t host_to_g32(uint64_t a) {
     return (uint32_t)a;
 }
 
+// Yields and waits: the registers a caller keeps across the call, r4-r11, where svc_thread looks for a 64-bit caller's, x19-x26. By them it tells a loop that moves on from one that
+// waits, which it puts to sleep (hle_thread.c thr_yield, poll_wait_end). A loop that reads the counter in its passes is left as one that waits, with zeros: it may keep the time passed,
+// new at every pass, and its reads are not counted (arm32_read_cntpct). guest_ticks leaves the value last read in dm_clock_ticks; it is taken away here, so one found there is a new read
+static void loop_regs(uint64_t *r, const uint32_t *g) {
+    enum { STEPS = 4 };   // yields and waits in one pass of a loop, at most
+    static __thread int since;   // yields and waits since the thread last read the counter
+    uint64_t *tick = &dm_clock_ticks[dm_clock_reads & 3];
+    if (*tick) { *tick = 0; since = 0; } else if (since < STEPS) since++;
+    if (since == STEPS) for (int i = 4; i <= 11; i++) r[15 + i] = g[i];
+}
 static void svc_adapt(uint32_t num, arm32_ctx_t *ctx) {
     uint64_t r[32] = {0};
     uint32_t *g = ctx->r;
+    r[30] = g32_to_host(g[14]);   // the caller's lr, the place svc_thread's log lines name
     switch (num) {
     case 0x01: // SetHeapSize: in r1=size; out r0=res, r1=addr32
         r[1] = g[1];
@@ -266,7 +277,7 @@ static void svc_adapt(uint32_t num, arm32_ctx_t *ctx) {
         g[0] = (uint32_t)r[0];
         return;
     case 0x0B: // SleepThread(int64_t ns in r0:r1)
-        r[0] = ((uint64_t)g[1] << 32) | g[0];
+        r[0] = ((uint64_t)g[1] << 32) | g[0]; loop_regs(r, g);
         svc_dispatch(0x0B, r);
         return;
     case 0x0C: // GetThreadPriority(out*, handle [r1]) -> r0=res, r1=prio
@@ -304,7 +315,7 @@ static void svc_adapt(uint32_t num, arm32_ctx_t *ctx) {
         g[0] = (uint32_t)r[0]; g[1] = (uint32_t)r[1];
         return;
     case 0x18: // WaitSynchronization: r0:r3=timeout, r1=handles*, r2=num -> r0=res, r1=idx
-        r[1] = g32_to_host(g[1]); r[2] = g[2]; r[3] = ((uint64_t)g[3] << 32) | g[0];
+        r[1] = g32_to_host(g[1]); r[2] = g[2]; r[3] = ((uint64_t)g[3] << 32) | g[0]; loop_regs(r, g);
         svc_dispatch(0x18, r);
         g[0] = (uint32_t)r[0]; g[1] = (uint32_t)r[1];
         return;
@@ -319,7 +330,7 @@ static void svc_adapt(uint32_t num, arm32_ctx_t *ctx) {
         g[0] = (uint32_t)r[0];
         return;
     case 0x1C: // WaitProcessWideKeyAtomic(addr [r0], cv [r1], self [r2], timeout [r3:r4])
-        r[0] = g32_to_host(g[0]); r[1] = g32_to_host(g[1]); r[2] = g[2]; r[3] = ((uint64_t)g[4] << 32) | g[3];
+        r[0] = g32_to_host(g[0]); r[1] = g32_to_host(g[1]); r[2] = g[2]; r[3] = ((uint64_t)g[4] << 32) | g[3]; loop_regs(r, g);
         svc_dispatch(0x1C, r);
         g[0] = (uint32_t)r[0];
         return;
@@ -367,7 +378,7 @@ static void svc_adapt(uint32_t num, arm32_ctx_t *ctx) {
             if (mn && mn[0] != '?') pos += snprintf(bt + pos, sizeof bt - (size_t)pos, " [+0x%x]%s+%#x", a - sp, mn, moff);
         }
         if (pos) LOG("arm32 stack:%s", bt);
-        r[0] = g[0]; r[1] = g32_to_host(g[1]); r[2] = g[2];
+        r[0] = g[0]; r[1] = g32_to_host(g[1]); r[2] = g[2]; r[30] = 0;   // the lines above name the place; its own would add a 64-bit caller's offset
         svc_dispatch(0x26, r);
         return;
     }
@@ -393,7 +404,7 @@ static void svc_adapt(uint32_t num, arm32_ctx_t *ctx) {
         g[0] = (uint32_t)r[0];
         return;
     case 0x34: // WaitForAddress(addr [r0], arb_type [r1], value [r2], timeout [r3:r4])
-        r[0] = g32_to_host(g[0]); r[1] = g[1]; r[2] = g[2]; r[3] = ((uint64_t)g[4] << 32) | g[3];
+        r[0] = g32_to_host(g[0]); r[1] = g[1]; r[2] = g[2]; r[3] = ((uint64_t)g[4] << 32) | g[3]; loop_regs(r, g);
         svc_dispatch(0x34, r);
         g[0] = (uint32_t)r[0];
         return;

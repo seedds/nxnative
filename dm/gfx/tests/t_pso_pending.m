@@ -58,6 +58,7 @@ static int pending_cond_wait(pthread_cond_t *cv, pthread_mutex_t *mu) {
     pthread_t _submitter;
     NSMutableArray *_results;
     BOOL _submitter_call[1024];
+    BOOL _icb_call[1024];
     int _check_absent_call;
     pso_key _absent_key;
     BOOL _absent_key_observed[1024];
@@ -72,6 +73,7 @@ static int pending_cond_wait(pthread_cond_t *cv, pthread_mutex_t *mu) {
 - (int)asyncCalls;
 - (int)textureAllocations;
 - (BOOL)callWasOnSubmitter:(int)call;
+- (BOOL)icbForCall:(int)call;
 - (void)expectAbsentPendingKey:(const pso_key *)key onSubmitterCall:(int)call;
 - (BOOL)submitterCallObservedKeyAbsent:(int)call;
 - (TestPipelineState *)resultForCall:(int)call;
@@ -94,13 +96,13 @@ static int pending_cond_wait(pthread_cond_t *cv, pthread_mutex_t *mu) {
 }
 - (int)textureAllocations { return _texture_allocations; }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {
-    (void)descriptor;
     pthread_mutex_lock(&_mu);
     int n = ++_entered;
     TestPipelineState *result = [TestPipelineState new]; result->call = n;
     [_results addObject:result];
     BOOL on_submitter = pthread_equal(pthread_self(), _submitter);
     _submitter_call[n] = on_submitter;
+    _icb_call[n] = descriptor.supportIndirectCommandBuffers;
     BOOL check_absent = on_submitter && n == _check_absent_call;
     pso_key absent_key = _absent_key;
     if (on_submitter) _sync_calls++; else _async_calls++;
@@ -134,6 +136,7 @@ static int pending_cond_wait(pthread_cond_t *cv, pthread_mutex_t *mu) {
 - (int)syncCalls { pthread_mutex_lock(&_mu); int n = _sync_calls; pthread_mutex_unlock(&_mu); return n; }
 - (int)asyncCalls { pthread_mutex_lock(&_mu); int n = _async_calls; pthread_mutex_unlock(&_mu); return n; }
 - (BOOL)callWasOnSubmitter:(int)call { pthread_mutex_lock(&_mu); BOOL b = call > 0 && call < 1024 && _submitter_call[call]; pthread_mutex_unlock(&_mu); return b; }
+- (BOOL)icbForCall:(int)call { pthread_mutex_lock(&_mu); BOOL b = call > 0 && call < 1024 && _icb_call[call]; pthread_mutex_unlock(&_mu); return b; }
 - (void)expectAbsentPendingKey:(const pso_key *)key onSubmitterCall:(int)call {
     pthread_mutex_lock(&_mu); if (key) _absent_key = *key; _check_absent_call = call; pthread_mutex_unlock(&_mu);
 }
@@ -585,6 +588,72 @@ static void test_prediction_at_first_new_miss(void) {
     g_sub_serial = 0; g_pp_submit_mark = 0;
 }
 
+static void test_prediction_isolates_icb_and_bc(void) {
+    reset_queue(); reset_pso_cache(); state_reset();
+    memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; g_pass.samples = 1;
+    GateDevice *dev = [[GateDevice alloc] initBlockingThrough:0 nilCall:0]; g_dev = (id<MTLDevice>)(id)dev;
+    NvShader *d_vs = fixture_shader("icb-demand-vs", MTLFunctionTypeVertex), *d_fs = fixture_shader("icb-demand-fs", MTLFunctionTypeFragment);
+    NvShader *w_vs = fixture_shader("icb-warm-vs", MTLFunctionTypeVertex), *w_fs = fixture_shader("icb-warm-fs", MTLFunctionTypeFragment);
+    NvShader *c_vs = fixture_shader("icb-cold-vs", MTLFunctionTypeVertex), *c_fs = fixture_shader("icb-cold-fs", MTLFunctionTypeFragment);
+    NvProg *demand = [NvProg new]; demand->sh[0] = d_vs; demand->sh[1] = d_fs;
+    NvProg *warm = [NvProg new]; warm->sh[0] = w_vs; warm->sh[1] = w_fs;
+    NvProg *cold = [NvProg new]; cold->sh[0] = c_vs; cold->sh[1] = c_fs;
+    prog_t demand_p = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 2, .serial = 0x7f030001};
+    prog_t warm_p = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 2, .serial = 0x7f030002};
+    prog_t cold_p = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 2, .serial = 0x7f030003};
+    serial_put(demand_p.serial, demand); serial_put(warm_p.serial, warm); serial_put(cold_p.serial, cold);
+
+    pso_key demand_ord, demand_icb, warm_ord, warm_icb, cold_ord, cold_icb;
+    g_pso_icb = 0;
+    pso_key_fill(&demand_ord, d_vs, d_fs, g_pass.cfmt, 0, 0, 1, 0);
+    pso_key_fill(&warm_ord, w_vs, w_fs, g_pass.cfmt, 0, 0, 1, 0);
+    pso_key_fill(&cold_ord, c_vs, c_fs, g_pass.cfmt, 0, 0, 1, 0);
+    g_pso_icb = 1;
+    pso_key_fill(&demand_icb, d_vs, d_fs, g_pass.cfmt, 0, 0, 1, 0);
+    pso_key_fill(&warm_icb, w_vs, w_fs, g_pass.cfmt, 0, 0, 1, 0);
+    pso_key_fill(&cold_icb, c_vs, c_fs, g_pass.cfmt, 0, 0, 1, 0);
+    g_pso_icb = 0;
+    hm_put_id(&g_pso, &warm_ord, [TestPipelineState new]);
+
+    uint8_t stream[512] = {0}; size_t used = 0;
+    p_draw draw = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
+    p_bind_program b_demand = {&demand_p, 3}, b_warm = {&warm_p, 3}, b_cold = {&cold_p, 3};
+    append_op(stream, &used, OP_BIND_PROGRAM, &b_demand, sizeof b_demand);
+    append_op(stream, &used, OP_DRAW, &draw, sizeof draw);
+    append_op(stream, &used, OP_BIND_PROGRAM, &b_warm, sizeof b_warm);
+    append_op(stream, &used, OP_DRAW, &draw, sizeof draw);
+    append_op(stream, &used, OP_BIND_PROGRAM, &b_cold, sizeof b_cold);
+    append_op(stream, &used, OP_DRAW, &draw, sizeof draw);
+    append_op(stream, &used, OP_END, NULL, 0);
+
+    g_exec_next = stream; g_sub_serial = 42; g_pp_submit_mark = 0;
+    g_pso_icb = 1;
+    id<MTLRenderPipelineState> got = pso_get(demand, nil);
+    int icb_after_get = g_pso_icb;
+    g_pso_icb = 0;
+    EXPECT_TRUE("ICB multi-draw miss builds synchronously", got != nil && hm_get_id(&g_pso, &demand_icb) == got);
+    EXPECT_EQ("live ICB multi-draw descriptor enables ICB support", 1, [dev icbForCall:1]);
+    EXPECT_EQ("look-ahead restores caller g_pso_icb", 1, icb_after_get);
+    EXPECT_TRUE("look-ahead compiles drain", drain_queue(5000));
+    EXPECT_EQ("look-ahead compiles only the two uncached ordinary draws", 3, [dev entered]);
+    EXPECT_EQ("first predicted ordinary draw clears ICB support", 0, [dev icbForCall:2]);
+    EXPECT_EQ("second predicted ordinary draw clears ICB support", 0, [dev icbForCall:3]);
+    EXPECT_TRUE("cached warm ordinary draw is not re-queued as ICB", queue_index(&warm_icb) < 0);
+    EXPECT_TRUE("cold ordinary draw is not queued as ICB", queue_index(&cold_icb) < 0);
+    EXPECT_TRUE("same-program ordinary follow-up is predicted with icb=0", pso_pend_take(&demand_ord) != nil);
+    EXPECT_TRUE("cold ordinary follow-up is predicted with icb=0", pso_pend_take(&cold_ord) != nil);
+
+    g_pso_icb = 1; g_pso_bc = 2;
+    pso_predict_rest_();
+    EXPECT_EQ("direct pso_predict_rest_ restores g_pso_icb", 1, g_pso_icb);
+    EXPECT_EQ("direct pso_predict_rest_ restores g_pso_bc", 2, g_pso_bc);
+    g_pso_icb = 0; g_pso_bc = 0; g_exec_next = NULL;
+    EXPECT_TRUE("second look-ahead drains before cleanup", drain_queue(5000));
+
+    serial_del(demand_p.serial); serial_del(warm_p.serial); serial_del(cold_p.serial);
+    reset_queue(); reset_pso_cache(); memset(&g_pass, 0, sizeof g_pass);
+}
+
 int main(void) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IONBF, 0);
@@ -600,6 +669,7 @@ int main(void) {
         test_geo_run_walk_resolves_evicted_combined_program();
         test_prediction_only_reads_existing_targets();
         test_prediction_at_first_new_miss();
+        test_prediction_isolates_icb_and_bc();
         test_inflight_counter_snapshot();
         printf("== %d PSO pending checks, %d failed ==\n", g_checks, g_failed);
         return g_failed != 0;

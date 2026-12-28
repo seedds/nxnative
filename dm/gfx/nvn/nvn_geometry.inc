@@ -640,7 +640,7 @@ static int geo_mesh_take(id<MTL4RenderCommandEncoder> en) {
     uint32_t tris = g_geo_mesh.a.count / 3; g_mrun.groups += (tris + g_mrun.prims - 1) / g_mrun.prims; r->group_end = g_mrun.groups;
     return 1;
 }
-// The geometry stage's block of the last mesh draw (geo_mesh_encode) and the stage's non-UBO/SSBO binding generation when that draw ended (geo_mesh_draw):
+// The geometry stage's block of the last mesh draw (geo_mesh_bind) and the stage's non-UBO/SSBO binding generation after it:
 // the next mesh draw of the same lean shader with that generation unchanged patches that block (g_args_geo_only) instead of encoding it in full.
 static struct { const void *sh, *ab; size_t off; uint64_t gen; } g_gme;
 // Bind the geometry stage's arguments before draw_body()'s pass-end check so a texture upgrade in encode_args
@@ -659,7 +659,7 @@ static void geo_mesh_bind(id<MTLRenderCommandEncoder> en_) {
     int geo_patch = !g_res_check_on && g_gme.sh == (__bridge const void *)lean && g_gme.gen == g_args_ngen[2] && sblen_ok && lean->ab_buf && (__bridge const void *)lean->ab_buf == g_gme.ab && lean->ab_off == g_gme.off;
     if (!geo_patch) args_dirty(2);
     g_args_mesh = GEO_MESH_GS_SLOT; g_args_geo_only = geo_patch; encode_args(en, lean, 2, 0); g_args_geo_only = 0; g_args_mesh = 0; args_dirty(2);
-    if ((id)g_enc == (id)en) { g_gme.sh = (__bridge const void *)lean; g_gme.ab = (__bridge const void *)lean->ab_buf; g_gme.off = lean->ab_off; g_gme.gen = 0; }
+    if ((id)g_enc == (id)en) { g_gme.sh = (__bridge const void *)lean; g_gme.ab = (__bridge const void *)lean->ab_buf; g_gme.off = lean->ab_off; g_gme.gen = g_args_ngen[2]; }
     memcpy(g_geo_bind, save, sizeof save);
 }
 // The draw itself (draw_body() calls it with its pipeline, vertex/geometry/fragment arguments and pulling layout bound)
@@ -1007,10 +1007,11 @@ static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const
     g_geo_omit_colors = geo_color_omit();
     draw(&synthetic, NULL);
     g_geo_omit_colors = 0;
-    // The draw bound the geometry stage's arguments in the vertex table and the vertex stage's for its raster program: those stages encode again. The fragment stage's block is the one
-    // the raster program's fragment shader had, from the same bindings, so it stays: re-encoded at every mesh draw, it moved in the frame arena and its address split every run (geo_mesh_ft_change)
-    { uint64_t f = g_args_gen[1], fn1 = g_args_ngen[1]; g_geo_program = nil; g_geo_mesh.on = 0; args_dirty_all(); if (!g_geo_mesh.miss) { g_args_gen[1] = f; g_args_ngen[1] = fn1; g_gme.gen = g_args_ngen[2]; } }   // the fragment bindings' generation, as the draw wrote its block
-    if (g_geo_mesh.miss) { g_geo_mesh_wait++; g_geo_why = GCP_PSO; return 0; }
+    // Stages 0 and 1 encoded normally into their own argument-table slots, and geo_mesh_bind() already dirtied stage 2
+    // after encoding the lean kernel with temporary g_geo_bind/g_args_mesh state: leave all other stage generations intact
+    // so vertex/fragment argument blocks (including push constants) stay reusable across mesh draws and runs.
+    g_geo_program = nil; g_geo_mesh.on = 0;
+    if (g_geo_mesh.miss) { g_gme.gen = 0; g_geo_mesh_wait++; g_geo_why = GCP_PSO; return 0; }
     // the kernel's storage writes, noted as its arguments were encoded (always: geo_mesh_encode), so a drain's list of later writes holds them (g_wr_tracked, drw_valid)
     swrite_note(pr); udc_note_draw(pr, 0); g_wr_epoch++; g_wr_tracked++; g_mdx_epoch++;
     if (!g_geo_mesh_n++) MLOG("geometry mesh: first mesh draw, vertex %s kernel %s, %u triangles", pr->sh[0]->key, g_geo_mesh.lean->key, g_geo_mesh.a.count / 3);

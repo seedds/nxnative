@@ -20,13 +20,14 @@ static NvProg *mr_nolib;   // the test pair's kernel after another vertex shader
 enum { MR_DEPTH_RESTART = 3, MR_SB_FLIP = 4 };
 static int dbnd_sent;
 static void dbnd_take(float lo, float hi) { (void)lo; (void)hi; dbnd_sent++; }
+// frag: 0 depth_only, 1 UBO fragment shader (NVN_RB_CBUF), 2 push-constant fragment shader (NVN_RB_PUSH)
 // bounds: 0 none, 1 on a GPU taken as having the depth bounds test, 2 on one without; updates: 0 none, 1 stage-2 SSBO counter, 2 indexed draw index buffer, 3 depth-only restart, 4 non-fitting SSBO size (flips sb_live)
 static int run_case(NSString *directory, int pass, int counting, int frag, int bounds, int updates) {
     NSError *error = nil;
     id<MTLLibrary> vl = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"vertex.metallib"]] error:&error];
     id<MTLLibrary> ll = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"lean.metallib"]] error:&error];
     if (!vl || !ll) { fprintf(stderr, "fixture missing: %s\n", error.description.UTF8String); return 1; }
-    static NvProg *pr, *pk, *pd; static prog_t cp, ck, cd;
+    static NvProg *pr, *pk, *pp, *pd; static prog_t cp, ck, cpush, cd;
     if (!pr) {
         g_msl_dir = directory; g_shcache = [NSMutableDictionary dictionary];
         pr = [NvProg new];
@@ -57,6 +58,11 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
         v2->rf.nb = 1; v2->rf.b[0] = vs->rf.b[0]; v2->ae = vs->ae; v2->arg_len = vs->arg_len; v2->has_pull = 1; v2->rf.nv = 1; v2->rf.v[0] = vs->rf.v[0];
         mr_nolib = [NvProg new]; mr_nolib->sh[0] = v2; mr_nolib->sh[1] = fs; mr_nolib->sh[2] = gs; [keep addObjectsFromArray:@[mr_nolib, v2]];
         ck.serial = 8951; serial_put(ck.serial, pk);
+        pp = [NvProg new];   // the same pair with a fragment shader reading NVN2 push constants
+        NvShader *fp = shader(vl, @"depth_keep", 1, NULL, 0); strcpy(fp->key, "7e57000000000e00_b");
+        fp->rf.nb = 1; fp->rf.b[0] = (nvn_rbind){.kind = NVN_RB_PUSH, .aid = 0}; fp->ae = [fp->fn newArgumentEncoderWithBufferIndex:0]; fp->arg_len = fp->ae.encodedLength;
+        pp->sh[0] = vs; pp->sh[1] = fp; pp->sh[2] = gs; [keep addObjectsFromArray:@[pp, fp]];
+        cpush.serial = 8953; serial_put(cpush.serial, pp);
         pd = [NvProg new]; pd->sh[0] = vs; pd->sh[2] = gs;
         cd.serial = 8952; serial_put(cd.serial, pd); [keep addObject:pd];
     }
@@ -79,7 +85,7 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
     p_scissor all = {0, 0, MR_W, MR_H}; EMIT(OP_SCISSOR, all);
     p_clear_ds cl = {.depth = 1, .depth_mask = 1}; EMIT(OP_CLEAR_DS, cl);
     int depth_restart = updates == MR_DEPTH_RESTART;
-    p_bind_program bp = {depth_restart ? &cd : frag ? &ck : &cp, 7}; EMIT(OP_BIND_PROGRAM, bp);
+    p_bind_program bp = {depth_restart ? &cd : frag == 2 ? &cpush : frag ? &ck : &cp, 7}; EMIT(OP_BIND_PROGRAM, bp);
     if (depth_restart) { p_prim_restart rst = {1, UINT32_MAX}; EMIT(OP_PRIM_RESTART, rst); }
     if (bounds) { p_depth_bounds db = {1, 0.5f, 1}; EMIT(OP_DEPTH_BOUNDS, db); }
     // The attribute stays 4-byte aligned even when the stream base is not.
@@ -109,7 +115,11 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
         }
         p_bind_buf u = {.stage = 0, .index = 0, .addr = (uint64_t)(uni + 64 * k), .size = 16}; EMIT(OP_BIND_UBO, u);
         p_bind_buf c = {.stage = 2, .index = 0, .addr = (uint64_t)(ctr + 4 * k), .size = updates == MR_SB_FLIP ? 131072 : 16}; EMIT(OP_BIND_SSBO, c);
-        if (frag && (!k || mr_discard(k) != mr_discard(k - 1))) { p_bind_buf f = {.stage = 1, .index = 0, .addr = (uint64_t)(fu + 64 * mr_discard(k)), .size = 16}; EMIT(OP_BIND_UBO, f); }
+        if (frag == 1 && (!k || mr_discard(k) != mr_discard(k - 1))) { p_bind_buf f = {.stage = 1, .index = 0, .addr = (uint64_t)(fu + 64 * mr_discard(k)), .size = 16}; EMIT(OP_BIND_UBO, f); }
+        if (frag == 2 && (!k || mr_discard(k) != mr_discard(k - 1))) {
+            struct { uint16_t compute, offset; uint32_t size; float v[4]; } pc = {0, 0, 16, {mr_discard(k) ? 1.0f : 0.0f, 0, 0, 0}};
+            EMIT(OP_PUSH_CONST, pc);
+        }
         if (updates == 2 || depth_restart) {
             p_draw_idx d = {.prim = 4, .itype = 2, .count = (int32_t)(3 * mr_count[k]), .instances = 1, .ibuf = (uint64_t)(idx + 3 * mr_first[k])}; EMIT(OP_DRAW_IDX, d);
         } else {
@@ -192,6 +202,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     if ((r = run_case(@(argv[1]), 40, 1, 0, 0, 0)) <= 0 || failed) { if (!r) fprintf(stderr, "with counting on, the draws did not join runs\n"); return 1; }
     r = 0; for (int pass = 41; pass < 81 && !(r = run_case(@(argv[1]), pass, 0, 1, 0, 0)); pass++) usleep(100000);   // the fragment case's pipelines
     if (r <= 0 || failed) { if (!r) fprintf(stderr, "the fragment case's mesh pipelines were never ready\n"); return 1; }
+    r = 0; for (int pass = 180; pass < 220 && !(r = run_case(@(argv[1]), pass, 0, 2, 0, 0)); pass++) usleep(100000);   // push-constant fragment shader (g_push_gen[0] must stay clean across mesh draws)
+    if (r <= 0 || failed) { if (!r) fprintf(stderr, "the push-constant fragment case's mesh pipelines were never ready\n"); return 1; }
     for (int bounds = 1; bounds <= 2; bounds++)
         if ((r = run_case(@(argv[1]), 81 + bounds, 0, 0, bounds, 0)) <= 0 || failed) { if (!r) fprintf(stderr, "with depth bounds %s, the draws did not draw as expected\n", bounds == 1 ? "applied" : "not applied"); return 1; }
     for (int updates = 1; updates <= 2; updates++)

@@ -2112,8 +2112,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Symptom:** one thread at 100% CPU from boot, with one SVC in 99 s (`NexusRevolution Socket`, `main+0x92c7c4`, the game's network thread).
 - **Cause:** it calls `nn::socket::Poll(fds, 0, 33)`: no descriptors and a 33 ms timeout, which on hardware is a 33 ms sleep. The host failed every socket call at once, so the thread spun 11,000 times a second (88,000 hits of a probe in 8 s).
 - **Fix:** `Poll` and `Select` with nothing to wait on (no descriptors, or only negative ones, which POSIX ignores) now wait out their timeout and return 0, in every mangling the host takes over, including SDK 4's `Select(int, fd_set*, …, timeval*)`; an endless timeout returns 0 after 100 ms, since a thread inside a host hook pauses for IL2CPP's collector only once the hook returns (`hle_net.c`, `dm_guest_sleep_ns` in `hle_thread.c`).
-- **Check:** `Select` takes microseconds and calls `Poll` in whole milliseconds, with or without descriptors. Truncating a fraction turned a 500 µs wait into a poll with no wait. Round up so it requests 1 ms and an explicit zero stays zero (observed in `t_net_eventfd` under LLDB).
 - **Found on:** [DARK SOULS: REMASTERED](../../dm/games/01004AB00A260000/README.md) (SDK 4.5.0; one boot). Guest CPU fell from 1,030 to 60 ms per second.
+
+### A short socket `Select` timeout becomes a poll with no wait
+
+- **Symptom:** `Select` asks for 500 µs but the host passes 0 ms to `Poll`. A 20,500 µs timeout becomes 20 ms.
+- **Cause:** `dm_sk_select` in `hle_net.c` dropped the fraction when converting the microseconds in `TimeVal` to whole milliseconds, with or without descriptors.
+- **Fix:** round a partial millisecond up. Those requests now pass 1 and 21 ms. Zero still means no wait.
+- **Found on:** the empty descriptor set and the idle event descriptor in [the offline socket tests](../../dm/host/tests/t_net_eventfd.c), changing the timeout in LLDB.
 
 ## Settings, languages and fonts
 

@@ -4472,15 +4472,20 @@ static void replay(rs_t *s, VkCommandBuffer cb) {
     end_blit(s); end_comp(s);
     free(s->fj); s->fj = NULL; s->nfj = s->fjcap = 0; s->fan_out = nil;
 }
-// Per command buffer, before it is replayed: occlusion queries begun, encoders a query may span (a pass, or what splits a pass's encoder), and timestamp markers, secondary buffers included
-static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32_t *nts, int depth) {
+// Per command buffer, before it is replayed: occlusion queries begun, encoders an active query may span (passes and commands that split a pass's encoder between C_QBEGIN and C_QEND),
+// and timestamp markers, secondary buffers included. A command splits the encoder once at most. A draw may, whatever its pipeline: with a geometry shader or tessellation each does
+// (capture_vertex_dispatch), and an indexed fan does where fan_prepare did not see it (fan_indexed). Splits outside any active query consume no visibility slot.
+static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32_t *nts, int *in_q, int depth) {
     for (size_t o = 0; o < c->n; o += ((const chdr *)(c->buf + o))->size) {
         const chdr *h = (const chdr *)(c->buf + o); uint32_t op = h->op;
-        *cap += op == C_QBEGIN;
+        if (op == C_QBEGIN) { (*cap)++; *in_q = 1; }
+        else if (op == C_QEND) *in_q = 0;
         *nts += op == C_QTS;
-        *nsplit += op == C_BRP || op == C_BREND || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
-                   op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_DRAWIND || op == C_EXEC || op == C_BARRIER || op == C_CLEARA;
-        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, depth + 1); }
+        if (*in_q)
+            *nsplit += op == C_BRP || op == C_BREND || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
+                       op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_EXEC || op == C_BARRIER || op == C_CLEARA ||
+                       op == C_DRAW || op == C_DRAWI || op == C_DRAWIND;
+        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, in_q, depth + 1); }
     }
 }
 
@@ -4675,7 +4680,7 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
             id<MTLCommandBuffer> cb = [g_q commandBuffer];
             subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
             for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
-                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
+                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) { int in_q = 0; count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, &in_q, 0); }
             if (sq->cap) {
                 sq->cap += nsplit;
                 sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);

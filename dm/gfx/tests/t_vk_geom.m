@@ -88,6 +88,50 @@ static id<MTLBuffer> run_and_readback(VkCommandBuffer cb, VkImage im) {
     return out;
 }
 
+// An occlusion query adds up the samples of all its draws. A geometry-shader or tessellated draw ends the render encoder for its compute step and resumes the pass in a new one, which takes
+// a place of its own in the submit's visibility buffer, so vkQueueSubmit has to make that buffer large enough (count_ops): the samples of an encoder without a place are lost.
+typedef struct {
+    const char *what; VkPipeline pipe; const float *pc; uint32_t verts, first; int indexed;
+    int draws, empty;      // the draws in the query, and how many of them, the first ones, cover no pixel
+    int passes, secondary; // the draws are spread over so many render passes, and recorded in a secondary command buffer
+    uint32_t each;         // the samples of a draw that is seen
+} query_case;
+static void query_draws(VkCommandBuffer cb, const query_case *q, VkPipelineLayout pl, VkBuffer vb, VkBuffer ib, int from, int to) {
+    static const float none[4]; VkDeviceSize off = 0;
+    h_vkCmdBindVertexBuffers(cb, 0, 1, &vb, &off); h_vkCmdBindIndexBuffer(cb, ib, 0, VK_INDEX_TYPE_UINT16);
+    h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, q->pipe);
+    for (int i = from; i < to; i++) {
+        h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_GEOMETRY_BIT, 0, 16, i < q->empty ? none : q->pc);
+        if (q->indexed) h_vkCmdDrawIndexed(cb, q->verts, 1, 0, (int32_t)q->first, 0); else h_vkCmdDraw(cb, q->verts, 1, q->first, 0);
+    }
+}
+static int check_query(const query_case *q, const VkRenderPassBeginInfo *rbi, VkPipelineLayout pl, VkBuffer vb, VkBuffer ib) {
+    VkQueryPool pool; VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
+    assert(h_vkCreateQueryPool(&g_device, &qi, NULL, &pool) == VK_SUCCESS);
+    VkCommandBuffer cb = begin_cb(), sec = q->secondary ? begin_cb() : NULL;
+    if (sec) {   // query and draws in the secondary: the query must not span vkCmdExecuteCommands (no inheritedQueries)
+        h_vkCmdBeginQuery(sec, pool, 0, VK_QUERY_CONTROL_PRECISE_BIT); query_draws(sec, q, pl, vb, ib, 0, q->draws); h_vkCmdEndQuery(sec, pool, 0);
+        assert(h_vkEndCommandBuffer(sec) == VK_SUCCESS);
+    }
+    h_vkCmdResetQueryPool(cb, pool, 0, 1);
+    if (!sec) h_vkCmdBeginQuery(cb, pool, 0, VK_QUERY_CONTROL_PRECISE_BIT);
+    for (int i = 0; i < q->passes; i++) {
+        h_vkCmdBeginRenderPass(cb, rbi, sec ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+        if (sec) h_vkCmdExecuteCommands(cb, 1, &sec);
+        else query_draws(cb, q, pl, vb, ib, q->draws * i / q->passes, q->draws * (i + 1) / q->passes);
+        h_vkCmdEndRenderPass(cb);
+    }
+    if (!sec) h_vkCmdEndQuery(cb, pool, 0);
+    assert(h_vkEndCommandBuffer(cb) == VK_SUCCESS);
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+    assert(h_vkQueueSubmit(&g_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS && h_vkQueueWaitIdle(&g_queue) == VK_SUCCESS);
+    uint64_t got = ~0ull, want = (uint64_t)(q->draws - q->empty) * q->each;
+    assert(h_vkGetQueryPoolResults(&g_device, pool, 0, 1, sizeof got, &got, sizeof got, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS);
+    h_vkDestroyQueryPool(&g_device, pool, NULL); h_vkFreeCommandBuffers(&g_device, g_pool, 1, &cb); if (sec) h_vkFreeCommandBuffers(&g_device, g_pool, 1, &sec);
+    fprintf(stderr, "%s  query over %d %s: %llu samples, want %llu\n", got == want ? "ok  " : "FAIL", q->draws, q->what, (unsigned long long)got, (unsigned long long)want);
+    return got == want;
+}
+
 // End-to-end GPU test of lowered point-to-quad and line-to-quad geometry mesh pipelines.
 static void check_gpu_geometry_draws(void) {
     NSString *msl =
@@ -142,7 +186,17 @@ static void check_gpu_geometry_draws(void) {
         "  m.set_index(0,0); m.set_index(1,1); m.set_index(2,2);\n"
         "  m.set_index(3,2); m.set_index(4,1); m.set_index(5,3);\n"
         "}\n"
-        "fragment float4 vk_4444444444444444(MOut in [[stage_in]]) { return in.col; }\n";
+        "fragment float4 vk_4444444444444444(MOut in [[stage_in]]) { return in.col; }\n"
+        // Four control points passed through, one quad per patch.
+        "kernel void vk_5555555555555555(const device VOut *in [[buffer(22)]], device VOut *out [[buffer(28)]], device MTLQuadTessellationFactorsHalf *f [[buffer(26)]],\n"
+        "                                uint patch [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {\n"
+        "  out[patch * 4 + i] = in[patch * 4 + i];\n"
+        "  if (!i) { for (uint e = 0; e < 4; e++) f[patch].edgeTessellationFactor[e] = 1; f[patch].insideTessellationFactor[0] = f[patch].insideTessellationFactor[1] = 1; }\n"
+        "}\n"
+        "[[patch(quad, 4)]] vertex MOut vk_6666666666666666_te4(float2 uv [[position_in_patch]], uint patch [[patch_id]], const device VOut *cp [[buffer(22)]]) {\n"
+        "  const device VOut *c = cp + patch * 4; float4 p = mix(mix(c[0].gl_Position, c[1].gl_Position, uv.x), mix(c[2].gl_Position, c[3].gl_Position, uv.x), uv.y);\n"
+        "  return {float4(p.x, -p.y, p.z, p.w), c[0].col};\n"
+        "}\n";
 
     NSError *err = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
@@ -152,10 +206,12 @@ static void check_gpu_geometry_draws(void) {
     g_lib = lib;
 
     const char *tsv =
-        "1111111111111111\tvert:g:32,68,0=4\t\t/v.spv\n"
+        "1111111111111111\tvert:32,0123456789abcdef;g:32,68,0=4\t\t/v.spv\n"
         "2222222222222222\tgeom:1,3,4,2,1\tp:0.0=0\t/gp.spv\n"
         "3333333333333333\tgeom:2,3,4,2,1\tp:0.0=0\t/gl.spv\n"
-        "4444444444444444\tfrag\t\t/f.spv\n";
+        "4444444444444444\tfrag\t\t/f.spv\n"
+        "5555555555555555\ttesc:4,4,1,1,32,0123456789abcdef,32,0123456789abcdef,0,0000000000000000\t\t/tc.spv\n"
+        "6666666666666666\ttese:4,32,0123456789abcdef,0,0000000000000000\t\t/te.spv\n";
     FILE *f = tmpfile();
     assert(f);
     fwrite(tsv, 1, strlen(tsv), f);
@@ -171,6 +227,8 @@ static void check_gpu_geometry_draws(void) {
     memcpy(gp.key, "2222222222222222", 17);
     memcpy(gl.key, "3333333333333333", 17);
     memcpy(fs.key, "4444444444444444", 17);
+    struct VkShaderModule_T tc = {.key = "5555555555555555", .si = sh_find("5555555555555555"), .fn = [lib newFunctionWithName:@"vk_5555555555555555"]};
+    struct VkShaderModule_T te = {.key = "6666666666666666", .si = sh_find("6666666666666666")};
 
     VkImage im;
     VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
@@ -224,12 +282,31 @@ static void check_gpu_geometry_draws(void) {
     VkPipeline ln_pipe = pipe_make(&ln_gi);
     assert(ln_pipe && ln_pipe->pso && ln_pipe->geom);
 
+    // 3. Tessellated quad patches (PATCH_LIST of 4 control points, non-indexed)
+    VkPipelineShaderStageCreateInfo ts_stages[4] = {
+        {.stage = VK_SHADER_STAGE_VERTEX_BIT, .module = &vs},
+        {.stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, .module = &tc},
+        {.stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, .module = &te},
+        {.stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = &fs},
+    };
+    VkPipelineInputAssemblyStateCreateInfo ts_ia = {.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
+    VkPipelineTessellationStateCreateInfo ts_st = {.patchControlPoints = 4};
+    VkGraphicsPipelineCreateInfo ts_gi = {.stageCount = 4, .pStages = ts_stages, .pVertexInputState = &vi,
+        .pInputAssemblyState = &ts_ia, .pTessellationState = &ts_st, .pViewportState = &vps, .pRasterizationState = &rs,
+        .pColorBlendState = &cb_st, .layout = &pl, .renderPass = &rp};
+    VkPipeline ts_pipe = pipe_make(&ts_gi);
+    assert(ts_pipe && ts_pipe->pso && ts_pipe->input_points == 4);
+
     // Vertices: [0] = center point (red); [1] = dummy; [2..3] = horizontal line near bottom (green, y = -0.5)
-    float verts[4][8] = {
+    float verts[8][8] = {
         { 0.0f,  0.5f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f, 1.0f},  // top-center red point (NDC y=+0.5 -> Vulkan y=4)
         { 0.0f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 0.0f, 1.0f},  // padding for vertexOffset=1
         {-0.5f, -0.5f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f},  // line start (NDC y=-0.5 -> y=12)
         { 0.5f, -0.5f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f},  // line end
+        {-0.5f, -0.5f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f},  // [4..7]: the patch, 8x8 pixels
+        { 0.5f, -0.5f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f},
+        {-0.5f,  0.5f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f},
+        { 0.5f,  0.5f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f},
     };
     uint16_t indices[2] = {1, 2};  // + vertexOffset 1 => vertices 2 and 3
     VkDrawIndirectCommand pt_ind = {1, 1, 0, 0};
@@ -305,12 +382,100 @@ static void check_gpu_geometry_draws(void) {
     assert(px[4 * W + 9] == 0xff00ff00);
     assert(green_count == 32);                  // exact 8x4 expanded line
 
+    const query_case queries[] = {
+        {"geometry draw", pt_pipe, pt_pc, 1, 0, 0, 1, 0, 1, 0, 16},
+        {"geometry draws", pt_pipe, pt_pc, 1, 0, 0, 2, 0, 1, 0, 16},
+        {"geometry draws", pt_pipe, pt_pc, 1, 0, 0, 64, 0, 1, 0, 16},
+        {"geometry draws, only the last one seen", pt_pipe, pt_pc, 1, 0, 0, 8, 7, 1, 0, 16},
+        {"indexed geometry draws", ln_pipe, ln_pc, 2, 1, 1, 8, 0, 1, 0, 32},
+        {"geometry draws in two passes", pt_pipe, pt_pc, 1, 0, 0, 8, 0, 2, 0, 16},
+        {"geometry draws in a secondary command buffer", pt_pipe, pt_pc, 1, 0, 0, 8, 0, 1, 1, 16},
+        {"tessellated draws", ts_pipe, pt_pc, 4, 4, 0, 8, 0, 1, 0, 64},
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof queries / sizeof *queries; i++) bad += !check_query(&queries[i], &rbi, &pl, vb, ib);
+    assert(!bad);   // every query counts all its draws
+
+    // A pre-query split inside the pass (copy before vkCmdBeginQuery) followed by geometry draws inside the query:
+    // vkCmdBeginQuery resumes the pass before activating the query, so the pre-query copy consumes no visibility slot.
+    {
+        VkQueryPool qpool; VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
+        assert(h_vkCreateQueryPool(&g_device, &qi, NULL, &qpool) == VK_SUCCESS);
+        VkCommandBuffer qcb = begin_cb();
+        h_vkCmdResetQueryPool(qcb, qpool, 0, 1);
+        h_vkCmdBeginRenderPass(qcb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        VkBufferCopy cpy = {0, 0, 16};
+        h_vkCmdCopyBuffer(qcb, vb, pt_ind_buf, 1, &cpy);
+        h_vkCmdBeginQuery(qcb, qpool, 0, VK_QUERY_CONTROL_PRECISE_BIT);
+        query_draws(qcb, &queries[1], &pl, vb, ib, 0, 2);
+        h_vkCmdEndQuery(qcb, qpool, 0);
+        h_vkCmdEndRenderPass(qcb);
+        assert(h_vkEndCommandBuffer(qcb) == VK_SUCCESS);
+        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &qcb};
+        assert(h_vkQueueSubmit(&g_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS && h_vkQueueWaitIdle(&g_queue) == VK_SUCCESS);
+        uint64_t got = ~0ull;
+        assert(h_vkGetQueryPoolResults(&g_device, qpool, 0, 1, sizeof got, &got, sizeof got, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS);
+        assert(got == 32);
+        h_vkDestroyQueryPool(&g_device, qpool, NULL);
+        h_vkFreeCommandBuffers(&g_device, g_pool, 1, &qcb);
+    }
+
     h_vkDestroyPipeline(&g_device, pt_pipe, NULL);
     h_vkDestroyPipeline(&g_device, ln_pipe, NULL);
+    h_vkDestroyPipeline(&g_device, ts_pipe, NULL);
     free_buf(vb); free_buf(ib); free_buf(pt_ind_buf); free_buf(ln_ind_buf);
     h_vkDestroyImage(&g_device, im, NULL);
     g_lib = nil;
     free(g_sh); g_sh = NULL; g_nsh = 0;
+}
+
+static void check_count_ops(void) {
+    VkQueryPool pool; VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 2};
+    assert(h_vkCreateQueryPool(&g_device, &qi, NULL, &pool) == VK_SUCCESS);
+
+    // Draws outside C_QBEGIN..C_QEND must not inflate nsplit; only commands inside an active query count.
+    VkCommandBuffer sec = begin_cb();
+    for (int i = 0; i < 10; i++) h_vkCmdDraw(sec, 3, 1, 0, 0);
+    h_vkCmdBeginQuery(sec, pool, 1, 0);
+    h_vkCmdDrawIndexed(sec, 3, 1, 0, 0, 0);
+    h_vkCmdDraw(sec, 3, 1, 0, 0);
+    h_vkCmdEndQuery(sec, pool, 1);
+    for (int i = 0; i < 10; i++) h_vkCmdDraw(sec, 3, 1, 0, 0);
+    assert(h_vkEndCommandBuffer(sec) == VK_SUCCESS);
+
+    VkCommandBuffer cb = begin_cb();
+    for (int i = 0; i < 50; i++) h_vkCmdDraw(cb, 3, 1, 0, 0);
+    h_vkCmdBeginQuery(cb, pool, 0, 0);
+    h_vkCmdDraw(cb, 3, 1, 0, 0);
+    h_vkCmdDrawIndexed(cb, 3, 1, 0, 0, 0);
+    h_vkCmdEndQuery(cb, pool, 0);
+    for (int i = 0; i < 50; i++) h_vkCmdDrawIndexed(cb, 3, 1, 0, 0, 0);
+    h_vkCmdExecuteCommands(cb, 1, &sec);
+    assert(h_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+    uint32_t cap = 0, nsplit = 0, nts = 0; int in_q = 0;
+    count_ops(cb, &cap, &nsplit, &nts, &in_q, 0);
+    assert(cap == 2 && nsplit == 4 && nts == 0 && in_q == 0);
+
+    // A query spanning vkCmdExecuteCommands keeps in_q active across the secondary buffer.
+    VkCommandBuffer sec2 = begin_cb();
+    h_vkCmdDraw(sec2, 3, 1, 0, 0);
+    h_vkCmdDrawIndexed(sec2, 3, 1, 0, 0, 0);
+    assert(h_vkEndCommandBuffer(sec2) == VK_SUCCESS);
+    VkCommandBuffer cb2 = begin_cb();
+    h_vkCmdBeginQuery(cb2, pool, 0, 0);
+    h_vkCmdExecuteCommands(cb2, 1, &sec2);
+    h_vkCmdEndQuery(cb2, pool, 0);
+    assert(h_vkEndCommandBuffer(cb2) == VK_SUCCESS);
+    cap = nsplit = nts = 0; in_q = 0;
+    count_ops(cb2, &cap, &nsplit, &nts, &in_q, 0);
+    assert(cap == 1 && nsplit == 3 && in_q == 0);   // C_EXEC + 2 draws inside secondary
+
+    h_vkFreeCommandBuffers(&g_device, g_pool, 1, &cb);
+    h_vkFreeCommandBuffers(&g_device, g_pool, 1, &sec);
+    h_vkFreeCommandBuffers(&g_device, g_pool, 1, &cb2);
+    h_vkFreeCommandBuffers(&g_device, g_pool, 1, &sec2);
+    h_vkDestroyQueryPool(&g_device, pool, NULL);
 }
 
 int main(void) {
@@ -318,6 +483,7 @@ int main(void) {
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     assert(h_vkCreateCommandPool(&g_device, &pci, NULL, &g_pool) == VK_SUCCESS);
     check_table_parse();
+    check_count_ops();
     check_gpu_geometry_draws();
     h_vkDestroyCommandPool(&g_device, g_pool, NULL);
     printf("t_vk_geom: PASS\n");

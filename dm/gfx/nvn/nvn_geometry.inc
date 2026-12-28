@@ -139,12 +139,16 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     memcpy((uint8_t *)output.contents + offset, &gc, sizeof gc);
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = 1, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
     vbuf_prepare(&vs->rf, &range, NULL);   // the vertices the capture reads: streams it reads past get zeros there (vbuf_need)
-    enc_close_blit();
-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> en = enc_r_begin(rd); enc_r_pso(en, ps);
-    { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); enc_r_end(en); return; } }
-    vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1); enc_r_vbuf(en, 13, gpu);
-    enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
+    id<MTL4RenderCommandEncoder> en;
+    for (int tries = 0;; tries++) {
+        en = side_render(); enc_r_pso(en, ps);
+        { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); side_end(); return; } }
+        vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1);
+        if (!side_lost(tries)) break;
+    }
+    if (!g_side_enc) return;
+    enc_r_vbuf(en, 13, gpu);
+    enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); side_end();
     mdi_wait();
     char filename[1200]; if (all) snprintf(filename,sizeof filename,"%s_%04u_%s.bin",path,number,vs->key); else strlcpy(filename,path,sizeof filename);
     FILE *f = fopen(filename, "wb"); if (f) { uint32_t header[4] = {lo, (uint32_t)span, all ? 4u : 144u, (uint32_t)info[3]}; fwrite(header, sizeof header, 1, f);
@@ -1339,10 +1343,13 @@ static int geo_prep_gpu(NvProg *pr, NvShader *vs, NvShader *gs, NvShader *reader
     return 1;
 }
 // Its geometry kernel and compaction, with the threadgroup counts the GPU wrote, in an open compute encoder after its capture
-static void geo_gs_gpu(id<MTL4ComputeCommandEncoder> ce, const geo_job *j, id<MTLComputePipelineState> __strong *pack) {
+// (the helper encoder, g_side_enc; opened here when it is closed)
+static void geo_gs_gpu(const geo_job *j, id<MTLComputePipelineState> __strong *pack) {
+    id<MTL4ComputeCommandEncoder> ce;
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->map;
-    args_dirty_all(); encode_args(ce, j->gs, 2, 0);
+    for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
+    if (!g_side_enc) return;
     id<MTLComputePipelineState> gps = geo_pso_for(j->gs, "geometry compute", 32, 0); if (!gps) return;
     enc_c_pso(ce, gps);
     enc_c_dispatch_indirect(ce, j->gs_dispatch, MTLSizeMake(32, 1, 1));
@@ -1355,17 +1362,23 @@ static void geo_gs_gpu(id<MTL4ComputeCommandEncoder> ce, const geo_job *j, id<MT
         else enc_c_dispatch_indirect(ce, j->pack_dispatch, MTLSizeMake(64, 1, 1));
     }
 }
-static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
+static void geo_capture_one(const geo_job *j) {   // in the helper pass (g_side_enc), opened here when it is closed
     if (!j->capture_words) return;
     g_draw_binst = j->first_instance;
     memset(g_vbuf_need, 0, sizeof g_vbuf_need);   // a later draw's bounds do not apply here (geo_prepare)
-    enc_r_pso(re, j->capture);
+    id<MTL4RenderCommandEncoder> re;
+    g_sb_flip = 0;
+  for (int tries = 0;; tries++) {
+    re = g_side_enc ?: side_render(); enc_r_pso(re, j->capture);
     {   // the capture shares its encoder with the job's other stages, which read what it writes: it is not skipped alone, and the stream's slot keeps an earlier buffer
         int bad = bind_vbufs(re, &j->vs->rf, NULL, NULL);
         if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
     }
     vconv_bind(re, j->vs, 1, &j->vertex_range, NULL);
-    g_sb_flip = 0; args_dirty_all(); encode_args(re, j->vs, 0, 1);
+    args_dirty_all(); encode_args(re, j->vs, 0, 1);
+    if (!side_lost(tries)) break;
+  }
+    if (!g_side_enc) return;
     if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(j->vs); if (rps) enc_r_pso(re, rps); }
     enc_r_vbuf(re, 13, j->capture_info);
     if (j->nruns) for (size_t r = 0; r < j->nruns; r++) {
@@ -1375,10 +1388,12 @@ static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
     else if (j->has_di) enc_r_draw_indexed(re, MTLPrimitiveTypePoint, j->unique_count, MTLIndexTypeUInt32, j->capture_ix, j->nu * 4, j->di.instances, j->di.base_vertex, j->first_instance);
     else enc_r_draw_instanced(re, MTLPrimitiveTypePoint, j->dw.first, j->dw.count, j->dw.instances, j->first_instance);
 }
-static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
+static void geo_gs_one(const geo_job *j) {   // in the helper encoder, as geo_gs_gpu
+    id<MTL4ComputeCommandEncoder> ce;
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->compact_map ? j->compact_map : j->map;
-    args_dirty_all(); encode_args(ce, j->gs, 2, 0);
+    for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
+    if (!g_side_enc) return;
     id<MTLComputePipelineState> gps = geo_pso_for(j->gs, "geometry compute", 32, 0); if (!gps) return;
     enc_c_pso(ce, gps);
     enc_c_dispatch(ce, MTLSizeMake((j->np + 31) / 32, j->dw.instances, j->gs->geo_invocations), MTLSizeMake(32, 1, 1));
@@ -1425,7 +1440,7 @@ static int geo_run_passes(uint32_t op, const void *a) {
     if (op == OP_SIGNAL_EVENT) return 1;
     return state_op(op, a);
 }
-static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
+static int geo_run_walk(void) {
     int n = 1;
     if (!geo_hoist_on() || S.tf_on || g_geo_split_depth || !g_exec_next || g_ret_n > 8) return n;
     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
@@ -1454,7 +1469,7 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
         if (geo_run_conflict(&run, &g_geo_run[n].access)) { g_geo_dependency_splits++; break; }
         geo_run_note(&run, &g_geo_run[n].access);
         g_geo_run[n].op = p;
-        geo_capture_one(re, &g_geo_run[n]);
+        geo_capture_one(&g_geo_run[n]);
         n++;
     }
     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve();
@@ -1691,8 +1706,10 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
     }
     enc_c_end(ce0);
 
-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
+    id<MTL4RenderCommandEncoder> re;
+    g_sb_flip = 0;
+  for (int tries = 0;; tries++) {
+    re = side_render();
     g_draw_binst = j.first_instance;
     memset(g_vbuf_need, 0, sizeof g_vbuf_need);
     enc_r_pso(re, capture);
@@ -1700,15 +1717,18 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
         int bad = bind_vbufs(re, &vs->rf, NULL, NULL);
         if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
     }
-    g_sb_flip = 0; args_dirty_all(); encode_args(re, vs, 0, 1);
+    args_dirty_all(); encode_args(re, vs, 0, 1);
+    if (!side_lost(tries)) break;
+  }
+    if (!g_side_enc) return 1;
     if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(vs); if (rps) enc_r_pso(re, rps); }
     enc_r_vbuf(re, 13, j.capture_info);
     enc_r_draw_indirect(re, MTLPrimitiveTypePoint, cap_args_gpu);
-    enc_r_end(re);
+    side_end();
 
-    id<MTL4ComputeCommandEncoder> ce1 = enc_c_begin();
-    geo_gs_gpu(ce1, &j, pack);
-    enc_c_end(ce1);
+    side_compute();
+    geo_gs_gpu(&j, pack);
+    side_end();
 
     args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
     geo_raster(&j, 1);
@@ -1733,13 +1753,11 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         if (g_nlc) lc_resolve_stage(j0->gs, 2);
     }
     id<MTLComputePipelineState> __strong *pack = geo_pack_psos(); if (!pack) return;
-    enc_close_blit();
-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
-    geo_capture_one(re, j0);
-    int n = g_geo_nrun = geo_run_walk(re);
+    side_render();
+    geo_capture_one(j0);
+    int n = g_geo_nrun = geo_run_walk();
     if (n > 1) { g_geo_hoisted += n - 1; g_geo_hoist_runs++; }
-    enc_r_end(re);
+    side_end();
     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
     op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
     if (n > 1) memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
@@ -1750,15 +1768,14 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
             const uint8_t *p; op_hdr h; const void *a;
             while (op_next(&cur, &p, &h, &a) && p != g_geo_run[i].op) state_op(h.op, a);
         }
-        if (!ce) ce = enc_c_begin();
-        geo_gs_one(ce, &g_geo_run[i]);
+        geo_gs_one(&g_geo_run[i]); ce = g_side_enc;
         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
     }
     if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve(); }
     int small = 0;
     for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
     if (small) {
-        if (!ce) ce = enc_c_begin();
+        if (!ce) ce = side_compute();
         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         enc_c_pso(ce, pack[3]);
         for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) {
@@ -1766,7 +1783,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         }
     }
     if (packs > small) for (int stage = 0; stage < 3; stage++) {
-        if (!ce) ce = enc_c_begin();
+        if (!ce) ce = side_compute();
         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         enc_c_pso(ce, pack[stage]);
         for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups > 1024) {
@@ -1776,12 +1793,12 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         }
     }
     for (int i = 0; i < n; i++) if (g_geo_run[i].lean && !g_geo_run[i].direct_count) {
-        if (!ce) ce = enc_c_begin();
+        if (!ce) ce = side_compute();
         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         enc_c_pso(ce, g_geo_lean_k[1]); enc_c_args(ce, g_geo_run[i].lean_job, 0);
         enc_c_dispatch(ce, MTLSizeMake((g_geo_run[i].packed_size / 4 + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
     }
-    if (ce) enc_c_end(ce);
+    side_end();
     args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
     geo_raster(j0, n == 1);
 }

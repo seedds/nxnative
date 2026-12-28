@@ -182,5 +182,44 @@ int main(int argc,char **argv) { @autoreleasepool {
     emit(OP_END,NULL,0);mtl_exec(commands);mtl_tf_stats(t1);finish();
     CHECK(on?t1[2]-t0[2]==1&&t1[3]-t0[3]==1:t1[2]-t0[2]==2,"a capture after a game barrier that orders primitives waits behind a barrier in the pass");
     for(unsigned i=0;i<3;i++){record(o1+5*i,i+150);record(o2+5*i,i+160);}
+    // A texture first used by a transform feedback capture while a GPU copy into its storage is pending in the same command buffer:
+    // encode_args waits for the copy (gpu_read_wait), ending the open capture pass (g_tf_enc); tf_draw must open a new pass and bind again.
+    {
+        uint8_t *tmem = NULL; if (posix_memalign((void **)&tmem, getpagesize(), 256 << 10)) abort();
+        memset(tmem, 0, 256 << 10); mtl_pool_add(tmem, 256 << 10);
+        pool_t tpool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = tmem, .size = 256 << 10};
+        static const uint8_t red[8] = {0x00, 0xf8, 0x00, 0xf8}, green[8] = {0xe0, 0x07, 0xe0, 0x07};
+        memcpy(tmem + 0x10000, green, 8);
+        tex_t tx[2];
+        for (int i = 0; i < 2; i++) {
+            memset(&tx[i], 0, sizeof tx[i]);
+            tx[i].magic = MAGIC('T','E','X',0); tx[i].serial = nvn_new_serial(); tx[i].pool = &tpool;
+            tx[i].off = (uint64_t)(0x20000 + i * 0x10000); tx[i].mem = tmem + tx[i].off;
+            tx[i].d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .width = 4, .height = 4, .depth = 1, .levels = 1, .samples = 1, .format = NVN_FORMAT_RGB_DXT1};
+            nvn_tex_layout(&tx[i].d, &tx[i].L); tx[i].has_layout = 1;
+            memcpy(tx[i].mem, red, 8); mtl_tex_init(&tx[i]); mtl_reg_tex(211 + i, &tx[i], NULL);
+        }
+        id<MTLLibrary> tlib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct A{texture2d<float> t[[id(0)]];};\nvertex float4 v0(uint n[[vertex_id]]){return float4(0,0,0,1);}\nvertex void vtf(uint n[[vertex_id]],constant A&a[[buffer(0)]],device float*o[[buffer(8)]]){o[n]=a.t.read(uint2(0,0)).g;}\n" options:nil error:&error];
+        CHECK(tlib != nil, "tf pending-copy shader compiles");
+        NvShader *tvs = [NvShader new]; tvs->fn = [tlib newFunctionWithName:@"v0"]; tvs->tf_fn = [tlib newFunctionWithName:@"vtf"];
+        tvs->ae = [tvs->tf_fn newArgumentEncoderWithBufferIndex:0]; tvs->arg_len = tvs->ae.encodedLength;
+        tvs->rf.abi = 0; tvs->rf.nb = 1; tvs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 0, .aid = 0};
+        tvs->tf_stride[0] = 4;
+        NvProg *tpr = [NvProg new]; tpr->sh[0] = tvs;
+        float *to0 = (float *)(tmem + 0x4000), *to1 = (float *)(tmem + 0x4100);
+        state_reset(); memset(&R, 0, sizeof R); S.rast_discard = 1;
+        mtl_sub_begin(); mtl_tf_stats(t0);
+        sub_copy((uint64_t)(uintptr_t)(tmem + 0x10000), (uint64_t)(uintptr_t)tx[1].mem, 8, 1);
+        p_bind_tex1 bt0 = {.stage = 0, .slot = 0, .h = 211}, bt1 = {.stage = 0, .slot = 0, .h = 212};
+        p_draw td = {.prim = 0, .first = 0, .count = 1, .instances = 1};
+        state_op(OP_BIND_TEX1, &bt0); bind(to0, 16); state(0, NULL); tf_draw(tpr, &td, NULL); state(1, NULL);
+        state_op(OP_BIND_TEX1, &bt1); bind(to1, 16); state(0, NULL); tf_draw(tpr, &td, NULL); state(1, NULL);
+        mtl_tf_stats(t1);
+        CHECK(t1[2] - t0[2] == (uint64_t)(on ? 2 : 3), "tf pending copy: binding ended g_tf_enc and tf_draw opened a new pass");
+        finish();
+        CHECK(to0[0] == 0.0f && to1[0] == 1.0f, "tf pending copy: both captures read expected texels after re-opening g_tf_enc");
+        for (int i = 0; i < 2; i++) { mtl_reg_tex(211 + i, NULL, NULL); mtl_tex_release(&tx[i]); }
+        mtl_alias_drop_pool(&tpool); mtl_pool_del(tmem); mtl_drain(); free(tmem);
+    }
     printf("feedback: %d checks, %d failed\n",checks,fails);return fails!=0;
 } }

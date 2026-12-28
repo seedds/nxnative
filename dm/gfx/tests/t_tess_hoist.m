@@ -349,6 +349,97 @@ static void run_lazy_alias_scene(id<MTLLibrary> lib, int on) {
     free(mem);
 }
 
+// A texture first used by a vertex capture while a GPU copy into its storage is still pending in the same command buffer: resolving it for the capture's arguments waits for that copy
+// (tex_cpu_content -> gpu_read_wait), which commits the command buffer under the open capture pass. The capture must be encoded again in a new pass, never on the ended one, and every
+// draw must read the copied texels. in_run 0: every draw has its own copy just before it, so every capture's pass is ended. in_run 1: the copies come first and the draws follow each
+// other (one capture pass with DM_NVN_TESS_HOIST=1); draw 0's texture has no copy, so draw 1's arguments end a pass that already holds draw 0's capture.
+static void run_pending_copy_scene(id<MTLLibrary> lib, int in_run) {
+    enum { W = 32, H = 32, MEM = 1 << 20, N = 3 };
+    uint8_t *mem = NULL; if (posix_memalign((void **)&mem, getpagesize(), MEM)) abort();
+    memset(mem, 0, MEM);
+    mtl_pool_add(mem, MEM);
+    pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = mem, .size = MEM};
+
+    // One 4x4 BC1 texture per draw. Its storage starts as solid red; the submission copies solid green (565: 0x07e0) over it before the draws
+    static const uint8_t red[8] = {0x00, 0xf8, 0x00, 0xf8}, green[8] = {0xe0, 0x07, 0xe0, 0x07};
+    uint8_t *src = mem + 0x20000;
+    memcpy(src, green, 8);
+    tex_t tx[N];
+    for (int i = 0; i < N; i++) {
+        tx[i] = mk_tex2d(NVN_FORMAT_RGB_DXT1, 4, 4, mem + 0x30000 + i * 0x10000);
+        tx[i].pool = &pool; tx[i].off = (uint8_t *)tx[i].mem - mem;
+        memcpy(tx[i].mem, red, 8);
+        mtl_tex_init(&tx[i]); mtl_reg_tex(111 + i, &tx[i], NULL);
+    }
+
+    tex_t target = {0};
+    target.magic = MAGIC('T', 'E', 'X', 0);
+    target.serial = nvn_new_serial();
+    target.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .width = W, .height = H, .depth = 1, .levels = 1, .samples = 1, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE};
+
+    NvShader *vs = mk_shader(lib, @"vs_unused", 0);
+    vs->geo_fn = [lib newFunctionWithName:@"vs_cap_tex"];
+    vs->ae = [vs->geo_fn newArgumentEncoderWithBufferIndex:0]; vs->arg_len = vs->ae.encodedLength;
+    vs->rf.abi = 0; vs->rf.nb = 1; vs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 0, .aid = 0};
+    NvShader *hs = mk_shader(lib, @"hs_main", 3); hs->tess_ok = 1; hs->tess_out_cp = 1; hs->tess_in_bytes = 0; hs->tess_md = 0; hs->tess_mask = 0xf;
+    NvShader *ds = mk_shader(lib, @"ds_main", 4); ds->tess_ok = 1; ds->tess_md = 0; ds->tess_mask = 0xf;
+    NvShader *fs = mk_shader(lib, @"fs_main", 1);
+    NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs; pr->sh[3] = hs; pr->sh[4] = ds; pr->stages = 0x1b;
+    prog_t pc = {.serial = nvn_new_serial()};
+    serial_put(pc.serial, pr);
+
+    uint8_t *cmd = mem; size_t used = 0;
+    #define EMIT(OP, VAL) do { size_t z_ = (8 + sizeof(VAL) + 7) & ~(size_t)7; op_hdr h_ = {(OP), (uint32_t)z_}; memcpy(cmd + used, &h_, 8); memcpy(cmd + used + 8, &(VAL), sizeof(VAL)); used += z_; } while (0)
+    p_set_rt rt = {.n = 1, .color = {&target}}; EMIT(OP_SET_RT, rt);
+    p_viewports vp = {.n = 1}; vp.v[0][2] = W; vp.v[0][3] = H; EMIT(OP_VIEWPORTS, vp);
+    p_scissor sc = {0, 0, W, H}; EMIT(OP_SCISSOR, sc);
+    p_clear_color cc = {.index = 0, .mask = 15, .rgba = {0, 0, 0, 1}}; EMIT(OP_CLEAR_COLOR, cc);
+    p_bind_program bp = {.prog = &pc, .stages = 0x1f}; EMIT(OP_BIND_PROGRAM, bp);
+    p_patch_size ps = {.n = 1}; EMIT(OP_PATCH_SIZE, ps);
+    struct { uint64_t s, d, n; } copy[N];
+    for (int i = 0; i < N; i++) copy[i] = (typeof(copy[0])){(uint64_t)(uintptr_t)src, (uint64_t)(uintptr_t)tx[i].mem, 8};
+    if (in_run) for (int i = 1; i < N; i++) EMIT(OP_COPY_B2B, copy[i]);
+    for (int i = 0; i < N; i++) {
+        if (!in_run) EMIT(OP_COPY_B2B, copy[i]);
+        p_bind_tex1 bt = {.stage = 0, .slot = 0, .h = 111 + i}; EMIT(OP_BIND_TEX1, bt);
+        p_draw d = {.prim = 14, .first = i * 2, .count = 2, .instances = 1}; EMIT(OP_DRAW, d);
+    }
+    op_hdr end = {OP_END, 8}; memcpy(cmd + used, &end, 8);
+    #undef EMIT
+
+    state_reset(); memset(&R, 0, sizeof R);
+    uint64_t w0 = atomic_load(&g_read_v), h0 = g_tess_hoisted;
+    mtl_sub_begin();
+    mtl_exec(cmd);
+    uint64_t waits = atomic_load(&g_read_v) - w0;   // without hoisting, a run's third draw may wait once more
+    EXPECT("pending copy: the GPU was waited for while a capture's texture was bound", 1, in_run ? waits >= 1 && waits < N : waits == N);
+    EXPECT("pending copy: draws hoisted into the first one's capture pass", in_run && tess_hoist_on() ? N - 1 : 0, g_tess_hoisted - h0);
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+    if (!rb) abort();
+    res_add(rb);
+    [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+    finish();
+
+    const uint8_t *px = (const uint8_t *)rb.contents;
+    int tile_ok = 0;
+    for (int t = 0; t < 16; t++) {
+        const uint8_t *p = px + ((31 - ((t >> 2) * 8 + 4)) * W + (t & 3) * 8 + 4) * 4;
+        // hs_main turns the green g that vs_cap_tex captured into (g + 1) / 4: 0.5 from the copied green, 0.25 from the red the storage held before
+        int want_r = t < N * 2 ? (int)lroundf((float)(t + 1) / 16.0f * 255.0f) : 0, want_g = t >= N * 2 ? 0 : in_run && t < 2 ? 64 : 128;
+        if (abs((int)p[0] - want_r) <= 1 && abs((int)p[1] - want_g) <= 1) tile_ok++;
+        else fprintf(stderr, "pending copy (in_run=%d) tile %d: got (%u,%u,%u,%u) want (%d,%d,..)\n", in_run, t, p[0], p[1], p[2], p[3], want_r, want_g);
+    }
+    EXPECT("pending copy: all 16 tiles match", 16, tile_ok);
+
+    res_remove(rb);
+    mtl_tex_release(&target);
+    for (int i = 0; i < N; i++) { mtl_reg_tex(111 + i, NULL, NULL); mtl_tex_release(&tx[i]); }
+    mtl_alias_drop_pool(&pool);
+    mtl_pool_del(mem);
+    mtl_drain();
+    free(mem);
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     NSError *e = nil;
@@ -395,6 +486,8 @@ int main(void) { @autoreleasepool {
     EXPECT("all 16 tiles match exact expected pixels", 16, tile_ok);
 
     run_lazy_alias_scene(lib, on);
+    run_pending_copy_scene(lib, 0);
+    run_pending_copy_scene(lib, 1);
 
     printf("t_tess_hoist (hoist=%d): passes=%llu hoisted=%llu runs=%llu: %d checks, %d failed\n",
            on, (unsigned long long)passes, (unsigned long long)hoisted, (unsigned long long)runs, checks, failed);

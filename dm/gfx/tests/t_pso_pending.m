@@ -532,7 +532,7 @@ static void test_geo_run_walk_resolves_evicted_combined_program(void) {
     append_op(stream, &used, OP_END, NULL, 0);
     memset(&g_geo_run[0].access, 0, sizeof g_geo_run[0].access);
     g_exec_next = stream; g_ret_n = 0;
-    int walked = geo_run_walk(nil);
+    int walked = geo_run_walk();
     g_exec_next = NULL;
 
     NvProg *after = S.prog ? prog_get(S.prog) : nil;

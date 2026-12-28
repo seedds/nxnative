@@ -3932,8 +3932,10 @@ static void fb_attach_obj(GLuint fb, GLenum attachment, int kind, GLuint name, i
         a = (att_t){kind, name, level, face, t, r};
     }
     if (att_same(*slot, a) && (!both || att_same(f->stencil, a))) return;
-    // A pending clear addresses the images that were attached at glClear, even when the framebuffer name stays bound.
+    // A pending clear and the open pass address the images attached until now, even when the framebuffer name stays bound. The pass ends here because pass_ensure can miss the change:
+    // fb_gen is a sum, and an image that leaves takes its own count out of it.
     if (g_pend_clear.bits && g_pend_clear.fb == fb) clears_flush();
+    if (P.open && P.fb == fb) pass_end();
     att_set(slot, a);
     if (both) att_set(&f->stencil, a);
     f->gen++;

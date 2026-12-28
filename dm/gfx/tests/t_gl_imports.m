@@ -2657,6 +2657,80 @@ static int test_framebuffer_srgb(void) {
     printf("GL framebuffer sRGB: %d pixel checks passed\n", checks); return 0;
 }
 
+// The pass open on a framebuffer object goes on only while the object keeps its images: a red draw, one change, a green draw, and nothing between them that would end the pass by itself (a
+// clear, a readback). pass_ensure compares a sum of change counts: a renderbuffer counts one once it has storage, a texture one once it was given another size. An image that left took its
+// count along, which hid the change, and the second draw went into the old images
+static void draw_flat(GLfloat r, GLfloat g, GLfloat z) {
+    const GLfloat v[] = {-1, -1, z, 3, -1, z, -1, 3, z};
+    h_glVertexPointer(3, GL_FLOAT, 0, v); h_glColor4f(r, g, 0, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+static int test_framebuffer_attachment_change(void) {
+    enum { SAME, OTHER, NAMED, READ, NO_DEPTH_STENCIL, NO_DEPTH, RESIZE };
+    enum { NONE = 0xff000000u, RED = 0xff0000ffu, GREEN = 0xff00ff00u };
+    static const struct { const char *name; int change, resized; GLenum depth; uint32_t a, b; unsigned passes; } cases[] = {
+        {"A attached again", SAME, 1, 0, GREEN, NONE, 1},
+        {"A, then B", OTHER, 0, 0, RED, GREEN, 2},
+        {"A given another size before, then B", OTHER, 1, 0, RED, GREEN, 2},
+        {"the same by glNamedFramebufferTexture, another framebuffer bound", NAMED, 1, 0, RED, GREEN, 2},
+        {"the same through GL_READ_FRAMEBUFFER, another framebuffer bound for drawing", READ, 1, 0, RED, GREEN, 2},
+        {"A with a depth-stencil renderbuffer, then B without one", NO_DEPTH_STENCIL, 0, GL_DEPTH_STENCIL_ATTACHMENT, RED, GREEN, 2},
+        {"depth renderbuffer detached, then a draw behind the first", NO_DEPTH, 0, GL_DEPTH_ATTACHMENT, GREEN, NONE, 2},
+        {"A given another size while attached", RESIZE, 0, 0, GREEN, NONE, 2},
+    };
+    dev_init();
+    EGLContext ctx = h_eglCreateContext(NULL, NULL, NULL, NULL); assert(ctx);
+    assert(h_eglMakeCurrent(NULL, NULL, NULL, ctx) && g_ctx_fixed);
+    GLuint vao; h_glGenVertexArrays(1, &vao); h_glBindVertexArray(vao); h_glEnableClientState(GL_VERTEX_ARRAY);
+    h_glClearColor(0, 0, 0, 1);
+    unsigned bad = 0, n = sizeof cases / sizeof *cases;
+    for (unsigned i = 0; i < n; i++) {
+        GLuint tex[2], fb[2], rb; uint32_t got[2][64];
+        h_glGenTextures(2, tex); h_glGenFramebuffers(2, fb); h_glGenRenderbuffers(1, &rb);
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb[0]); h_glViewport(0, 0, 4, 4);
+        for (int k = 1; k >= 0; k--) {   // B, then A: both black, and A stays attached
+            h_glBindTexture(GL_TEXTURE_2D, tex[k]);
+            if (!k && cases[i].resized) h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[k], 0);
+            h_glClear(GL_COLOR_BUFFER_BIT);
+        }
+        if (cases[i].depth) {
+            h_glBindRenderbuffer(GL_RENDERBUFFER, rb); h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 4, 4);
+            h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, cases[i].depth, GL_RENDERBUFFER, rb);
+            h_glEnable(GL_DEPTH_TEST); h_glClear(GL_DEPTH_BUFFER_BIT);
+        }
+        uint64_t pass0 = g_n_pass;
+        draw_flat(1, 0, -0.5f);
+        switch (cases[i].change) {
+            case SAME: h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0); break;
+            case OTHER: h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0); break;
+            case NO_DEPTH_STENCIL:
+                h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
+                h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, cases[i].depth, GL_RENDERBUFFER, 0);
+                break;
+            case NAMED: h_glBindFramebuffer(GL_FRAMEBUFFER, fb[1]); h_glNamedFramebufferTexture(fb[0], GL_COLOR_ATTACHMENT0, tex[1], 0); break;
+            case READ: h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]); h_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0); break;
+            case NO_DEPTH: h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, cases[i].depth, GL_RENDERBUFFER, 0); break;
+            case RESIZE: h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); h_glViewport(0, 0, 8, 8); break;
+        }
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+        draw_flat(0, 1, 0.5f);
+        unsigned passes = (unsigned)(g_n_pass - pass0);
+        for (int k = 0; k < 2; k++) { h_glBindTexture(GL_TEXTURE_2D, tex[k]); h_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got[k]); }
+        if (got[0][0] != cases[i].a || got[1][0] != cases[i].b || passes != cases[i].passes) {
+            fprintf(stderr, "attachment change (%s): A %08x, B %08x, %u render passes; expected %08x, %08x, %u\n",
+                    cases[i].name, got[0][0], got[1][0], passes, cases[i].a, cases[i].b, cases[i].passes);
+            bad++;
+        }
+        h_glDisable(GL_DEPTH_TEST);
+        h_glDeleteFramebuffers(2, fb); h_glDeleteTextures(2, tex); h_glDeleteRenderbuffers(1, &rb);
+    }
+    h_glDeleteVertexArrays(1, &vao); assert(h_glGetError() == GL_NO_ERROR);
+    assert(h_eglReleaseThread());
+    assert(h_eglDestroyContext(NULL, ctx));
+    printf("GL framebuffer attachment changes: %u of %u right\n", n - bad, n); return bad != 0;
+}
+
 static void test_image_copies(void) {
     const uint8_t block[16] = {255, 255, 0, 0, 0, 0, 0, 0, 0, 0xf8};   // one red BC3 block
     GLuint tex[3]; h_glGenTextures(3, tex);
@@ -3940,6 +4014,7 @@ int main(int argc, char **argv) {
     test_unpack_skip();
     if (!cpu && test_upload_after_clear()) return 1;
     if (!cpu && test_framebuffer_srgb()) return 1;
+    if (!cpu && test_framebuffer_attachment_change()) return 1;
     if (!cpu) test_lod_bias();
     test_sampler_objects(!cpu);
     test_extension_names_and_egl();

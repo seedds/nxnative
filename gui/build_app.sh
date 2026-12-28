@@ -48,7 +48,7 @@ cp "$EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 # Build AppIcon.icns directly via make_icon.swift
-swift "$SCRIPT_DIR/make_icon.swift" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+swift "$REPO_ROOT/dm/mac/make_icon.swift" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 # Bundle the build-required repository files as a single compressed archive so users
 # do not need a separate GitHub clone and ad-hoc codesign never modifies native tools.

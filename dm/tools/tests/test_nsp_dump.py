@@ -2,6 +2,7 @@
 The run stops at the prerequisite check; no game files, keys or Xcode needed."""
 import collections
 import importlib.util
+import inspect
 import os
 from pathlib import Path
 import plistlib
@@ -558,7 +559,7 @@ class Main(Base):
         self.assertEqual(kept_calls, [])
         self.assertEqual(events, [])
 
-    def test_mac_app_last_build_omits_generated_kept_icon_but_keeps_user_fallback(self):
+    def test_mac_app_last_build_only_saves_user_icon_options(self):
         out_app = self.dump.parent / 'Game.app'
         (out_app / 'Contents/MacOS').mkdir(parents=True)
         (out_app / 'Contents/MacOS/dmhost').write_bytes(b'host')
@@ -567,14 +568,15 @@ class Main(Base):
         (out_app / 'Contents/Resources/AppIcon.icns').write_bytes(b'old-icns')
         named_kept = self.dump.parent / 'kept-icon.png'; named_kept.write_bytes(b'spare')
 
-        def run_to_save(*opts):
-            args = nsp.parse_args([str(self.dump), '--platform', 'mac-app', '-o', str(out_app), *opts])
+        def run_to_save(*opts, source=self.dump, retained=True, generated=None):
+            args = nsp.parse_args([str(source), '--platform', 'mac-app', '-o', str(out_app), *opts])
             saved = []
             def fake_extract(ex, ver, src, app, total=None):
                 d = ex / ver; (d / 'ExeFS').mkdir(parents=True, exist_ok=True); (d / 'RomFS').mkdir(exist_ok=True)
                 (d / 'icon.jpg').unlink(missing_ok=True)
                 return d
             def fake_kept(app_path, work):
+                if not retained: return None
                 out = work / 'kept-icon.png'; out.write_bytes(b'kept-png'); return out
             def fake_save_last_build(*a, **kw):
                 saved.append(kw)
@@ -597,8 +599,6 @@ class Main(Base):
                 mock.patch.object(nsp, 'build_sources', return_value=src_stub),
                 mock.patch.object(nsp, 'extract_aoc', return_value=None),
                 mock.patch.object(nsp, 'kept_icon', side_effect=fake_kept),
-                mock.patch.object(nsp, 'say_game'),
-                mock.patch.object(nsp, 'say'),
                 mock.patch.object(nsp, 'rewrite', side_effect=lambda *a, **kw: a[6]),
                 mock.patch.object(nsp, 'chain_header'),
                 mock.patch.object(nsp, 'capture_nro', side_effect=lambda *a, **kw: a[7]),
@@ -608,15 +608,21 @@ class Main(Base):
                 mock.patch.object(nsp, 'packed_romfs', return_value=self.dump / 'base/romfs'),
                 mock.patch.object(nsp, 'other_programs', return_value={}),
                 mock.patch.object(nsp, 'mac_host', return_value=(out_app / 'Contents/MacOS/dmhost', self.dump.parent / 'font')),
-                mock.patch.object(nsp, 'mac_app'),
                 mock.patch.object(nsp, 'report_profile_status'),
                 mock.patch.object(nsp, 'save_last_build', side_effect=fake_save_last_build),
                 mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked')),
             ]
-            with nsp.contextlib.ExitStack() as stack:
+            with nsp.contextlib.ExitStack() as stack, mock.patch.object(nsp.PROG, 'event') as event, \
+                 mock.patch.object(nsp, 'say') as say, mock.patch.object(nsp, 'mac_app') as pack:
                 for p in patches:
                     stack.enter_context(p)
                 nsp.main(args)
+            icons = [c.kwargs['icon'] for c in event.call_args_list if c.args[0] == 'game']
+            packed = inspect.signature(nsp.mac_app).bind(*pack.call_args.args, **pack.call_args.kwargs).arguments['icon']
+            self.assertEqual(icons, [str(packed) if packed else None])
+            self.assertEqual(any('icon will be blank' in c.args[0] for c in say.call_args_list), packed is None)
+            self.assertEqual(any('uses the NxNative icon' in c.args[0] for c in say.call_args_list), generated is not None)
+            if generated: self.assertEqual(packed, generated)
             return saved[0]
 
         # Generated kept-icon.png inside the disposable work folder is never persisted as fallbackIconPath
@@ -625,6 +631,22 @@ class Main(Base):
         # User-supplied --fallback-icon (even if named kept-icon.png) IS persisted
         kw_user = run_to_save('--fallback-icon', str(named_kept))
         self.assertEqual(kw_user['fallback_icon_path'], named_kept.resolve())
+
+        # A NUP with no icon gets the built-in image only after trying the existing app. Neither generated path is a user setting.
+        with mock.patch.object(sys, 'path', [str(Path(__file__).resolve().parent), *sys.path]):
+            import test_nsp_nup
+        nup = self.dump.parent / 'game.nup'
+        tree = {'exefs': {'main': b'code', 'main.npdm': npdm(TID)[:0xa0]}, 'romfs': {'marker': b'data'}}
+        test_nsp_nup.write_nup(nup, [(0, TID, 0, tree, b''), (1, TID, VER, tree, b'')])
+        with mock.patch.object(nsp, 'nxnative_icon', return_value=self.dump.parent / 'nxnative.png') as render:
+            run_to_save(retained=False)   # a dump still has no default
+            run_to_save(source=nup)
+            run_to_save('--fallback-icon', str(named_kept), source=nup, retained=False)
+            render.assert_not_called()
+            saved = run_to_save(source=nup, retained=False, generated=render.return_value)
+            render.assert_called_once()
+            self.assertIsNone(saved['icon_path'])
+            self.assertIsNone(saved['fallback_icon_path'])
 
     def test_packed_update_control_name_beats_base(self):
         out_app = self.dump.parent / 'Game.app'

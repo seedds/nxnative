@@ -632,7 +632,7 @@ What step 1 does not cover yet (GitHub issue #402): a replay that equals the liv
 
 ### A Mac app
 
-`--platform mac-app` (`PLATFORM = 'mac-app'` in Spyder) builds everything `--platform mac` builds, then packs a Mac app of the game with `dm/mac/pack_app.py`. The app is `<NSP folder>/<game name>.app` (a `:` or `/` in the name becomes ` - `); `-o` names another path ending in `.app`. Open it from Finder, from any folder: it does not need the build folder or the drive it is on. Like the Mac host, it needs a Mac with Apple silicon. Its name, version and bundle ID are the IPA's: the game name and display version from the control data, and `org.nxnative.<title ID>`. Its icon is the game's icon as `AppIcon.icns` (`sips`, `iconutil`).
+`--platform mac-app` (`PLATFORM = 'mac-app'` in Spyder) builds everything `--platform mac` builds, then packs a Mac app of the game with `dm/mac/pack_app.py`. The app is `<NSP folder>/<game name>.app` (a `:` or `/` in the name becomes ` - `); `-o` names another path ending in `.app`. Open it from Finder, from any folder: it does not need the build folder or the drive it is on. Like the Mac host, it needs a Mac with Apple silicon. Its name, version and bundle ID are the IPA's: the game name and display version from the control data, and `org.nxnative.<title ID>`. The script selects `--icon` / `ICON`, then the game's own artwork, then `--fallback-icon` / `FALLBACK_ICON`, then the existing app's icon when rebuilding in place. For a NUP with none of these, it [renders the NxNative icon offline](reference/packing.md#a-mac-app-from-a-nup-without-artwork-has-a-blank-icon). The packer converts the selected image to `AppIcon.icns` with `sips` and `iconutil`.
 
 The bundle holds what the IPA holds, with the Mac's shader libraries:
 

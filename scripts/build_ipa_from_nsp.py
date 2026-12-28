@@ -19,7 +19,7 @@
 # Uses only three things: this repository, a folder holding one game's NSPs (the base game, with or without an update; DLC NSPs, when present, are packed too and unlock the add-on content already in the game), and prod.keys.
 #   Instead of NSPs, the folder may hold the game's files as a dump (base/, updates/<version>/, dlc/; scripts/pack_dump.py lists the layout): that needs no prod.keys. A game with no profile is surveyed from those files. A dump may include extracted Control metadata (control/ or control/Acd_1/); otherwise the name comes from the profile (a provisional one takes the folder's name), and the app has no icon unless --icon / ICON gives it one (--fallback-icon / FALLBACK_ICON: only when the game has none); a Mac app rebuilt in place keeps the icon it had.
 #   Or the folder may hold the game in NUP containers (.nup files: base game, updates and DLC, together or in files of their own; scripts/pack_nup.py), or one .nup file may be given in its place: it needs no prod.keys, like a dump; a game with no profile is surveyed from the container's files (the selected version's code modules and RomFS file headers),
-#   and its RomFS images are written straight from it; the name, display version and icon come from the NACP and icon it carries, else as for a dump (its name record is a packer's label, not the game's), and --icon / ICON gives the app an icon when it carries none.
+#   and its RomFS images are written straight from it; the name, display version and icon come from the NACP and icon it carries, else as for a dump (its name record is a packer's label, not the game's). A Mac app without any other icon uses the NxNative icon.
 #   An existing build folder (holding extract/v*/ExeFS and RomFS.img, with no package, NUP or dump beside them) is an input too: it needs no prod.keys, is also the work folder (--work-dir must be omitted or match it), keeps extract/ untouched in place, and reuses existing aoc/*.img files. The repository's profile is still preferred when one exists; a build-local provisional profile is reused only when the repository has none.
 #   The newest version in the folder is packed. A version the profile registers (when its shader tables cover it and every version in shader_versions is in the folder) is built from the profile as it is; any other
 #   version (the base game alone, another update, a registered update with its own shaders) from a profile derived from it in <build folder>/profile: the same settings, and the version's own shaders (derive_profile).
@@ -74,7 +74,7 @@ OUT_IPA = ''                            # output IPA (empty = <the profile's ipa
 APP_NAME = ''                           # app name on the home screen (empty = the game name in the base NSP)
 BUNDLE_ID = ''                          # the app's bundle ID (empty = saved per-game Xcode ID, else org.nxnative.<base game title ID in lowercase>)
 ICON = ''                               # the app icon, a JPEG or PNG of any size (empty = the game's icon from its control data; a dump or NUP may have none)
-FALLBACK_ICON = ''                      # the app icon only when ICON is empty and the game has none of its own (a dump or NUP without one); empty = such an app's icon is blank
+FALLBACK_ICON = ''                      # a JPEG or PNG only when ICON is empty and the game has no icon (empty = keep the existing Mac app's icon, then use NxNative's for a Mac app from a NUP)
 ROMFS = 'bundle'                        # 'bundle' = the game files go into the IPA (or the Xcode app), as always; 'separate' = they stay out (DM_COPY_ROMFS=NO): the IPA is small, and its rebuilds do not pack or send the RomFS again.
                                         #   Copy it to the phone once per game version with the scripts/push_romfs.sh command printed at the end (the app checks that the image is the one it was built for)
 SHADER_FILES = False                    # True = an NVN game's shader library goes into the IPA as its separate files, for install tools that cannot copy a large file (AltServer: 2 GiB; the game files
@@ -4818,7 +4818,7 @@ def parse_args(argv):
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump or NUP may have none)')
     ap.add_argument('--fallback-icon', help='the app icon only when --icon / ICON is not given and the game has none of its own (a dump or NUP without one), a JPEG or PNG of any size: a game with its own icon '
-                    'keeps it, so a front end can pass a stand-in without knowing what the game carries (default: the FALLBACK_ICON setting, else such an app\'s icon is blank)')
+                    'keeps it, so a front end can pass a stand-in without knowing what the game carries (default: FALLBACK_ICON, then the existing Mac app\'s icon, then NxNative\'s for a Mac app from a NUP)')
     ap.add_argument('--mac-sign', help='--platform mac-app: the codesign identity for the app, e.g. "Developer ID Application: <name> (<team>)" (default: the MAC_SIGN setting, else ad-hoc)')
     ap.add_argument('--team-id', help='Apple developer team ID (default: TEAM_ID setting, DM_TEAM_ID environment, or saved Xcode selection)')
     ap.add_argument('--xcode-workspace', help='workspace collecting prepared games (default: NxNative.xcworkspace beside the NSP folder; use with --prepare-xcode)')
@@ -4886,6 +4886,21 @@ def kept_icon(app, work):
     return out if r.returncode == 0 and out.is_file() else None
 
 
+def nxnative_icon(repo, work, env):
+    """Render the GUI's artwork for an otherwise iconless Mac app from a NUP. Keep it out of the extracted control data."""
+    out = work / 'app/nxnative.png'
+    log = work / 'logs/make_icon.log'
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.unlink(missing_ok=True)
+        rc = run(['xcrun', '--sdk', 'macosx', 'swift', repo / 'dm/mac/make_icon.swift', out], log, env=env, fatal=False)
+        if not rc and out.is_file() and out.stat().st_size: return out
+        say(f'[RED] could not render the NxNative icon (see {log})')
+    except OSError as e:
+        say(f'[RED] could not render the NxNative icon: {e}')
+    return None
+
+
 def app_icon(given, spare, *dirs):
     """The image the app is given, and whether it is the fallback: --icon / ICON (given), else the game icon from the control data (English, icon.jpg; in dirs, the packed version's
     first, then the base game's), which a dump or NUP may lack, else --fallback-icon / FALLBACK_ICON (spare), which never replaces a game's own. None without any"""
@@ -4907,7 +4922,7 @@ def app_version_of(game, base, g, pkg_ver, nup_label='', *, nup_base=None):
 
 def say_game(app, name, version, bundle_id, out, icon, build=None):
     """Which game the app is, once its name, version and bundle ID are settled (before the shader stages): the event game for a front end (json mode; the base game's title ID as DMTitleID has it,
-    out = the IPA or Mac app, None for an Xcode project; icon = the image the app is given: --icon / ICON, else the extracted icon.jpg, else --fallback-icon / FALLBACK_ICON; None without one;
+    out = the IPA or Mac app, None for an Xcode project; icon = the selected image, including a retained or generated Mac app icon, or None without one;
     build = the game's build folder, which a front end may offer to delete for space: the next build makes it again), then the message for people"""
     PROG.event('game', title_id=f'{app:016X}', name=name, version=version, bundle_id=bundle_id, out=str(out) if out else None, icon=str(icon) if icon else None,
                build=str(build) if build else None)
@@ -5374,18 +5389,21 @@ def _main(args, cleanup):
         except ValueError as e: raise BuildError(str(e)) from e
     app_version = app_version_of(game, None if nup else base, g, pkg_ver, nup_label, nup_base=fam['base'] if nup else None)
     if mac_pack and not out_file: out_ipa = out_home / f'{mac_app_name(app_name)}{"-provisional" if shadowed else ""}.app'
-    kept = False
     icon_dirs = (*([edition] if edition else []), game, base)
-    if mac_pack and getattr(args, 'in_programs', None) is None and not user_icon and not spare_icon and not any((d / 'icon.jpg').exists() for d in icon_dirs) and out_ipa and Path(out_ipa).is_dir():
-        spare_icon = kept_icon(Path(out_ipa), work)
-        kept = spare_icon is not None
     icon, stand_in = app_icon(user_icon, spare_icon, *icon_dirs)
     disposable_work = cleanable_build_folder(
         work, explicit_work=explicit_work, existing=existing, prepare_xcode=prepare_xcode,
         romfs_mode=romfs_mode, raw_input=raw_input, out_ipa=None if prepare_xcode else out_ipa,
     )
-    if (not mac or mac_pack) and getattr(args, 'in_programs', None) is None:   # an app is made, once: a program packed with the application's first (in_programs) is part of its app
-        if stand_in: say(f'no game icon: the app keeps the icon it has ({Path(out_ipa).name})' if kept else f'no game icon: the app takes the fallback icon {spare_icon} (--fallback-icon / FALLBACK_ICON)')
+    if (not mac or mac_pack) and in_progs is None:   # an app is made, once: a program packed with the application's first (in_programs) is part of its app
+        if stand_in: say(f'no game icon: the app takes the fallback icon {spare_icon} (--fallback-icon / FALLBACK_ICON)')
+        if mac_pack and not icon:
+            if out_ipa.is_dir():
+                icon = kept_icon(out_ipa, work)
+                if icon: say(f'no game icon: the app keeps the icon it has ({out_ipa.name})')
+            if nup and not icon:
+                icon = nxnative_icon(repo, work, env)
+                if icon: say('no game icon: the NUP carries none; the app uses the NxNative icon')
         say_game(app, app_name, app_version or '1.0', bundle_id, None if prepare_xcode else out_ipa, icon, disposable_work)
     # the game language: Horizon gives the game one of the languages its control data lists (the packed version's, which an update may extend), so the one packed must be among them
     control = languages_control(game, base)
@@ -5537,7 +5555,7 @@ def _main(args, cleanup):
             save_last_build(
                 app, raw_input, keys=keys, work_dir_path=explicit_work, build_root_path=root,
                 build_folder=disposable_work,
-                aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=None if kept else spare_icon,
+                aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=spare_icon,
                 app_name=args.app_name or APP_NAME, bundle_id=args.bundle_id or BUNDLE_ID,
                 package_version=requested, title_id=want, language=lang_in,
                 exefs_patches=exefs_spec, romfs_overlay=overlay_spec, seen_shaders=seen_shaders, prebake=prebake, motion=motion,

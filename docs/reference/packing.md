@@ -978,6 +978,13 @@
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (v131072). The profile builds from the update alone, and its Mac app had no icon because the NUP's 256×256 JPEG was on the base record. The [PR #2823](https://github.com/seedds/nxnative/pull/2823) author applied the fix to an older main revision and repacked the Mac app. The update's extraction contained the base game's `icon.jpg`, the app contained `AppIcon.icns` with the game's artwork, and the signature verified.
 - **Check:** `dm/tools/tests/test_nsp_nup.py` `test_update_without_an_icon_takes_its_base_games`.
 
+### A Mac app from a NUP without artwork has a blank icon
+
+- **Symptom:** a Mac app built from a NUP with no icon shows the generic application icon in Finder and the Dock.
+- **Cause:** when neither the NUP nor the user supplied artwork and there was no installed icon to keep, the Mac packer received no image and omitted both `AppIcon.icns` and `CFBundleIconFile`.
+- **Fix:** for `--platform mac-app` with a NUP, the build script renders the GUI's icon with [make_icon.swift](../../dm/mac/make_icon.swift) after exhausting the [usual icon choices](../development.md#a-mac-app). The renderer lives with the Mac packer so the GUI's bundled repository includes it. The `game` event and the packer use the same PNG in the build folder. Only user options go into `last_build.json`. If rendering fails, the script reports it and continues without an icon.
+- **Found on:** [Hogwarts Legacy](../../dm/games/04009570209F8000/README.md) 1.0.8 ([#4550](https://github.com/seedds/nxnative/issues/4550)). Checked with a synthetic NUP and a Mac app with a stand-in host.
+
 ### A Mac front end's default settings change Metal execution paths
 
 - **Symptom:** starting a Mac app through a front end with unchanged settings enables the encode thread, and can disable Metal 4 pipelines and the pipeline archive; starting the same app from Finder keeps the host's defaults.

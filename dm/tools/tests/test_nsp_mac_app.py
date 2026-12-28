@@ -71,6 +71,19 @@ int main(int argc, char **argv) {
 '''
 
 
+class DefaultIcon(unittest.TestCase):
+    def test_render_failure_never_uses_an_old_png(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(nsp, 'say') as say:
+            work = Path(d)
+            png = work / 'app/nxnative.png'; png.parent.mkdir()
+            for result in (OSError('no xcrun'), 1, 0):
+                png.write_bytes(b'stale')
+                with mock.patch.object(nsp, 'run', side_effect=[result]):
+                    self.assertIsNone(nsp.nxnative_icon(REPO, work, {}))
+                self.assertFalse(png.exists())
+                self.assertIn('could not render the NxNative icon', say.call_args.args[0])
+
+
 class Copy(unittest.TestCase):
     def test_argument_budget(self):
         # A small exec limit exercises long, multibyte paths and a large inherited environment without thousands of files.
@@ -1059,6 +1072,18 @@ class App(unittest.TestCase):
         self.assertEqual((c / 'Resources/AppIcon.icns').read_bytes()[:4], b'icns')
         for name in ('romfs', 'romfs.img', 'msl', 'aoc', 'pso', 'romfs_programs'):
             self.assertFalse((c / 'Resources' / name).exists() or (c / 'Resources' / name).is_symlink())
+
+    def test_nxnative_icon(self):
+        app = self.tmp / 'Default Icon.app'
+        png = nsp.nxnative_icon(REPO, self.tmp, nsp.tool_env())
+        self.assertIsNotNone(png)
+        self.assertEqual(struct.unpack('>II', png.read_bytes()[16:24]), (1024, 1024))
+        a = types.SimpleNamespace(**vars(self.args)); a.out = str(app); a.icon = str(png)
+        with contextlib.redirect_stdout(io.StringIO()): pack_app.pack(a)
+        info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+        self.assertEqual(info['CFBundleIconFile'], 'AppIcon')
+        self.assertIsNotNone(nsp.kept_icon(app, self.tmp))
+        subprocess.run(['codesign', '--verify', '--strict', app], check=True, capture_output=True)
 
     def test_control_metadata_packed_for_cache_limits(self):
         with tempfile.TemporaryDirectory(dir=TEST_ROOT) as d, mock.patch.object(pack_app, "sign", lambda *a: None), mock.patch("sys.stdout"):

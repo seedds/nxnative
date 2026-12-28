@@ -89,6 +89,7 @@ class GuiRepoBundle(unittest.TestCase):
             'dm/games/game.py',
             'dm/host/Makefile',
             'dm/mac/pack_app.py',
+            'dm/mac/make_icon.swift',
             'dm/mac/min_os.mk',
             'dm/ios/project.yml',
             'dm/ios/tools/build_ipa.sh',

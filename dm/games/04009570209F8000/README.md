@@ -48,6 +48,7 @@ Game speed during healing and standing up matched the stock 30 fps run.
 
 ## Found on this game
 
+- [A Mac app from a NUP without artwork has a blank icon](../../../docs/reference/packing.md#a-mac-app-from-a-nup-without-artwork-has-a-blank-icon) (reported on 1.0.8, fixed in the build script and checked with synthetic data).
 - [Hardware Opus decoder manager count getters](../../../docs/reference/audio.md#hardware-opus-decoder-manager-count-getters): boot crashed at `subsdk0+0x2d7b24` reading `x0=0x4d55545a` when `GetHardwareOpusDecoderManagerUsingIoBufferCount` fell through to SDK code.
 - [SDK-wide rules when nnSdk is packaged in subsdk](../../../docs/reference/rewriter.md#sdk-wide-rules-when-nnsdk-is-packaged-in-subsdk): `patch_nso.py` and `profile_guess.py` only checked module name `sdk`, missing the node-area cut and Switch 2 `spec: Ounce` pool when `nnSdk` shipped in `subsdk0`.
 - [Non-inline Unreal .ucas and .pak files scanned whole in shader_split.py](../../../docs/reference/shaders.md#non-inline-unreal-ucas-and-pak-files-scanned-whole-in-shader_splitpy): `shader_split.py` was OOM-killed reading multi-GB `.ucas` and `.pak` containers as loose files.

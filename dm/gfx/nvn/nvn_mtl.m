@@ -22962,10 +22962,11 @@ static id<MTLComputePipelineState> geo_pso_for(NvShader *sh, const char *label, 
         uint64_t off = (sb == 0xFFFFFFFFu ? FN_OFF_SB : 0u) | (gw ? FN_OFF_GMEM_WIDE : 0u);
         id<MTLComputePipelineState> ps = dev_cps(fn_dev_b_sb(sh->fn, off, sb), &e);
         if (!ps || ps.maxTotalThreadsPerThreadgroup < min_threads) {
-            if (sticky_fail) { sh->geo_pso = nil; sh->geo_pso_failed = 1; }
+            if (sticky_fail) { defer_obj_unref(sh->geo_pso); sh->geo_pso = nil; sh->geo_pso_failed = 1; }
             MLOG("[RED] %s %s: %s", label, sh->key, ps ? "threadgroup limit too small" : e ? e.localizedDescription.UTF8String : "pipeline build failed");
             return nil;
         }
+        defer_obj_unref(sh->geo_pso);   // earlier dispatches of the open submission may name the replaced one, and a Metal 4 command buffer does not retain it
         sh->geo_pso = ps; sh->geo_pso_sb = sb; sh->geo_pso_gwide = gw;
     }
     return sh->geo_pso.maxTotalThreadsPerThreadgroup >= min_threads ? sh->geo_pso : nil;

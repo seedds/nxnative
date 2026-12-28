@@ -6990,7 +6990,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static _Atomic int g_red_once[208];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static _Atomic int g_red_once[209];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!atomic_fetch_add_explicit(&g_red_once[k], 1, memory_order_relaxed)) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -9720,6 +9720,16 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
         nvn_sparse_copy(t->pool, mapped, (uint64_t)(uintptr_t)t->mem, t->L.size);
     }
     const uint8_t *storage = mapped ? mapped : t->mem;
+    // The storage must lie in the texture's pool: an offset outside it (left with mem NULL at init, hle_nvn.c) or a span past its end is not memory the
+    // texture owns, and reading it can fault (or take bytes of whatever lies after the pool). One that does starts from zeros instead.
+    if (!sparse && t->pool && t->pool->mem && !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
+        uintptr_t lo = (uintptr_t)t->pool->mem, hi = lo + (uintptr_t)t->pool->size, a = (uintptr_t)storage;
+        if (a < lo || a >= hi || t->L.size > (uint64_t)(hi - a)) {
+            RED_ONCE(208, "initial content: ser=%llu %ux%u format %#x: its storage %p (+%#llx) is outside its memory pool %p + %#llx; starts from zeros",
+                     (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (void *)storage, (unsigned long long)t->L.size, (void *)t->pool->mem, (unsigned long long)t->pool->size);
+            return 0;
+        }
+    }
     static int stale_keep = -1; if (stale_keep < 0) { const char *e = getenv("DM_NVN_STALE_FLOAT"); stale_keep = e && atoi(e) == 1; }
     int any = mem_any(storage, t->L.size);
     int nonfinite = any && no_cpu && !stale_keep && storage_has_nonfinite(t, mt, storage);

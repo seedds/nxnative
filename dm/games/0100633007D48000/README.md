@@ -43,6 +43,7 @@ Update 1.5.12620 (v589824) over the base game, SDK 20.5.21. Unity 6000.0.61f1 IL
 
 ## Found on this game
 
+- [A texture offset outside its memory pool](../../../docs/reference/nvn-objects.md#a-texture-offset-outside-its-memory-pool): the third swap-chain texture is initialized at offset -1; the first-use fill of its pool read one byte before the pool and crashed at the first pass.
 - [The prepare step inside the shader map's once](../../../docs/reference/shaders.md#the-prepare-step-inside-the-shader-maps-once): the crash at the first program with a window, already found and fixed on other games; this port added the kept prefetch items and the test.
 - Existing [Unity 6 Shader objects](../../../docs/reference/shaders.md#unity-6-shader-objects) and the node area's [function-matched cut](../../../docs/reference/memory.md#the-sdks-address-region-node-area) work without another change.
 

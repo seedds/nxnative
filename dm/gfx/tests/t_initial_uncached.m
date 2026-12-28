@@ -158,6 +158,41 @@ static void sparse_cpu_alias(void) {
     free(mem);
 }
 
+// A texture whose storage starts outside its pool (Hollow Knight's third swap-chain texture: Unity's pool allocator returned -1, so pool->mem + off =
+// pool->mem - 1) starts from zeros and never reads the bytes before the pool: tex_init_fill's bounds check keeps the read out of the guard page there.
+static void off_pool_storage(void) {
+    size_t page = getpagesize();
+    uint8_t *area = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK("guard pages mapped", area != MAP_FAILED);
+    if (area == MAP_FAILED) return;
+    uint8_t *mem = area + page;
+    memset(mem, 0, page);
+    CHECK("guard page armed", !mprotect(area, page, PROT_NONE));
+    pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = mem, .size = page, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    mtl_pool_add(mem, page);
+    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 9780, .pool = &pool, .mem = mem - 1};
+    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 12, .height = 12, .depth = 1, .levels = 1, .samples = 1,
+                        .flags = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_COMPRESSIBLE};
+    nvn_tex_layout(&t.d, &t.L);
+    mtl_tex_init(&t);
+    mtl_sub_begin();
+    id<MTLTexture> image = tex_mtl(&t);
+    CHECK("a texture whose storage lies outside its pool resolves", image != nil);
+    finish();
+    if (image) {
+        id<MTLBuffer> buf = [g_dev newBufferWithLength:12 * 12 * 4 options:MTLResourceStorageModeShared];
+        id<MTLCommandQueue> queue = [g_dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(12, 12, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:12 * 4 destinationBytesPerImage:12 * 12 * 4];
+        [be endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        const uint8_t *p = buf.contents; int zero = cb.status == MTLCommandBufferStatusCompleted;
+        for (int i = 0; i < 12 * 12 * 4 && zero; i++) zero = p[i] == 0;
+        CHECK("its texels start from zeros, not from memory before the pool", zero);
+    }
+    mtl_tex_release(&t); mtl_pool_del(mem); mtl_drain();
+    munmap(area, 2 * page);
+}
+
 int main(void){@autoreleasepool{mtl_init();
     const uint32_t uncached=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED,cached=NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
     run(NVN_FORMAT_RGBA_ASTC_6x6,9750,uncached,0,0);run(NVN_FORMAT_RGBA_ASTC_6x6_SRGB,9751,uncached,0,0);run(NVN_FORMAT_RGBA_ASTC_6x6,9752,cached,3,0);
@@ -165,4 +200,5 @@ int main(void){@autoreleasepool{mtl_init();
     run(NVN_FORMAT_RGBA_ASTC_6x6_SRGB,9754,uncached,2,NVN_TEXTURE_FLAGS_SPARSE);
     run3d(9760,0,1);run3d(9761,NVN_TEXTURE_FLAGS_IMAGE,0);
     sparse_cpu_alias();
+    off_pool_storage();
     printf("t_initial_uncached: %d checks, %d failed\n",checks,failed);return failed!=0;}}

@@ -1257,7 +1257,21 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
         }
     }
     if (s->pool) vpool_taken(s->pool);
-    o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
+    // A texture whose offset lies outside its pool has no storage. Unity's pool allocator returns -1 when a request does not fit, and Hollow Knight
+    // initializes its third swap-chain texture that way (off 0xffffffffffffffff: pool->mem - 1), which the first-use fill of a CPU_UNCACHED pool then
+    // read and faulted on. It stays a GPU-only texture, as one in a pool with no storage does (mem NULL: no fill, no write tracking, no aliasing).
+    int off_out = s->pool && s->pool->mem && (s->off < 0 ||
+                  (!(s->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && (uint64_t)s->off >= s->pool->size));
+    if (off_out) {
+        static _Atomic int n;
+        if (atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) < 8) {
+            module_t *m = module_of(__builtin_return_address(0));
+            LOG("[RED] texture %ux%ux%u format %#x: offset %#llx is outside its memory pool %p + %#llx: no storage, the texture is GPU-only (%s+%#llx)",
+                s->d.width, s->d.height, s->d.depth, s->d.format, (unsigned long long)s->off, (void *)s->pool->mem, (unsigned long long)s->pool->size,
+                m ? m->name : "?", m ? (unsigned long long)((uint64_t)__builtin_return_address(0) - (uint64_t)m->base) : 0ULL);
+        }
+    }
+    o->mem = s->pool && s->pool->mem && !off_out ? s->pool->mem + s->off : NULL;
     o->serial = nvn_new_serial(); mtl_tex_init(o);
     {   // DM_NVN_TEXINFO=WxH also logs every texture of that size as it is initialized (render targets included): which ones share storage, and how their descriptions differ
         static int ti = -1; static uint32_t tw, th;
@@ -1314,14 +1328,14 @@ NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
     const tex_t *o = CTX(t);
     if (o->pool) {
         vpool_taken(o->pool);
-        if (!tex_bytes_elsewhere(o)) {
+        if (o->mem && !tex_bytes_elsewhere(o)) {
             ((pool_t *)o->pool)->asked = 1;
             uint64_t tsz = o->L.size ? o->L.size : 1;
-            mtl_pool_addressed(o->pool->mem + o->off, tsz);
-            mtl_vtouch_add(o->pool->mem + o->off, tsz);
+            mtl_pool_addressed(o->mem, tsz);
+            mtl_vtouch_add(o->mem, tsz);
         }
     }
-    return o->pool ? (NVNtextureAddress)(o->pool->mem + o->off) : 0;
+    return o->mem ? (NVNtextureAddress)o->mem : 0;
 }
 // The size of a texture's ZCull save area (SaveZCullData / RestoreZCullData). The host does no ZCull and never touches the area, but games allocate it from their own pools.
 // Matches NVN's non-adaptive ZCull calculation (Switch 1 SDK 17.5.9 sdk+0x468fa0 / 0x49a010, Switch 2 SDK 21 sdk+0x5ec120) with Tegra X1 GM20B parameters

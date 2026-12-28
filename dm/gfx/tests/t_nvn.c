@@ -2737,6 +2737,28 @@ int main(void) {
         g_slow = -1;
     }
 
+    // 10. A texture whose offset is outside its memory pool has no storage (Unity's pool allocator returns -1 when a request does not fit; Hollow Knight
+    // initializes its third swap-chain texture at offset -1, where pool->mem + off = pool->mem - 1): it initializes, still reports the pool and offset the
+    // game gave, and gives no storage address (a fill of that storage then has nothing to read)
+    {
+        static uint8_t storage[65536] __attribute__((aligned(4096)));
+        NVNmemoryPool pool; NVNmemoryPoolBuilder pb; NVNtexture tex = {0}, tex2 = {0}; NVNtextureBuilder b = {0};
+        P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, sizeof storage);
+        P(nvnMemoryPoolInitialize)(&pool, &pb);
+        P(nvnTextureBuilderSetDefaults)(&b); P(nvnTextureBuilderSetDevice)(&b, &dev);
+        P(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); P(nvnTextureBuilderSetSize2D)(&b, 16, 8);
+        P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8); P(nvnTextureBuilderSetFlags)(&b, NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, -1);
+        EXPECT("offset -1 initializes", 1, P(nvnTextureInitialize)(&tex, &b));
+        EXPECT("offset -1 gives no storage address", 0, P(nvnTextureGetTextureAddress)(&tex));
+        EXPECT("offset -1 is still what the game gave", -1, P(nvnTextureGetMemoryOffset)(&tex));
+        EXPECT("offset -1 keeps its pool", 1, P(nvnTextureGetMemoryPool)(&tex) == &pool);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 0);
+        P(nvnTextureInitialize)(&tex2, &b);
+        EXPECT("offset 0 gives the pool's address", 1, P(nvnTextureGetTextureAddress)(&tex2) == (NVNtextureAddress)(uintptr_t)storage);
+        P(nvnTextureFinalize)(&tex); P(nvnTextureFinalize)(&tex2); P(nvnMemoryPoolFinalize)(&pool);
+    }
+
     printf("== %d checks, %d failed ==\n", g_n, g_fail);
     return g_fail != 0;
 }

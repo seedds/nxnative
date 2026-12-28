@@ -18,7 +18,7 @@
 #   without keyboard input a missing value is not asked for but reported as an error; exit code 0 on success, 1 on error, 130 when interrupted, 143 when stopped by SIGTERM, 129 when the terminal closed (SIGHUP)). Command-line options entered in Spyder's run configuration work the same way.
 # Uses only three things: this repository, a folder holding one game's NSPs (the base game, with or without an update; DLC NSPs, when present, are packed too and unlock the add-on content already in the game), and prod.keys.
 #   Instead of NSPs, the folder may hold the game's files as a dump (base/, updates/<version>/, dlc/; scripts/pack_dump.py lists the layout): that needs no prod.keys. A game with no profile is surveyed from those files. A dump may include extracted Control metadata (control/ or control/Acd_1/); otherwise the name comes from the profile (a provisional one takes the folder's name), and the app has no icon unless --icon / ICON gives it one (--fallback-icon / FALLBACK_ICON: only when the game has none); a Mac app rebuilt in place keeps the icon it had.
-#   Or the folder may hold the game as one NUP container (a .nup file: base game, updates and DLC; scripts/pack_nup.py), or the .nup file may be given in its place: it needs no prod.keys, like a dump; a game with no profile is surveyed from the container's files (its newest version's code modules and RomFS file headers),
+#   Or the folder may hold the game in NUP containers (.nup files: base game, updates and DLC, together or in files of their own; scripts/pack_nup.py), or one .nup file may be given in its place: it needs no prod.keys, like a dump; a game with no profile is surveyed from the container's files (its newest version's code modules and RomFS file headers),
 #   and its RomFS images are written straight from it; the name, display version and icon come from the NACP and icon it carries, else as for a dump (its name record is a packer's label, not the game's), and --icon / ICON gives the app an icon when it carries none.
 #   An existing build folder (holding extract/v*/ExeFS and RomFS.img, with no package, NUP or dump beside them) is an input too: it needs no prod.keys, is also the work folder (--work-dir must be omitted or match it), keeps extract/ untouched in place, and reuses existing aoc/*.img files. The repository's profile is still preferred when one exists; a build-local provisional profile is reused only when the repository has none.
 #   The newest version in the folder is packed. A version the profile registers (when its shader tables cover it and every version in shader_versions is in the folder) is built from the profile as it is; any other
@@ -64,7 +64,7 @@ import pack_dump   # a folder of a game's files instead of NSPs
 import pack_nup   # a game in a NUP container instead of NSPs
 
 # ---- Settings ----
-NSP_DIR = ''                            # folder holding the NSPs, or the game's .nup file (empty = ask at run time)
+NSP_DIR = ''                            # folder holding the NSPs or NUPs, or the game's .nup file (empty = ask at run time)
 PROD_KEYS = ''                          # path of prod.keys (empty = ask at run time)
 PACKAGE = ''                            # version packed into the IPA (empty = the newest in the folder; Mario 'v327680' i.e. 1.2.1, or 'v0')
 TITLE_ID = ''                           # the game to pack when the folder holds several, e.g. a cartridge dump with two games: '0100FD8022DAA000' (empty = the folder's one game)
@@ -939,12 +939,12 @@ def code_modules(fam, k, dst):   # the ExeFS of a NUP package or a dump's versio
     if fam.get('dump'):
         if pack_dump.has_code(k): pack_dump.exefs(k / 'exefs', dst)
         return
-    try: pack_nup.exefs(fam['nup'], k, dst)
+    try: pack_nup.exefs(k, dst)
     except pack_nup.Error as e: raise BuildError(str(e)) from e
 
 
 def package_size(fam, k):   # (name, bytes) of a package for the survey report: an NSP file, a NUP package (its files' size), a dump's folder, or an existing build's version folder
-    if fam.get('nup'): return k.name, fam['nup'].tree_bytes(k.root)
+    if fam.get('nup'): return k.name, k.nup.tree_bytes(k.root)
     if fam.get('dump'): return k.name, sum(tree_size(d)[1] for d in (k / 'exefs', k / 'romfs')) or tree_size(k)[1]
     if fam.get('extracted'): return k.name, (k / 'RomFS.img').stat().st_size + tree_size(k / 'ExeFS')[1]
     return k.name, k.stat().st_size
@@ -1028,21 +1028,20 @@ def survey_nup(n, k, base, out):
     RomFS file, then the other programs' files it lacks, tagged program:<index> in an optional fourth column so romfs_marker stays in the packed program's own RomFS), out/romfs_nro (the NRO
     modules, whole: their imports decide the graphics API and the modules) and the package's control data, else its base game's. Returns the files listed"""
     out.mkdir(parents=True)
-    try: pack_nup.exefs(n, k, out / 'ExeFS')
+    try: pack_nup.exefs(k, out / 'ExeFS')
     except pack_nup.Error as e: raise BuildError(str(e)) from e
     rows, seen = [], set()
-    def walk(d, pre, scope=''):
-        for name, isdir, i in n.children(d):
-            p = pre + '/' + os.fsdecode(name)
-            if isdir: walk(i, p, scope); continue
+    def walk(ks, scope=''):
+        for p, (c, i) in pack_nup.files(pack_nup.tree(ks), b'/'):
+            p = os.fsdecode(p)
             if p in seen: continue   # a path the program's own RomFS has
-            seen.add(p); rows.append(f'{p}\t{n.files[i][1]}\t{n.head(i).hex()}' + (f'\t{scope}\n' if scope else '\n'))
+            seen.add(p); rows.append(f'{p}\t{c.files[i][1]}\t{c.head(i).hex()}' + (f'\t{scope}\n' if scope else '\n'))
             if p.lower().endswith('.nro'):
                 o = out / 'romfs_nro' / p.lstrip('/'); o.parent.mkdir(parents=True, exist_ok=True)
-                with open(o, 'wb') as f: n.copy(i, f)
+                with open(o, 'wb') as f: c.copy(i, f)
     try:
-        walk(pack_nup.romfs_of(k, base), '')
-        for idx, d in pack_nup.sibling_romfs(n, k).items(): walk(d, '', f'program:{idx}')   # then the other programs' RomFS, which this one mounts by program index (a Switch 2 Edition's game data is its Switch 1 program's)
+        walk(pack_nup.romfs_of(k, base))
+        for idx, ks in pack_nup.sibling_romfs(n, k).items(): walk(ks, f'program:{idx}')   # then the other programs' RomFS, which this one mounts by program index (a Switch 2 Edition's game data is its Switch 1 program's)
         pack_nup.control(k, out, pack_nup.app_package(n) if base is None else base, say=say)   # what an update lacks, from its base game (or the metadata record)
     except pack_nup.Error as e: raise BuildError(str(e)) from e
     (out / 'romfs_manifest.tsv').write_text(MANIFEST_HEAD + ''.join(rows))
@@ -1845,14 +1844,12 @@ def scan_existing_build(folder, want=None):
     return app, {'base': None, 'updates': versions, 'dlc': [], 'extracted': True}
 
 
-def nup_file(path):   # the NUP to pack: path when it is a .nup file, else the one .nup in the folder when no game package is beside it; None when there is none
+def nup_files(path):   # the NUPs to pack: path when it is a .nup file, else every .nup in the folder when no game package is beside them (a game's base, updates and DLC may be in containers of their own)
     if path.is_file():
         if not pack_nup.is_nup(path): raise BuildError(f'not a folder or a NUP file: {path}')
-        return path
-    if files_with_suffix(path, *PACKAGE_SUFFIXES): return None
-    nups = [p for p in files_with_suffix(path, '.nup') if pack_nup.is_nup(p)]
-    if len(nups) > 1: raise BuildError(f'more than one NUP in {path}: {", ".join(p.name for p in nups)}; keep one game per folder, or give the .nup file to pack in place of the folder')
-    return nups[0] if nups else None
+        return [path]
+    if files_with_suffix(path, *PACKAGE_SUFFIXES): return []
+    return [p for p in files_with_suffix(path, '.nup') if pack_nup.is_nup(p)]
 
 
 def profile_key(app, key):   # a key of the program's profile, '' without the key or the profile
@@ -1872,21 +1869,26 @@ def profile_programs(app_or_g):   # the program IDs a profile's programs key pac
     return {int(t, 16) for t in re.findall(r'\d+=([0-9A-Fa-f]{16})', raw if isinstance(raw, str) else '')}
 
 
-def scan_nup(path, want=None, program=None, packed_with=None):
-    """A NUP as scan_nsps gives a folder of NSPs, with its packages for the NSPs: (title ID, {'base', 'updates', 'dlc', 'nup': the open container}). program: of an application of several
+def scan_nup(paths, want=None, program=None, packed_with=None):
+    """A game's NUPs as scan_nsps gives a folder of NSPs, with their packages for the NSPs: (title ID, {'base', 'updates', 'dlc', 'nup': the open pack_nup.Game}). program: of an application of several
     programs, the index of the one to pack (default: the highest, or the sibling a Switch 2 program's profile_program_of names unless want asks for this program); the title ID is its program ID.
     want: --title-id, that program's ID or the application's. packed_with: the program whose app this one goes into (in_programs). A sibling packed into the same app as a program of its own
     (the profile's programs, or packed_with) gets no copy of its RomFS beside this one's (DM_PROGRAMS already resolves sibling MountRom)"""
+    n = None
     try:
-        n = pack_nup.Nup(path)
+        n = pack_nup.Game(*paths)
         app, base, vers, dlc = pack_nup.scan(n, program)
-        if program is None and want != app and (first := profile_program_of(app)) is not None:   # a profile's program_of names the program the game starts in: a sibling of this NUP is packed first
+        if program is None and want != app and (first := profile_program_of(app)) is not None:   # a profile's program_of names the program the game starts in: a sibling in these NUPs is packed first
             index = next((i for i, (pid, _, _) in n.siblings.items() if pid == first), None)
             if index is not None: app, base, vers, dlc = pack_nup.scan(n, index)
         own = profile_programs(app) | ({packed_with} if packed_with is not None else set())
         n.apart = {i for i, (pid, _, _) in n.siblings.items() if pid in own}
-    except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
-    if want is not None and want not in (app, n.application): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {path}, which holds {app:016X}')
+    except (pack_nup.Error, OSError) as e:
+        if n is not None: n.close()
+        raise BuildError(str(e) + ('; the NUPs of a folder are read as one game: keep one game per folder, or give the .nup file to pack in place of the folder' if len(paths) > 1 else '')) from e
+    if want is not None and want not in (app, n.application):
+        n.close()
+        raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {n.path}, which holds {app:016X}')
     return app, {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n}
 
 
@@ -4640,7 +4642,7 @@ def edition_control(work, app, fam, dump_dir=None, g=None):
         k, sbase = pack_nup.sibling_package(n, idx)
         if k is None: return None
         app_pkg = pack_nup.app_package(n)
-        fallback = sbase if sbase is not None else (app_pkg if n.tree_bytes(app_pkg.root) == 0 else None)
+        fallback = sbase if sbase is not None else (app_pkg if app_pkg.nup.tree_bytes(app_pkg.root) == 0 else None)
         out.mkdir(parents=True)
         pack_nup.control(k, out, fallback, app_pkg, say=lambda s: None)
     elif dump_dir is not None:
@@ -4755,7 +4757,7 @@ def parse_args(argv):
     ap = argparse.ArgumentParser(prog='build_ipa_from_nsp.py',
         description='Build an unsigned IPA or prepare an Xcode project from a game\'s NSPs; a game with no profile is surveyed and gets a provisional profile.',
         epilog='example: python3 scripts/build_ipa_from_nsp.py ~/nsp/"Super Mario Bros Wonder" -k ~/keys/prod.keys')
-    ap.add_argument('nsp_dir', nargs='?', help='folder holding one game\'s NSPs, its files as a dump (scripts/pack_dump.py lists the layout), an existing build folder with extract/v*/, or one NUP container (a .nup file; the file itself may be given) (default: the NSP_DIR setting, else asked)')
+    ap.add_argument('nsp_dir', nargs='?', help='folder holding one game\'s NSPs, its files as a dump (scripts/pack_dump.py lists the layout), an existing build folder with extract/v*/, or its NUP containers (.nup files; one file may be given itself) (default: the NSP_DIR setting, else asked)')
     ap.add_argument('-k', '--keys', help='path of prod.keys, not needed for a dump folder, NUP or existing build folder (default: the PROD_KEYS setting, else asked)')
     ap.add_argument('--aoc-dir', metavar='DIR', help='directory of DLC RomFS images named <index>.img (1 to 2000), for a NUP or dump folder without embedded DLC')
     ap.add_argument('--title-id', help='the game to pack when the folder holds several (a cartridge dump with two games): its title ID, 16 hex digits (default: the TITLE_ID setting)')
@@ -5049,7 +5051,7 @@ def _main(args, cleanup):
     raw_input = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('NSP folder: ', 'the NSP folder'))).resolve()
     nsp_dir = raw_input
     if not nsp_dir.exists(): raise BuildError(f'not a folder: {nsp_dir}')
-    nup = nup_file(nsp_dir)   # a NUP file given in place of the folder: its folder is the NSP folder (the build folder and the IPA go there)
+    nup = nup_files(nsp_dir)   # a NUP file given in place of the folder: its folder is the NSP folder (the build folder and the IPA go there)
     aoc_dir = None
     if args.aoc_dir is not None:
         aoc_dir = Path(args.aoc_dir).expanduser().resolve()
@@ -5113,8 +5115,8 @@ def _main(args, cleanup):
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
         if aoc_dir is not None and fam['dlc']:
             fam['nup'].close()
-            raise BuildError(f'--aoc-dir requires a NUP without embedded DLC: {nup.name} lists {len(fam["dlc"])} DLC')
-        say(f'a NUP: {nup.name}, {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
+            raise BuildError(f'--aoc-dir requires a NUP without embedded DLC: {fam["nup"].name} lists {len(fam["dlc"])} DLC')
+        say(f'{"a NUP" if len(nup) == 1 else f"{len(nup)} NUPs"}: {fam["nup"].name}, {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
         if fam['nup'].siblings:
             if getattr(fam['nup'], 'multi_program', False):
                 say(f'program {app & 0xFFF} of multi-program application {fam["nup"].application:016X}; sibling program(s) '

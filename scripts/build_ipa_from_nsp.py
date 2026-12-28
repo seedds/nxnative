@@ -5451,9 +5451,10 @@ def _main(args, cleanup):
         ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt), prepare_xcode, env))
         if nvn_gl:
             mac_out = ios if mac else sh / 'cache'
+            # The generated list can outlive its capture folder. Reaching the listed stages can still need the default button presses.
             cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl', msl=mac_out, aoc=aoc,
-                                  default_keys=GLSLC_KEYS if (provisional or derived) and not gl_want else '')
-            if (provisional or derived) and not gl_want:
+                                  default_keys=GLSLC_KEYS if own else '')
+            if own and not gl_want:
                 if not record_gl_capture(g, cap, 'at run time'):
                     raise BuildError(f'captured only empty GLSL shaders in {cap}')
             build_gl_shaders(py, repo, [cap], sh, env, logs, g, mac=mac, mac_out=mac_out)

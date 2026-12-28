@@ -183,6 +183,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Open:** a packet sent after `Reset` is still decoded. When that ends before `Configure` begins, the AAC decoder it opened, with the last movie's configuration, stays for the next one.
 - **Found on:** reading the code. No game is known to do this.
 
+### A movie's format read while its H.264 session closes
+
+- **Symptom:** the game crashes during an H.264 movie, or as one ends, in `objc_msgSend`, `lookUpImpOrForward` or another function of the Objective-C runtime called from `mavc_bt709` or `md_format`, on the thread that asked for the output format.
+- **Cause:** the output format names the stream's colour matrix (`nv12-colorspace`). For H.264, `md_format` (`hle_movie.c`) looked it up in the decoder's own format description on the calling thread, with no lock. The decoder thread frees that description at `Stop` and `Reset`, together with the decoder, and in the middle of a movie when it opens a new session: at a packet with other parameter sets, or after VideoToolbox gave up its session (iOS, after the background). A player that reads the format on one thread while another stops the movie or feeds it could use freed memory.
+- **Fix:** the decoder thread notes the matrix after each H.264 packet, as it already did for VP8 and VP9 (`vpx_cs`), and `md_format` reads only that. `md_close` clears it for every codec. The answers are the same: undeclared and before the first packet BT.709 from 720 lines up, the stream's own from its first picture on, and kept across a `Flush`.
+- **Check:** `t_movie_avc` (`format_while_session_ends`, on the real VideoToolbox) holds a format read that has the description in hand until `Stop`, `Reset` or a packet with other parameter sets is through; all three fail on the code before.
+- **Found on:** reading the code. No game or player report is known.
+
 ### End of stream is the last input until `Flush` or `Stop`
 
 - **Symptom:** when the prologue movie was skipped, 2.25 GB were mapped within seconds, past the application pool, and the game crashed in its allocator (DRAGON QUEST XI S).

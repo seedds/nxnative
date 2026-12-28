@@ -1,6 +1,6 @@
 // Synthetic SPS prefixes and pixel buffers, no game files. Exercise the real
-// parameter-set selection, output queue and end-of-stream drain without requiring a hardware codec. Only second_movie decodes
-// real H.264, two synthetic key frames, with VideoToolbox.
+// parameter-set selection, output queue and end-of-stream drain without requiring a hardware codec. Only second_movie and
+// format_while_session_ends decode real H.264, three synthetic key frames, with VideoToolbox.
 // Include the real decoder, without registering unrelated SDK hooks in this test.
 #include "../hle.h"
 #undef HLE_FORCE
@@ -13,7 +13,10 @@ static mavc *held_mavc_new(struct movie_vt_control *);   // configure_lock
 #define mavc_new held_mavc_new
 #include "../hle_movie.c"
 #undef mavc_new
+static CFPropertyListRef held_extension(CMFormatDescriptionRef, CFStringRef);   // format_while_session_ends
+#define CMFormatDescriptionGetExtension held_extension
 #include "../hle_movie_avc.c"
+#undef CMFormatDescriptionGetExtension
 #undef VTDecompressionSessionDecodeFrame
 #include <assert.h>
 #include "movie_client.h"
@@ -99,7 +102,7 @@ static void queue_picture(mavc *a) {
 // Replace only decompression: the fixture's NAL headers are synthetic, not
 // encoded media. Production still parses the access unit, builds its sample,
 // passes its frame refcon, queues the callback and copies the output picture.
-static int encoded_media;   // the packets are real H.264: leave them to VideoToolbox (second_movie)
+static int encoded_media;   // the packets are real H.264: leave them to VideoToolbox (second_movie, format_while_session_ends)
 static OSStatus synthetic_decode(VTDecompressionSessionRef session, CMSampleBufferRef sample, VTDecodeFrameFlags flags,
                                 void *source, VTDecodeInfoFlags *info) {
     if (encoded_media) return VTDecompressionSessionDecodeFrame(session, sample, flags, source, info);
@@ -1071,8 +1074,9 @@ static void color_keys(void) {
     puts("movie NV12 metadata: SDK 4.4.1 and 7.3.2 keys match the matrix and delivered range");
 }
 
-// One decoder playing two H.264 movies of different sizes, each configured with its size and parameter sets as a demuxer gives them, on the real VideoToolbox. After Stop or Reset the client must see
-// the second as a new decoder shows it. Synthetic key frames, 48x32 red and 96x64 blue (ffmpeg's libx264, SEI removed): SPS, PPS, one IDR slice; no game data
+// One decoder playing two H.264 movies of different sizes or colour matrices, each configured with its size and parameter sets as a demuxer gives them, on the real VideoToolbox. After Stop or Reset the
+// client must see the second as a new decoder shows it. Synthetic key frames, 48x32 red, 96x64 blue and a 48x32 red one that declares BT.709 (ffmpeg's
+// libx264, SEI removed): SPS, PPS, one IDR slice; no game data
 static uint8_t red_48x32[] = {
     0x00,0x00,0x00,0x01,0x67,0x42,0xc0,0x0a,0xd9,0x0d,0x6c,0x04,0x40,0x00,0x00,0x03,0x00,0x40,0x00,0x00,0x0f,0x03,0xc4,0x89,0x92,
     0x00,0x00,0x00,0x01,0x68,0xcb,0x81,0x12,0xc8,
@@ -1084,31 +1088,84 @@ static uint8_t blue_96x64[] = {
     0x00,0x00,0x01,0x65,0x88,0x84,0x09,0xf1,0x18,0xa0,0x00,0x22,0xdb,0x1c,0x00,0x04,0x49,0x23,0x80,0x00,0x80,0x9c,0x9c,0x9c,0x9c,0x9c,0x9d,0x75,0xd7,0x5d,0x75,0xd7,0x5d,0x75,0xd7,0x5d,
     0x75,0xd7,0x5d,0x75,0xe0,
 };
-typedef struct { const char *name; int w, h, luma; uint8_t *data; size_t sps, pps, n; } avc_movie;
+static uint8_t red_bt709[] = {
+    0x00,0x00,0x00,0x01,0x67,0x42,0xc0,0x0a,0xd9,0x0d,0x6c,0x05,0xa8,0x10,0x10,0x0a,0x00,0x00,0x03,0x00,0x02,0x00,0x00,0x03,0x00,0x04,0x1e,0x24,0x4c,0x90,
+    0x00,0x00,0x00,0x01,0x68,0xcb,0x83,0xcb,0x20,
+    0x00,0x00,0x01,0x65,0x88,0x84,0x05,0x7c,0x46,0x28,0x00,0x0d,0x03,0xc7,0x00,0x01,0x26,0xd8,0xe0,0x00,0x35,0xd9,0x27,0x27,0x5d,0x75,0xe0,
+};
+typedef struct { const char *name; int w, h, luma, color; uint8_t *data; size_t sps, pps, n; } avc_movie;   // color: its nv12-colorspace, in SDK 4.4.1's numbers
+static const avc_movie movies[] = {{"H.264 48x32", 48, 32, 81, 1, red_48x32, 25, 9, sizeof red_48x32}, {"H.264 96x64", 96, 64, 41, 1, blue_96x64, 27, 9, sizeof blue_96x64},
+    {"H.264 48x32 BT.709", 48, 32, 63, 3, red_bt709, 30, 9, sizeof red_bt709}};
 static mc_movie play_avc(mc *c, const avc_movie *m) {
     mc_conf conf = {.w = m->w, .h = m->h, .csd = {{m->data, m->sps, m->sps}, {m->data + m->sps, m->pps, m->pps}}};
     return mc_play(c, &conf, m->data + m->sps + m->pps, m->n - m->sps - m->pps, 2, NULL);
 }
-static void second_movie(void) {
-    static const avc_movie movies[] = {{"H.264 48x32", 48, 32, 81, red_48x32, 25, 9, sizeof red_48x32}, {"H.264 96x64", 96, 64, 41, blue_96x64, 27, 9, sizeof blue_96x64}};
+static int second_movie(void) {
     int failed = 0; encoded_media = 1;
-    for (int first = 0; first < 2; first++) for (int reset = 0; reset < 2; reset++) {
-        const avc_movie *one = &movies[first], *two = &movies[!first]; char what[96]; snprintf(what, sizeof what, "%s after %s, %s", two->name, one->name, reset ? "Reset" : "Stop");
+    for (int pair = 0; pair < 6; pair++) for (int reset = 0; reset < 2; reset++) {
+        const avc_movie *one = &movies[pair / 2], *two = &movies[(pair / 2 + 1 + pair % 2) % 3]; char what[96];
+        snprintf(what, sizeof what, "%s after %s, %s", two->name, one->name, reset ? "Reset" : "Stop");
         mc a, b; mc_open(&a, MD_TYPE_AVC, MD_FMT_NV12, MD_MODE_CPU);
         mc_movie before = play_avc(&a, one);
-        assert(before.format.w == one->w && before.format.h == one->h && before.pictures == 2 && before.formats == 1);
+        assert(before.format.w == one->w && before.format.h == one->h && before.format.color == one->color && before.pictures == 2 && before.formats == 1);
         assert(!(reset ? h_movie_Reset(a.self) : h_movie_Stop(a.self)));
         mc_movie got = play_avc(&a, two); mc_close(&a);
         mc_open(&b, MD_TYPE_AVC, MD_FMT_NV12, MD_MODE_CPU);
         mc_movie want = play_avc(&b, two); mc_close(&b);
-        assert(want.format.w == two->w && want.format.h == two->h && want.size == two->w * two->h * 3 / 2 && (int)want.n == want.size && want.pictures == 2 && want.formats == 1 && !want.refused);
+        assert(want.format.w == two->w && want.format.h == two->h && want.format.color == two->color && want.size == two->w * two->h * 3 / 2 && (int)want.n == want.size && want.pictures == 2 && want.formats == 1 && !want.refused);
         assert(abs(want.px[0] - two->luma) <= 3 && abs(want.px[two->w * two->h - 1] - two->luma) <= 3);
         failed += !mc_same(what, &got, &want);
         free(before.px); free(got.px); free(want.px);
     }
     encoded_media = 0;
-    assert(!failed);
-    puts("AVC: a decoder used again after Stop or Reset shows the second movie at its own size, as a new decoder does");
+    if (!failed) puts("AVC: a decoder used again after Stop or Reset shows the second movie at its own size and colours, as a new decoder does");
+    return failed;
+}
+// One thread asks for the output format while the decoder thread lets go of the H.264 session: at Stop, at Reset, and in the middle of a movie at a packet with other parameter sets. A format read that has
+// the session's format description in hand is held until that is done. The test keeps the description alive, so a read of one the decoder has released is reported here; a game's thread reads freed memory
+static _Thread_local mdec_t *format_of;   // set in the thread that asks: its decoder
+static _Atomic int format_held, format_go, format_done;   // relaxed, as contended
+static CFTypeRef format_desc; static int format_released;
+static CFPropertyListRef held_extension(CMFormatDescriptionRef fd, CFStringRef key) {
+    if (format_of) {
+        format_desc = CFRetain(fd); atomic_store_explicit(&format_held, 1, memory_order_relaxed);
+        while (!atomic_load_explicit(&format_go, memory_order_relaxed)) sched_yield();
+        format_released = !format_of->avc || format_of->avc->fd != fd;
+    }
+    return CMFormatDescriptionGetExtension(fd, key);
+}
+typedef struct { void *self; mc_data md; } format_read;
+static void *read_format(void *arg) {
+    format_read *r = arg; format_of = md_of(r->self);
+    assert(!h_movie_OutFmt(r->self, &r->md));
+    atomic_store_explicit(&format_done, 1, memory_order_relaxed); return NULL;
+}
+static int format_while_session_ends(void) {
+    static const char *const ways[] = {"Stop", "Reset", "a packet with other parameter sets"};
+    const avc_movie *one = &movies[0], *two = &movies[2]; int failed = 0; encoded_media = 1;
+    for (int way = 0; way < 3; way++) {
+        mc c; mc_open(&c, MD_TYPE_AVC, MD_FMT_NV12, MD_MODE_CPU);
+        mc_movie m = play_avc(&c, one); assert(m.pictures == 2);
+        format_held = format_go = format_done = format_released = 0; format_desc = NULL;
+        format_read r = {.self = c.self}; pthread_t reader; assert(!pthread_create(&reader, NULL, read_format, &r));
+        while (!atomic_load_explicit(&format_held, memory_order_relaxed) && !atomic_load_explicit(&format_done, memory_order_relaxed)) sched_yield();
+        if (way == 2) mc_send(&c, mc_put(&c, two->data, two->n), two->n, 66666);
+        else assert(!(way ? h_movie_Reset(c.self) : h_movie_Stop(c.self)));
+        atomic_store_explicit(&format_go, 1, memory_order_relaxed);
+        assert(!pthread_join(reader, NULL) && r.md.w == one->w && r.md.color == one->color);
+        if (format_released) { failed++; printf("FAIL GetOutputFormat during %s: it reads the H.264 session's format description after the decoder thread released it\n", ways[way]); }
+        if (format_desc) CFRelease(format_desc);
+        if (way == 2) {   // a client that takes each picture before it sends the next packet gets it with its own stream's colours; a Flush keeps them
+            mc_take(&c, &m, NULL); assert(m.pictures == 3 && m.format.color == two->color);
+            mc_send(&c, mc_put(&c, one->data, one->n), one->n, 99999); mc_take(&c, &m, NULL); assert(m.pictures == 4 && m.format.color == one->color);
+            mc_send(&c, mc_put(&c, two->data, two->n), two->n, 133333); mc_take(&c, &m, NULL); assert(m.pictures == 5 && m.format.color == two->color);
+            assert(!h_movie_Flush(c.self) && !h_movie_OutFmt(c.self, &m.format) && m.format.color == two->color);
+        } else assert(!h_movie_OutFmt(c.self, &m.format) && m.format.color == one->color);
+        mc_close(&c); free(m.px);
+    }
+    encoded_media = 0;
+    if (!failed) puts("AVC output format: asked for while the decoder thread closes or replaces the session, it uses nothing of the session's; a change of colours comes with its first picture");
+    return failed;
 }
 int main(void) {
     configure_lock();
@@ -1160,6 +1217,6 @@ int main(void) {
     terminal_inputs();
     color_keys();
     frame_rate_format();
-    second_movie();
+    int failed = second_movie() + format_while_session_ends(); fflush(stdout); assert(!failed);
     puts("movie inputs: already-held inputs after EOS are returned once without another output; rejected sends keep the stream open, Flush accepts a new stream");
 }

@@ -3185,6 +3185,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `ABindlessConstant` reads it as a global load at UR + offset, through the memory pool table the shader walks for raw global memory (`gmem_map`) (`AUldc`, `ALdcBindless`, `AGet`). Chain change.
 - **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md): RE Engine's materials read their constants this way; its 0x36d (TXD with the handle leading the first block) and the plain form of [0x80d](#a-guard-band-cull-in-every-vertex-shader-0x80d) came up in the same shaders.
 
+### Bindless ULDC.64 overwrites its own handle
+
+- **Symptom:** The first texture in a pair appears, but the second samples a fallback texture. A shader using the same buffer for both words may acquire an extra raw memory binding.
+- **Cause:** Ampere permits the destination of `ULDC.64 URd, cx[URa][offset]` to overlap the buffer handle in `URa:URa+1`. `AUldc` wrote the first result to `URd` before `ABindlessConstant` computed the address at `offset + 4`. When `URd` was either half of the handle, the second address included the first result.
+- **Fix:** Emit both loads before writing either uniform register. Keep the single-word and subword paths and discard writes to the uniform zero register.
+- **Found on:** [Resident Evil 4](../../dm/games/0400569027BF4000/README.md#shaders).
+
 ### A handle pair ORed sampler word first
 
 - **Symptom:** `reflection conversion failed: B binding fp_t_cb2_170 has no resolved slot number` at load (the draw is skipped), the build summary counting the binding under *slot was not decoded*; or, once the read's other inputs are known, `Failed to find handle source for bindless access of type "texture2D"` and the read answers 0. `DMSH_BINDLESS_TRACE=1` on a `dmsh_xlate` job prints what a refused handle is made of.

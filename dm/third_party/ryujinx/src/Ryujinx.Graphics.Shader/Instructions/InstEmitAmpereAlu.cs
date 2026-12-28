@@ -1373,16 +1373,27 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 int offset = (int)x.SignedField(38, 54);
                 int rd = ARd(x, uniform: true);
 
-                for (int k = 0; k < (size == 5 ? 2 : 1) && rd + k < RegisterConsts.UniformZeroIndex; k++)
+                if (rd == RegisterConsts.UniformZeroIndex)
                 {
-                    Operand value = ABindlessConstant(context, x.Bits(24, 30), Const(0), (offset & ~3) + 4 * k);
+                    return;
+                }
 
-                    if (size < 4)
-                    {
-                        value = ExtractSmallInt(context, (LsSize)size, Const((offset & 3) * 8), value);
-                    }
+                // ULDC.64 can write either half of its own handle. Read both words before overwriting URa or URa+1.
+                int ur = x.Bits(24, 30);
+                Operand low = ABindlessConstant(context, ur, Const(0), offset & ~3);
+                Operand high = size == 5 && rd + 1 < RegisterConsts.UniformZeroIndex
+                    ? ABindlessConstant(context, ur, Const(0), (offset & ~3) + 4)
+                    : null;
 
-                    context.Copy(ADestReg(rd + k, uniform: true), value);
+                if (size < 4)
+                {
+                    low = ExtractSmallInt(context, (LsSize)size, Const((offset & 3) * 8), low);
+                }
+
+                context.Copy(ADestReg(rd, uniform: true), low);
+                if (high != null)
+                {
+                    context.Copy(ADestReg(rd + 1, uniform: true), high);
                 }
 
                 return;

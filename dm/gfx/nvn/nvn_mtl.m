@@ -7465,6 +7465,10 @@ static void pkg_edges_drop(NvPkg *pk) {
         pk->edge[i] = NULL; pk->edge_n[i] = 0;
     }
 }
+static void pkg_edge_failed(uint64_t bytes) {
+    atomic_fetch_add_explicit(&g_pkg_edge_fails, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_pkg_edge_fail_bytes, bytes, memory_order_relaxed);
+}
 static void pkg_edges_take(NvPkg *pk, const tex_t *t) {   // right after an upload, with its stamp in pk->stamp
     pkg_edges_drop(pk);
     if (pk->sparse || !pk->span || !t->mem) return;
@@ -7474,8 +7478,7 @@ static void pkg_edges_take(NvPkg *pk, const tex_t *t) {   // right after an uplo
     if (pk->eb) {
         eb_base = (uint8_t *)pk->eb.contents;
         if (!eb_base || pk->eb.length < n0 + n1) {
-            atomic_fetch_add_explicit(&g_pkg_edge_fails, 1, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_pkg_edge_fail_bytes, (uint64_t)(n0 + n1), memory_order_relaxed);
+            pkg_edge_failed(n0 + n1);
             RED_ONCE(178, "packaged-texture edge snapshot skipped (shared buffer %p len %lu < %zu, ser=%llu %ux%u format %#x): falling back to conservative re-upload",
                      eb_base, (unsigned long)pk->eb.length, n0 + n1, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format);
             return;
@@ -7485,8 +7488,7 @@ static void pkg_edges_take(NvPkg *pk, const tex_t *t) {   // right after an uplo
         size_t n = (size_t)(r[i][1] - r[i][0]);
         uint8_t *dst = eb_base ? eb_base + (i ? n0 : 0) : malloc(n);
         if (!dst) {
-            atomic_fetch_add_explicit(&g_pkg_edge_fails, 1, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_pkg_edge_fail_bytes, (uint64_t)n, memory_order_relaxed);
+            pkg_edge_failed(n);
             RED_ONCE(178, "packaged-texture edge snapshot allocation failed (%zu bytes, edge %d of ser=%llu %ux%u format %#x, live edge snapshots %llu / %llu KB): falling back to conservative re-upload",
                      n, i, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format,
                      (unsigned long long)atomic_load_explicit(&g_pkg_edge_allocs, memory_order_relaxed),
@@ -7513,7 +7515,14 @@ static id<MTLBuffer> pkg_edges_gpu(NvPkg *pk, const tex_t *t, uint64_t *e0n, uin
     if (!n0 && !n1) return nil;
     if (!pk->eb) {
         id<MTLBuffer> b = [g_dev newBufferWithLength:n0 + n1 options:MTLResourceStorageModeShared];
-        if (!b || !b.contents) return nil;
+        if (!b || !b.contents || b.length < n0 + n1) {
+            // The store still writes the texture and its storage. A CPU write restoring the old bytes would match the stale heap copy.
+            pkg_edge_failed(n0 + n1);
+            RED_ONCE(178, "packaged-texture edge snapshot buffer unavailable (%llu bytes, ser=%llu %ux%u format %#x): falling back to conservative re-upload",
+                     (unsigned long long)(n0 + n1), (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format);
+            pkg_edges_drop(pk);
+            return nil;
+        }
         res_add(b);
         for (int i = 0; i < 2; i++) if (pk->edge_n[i]) {
             memcpy((uint8_t *)b.contents + (i ? n0 : 0), pk->edge[i], pk->edge_n[i]);

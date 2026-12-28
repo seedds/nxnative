@@ -1831,6 +1831,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - Instanced array draws (`DrawArraysInstanced`) carry instance count and base instance in the `OP_DRAW` record.
 - **Found on:** [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md).
 
+### Base instance in the pass dump
+
+- **Symptom:** the same draw has a nonzero `base_instance` in `[kd]` and `bi=0` in the `[pass]` detail row.
+- **Cause:** `draw_passdump_cold` read the base instance only for indexed draws. Array draws also carry it, including the draws produced by tessellation.
+- **Fix:** read `base_instance` from the active draw record, as the key dump does. This changes only the log.
+- **Found on:** [the tessellation hoist fixture](../../dm/gfx/tests/t_tess_hoist.m) with `DM_NVN_KEYDUMP=71:6`, with hoisting on and off.
+
 ### 8-bit index buffers
 
 - **Cause:** Metal has only 16/32-bit indices.

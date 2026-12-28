@@ -1,0 +1,37 @@
+# HOT WHEELS UNLEASHED 2 - Turbocharged, Switch update 1.0.9 (Unreal Engine 4, Wwise, SDK 15.3.0, NVN).
+
+# ---- Identity ----
+title_id	01001BE01908C000
+program_id	01001BE01908C000
+
+# ---- App ----
+name	HOT WHEELS UNLEASHED™ 2 - Turbocharged
+ipa	HotWheelsUnleashed2Turbocharged.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v589824	1.0.9	main=c95f34910ce1cdc0be3d8a2a8ad71b08	subsdk0=34577ede441d6dddaa1af845b7869356	sdk=d5a1029a57d8cd4fdf4eacad87b0cfd0
+package	v589824
+shader_versions	v589824
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	hotwheels2/Content/Paks/pakchunk0-Switch.pak
+zip_store	.mp4:.nro:.pak:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares 32 MiB of system resource. The game asks for a 0.20 GB heap; the startup check reaches past the alias region only by Unreal's engine region, which the host makes fit.
+sys_resource	0x2000000
+mem_reserve	0x140000000
+mem_alias	0x110000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Graphics ----
+# The game sets NVN's near depth to zero; the offline pipelines use the same convention.
+depth_mode	zero
+
+# ---- Shader split ----
+# The decoded shader code archives: the engine's global shaders and the game's material shaders.
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	HOT WHEELS UNLEASHED™ 2 - Turbocharged shaders

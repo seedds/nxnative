@@ -483,6 +483,7 @@ static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32
     dm_pad_set_player(p, m, lx, ly, rx, ry);
 }
 static void hq_poll(void);
+static void hq_pads_changed(void);
 static void shot_take(void);   // clean async screenshot of the next frame (Capture button, Window → Take Screenshot)
 static int s2pad_blocked(void);
 static home_quit g_hq;   // the Home button's hold and quit prompt (home_quit.h): while the prompt is open the controllers' input goes to it, not to the game
@@ -609,6 +610,7 @@ static int merge_pads_left(GCController *gone) {
 }
 // Called at start and on every connect / disconnect (gone: the controller that was just removed, nil on a connect)
 static void pads_changed(GCController *gone) {
+    if (gone) gone.extendedGamepad.valueChangedHandler = nil;   // still listed or not, it is not read again and answers no prompt
     if (g_merge) {
         int any = 0;
         for (GCController *c in GCController.controllers) if (c != gone && pad_gc_unread(c)) pad_keep_system_buttons(c);   // read from HID (pad_jc1_mac.h / pad_hid_mac.h), a lone Joy-Con's too (no extended gamepad profile)
@@ -631,6 +633,7 @@ static void pads_changed(GCController *gone) {
         if (gone) { if (!pad_gc_unread(gone)) pad_lights(gone, -1); dm_motion_detach(gone, 0); }
         if (!any) { if (!g_hidpads && !g_gippads && !g_jc1_pads && !dm_switch2_pads()) dm_pad_set(0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }   // a raw HID pad still plays player 1 (pad_hid_mac.h)
         pads_motion_changed(gone);
+        hq_pads_changed();
         return;
     }
     hidpad_twins_eval(gone); hidpad_twins_release();   // identical pads (pad_hid_mac.h): those GameController lists them all of again go back to it first
@@ -672,6 +675,7 @@ static void pads_changed(GCController *gone) {
     hidpad_twins_take(gone);   // the pads of a model GameController lists fewer of, a player each
     dm_pad_players(pad_slot_mask(&g_slots));
     pads_motion_changed(gone);
+    hq_pads_changed();
     cp_poll();   // a controller came or went while the controller applet's prompt is up
 }
 // Display sleep: macOS counts keyboard and mouse input as user activity, not a controller's, so in controller-only play the display dims and locks; the latency
@@ -702,7 +706,7 @@ static void hidpad_motion_clear(void) {   // the gyro of identical Pro Controlle
 }
 // Each controller read as it is now (focus back, deminiaturized, or the Home quit prompt closed)
 static void pads_reread(void) {
-    for (GCController *c in GCController.controllers) if (c.extendedGamepad && !pad_gc_unread(c)) pad_read(c.extendedGamepad);
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad.valueChangedHandler && !pad_gc_unread(c)) pad_read(c.extendedGamepad);
     for (hid_pad *d = g_hidpads; d; d = d->next) hidpad_read(d);
     for (gip_pad *d = g_gippads; d; d = d->next) gippad_read(d);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
@@ -834,6 +838,7 @@ static void gippad_attach(gip_pad *d) {
     cp_poll();   // one controller fewer to wait for
 }
 static void gippad_detach(gip_pad *d) {   // d is already off g_gippads
+    hq_pads_changed();
     if (g_merge) {
         LOG("controller '%s' (USB) disconnected", d->name);
         if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
@@ -853,10 +858,11 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *)) {
     g_merge_sink = sink; dm_haptics_apple_set_sink(0, sink);
 }
 static int s2pad_blocked(void) { return !g_in.pad_on || hq_blocks_input(g_hq.phase) || cp_blocks_input(g_cp.phase); }   // no input to the game (pads paused, or the Home / controller prompt up): its Joy-Con states are not sent (pad_switch2_apple.m)
+static int s2pad_answers(const s2_pad *d) { return d->st.pro.have || d->st.right.have; }   // the Home prompt: Home, A and B are on the right Joy-Con 2, a left one alone has none
 static void s2pad_read(s2_pad *d) {
     if (!g_in.pad_on) return;
     hq_poll();   // Home and the prompt's A and B come from these pads too
-    if (hq_blocks_input(g_hq.phase)) return;
+    if (hq_blocks_input(g_hq.phase)) { if (!s2pad_answers(d)) hq_pads_changed(); return; }   // a pair may have lost its right one: no detach tells
     int cap = s2_capture_down();
     if (cap && !g_s2_cap_held && !cp_blocks_input(g_cp.phase)) shot_take();
     g_s2_cap_held = cap;
@@ -882,6 +888,7 @@ static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its 
 }
 static void s2pad_detach(s2_pad *d) {   // d is already off g_s2pads
     g_s2_cap_held = s2_capture_down();
+    hq_pads_changed();
     if (g_merge) {
         LOG("controller '%s' (Bluetooth) disconnected", d->name);
         if (!dm_switch2_pads() && g_merge_sink == dm_switch2_rumble) merge_rumble_to(NULL);
@@ -919,6 +926,7 @@ static void jc1pad_attach(jc1_pad *d) {
     jc1pad_read(d);
 }
 static void jc1pad_detach(jc1_pad *d) {   // d is already off g_jc1_pads
+    hq_pads_changed();
     if (g_merge) {
         LOG("controller '%s' (HID) disconnected", d->name);
         if (!g_jc1_pads && g_merge_sink == dm_jc1_rumble) merge_rumble_to(NULL);
@@ -1028,6 +1036,25 @@ static void hq_poll(void) {
         hq_hold_set(g_hq_ring, fill);
     }
     busy = 0;
+}
+// Whether a connected controller can answer the prompt: one whose A and B hq_poll sees as they change. A raw HID pad is not (its Home does not quit either, pad_hid_mac.h),
+// nor is a left Joy-Con alone
+static int hq_can_answer(void) {
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad.valueChangedHandler) return 1;
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) if (s2pad_answers(d)) return 1;
+    for (jc1_dev *d = g_jc1_devs; d; d = d->next) if (d->right) return 1;
+    return g_gippads != NULL;
+}
+// A controller came or went: with none left that can answer the prompt it closes, and the game has its focus and the other controllers again. Holding Home is also how some pads
+// are switched off, so the hold that opens the prompt can take its pad away
+static void hq_pads_changed(void) {
+    if (!g_in.pad_on) return;   // nothing is shown (hq_close)
+    if (hq_unanswered(&g_hq, hq_can_answer())) {
+        hq_hide_prompt(); focus_sync();
+        LOG("front end: quit prompt closed, no controller is left to answer it");
+        pads_reread();
+    }
+    hq_poll();   // Home, A and B without the controller that went
 }
 // The window is no longer key, is minimized, or an in-app dialog opens: what is shown closes. Runs after input_sync so that
 // the game gets back what the prompt took (its focus, and the controllers as they are now) only as far as it still has it

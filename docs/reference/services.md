@@ -1412,6 +1412,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_front_input` (`dm/host/tests`) covers `front_mac_focus_state` across default mode, `DM_PAD_BACKGROUND=1`, and `DM_PAD_BACKGROUND=1 DM_FOCUS_KEEP=0` for prompt open/close, ResignKey, BecomeKey, minimize/deminiaturize, and in-app modal dialogs.
 - **Found on:** reading the code; no game run.
 
+### The Home quit prompt stays over the game when its controller goes away
+
+- **Symptom:** on the Mac, holding Home (the logo button) opens the quit prompt, and the controller then switches off, runs out of battery or loses its link. The prompt stays over the game: no key or click closes it, the game stays out of focus and reads no controller, also not a raw HID pad that is still connected. The log shows `Home held, quit prompt open`, then `disconnected`, with no `quit prompt closed` after it. Another controller's B, the same controller coming back, or another app in front ended it.
+- **Cause:** the prompt moves on only when a controller reports (`hq_poll`), and a controller that has gone reports nothing. The controller applet's prompt was stepped at a disconnect, this one was not. Holding the logo button is also how some pads are switched off, so the hold that opens the prompt can take its pad away.
+- **Fix:** `hq_pads_changed` (`front_mac.m`) runs when a controller comes or goes. With none left that can answer (`hq_can_answer`), `hq_unanswered` (`home_quit.h`) closes the prompt, and the game gets its focus and the other controllers back. Another controller that can answer keeps it open. A raw HID pad cannot (it has no Home here, `pad_hid_mac.h`), and a left Joy-Con alone has no Home, A or B, so a pair that loses its right one closes the prompt too. A controller that has just gone may still be in `GCController.controllers` with old values: its handler is removed first, and `pads_reread` reads only controllers that have one.
+- **Check:** `t_home_quit` (`dm/host/tests`) covers the rules: another controller left, none left, gone with the closing B down, back again.
+- **Found on:** reading the code; no game or controller run.
+
 ### A foreground applet leaves an AlwaysSuspend game running
 
 - **Symptom:** the profile selector is still open when the game crashes with a watchdog timeout. Cyberpunk 2077's watchdog reaches an undefined instruction at `main+0xd22624` after counting 120 seconds of `SleepThread` intervals.

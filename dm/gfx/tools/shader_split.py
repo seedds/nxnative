@@ -7842,7 +7842,7 @@ def scan_file_in(args):
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 found = ycd_shaders(data, '/' + rel)
             return rel, uniq_keys(found), set(), {}
-        if head[:8] == iga.MAGIC:
+        if head[:8] in iga.MAGICS:
             found = []
             for name, data in iga.shader_members(f, '/' + rel):
                 found.extend(glslc_shaders(data, f'/{rel}/{name}'))

@@ -5,7 +5,7 @@
 # and of every shader's cache key (dmsh_build.py CODE_FP): what they find goes into the shader's library and its reflection json.
 import bisect
 import itertools
-import re, struct
+import math, re, struct
 import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 
 # The NVN driver's constant segments have one layout in every game, which dm/gfx/nvn/dmsh_abi.h holds for the host and this build (through dmsh_abi.py); nvn_mtl.m fills them the same way at run time.
@@ -57,9 +57,12 @@ def far_plane(body):
 
 _U32_MASK = (1 << 32) - 1
 _I32_SIGN = 1 << 31
-def _f32(x): return struct.unpack('<f', struct.pack('<f', float(x)))[0]
+def _f32(x):
+    v = float(x)
+    try: return struct.unpack('<f', struct.pack('<f', v))[0]
+    except OverflowError: return math.copysign(math.inf, v)
 def _f2i(x): return struct.unpack('<i', struct.pack('<f', _f32(x)))[0]
-def _i2f(x): return struct.unpack('<f', struct.pack('<i', int(x) & _U32_MASK))[0]
+def _i2f(x): return struct.unpack('<f', struct.pack('<I', int(x) & _U32_MASK))[0]
 def _i32(x):
     x = int(x) & _U32_MASK
     return x - (1 << 32) if x & _I32_SIGN else x
@@ -106,8 +109,8 @@ def _eval_fs_expr(expr, env, vid):
                 if fn == 'as_type<int>': return ('i', _f2i(v) if t == 'f' else _i32(v))
                 if fn == 'as_type<uint>': return ('u', _u32(_f2i(v)) if t == 'f' else _u32(v))
                 if fn == 'float': return ('f', _f32(v))
-                if fn == 'int': return ('i', _i32(int(v)))
-                if fn == 'uint': return ('u', _u32(int(v)))
+                if fn == 'int': return ('i', _i32(int(v))) if math.isfinite(v) else None
+                if fn == 'uint': return ('u', _u32(int(v))) if math.isfinite(v) else None
     if expr.startswith('fma(') and expr.endswith(')'):
         args, cur, d = [], [], 0
         for c in expr[4:-1]:
@@ -193,14 +196,16 @@ def fullscreen_tri(src):
                 env[lhs] = val
                 if lhs == 'out.gl_Position.z': z_raw = val[1]
         px, py, pz, pw = env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w')
-        if not (px and py and pz and pw) or pw[1] <= 0.0: return 0
+        if not (px and py and pz and pw) or not all(math.isfinite(v) for v in (px[1], py[1], pz[1], pw[1], z_raw)) or pw[1] <= 0.0: return 0
         w = pw[1]
-        pts.append((px[1] / w, py[1] / w))
+        x, y = px[1] / w, py[1] / w
+        if not (math.isfinite(x) and math.isfinite(y)): return 0
+        pts.append((x, y))
         if not (0.0 <= pz[1] / w <= 1.0): z_gl = False
         if not (0.0 <= z_raw / w <= 1.0): z_zero = False
     (x0, y0), (x1, y1), (x2, y2) = pts
     area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
-    if abs(area2) < 8.0 - 1e-4: return 0
+    if not math.isfinite(area2) or abs(area2) < 8.0 - 1e-4: return 0
     sgn = 1.0 if area2 > 0 else -1.0
     for cx, cy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
         if min(((x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0)) * sgn,

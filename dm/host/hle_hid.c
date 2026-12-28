@@ -748,6 +748,9 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     stick_circle(a);
     s->lx = a[0]; s->ly = a[1]; s->rx = a[2]; s->ry = a[3];
     s->buttons = b | stick_dirs(a);
+    static _Atomic int first_read;
+    if (!pl && b && !atomic_load(&first_read) && !atomic_exchange(&first_read, 1))
+        LOG("input: first player one button delivered to guest HID state");
     s->attributes = ATTR_CONNECTED | halves;
     if (id == NPAD_HANDHELD) s->attributes |= ATTR_WIRED | ATTR_LEFT_WIRED | ATTR_RIGHT_WIRED;
 }

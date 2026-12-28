@@ -612,7 +612,11 @@ static void on_key(NSEvent *e, int down) {
     }
     if (!key_state_event(&g_key_state, &g_keys, c, down, (e.modifierFlags & NSEventModifierFlagShift) != 0)) return;
     if (g_kbd_sep && g_kbd_slot < 0 && (!kbd_hid_should_join(down, g_key_state.held) || (g_kbd_slot = kbd_slot_join(&g_kbd_owner, "keyboard")) < 0)) return;
-    if (down) cursor_hide_for_input();
+    if (down) {
+        static int seen;
+        if (!seen) { seen = 1; LOG("input: first mapped keyboard press"); }
+        cursor_hide_for_input();
+    }
     push();
 }
 
@@ -628,6 +632,9 @@ static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): what each button sends, 
 // a pressed button or a stick past 15% hides the pointer (cursor_hide_for_input), a resting stick's drift does not
 static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     m = pad_map_apply(&g_padmap, m);
+    static _Atomic int seen;
+    if (!p && m && !atomic_load(&seen) && !atomic_exchange(&seen, 1))
+        LOG("input: first player one controller button");
     const int32_t dead = DM_STICK_MAX * 15 / 100;
     if (m || abs(lx) > dead || abs(ly) > dead || abs(rx) > dead || abs(ry) > dead) cursor_hide_for_input();
     dm_pad_set_player(p, m, lx, ly, rx, ry);
@@ -886,7 +893,10 @@ static void input_apply(front_mac_input_diff d) {
     }
 }
 static void input_sync(int key, int miniaturized, int modal) {
+    int changed = key != g_in.key || miniaturized != g_in.miniaturized || modal != g_in.modal;
     input_apply(front_mac_input_sync(&g_in, key, miniaturized, modal));
+    if (changed) LOG("input routing: key=%d minimized=%d modal=%d keyboard=%d controller=%d",
+                     key, miniaturized, modal, g_in.kbd_on, g_in.pad_on);
 }
 static void (^g_sync_hold)(void);   // main thread: syncs minimize/focus-pause hold state across window and modal changes
 static void input_modal_begin(void) {
@@ -3501,10 +3511,43 @@ void front_run(void (*guest)(void)) {
         // Match chooses the usable shape only once, after the native fullscreen
         // transition if requested. Notification, refusal and timeout all share
         // this main-thread guard, so the guest can never start twice.
+        // Recheck the actual key window after Space changes. An activation can
+        // arrive without a second become-key notification. Never take focus
+        // from another app, a settings panel, or a sheet during recovery.
+        BOOL ascensionInput = !strcmp(DM_GAME_ID, "0400486024DEC000");
+        void (^restoreInput)(void) = ^{
+            if (!ascensionInput || !NSApp.isActive || !win.isOnActiveSpace || !win.visible ||
+                win.miniaturized || g_text_box || NSApp.modalWindow || win.attachedSheet ||
+                (NSApp.keyWindow && NSApp.keyWindow != win)) return;
+            if (!win.isKeyWindow) [win makeKeyWindow];
+            input_sync(win.isKeyWindow, win.miniaturized, g_text_box);
+            if (win.isKeyWindow) dm_focus_set(1);
+        };
+        if (ascensionInput) {
+            for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification,
+                                               NSWindowDidEnterFullScreenNotification,
+                                               NSWindowDidDeminiaturizeNotification,
+                                               NSWindowDidChangeOcclusionStateNotification])
+                [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+                    if (note.object == win || note.object == NSApp)
+                        dispatch_async(dispatch_get_main_queue(), restoreInput);
+                }];
+            [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                    (void)note; dispatch_async(dispatch_get_main_queue(), restoreInput);
+                }];
+            [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+                if (event.window == win && !g_in.kbd_on) restoreInput();
+                return event;
+            }];
+        }
         __block BOOL guestStarted = NO;
         void (^startGuest)(void) = ^{
             if (guestStarted) return;
             guestStarted = YES;
+            restoreInput();
+            LOG("input at startup: active=%d key=%d keyboard=%d controller=%d fullscreen=%d",
+                NSApp.isActive, win.isKeyWindow, g_in.kbd_on, g_in.pad_on, g_fullscreen);
             [win.contentView layoutSubtreeIfNeeded]; [v fitDrawable];
             front_resolve_aspect();
             static guest_arg ga; ga.fn = guest;
@@ -3536,7 +3579,8 @@ void front_run(void (*guest)(void)) {
                     if (!entering) g_fs_failed = nil; }];   // the player took over while startup was waiting; our own transition has entering set
             [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) {
                 (void)n; want = 0; entering = 0; g_fs_failed = nil;
-                if (waitForFullscreen) dispatch_async(dispatch_get_main_queue(), startGuest);
+                if (waitForFullscreen) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                                                     dispatch_get_main_queue(), startGuest);
             }];   // startup succeeded: later manual refusals have no startup request to retry
             dispatch_async(dispatch_get_main_queue(), enter);
         }
@@ -3607,7 +3651,13 @@ void front_run(void (*guest)(void)) {
         });
         display_awake(win.isKeyWindow);   // the window may have become key (makeKeyAndOrderFront above) before these observers were installed
         input_sync(win.isKeyWindow, win.miniaturized, g_text_box);
-        if (waitForFullscreen) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), startGuest);
+        if (ascensionInput && !want_top) dispatch_async(dispatch_get_main_queue(), ^{
+            // The launcher has relinquished activation. Request it once after
+            // AppKit starts dispatching events, before the fullscreen timeout.
+            if (!NSApp.isActive && !win.miniaturized && win.isOnActiveSpace) [NSApp activate];
+            restoreInput();
+        });
+        if (waitForFullscreen) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (ascensionInput ? 10LL : 3LL) * NSEC_PER_SEC), dispatch_get_main_queue(), startGuest);
         else startGuest();
         [NSApp run];
     }

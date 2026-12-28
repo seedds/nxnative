@@ -198,6 +198,18 @@ class PoolTable(unittest.TestCase):
         self.assertEqual([(b['kind'], b['rw']) for b in got], [('gmem_map', True), ('gmem_log', True)])
 
 
+class MemberPrefix(unittest.TestCase):
+    def test_matches_the_trailing_member_chain(self):
+        # The `a.b.` before a name, as re.search(r'([\w.]+)\.$', code[:at]) found it
+        import random, re
+        rng = random.Random(7)
+        for _ in range(20000):
+            code = ''.join(rng.choice('ab_9. ([;') for _ in range(rng.randint(0, 12)))
+            m = re.search(r'([\w.]+)\.$', code)
+            self.assertEqual(dmsh_reflect._member_prefix(code, len(code)), m.start() if m else len(code), code)
+        self.assertEqual(dmsh_reflect._member_prefix('x = spvDescriptorSet0.cp_c0', 22), 4)
+
+
 class DriverTableBindings(unittest.TestCase):
     def reflect(self, members):
         source = 'struct spvDescriptorSetBuffer0\n{\n' + ''.join(f'    {t} {n} [[id({i})]];\n' for t, n, i in members) + '};\n'

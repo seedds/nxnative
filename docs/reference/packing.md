@@ -948,6 +948,13 @@
 - **Fix:** the survey, derived profile and app read the selected package's version label from the NUP. The label accepts one to three ASCII numeric components, an optional `v` and up to 15 version bytes. A label equal to the package's `v<number>` tag is ignored. The label stays with its package and is read again on each build.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) 1.8.0. The reporter rebuilt the game and verified the title menu. Reading the local NUP and deriving its profile also gave `1.8.0` for both the build row and bundle metadata. [Issue #2902](https://github.com/seedds/nxnative/issues/2902)
 
+### Packing only a NUP update gives the app the profile name
+
+- **Symptom:** the app takes the profile name even though the base package has a title in its NACP.
+- **Cause:** when the build extracted only the update, the packer looked for both titles in the update's folder. An update without control data left the base title unread.
+- **Fix:** for a NUP update, read the title directly from the selected program's base package before falling back to the profile. This also avoids taking the name from an unrelated update extracted for its shaders. An explicit name, the Edition title and the packed title still take precedence. The default Mac app filename follows the chosen title. The bundle ID stays the same.
+- **Found on:** the synthetic NUP in `test_nsp_nup.Main.test_app_version_from_a_nup_when_only_the_update_is_extracted`, which uses the registered [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) build IDs. Two of its six builds had the title `Test Game` only in the base package.
+
 ### An app packed without control data says version 1.0
 
 - **Symptom:** Finder shows `Version 1.0` for a Mac app whose game is at another version.

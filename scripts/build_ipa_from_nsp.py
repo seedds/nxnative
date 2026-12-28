@@ -4649,10 +4649,16 @@ def mac_app_name(name):   # the app's file name: the game name with the characte
     return re.sub(r'\s*[:/]\s*', ' - ', name).strip(' .-') or 'nxnative'
 
 
-def extracted_app_name(requested, configured, game, base, profile_name='', edition=None):
+def extracted_app_name(requested, configured, game, base, profile_name='', edition=None, *, nup_base=None):
     """The display name, with a profile fallback for inputs whose extraction has no control metadata. edition: edition_control's folder, whose name comes before the packed program's"""
-    return (requested or configured or (nacp.name(edition / 'control.nacp') if edition else '') or nacp.name(game / 'control.nacp') or nacp.name(base / 'control.nacp')
-            or profile_name)
+    name = requested or configured or (nacp.name(edition / 'control.nacp') if edition else '') or nacp.name(game / 'control.nacp')
+    if name: return name
+    # A NUP build can extract just the updates. Its first folder need not be the base game.
+    if nup_base is not None:
+        name = nacp.name_data(nup_base.meta().get(pack_nup.T_NACP, b''))
+    elif base is not None and base != game:
+        name = nacp.name(base / 'control.nacp')
+    return name or profile_name
 
 
 def edition_control(work, app, fam, dump_dir=None, g=None):
@@ -5349,7 +5355,8 @@ def _main(args, cleanup):
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
     # the app name comes from the packed version's control data, else the base's, and the bundle ID from the title ID; a setting / the command line overrides them
     edition = edition_control(work, app, fam, nsp_dir if dump == 'folder' else None, g=g) if getattr(args, 'in_programs', None) is None else None
-    app_name = extracted_app_name(args.app_name, APP_NAME, game, base, g.get('name') if (dump or existing) else '', edition)   # a dump, NUP or existing build may have no NACP
+    app_name = extracted_app_name(args.app_name, APP_NAME, game, None if nup else base, g.get('name') if (dump or existing) else '', edition,
+                                  nup_base=picks[pkg_ver][0] if nup and picks[pkg_ver][1] is not None else None)
     if not app_name and not (mac and not mac_pack):
         if existing: raise BuildError(f'no game name in {base / "control.nacp"} or the game profile: give --app-name')
         raise BuildError(f'no game name in the base extraction ({base / "control.nacp"}; an older extraction did not save it: delete extract/ and run again, or give --app-name)')

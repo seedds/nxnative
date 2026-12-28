@@ -20288,7 +20288,11 @@ static void arch_flush(void) { arch_flush_from(nil); }
 // in the graceful exit): ending, waiting up to wait_ms for the compiles under way in the period and the writes (a file of 900 bases took 1.8-4 s on Macs, so a full period some
 // 4-9 s). A write the exit then cuts short is not a compaction that crashed Metal: its marker goes, and none is written from here on (arch_mark). A wait (wait_ms > 0) first lets the
 // harvest queue capture what it holds (arch_harvest_wait), within the same time. Every end the host controls stops the prewarm first (mtl_warm_stop) and waits MTL_QUIT_ARCH_MS
+static void mesh_priority_save(NSString *path);
 void mtl_arch_save(int wait_ms, int ending) {
+    if (ending && !g_pre_tool && getenv("DM_PSO_USER")) {
+        @autoreleasepool { mesh_priority_save(pso_user_path()); }
+    }
     arch_compat_save();
     if (!g_arch_cap) return;
     uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
@@ -22569,6 +22573,64 @@ static int warm_user_render_one(WarmTask *t) {
     return 1;
 }
 
+// Keep slow archive hits separate from the contribution manifest, which
+// deliberately suppresses bundled rows. Collect exact keys in memory only.
+// Work stays inside the existing startup limits, with no compiler at draw
+// prediction time. A stale or unsupported row still needs an exact index hit.
+enum { MESH_PRIORITY_MAX = 16 };
+static os_unfair_lock g_mesh_priority_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableOrderedSet<NSString *> *g_mesh_priority;
+static int mesh_priority_on(void) {
+    const char *e = getenv("DM_PSO_MESH_PRIORITY");
+    return e && !strcmp(e, "1");
+}
+static NSString *mesh_priority_path(NSString *path) {
+    return [path stringByAppendingString:@".slow-mesh-" DMSH_CHAIN];
+}
+static void mesh_priority_note(int archived, uint64_t ns, const char *task, const char *hex) {
+    if (!archived || ns < 33333334ull || !mesh_priority_on()) return;
+    NSString *row = [NSString stringWithFormat:@"M\t%s\t%s", task, hex];
+    os_unfair_lock_lock(&g_mesh_priority_lock);
+    if (!g_mesh_priority) g_mesh_priority = [NSMutableOrderedSet orderedSet];
+    [g_mesh_priority removeObject:row];
+    [g_mesh_priority insertObject:row atIndex:0];
+    if (g_mesh_priority.count > MESH_PRIORITY_MAX) [g_mesh_priority removeObjectAtIndex:MESH_PRIORITY_MAX];
+    os_unfair_lock_unlock(&g_mesh_priority_lock);
+}
+static NSArray<NSString *> *mesh_priority_read(NSString *path) {
+    if (!path.length || !mesh_priority_on()) return @[];
+    NSString *file = mesh_priority_path(path);
+    NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:file error:nil];
+    if (![attr.fileType isEqualToString:NSFileTypeRegular] ||
+        attr.fileSize > MESH_PRIORITY_MAX * (sizeof(pso_skey) * 2 + 128)) return @[];
+    NSString *text = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil];
+    NSMutableOrderedSet<NSString *> *rows = [NSMutableOrderedSet orderedSet];
+    for (NSString *row in [text componentsSeparatedByString:@"\n"]) {
+        if (rows.count == MESH_PRIORITY_MAX) break;
+        if (![row hasPrefix:@"M\t"] || row.length > sizeof(pso_skey) * 2 + 126) continue;
+        NSArray<NSString *> *cols = [row componentsSeparatedByString:@"\t"];
+        pso_skey sk;
+        if (cols.count == 3 && cols[1].length && cols[1].length <= 64 &&
+            cols[2].length == sizeof(sk)*2 && !pso_mesh_skey_parse(cols[2].UTF8String, &sk)) [rows addObject:row];
+    }
+    return rows.array;
+}
+static void mesh_priority_save(NSString *path) {
+    if (!path.length || !mesh_priority_on()) return;
+    os_unfair_lock_lock(&g_mesh_priority_lock);
+    NSMutableOrderedSet<NSString *> *pending = [g_mesh_priority mutableCopy];
+    g_mesh_priority = nil;
+    os_unfair_lock_unlock(&g_mesh_priority_lock);
+    if (!pending.count) return;
+    for (NSString *row in mesh_priority_read(path)) {
+        if (pending.count == MESH_PRIORITY_MAX) break;
+        [pending addObject:row];
+    }
+    NSString *text = [[pending.array componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+    if (![text writeToFile:mesh_priority_path(path) atomically:YES encoding:NSUTF8StringEncoding error:nil])
+        MLOG("mesh priority: could not save optional local hints");
+}
+
 // Bounded startup preparation for repeated first-use stalls on indexed
 // pipelines. Only a player's own rows qualify. Run serially after prepare joins
 // and before warm_finish drops the shader dictionary, including on cached runs.
@@ -22582,9 +22644,16 @@ static unsigned warm_user_preload(NSString *path, unsigned limit, int (*sample)(
         return 0;
     }
     NSData *raw = pso_manifest_read_data(path);
-    if (!raw.length) return 0;
+    NSArray<NSString *> *priority = render ? nil : mesh_priority_read(path);
+    if (!raw.length && !priority.count) return 0;
+    if (!raw.length) raw = [NSData dataWithBytes:"" length:1];
     // Bound the temporary list even if the player has a very long history.
     NSMutableData *selected = [NSMutableData data];
+    for (NSString *row in priority) {
+        [selected appendData:[row dataUsingEncoding:NSUTF8StringEncoding]];
+        [selected appendBytes:"\n" length:1];
+    }
+    if (priority.count) MLOG("pipeline prepare: prioritizing %lu slow mesh archive rows", (unsigned long)priority.count);
     const char *p = raw.bytes, *end = p + raw.length;
     unsigned rows = 0;
     while (p < end && rows < 4 * limit) {
@@ -22596,7 +22665,7 @@ static unsigned warm_user_preload(NSString *path, unsigned limit, int (*sample)(
         if (!e) break;
         p = e + 1;
     }
-    if (!rows) return 0;
+    if (!selected.length) return 0;
     int capped = atomic_load(&g_warm_capped);
     NSArray<WarmTask *> *tasks = warm_parse_datas(@[selected], nil, 0, NULL, NULL);
     atomic_store(&g_warm_capped, capped);

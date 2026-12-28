@@ -174,7 +174,29 @@ static int open_mesh_run(NSString *list) {
     put(missing, [NSString stringWithFormat:@"M\twarm-ts\t%s\n", hex]);
     EXPECT("different pixel format stays cold", 0, warm_user_mesh(missing, 1, mesh_normal));
     EXPECT("unindexed variant publishes no pipeline", 0, g_warm_items.count);
-    EXPECT("one exact archive hit is retained", 1, warm_user_mesh(list, 1, mesh_normal));
+    setenv("DM_PSO_MESH_PRIORITY", "1", 1);
+    pso_skey exact; pso_skey_from(&mk, ms, fs, 0, NULL, &exact); pso_skey_hex(&exact, hex);
+    mesh_priority_note(0, 80000000, "warm-ts", hex);
+    mesh_priority_note(1, 33333333, "warm-ts", hex);
+    EXPECT("cold compile and fast hit ignored", 0, g_mesh_priority.count);
+    for (int i=0; i<20; ++i) {
+        char task[24]; snprintf(task, sizeof task, "unused-%d", i);
+        mesh_priority_note(1, 40000000, task, hex);
+    }
+    mesh_priority_note(1, 40000000, "warm-ts", hex);
+    mesh_priority_note(1, 40000000, "warm-ts", hex);
+    EXPECT("local history bounded", MESH_PRIORITY_MAX, g_mesh_priority.count);
+    put(mesh_priority_path(missing), @"M\tinvalid\tdeadbeef\nR\tbad\n");
+    EXPECT("reject malformed or non-mesh records", 0, mesh_priority_read(missing).count);
+    mesh_priority_save(missing);
+    EXPECT("save retains exact recent rows", MESH_PRIORITY_MAX, mesh_priority_read(missing).count);
+    EXPECT("newest row wins", 1, [mesh_priority_read(missing).firstObject hasPrefix:@"M\twarm-ts\t"]);
+    EXPECT("original file untouched", 1, [[NSString stringWithContentsOfFile:missing encoding:NSUTF8StringEncoding error:nil] hasPrefix:@"M\twarm-ts\t"]);
+    EXPECT("pressure wins over slow rows", 0, warm_user_mesh(missing, 1, mesh_warning));
+    setenv("DM_PSO_MESH_PRIORITY","0",1);
+    EXPECT("switch restores original order", 0, warm_user_mesh(missing, 1, mesh_normal));
+    setenv("DM_PSO_MESH_PRIORITY","1",1);
+    EXPECT("one exact archive hit precedes missing ordinary row", 1, warm_user_mesh(missing, 1, mesh_normal));
     g_warm_avail_fn = NULL;
     EXPECT("preload keeps existing cap", 1, atomic_load(&g_warm_capped));
     EXPECT("no live compilation", prior, g_mtk_built);

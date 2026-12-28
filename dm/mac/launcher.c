@@ -269,6 +269,7 @@ int main(int argc, char **argv) {
     // Prepare a bounded set of previously used pipelines. An explicit zero disables this.
     if (ascension_latest_20261115) {
         setenv("DM_PSO_USER_MESH", "64", 0);
+        setenv("DM_PSO_MESH_PRIORITY", "1", 0);
         setenv("DM_PSO_USER_RENDER", "64", 0);
         setenv("DM_NVN_UPLOAD_COMBINED", "1", 0);
     }

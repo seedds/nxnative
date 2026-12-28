@@ -97,7 +97,7 @@ typedef struct {
     movie_vt_control vt;
     int avc_due;                                 // H.264: a picture that is next in presentation order waits for a free slot (md_pump); a released slot pumps again
     vpx_codec_ctx_t vpx; int vpx_on, red_dec, red_img;
-    int vpx_cs, vpx_full;   // the colour matrix (vpx_color_space_t) and range of the last VP8 / VP9 picture, for md_format
+    _Atomic int vpx_cs, vpx_full;                // the stream's colour matrix (vpx_color_space_t) and range as last decoded, for md_format: set on the decoder's thread, read on the client's
     uint8_t *bgra; size_t bgra_cap;              // native-texture mode: the picture with red and blue swapped, for a BGRA8 / BGRX8 client texture (md_out_tex)
     // Vorbis: the identification and setup headers from Configure's MediaData ("csd-0", "csd-1", as with Android's MediaCodec), the decoder (opened at the first packet), channels / rate, Ogg page sequence
     uint8_t *vhdr[2]; int vhdr_n[2]; stb_vorbis *vb; int ch, rate; uint32_t ogg_seq; int64_t ogg_gran; int red_vb;
@@ -789,13 +789,16 @@ static void md_avc_open(mdec_t *d) { if (!d->avc) { d->avc = mavc_new(&d->vt); i
 // H.264: decode the packet (if any) and hand out the next picture in presentation order (with jflush every queued one in turn); 1 = a picture is in the slot, its time in jpts_out
 static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
     md_avc_open(d);
-    if (!take_only && n > 0) mavc_decode(d->avc, p, n, d->jpts);
+    if (!take_only && n > 0) {
+        mavc_decode(d->avc, p, n, d->jpts);
+        d->vpx_cs = mavc_bt709(d->avc, d->h) ? VPX_CS_BT_709 : VPX_CS_BT_601;   // here, not in md_format: Stop, Reset or the next packet can free what it reads
+    }
     if (d->w <= 0 || d->h <= 0) return 0;
     size_t need = (size_t)d->w * d->h * (d->fmt == MD_FMT_ABGR ? 4 : 3) / (d->fmt == MD_FMT_ABGR ? 1 : 2);
     if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
     return mavc_take(d->avc, d->jflush, d->out[slot].frm, d->w, d->h, &d->jpts_out);
 }
-static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = d->vpx_cs = d->vpx_full = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } d->aac_out_rate = 0; if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
+static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } d->vpx_cs = d->vpx_full = 0; if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } d->aac_out_rate = 0; if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
 static void *md_worker(void *arg) {
     mdec_t *d = arg;
@@ -1119,17 +1122,21 @@ static void md_reset(mdec_t *d, int close) {
     movie_vt_continue(&d->vt);
     pthread_mutex_unlock(&d->dmu);
 }
-HLE_FORCE("_ZN5movie7Decoder4StopEv", "movie decoder stop", int, h_movie_Stop, void *self) {
-    mdec_t *d = md_of(self); if (!d) return 0x2003;
-    MD_TRACE(d, 3, "Stop");
+// Stop and Reset both end the movie, and the decoder runs again only after the next Start (MediaCodec leaves its executing state in both). Reset used to leave started set: an input the client sent
+// after it was decoded, and the next movie kept this one's size
+static void md_stop(mdec_t *d) {
     dm_host_lock(&g_dfmu); pthread_mutex_lock(&d->mu); d->started = 0; pthread_mutex_unlock(&d->mu); pthread_mutex_unlock(&g_dfmu);   // the deferred thread signals holding g_dfmu: taking it guarantees no signal afterwards
     md_defer_drop(d);
     if (!MD_AUDIO(d)) dm_movie_stopped(d);   // the movie ended: the frame step's cap need not wait out MD_PLAYING_NS
-    md_reset(d, 1); return 0;
+    md_reset(d, 1);
+}
+HLE_FORCE("_ZN5movie7Decoder4StopEv", "movie decoder stop", int, h_movie_Stop, void *self) {
+    mdec_t *d = md_of(self); if (!d) return 0x2003;
+    MD_TRACE(d, 3, "Stop"); md_stop(d); return 0;
 }
 HLE_FORCE("_ZN5movie7Decoder5ResetEv", "movie decoder reset", int, h_movie_Reset, void *self) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
-    MD_TRACE(d, 4, "Reset"); md_reset(d, 1); return 0;
+    MD_TRACE(d, 4, "Reset"); md_stop(d); return 0;
 }
 // flush: inputs and outputs all go back; libvpx is kept (the next packet after a seek is a key frame). No "input available": as with MediaCodec, nothing is announced after a flush until the next Start.
 // Metroid Dread ends a movie with Flush, Flush, Stop, destroy; a signal raised at the flush let its "input available" handler post the wrapper object to the message queue, the object was destroyed right after, and the worker thread read the freed object; when looping it calls Start after the Flush
@@ -1147,7 +1154,7 @@ HLE_FORCE("_ZN5movie7Decoder5FlushEv", "movie decoder flush: all inputs and outp
 HLE_FORCE("_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_", "movie decoder: acquire a free input index", int, h_movie_AcqIn, void *self, int *idx, int *left) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (!idx || !left) return 0x100b;
-    // No input indices after Stop (as with MediaCodec): Metroid Dread's "input available" handler (main+0x222f14) posts the decoder wrapper object to the player manager's message queue once it gets an index;
+    // No input indices after Stop or Reset (as with MediaCodec): Metroid Dread's "input available" handler (main+0x222f14) posts the decoder wrapper object to the player manager's message queue once it gets an index;
     // after Stop returned every input index, a late input event could still get one, the wrapper was destroyed afterwards, and the worker thread (main+0x223bd4) read the freed object and crashed
     dm_host_mutex_lock(&d->mu);
     int r = MD_NO_INPUT; *idx = -1; *left = 0;
@@ -1186,14 +1193,14 @@ HLE_FORCE("_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj", "movie decoder: s
     // ACodec::BaseState::onInputBufferFilled takes ownership of a client buffer but keeps it once mPortEOS[input] is set; MediaCodec's queueInputBuffer still succeeds.
     // Inputs already acquired before EOS can arrive afterwards, with or without the flag. Tied Together's Unity player submits all four held indices as EOS: decoding
     // each one produced four completion callbacks, and the first freed the event list still being traversed. Return only a client's buffer, once, without another decode or signal.
-    // The same for an input a player's worker sends after another thread's Stop (MediaCodec takes packets only while it runs): decoded, its picture was the next movie's first, and an audio
+    // The same for an input a player's worker sends after another thread's Stop or Reset (MediaCodec takes packets only while it runs): decoded, its picture was the next movie's first, and an audio
     // decoder signalled its events after the Stop
     if (d->in_eos || !d->started) {
         if (!d->inown[i] && !d->instale[i]) { pthread_mutex_unlock(&d->mu); return 0x100b; }
         if (d->inown[i]) d->infree[d->ninfree++] = i;   // a stale buffer was already returned by Flush / Stop
         d->inown[i] = d->instale[i] = 0;
         pthread_mutex_unlock(&d->mu);
-        MD_TRACE(d, 7, "SendInputBufferForDecode index %d after end of stream or Stop: returned without decoding", i);
+        MD_TRACE(d, 7, "SendInputBufferForDecode index %d after end of stream, Stop or Reset: returned without decoding", i);
         return 0;
     }
     if (d->npend == nin) { pthread_mutex_unlock(&d->mu); if (!d->red_dec++) LOG("[RED] movie: more packets pending than input buffers, one dropped (first case)"); return 0x100b; }
@@ -1279,9 +1286,7 @@ static void md_format(mdec_t *d, void *md) {
     md_g_set_i32(md, "nv12-uv-stride", stride); md_g_set_i32(md, "nv12-width", w); md_g_set_i32(md, "nv12-height", h);
     // SDK 7.3.2 uses the hardware colour indices directly. SDK 4.4.1 adds one and also uses 1 for limited BT.601.
     // Keep the established mapping for unrecognized implementations and old rewrite outputs. H.264 planes from VideoToolbox are video range.
-    int b709, full = 0;
-    if (d->avc) b709 = mavc_bt709(d->avc, h);
-    else { b709 = d->vpx_cs == VPX_CS_BT_709 || (d->vpx_cs == VPX_CS_UNKNOWN && h >= 720); full = d->vpx_full; }
+    int cs = d->vpx_cs, full = d->vpx_full, b709 = cs == VPX_CS_BT_709 || (cs == VPX_CS_UNKNOWN && h >= 720);
     int key = (b709 ? 3 : 1) + full;
     if (G.native_color_keys) key = b709 ? 2 + full : full ? 1 : 4;
     md_g_set_i32(md, "nv12-colorspace", key);

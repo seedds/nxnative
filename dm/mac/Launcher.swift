@@ -752,7 +752,7 @@ struct LauncherView: View {
             }
             Section("Frame pacing") {
                 let match = ["DM_FULLSCREEN":"1", "DM_FPS_TARGET":"30", "DM_FRAMEGEN":"1",
-                             "DM_UPSCALER":"metalfx", "DM_SCREEN_ASPECT":"auto",
+                             "DM_UPSCALER":"metalfx", "DM_PRESENT_UPSCALE":"off", "DM_SCREEN_ASPECT":"auto",
                              "DM_UPSCALER_SHARPNESS":"0.80"].merging(TVProfile.fullScene) { _, pinned in pinned }
                 if match.allSatisfy({ key, value in
                     !m.fixed.contains(key) && m.settings.contains { $0.env == key && $0.accepts(value) }

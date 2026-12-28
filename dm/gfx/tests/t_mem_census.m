@@ -71,13 +71,13 @@ int main(void) { @autoreleasepool {
     na_fill.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1};
     nvn_tex_layout(&na_fill.d, &na_fill.L); mtl_tex_init(&na_fill);
 
-    // 2. CPU-visible packaged: two distinct textures over the same 1 MB guest range (guest storage must deduplicate to 1.0 MB)
+    // 2. CPU-visible packaged: two distinct textures over the same 1 MB guest range (non-sRGB-twin formats so g_pkg_share keeps two Metal copies while guest storage deduplicates to 1.0 MB)
     tex_t cv_pkg1 = {.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = 96003, .pool = &cv_pool, .mem = (uint8_t *)cv_mem, .off = 0};
     cv_pkg1.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1};
     nvn_tex_layout(&cv_pkg1.d, &cv_pkg1.L); mtl_tex_init(&cv_pkg1);
 
     tex_t cv_pkg2 = {.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = 96004, .pool = &cv_pool, .mem = (uint8_t *)cv_mem, .off = 0};
-    cv_pkg2.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8_SRGB, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1};
+    cv_pkg2.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8UI, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1};
     nvn_tex_layout(&cv_pkg2.d, &cv_pkg2.L); mtl_tex_init(&cv_pkg2);
 
     // 3. Single-stored GPU-only D24S8 depth-stencil target in CPU_NO_ACCESS (1024x1024 -> 4 MB guest, >4 MB Metal D32F_S8 in a recycled heap)

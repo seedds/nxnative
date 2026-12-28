@@ -4948,10 +4948,10 @@ def report_fix_coverage(patched, mods, reg):
         if len(missing) < len(tried): say(f'{m}: function patches applied: ' + ', '.join(repr(name) for name, offs, _ in tried if offs != '-'))
 
 
-def build_modules_match(got, want):
-    """Whether a derived build row's module build IDs match the registered row, ignoring the display string (which control.nacp may spell differently)."""
-    return (want is not None
-            and {m: b for m, b in got.items() if m != 'display'} == {m: b for m, b in want.items() if m != 'display'})
+def build_modules_match(got, want, modules):
+    """Match the modules the profile loads and any extra ones the packed main imports. A registered row can also name unloaded modules (Hades)."""
+    packed = {m: b for m, b in got.items() if m != 'display'}
+    return bool(packed) and packed == {m: b for m, b in want.items() if m in modules or m in packed}
 
 
 def profile_derivation_reason(g, pkg_ver, have, alias=None, app=None):
@@ -4978,19 +4978,25 @@ def profile_derivation_reason(g, pkg_ver, have, alias=None, app=None):
 
 def report_profile_status(g, reg, pkg_ver, derived, provisional, artifact='IPA', patched=None):
     """Keep build-specific warnings visible for the IPA, the Xcode project and a Mac-only build"""
-    disp = g.builds()[pkg_ver]['display'] if derived else ''
     if derived:   # unknown builds do not inherit fixed addresses; opt-in function matches are reported by the rewriter
-        known = {(m, b) for row in reg.builds().values() for m, b in row.items() if m != 'display'}
-        other = [m for m, b in g.builds()[pkg_ver].items() if m != 'display' and (m, b) not in known]
-        registered_builds = ", ".join(f'{v} {b["display"]}' for v, b in reg.builds().items())
-        # Compare the packed version's module build IDs, not the whole build table: a derived profile keeps only pkg_ver's row, so multi-build profiles never matched reg.builds()
-        if g.title_id == reg.title_id and build_modules_match(g.builds()[pkg_ver], reg.builds().get(pkg_ver)):
+        packed, builds, modules = g.builds()[pkg_ver], reg.builds(), reg.words('modules')
+        disp = packed['display']
+        known = {(m, b) for row in builds.values() for m, b in row.items() if m != 'display'}
+        other = [m for m, b in packed.items() if m != 'display' and (m, b) not in known]
+        registered_builds = ", ".join(f'{v} {b["display"]}' for v, b in builds.items())
+        # A merged dump may label an update v0. Several versions can also share the same code and differ only in RomFS.
+        matches = [v for v, row in builds.items() if build_modules_match(packed, row, modules)]
+        if pkg_ver in matches and g.title_id == reg.title_id:
             say(f'this {artifact} uses the registered {pkg_ver} ({disp}) builds and every fix for them, with derived shader tables ({derived})')
-        elif g.title_id != reg.title_id and not other and pkg_ver in reg.builds():   # a registered build under another title ID (same_build): every fix applies
+        elif pkg_ver in matches:
             say(f'this {artifact} is game profile {reg.id}\'s {pkg_ver} ({disp}) under title ID {g.title_id:016X}: its settings and every fix for its builds, with shaders split from this title\'s own files')
+        elif matches:
+            title = f' under title ID {g.title_id:016X}' if g.title_id != reg.title_id else ''
+            say(f'this {artifact} is tagged {pkg_ver} ({disp}){title}. Its module build IDs match {", ".join(matches)} in game profile {reg.id}. '
+                'The shaders come from this package\'s own files.')
         else: say(f'[RED] this {artifact} uses {pkg_ver} ({disp}), which game profile {reg.id} was not brought up on ({registered_builds}): '
             'its settings, with this version\'s own shaders' + (f'; {", ".join(other)} {"is a build" if len(other) == 1 else "are builds"} the profile does not register, so the fixes made for '
-            'the registered builds\' fixed addresses do not apply there; opt-in function patches apply only on a verified code match (see rewrite logs), and the game may not run as well' if other else '; every module is a registered build'))
+            'the registered builds\' fixed addresses do not apply there; opt-in function patches apply only on a verified code match (see rewrite logs), and the game may not run as well' if other else '; every module is a registered build, but the set does not match any one version'))
         if other and patched: report_fix_coverage(patched, other, reg)
     if provisional:
         say(f'[RED] this {artifact} was built from a provisional game profile and the game may not boot: {g.dir}')
@@ -5303,7 +5309,7 @@ def _main(args, cleanup):
     bad = [] if derived else [f'{v}: {x}' for v in versions for x in build_mismatch(dirs[v], v, g)]   # every module's build ID must be the one the profile registers for its version
     if bad and provisional: raise BuildError(f'not the builds provisional game profile {g.id} registers: {"; ".join(bad)}')
     if bad:   # files of other builds under a registered version's tag: packed like any other version
-        derived = f'not the builds game profile {g.id} registers: {"; ".join(bad)}'
+        derived = f'module build IDs differ from the versions tagged in game profile {g.id}: {"; ".join(bad)}'
         say(f'{derived}: packing {pkg_ver} from a profile derived from it')
         versions, dirs = [pkg_ver], {pkg_ver: dirs[pkg_ver]}
     reg = g   # the profile as registered (a derived build reports what it lacks against it)

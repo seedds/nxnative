@@ -3080,6 +3080,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Fix:** the query running gets a slot of the submit's visibility buffer in every render encoder started while it runs (`occ_start` in `hle_vk.m`), and its result is their sum.
 - **Found on:** [Super Mario Sunshine (Super Mario 3D All-Stars)](../../dm/games/010049900F546002/README.md): Hagi's GX queries at Delfino Airstrip.
 
+### Occlusion queries over draws that split the encoder
+
+- **Symptom:** `[RED] occlusion query: more encoders than the visibility buffer has slots`, and a query's result is too low, down to 0: what the game tests for visibility disappears although it is in view.
+- **Cause:** each render encoder a query spans needs a place in the submit's visibility buffer, which `count_ops` sizes before the replay from the passes and the commands that split them. It did not count draws. A geometry-shader or tessellated draw ends the encoder for its compute step and resumes the pass in a new one, and so does the first indexed triangle fan of a secondary command buffer, which the conversion ahead of the pass (`fan_prepare`) does not see. Once the places were used up, the samples of further encoders were lost.
+- **Fix:** every draw counts as a possible split, whatever its pipeline. A place that stays free costs 8 bytes, and only a submit with an occlusion query has the buffer.
+- **Check:** `check_t_vk_geom` (queries over geometry-shader and tessellated draws: 1 to 64 in one pass, indexed, in two passes, in a secondary command buffer) and `check_t_vk_fan` (a fan in each of eight secondary command buffers).
+- **Found on:** reading the code; no game is known to show it. [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](../../dm/games/0400FD8022DAA000/README.md) draws with geometry shaders and [Trails from Zero](../../dm/games/01001920156C2000/README.md) with tessellation; whether either does so inside an occlusion query was not checked.
+
 ### `VK_EXT_debug_report`
 
 - **Symptom:** a call to address 0 at boot.

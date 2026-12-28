@@ -178,6 +178,45 @@ int main(void) { @autoreleasepool {
         for (uint64_t i = 0; i < slo; i += 64) if (m0[i] != 0) { leaked++; break; }
         CHECK("sub-region swz wrote exact pixels at non-zero dst_off", bad == 0);
         CHECK("bytes before written span stayed zero", leaked == 0);
+        // Sub-region crossing a GOB block-row boundary in a wide (2048x1024 RGBA8 = 8 MB) non-resident texture:
+        // gsb_swz_one splits into 2 tight per-block-row bands in g_tmp_res instead of wiring the ~1 MB gap across the whole row width.
+        const size_t wsz = 8u << 20;
+        uint8_t *wm = pages(wsz); pool_t wp; pool_init_sz(&wp, wm, wsz, CPU_POOL);
+        tex_t wtex; memset(&wtex, 0, sizeof wtex);
+        wtex.magic = MAGIC('T', 'E', 'X', 0); wtex.serial = 99002; wtex.pool = &wp; wtex.mem = wm;
+        wtex.d.target = NVN_TEXTURE_TARGET_2D; wtex.d.width = 2048; wtex.d.height = 1024; wtex.d.depth = 1;
+        wtex.d.levels = 1; wtex.d.samples = 1; wtex.d.format = NVN_FORMAT_RGBA8;
+        nvn_tex_layout(&wtex.d, &wtex.L);
+        uint32_t bh_px = 128u;   // 8 << th = 128 px per GOB block row for 2048x1024 RGBA8 (th=4)
+        NVNcopyRegion wreg = {.xoffset = 128, .yoffset = bh_px - 16, .zoffset = 0, .width = 64, .height = 32, .depth = 1};
+        gsb_geo wg;
+        CHECK("gsb_geom succeeds for block-row-crossing sub-region", gsb_geom(&wtex, 0, 0, 1, &wreg, &wg) == 0);
+        uint64_t wlo = 0, whi = 0;
+        gsb_written_span(&wtex, &wg, 1, &wlo, &whi);
+        CHECK("unsplit span across block-row boundary exceeds 1 MB", (whi - wlo) > (1u << 20));
+        mtl_sub_begin();
+        gsb_store_buf(&wtex, 0, 0, 1, &wreg, src_gpu, row_bytes, row_bytes * 32);
+        uint64_t total_tmp = 0;
+        int all_in_tmp = (g_gsb_tmp_n == 2);
+        res_commit();
+        for (int i = 0; i < g_gsb_tmp_n; i++) {
+            total_tmp += g_gsb_tmp[i].b - g_gsb_tmp[i].a;
+            id<MTLAllocation> tb = (__bridge id<MTLAllocation>)g_gsb_tmp[i].buf;
+            if ([g_res containsAllocation:tb] || ![g_tmp_res containsAllocation:tb]) all_in_tmp = 0;
+        }
+        CHECK("block-row-crossing swz splits into 2 tight bands (< 256 KB total) in g_tmp_res only", g_gsb_tmp_n == 2 && total_tmp < (256u << 10) && all_in_tmp);
+        uint64_t wfence = mtl_sub_commit();
+        CHECK("block-row-crossing GPU submission finished cleanly", mtl_wait(wfence, 5000000000ull));
+        defer_drain_wait();
+        CHECK("split temp buffers retired after completion", g_gsb_tmp_n == 0);
+        uint8_t wout[64 * 32 * 4]; memset(wout, 0, sizeof wout);
+        read_texels_storage(&wtex, 0, 0, &wreg, wout, row_bytes, row_bytes * 32);
+        int wbad = 0, wgap = 0;
+        for (size_t i = 0; i < sizeof wout; i++) if (wout[i] != srcm[i]) wbad++;
+        for (uint64_t i = wlo + (128u << 10); i + (128u << 10) < whi; i += 4096) if (wm[i] != 0) { wgap++; break; }
+        CHECK("block-row-crossing swz wrote exact pixels across both bands", wbad == 0);
+        CHECK("gap pages between bands stayed untouched", wgap == 0);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&wp); munmap(wm, wsz);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&srcp);
         munmap(m0, sz); munmap(m1, sz); munmap(m2, sz); munmap(srcm, LEN);
     }

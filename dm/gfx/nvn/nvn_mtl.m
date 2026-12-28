@@ -243,20 +243,24 @@ static _Atomic int g_present_link_env;   // Whether DM_PRESENT_LINK was set at s
 // committed before the display-link callback or the present's feedback moves this past it; the present on g_pq4 reads only the snapshot or copy
 static uint64_t g_pq_done;
 static uint64_t g_pq_read;
-static id<MTLResidencySet> g_res, g_snap_res;   // g_snap_res: the present snapshots' textures (snap_take)
-// Residency changes wait in g_res_q (under g_res_mu, each holding its allocation) until a commit applies them to g_res and commits it, under g_res_commit_mu alone. A commit
+static id<MTLResidencySet> g_res, g_tmp_res, g_snap_res;   // g_tmp_res: short-lived zero-copy upload/writeback buffers (up_big_src, gsb_temp_dst); g_snap_res: the present snapshots' textures (snap_take)
+// Residency changes wait in g_res_q / g_tmp_res_q (under g_res_mu, each holding its allocation) until a commit applies them to g_res / g_tmp_res and commits each changed set under g_res_commit_mu alone. A commit
 // takes 10-25 ms when it adds hundreds of MB; while it held g_res_mu, as it did, every res_add and res_remove on any thread waited for it: the upload batches' completion
 // handlers commit their staging's removal, and the submit thread's res_add calls of Switch Sports Resort's court load took 42-56 ms of that frame (1.5-1.7 ms queued).
 // The commits of main command buffers, upload batches (nvn_rec.h), present snapshots, present copies, display presents (present_now) and g_snap_res updates hold g_res_commit_mu too:
-// apart from g_res / g_snap_res commits (Metal 4 commit / MTL4GPUDebugCommandBuffer applyResidencySets: reads the named sets), and none between the present's copy and its signal (present_copy)
+// apart from g_res / g_tmp_res / g_snap_res commits (Metal 4 commit / MTL4GPUDebugCommandBuffer applyResidencySets: reads the named sets), and none between the present's copy and its signal (present_copy)
 typedef struct { CFTypeRef o; int add; } res_op;
 static res_op *g_res_q; static size_t g_res_qn, g_res_qcap;   // under g_res_mu
+static res_op *g_tmp_res_q; static size_t g_tmp_res_qn, g_tmp_res_qcap;   // under g_res_mu (short-lived transient buffers committed without rebuilding g_res)
 static _Atomic uint64_t g_res_want, g_res_done;   // monotonic counts of queued / committed+released residency ops (fast lock-free skip when equal)
 static os_unfair_lock g_res_commit_mu = OS_UNFAIR_LOCK_INIT;   // taken before g_res_mu, never inside it
 static _Atomic uint64_t g_res_alloc_bytes;       // last committed g_res.allocatedSize (safe to read outside g_res_commit_mu)
+static _Atomic uint64_t g_tmp_res_alloc_bytes;   // last committed g_tmp_res.allocatedSize (safe to read outside g_res_commit_mu)
 static _Atomic uint64_t g_snap_res_alloc_bytes;  // last committed g_snap_res.allocatedSize (safe to read outside g_res_commit_mu)
 static inline uint64_t res_alloc_bytes_total(void) {
-    return atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) + atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
+    return atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed)
+         + atomic_load_explicit(&g_tmp_res_alloc_bytes, memory_order_relaxed)
+         + atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
 }
 static void snap_res_note(char *buf, size_t n) {
     uint64_t sb = atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
@@ -275,6 +279,7 @@ static void res_name(id cb, id<MTLResidencySet> also) {   // cb: a Metal 4 or cl
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&g_res_commit_mu);
     if (g_res) [cb useResidencySet:g_res];
+    if (g_tmp_res) [cb useResidencySet:g_tmp_res];
     if (g_snap_res) [cb useResidencySet:g_snap_res];
     if (also) [cb useResidencySet:also];
     os_unfair_lock_unlock(&g_res_commit_mu);
@@ -513,7 +518,7 @@ static void cb_end(id cb, id<MTLResidencySet> also) {
 }
 // A classic command buffer on g_q, the sets named (nothing else calls commandBuffer on g_q: the same test)
 static id<MTLCommandBuffer> cl_cb(void) { id<MTLCommandBuffer> cb = [g_q commandBuffer]; res_name(cb, nil); return cb; }
-static NSHashTable *g_res_objects;
+static NSHashTable *g_res_objects, *g_tmp_res_objects;
 static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n, g_pair_n, g_sparse_n, g_rows_alias_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN); g_pair_n: storage pairs (pair_texture); g_sparse_n: sparse virtual pools whose runs alias physical pools and replaced run buffers; g_rows_alias_n: second mappings of buffer-texture rows (nvn_rows_alias)
 static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n || g_pair_n || g_sparse_n || g_rows_alias_n ? MTL4VisibilityOptionResourceAlias : 0); }
 void mtl_sparse_alias_delta(int delta) {
@@ -533,6 +538,7 @@ static uint64_t res_bytes(id<MTLAllocation> o) {
     return o.allocatedSize;
 }
 #define res_add(r) res_add_at((r), __LINE__)
+#define tmp_res_add(r) tmp_res_add_at((r), __LINE__)
 // File pages under a shared buffer that joins the set are wired through the CPU's fault path (mlock) before the commit, and given back after it, when the commit holds them for the GPU.
 // The commit wires an added buffer's pages itself, and pages a file in from the GPU driver's wiring path (IOGPUResourceGroupUpdateResources → the VM → APFS pagein). With the guest's
 // memory in files (DM_GUEST_FILE) on the M1 iPad, that page-in waited for good on an APFS lock held for writing by a launchd thread (its background I/O queue), which itself had stopped
@@ -576,20 +582,29 @@ static void file_wire_record(fwire_t fw, uint64_t dt) {   // Caller holds g_res_
 static void file_unwire(fwire_t *fw, size_t n) { for (size_t i = 0; i < n; i++) munlock(fw[i].p, fw[i].n); free(fw); }   // a range the game has mapped anew meanwhile fails, harmlessly
 // Both run on guest threads too (pool_res from mtl_addr, uploads), whose implicit autorelease pools never drain; containsObject: / removeObject: on a weak NSHashTable leave the object
 // autoreleased in the calling thread's pool (measured in a standalone test: the object outlived its last strong reference until the thread ended), so each has a pool of its own
+static inline int res_has_locked(id<MTLAllocation> r) {
+    return [g_res_objects containsObject:r] || [g_tmp_res_objects containsObject:r];
+}
 static void res_q_put(id<MTLAllocation> r, int add) {   // Caller holds g_res_mu
     if (g_res_qn == g_res_qcap) { g_res_qcap = g_res_qcap ? 2 * g_res_qcap : 256; g_res_q = realloc_or_die(g_res_q, g_res_qcap * sizeof *g_res_q, "the residency changes"); }
     g_res_q[g_res_qn++] = (res_op){CFBridgingRetain(r), add};
     atomic_fetch_add_explicit(&g_res_want, 1, memory_order_release);
 }
+static void tmp_res_q_put(id<MTLAllocation> r, int add) {   // Caller holds g_res_mu
+    if (g_tmp_res_qn == g_tmp_res_qcap) { g_tmp_res_qcap = g_tmp_res_qcap ? 2 * g_tmp_res_qcap : 64; g_tmp_res_q = realloc_or_die(g_tmp_res_q, g_tmp_res_qcap * sizeof *g_tmp_res_q, "the transient residency changes"); }
+    g_tmp_res_q[g_tmp_res_qn++] = (res_op){CFBridgingRetain(r), add};
+    atomic_fetch_add_explicit(&g_res_want, 1, memory_order_release);
+}
 int dm_guest_file_active(void);   // 1 when DM_GUEST_FILE is active (hle_svc.c; weak stub in t_host_stubs.c)
-static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepool {
+static void res_add_impl(id<MTLAllocation> allocation, int line, int transient) { @autoreleasepool {
     if (!allocation) return;
     // A placed texture's heap covers storage; fragment sampling through its
     // views also needs the parent texture descriptor. Retire both through the
     // existing ownership and queued-residency paths, not a second heap queue.
     if ([(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap)
-        res_add_at(((id<MTLResource>)allocation).heap, line);
+        res_add_impl(((id<MTLResource>)allocation).heap, line, 0);
     id<MTLAllocation> r = allocation;
+    if (transient && !g_tmp_res) transient = 0;
     int maybe_file = dm_guest_file_active()
                   && [(id)r conformsToProtocol:@protocol(MTLBuffer)]
                   && ((id<MTLBuffer>)r).storageMode == MTLStorageModeShared
@@ -597,12 +612,13 @@ static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepoo
     fwire_t fw = {NULL, 0}; uint64_t fw_ns = 0;
     os_unfair_lock_lock(&g_res_mu);
     if (!g_res_objects) g_res_objects = [NSHashTable weakObjectsHashTable];
-    if ([g_res_objects containsObject:r]) { os_unfair_lock_unlock(&g_res_mu); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
+    if (transient && !g_tmp_res_objects) g_tmp_res_objects = [NSHashTable weakObjectsHashTable];
+    if (res_has_locked(r)) { os_unfair_lock_unlock(&g_res_mu); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
     if (maybe_file) {
         os_unfair_lock_unlock(&g_res_mu);
         fw = file_wire_prep(r, &fw_ns);   // before its change is queued: the commit that applies the change takes this range with it and gives it back after (res_commit_retiring)
         os_unfair_lock_lock(&g_res_mu);
-        if ([g_res_objects containsObject:r]) {
+        if (res_has_locked(r)) {
             os_unfair_lock_unlock(&g_res_mu);
             if (fw.p) munlock(fw.p, fw.n);
             return;
@@ -610,17 +626,24 @@ static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepoo
     }
     { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += res_bytes(r); }
     if (fw.p) file_wire_record(fw, fw_ns);
-    res_q_put(r, 1);
-    [g_res_objects addObject:r];
+    if (transient) { tmp_res_q_put(r, 1); [g_tmp_res_objects addObject:r]; }
+    else { res_q_put(r, 1); [g_res_objects addObject:r]; }
     os_unfair_lock_unlock(&g_res_mu);
 } }
+static void res_add_at(id<MTLAllocation> allocation, int line) { res_add_impl(allocation, line, 0); }
+static void tmp_res_add_at(id<MTLAllocation> allocation, int line) { res_add_impl(allocation, line, 1); }
 static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
     if (!r) return;
     os_unfair_lock_lock(&g_res_mu);
-    if (![g_res_objects containsObject:r]) { os_unfair_lock_unlock(&g_res_mu); return; }
-    res_q_put(r, 0);
-    [g_res_objects removeObject:r];
-    g_rs_rm++;
+    if ([g_res_objects containsObject:r]) {
+        res_q_put(r, 0);
+        [g_res_objects removeObject:r];
+        g_rs_rm++;
+    } else if ([g_tmp_res_objects containsObject:r]) {
+        tmp_res_q_put(r, 0);
+        [g_tmp_res_objects removeObject:r];
+        g_rs_rm++;
+    }
     os_unfair_lock_unlock(&g_res_mu);
 } }
 // Recycled texture memory (GitHub issues #1831, #1823). An engine that keeps its render targets in a GPU-only pool and moves or resizes them with its dynamic resolution names new
@@ -1036,8 +1059,8 @@ static void res_check(id r, const char *what, int reg) {
     if (a != r) { os_unfair_lock_lock(&g_res_mu); res_use_note(a, what); os_unfair_lock_unlock(&g_res_mu); }
     os_unfair_lock_lock(&g_res_mu);
     id<MTLHeap> h = a.heap;
-    int ok = h ? ([g_res_objects containsObject:h] && (h.type != MTLHeapTypePlacement || [g_res_objects containsObject:a]))
-               : [g_res_objects containsObject:a];
+    int ok = h ? (res_has_locked(h) && (h.type != MTLHeapTypePlacement || res_has_locked(a)))
+               : res_has_locked(a);
     os_unfair_lock_unlock(&g_res_mu);
     if (!ok) { g_res_missing++; id<MTLTexture> t = is_tex ? (id<MTLTexture>)r : nil;
         MLOG("[RED] missing residency #%d: %s slot %d %s %p (parent chain %d deep) allocated %lu B storage mode %lu%s", g_res_missing, what, reg, is_tex ? "texture" : "buffer", (__bridge void *)a, hops, (unsigned long)a.allocatedSize, (unsigned long)a.storageMode,
@@ -1057,29 +1080,45 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) {
     os_unfair_lock_lock(&g_res_mu);
     uint64_t want = atomic_load_explicit(&g_res_want, memory_order_relaxed);
     res_op *q = g_res_q; size_t n = g_res_qn; g_res_q = NULL; g_res_qn = g_res_qcap = 0;
+    res_op *tq = g_tmp_res_q; size_t tn = g_tmp_res_qn; g_tmp_res_q = NULL; g_tmp_res_qn = g_tmp_res_qcap = 0;
     fwire_t *fw = g_fwire; size_t nfw = g_nfwire; g_fwire = NULL; g_nfwire = g_cfwire = 0;   // the file pages wired for exactly these changes
     os_unfair_lock_unlock(&g_res_mu);
     uint64_t dt = 0;
-    if (n) {
+    if (n || tn) {
         uint64_t t0 = commit_now();
-        for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
-        [g_res commit];
-        atomic_store_explicit(&g_res_alloc_bytes, (uint64_t)g_res.allocatedSize, memory_order_relaxed);
+        if (n) {
+            for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
+            [g_res commit];
+            atomic_store_explicit(&g_res_alloc_bytes, (uint64_t)g_res.allocatedSize, memory_order_relaxed);
+        }
+        if (tn && g_tmp_res) {
+            for (size_t i = 0; i < tn; i++) { if (tq[i].add) [g_tmp_res addAllocation:(__bridge id<MTLAllocation>)tq[i].o]; else [g_tmp_res removeAllocation:(__bridge id<MTLAllocation>)tq[i].o]; }
+            [g_tmp_res commit];
+            atomic_store_explicit(&g_tmp_res_alloc_bytes, (uint64_t)g_tmp_res.allocatedSize, memory_order_relaxed);
+        }
         dt = commit_now() - t0;
         os_unfair_lock_lock(&g_res_mu); g_rs_commits++; g_rs_commit_ns += dt; os_unfair_lock_unlock(&g_res_mu);
     }
     file_unwire(fw, nfw);   // after the commit that made those buffers resident; under g_res_commit_mu, so a later commit cannot run before them
-    uint64_t slow = n && dt >= g_slow_commit_ns ? slow_commit_log_number(&g_slow_res_commits) : 0;
+    uint64_t slow = (n || tn) && dt >= g_slow_commit_ns ? slow_commit_log_number(&g_slow_res_commits) : 0;
     uint64_t adds = 0, removes = 0, added_bytes = 0, removed_bytes = 0;
-    if (slow) for (size_t i = 0; i < n; i++) {
-        uint64_t size = res_bytes((__bridge id<MTLAllocation>)q[i].o);
-        if (q[i].add) { adds++; added_bytes += size; }
-        else { removes++; removed_bytes += size; }
+    if (slow) {
+        for (size_t i = 0; i < n; i++) {
+            uint64_t size = res_bytes((__bridge id<MTLAllocation>)q[i].o);
+            if (q[i].add) { adds++; added_bytes += size; } else { removes++; removed_bytes += size; }
+        }
+        for (size_t i = 0; i < tn; i++) {
+            uint64_t size = res_bytes((__bridge id<MTLAllocation>)tq[i].o);
+            if (tq[i].add) { adds++; added_bytes += size; } else { removes++; removed_bytes += size; }
+        }
     }
     // Release the queue's references before unlocking g_res_commit_mu (never holding g_res_mu, so dealloc -> rh_wait/res_remove keeps the lock order).
     // Otherwise a concurrent res_commit (e.g. submit thread or test after defer_kick) can return while another thread still holds the last ref to removed textures and their recycled heaps.
-    @autoreleasepool { for (size_t i = 0; i < n; i++) CFRelease(q[i].o); }
-    free(q);
+    @autoreleasepool {
+        for (size_t i = 0; i < n; i++) CFRelease(q[i].o);
+        for (size_t i = 0; i < tn; i++) CFRelease(tq[i].o);
+    }
+    free(q); free(tq);
     atomic_store_explicit(&g_res_done, want, memory_order_release);
     os_unfair_lock_unlock(&g_res_commit_mu);
     if (slow) {
@@ -1117,7 +1156,7 @@ static void snap_res_remove_many(NSArray<id<MTLAllocation>> *objs) {
     os_unfair_lock_unlock(&g_res_commit_mu);
     (void)objs.count;
 }
-static int res_pending(void) { os_unfair_lock_lock(&g_res_mu); int n = g_res_qn != 0; os_unfair_lock_unlock(&g_res_mu); return n; }
+static int res_pending(void) { os_unfair_lock_lock(&g_res_mu); int n = g_res_qn != 0 || g_tmp_res_qn != 0; os_unfair_lock_unlock(&g_res_mu); return n; }
 static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n);
 // What the residency set holds: totals by kind and the largest objects. At the first GPU out-of-memory error (the error names none of them), on rate-limited memory pressure trims, and for DM_CTL "restop" (hle_hid.c). The set holds
 // the game's pools (shared buffers over guest memory), textures, heaps and staging alike
@@ -1125,7 +1164,9 @@ static void res_top(const char *why) { @autoreleasepool {
     enum { N = 24 }; id<MTLAllocation> top[N] = {nil}; uint64_t total = 0, n = 0, kind[4] = {0}, count[4] = {0};
     os_unfair_lock_lock(&g_res_mu);
     NSArray<id<MTLAllocation>> *objs = g_res_objects.allObjects;
+    NSArray<id<MTLAllocation>> *tobjs = g_tmp_res_objects.allObjects;
     os_unfair_lock_unlock(&g_res_mu);
+    if (tobjs.count) objs = objs ? [objs arrayByAddingObjectsFromArray:tobjs] : tobjs;
     for (id<MTLAllocation> o in objs) { uint64_t z = res_bytes(o); total += z; n++;
         int k = [(id)o conformsToProtocol:@protocol(MTLTexture)] ? 0 : [(id)o conformsToProtocol:@protocol(MTLHeap)] ? 1 : ((id<MTLBuffer>)o).storageMode == MTLStorageModeShared ? 2 : 3;
         kind[k] += z; count[k]++;
@@ -1155,7 +1196,8 @@ static void res_top_once(NSError *err) {
 // Since the last call: residency commits (count, time), additions by source line (count, MB; the four largest by bytes) and removals
 void mtl_res_stats(char *out, size_t n) {
     os_unfair_lock_lock(&g_res_commit_mu);   // the set's counts, which a commit changes
-    unsigned long set_n = g_res ? (unsigned long)g_res.allocationCount : 0ul; double set_mb = g_res ? g_res.allocatedSize / 1048576.0 : 0;
+    unsigned long set_n = (g_res ? (unsigned long)g_res.allocationCount : 0ul) + (g_tmp_res ? (unsigned long)g_tmp_res.allocationCount : 0ul);
+    double set_mb = ((g_res ? g_res.allocatedSize : 0ull) + (g_tmp_res ? g_tmp_res.allocatedSize : 0ull)) / 1048576.0;
     double snap_mb = g_snap_res ? g_snap_res.allocatedSize / 1048576.0 : 0;
     os_unfair_lock_unlock(&g_res_commit_mu);
     os_unfair_lock_lock(&g_res_mu);
@@ -1254,7 +1296,7 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
                 MLOG("[RED] released too early #%llu: %s %p (%lux%lu format %lu) retired behind fence %llu, bound by shader %s in submission %llu; %s, references %ld", (unsigned long long)g_res_late, is_tex ? "texture" : "object", (__bridge void *)obj, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long long)d->fence, [u[1] UTF8String], [u[0] unsignedLongLongValue], d->keep_resident ? "reference dropped" : "out of the residency set", (long)refs); } }
         if (!d->keep_resident && [obj conformsToProtocol:@protocol(MTLResource)]) {
             os_unfair_lock_lock(&g_res_mu);
-            int registered = [g_res_objects containsObject:obj];
+            int registered = res_has_locked(obj);
             os_unfair_lock_unlock(&g_res_mu);
             if (registered) res_remove((id<MTLResource>)obj);
         }
@@ -1555,8 +1597,9 @@ static void mtl_init_once(void) {
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
         rd.initialCapacity = 4096;
         g_res = [g_dev newResidencySetWithDescriptor:rd error:&re];
-        rd.initialCapacity = 8; if (g_res) g_snap_res = [g_dev newResidencySetWithDescriptor:rd error:&re];   // SNAP_MAX textures and the old ones they replaced
-        if (!g_res || !g_snap_res) no4 = "failed to create the MTLResidencySet";
+        rd.initialCapacity = 32; if (g_res) g_tmp_res = [g_dev newResidencySetWithDescriptor:rd error:&re];   // short-lived zero-copy upload/writeback buffers
+        rd.initialCapacity = 8; if (g_tmp_res) g_snap_res = [g_dev newResidencySetWithDescriptor:rd error:&re];   // SNAP_MAX textures and the old ones they replaced
+        if (!g_res || !g_tmp_res || !g_snap_res) no4 = "failed to create the MTLResidencySet";
     }
     if (!no4) {
         dispatch_queue_attr_t feedback_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1569,7 +1612,7 @@ static void mtl_init_once(void) {
     if (no4) {
         const char *why = re ? re.localizedDescription.UTF8String : "";
         if (!atomic_load_explicit(&g_classic_ok, memory_order_relaxed)) { dm_session_events_end_boot_failed(); MDIE("the Metal device %s has no Metal 4 (%s%s%s), which the NVN layer needs; a virtual Mac's paravirtualized GPU has none", g_dev.name.UTF8String, no4, *why ? ": " : "", why); }
-        g_res = g_snap_res = nil; g_q4 = nil; g_classic = 1;
+        g_res = g_tmp_res = g_snap_res = nil; g_q4 = nil; g_classic = 1;
         g_ev = [g_dev newSharedEvent];
         g_keep = [NSMutableArray array];
         MLOG("[RED] Metal device %s has no Metal 4 (%s%s%s): the classic part only, nothing is presented (enough for a run-time shader capture)", g_dev.name.UTF8String, no4, *why ? ": " : "", why);
@@ -8598,7 +8641,7 @@ static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int 
     if (!buf) return nil;
     g_up_src_made++;
     if (budget) g_up_src_bytes += b - a;
-    res_add(buf); [g_up_keep addObject:buf]; *off = (uint64_t)addr - a;
+    tmp_res_add(buf); [g_up_keep addObject:buf]; *off = (uint64_t)addr - a;
     return buf;
 }
 // A re-upload read every layer and level of a texture from guest memory when one page of it was written. Ocarina of Time fills a 1800x1380x8 RGBA8 array (38.5 MB) layer by layer
@@ -12909,7 +12952,7 @@ static void gsb_written_span(const tex_t *t, const gsb_geo *g, unsigned n, uint6
     if (lo >= hi) { lo = 0; hi = t->L.size; }
     *lo_out = lo; *hi_out = hi;
 }
-static int gsb_temp_dst(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi, uint64_t *gpu_out, uint64_t *dst_off_out) {
+static int gsb_is_temp(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi) {
     if (span_hi <= span_lo) return 0;
     uint64_t addr = tex_va + span_lo, len = span_hi - span_lo;
     os_unfair_lock_lock(&g_mu);
@@ -12920,7 +12963,11 @@ static int gsb_temp_dst(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi, uin
         use_temp = i >= 0 && !g_pools[i].res && !pool_in_gmem(&g_pools[i]);
     }
     os_unfair_lock_unlock(&g_mu);
-    if (!use_temp) return 0;
+    return use_temp;
+}
+static int gsb_temp_dst(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi, uint64_t *gpu_out, uint64_t *dst_off_out) {
+    if (!gsb_is_temp(tex_va, span_lo, span_hi)) return 0;
+    uint64_t addr = tex_va + span_lo, len = span_hi - span_lo;
     uintptr_t pg = (uintptr_t)getpagesize();
     uintptr_t a = (uintptr_t)addr & ~(pg - 1);
     uintptr_t b = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);
@@ -12940,7 +12987,7 @@ static int gsb_temp_dst(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi, uin
     os_unfair_lock_unlock(&g_gsb_tmp_mu);
     id<MTLBuffer> buf = pool_buf(a, b);
     if (!buf) return 0;
-    res_add(buf);
+    tmp_res_add(buf);
     uint64_t gpu = (uint64_t)a <= tex_va ? buf.gpuAddress + (tex_va - (uint64_t)a) : buf.gpuAddress;
     uint64_t dst_off = (uint64_t)a <= tex_va ? 0ull : 0ull - ((uint64_t)a - tex_va);
     os_unfair_lock_lock(&g_gsb_tmp_mu);
@@ -12954,11 +13001,25 @@ static int gsb_temp_dst(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi, uin
     *gpu_out = gpu; *dst_off_out = dst_off;
     return 1;
 }
+static void gsb_swz_emit(id<MTL4ComputeCommandEncoder> *ce, id<MTLComputePipelineState> ps, const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, uint64_t src_off, size_t pitch, size_t img, uint64_t pg, uint64_t dst_off, uint64_t pt, uint64_t pt_lo, id<MTLBuffer> eb, uint64_t e0n, uint64_t e1s, uint64_t e1n) {
+    uint64_t va = (uint64_t)(uintptr_t)t->mem;
+    id<MTLBuffer> qb; size_t qo = arena_alloc(160, &qb);
+    struct { uint64_t src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n, pt, va, pt_pg; uint32_t x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin; } *p = (void *)((uint8_t *)qb.contents + qo);
+    _Static_assert(sizeof *p <= 160, "the swz parameters fit their arena slot");
+    *p = (typeof(*p)){src_off, dst_off, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, pt, va, (va + pt_lo) >> 12, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_order(&t->d), g->td, g->z0, g->blocks_y, g->d3, g->lin};
+    id<MTL4ComputeCommandEncoder> e = *ce;
+    if (!e) { e = dispatch_enc(); enc_c_pso(e, ps); *ce = e; }
+    enc_c_args(e, src, 0); enc_c_args(e, pg, 1); enc_c_args(e, qb.gpuAddress + qo, 2); enc_c_args(e, eb ? eb.gpuAddress : pg, 3);
+    uint32_t nx = (g->xb1 - (g->xb0 & ~15u) + 15) / 16;
+    enc_c_dispatch(e, MTLSizeMake((nx + 31) / 32, g->rows, n), MTLSizeMake(32, 1, 1));
+}
 // Encode one swizzle dispatch into an already-open compute encoder (*ce, opened via dispatch_enc on first use so a batch shares one barrier and one PSO bind).
 static void gsb_swz_one(id<MTL4ComputeCommandEncoder> *ce, id<MTLComputePipelineState> ps, const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img, int already_noted) {
     if (!ps) return;
-    void *pb; uint64_t po, pg, dst_off = 0, pt = 0, va = (uint64_t)(uintptr_t)t->mem, lo = 0, hi = 0;
+    void *pb; uint64_t po, pg = 0, dst_off = 0, pt = 0, va = (uint64_t)(uintptr_t)t->mem, lo = 0, hi = 0;
     int sparse = t->pool && nvn_sparse_pool(t->pool);
+    __unsafe_unretained id o = tex_get(t->serial); NvPkg *pk = [o isKindOfClass:[NvPkg class]] ? o : nil;
+    uint64_t e0n, e1s, e1n; id<MTLBuffer> eb = pkg_edges_gpu(pk, t, &e0n, &e1s, &e1n);
     if (sparse) {   // the physical memory mapped behind the pages the store reaches, a table of their GPU addresses in the arena (sp_pages_gpu): the images' spans of the level
         unsigned level = g->level;
         uint64_t span = (level + 1 < (t->d.levels ? t->d.levels : 1u) ? nvn_tex_level_offset(&t->d, level + 1) : t->L.layer_size) - nvn_tex_level_offset(&t->d, level);
@@ -12967,24 +13028,41 @@ static void gsb_swz_one(id<MTL4ComputeCommandEncoder> *ce, id<MTLComputePipeline
         uint64_t np = sp_pages_n(va + lo, hi - lo); id<MTLBuffer> tb; size_t to = arena_alloc((size_t)np * 8, &tb);
         if (!sp_pages_gpu(t->pool, va + lo, hi - lo, (uint64_t *)((uint8_t *)tb.contents + to), 1)) return;
         pt = tb.gpuAddress + to; pg = pt;
+        if (!already_noted) { g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU); }
+        gsb_swz_emit(ce, ps, t, g, n, src, 0, pitch, img, pg, dst_off, pt, lo, eb, e0n, e1s, e1n);
     } else {
         uint64_t slo = 0, shi = t->L.size;
         if (t->L.size > (256u << 10)) gsb_written_span(t, g, n, &slo, &shi);
-        if (gsb_temp_dst(va, slo, shi, &pg, &dst_off)) {
-        } else if (!mtl_gpu_addr(va, t->L.size, &pb, &po, &pg)) return;
+        // A 2D block-linear sub-region crossing a GOB-block-row boundary in an unwired large texture has an untouched horizontal gap of up to a full block-row (~6.8 MB on 13328px VT pools)
+        // between its bands. Split per block-row so gsb_temp_dst wires and opens only the tight written slice (~140 KB per band) instead of hashing and wiring megabytes of gap pages.
+        uint64_t b0 = 0, b1 = 0, bx0 = 0, bx1 = 0;
+        if (!g->lin && !g->d3 && n == 1 && g->rows && g->xb1 > g->xb0 && t->L.size > (256u << 10)) {
+            b0 = (g->by0 >> 3) >> g->th; b1 = ((g->by0 + g->rows - 1) >> 3) >> g->th;
+            bx0 = (g->xb0 & ~15u) >> 6; bx1 = (g->xb1 - 1) >> 6;
+        }
+        if (b1 > b0 && (b1 - b0) <= 8 && (bx1 - bx0 + 1) < g->gobs_x && gsb_is_temp(va, slo, shi)) {
+            if (!already_noted) { g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU); }
+            int emitted = 0;
+            for (uint64_t b = b0; b <= b1; b++) {
+                uint32_t band_y_lo = (uint32_t)(b << (3 + g->th));
+                uint32_t band_y_hi = (uint32_t)((b + 1) << (3 + g->th));
+                uint32_t y_lo = MAX(g->by0, band_y_lo), y_hi = MIN(g->by0 + g->rows, band_y_hi);
+                if (y_hi <= y_lo) continue;
+                gsb_geo bg = *g; bg.by0 = y_lo; bg.rows = y_hi - y_lo;
+                uint64_t blo = 0, bhi = t->L.size, bpg = 0, bdoff = 0;
+                gsb_written_span(t, &bg, 1, &blo, &bhi);
+                if (!gsb_temp_dst(va, blo, bhi, &bpg, &bdoff) && !mtl_gpu_addr(va, t->L.size, &pb, &po, &bpg)) continue;
+                gsb_swz_emit(ce, ps, t, &bg, 1, src, (uint64_t)(y_lo - g->by0) * pitch, pitch, img, bpg, bdoff, 0, 0, eb, e0n, e1s, e1n);
+                emitted = 1;
+            }
+            if (!emitted) return;
+        } else {
+            if (gsb_temp_dst(va, slo, shi, &pg, &dst_off)) {
+            } else if (!mtl_gpu_addr(va, t->L.size, &pb, &po, &pg)) return;
+            if (!already_noted) { g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU); }
+            gsb_swz_emit(ce, ps, t, g, n, src, 0, pitch, img, pg, dst_off, 0, 0, eb, e0n, e1s, e1n);
+        }
     }
-    id<MTLBuffer> qb; size_t qo = arena_alloc(160, &qb);
-    __unsafe_unretained id o = tex_get(t->serial); NvPkg *pk = [o isKindOfClass:[NvPkg class]] ? o : nil;
-    uint64_t e0n, e1s, e1n; id<MTLBuffer> eb = pkg_edges_gpu(pk, t, &e0n, &e1s, &e1n);
-    struct { uint64_t src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n, pt, va, pt_pg; uint32_t x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin; } *p = (void *)((uint8_t *)qb.contents + qo);
-    _Static_assert(sizeof *p <= 160, "the swz parameters fit their arena slot");
-    *p = (typeof(*p)){0, dst_off, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, pt, va, (va + lo) >> 12, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_order(&t->d), g->td, g->z0, g->blocks_y, g->d3, g->lin};
-    if (!already_noted) { g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU); }
-    id<MTL4ComputeCommandEncoder> e = *ce;
-    if (!e) { e = dispatch_enc(); enc_c_pso(e, ps); *ce = e; }
-    enc_c_args(e, src, 0); enc_c_args(e, pg, 1); enc_c_args(e, qb.gpuAddress + qo, 2); enc_c_args(e, eb ? eb.gpuAddress : pg, 3);
-    uint32_t nx = (g->xb1 - (g->xb0 & ~15u) + 15) / 16;
-    enc_c_dispatch(e, MTLSizeMake((nx + 31) / 32, g->rows, n), MTLSizeMake(32, 1, 1));
     if (!already_noted) gsb_hold(t->mem, t->L.size);
     if (pk) pk->stored++;
     g_gsb_bytes += (uint64_t)(g->xb1 - g->xb0) * g->rows * n;
@@ -46068,7 +46146,9 @@ void mem_census(const char *why) { @autoreleasepool {
     NSHashTable *seen_heaps = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
     os_unfair_lock_lock(&g_res_mu);
     NSArray<id<MTLAllocation>> *res = g_res_objects.allObjects;
+    NSArray<id<MTLAllocation>> *tres = g_tmp_res_objects.allObjects;
     os_unfair_lock_unlock(&g_res_mu);
+    if (tres.count) res = res ? [res arrayByAddingObjectsFromArray:tres] : tres;
     for (id<MTLAllocation> o in res) { uint64_t z = res_bytes(o);
         if (z <= 65536) { int tx = [(id)o conformsToProtocol:@protocol(MTLTexture)], sh = ((id<MTLResource>)o).storageMode == MTLStorageModeShared; small_n[tx][sh]++; small_b[tx][sh] += z; }
         if (![(id)o conformsToProtocol:@protocol(MTLTexture)]) { n_buf++; b_buf += z; continue; }

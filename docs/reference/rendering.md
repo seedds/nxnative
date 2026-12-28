@@ -2695,7 +2695,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 ### GPU profiles count the dispatches encoded
 
 - **Symptom:** `[gpuprof]` reports `dispatches 0` for a compute encoder that runs a geometry shader and packs its output.
-- **Cause:** the count went up when a caller asked for a dispatch encoder. Some callers use it for several dispatches or for a barrier alone. Geometry setup and packing open a compute encoder directly, bypassing the count.
+- **Cause:** the count went up when a caller asked for a dispatch encoder. Some callers use it for several dispatches. Others set up arguments, copy data or build an acceleration structure without a dispatch. Geometry setup and packing open a compute encoder directly, bypassing the count.
 - **Fix:** count each direct or indirect dispatch when encoding it, including when recording for the encode thread. Replaying the record does not count it again. An indirect command counts once even if the GPU reads zero groups. The timestamps and the log format stay the same.
 - **Found on:** `t_geometry_hazards` with `DM_NVN_GPUPROF=every:202` while looking at [issue #4568](https://github.com/seedds/nxnative/issues/4568). Frame 202 encodes one dispatch for geometry setup and four for the geometry shader and packing. Both encoders used to report zero.
 

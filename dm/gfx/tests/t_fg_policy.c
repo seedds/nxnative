@@ -305,8 +305,51 @@ static void capture_only(void) {
     CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"baseline timing is insufficient");
 }
 
+static void continuity(void) {
+    dm_fg_admission a = good();
+    a.sample_has_generation = a.sample_is_same_generated_path = 1;
+    a.sample_total_ns = 32000000; a.additional_gpu_ns = 0; a.excluded_gpu_ns = 1500000;
+    a.deadline_ns = a.now_ns + 32000000; a.predicted_ready_ns = a.now_ns + 33000000;
+    int recovery = dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,3);
+    uint64_t latest = 5u<<8, shown = latest | DM_FG_PRESENTED;
+    uint64_t prior = (4u<<8) | DM_FG_PRESENTED;
+    CHECK(recovery && dm_fg_keep_history(&a,recovery,1,3,5,shown,0),"isolated narrow measured miss after display");
+    CHECK(!dm_fg_keep_history(&a,0,1,4,5,shown,prior),"recovery checks and cooldown are mandatory");
+    CHECK(!dm_fg_keep_history(&a,1,0,4,5,shown,prior),"previous unscaled warmup cannot sponsor history");
+    CHECK(!dm_fg_keep_history(&a,1,1,2,5,shown,prior),"no hidden interpolation during reset");
+    CHECK(!dm_fg_keep_history(&a,1,1,3,5,latest,prior),"earlier display must belong to this sequence");
+    CHECK(dm_fg_keep_history(&a,1,1,4,5,latest,prior),"allow pending callback following confirmed display");
+    CHECK(!dm_fg_keep_history(&a,1,1,4,5,latest|DM_FG_DROPPED,prior),"no continuity after dropped candidate");
+    CHECK(!dm_fg_keep_history(&a,1,1,4,6,shown,prior),"stale outcome ID");
+    a.queued_real_frames=1;
+    CHECK(!dm_fg_keep_history(&a,1,1,4,5,shown,prior),"no queue backlog allowed");
+    a.queued_real_frames=0; a.sample_end_ns=a.now_ns-a.target_period_ns-1;
+    CHECK(!dm_fg_keep_history(&a,1,1,4,5,shown,prior),"no extrapolation across slow frames");
+    a.sample_end_ns=a.now_ns; a.predicted_ready_ns=a.now_ns+a.target_period_ns+a.excluded_gpu_ns-999999;
+    CHECK(!dm_fg_keep_history(&a,1,1,4,5,shown,prior),"protect the native deadline margin");
+
+    dm_fg_draw_wait w = {0};
+    dm_fg_note_draw_wait(&w,7,100000000,106000000,105000000);
+    CHECK(!dm_fg_draw_paused(&w,7,106000000),"one wait does not suppress work");
+    dm_fg_note_draw_wait(&w,7,130000000,134000000,134000000);
+    CHECK(dm_fg_draw_paused(&w,7,134000000),"second blocking expiry pauses generation");
+    CHECK(!dm_fg_draw_paused(&w,8,134000000),"pause cannot cross route change");
+    CHECK(!dm_fg_draw_paused(&w,7,133999999),"out-of-order clock");
+    CHECK(!dm_fg_draw_paused(&w,7,234000000),"pause expires after 100 ms");
+    dm_fg_note_draw_wait(&w,7,250000000,255000000,256000000);
+    dm_fg_note_draw_wait(&w,7,260000000,265000000,264000000);
+    CHECK(!dm_fg_draw_paused(&w,7,265000000),"timely request breaks streak");
+    dm_fg_note_draw_wait(&w,7,520000000,525000000,524000000);
+    CHECK(!dm_fg_draw_paused(&w,7,525000000),"isolated misses do not accumulate");
+    dm_fg_note_draw_wait(&w,7,530000000,533999999,533000000);
+    CHECK(!dm_fg_draw_paused(&w,7,533999999),"short lapse does not imply blocking");
+    dm_fg_note_draw_wait(&w,7,540000000,545000000,544000000);
+    dm_fg_note_draw_wait(&w,8,550000000,555000000,554000000);
+    CHECK(!dm_fg_draw_paused(&w,8,555000000),"streak cannot cross route change");
+}
+
 int main(void) {
-    capture_only(); phase_timing(); classic_pairs();
+    continuity(); capture_only(); phase_timing(); classic_pairs();
     admission(); ownership(); outcomes(); latency(); pair_timing(); history_and_cost(); camera_shape();
     printf("frame-generation policy: %d checks, %d failed\n", checks, failures);
     return failures != 0;

@@ -15,6 +15,32 @@ static uint8_t *mem;
 static NvShader *shader;
 static uint64_t running;
 
+static void check_color_rotation(void) {
+    MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:64 height:40 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = usage;
+    id<MTLTexture> scratch = [g_dev newTextureWithDescriptor:td];
+    id<MTLTexture> history[2] = {[g_dev newTextureWithDescriptor:td], [g_dev newTextureWithDescriptor:td]};
+    CHECK(scratch && history[0] && history[1], "private scene textures allocated");
+    for (int frame = 0; frame < 6; frame++) {
+        int cur = frame & 1, prev = cur ^ 1;
+        id<MTLTexture> input = scratch, spare = history[cur], last = history[prev];
+        CHECK(fg_rotate_color(&scratch, input, &history[cur], last, usage), "compatible scene changes owner");
+        CHECK(scratch == spare && history[cur] == input && history[prev] == last, "capture preserves the previous scene and returns the older texture");
+    }
+    id<MTLTexture> original = scratch, slot = history[0];
+    CHECK(!fg_rotate_color(NULL, scratch, &slot, history[1], usage), "game-owned input falls back to a copy");
+    CHECK(!fg_rotate_color(&scratch, history[0], &slot, history[1], usage), "unrelated scaler scratch is never taken");
+    CHECK(!fg_rotate_color(&scratch, scratch, &slot, scratch, usage), "previous scene cannot be recycled");
+    CHECK(!fg_rotate_color(&scratch, scratch, &slot, history[1], usage | MTLTextureUsageShaderWrite), "unsupported usage falls back to a copy");
+    CHECK(scratch == original && slot == history[0], "failed rotations leave both owners intact");
+    td.width++;
+    id<MTLTexture> resized = [g_dev newTextureWithDescriptor:td], other = resized;
+    CHECK(resized && !fg_rotate_color(&scratch, scratch, &other, history[1], usage) && scratch == original && other == resized,
+          "size mismatch preserves ownership");
+}
+
 static void camera_values(float c[96],float translation) {
     memset(c,0,CAMERA_BYTES);
     for (int k=0;k<4;k++) { c[12+5*k]=1; c[28+5*k]=1; }
@@ -62,6 +88,7 @@ int main(void) { @autoreleasepool {
     gpu_tag_done(777+GRING,0,0);
     setenv("DM_NVN_TBDR","0",1); setenv("DM_NVN_UB_DEFER","1",1); setenv("DM_NVN_UB_LAZY","160",1);
     mtl_init();
+    check_color_rotation();
     mem=mmap(NULL,LEN,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
     CHECK(mem!=MAP_FAILED,"test memory allocated"); if (mem==MAP_FAILED) return 1;
     mtl_pool_add(mem,LEN); state_reset(); memset(&R,0,sizeof R); mtl_sub_begin();
@@ -125,7 +152,7 @@ int main(void) { @autoreleasepool {
     FG.prev_ok=1; FG.warm=3; FG.last_frame=FG.last_encoded_frame=105;
     NVNcopyRegion tall={0,0,0,2560,1600,1};
     camera_values(c,0); c[33]=16.f/9; fg_cam_note(c);
-    fg_frame(nil,nil,nil,&tall,1920,1200);
+    fg_frame(nil,nil,nil,&tall,1920,1200,NULL);
     CHECK(!FG.prev_ok && !FG.warm && !FG.gen_ready,"stale projection invalidates interpolation history");
     CHECK(FG.last_frame==-2 && FG.last_encoded_frame==-2,"no old history after a projection mismatch");
     CHECK(atomic_load(&g_fg_fallback)==101 && strstr(mtl_framegen_status(),"scene or camera mismatch"),
@@ -136,7 +163,7 @@ int main(void) { @autoreleasepool {
     id<MTLTexture> canvas=[g_dev newTextureWithDescriptor:[MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:2560 height:1600 mipmapped:NO]];
     FG.prev_ok=1;
-    fg_frame(nil,scene,canvas,&tall,1920,1200);
+    fg_frame(nil,scene,canvas,&tall,1920,1200,NULL);
     CHECK(scene && canvas && FG.prev_ok && FG.match_cv==canvas,"matched 16:10 scene reaches warmup");
     CHECK(atomic_load(&FG.made)==made && !FG.fi,"warmup does not interpolate");
     id<MTLBuffer> shortUV=[g_dev newBufferWithLength:8*sizeof(float) options:MTLResourceStorageModeShared];

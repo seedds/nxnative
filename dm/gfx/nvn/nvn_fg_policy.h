@@ -303,6 +303,43 @@ static inline int dm_fg_finish_once(_Atomic uint64_t *state, uint64_t id, dm_fg_
     return atomic_compare_exchange_strong(state, &expected, expected | (uint64_t)outcome);
 }
 
+// Only refine an already budgeted capture-only recovery. The preceding
+// measured frame included both interpolation and scaling. Require proof
+// of recent display from this uninterrupted sequence before spending GPU
+// time on an unpublished interpolation. Keep a full 1 ms timing margin.
+static inline int dm_fg_keep_history(const dm_fg_admission *a, int recovery, int scaled,
+                                     int warm, uint64_t id, uint64_t latest, uint64_t prior) {
+    if (!a || !recovery || !scaled || warm < 3 || !id || id > DM_FG_ATTEMPT_MAX ||
+        a->queued_real_frames || !a->sample_end_ns || a->sample_end_ns > a->now_ns ||
+        a->now_ns-a->sample_end_ns > a->target_period_ns ||
+        a->predicted_ready_ns < a->excluded_gpu_ns ||
+        a->predicted_ready_ns-a->excluded_gpu_ns < a->now_ns ||
+        a->target_period_ns <= 1000000 ||
+        a->predicted_ready_ns-a->excluded_gpu_ns-a->now_ns > a->target_period_ns-1000000) return 0;
+    if (latest == ((id<<8) | DM_FG_PRESENTED)) return 1;
+    return warm >= 4 && id > 1 && latest == (id<<8) &&
+           prior == (((id-1)<<8) | DM_FG_PRESENTED);
+}
+
+// nextDrawable also blocks the native presenter. Two consecutive waits
+// that each consume >=4 ms and run past the target in a short burst
+// pause speculative work for three native ticks. A timely request or a
+// route change clears the evidence. Never extrapolate an old wait.
+typedef struct { uint64_t epoch, last_late, pause_until; } dm_fg_draw_wait;
+static inline void dm_fg_note_draw_wait(dm_fg_draw_wait *w, uint64_t epoch,
+                                        uint64_t start, uint64_t end, uint64_t target) {
+    if (!w) return;
+    if (!epoch || !start || target <= start || end < target || end-start < 4000000) {
+        *w = (dm_fg_draw_wait){0}; return;
+    }
+    int repeated = w->epoch == epoch && w->last_late && start >= w->last_late &&
+                   start-w->last_late <= 250000000 && end <= UINT64_MAX-100000000;
+    *w = (dm_fg_draw_wait){epoch,end,repeated ? end+100000000 : 0};
+}
+static inline int dm_fg_draw_paused(const dm_fg_draw_wait *w, uint64_t epoch, uint64_t now) {
+    return w && epoch && epoch == w->epoch && now >= w->last_late && now < w->pause_until;
+}
+
 // Missing timestamps mean unknown latency. Failure deliberately leaves the output
 // untouched, so callers must test the return value before reporting a measurement.
 static inline int dm_fg_latency_ns(uint64_t enqueue_ns, uint64_t presented_ns, uint64_t *latency_ns) {

@@ -238,13 +238,16 @@ static _Atomic int g_present_link_env;   // Whether DM_PRESENT_LINK was set at s
 // committed before the display-link callback or the present's feedback moves this past it; the present on g_pq4 reads only the snapshot or copy
 static uint64_t g_pq_done;
 static uint64_t g_pq_read;
-static id<MTLResidencySet> g_res, g_snap_res;   // g_snap_res: the present snapshots' textures (snap_take)
-// Residency changes wait in g_res_q (under g_res_mu, each holding its allocation) until a commit applies them to g_res and commits it, under g_res_commit_mu alone. A commit
+static id<MTLResidencySet> g_res, g_tmp_res, g_snap_res;   // g_tmp_res: upload source wrappers. g_snap_res: the present snapshots' textures (snap_take)
+// Residency changes wait in g_res_q (under g_res_mu, each holding its allocation) until a commit applies them to the tagged sets and commits only changed sets, under g_res_commit_mu alone. A commit
 // takes 10-25 ms when it adds hundreds of MB; while it held g_res_mu, as it did, every res_add and res_remove on any thread waited for it: the upload batches' completion
 // handlers commit their staging's removal, and the submit thread's res_add calls of Switch Sports Resort's court load took 42-56 ms of that frame (1.5-1.7 ms queued).
 // The commits of main command buffers, upload batches (nvn_rec.h), present snapshots, present copies, display presents (present_now) and g_snap_res updates hold g_res_commit_mu too:
-// apart from g_res / g_snap_res commits (Metal 4 commit / MTL4GPUDebugCommandBuffer applyResidencySets: reads the named sets), and none between the present's copy and its signal (present_copy)
-typedef struct { CFTypeRef o; int add; } res_op;
+// apart from g_res / g_tmp_res / g_snap_res commits (Metal 4 commit / MTL4GPUDebugCommandBuffer applyResidencySets: reads the named sets), and none between the present's copy and its signal (present_copy)
+// Adapted from nxnative e238f9e64. Keep Ascension's ordered queue and
+// weak membership index. Only upload sources enter the short-lived set.
+// The queued retain spans the commit of both sets on add and on retirement.
+typedef struct { CFTypeRef o; int add, transient; } res_op;
 static res_op *g_res_q; static size_t g_res_qn, g_res_qcap;   // under g_res_mu
 static pthread_mutex_t g_res_commit_mu = PTHREAD_MUTEX_INITIALIZER;   // taken before g_res_mu, never inside it
 static _Atomic uint64_t g_res_alloc_bytes;       // last committed g_res.allocatedSize (safe to read outside g_res_commit_mu)
@@ -269,6 +272,7 @@ static void res_name(id cb, id<MTLResidencySet> also) {   // cb: a Metal 4 or cl
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&g_res_commit_mu);
     if (g_res) [cb useResidencySet:g_res];
+    if (g_tmp_res) [cb useResidencySet:g_tmp_res];
     if (g_snap_res) [cb useResidencySet:g_snap_res];
     if (also) [cb useResidencySet:also];
     pthread_mutex_unlock(&g_res_commit_mu);
@@ -501,7 +505,8 @@ static void cb_end(id cb, id<MTLResidencySet> also) {
 }
 // A classic command buffer on g_q, the sets named (nothing else calls commandBuffer on g_q: the same test)
 static id<MTLCommandBuffer> cl_cb(void) { id<MTLCommandBuffer> cb = [g_q commandBuffer]; res_name(cb, nil); return cb; }
-static NSHashTable *g_res_objects;
+static NSHashTable *g_res_objects, *g_tmp_res_objects;  // all allocations, and the subset owned by g_tmp_res
+static uint64_t g_rs_tmp_only, g_rs_mixed;   // under g_res_mu
 static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n, g_pair_n, g_sparse_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN); g_pair_n: storage pairs (pair_texture); g_sparse_n: sparse virtual pools whose runs alias physical pools and replaced run buffers
 static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n || g_pair_n || g_sparse_n ? MTL4VisibilityOptionResourceAlias : 0); }
 void mtl_sparse_alias_delta(int delta) {
@@ -514,6 +519,7 @@ enum { RS_SITES = 16 }; static struct { int line; uint64_t n, bytes; } g_rs_site
 // which MTLResidencySet counts once, though each texture's allocatedSize reports the whole buffer (Ocarina of Time's 31-64 linear targets over one 8 MB pool read 248-512 MB).
 static uint64_t res_bytes(id<MTLAllocation> o) { return [(id)o conformsToProtocol:@protocol(MTLTexture)] && ((id<MTLTexture>)o).buffer ? 0 : o.allocatedSize; }
 #define res_add(r) res_add_at((r), __LINE__)
+#define tmp_res_add(r) res_add_impl((r), __LINE__, 1)
 // File pages under a shared buffer that joins the set are wired through the CPU's fault path (mlock) before the commit, and given back after it, when the commit holds them for the GPU.
 // The commit wires an added buffer's pages itself, and pages a file in from the GPU driver's wiring path (IOGPUResourceGroupUpdateResources → the VM → APFS pagein). With the guest's
 // memory in files (DM_GUEST_FILE) on the M1 iPad, that page-in waited for good on an APFS lock held for writing by a launchd thread (its background I/O queue), which itself had stopped
@@ -557,18 +563,18 @@ static void file_wire_record(fwire_t fw, uint64_t dt) {   // Caller holds g_res_
 static void file_unwire(fwire_t *fw, size_t n) { for (size_t i = 0; i < n; i++) munlock(fw[i].p, fw[i].n); free(fw); }   // a range the game has mapped anew meanwhile fails, harmlessly
 // Both run on guest threads too (pool_res from mtl_addr, uploads), whose implicit autorelease pools never drain; containsObject: / removeObject: on a weak NSHashTable leave the object
 // autoreleased in the calling thread's pool (measured in a standalone test: the object outlived its last strong reference until the thread ended), so each has a pool of its own
-static void res_q_put(id<MTLAllocation> r, int add) {   // Caller holds g_res_mu
+static void res_q_put(id<MTLAllocation> r, int add, int transient) {   // Caller holds g_res_mu
     if (g_res_qn == g_res_qcap) { g_res_qcap = g_res_qcap ? 2 * g_res_qcap : 256; g_res_q = realloc_or_die(g_res_q, g_res_qcap * sizeof *g_res_q, "the residency changes"); }
-    g_res_q[g_res_qn++] = (res_op){CFBridgingRetain(r), add};
+    g_res_q[g_res_qn++] = (res_op){CFBridgingRetain(r), add, transient};
 }
 int dm_guest_file_active(void);   // 1 when DM_GUEST_FILE is active (hle_svc.c; weak stub in t_host_stubs.c)
-static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepool {
+static void res_add_impl(id<MTLAllocation> allocation, int line, int transient) { @autoreleasepool {
     if (!allocation) return;
     // A placed texture's heap covers storage; fragment sampling through its
     // views also needs the parent texture descriptor. Retire both through the
     // existing ownership and queued-residency paths, not a second heap queue.
     if ([(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap)
-        res_add_at(((id<MTLResource>)allocation).heap, line);
+        res_add_impl(((id<MTLResource>)allocation).heap, line, 0);
     id<MTLAllocation> r = allocation;
     int maybe_file = dm_guest_file_active()
                   && [(id)r conformsToProtocol:@protocol(MTLBuffer)]
@@ -590,15 +596,22 @@ static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepoo
     }
     { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += res_bytes(r); }
     if (fw.p) file_wire_record(fw, fw_ns);
-    res_q_put(r, 1);
+    if (transient && g_tmp_res) {
+        if (!g_tmp_res_objects) g_tmp_res_objects = [NSHashTable weakObjectsHashTable];
+        [g_tmp_res_objects addObject:r];
+    } else transient = 0;
+    res_q_put(r, 1, transient);
     [g_res_objects addObject:r];
     pthread_mutex_unlock(&g_res_mu);
 } }
+static void res_add_at(id<MTLAllocation> allocation, int line) { res_add_impl(allocation, line, 0); }
 static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
     if (!r) return;
     pthread_mutex_lock(&g_res_mu);
     if (![g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }
-    res_q_put(r, 0);
+    int transient = [g_tmp_res_objects containsObject:r];
+    if (transient) [g_tmp_res_objects removeObject:r];
+    res_q_put(r, 0, transient);
     [g_res_objects removeObject:r];
     g_rs_rm++;
     pthread_mutex_unlock(&g_res_mu);
@@ -1012,11 +1025,22 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
     uint64_t dt = 0;
     if (n) {
         uint64_t t0 = commit_now();
-        for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
-        [g_res commit];
-        atomic_store_explicit(&g_res_alloc_bytes, (uint64_t)g_res.allocatedSize, memory_order_relaxed);
+        int main_changed = 0, tmp_changed = 0;
+        for (size_t i = 0; i < n; i++) {
+            __unsafe_unretained id<MTLResidencySet> set = q[i].transient ? g_tmp_res : g_res;
+            if (q[i].transient) tmp_changed = 1; else main_changed = 1;
+            if (q[i].add) [set addAllocation:(__bridge id<MTLAllocation>)q[i].o];
+            else [set removeAllocation:(__bridge id<MTLAllocation>)q[i].o];
+        }
+        if (main_changed) [g_res commit];
+        if (tmp_changed) [g_tmp_res commit];
+        // One combined snapshot keeps the memory-pressure budget coherent.
+        atomic_store_explicit(&g_res_alloc_bytes, (uint64_t)g_res.allocatedSize + (uint64_t)g_tmp_res.allocatedSize, memory_order_relaxed);
         dt = commit_now() - t0;
-        pthread_mutex_lock(&g_res_mu); g_rs_commits++; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
+        pthread_mutex_lock(&g_res_mu);
+        g_rs_commits++; g_rs_commit_ns += dt;
+        if (tmp_changed) { if (main_changed) g_rs_mixed++; else g_rs_tmp_only++; }
+        pthread_mutex_unlock(&g_res_mu);
     }
     file_unwire(fw, nfw);   // after the commit that made those buffers resident; under g_res_commit_mu, so a later commit cannot run before them
     uint64_t slow = n && dt >= g_slow_commit_ns ? slow_commit_log_number(&g_slow_res_commits) : 0;
@@ -1104,7 +1128,8 @@ static void res_top_once(NSError *err) {
 // Since the last call: residency commits (count, time), additions by source line (count, MB; the four largest by bytes) and removals
 void mtl_res_stats(char *out, size_t n) {
     pthread_mutex_lock(&g_res_commit_mu);   // the set's counts, which a commit changes
-    unsigned long set_n = g_res ? (unsigned long)g_res.allocationCount : 0ul; double set_mb = g_res ? g_res.allocatedSize / 1048576.0 : 0;
+    unsigned long set_n = (unsigned long)(g_res.allocationCount + g_tmp_res.allocationCount);
+    double set_mb = (g_res.allocatedSize + g_tmp_res.allocatedSize) / 1048576.0;
     double snap_mb = g_snap_res ? g_snap_res.allocatedSize / 1048576.0 : 0;
     pthread_mutex_unlock(&g_res_commit_mu);
     pthread_mutex_lock(&g_res_mu);
@@ -1118,6 +1143,11 @@ void mtl_res_stats(char *out, size_t n) {
     { uint64_t ffail = atomic_load(&g_fwire_fail);
       if (g_fwire_n + ffail) { o = strlen(out); if (o < n) snprintf(out + o, n - o, ", file-backed buffers wired before their commit %llu, %.0f MB, %.1f ms (refused %llu)", (unsigned long long)g_fwire_n, g_fwire_bytes / 1048576.0, g_fwire_ns / 1e6, (unsigned long long)ffail); }
       g_fwire_n = g_fwire_bytes = g_fwire_ns = 0; }
+    if (n && (g_rs_tmp_only || g_rs_mixed)) {
+        o = strlen(out);
+        if (o < n) snprintf(out + o, n - o, ", upload residency %llu independent / %llu mixed", (unsigned long long)g_rs_tmp_only, (unsigned long long)g_rs_mixed);
+    }
+    g_rs_tmp_only = g_rs_mixed = 0;
     memset(g_rs_site, 0, sizeof g_rs_site); g_rs_rm = g_rs_commits = g_rs_commit_ns = 0;
     pthread_mutex_unlock(&g_res_mu);
 }
@@ -1493,6 +1523,12 @@ static void mtl_init_once(void) {
         g_res = [g_dev newResidencySetWithDescriptor:rd error:&re];
         rd.initialCapacity = 8; if (g_res) g_snap_res = [g_dev newResidencySetWithDescriptor:rd error:&re];   // SNAP_MAX textures and the old ones they replaced
         if (!g_res || !g_snap_res) no4 = "failed to create the MTLResidencySet";
+        const char *tmp = getenv("DM_NVN_UPLOAD_RESIDENCY");
+        if (g_snap_res && (!tmp || atoi(tmp))) {
+            rd.initialCapacity = 32;
+            g_tmp_res = [g_dev newResidencySetWithDescriptor:rd error:nil];
+            if (!g_tmp_res) MLOG("upload residency: using main set");
+        }
     }
     if (!no4) {
         dispatch_queue_attr_t feedback_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1505,7 +1541,7 @@ static void mtl_init_once(void) {
     if (no4) {
         const char *why = re ? re.localizedDescription.UTF8String : "";
         if (!atomic_load_explicit(&g_classic_ok, memory_order_relaxed)) { dm_session_events_end_boot_failed(); MDIE("the Metal device %s has no Metal 4 (%s%s%s), which the NVN layer needs; a virtual Mac's paravirtualized GPU has none", g_dev.name.UTF8String, no4, *why ? ": " : "", why); }
-        g_res = g_snap_res = nil; g_q4 = nil; g_classic = 1;
+        g_res = g_tmp_res = g_snap_res = nil; g_q4 = nil; g_classic = 1;
         g_ev = [g_dev newSharedEvent];
         g_keep = [NSMutableArray array];
         MLOG("[RED] Metal device %s has no Metal 4 (%s%s%s): the classic part only, nothing is presented (enough for a run-time shader capture)", g_dev.name.UTF8String, no4, *why ? ": " : "", why);
@@ -7666,7 +7702,7 @@ static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int 
     if (single) { g_up_page = buf; g_up_page_start = a; }
     g_up_src_made++;
     if (budget || up_combined()) g_up_src_bytes += b - a;
-    res_add(buf); [g_up_keep addObject:buf]; *off = (uint64_t)addr - a;
+    tmp_res_add(buf); [g_up_keep addObject:buf]; *off = (uint64_t)addr - a;
     return buf;
 }
 // A re-upload read every layer and level of a texture from guest memory when one page of it was written. Ocarina of Time fills a 1800x1380x8 RGBA8 array (38.5 MB) layer by layer
@@ -22702,48 +22738,111 @@ static NSData *warm_user_rows(NSData *raw, NSArray<NSString *> *priority, unsign
     return selected;
 }
 
-// Bounded startup preparation for repeated first-use stalls on indexed
-// pipelines. Only a player's own rows qualify. Run serially after prepare joins
-// and before warm_finish drops the shader dictionary, including on cached runs.
-static unsigned warm_user_preload(NSString *path, unsigned limit, int (*sample)(void), int render) {
+// Both passes are serial. In particular, multiple slow mesh states can
+// reference the same task function. Keep all work before warm_finish and
+// avoid racing the driver's pipeline acquisition or starting a compiler.
+typedef struct {
+    uint64_t start, avail, pressure, slow_ns;
+    unsigned cap, tried, hits, priority, slow_hits;
+    int timed_out, blocked;
+} warm_user_pass;
+
+// The ordinary mesh budget is two seconds. After the render pass has had
+// its turn, use up to 400 ms of unused render time to replace time actually
+// spent on learned mesh hits. Charge mesh overruns to that same spare time.
+// A driver call already under way can still finish past a soft deadline.
+static uint64_t warm_mesh_spare(uint64_t mesh_ns, uint64_t render_ns, uint64_t slow_ns) {
+    if (mesh_ns < 2000000000ull || mesh_ns >= 2500000000ull || render_ns >= 2500000000ull - mesh_ns) return 0;
+    return MIN(MIN(slow_ns, 400000000ull), 2500000000ull - mesh_ns - render_ns);
+}
+
+// Resume at the first unattempted normalized key. Both attempts and memory
+// usage stay relative to the original pass, including after render preload.
+static void warm_user_fill(warm_user_pass *p, NSArray<WarmTask *> *tasks, int (*sample)(void), int render, uint64_t limit_ns) {
+    const uint64_t room_limit = (render ? 32ull : 128ull) << 20;
+    p->timed_out = 0;
+    while (!p->blocked && p->tried < p->cap) {
+        if (atomic_load(&g_warm_stop) || atomic_load(&g_mp_cur) || atomic_load(&g_warm_budget_stop) ||
+            warm_mp_count(1) != p->pressure) { p->blocked = 1; break; }
+        uint64_t remaining = warm_avail_bytes();
+        if (remaining <= (1ull << 30) || (remaining < p->avail && p->avail - remaining > room_limit) ||
+            sample() > 1) { p->blocked = 1; break; }
+        uint64_t now = bp_now();
+        if (now - p->start >= limit_ns) { p->timed_out = 1; break; }
+        WarmTask *t = tasks[p->tried];
+        if (render) { @autoreleasepool { p->hits += warm_user_render_one(t); } }
+        else {
+            uint64_t before = atomic_load(&g_mtk_arch);
+            warm_task_impl(t, 1);
+            if (atomic_load(&g_mtk_arch) != before) {
+                p->hits++;
+                if (p->tried < p->priority) {
+                    p->slow_hits++;
+                    p->slow_ns += bp_now() - now;
+                }
+            }
+        }
+        p->tried++;
+    }
+}
+
+static NSArray<WarmTask *> *warm_user_begin(warm_user_pass *p, NSString *path, unsigned limit, int (*sample)(void), int render) {
     if (!limit || !path.length || g_pre_tool || !g_comp4 || atomic_load(&g_mp_cur) ||
-        atomic_load(&g_warm_stop) || !atomic_load(&g_warm_compile_only)) return 0;
-    if (limit > 64) limit = 64;
-    uint64_t begin = bp_now(), avail = warm_avail_bytes(), pressure = warm_mp_count(1);
-    if (avail <= (1ull << 30) || sample() > 1) {
+        atomic_load(&g_warm_stop) || atomic_load(&g_warm_budget_stop) || !atomic_load(&g_warm_compile_only)) return nil;
+    limit = MIN(limit, 64u);
+    p->start = bp_now(); p->avail = warm_avail_bytes(); p->pressure = warm_mp_count(1);
+    if (p->avail <= (1ull << 30) || sample() > 1) {
         MLOG("pipeline prepare: skipping optional %s preload under memory pressure or limited headroom", render ? "render" : "mesh");
-        return 0;
+        p->blocked = 1;
+        return nil;
     }
     NSData *raw = pso_manifest_read_data(path);
     NSArray<NSString *> *priority = render ? nil : mesh_priority_read(path);
-    if (!raw.length && !priority.count) return 0;
-    NSData *selected = warm_user_rows(raw, priority, limit, render, !render && mesh_priority_on());
-    if (priority.count) MLOG("pipeline prepare: prioritizing %lu slow mesh archive rows", (unsigned long)priority.count);
-    if (!selected.length) return 0;
+    if (!raw.length && !priority.count) return nil;
     int capped = atomic_load(&g_warm_capped);
-    NSArray<WarmTask *> *tasks = warm_parse_datas(@[selected], nil, 0, NULL, NULL);
-    atomic_store(&g_warm_capped, capped);
-    uint64_t before = atomic_load(&g_mtk_arch);
-    unsigned tried = 0, loaded = 0;
-    uint64_t time_limit = render ? 500000000ull : 2000000000ull;
-    uint64_t room_limit = (render ? 32ull : 128ull) << 20;
-    // Soft limits checked between archive calls. One driver call may finish later.
-    for (WarmTask *t in tasks) {
-        if (tried >= limit || atomic_load(&g_warm_stop) || atomic_load(&g_mp_cur) ||
-            warm_mp_count(1) != pressure || bp_now() - begin >= time_limit) break;
-        uint64_t remaining = warm_avail_bytes();
-        if (remaining <= (1ull << 30) || remaining + room_limit < avail || sample() > 1) break;
-        if (render) { @autoreleasepool { loaded += warm_user_render_one(t); } }
-        else warm_task_impl(t, 1);
-        tried++;
+    WarmSeen *seen = warm_seen_new();
+    NSArray<WarmTask *> *first = @[];
+    if (priority.count) {
+        NSData *slow = warm_user_rows(nil, priority, limit, 0, 0);
+        first = warm_parse_datas_ex(@[slow], nil, 0, NULL, NULL, seen, 0);
+        p->priority = (unsigned)first.count;
     }
-    if (!render) loaded = (unsigned)(atomic_load(&g_mtk_arch) - before);
-    MLOG("pipeline prepare: user %s archive hits %u of %u tried in %.1f ms", render ? "render" : "mesh", loaded, tried, (bp_now()-begin)/1e6);
-    return loaded;
+    // The same task shader and pipeline state can occur in both files.
+    NSData *normal = warm_user_rows(raw, nil, limit, render, !render && mesh_priority_on());
+    NSArray<WarmTask *> *rest = normal.length ? warm_parse_datas_ex(@[normal], nil, 0, NULL, NULL, seen, 0) : @[];
+    atomic_store(&g_warm_capped, capped);
+    NSArray<WarmTask *> *tasks = first.count ? [first arrayByAddingObjectsFromArray:rest] : rest;
+    p->cap = (unsigned)MIN(tasks.count, limit);
+    warm_user_fill(p, tasks, sample, render, render ? 500000000ull : 2000000000ull);
+    return tasks;
 }
 
-static unsigned warm_user_mesh(NSString *path, unsigned limit, int (*sample)(void)) {
-    return warm_user_preload(path, limit, sample, 0);
+static unsigned warm_user_pair(NSString *path, unsigned mesh_limit, unsigned render_limit, int (*sample)(void)) {
+    warm_user_pass mesh = {0}, render = {0};
+    NSArray<WarmTask *> *tasks = warm_user_begin(&mesh, path, mesh_limit, sample, 0);
+    uint64_t mesh_ns = mesh.start ? bp_now() - mesh.start : 0;
+    @autoreleasepool { warm_user_begin(&render, path, render_limit, sample, 1); }
+    uint64_t render_ns = render.start ? bp_now() - render.start : 0;
+    if (render.cap) MLOG("pipeline prepare: user render archive hits %u of %u tried in %.1f ms", render.hits, render.tried, render_ns/1e6);
+    unsigned initial = mesh.hits;
+    if (mesh.timed_out && mesh.tried >= mesh.priority && render.tried && !render.blocked) {
+        uint64_t extra = warm_mesh_spare(mesh_ns, render_ns, mesh.slow_ns);
+        if (extra) {
+            uint64_t resume = bp_now();
+            warm_user_fill(&mesh, tasks, sample, 0, MIN(2500000000ull, mesh_ns + render_ns + extra));
+            mesh_ns += bp_now() - resume;
+        }
+    }
+    if (mesh.priority) MLOG("pipeline prepare: slow mesh archive hits %u of %u tried in %.1f ms; %u additional mesh hits after render",
+                            mesh.slow_hits, MIN(mesh.tried, mesh.priority), mesh.slow_ns/1e6, mesh.hits - initial);
+    if (mesh.cap) MLOG("pipeline prepare: user mesh archive hits %u of %u tried in %.1f ms", mesh.hits, mesh.tried, mesh_ns/1e6);
+    return mesh.hits + render.hits;
+}
+static unsigned warm_user_limit(const char *name) {
+    const char *value = getenv(name);
+    if (!value || !*value) return 0;
+    char *end = NULL; long n = strtol(value, &end, 10);
+    return end && !*end && n > 0 && n <= 64 ? (unsigned)n : 0;
 }
 
 static void warm_finish(void) {
@@ -23845,16 +23944,8 @@ static void warm_start(void) {
         }
         if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
         if (compile_only && has_user && !explicit_manifest && !g_compact_enabled) {
-            const char *limit = getenv("DM_PSO_USER_MESH");
-            if (limit && *limit) {
-                char *end = NULL; long n = strtol(limit, &end, 10);
-                if (end && !*end && n > 0 && n <= 64) warm_user_mesh(user_path, (unsigned)n, vm_pressure_snapshot);
-            }
-            limit = getenv("DM_PSO_USER_RENDER");
-            if (limit && *limit) {
-                char *end = NULL; long n = strtol(limit, &end, 10);
-                if (end && !*end && n > 0 && n <= 64) warm_user_preload(user_path, (unsigned)n, vm_pressure_snapshot, 1);
-            }
+            warm_user_pair(user_path, warm_user_limit("DM_PSO_USER_MESH"),
+                           warm_user_limit("DM_PSO_USER_RENDER"), vm_pressure_snapshot);
         }
         warm_finish();
         if (use_kcache && new_recs.count && !atomic_load(&g_warm_stop)) {
@@ -39238,7 +39329,7 @@ static int up_mfx_encode(NvShader *cs) {
         defer_obj_release(prior); prior = nil;
     }
     g_fg_soft = blend;
-    if (root && asc_fg_on()) fg_frame(sc, color, out, &orr, cw, ch);
+    if (root && asc_fg_on()) fg_frame(sc, color, out, &orr, cw, ch, !sin && !track && e->in == color ? &e->in : NULL);
     g_up_mfx_straight[0] += sin; g_up_mfx_straight[1] += sout;
     if (!g_up_mfx_n++) MLOG("upscaler: first dispatch of %s drawn by MetalFX, %dx%d at %d,%d of %lux%lu (format %lu, %s) → %dx%d at %d,%d of %lux%lu (format %lu, %s)%s", cs->key, ir.width, ir.height, ir.xoffset, ir.yoffset,
                             (unsigned long)in.width, (unsigned long)in.height, (unsigned long)in.pixelFormat, sin ? "straight" : "copied", orr.width, orr.height, orr.xoffset, orr.yoffset, (unsigned long)out.width,

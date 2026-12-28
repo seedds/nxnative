@@ -125,15 +125,15 @@ static int open_run(NSString *root) {
         pso_key absent = key_at(vs, fs, 8);
         put(list, row_of(&absent));
         g_warm_avail_fn = mesh_room;
-        EXPECT("render: unindexed row stays cold even with a live base", 0, warm_user_preload(list, 1, mesh_normal, 1));
+        EXPECT("render: unindexed row stays cold even with a live base", 0, warm_user_pair(list, 0, 1, mesh_normal));
         EXPECT("render: no item queued for a miss", 0, g_warm_items.count);
         put(list, indexed_row);
-        EXPECT("render: zero disables", 0, warm_user_preload(list, 0, mesh_normal, 1));
-        EXPECT("render: pressure skips lookup", 0, warm_user_preload(list, 1, mesh_warning, 1));
+        EXPECT("render: zero disables", 0, warm_user_pair(list, 0, 0, mesh_normal));
+        EXPECT("render: pressure skips lookup", 0, warm_user_pair(list, 0, 1, mesh_warning));
         g_warm_avail_fn = mesh_low_room;
-        EXPECT("render: insufficient headroom skips lookup", 0, warm_user_preload(list, 1, mesh_normal, 1));
+        EXPECT("render: insufficient headroom skips lookup", 0, warm_user_pair(list, 0, 1, mesh_normal));
         g_warm_avail_fn = mesh_room;
-        EXPECT("render: specialize one indexed base", 1, warm_user_preload(list, 1, mesh_normal, 1));
+        EXPECT("render: specialize one indexed base", 1, warm_user_pair(list, 0, 1, mesh_normal));
         g_warm_avail_fn = NULL;
         EXPECT("render: no new base compiled", before, g_pb_built);
         EXPECT("render: does not change progress or cap", 1, !atomic_load(&g_warm_done) && atomic_load(&g_warm_capped));
@@ -158,13 +158,13 @@ static int open_mesh_run(NSString *list) {
     warm_load_begin();
     atomic_store(&g_warm_compile_only, 1);
     atomic_store(&g_warm_capped, 1);
-    EXPECT("disabled preload leaves warm state alone", 0, warm_user_mesh(list, 0, mesh_normal));
+    EXPECT("disabled preload leaves warm state alone", 0, warm_user_pair(list, 0, 0, mesh_normal));
     g_warm_avail_fn = mesh_low_room;
-    EXPECT("low working set headroom skips lookup", 0, warm_user_mesh(list, 1, mesh_normal));
+    EXPECT("low working set headroom skips lookup", 0, warm_user_pair(list, 1, 0, mesh_normal));
     g_warm_avail_fn = mesh_room;
-    EXPECT("existing system warning skips lookup before a dispatch event", 0, warm_user_mesh(list, 1, mesh_warning));
+    EXPECT("existing system warning skips lookup before a dispatch event", 0, warm_user_pair(list, 1, 0, mesh_warning));
     atomic_store(&g_mp_cur, 1);
-    EXPECT("pressure skips lookup", 0, warm_user_mesh(list, 1, mesh_normal));
+    EXPECT("pressure skips lookup", 0, warm_user_pair(list, 1, 0, mesh_normal));
     atomic_store(&g_mp_cur, 0);
     uint64_t prior = g_mtk_built;
     NSString *missing = [list stringByAppendingString:@".miss"];
@@ -172,7 +172,7 @@ static int open_mesh_run(NSString *list) {
     pso_skey alt; char hex[sizeof alt * 2 + 1];
     pso_skey_from(&other, ms, fs, 0, NULL, &alt); pso_skey_hex(&alt, hex);
     put(missing, [NSString stringWithFormat:@"M\twarm-ts\t%s\n", hex]);
-    EXPECT("different pixel format stays cold", 0, warm_user_mesh(missing, 1, mesh_normal));
+    EXPECT("different pixel format stays cold", 0, warm_user_pair(missing, 1, 0, mesh_normal));
     EXPECT("unindexed variant publishes no pipeline", 0, g_warm_items.count);
     setenv("DM_PSO_MESH_PRIORITY", "1", 1);
     NSData *ordered = [@"M\ta\nR\tx\nM\tb\nM\tc\nM\td\nM\te\nM\tf" dataUsingEncoding:NSUTF8StringEncoding];
@@ -204,11 +204,39 @@ static int open_mesh_run(NSString *list) {
     EXPECT("save retains exact recent rows", MESH_PRIORITY_MAX, mesh_priority_read(missing).count);
     EXPECT("newest row wins", 1, [mesh_priority_read(missing).firstObject hasPrefix:@"M\twarm-ts\t"]);
     EXPECT("original file untouched", 1, [[NSString stringWithContentsOfFile:missing encoding:NSUTF8StringEncoding error:nil] hasPrefix:@"M\twarm-ts\t"]);
-    EXPECT("pressure wins over slow rows", 0, warm_user_mesh(missing, 1, mesh_warning));
+    EXPECT("pressure wins over slow rows", 0, warm_user_pair(missing, 1, 0, mesh_warning));
     setenv("DM_PSO_MESH_PRIORITY","0",1);
-    EXPECT("switch restores original order", 0, warm_user_mesh(missing, 1, mesh_normal));
+    EXPECT("switch restores original order", 0, warm_user_pair(missing, 1, 0, mesh_normal));
     setenv("DM_PSO_MESH_PRIORITY","1",1);
-    EXPECT("one exact archive hit precedes missing ordinary row", 1, warm_user_mesh(missing, 1, mesh_normal));
+    // One exact row is also present in the ordinary list. A shared seen
+    // set must filter it before the second pass can spend its spare time.
+    NSString *exactRow = mesh_priority_read(missing).firstObject;
+    NSString *missRow = [NSString stringWithContentsOfFile:missing encoding:NSUTF8StringEncoding error:nil];
+    put(missing, [NSString stringWithFormat:@"%@\n%@", exactRow, missRow]);
+    warm_user_pass m = {0};
+    NSArray<WarmTask *> *tasks = warm_user_begin(&m, missing, 2, mesh_normal, 0);
+    EXPECT("one valid priority row", 1, m.priority);
+    EXPECT("exact priority hit precedes missing ordinary row", 1, m.slow_hits);
+    EXPECT("same row in history and ordinary list acquired once", 1, m.hits);
+    EXPECT("both states remain distinct", 2, tasks.count);
+    EXPECT("priority task is issued once", 1, g_warm_items.count);
+    // Exercise the continuation with a simulated prior hit. Only the miss
+    // remains; replaying the first row would publish a second warm item.
+    m.tried = 1;
+    warm_user_fill(&m, tasks, mesh_normal, 0, 0);
+    EXPECT("exhausted time leaves next candidate untouched", 1, m.timed_out && m.tried == 1);
+    warm_user_pass pressure = m;
+    warm_user_fill(&pressure, tasks, mesh_warning, 0, UINT64_MAX);
+    EXPECT("a warning stops resume", 1, pressure.blocked && pressure.tried == 1);
+    warm_user_fill(&pressure, tasks, mesh_normal, 0, UINT64_MAX);
+    EXPECT("pressure stop sticks through resume", 1, pressure.tried);
+    warm_user_pass room = m;
+    room.avail += (128ull << 20) + 1;
+    warm_user_fill(&room, tasks, mesh_normal, 0, UINT64_MAX);
+    EXPECT("original memory budget is retained on resume", 1, room.blocked && room.tried == 1);
+    warm_user_fill(&m, tasks, mesh_normal, 0, UINT64_MAX);
+    EXPECT("only the missing state remains after continuation", 1, m.tried == 2 && m.hits == 1 && !m.blocked);
+    EXPECT("no repeated acquisition on resume", 1, g_warm_items.count);
     g_warm_avail_fn = NULL;
     EXPECT("preload keeps existing cap", 1, atomic_load(&g_warm_capped));
     EXPECT("no live compilation", prior, g_mtk_built);
@@ -230,6 +258,14 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     if (argc >= 3 && !strcmp(argv[1], "--open")) { mtl_init(); shmap_load(); return open_run(@(argv[2])); }
     if (argc >= 3 && !strcmp(argv[1], "--open-mesh")) { mtl_init(); shmap_load(); return open_mesh_run(@(argv[2])); }
+    const uint64_t ms = 1000000ull;
+    EXPECT("no extra time without learned hits", 0, warm_mesh_spare(2030*ms, 85*ms, 0));
+    EXPECT("learned time is a hard credit ceiling", 50*ms, warm_mesh_spare(2030*ms, 85*ms, 50*ms));
+    EXPECT("mesh overrun charged against render slack", 385*ms, warm_mesh_spare(2030*ms, 85*ms, 550*ms));
+    EXPECT("never borrow over 400 ms", 400*ms, warm_mesh_spare(2000*ms, 5*ms, 900*ms));
+    EXPECT("full render budget prevents more mesh work", 0, warm_mesh_spare(2000*ms, 500*ms, 900*ms));
+    EXPECT("mesh overrun drains slack", 0, warm_mesh_spare(2600*ms, 20*ms, 900*ms));
+    EXPECT("only an expired first budget qualifies", 0, warm_mesh_spare(1000*ms, 20*ms, 900*ms));
     NSMutableSet<NSData *> *ids = [NSMutableSet set];
     pso_record_index(ids, [@"# ignored\nR\ta\n\nR\ta\nM\tb" dataUsingEncoding:NSUTF8StringEncoding]);
     EXPECT("record index skips comments, blank lines and duplicates", 2, ids.count);

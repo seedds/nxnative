@@ -6898,7 +6898,12 @@ static void up_slot_held_sync(void) {
     atomic_store_explicit(&g_up_slot_held_bytes, held, memory_order_relaxed);
 }
 static size_t g_up_slot_want[3], g_up_batch_bytes; static int g_up_over_used;
-static uint64_t g_up_combined_splits;
+static uint64_t g_up_combined_splits, g_up_page_hits, g_up_reserved_batches, g_up_oversize;
+static size_t g_up_reserved_peak;
+// One most recent single-page source, read-only and owned by g_up_keep.
+// No lookahead, extra pinned pages or reuse across command buffers.
+static id<MTLBuffer> g_up_page;
+static uintptr_t g_up_page_start;
 static size_t g_up_src_bytes;   // page-rounded bytes of the open batch's zero-copy sources
 static size_t up_src_budget(void) {
     static size_t bytes = SIZE_MAX;
@@ -7089,7 +7094,24 @@ static void up_flush(void) {
     NSMutableArray *staging = g_up_keep;
     if (g_up_block && !up_retained(g_up_block, slot)) [staging addObject:g_up_block];
     NSMutableArray *views = g_up_views; g_up_views = nil;
+    g_up_page = nil;
     g_up_keep = nil; g_up_block = nil;
+    if (up_combined() && (g_up_src_bytes || g_up_staging_bytes)) {
+        // Per-batch reservation only. Destination textures and other in-flight
+        // batches remain outside this figure. Report on the owner thread.
+        size_t charge = g_up_src_bytes + g_up_staging_bytes;
+        g_up_reserved_batches++;
+        g_up_reserved_peak = MAX(g_up_reserved_peak, charge);
+        if (charge > UP_BATCH_BYTES) g_up_oversize++;
+        static uint64_t said_ns, splits;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (!said_ns || now - said_ns >= (splits != g_up_combined_splits ? 1000000000ull : 10000000000ull)) {
+            said_ns = now; splits = g_up_combined_splits;
+            MLOG("upload batches: %llu charged, %llu splits, %llu above target, peak %zu KiB, %llu source pages reused",
+                 (unsigned long long)g_up_reserved_batches, (unsigned long long)splits, (unsigned long long)g_up_oversize,
+                 g_up_reserved_peak >> 10, (unsigned long long)g_up_page_hits);
+        }
+    }
     g_up_block_off = g_up_block_size = g_up_staging_bytes = 0;
     NSMutableSet *targets = [NSMutableSet setWithArray:g_up_texs]; for (int i = 0; i < g_nup_blits; i++) if (g_up_blits[i].dst) [targets addObject:g_up_blits[i].dst];
     NSArray *dsts = targets.allObjects;
@@ -7626,15 +7648,22 @@ static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int 
     if (len > UINTPTR_MAX - (pg - 1) || addr > UINTPTR_MAX - (pg - 1) - len) return nil;
     uintptr_t b = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);
     size_t budget = up_src_budget();
-    if (may_split && up_combined() && up_over_budget(g_up_src_bytes, g_up_staging_bytes, in ? b - a : 0, up_scratch_extra(scratch))) {
+    int single = may_split && in && b - a == pg && up_combined();
+    int reuse = single && g_up_page && g_up_page_start == a;
+    if (may_split && up_combined() && up_over_budget(g_up_src_bytes, g_up_staging_bytes, in && !reuse ? b - a : 0, up_scratch_extra(scratch))) {
         g_up_combined_splits++;
         up_flush();
         up_begin();
+    } else if (reuse) {
+        *off = (uint64_t)addr - a;
+        g_up_page_hits++;
+        return g_up_page;
     }
     if (!in) return nil;
     if (may_split && budget && g_up_src_bytes && b - a > budget - MIN(g_up_src_bytes, budget)) { up_flush(); up_begin(); }
     id<MTLBuffer> buf = [g_dev newBufferWithBytesNoCopy:(void *)a length:b - a options:MTLResourceStorageModeShared deallocator:nil];
     if (!buf) return nil;
+    if (single) { g_up_page = buf; g_up_page_start = a; }
     g_up_src_made++;
     if (budget || up_combined()) g_up_src_bytes += b - a;
     res_add(buf); [g_up_keep addObject:buf]; *off = (uint64_t)addr - a;
@@ -22631,6 +22660,48 @@ static void mesh_priority_save(NSString *path) {
         MLOG("mesh priority: could not save optional local hints");
 }
 
+// The user manifest is append-only. Retain common startup rows and mix
+// in one recent discovery per three ordinary mesh candidates. The time
+// limit can expire well before row 64. Exact measured stalls always lead.
+// Keep only byte ranges into raw. warm_parse_datas validates and deduplicates
+// the resulting rows by normalized state AND task shader before any lookup.
+static NSData *warm_user_rows(NSData *raw, NSArray<NSString *> *priority, unsigned limit, int render, int recent) {
+    NSMutableData *selected = [NSMutableData data];
+    for (NSString *row in priority) {
+        [selected appendData:[row dataUsingEncoding:NSUTF8StringEncoding]];
+        [selected appendBytes:"\n" length:1];
+    }
+    if (!raw.length || !limit) return selected;
+    const char *start = raw.bytes, *p = start, *end = p + raw.length;
+    NSRange head[4 * 64], tail[MESH_PRIORITY_MAX];
+    unsigned rows = 0, total = 0;
+    unsigned cap = 4 * MIN(limit, 64u);
+    while (p < end) {
+        const char *e = memchr(p, '\n', end - p);
+        size_t n = (size_t)((e ?: end) - p);
+        if (n >= 3 && p[0] == (render ? 'R' : 'M') && p[1] == '\t' && n <= 2 * sizeof(pso_skey) + 128) {
+            NSRange row = NSMakeRange(p - start, n);
+            if (rows < cap) head[rows++] = row;
+            tail[total++ % MESH_PRIORITY_MAX] = row;
+            if (rows == cap && !recent) break;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    unsigned last = total, used = 0;
+    for (unsigned i = 0; i < rows && i < last; i++) {
+        [selected appendBytes:start + head[i].location length:head[i].length];
+        [selected appendBytes:"\n" length:1];
+        if (recent && total > limit && i % 2 && used < MESH_PRIORITY_MAX && i + 1 < last) {
+            NSRange row = tail[--last % MESH_PRIORITY_MAX];
+            [selected appendBytes:start + row.location length:row.length];
+            [selected appendBytes:"\n" length:1];
+            used++;
+        }
+    }
+    return selected;
+}
+
 // Bounded startup preparation for repeated first-use stalls on indexed
 // pipelines. Only a player's own rows qualify. Run serially after prepare joins
 // and before warm_finish drops the shader dictionary, including on cached runs.
@@ -22646,25 +22717,8 @@ static unsigned warm_user_preload(NSString *path, unsigned limit, int (*sample)(
     NSData *raw = pso_manifest_read_data(path);
     NSArray<NSString *> *priority = render ? nil : mesh_priority_read(path);
     if (!raw.length && !priority.count) return 0;
-    if (!raw.length) raw = [NSData dataWithBytes:"" length:1];
-    // Bound the temporary list even if the player has a very long history.
-    NSMutableData *selected = [NSMutableData data];
-    for (NSString *row in priority) {
-        [selected appendData:[row dataUsingEncoding:NSUTF8StringEncoding]];
-        [selected appendBytes:"\n" length:1];
-    }
+    NSData *selected = warm_user_rows(raw, priority, limit, render, !render && mesh_priority_on());
     if (priority.count) MLOG("pipeline prepare: prioritizing %lu slow mesh archive rows", (unsigned long)priority.count);
-    const char *p = raw.bytes, *end = p + raw.length;
-    unsigned rows = 0;
-    while (p < end && rows < 4 * limit) {
-        const char *e = memchr(p, '\n', end - p);
-        size_t n = (size_t)((e ?: end) - p);
-        if (n >= 3 && p[0] == (render ? 'R' : 'M') && p[1] == '\t' && n <= 2 * sizeof(pso_skey) + 128) {
-            [selected appendBytes:p length:n]; [selected appendBytes:"\n" length:1]; rows++;
-        }
-        if (!e) break;
-        p = e + 1;
-    }
     if (!selected.length) return 0;
     int capped = atomic_load(&g_warm_capped);
     NSArray<WarmTask *> *tasks = warm_parse_datas(@[selected], nil, 0, NULL, NULL);

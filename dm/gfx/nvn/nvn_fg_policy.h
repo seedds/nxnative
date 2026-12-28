@@ -129,6 +129,13 @@ static inline uint64_t dm_fg_phase_credit(uint64_t sample_prefix, uint64_t live_
     return n < total-downstream ? n : total-downstream;
 }
 
+// Sample only work already admitted. When scaled frames are sparse,
+// refresh on the next opportunity after the one-second cost window.
+static inline int dm_fg_sample_due(uint64_t attempt, uint64_t next, uint64_t now, uint64_t last) {
+    if (next == UINT64_MAX || now < last) return 0;
+    return attempt >= next || (last && now - last >= 1000000000ull);
+}
+
 // Timing markers use a GPU counter clock. Keep durations separate from
 // absolute presentation times. Reject invalidated and unwritten counters.
 static inline int dm_fg_phase_ns(uint64_t a, uint64_t b, uint64_t hz, uint64_t *duration) {

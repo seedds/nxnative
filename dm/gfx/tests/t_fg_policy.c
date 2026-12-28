@@ -20,6 +20,12 @@ static dm_fg_admission good(void) {
 }
 
 static void admission(void) {
+    CHECK(dm_fg_sample_due(1,0,100,0), "first scaled opportunity");
+    CHECK(!dm_fg_sample_due(15,16,1999999999,1000000000), "cost window still current");
+    CHECK(dm_fg_sample_due(15,16,2000000000,1000000000), "refresh after sparse generation");
+    CHECK(dm_fg_sample_due(16,16,1500000000,1000000000), "preserve normal sampling interval");
+    CHECK(!dm_fg_sample_due(16,16,999,1000), "clock reversal cannot force a sample");
+    CHECK(!dm_fg_sample_due(16,UINT64_MAX,3000000000,1), "failed counter heap remains disabled");
     CHECK(dm_fg_base_eligible(30), "30 fps cap survives fine pacing");
     CHECK(!dm_fg_base_eligible(0) && !dm_fg_base_eligible(40) && !dm_fg_base_eligible(60)
            && !dm_fg_base_eligible(120), "uncapped, movie and higher base rates are ineligible");

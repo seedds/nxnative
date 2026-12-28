@@ -175,6 +175,18 @@ static int open_mesh_run(NSString *list) {
     EXPECT("different pixel format stays cold", 0, warm_user_mesh(missing, 1, mesh_normal));
     EXPECT("unindexed variant publishes no pipeline", 0, g_warm_items.count);
     setenv("DM_PSO_MESH_PRIORITY", "1", 1);
+    NSData *ordered = [@"M\ta\nR\tx\nM\tb\nM\tc\nM\td\nM\te\nM\tf" dataUsingEncoding:NSUTF8StringEncoding];
+    EXPECT("slow first, newest every third, never overlap", 1,
+           [warm_user_rows(ordered, @[@"M\ts"], 4, 0, 1) isEqualToData:[@"M\ts\nM\ta\nM\tb\nM\tf\nM\tc\nM\td\nM\te\n" dataUsingEncoding:NSUTF8StringEncoding]]);
+    EXPECT("disabled keeps original order", 1, [warm_user_rows(ordered, nil, 4, 0, 0)
+           isEqualToData:[@"M\ta\nM\tb\nM\tc\nM\td\nM\te\nM\tf\n" dataUsingEncoding:NSUTF8StringEncoding]]);
+    EXPECT("render rows stay separate", 1, [warm_user_rows(ordered, nil, 4, 1, 0)
+           isEqualToData:[@"R\tx\n" dataUsingEncoding:NSUTF8StringEncoding]]);
+    NSMutableString *many = [NSMutableString string];
+    for (int i = 0; i < 301; ++i) [many appendFormat:@"M\t%d\n", i];
+    NSString *mixed = [[NSString alloc] initWithData:warm_user_rows([many dataUsingEncoding:NSUTF8StringEncoding], nil, 64, 0, 1) encoding:NSUTF8StringEncoding];
+    EXPECT("ring wraps beyond candidate cap", 1, [mixed hasPrefix:@"M\t0\nM\t1\nM\t300\nM\t2\nM\t3\nM\t299\n"] &&
+           [mixed containsString:@"M\t285\n"] && ![mixed containsString:@"M\t284\n"]);
     pso_skey exact; pso_skey_from(&mk, ms, fs, 0, NULL, &exact); pso_skey_hex(&exact, hex);
     mesh_priority_note(0, 80000000, "warm-ts", hex);
     mesh_priority_note(1, 33333333, "warm-ts", hex);

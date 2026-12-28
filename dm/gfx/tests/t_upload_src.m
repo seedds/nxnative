@@ -75,6 +75,23 @@ int main(void) { @autoreleasepool {
     printf("small: %llu source buffers for 8 textures, %u batches\n", (unsigned long long)made, batches);
     CHECK("one zero-copy source buffer per texture in one batch", made == 8 && batches == 1);
 
+    // Two independent textures in a shared host page. Check the nonzero
+    // offset in the GPU result, then start a new batch on the same page.
+    upl tiny[3];
+    size_t step = getpagesize() / 4;
+    for (int i = 0; i < 3; i++) {
+        make(&tiny[i], mem, &pool, (size_t)(17u << 20) + i * step, 16, 8, 801 + i);
+        CHECK("small texture fits a quarter page", tiny[i].t.L.size <= step);
+    }
+    uint64_t hits = g_up_page_hits;
+    upload_all(tiny, 2, &made, &batches);
+    CHECK("page sharing respects policy", batches == 1 && made == (up_combined() ? 1 : 2));
+    CHECK("only count real reuse", g_up_page_hits == hits + (unsigned)up_combined());
+    CHECK("page reference cleared at flush", !g_up_page);
+    upload_all(tiny + 2, 1, &made, &batches);
+    CHECK("next batch registers the same page again", made == 1 && batches == 1);
+    for (int i = 0; i < 3; i++) { mtl_tex_release(&tiny[i].t); free(tiny[i].ref); }
+
     upl incoming;
     make(&incoming, mem, &pool, 9u << 20, small[0].t.d.width, small[0].t.d.height, 99);
     mtl_sub_begin();

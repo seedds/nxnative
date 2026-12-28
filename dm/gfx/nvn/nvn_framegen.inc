@@ -33,6 +33,7 @@ static _Atomic uint64_t g_fg_decisions[DM_FG_MISSED_DEADLINE + 1];
 static _Atomic uint64_t g_fg_prefix_used, g_fg_overlap_capped;
 static _Atomic uint64_t g_fg_saved_captures, g_fg_warmups;
 static _Atomic uint64_t g_fg_expired, g_fg_incomplete, g_fg_phase_miss, g_fg_drawable_miss;
+static _Atomic uint64_t g_fg_before_draw, g_fg_wait_draw, g_fg_cadence_draw, g_fg_encode_draw;
 static _Atomic int g_fg_fallback;
 static uint64_t g_fg_reserved_epoch, g_fg_reserved_real_ns; // g_pq_mu; protects pair order before presented callbacks
 enum { FG_COST_COMPOSITION, FG_COST_PRESENTATION, FG_COST_COUNT };
@@ -51,6 +52,11 @@ static int fg_finish(uint64_t id, dm_fg_outcome outcome) {
 }
 static void fg_late_at(uint64_t id, _Atomic uint64_t *stage) {
     if (fg_finish(id, DM_FG_REJECTED_LATE)) atomic_fetch_add(stage,1);
+}
+static void fg_drawable_late(uint64_t id, _Atomic uint64_t *reason) {
+    if (!fg_finish(id, DM_FG_REJECTED_LATE)) return;
+    atomic_fetch_add(&g_fg_drawable_miss,1);
+    atomic_fetch_add(reason,1);
 }
 uint64_t mtl_generated_frame_count(void) { return atomic_load(&g_fg_presented); }
 static _Atomic int g_asc_temporal;
@@ -302,10 +308,10 @@ static void fg_barrier(void) {   // as up_mfx_encode: MetalFX opens encoders of 
 // introducing a GPU wait. A single heap stays alive for the renderer's
 // lifetime. Never resolve or reuse it until the tagged frame has retired.
 static id<MTL4CounterHeap> g_fg_phase_heap;
-static uint64_t g_fg_phase_pending, g_fg_phase_next;
+static uint64_t g_fg_phase_pending, g_fg_phase_next, g_fg_phase_last_ns;
 static NSUInteger g_fg_phase_iw, g_fg_phase_ih, g_fg_phase_ow, g_fg_phase_oh;
-static id<MTL4CounterHeap> fg_phase_begin(uint64_t frame, uint64_t attempt) {
-    if (!frame || g_fg_phase_pending || attempt < g_fg_phase_next || rec_on()) return nil;
+static id<MTL4CounterHeap> fg_phase_begin(uint64_t frame, uint64_t attempt, uint64_t now) {
+    if (!frame || g_fg_phase_pending || !dm_fg_sample_due(attempt,g_fg_phase_next,now,g_fg_phase_last_ns) || rec_on()) return nil;
     if (!g_fg_phase_heap) {
         MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
         hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 2;
@@ -316,6 +322,7 @@ static id<MTL4CounterHeap> fg_phase_begin(uint64_t frame, uint64_t attempt) {
     [g_fg_phase_heap invalidateCounterRange:NSMakeRange(0,2)];
     g_fg_phase_pending = frame;
     g_fg_phase_iw=FG.iw; g_fg_phase_ih=FG.ih; g_fg_phase_ow=FG.ow; g_fg_phase_oh=FG.oh;
+    g_fg_phase_last_ns = now;
     g_fg_phase_next = attempt + 16;
     return g_fg_phase_heap;
 }
@@ -531,7 +538,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         int reset = FG.warm == 0 || dm_fg_history_reset((uint64_t)f,(uint64_t)FG.last_frame,(uint64_t)FG.last_encoded_frame,FG.prev_ok);
         float nearp = FG.cam[56], farp = FG.cam[57], fov = vertical * 57.29578f, aspect = cameraAspect;
         int scale_output = g_fg_upto == 4 || (g_fg_upto >= 5 && FG.warm >= 2);
-        id<MTL4CounterHeap> marks = scale_output && !asc_mid_pso ? fg_phase_begin((uint64_t)f,next) : nil;
+        id<MTL4CounterHeap> marks = scale_output && !asc_mid_pso ? fg_phase_begin((uint64_t)f,next,now) : nil;
         if (g_fg_upto >= 3) {
         fg_barrier();
         if (asc_mid_pso) {
@@ -729,6 +736,9 @@ static void fg_shown(int gen, double tt, double tin) {
              (unsigned long long)atomic_load(&g_fg_saved_captures), (unsigned long long)atomic_load(&g_fg_warmups),
              (unsigned long long)atomic_load(&g_fg_expired), (unsigned long long)atomic_load(&g_fg_incomplete),
              (unsigned long long)atomic_load(&g_fg_phase_miss), (unsigned long long)atomic_load(&g_fg_drawable_miss));
+        MLOG("frame generation drawable misses: %llu before request, %llu acquiring, %llu cadence or deadline, %llu encoding",
+             (unsigned long long)atomic_load(&g_fg_before_draw), (unsigned long long)atomic_load(&g_fg_wait_draw),
+             (unsigned long long)atomic_load(&g_fg_cadence_draw), (unsigned long long)atomic_load(&g_fg_encode_draw));
         MLOG("frame generation totals: %llu early skips, %llu submitted, %llu presented",
              (unsigned long long)atomic_load(&g_fg_budget_skips),
              (unsigned long long)atomic_load(&g_fg_accepted),
@@ -758,7 +768,7 @@ static void fg_shown(int gen, double tt, double tin) {
 // own (two, in turn), as #2241 gives the picture after a generated frame one, so neither present waits for the other's GPU work
 static id<MTL4CommandAllocator> g_fg_palloc[2]; static id<MTL4CommandBuffer> g_fg_pcb[2]; static id<MTLBuffer> g_fg_puv[2]; static uint64_t g_fg_pfence[2], g_fg_pdone[2], g_fg_pseq;
 static int present_gen(const tex_t *t, double target, double deadline, int slot, uint64_t attempt, const int crop[4]) {
-    if (!(target>0 && deadline>0) || CACurrentMediaTime()>=target) { fg_late_at(attempt,&g_fg_drawable_miss); return 0; }
+    if (!(target>0 && deadline>0) || CACurrentMediaTime()>=target) { fg_drawable_late(attempt,&g_fg_before_draw); return 0; }
     id<MTLTexture> src = tex_mtl(t);
     if (!src || dm_focus_now() != 1 || atomic_load(&g_gpu_lost)) return 0;
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
@@ -774,13 +784,17 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     BOOL busy = g_fg_pdone[i] < g_fg_pfence[i];
     pthread_mutex_unlock(&g_pq_mu);
     if (busy) return 0;
+    // Pipeline setup and residency commits can consume the remaining
+    // slack. Never request a drawable for an already expired target.
+    if (CACurrentMediaTime() >= target) { fg_drawable_late(attempt,&g_fg_before_draw); return 0; }
     id<CAMetalDrawable> dr = [layer nextDrawable];
+    double acquired = CACurrentMediaTime();
     if (!dr || dr.texture.pixelFormat != layer.pixelFormat) return 0;
     double tick=0,refresh=0; uint64_t epoch=0;
     int cadence=front_framegen_timing_epoch(&tick,&refresh,&epoch);
     dm_fg_cadence c={epoch,tick>0?(uint64_t)(tick*1e9):0,refresh>0?(uint64_t)(refresh*1e9):0};
     if (!cadence || !dm_fg_pair_valid(&FG.win_pair[slot],&c,(uint64_t)(CACurrentMediaTime()*1e9),500000) || target>deadline+1e-9) {
-        fg_late_at(attempt,&g_fg_drawable_miss); return 0;
+        fg_drawable_late(attempt,acquired >= target ? &g_fg_wait_draw : &g_fg_cadence_draw); return 0;
     }
 
     [g_fg_palloc[i] reset];
@@ -789,7 +803,7 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     [cb beginCommandBufferWithAllocator:g_fg_palloc[i]];
     int kind = present_encode_m4(cb, src, dr.texture, crop, g_fg_puv[i], &g_fx_present);
     cb_end(cb, layer.residencySet);
-    if (!kind || CACurrentMediaTime()>=target) { [g_q4 signalDrawable:dr]; if (kind) fg_late_at(attempt,&g_fg_drawable_miss); return 0; }
+    if (!kind || CACurrentMediaTime()>=target) { [g_q4 signalDrawable:dr]; if (kind) fg_drawable_late(attempt,&g_fg_encode_draw); return 0; }
     MTL4CommitOptions *o = [MTL4CommitOptions new];
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         if (!fb.error) fg_cost_note(FG_COST_PRESENTATION,attempt,fb.GPUStartTime,fb.GPUEndTime);

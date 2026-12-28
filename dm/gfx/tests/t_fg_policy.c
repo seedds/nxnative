@@ -260,8 +260,47 @@ static void phase_timing(void) {
     CHECK(dm_fg_admit(&m)==DM_FG_GPU_BUDGET,"tail cost overflow cannot admit a candidate");
 }
 
+static void capture_only(void) {
+    dm_fg_admission a = good();
+    a.sample_has_generation = a.sample_is_same_generated_path = 1;
+    a.sample_total_ns = 32000000;
+    a.additional_gpu_ns = 0;
+    a.excluded_gpu_ns = 1800000;
+    a.deadline_ns = a.now_ns + 32000000;
+    a.predicted_ready_ns = a.now_ns + 33200000;
+    CHECK(dm_fg_admit(&a)==DM_FG_GPU_BUDGET,"copy must not admit a full generation pass");
+    CHECK(dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"narrow GPU miss keeps genuine colour and depth only");
+    CHECK(dm_fg_history_reset(301,300,299,1),"capture-only recovery must reset MetalFX");
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,1),"no repeated capture during initial warmup");
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,293,3),"copy rate limit");
+    CHECK(dm_fg_capture_only(&a,dm_fg_admit(&a),300,292,3),"copy cooldown expires");
+    a.queued_real_frames = 2;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"budget miss cannot hide a queue backlog");
+    a.queued_real_frames = 0;
+    a.sample_total_ns = 32500000;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"native margin protected");
+    a.sample_total_ns = 32000000; a.excluded_gpu_ns = 2500000;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"large GPU misses fail closed");
+    a.excluded_gpu_ns = UINT64_MAX;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"malformed tail cannot buy headroom");
+    a.excluded_gpu_ns = 1000000;
+    CHECK(dm_fg_admit(&a)==DM_FG_MISSED_DEADLINE && dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),
+          "copy only on a small deadline miss");
+    a.deadline_ns -= 1000000;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"large deadline miss");
+    a.deadline_ns = a.now_ns;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"expired deadline");
+    a.deadline_ns = a.now_ns + 32000000;
+    a.sample_end_ns = 1;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"stale timing");
+    a.sample_end_ns = a.now_ns; a.cadence_valid = 0;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"cadence loss");
+    a.cadence_valid = 1; a.sample_has_generation = a.sample_is_same_generated_path = 0;
+    CHECK(!dm_fg_capture_only(&a,dm_fg_admit(&a),300,0,2),"baseline timing is insufficient");
+}
+
 int main(void) {
-    phase_timing(); classic_pairs();
+    capture_only(); phase_timing(); classic_pairs();
     admission(); ownership(); outcomes(); latency(); pair_timing(); history_and_cost(); camera_shape();
     printf("frame-generation policy: %d checks, %d failed\n", checks, failures);
     return failures != 0;

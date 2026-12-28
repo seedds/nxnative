@@ -33,7 +33,22 @@ static void finish(void) {
     up_wait_zero(&g_up_pending, WS_DIAG);
 }
 
+static int pressure_sample, polls;
+static int pressure_read(void) { polls++; return pressure_sample; }
 int main(void) { @autoreleasepool {
+    up_pressure_state ps = {0};
+    const uint64_t sec = 1000000000ull;
+    pressure_sample = 2;
+    CHECK(!up_pressure_ready(&ps, sec, pressure_read) && !up_pressure_ready(&ps, sec+1, pressure_read) && polls==1, "sample no more than once per second");
+    CHECK(!up_pressure_ready(&ps, 2*sec, pressure_read), "two warnings are insufficient");
+    pressure_sample = 0;
+    CHECK(!up_pressure_ready(&ps, 3*sec, pressure_read) && !ps.warnings, "unavailable sample resets the streak");
+    pressure_sample = 4;
+    CHECK(!up_pressure_ready(&ps, 4*sec, pressure_read) && !up_pressure_ready(&ps, 7*sec, pressure_read) && ps.warnings==1, "pause expires stale warnings");
+    pressure_sample = 2;
+    CHECK(!up_pressure_ready(&ps, 8*sec, pressure_read) && up_pressure_ready(&ps, 9*sec, pressure_read), "three consecutive pressure samples enable one sweep");
+    pressure_sample = 1;
+    CHECK(!up_pressure_ready(&ps, 10*sec, pressure_read) && !ps.warnings, "normal pressure stops sweeping");
     mtl_init();
     uint64_t idle = up_idle_period();
     const char *env = getenv("DM_NVN_UPLOAD_IDLE_MS");
@@ -59,6 +74,7 @@ int main(void) { @autoreleasepool {
         CHECK(primary[s].length == UP_BLOCK_SIZE && overflow[s].length == UP_BLOCK_SIZE, "burst fills both retained blocks");
         g_up_idle_slot[s].used_ns = expired;
     }
+    up_idle_sweep(now + 12*sec, 10*sec, 1);
     mtl_sub_begin();
     for (unsigned s = 0; s < 3; s++) {
         CHECK(atomic_load(&g_up_alloc_busy[s]), "upload is still pending behind the gate");
@@ -102,6 +118,26 @@ int main(void) { @autoreleasepool {
               [g_res containsAllocation:primary[0]] && [g_res containsAllocation:overflow[0]], "zero keeps both completed blocks resident after expiry");
     }
     finish();
+
+    if (!idle) {
+        now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        for (unsigned s = 0; s < 3; s++)
+            g_up_idle_slot[s].used_ns = g_up_idle_slot[s].overflow_ns = now;
+        g_up_idle_slot[1].used_ns += 9*sec;
+        g_up_idle_slot[2].used_ns += 9*sec;
+        g_up_idle_slot[2].overflow_ns += 9*sec;
+        up_idle_sweep(now + 11*sec, 10*sec, 1);
+        CHECK(!g_up_slot_blk[0] && !g_up_slot_over[0] && !g_up_slot_want[0], "cold, completed burst storage reclaimed");
+        CHECK(g_up_slot_blk[1] == primary[1] && !g_up_slot_over[1], "active primary survives an idle overflow");
+        CHECK(g_up_slot_blk[2] == primary[2] && g_up_slot_over[2] == overflow[2], "recent burst survives pressure");
+        CHECK(g_up_idle_bytes == 3u * UP_BLOCK_SIZE, "only cold blocks charged to pressure sweep");
+        mtl_sub_begin();
+        upload_batch(EDGE, 1);
+        finish();
+        g_up_idle_slot[0].used_ns = now;
+        up_idle_sweep(now + 11*sec, 10*sec, 1);
+        CHECK(g_up_slot_blk[0].length == UP_SLOT_BLOCK, "small primary stays hot");
+    }
 
     const uint8_t *bytes = output.contents;
     for (unsigned i = 0; i < copies; i++) {

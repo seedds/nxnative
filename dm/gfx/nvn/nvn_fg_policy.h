@@ -210,6 +210,29 @@ static inline uint64_t dm_fg_work_deadline(uint64_t generated, uint64_t now,
     return warm < 2 && generated < now+period ? now+period : generated;
 }
 
+// A narrow miss after a measured interpolation can still afford the
+// genuine colour/depth copy. Retain the entire measured GPU cost (including
+// interpolation), omit only the extra passes we will skip, and keep 1 ms
+// free. Never reuse the interpolator history across this capture-only frame.
+static inline int dm_fg_capture_only(const dm_fg_admission *a, dm_fg_admission_reason reason,
+                                     uint64_t frame, uint64_t last_copy, int warm) {
+    const uint64_t margin = 1000000;
+    if (!a || !frame || (last_copy && (frame <= last_copy || frame-last_copy < 8)) ||
+        warm < 2 || !a->sample_has_generation || !a->sample_is_same_generated_path ||
+        (reason != DM_FG_GPU_BUDGET && reason != DM_FG_MISSED_DEADLINE) ||
+        !a->deadline_ns || a->deadline_ns <= a->now_ns || a->target_period_ns <= margin ||
+        a->excluded_gpu_ns >= a->target_period_ns ||
+        a->sample_total_ns > a->target_period_ns-margin ||
+        (a->excluded_gpu_ns > margin && a->excluded_gpu_ns-margin > a->target_period_ns-a->sample_total_ns) ||
+        (a->predicted_ready_ns > a->deadline_ns && a->predicted_ready_ns-a->deadline_ns > 2*margin) ||
+        a->predicted_ready_ns < a->excluded_gpu_ns) return 0;
+    dm_fg_admission copy = *a;
+    copy.predicted_ready_ns -= copy.excluded_gpu_ns;
+    copy.excluded_gpu_ns = 0;
+    copy.deadline_ns = dm_fg_work_deadline(a->deadline_ns,a->now_ns,a->target_period_ns,0);
+    return dm_fg_admit(&copy) == DM_FG_ADMIT;
+}
+
 // Snapshot under the owning queue lock. A genuine-frame ticket becoming done is
 // insufficient: failed/dropped genuine presentation does not complete these uses.
 typedef struct {

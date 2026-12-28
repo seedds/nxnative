@@ -76,6 +76,11 @@ static int run_self(NSArray<NSString *> *args, NSDictionary<NSString *, NSString
 static NSArray<NSString *> *mtl4a(NSString *dir) { return [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]] sortedArrayUsingSelector:@selector(compare:)]; }
 static NSString *slurp(NSString *p) { return [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @""; }
 
+static int mesh_normal(void) { return 1; }
+static int mesh_warning(void) { return 2; }
+static uint64_t mesh_low_room(void) { return 1ull << 30; }
+static uint64_t mesh_room(void) { return 2ull << 30; }
+
 // --open <root>: the app's side. The bundle holds the tool's bases (offsets 0 and 16 to 28) in 3 files (the last one without its index) and one file that is no archive, the device's archive holds offset 4
 static int open_run(NSString *root) {
     NvShader *vs = shader_load(@"warm-vs", 0, 0), *fs = shader_load(@"warm-fs", 1, 0);
@@ -88,14 +93,14 @@ static int open_run(NSString *root) {
     EXPECT("open: the 3 prewarm files kept open", 3, g_prewarm_open.count);
     EXPECT("open: the other two are named by the index", 1, g_arch_ix.n > 0 && ![g_arch4 containsObject:g_prewarm_open[0]] && ![g_arch4 containsObject:g_prewarm_open[1]] && g_arch4[0] == g_prewarm_open[2]);
     int in_bundle[40], in_device[40]; memset(in_bundle, 0, sizeof in_bundle); memset(in_device, 0, sizeof in_device);
-    unsigned offs[] = {0, 4, 8, 16, 20, 24, 28}; int named_n = 0;
+    unsigned offs[] = {0, 4, 8, 16, 20, 24, 28}; int named_n = 0; NSString *indexed_row = nil;
     for (unsigned o = 0; o < sizeof offs / sizeof offs[0]; o++) {
         pso_key k = key_at(vs, fs, offs[o]); MTL4RenderPipelineDescriptor *b = pso_desc4(desc_of(&k, vs, fs), 1, !k.border);
         for (id<MTL4Archive> a in g_prewarm_open) if ([a newRenderPipelineStateWithDescriptor:b error:nil]) in_bundle[offs[o]]++;
         for (NSUInteger i = g_arch4.count - 1; i < g_arch4.count; i++) if ([g_arch4[i] newRenderPipelineStateWithDescriptor:b error:nil]) in_device[offs[o]]++;
         uint64_t key = arch_key(b); id<MTL4Archive> named = key ? (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &key) : nil;
         int bundled = offs[o] != 4 && offs[o] != 8;   // 5 bases in files of 2, 2 and 1: the index names 4 of them, the file without one holds the fifth
-        if (named) { named_n++; EXPECT("open: the index names a prewarm file that holds the base", 1, [named newRenderPipelineStateWithDescriptor:b error:nil] != nil && [g_prewarm_open containsObject:named] && named != g_prewarm_open[2]); }
+        if (named) { indexed_row = row_of(&k); named_n++; EXPECT("open: the index names a prewarm file that holds the base", 1, [named newRenderPipelineStateWithDescriptor:b error:nil] != nil && [g_prewarm_open containsObject:named] && named != g_prewarm_open[2]); }
         else if (bundled) EXPECT("open: the base with no index entry is in the first of the files of bases with a vertex layout", 1, [g_arch4[0] newRenderPipelineStateWithDescriptor:b error:nil] != nil);
     }
     for (unsigned o = 0; o < sizeof offs / sizeof offs[0]; o++) {
@@ -111,15 +116,34 @@ static int open_run(NSString *root) {
     }
     EXPECT("open: 6 bases taken from the files", 6, g_pb_archived - arch0);
     EXPECT("open: only the one in no file compiled", 1, g_pb_built - built0);
-    (void)root;
+    if (indexed_row) {
+        warm_load_begin();
+        atomic_store(&g_warm_compile_only, 1);
+        atomic_store(&g_warm_capped, 1);
+        uint64_t before = g_pb_built;
+        NSString *list = [root stringByAppendingPathComponent:@"render-preload.tsv"];
+        pso_key absent = key_at(vs, fs, 8);
+        put(list, row_of(&absent));
+        g_warm_avail_fn = mesh_room;
+        EXPECT("render: unindexed row stays cold even with a live base", 0, warm_user_preload(list, 1, mesh_normal, 1));
+        EXPECT("render: no item queued for a miss", 0, g_warm_items.count);
+        put(list, indexed_row);
+        EXPECT("render: zero disables", 0, warm_user_preload(list, 0, mesh_normal, 1));
+        EXPECT("render: pressure skips lookup", 0, warm_user_preload(list, 1, mesh_warning, 1));
+        g_warm_avail_fn = mesh_low_room;
+        EXPECT("render: insufficient headroom skips lookup", 0, warm_user_preload(list, 1, mesh_normal, 1));
+        g_warm_avail_fn = mesh_room;
+        EXPECT("render: specialize one indexed base", 1, warm_user_preload(list, 1, mesh_normal, 1));
+        g_warm_avail_fn = NULL;
+        EXPECT("render: no new base compiled", before, g_pb_built);
+        EXPECT("render: does not change progress or cap", 1, !atomic_load(&g_warm_done) && atomic_load(&g_warm_capped));
+        warm_claim();
+        EXPECT("render: claimed once and evictable", 1, g_pso.n == 1 && g_pso_evict.n == 1);
+    }
     printf("t_pso_prewarm open: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }
 
-static int mesh_normal(void) { return 1; }
-static int mesh_warning(void) { return 2; }
-static uint64_t mesh_low_room(void) { return 1ull << 30; }
-static uint64_t mesh_room(void) { return 2ull << 30; }
 static int open_mesh_run(NSString *list) {
     NvShader *ts = shader_load(@"warm-ts", 3, 0), *ms = shader_load(@"warm-ms", 4, 0), *fs = shader_load(@"warm-fs", 1, 0);
     EXPECT("open-mesh: shaders loaded", 1, ts && ms && fs);
@@ -172,6 +196,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     if (argc >= 3 && !strcmp(argv[1], "--open")) { mtl_init(); shmap_load(); return open_run(@(argv[2])); }
     if (argc >= 3 && !strcmp(argv[1], "--open-mesh")) { mtl_init(); shmap_load(); return open_mesh_run(@(argv[2])); }
+    NSMutableSet<NSData *> *ids = [NSMutableSet set];
+    pso_record_index(ids, [@"# ignored\nR\ta\n\nR\ta\nM\tb" dataUsingEncoding:NSUTF8StringEncoding]);
+    EXPECT("record index skips comments, blank lines and duplicates", 2, ids.count);
+    EXPECT("record index includes the last row without a newline", 1, [ids containsObject:pso_record_id("M\tb", 3)]);
+    EXPECT("record index distinguishes row kinds", 0, [ids containsObject:pso_record_id("R\tb", 3)]);
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s/t_pso_prewarm.XXXXXX", getenv("TMPDIR") ?: "/tmp"); if (!mkdtemp(tmp)) abort();
     NSString *root = @(tmp), *msl = [root stringByAppendingFormat:@"/msl/b-%s", DMSH_CHAIN], *tables = [root stringByAppendingPathComponent:@"tables"];
     if (!fixtures(msl, tables)) { printf("t_pso_prewarm: no Metal compiler (xcrun metal), not run\n"); [NSFileManager.defaultManager removeItemAtPath:root error:nil]; return 0; }

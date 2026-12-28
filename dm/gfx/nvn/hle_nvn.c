@@ -548,7 +548,10 @@ static void dpool_finalize(dpool_t *pool, int tex) {
     pool->n = 0;
     pool->base = tex ? 0 : ~0;
     pthread_mutex_lock(&g_dpool_mu);
-    for (size_t i = 0; i < t->count; i++) if (t->ranges[i].base == b) { t->ranges[i].used = 0; break; }
+    for (size_t i = 0; i < t->count; i++) if (t->ranges[i].base == b) {
+        if (tex) mtl_tex_pool_clear_reads(b, t->ranges[i].size);   // a reused range can be larger than the pool
+        t->ranges[i].used = 0; break;
+    }
     if (part) { dpool_drop_free(t, b, n); g_dpool_part[k].size = 0; }
     pthread_mutex_unlock(&g_dpool_mu);
 }

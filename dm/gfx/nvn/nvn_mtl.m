@@ -16809,6 +16809,19 @@ static void pool_seen_clear(int id_) {
         if (g_seen_buf) atomic_fetch_and((_Atomic uint32_t *)g_seen_buf.contents + s_ * POOL_SEEN_WORDS + ((unsigned)id_ >> 5), ~b);
     }
 }
+// A shader can mark an empty slot, which unregistering skips. The finished pool still owns these IDs, in multiples of 256, until dpool_finalize returns the range.
+void mtl_tex_pool_clear_reads(int base, int n) {
+    os_unfair_lock_lock(&g_rmu);
+    _Atomic uint32_t *sb = g_seen_buf ? (_Atomic uint32_t *)g_seen_buf.contents : NULL;
+    for (int w = base / 32; w < (base + n) / 32; w++) {
+        g_seen_done[w] = g_seen_todo[w] = 0;
+        for (int s_ = 0; s_ < POOL_SEEN_TYPES; s_++) {
+            g_seen_typed[s_][w] = 0;
+            if (sb) atomic_store_explicit(sb + (size_t)s_ * POOL_SEEN_WORDS + (size_t)w, 0, memory_order_relaxed);
+        }
+    }
+    os_unfair_lock_unlock(&g_rmu);
+}
 // The ID now holds a texture of another type: the marks of the types shaders read it through were the old texture's, and kept they made the next walk report the new one as read
 // through them (Resident Evil 4 puts its 1x1 default texture into the IDs of the 256x256 cubes it lets go, and a 3D texture into an ID a 2D one had: "[pool-type] … read through a
 // type 5 texture pool table" the frame after, nine times over the opening). The read mark itself stays (see mtl_reg_tex); a shader that reads the new texture through a type marks it again

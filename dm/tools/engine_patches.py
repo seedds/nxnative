@@ -520,6 +520,90 @@ def _swsh_branch_target(words, off):
     return None
 
 
+def _swsh_send_out(module, counted, constructors, pointers):
+    """Find the three linear vector tracks owned by one send-out task."""
+    words = module.text
+
+    def setters(function):
+        # A captured model pointer and two 64-bit copies from the vector argument.
+        # Only accept leaf setters with no other side effects. Registers and
+        # addresses can differ between Sword and Shield.
+        found = set()
+        for site in range(function, module.functions[function] - 4, 4):
+            target = adrp_add_target(module.image, site)
+            if target is None or target % 4 or not 0 <= target <= module.text_end - 24:
+                continue
+            body = words[target // 4:target // 4 + 6]
+            model, value = body[0] & 31, body[1] & 31
+            if model == value or not (2 <= model < 18 and 2 <= value < 18):
+                continue
+            field = (body[4] >> 10) & 0xfff
+            if list(body) == [
+                nso_asm.LDRX(model, 0), nso_asm.LDRX(value, 1, 1), nso_asm.STRX(value, model, field + 1),
+                nso_asm.LDRX(value, 1), nso_asm.STRX(value, model, field), 0xd65f03c0,
+            ]:
+                found.add((field * 8, target))
+        return sorted(found)
+
+    def linear_track(update, branch, curve):
+        # Follow the branch after elapsed / duration. Landing's evaluator is
+        # out of line, while both release evaluators follow the division.
+        target = _swsh_branch_target(words, branch)
+        if target is None or not update <= target <= module.functions[update] - 44:
+            return False
+        sample = words[target // 4:target // 4 + 11]
+        page = adrp(sample[2], target + 8)
+        table = ldr64(sample[7])
+        if not page or not table or table[1] != page[0]:
+            return False
+        # Two vector loads, then table[selector]. Only index zero is
+        # interpolated, and its implementation must be a bare return.
+        selector, scaled, function = sample[1] & 31, sample[3] & 31, sample[8] & 31
+        first = pointers.get(pointers.get(page[1] + table[2], 0), 0)
+        return (sample[0] & ~31 == 0x3dc02400 | (curve << 5)       # ldr qStart, [curve, #0x90]
+                and sample[5] & ~31 == 0x3dc02800 | (curve << 5)   # ldr qEnd, [curve, #0xa0]
+                and sample[1] & ~31 == 0xb940b000 | (curve << 5)   # ldr wSelector, [curve, #0xb0]
+                and sample[3] == 0xd37df000 | (selector << 5) | scaled
+                and sample[8] == 0xf8606800 | (scaled << 16) | (table[0] << 5) | function
+                and sample[10] == nso_asm.BLR(function)
+                and 0 < first < module.text_end and first % 4 == 0 and words[first // 4] == 0xd65f03c0)
+
+    matches = []
+    for index, (update, _) in enumerate(counted):
+        if len(constructors[update]) != 1:
+            continue
+        constructor, = constructors[update]
+        release, landing = setters(constructor), setters(update)
+        if len(release) != 2 or len(landing) != 1:
+            continue
+        position, land = landing[0]
+        if [field for field, _ in release] != [position + 0x10, position + 0x30]:
+            continue
+
+        # Identify the three owned curve slots by their null check and the
+        # duration/elapsed pair. Only read slots that Update also clears.
+        slots = set()
+        body = words[update // 4:module.functions[update] // 4]
+        for offset in range(len(body) - 11):
+            load = ldr64(body[offset])
+            if not load:
+                continue
+            curve, owner, slot = load
+            pair = body[offset + 2]
+            if (body[offset + 1] & 0xff00001f == 0xb4000000 | curve  # cbz xCurve
+                    and pair & 0xffff83e0 == 0x29568000 | (curve << 5)  # ldp wDuration, wElapsed, [xCurve, #0xb4]
+                    and body[offset + 6] == 0xb900b800 | (curve << 5) | ((pair >> 10) & 31)
+                    and nso_asm.MOVX(owner, 0) in body[:16] and nso_asm.STRX(31, owner, slot // 8) in body
+                    and linear_track(update, update + (offset + 11) * 4, curve)):
+                slots.add((owner, slot))
+        if len(slots) != 3:
+            continue
+        owner, slot = min(slots)
+        if slots == {(owner, slot + delta) for delta in (0, 0x20, 0x40)}:
+            matches.append((index, slot, (land - update, release[0][1] - update, release[1][1] - update)))
+    return matches[0] if len(matches) == 1 else None
+
+
 def _find_sword_shield_tasks(module):
     """Locate Sword/Shield's Task constructor, KillTask, all 22 curve evaluators, and all 5 w1-ignoring counted battle tasks."""
     words = module.text
@@ -547,7 +631,7 @@ def _find_sword_shield_tasks(module):
     tctor, tctor_stur_off = tctor_hits[0]
 
     # Collect every Task subclass's virtual Update(this, step) at vtable slot +0x38 (symbol + 0x48).
-    upd_fns = set()
+    constructors = {}
     for off in range(0, module.text_end, 4):
         if _swsh_branch_target(words, off) != tctor:
             continue
@@ -563,7 +647,7 @@ def _find_sword_shield_tasks(module):
                 if vt >= module.text_end:
                     u = pointers.get(vt + 0x48, 0)
                     if 0 < u < module.text_end and u in module.functions:
-                        upd_fns.add(u)
+                        constructors.setdefault(u, set()).add(fn)
 
     kill_cands = {
         s for s, e in module.functions.items()
@@ -576,7 +660,7 @@ def _find_sword_shield_tasks(module):
     # Curve tasks: clamp elapsed += step (w1) against duration (w8), store, then scvtf s0, w9; scvtf s1, w8.
     curves = []
     kill_counts = {}
-    for u in sorted(upd_fns):
+    for u in sorted(constructors):
         ue = module.functions[u]
         fws = words[u // 4:ue // 4]
         for j in range(min(24, len(fws) - 6)):
@@ -612,7 +696,7 @@ def _find_sword_shield_tasks(module):
 
     # w1-ignoring frame-counted tasks: call KillTask, ignore w1, and increment internal frame counters (+1).
     counted = []
-    for u in sorted(upd_fns - curve_set):
+    for u in sorted(constructors.keys() - curve_set):
         ue = module.functions[u]
         fws = words[u // 4:ue // 4]
         if not any(_swsh_branch_target(words, u + k * 4) == kill_fn for k in range(len(fws))):
@@ -627,7 +711,7 @@ def _find_sword_shield_tasks(module):
         counted.append((u, w0))
     if len(counted) != 5:
         raise MatchError(f'expected 5 w1-ignoring frame-counted Sword/Shield battle tasks, found {len(counted)}')
-    return tctor, tctor_stur_off, curves, counted
+    return tctor, tctor_stur_off, curves, counted, _swsh_send_out(module, counted, constructors, pointers)
 
 
 def _locate_sword_shield_ui_and_curves(module):
@@ -698,7 +782,7 @@ def _locate_sword_shield_ui_and_curves(module):
     mr_fn, mr_cuts = mr_hits[0]
 
     # 4. All 22 Task curve evaluators: sample half a tick ahead on zero-step 60 Hz updates (clamped to <= 1.0).
-    _, _, curves, _ = _find_sword_shield_tasks(module)
+    _, _, curves, _, _ = _find_sword_shield_tasks(module)
 
     return [
         (sts_fn, [sts_cut]),
@@ -777,7 +861,7 @@ def _locate_sword_shield_battle_timing(module):
         raise MatchError(f'expected 3 battle UpdateTaskList dispatches to one target, found {len(utl_sites)} / {len(utl_targets)}')
 
     # 3. Task::Task and the 5 w1-ignoring frame-counted battle tasks.
-    tctor, tctor_stur_off, _, counted = _find_sword_shield_tasks(module)
+    tctor, tctor_stur_off, _, counted, send_out = _find_sword_shield_tasks(module)
 
     found = {
         'toggle_off': toggle_off,
@@ -785,11 +869,65 @@ def _locate_sword_shield_battle_timing(module):
         'reader_bl_off': reader_bl_off,
         'task_ctor_off': tctor_stur_off,
         'counted_words': tuple(w0 for _, w0 in counted),
+        'send_out': send_out,
     }
     others = {'reader': reader, 'tick': tick, 'task_ctor': tctor}
     for i, (fn, _) in enumerate(counted):
         others[f'counted_{i}'] = fn
     return update, found, others
+
+
+def _swsh_send_out_half_step(ctx, update, slot, setters):
+    """Sample only live send-out transforms on a skipped tick. Never enter Update."""
+    done = ctx.here()
+    ctx.emit(0xd65f03c0)                                   # ret
+    sample = ctx.here()
+    # x0 = curve, x8 = verified setter, x9 = packed linear selector and duration.
+    ctx.emit(nso_asm.CBNZW(0, ctx.here(), done) ^ 0x81000000)  # cbz x0, done
+    ctx.emit(nso_asm.LDRX(10, 0, 0x10 // 8))
+    ctx.emit(nso_asm.CMPR(10, 8))
+    ctx.emit(nso_asm.BEQ(ctx.here(), done) | 1)            # b.ne done
+    ctx.emit(nso_asm.LDRX(10, 0, 0xb0 // 8))
+    ctx.emit(nso_asm.CMPR(10, 9))
+    ctx.emit(nso_asm.BEQ(ctx.here(), done) | 1)
+    ctx.emit(nso_asm.LDRX(10, 0, 0x30 // 8))
+    ctx.emit(nso_asm.CBNZW(10, ctx.here(), done) ^ 0x81000000)  # cbz x10, done
+    ctx.emit(0xb940b80b)                                   # ldr w11, [x0, #0xb8]
+    ctx.emit(nso_asm.CBNZW(11, ctx.here(), done) ^ 0x01000000)  # not started
+    ctx.emit(0xd360fd29)                                   # lsr x9, x9, #32
+    ctx.emit(0x6b09017f)                                   # cmp w11, w9
+    ctx.emit(nso_asm.BEQ(ctx.here(), done) | 2)            # b.hs done (finished or negative)
+    ctx.emit(0x0b0b016b)                                   # add w11, w11, w11
+    ctx.emit(0x1100056b)                                   # add w11, w11, #1
+    ctx.emit(0x1e02fd60)                                   # scvtf s0, w11, #1
+    ctx.emit(0x1e220121)                                   # scvtf s1, w9
+    ctx.emit(0x1e211800)                                   # fdiv s0, s0, s1
+    ctx.emit(0xad448801)                                   # ldp q1, q2, [x0, #0x90]
+    ctx.emit(0x4ea1d442)                                   # fsub v2.4s, v2.4s, v1.4s
+    ctx.emit(0x4f809042)                                   # fmul v2.4s, v2.4s, v0.s[0]
+    ctx.emit(0x4e22d421)                                   # fadd v1.4s, v1.4s, v2.4s
+    ctx.emit(0x4e1c1fe1)                                   # mov v1.s[3], wzr
+    ctx.emit(0x3d8007e1)                                   # str q1, [sp, #16]
+    ctx.emit(nso_asm.ADDI(1, 31, 16))
+    ctx.emit(nso_asm.ADDI(0, 0, 0x30))
+    ctx.emit(nso_asm.BR(8))                                # tail-call the original vector setter
+
+    entry = ctx.here()
+    ctx.emit(nso_asm.ADRP(16, ctx.here(), ctx.fps_mode))
+    ctx.emit(0x39400210 | ((ctx.fps_mode & 0xfff) << 10))
+    ctx.emit(nso_asm.CBNZW(16, ctx.here(), done) ^ 0x01000000)  # 30 fps
+    ctx.emit(nso_asm.STP_PRE(0, 30, 31, -32))              # task, link, then 16 bytes for the pose
+    for offset, delta, duration in zip((0, 0x20, 0x40), setters, (5, 7, 7), strict=True):
+        setter = update + delta
+        ctx.emit(nso_asm.LDRX(0, 31))
+        ctx.emit(nso_asm.LDRX(0, 0, (slot + offset) // 8))
+        ctx.emit(nso_asm.ADRP(8, ctx.here(), setter))
+        ctx.emit(nso_asm.ADDI(8, 8, setter & 0xfff))
+        ctx.emit(0xd2c00009 | (duration << 5))             # mov x9, #duration, lsl #32
+        ctx.emit(nso_asm.BL(ctx.here(), sample))
+    ctx.emit(nso_asm.LDP_POST(0, 30, 31, 32))
+    ctx.emit(0xd65f03c0)
+    return entry
 
 
 def _sword_shield_battle_timing_stub(ctx):
@@ -851,12 +989,16 @@ def _sword_shield_battle_timing_stub(ctx):
 
     # 5. Guard all 5 w1-ignoring frame-counted battle tasks: always run their first tick immediately on spawn
     #    (avoiding a 1-frame uninitialized pop), then run only on non-zero steps (30 Hz at 60 fps, every frame at 30 fps).
+    send_out = f['send_out']
     for i, w0 in enumerate(f['counted_words']):
         fn = ctx.others[f'counted_{i}']
         ctx.site(fn, w0.to_bytes(4, 'little').hex())
+        pose = None
+        if send_out and i == send_out[0]:
+            pose = _swsh_send_out_half_step(ctx, fn, send_out[1], send_out[2])
         g_entry = ctx.here()
         run_pc = g_entry + 12
-        skip_pc = g_entry + 28
+        skip_pc = pose if pose is not None else g_entry + 28
         ctx.emit(nso_asm.CBNZW(1, ctx.here(), run_pc))      # cbnz w1, run
         ctx.emit(0x3941d410)                                # ldrb w16, [x0, #0x75]
         ctx.emit(nso_asm.CBNZW(16, ctx.here(), skip_pc))    # cbnz w16, skip
@@ -866,8 +1008,10 @@ def _sword_shield_battle_timing_stub(ctx):
         ctx.emit(w0)                                        # original first instruction
         ctx.emit(nso_asm.B(ctx.here(), fn + 4))
         # skip:
-        ctx.emit(0xd65f03c0)                                # ret
-        ctx.put(fn, [nso_asm.B(fn, g_entry)], 'pace w1-ignoring battle task to 30 Hz after its initial tick')
+        if pose is None:
+            ctx.emit(0xd65f03c0)                            # ret
+        reason = 'interpolate send-out poses between 30 Hz task updates' if pose is not None else 'pace w1-ignoring battle task to 30 Hz after its initial tick'
+        ctx.put(fn, [nso_asm.B(fn, g_entry)], reason)
 
 
 sword_shield_battle_timing = {
@@ -883,6 +1027,7 @@ sword_shield_battle_timing = {
         'reader_bl_off': 0xb8,
         'task_ctor_off': 0x20,
         'counted_words': (0xd100c3ff, 0xd10183ff, 0xb9408008, 0x6db82beb, 0x6db82beb),
+        'send_out': (3, 0xc8, (0xff50, 0xfe30, 0xfec0)),
     }],
 }
 

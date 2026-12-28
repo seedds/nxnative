@@ -3,13 +3,58 @@
 // Included after dispatch_enc: all work stays on the existing Metal4 queue.
 // Metal's ordinary query returns IDs/transforms, but not the original instance
 // SBT contribution. Retain only that GPU-consumed word, not a second AS model.
+enum { AS_SBT_POOL_MAX = 8 };
+static struct { __strong id<MTLBuffer> buf; uint64_t fence; } g_as_sbt_pool[AS_SBT_POOL_MAX];
+static int g_as_sbt_pool_n;
+static os_unfair_lock g_as_sbt_mu = OS_UNFAIR_LOCK_INIT;
+static id<MTLBuffer> as_sbt_alloc(size_t bytes) {
+    size_t need = 4096u;
+    while (need < bytes && need < (SIZE_MAX >> 1)) need <<= 1;
+    if (need < bytes) need = (bytes + 4095u) & ~(size_t)4095u;
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    id<MTLBuffer> hit = nil;
+    os_unfair_lock_lock(&g_as_sbt_mu);
+    for (int i = 0; i < g_as_sbt_pool_n; i++) {
+        id<MTLBuffer> b = g_as_sbt_pool[i].buf;
+        if (g_as_sbt_pool[i].fence <= done && b.length >= need && b.length <= need * 2u) {
+            hit = b;
+            for (int j = i + 1; j < g_as_sbt_pool_n; j++) g_as_sbt_pool[j - 1] = g_as_sbt_pool[j];
+            g_as_sbt_pool[--g_as_sbt_pool_n].buf = nil;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_as_sbt_mu);
+    if (hit) return hit;
+    id<MTLBuffer> b = [g_dev newBufferWithLength:need options:MTLResourceStorageModeShared];
+    if (!b) MDIE("[RED] AS SBT snapshot allocation failed");
+    b.label = @"AS SBT snapshot";
+    res_add(b);
+    return b;
+}
+static void as_sbt_recycle(id<MTLBuffer> b, uint64_t fence) {
+    if (!b) return;
+    id<MTLBuffer> evict = nil;
+    uint64_t evict_fence = 0;
+    os_unfair_lock_lock(&g_as_sbt_mu);
+    if (g_as_sbt_pool_n == AS_SBT_POOL_MAX) {
+        evict = g_as_sbt_pool[0].buf;
+        evict_fence = g_as_sbt_pool[0].fence;
+        for (int j = 1; j < g_as_sbt_pool_n; j++) g_as_sbt_pool[j - 1] = g_as_sbt_pool[j];
+        g_as_sbt_pool_n--;
+    }
+    g_as_sbt_pool[g_as_sbt_pool_n].buf = b;
+    g_as_sbt_pool[g_as_sbt_pool_n].fence = fence;
+    g_as_sbt_pool_n++;
+    os_unfair_lock_unlock(&g_as_sbt_mu);
+    if (evict) defer_obj_at(evict, 0, evict_fence);
+}
 @interface NvAsSbt : NSObject
 @property id<MTLBuffer> buffer;
 @property uint64_t fence;
 @property uint32_t count;
 @end
 @implementation NvAsSbt
-- (void)dealloc { if(_buffer)defer_obj_at(_buffer,0,_fence); }
+- (void)dealloc { if(_buffer)as_sbt_recycle(_buffer,_fence); }
 @end
 @interface NvAccel : NSObject
 @property id<MTLAccelerationStructure> object;
@@ -279,9 +324,8 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
             if(!keys.count)MDIE("[RED] nonempty AS instance input has no built child acceleration structures");
             if(children)*children=keep;
             NvAsSbt *snapshot=[NvAsSbt new];snapshot.count=(uint32_t)count;snapshot.fence=atomic_load(&g_sub_open);
-            snapshot.buffer=[g_dev newBufferWithLength:count*sizeof(uint32_t) options:MTLResourceStorageModeShared];
-            if(!snapshot.buffer)MDIE("[RED] AS SBT snapshot allocation failed");
-            res_add(snapshot.buffer);*sbt=snapshot;
+            snapshot.buffer=as_sbt_alloc(count*sizeof(uint32_t));
+            *sbt=snapshot;
             as_buf src=as_buf_range(g->instances.address,count*64);
             id<MTLBuffer> params,status; oo=arena_alloc(count*stride,&out); size_t po=arena_alloc(8,&params),so=arena_alloc(16,&status);
             memset((uint8_t *)status.contents+so,0,16);

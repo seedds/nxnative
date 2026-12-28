@@ -355,7 +355,8 @@ static int run_sparse_ib(uint8_t *pool, prog_t *green, prog_t *red, int multi) {
     h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
     h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
     h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
-    if (multi) h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 256, base, 2, 20);
+    if (multi == 1) h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 256, base, 2, 20);
+    else if (multi == 2) h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 256, base, 16, 20);
     else h_nvnCommandBufferDrawElementsIndirect(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 256);
     uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
 
@@ -368,18 +369,82 @@ static int run_sparse_ib(uint8_t *pool, prog_t *green, prog_t *red, int multi) {
     [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
     state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
     S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    uint64_t icb_before = g_mdx_icb_calls;
     mtl_sub_begin();
     mtl_exec((const uint8_t *)(uintptr_t)handle);
     int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
     free((void *)(uintptr_t)handle);
     [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
     const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
-    int good = done && ib_is_sparse(vbase) && c[0] == 255 && c[1] == 0;
-    printf("%-44s pixel=%u,%u sparse=%d %s\n", multi ? "sparse ibuf MultiDrawElementsIndirectCount" : "sparse ibuf DrawElementsIndirect", c[0], c[1], ib_is_sparse(vbase), good ? "ok" : "FAILED");
+    int want_icb = multi == 2 && mdi_icb_on();
+    int got_icb = g_mdx_icb_calls > icb_before;
+    int good = done && ib_is_sparse(vbase) && c[0] == 255 && c[1] == 0 && got_icb == want_icb;
+    printf("%-44s pixel=%u,%u sparse=%d icb=%d %s\n",
+           multi == 2 ? "sparse ibuf MultiDrawElements ICB" : multi == 1 ? "sparse ibuf MultiDrawElementsIndirectCount" : "sparse ibuf DrawElementsIndirect",
+           c[0], c[1], ib_is_sparse(vbase), got_icb, good ? "ok" : "FAILED");
     mtl_tex_release(&rt);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     munmap(pmem, PSZ);
+    return good;
+}
+
+// GPU ICB indexed multi-draw: tests u16 and u32 indices, firstIndex > 0, negative baseVertex,
+// non-zero baseInstance, empty zero-count slot inside [0, actualCount) (cmd.reset()), and actualCount == 0.
+static int run_icb_indexed(const char *name, uint8_t *pool, prog_t *green, prog_t *icb_prog, int use_u32, uint32_t live) {
+    enum { N = 16, REC = 20 };
+    uint64_t base = (uint64_t)(uintptr_t)pool;
+    // Indices at +128: 4 dummy indices, then {3, 4, 5} so with baseVertex = -3 the vertex IDs become {0, 1, 2}.
+    memset(pool + 128, 0, 128);
+    if (use_u32) {
+        uint32_t *ix = (uint32_t *)(pool + 128);
+        ix[4] = 3; ix[5] = 4; ix[6] = 5;
+    } else {
+        uint16_t *ix = (uint16_t *)(pool + 128);
+        ix[4] = 3; ix[5] = 4; ix[6] = 5;
+    }
+    // Records at +512: slot 0 empty (cmd.reset()), slot 1 draws with firstIndex=4, baseVertex=-3, baseInstance=5; slots 2..N-1 empty.
+    memset(pool + 512, 0, N * REC);
+    uint32_t *r1 = (uint32_t *)(pool + 512 + REC);
+    r1[0] = 3; r1[1] = 1; r1[2] = 4; r1[3] = (uint32_t)(int32_t)-3; r1[4] = 5;
+    *(uint32_t *)(pool + 16) = live;
+    *(uint32_t *)pool = ~live;
+
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+    h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)icb_prog, 3);
+    h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        use_u32 ? NVN_INDEX_TYPE_UNSIGNED_INT : NVN_INDEX_TYPE_UNSIGNED_SHORT, base + 128, base + 512, base, N, REC);
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td]; res_add(out);
+    mtl_tex_init(&rt); serial_put(rt.serial, out);
+    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+    state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    uint64_t icb0 = g_mdx_icb_calls, draws0 = g_stat_draw;
+    mtl_sub_begin();
+    mtl_exec((const uint8_t *)(uintptr_t)handle);
+    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+    free((void *)(uintptr_t)handle);
+    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+    // icb_prog paints blue=(instance_id == 5 ? 255 : 0), red=255 when vertices 0,1,2 cover the screen; green paints (0,255,0).
+    int want_draw = live >= 2;
+    int px_ok = want_draw ? (c[0] == 255 && c[1] == 0 && c[2] == 255) : (c[0] == 0 && c[1] == 255 && c[2] == 0);
+    int icb_ok = mdi_icb_on() ? (g_mdx_icb_calls - icb0 == 1 && g_stat_draw - draws0 == 2) : (g_mdx_icb_calls == icb0);
+    int good = done && px_ok && icb_ok;
+    printf("%-44s pixel=%u,%u,%u icb=%llu draws=%llu %s\n", name, c[0], c[1], c[2],
+           (unsigned long long)(g_mdx_icb_calls - icb0), (unsigned long long)(g_stat_draw - draws0), good ? "ok" : "FAILED");
+    mtl_tex_release(&rt);
     return good;
 }
 
@@ -389,7 +454,11 @@ int main(void) {
         NSError *err = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
                                                           "vertex float4 v(uint i [[vertex_id]]){const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return float4(p[i%3],0,1);}\n"
+                                                          "struct VOut { float4 pos [[position]]; float4 col; };\n"
+                                                          "vertex VOut vi(uint i [[vertex_id]], uint inst [[instance_id]]){const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};"
+                                                          "VOut o; o.pos = (i < 3u) ? float4(p[i],0,1) : float4(2,2,0,1); o.col = float4(1, 0, inst == 5u ? 1.0 : 0.0, 1); return o;}\n"
                                                           "fragment float4 g(){return float4(0,1,0,1);}\nfragment float4 r(){return float4(1,0,0,1);}\n"
+                                                          "fragment float4 fi(VOut in [[stage_in]]){return in.col;}\n"
                                                           "struct Args { device atomic_uint *count [[id(0)]]; };\n"
                                                           "fragment float4 w(constant Args &a [[buffer(0)]]) { atomic_store_explicit(a.count,65535u,memory_order_relaxed); return float4(0,1,0,1); }"
                                                  options:nil
@@ -404,12 +473,13 @@ int main(void) {
         NVNmemoryPool physical;
         pool_builder_t builder = {.mem = pool, .size = bytes, .flags = 0x24};
         if (!h_nvnMemoryPoolInitialize(&physical, (const NVNmemoryPoolBuilder *)&builder)) return 2;
-        prog_t pg[3];
-        const char *frag[3] = {"g", "r", "w"};
-        for (int k = 0; k < 3; k++) {
+        prog_t pg[4];
+        const char *vert[4] = {"v", "v", "v", "vi"};
+        const char *frag[4] = {"g", "r", "w", "fi"};
+        for (int k = 0; k < 4; k++) {
             NvProg *pr = [NvProg new];
             pr->sh[0] = [NvShader new]; pr->sh[1] = [NvShader new];
-            pr->sh[0]->fn = [lib newFunctionWithName:@"v"];
+            pr->sh[0]->fn = [lib newFunctionWithName:@(vert[k])];
             pr->sh[1]->fn = [lib newFunctionWithName:@(frag[k])];
             pr->sh[1]->stage = 1; pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 1;
             if (k == 2) {
@@ -451,8 +521,12 @@ int main(void) {
         failures += !run_ub_in_hull("2-CB overlapping OP_UPDATE_UB on count", pool, &pg[0], &pg[1], 2);
         failures += !run_ub_in_hull("2-CB overlapping OP_UPDATE_UB on record", pool, &pg[0], &pg[1], 3);
         failures += !run_sparse_ib(pool, &pg[0], &pg[1], 1);
+        failures += !run_sparse_ib(pool, &pg[0], &pg[1], 2);
         failures += !run_sparse_ib(pool, &pg[0], &pg[1], 0);
-        for (int k = 0; k < 3; k++) serial_del(pg[k].serial);
+        failures += !run_icb_indexed("ICB u16 firstIdx+negBaseV+baseInst", pool, &pg[0], &pg[3], 0, 3);
+        failures += !run_icb_indexed("ICB u32 firstIdx+negBaseV+baseInst", pool, &pg[0], &pg[3], 1, 3);
+        failures += !run_icb_indexed("ICB u16 actualCount == 0", pool, &pg[0], &pg[3], 0, 0);
+        for (int k = 0; k < 4; k++) serial_del(pg[k].serial);
         h_nvnMemoryPoolFinalize(&physical);
         mtl_drain();
         munmap(pool, bytes);

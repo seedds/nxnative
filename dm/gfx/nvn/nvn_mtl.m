@@ -4239,6 +4239,11 @@ static inline __attribute__((always_inline)) void enc_r_draw_indexed_indirect(__
     if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_DRAW_IDX_IND, 0, 5); q[0] = p; q[1] = t; q[2] = gpu; q[3] = len; q[4] = ind; return; }
     [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind];
 }
+static inline __attribute__((always_inline)) void enc_r_exec_icb(__unsafe_unretained id<MTL4RenderCommandEncoder> e, __unsafe_unretained id<MTLIndirectCommandBuffer> icb, uint64_t range_gpu) {
+    za_check(range_gpu, "indirect command buffer range", -1); g_cm_mdraws++;
+    if (__builtin_expect(g_rec_enc_singleton && e == (id)g_rec_enc_singleton, 1)) { uint64_t *q = rec_putn(RO_R_EXEC_ICB, 1, 2); q[0] = rec_obj(icb); q[1] = range_gpu; return; }
+    [e executeCommandsInBuffer:icb indirectBuffer:range_gpu];
+}
 static void ubd_land_compute(void);
 static inline id<MTL4ComputeCommandEncoder> enc_c_begin(void) { if (g_tf_enc) tf_pass_end(); if (g_side_enc) side_end(); g_cm_enc++; ubd_land_compute(); cm_enc_mark(3); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; g_cb_enc = e; cm_enc_mark(1); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_ct]; gp_begin(e, 'C', nil); return e; }
 static inline void enc_c_end(id e) { m4_end(e); }
@@ -6990,7 +6995,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static _Atomic int g_red_once[208];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static _Atomic int g_red_once[209];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!atomic_fetch_add_explicit(&g_red_once[k], 1, memory_order_relaxed)) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -12399,6 +12404,7 @@ static struct { int on, lo, hi; } g_sm_plan;   // set by draw() for the pass rp_
 static uint64_t g_sm_npass, g_sm_ncont, g_sm_nwait;   // slice-merged passes, layer switches taken into them, draws that left one because their pipeline was not built yet
 static int g_pso_amp;   // pso_get: the pipeline of a slice-merged pass (sm_amp_get)
 static uint8_t g_pso_bc;   // pso_get: software bias-before-clamp mode for the current draw (0=off, 1=greater, 2=less, 3=any)
+static uint8_t g_pso_icb;   // pso_get: render pipeline supports execution via MTLIndirectCommandBuffer (OP_MULTI_DRAW GPU ICB path)
 // Face-split draws (DM_NVN_FACE_SPLIT; see fsp_plan): the open pass holds one draw whose colour targets are layers of one texture level, attached once with all those layers. Target i is
 // layer g_fsp_layer[i] of it, drawn with g_fsp_ps[i] (nil: the draw leaves target i as it is)
 static struct { int on, n; uint32_t fmt; } g_fsp_plan;   // set by draw() for the pass rp_begin_ex is about to open: the draw qualifies and its pipelines are built
@@ -19965,6 +19971,7 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
         }
     }
     d.depthAttachmentPixelFormat = (MTLPixelFormat)k->dfmt; d.stencilAttachmentPixelFormat = (MTLPixelFormat)k->sfmt;
+    if (k->icb) d.supportIndirectCommandBuffers = YES;
     if (!vs) return d;   // a native mesh pipeline reuses only the fragment and attachment state
     if (vs->layer_out && k->fsfn != GEO_MARK) d.inputPrimitiveTopology = vs->geo_output == 1 ? MTLPrimitiveTopologyClassPoint : vs->geo_output == 6 ? MTLPrimitiveTopologyClassLine : MTLPrimitiveTopologyClassTriangle;
     if (k->fsfn == AMP_MARK || k->fsfn == FSP_MARK) d.maxVertexAmplificationCount = 2;   // a slice-merged pass's or a face-split draw's pipeline: the view mapping's layer offset applies (see g_sm_plan, fsp_plan)
@@ -20718,7 +20725,7 @@ static _Atomic uint64_t g_pb_built, g_pb_archived, g_pb_reused, g_pb_spec, g_pb_
 static _Atomic uint64_t g_pt_hit_n, g_pt_hit_ns, g_pt_miss_n, g_pt_miss_ns, g_pt_spec_ns, g_pt_comp_ns, g_pt_pred_n, g_pt_pred_ns, g_pp_done_n;   // bases compiled / taken from the archive / reused, specializations, MTLDevice builds
 typedef struct { uint32_t v, f; } sb_pair;
 typedef struct { uint32_t pf; uint8_t wm, blend, srgb, drgb, sa, da, orgb, oa; } pbase_col;
-typedef struct { const void *vf, *ff; uint64_t off; uint32_t sb_v, sb_f; uint32_t samples, a2c, rast, topo, amp, whole; pbase_col col[8]; uint32_t va[31][3], vl[31][3]; } pbase_key;   // off: host function-constant specialization (fn_off); sb_v/sb_f: per-stage dm_sb_fits bitmasks; whole: 1 for direct-whole render pipelines (col[] populated), 0 for unspecialized bases (col[] zeroed)
+typedef struct { const void *vf, *ff; uint64_t off; uint32_t sb_v, sb_f; uint32_t samples, a2c, rast, topo, amp; uint16_t whole, icb; pbase_col col[8]; uint32_t va[31][3], vl[31][3]; } pbase_key;   // off: host function-constant specialization (fn_off); sb_v/sb_f: per-stage dm_sb_fits bitmasks; whole: 1 for direct-whole render pipelines (col[] populated), 0 for unspecialized bases (col[] zeroed); icb: 1 when supportIndirectCommandBuffers is enabled (paired with whole so sizeof(pbase_key) stays 8-byte aligned with zero padding)
 static nvn_hmap g_pbase = {.klen = sizeof(pbase_key)};
 static nvn_hmap g_pbase_arch = {.klen = sizeof(pbase_key)};      // archive-backed bases currently in g_pbase (evictable on rotation or startup trim)
 static nvn_hmap g_pbase_warm = {.klen = sizeof(pbase_key)};      // previous generation's archive-backed bases (promoted on hit, retired on next rotation)
@@ -22588,6 +22595,7 @@ static void pso_fixed4(MTL4RenderPipelineDescriptor *m, MTLRenderPipelineDescrip
     m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageState = d.alphaToCoverageEnabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
     m.rasterizationEnabled = d.rasterizationEnabled; m.inputPrimitiveTopology = d.inputPrimitiveTopology;
     if (d.maxVertexAmplificationCount > 1) m.maxVertexAmplificationCount = d.maxVertexAmplificationCount;
+    if (d.supportIndirectCommandBuffers) m.supportIndirectCommandBuffers = MTL4IndirectCommandBufferSupportStateEnabled;
 }
 // pso_desc's descriptor as a Metal 4 one: unspec leaves every colour attachment unspecialized (the base), else copies them. nil when a function has no Metal 4 descriptor (fn4_of)
 static MTL4RenderPipelineDescriptor *pso_desc4_sb(MTLRenderPipelineDescriptor *d, int unspec, uint64_t off, sb_pair sb) {   // off: host specialization (fn4_of_b_sb)
@@ -22638,7 +22646,7 @@ static int pso_whole_direct(MTLRenderPipelineDescriptor *d) {
 static void pbase_key_of_sb(MTLRenderPipelineDescriptor *d, uint64_t off, sb_pair sb, pbase_key *k) {
     memset(k, 0, sizeof *k); k->off = fn_off_canon(off); k->sb_v = sb.v; k->sb_f = sb.f;
     k->vf = (__bridge const void *)d.vertexFunction; k->ff = (__bridge const void *)d.fragmentFunction;
-    k->samples = (uint32_t)d.rasterSampleCount; k->a2c = d.alphaToCoverageEnabled; k->rast = d.rasterizationEnabled; k->topo = (uint32_t)d.inputPrimitiveTopology; k->amp = (uint32_t)d.maxVertexAmplificationCount;
+    k->samples = (uint32_t)d.rasterSampleCount; k->a2c = d.alphaToCoverageEnabled; k->rast = d.rasterizationEnabled; k->topo = (uint32_t)d.inputPrimitiveTopology; k->amp = (uint32_t)d.maxVertexAmplificationCount; k->icb = d.supportIndirectCommandBuffers ? 1 : 0;
     if (pso_whole_direct(d)) {
         k->whole = 1;
         for (int i = 0; i < 8; i++) {
@@ -22976,6 +22984,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     memcpy(k->cfmt, cfmt, sizeof k->cfmt); k->dfmt = dfmt; k->sfmt = sfmt; k->samples = samples;
     k->blend_en = S.color.blend_en; k->chmask = S.chmask.mask; k->a2c = S.ms.a2c;
     k->bias_clamp = g_pso_bc;
+    k->icb = g_pso_icb;
     if (k->bias_clamp) {
         k->fs = NULL;
         k->atest = 0; k->logic = 0; k->early_read_only = 0;
@@ -34676,19 +34685,21 @@ static const trst_ent *trst_run(const p_draw_idx *di) {
         ps = f ? dev_cps(f, &e) : nil;
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = ps ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
         if (!at) { failed = 1; MLOG("[RED] primitive assembly on GPU: cannot create the compute pipeline %s", e.localizedDescription.UTF8String); return NULL; } }
-    if (g_enc) { g_trst_splits++; PD("M %llu primitive assembly on GPU: render pass split here", g_stat_pass); rp_end(); }
-    ubd_land();   // deferred updates precede the index reads, including writes through sparse aliases
+    if (di && g_enc) { g_trst_splits++; PD("M %llu primitive assembly on GPU: render pass split here", g_stat_pass); rp_end(); }
+    if (di) ubd_land();   // deferred updates precede the index reads, including writes through sparse aliases
     if (!trst_live() || g_trst_n > TRST_MAX - 8) {
         g_trst_n = 0; g_trst_epoch = g_wr_epoch; g_trst_sub = g_sub_serial; g_trst_wr = ~0ull;
         g_trst_pool = pool_gen_cur(); g_trst_sparse = nvn_sparse_gen();
         g_trst_lo = UINT64_MAX; g_trst_hi = 0; g_trst_unknown = 0;
     }
-    const trst_ent *cached = trst_find(di, trst_restart(S.restart));
-    if (cached) return cached;
+    if (di) {
+        const trst_ent *cached = trst_find(di, trst_restart(S.restart));
+        if (cached) return cached;
+    }
     int n0 = g_trst_n;
-    trst_take(di, trst_restart(S.restart), nvn_sparse_backing_span(di->ibuf, (uint64_t)di->count << di->itype));
+    if (di) trst_take(di, trst_restart(S.restart), nvn_sparse_backing_span(di->ibuf, (uint64_t)di->count << di->itype));
     if (g_exec_next && g_ret_n <= 8) {
-        op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+        op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n, .pass_multi = 1}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
         p_prim_restart rst = S.restart;
         struct { uint64_t lo, hi; } updates[32];
         int nu = 0;
@@ -34728,7 +34739,8 @@ static const trst_ent *trst_run(const p_draw_idx *di) {
             }
         }
     }
-    int n = g_trst_n - n0; if (n <= 0) return trst_find(di, trst_restart(S.restart));
+    int n = g_trst_n - n0; if (n <= 0) return di ? trst_find(di, trst_restart(S.restart)) : NULL;
+    if (!di && g_nubd) { ubd_land(); g_trst_epoch = g_wr_epoch; g_trst_pool = pool_gen_cur(); g_trst_sparse = nvn_sparse_gen(); }
     typedef struct { uint64_t src, dst, args; uint32_t count, shift, isz, restart, inst; int32_t base; uint32_t binst, flags; } rjob;
     _Static_assert(sizeof(rjob) == 56, "rjob must match prim_restart.metal");
     int idx[TRST_MAX]; uint64_t srcs[TRST_MAX]; int nj = 0;
@@ -34740,7 +34752,6 @@ static const trst_ent *trst_run(const p_draw_idx *di) {
         idx[nj] = n0 + i; srcs[nj] = src; nj++;
     }
     if (!nj) return NULL;
-    enc_close_blit();
     id<MTLBuffer> jb; size_t jo = arena_alloc((size_t)nj * sizeof(rjob), &jb); rjob *jp = (rjob *)((uint8_t *)jb.contents + jo);
     for (int k = 0; k < nj; k++) {
         trst_ent *e = &g_trst[idx[k]]; uint64_t src = srcs[k];
@@ -34751,16 +34762,24 @@ static const trst_ent *trst_run(const p_draw_idx *di) {
                        e->inst, e->base, e->binst, (e->prim == 8 ? 1u : 0u) | (e->restart == UINT64_MAX ? 2u : 0u)};
         e->gpu = dst; e->args = args;
     }
-    id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:at]; [ce setComputePipelineState:ps];
+    id<MTL4ComputeCommandEncoder> ce = dispatch_enc(); [ce setArgumentTable:at]; [ce setComputePipelineState:ps];
     at_addr(at, jb.gpuAddress + jo, 0, "triangle-list restart table slot", 0);
     [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)nj, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    enc_c_end(ce);
+    [ce setArgumentTable:g_ct]; g_blit_ct = 1;
     args_dirty_all();
     g_trst_draws += (uint64_t)nj; if (g_trst_wr == ~0ull) g_trst_wr = g_vbuf_write_epoch;
-    PD("T %llu restart compact ib=%#llx count=%d jobs=%d", g_stat_pass, (unsigned long long)di->ibuf, di->count, nj);
+    PD("T %llu restart compact ib=%#llx count=%d jobs=%d", g_stat_pass, (unsigned long long)(di ? di->ibuf : g_trst[n0].ibuf), di ? di->count : g_trst[n0].count, nj);
     if (!g_trst_runs++) MLOG("primitive assembly on GPU: first time, %d draws (triangle lists with restart or quad strips)", nj);
     else if (g_trst_runs % 3600 == 0) MLOG("primitive assembly on GPU: %llu times, %llu draws, render pass split %llu times", (unsigned long long)g_trst_runs, (unsigned long long)g_trst_draws, (unsigned long long)g_trst_splits);
-    return &g_trst[n0];
+    return di ? &g_trst[n0] : NULL;
+}
+// Pre-compact upcoming GPU primitive-restart / quad-strip draws before opening a render pass (as mdx_prescan does for
+// multi-draws), avoiding mid-pass splits once the game has used GPU primitive assembly.
+static void trst_prescan(void) {
+    static uint64_t ep = ~0ull, sub;
+    if (!g_trst_runs || (ep == g_wr_epoch && sub == g_sub_serial)) return;
+    ep = g_wr_epoch; sub = g_sub_serial;
+    trst_run(NULL);
 }
 // Diagnostic DM_NVN_UBP_CHECK=1: each shadow made from memory (ubp_get) is checked against the GPU. The pass ends, the deferred updates land, the replay waits for the GPU (as an indirect-count
 // multi-draw does), and the bytes the draw would have read from the shadow are compared with memory, which now holds exactly what the GPU reads. The draw then goes on as without the shadows
@@ -35113,14 +35132,26 @@ static int big_ind_resolve(const p_draw_idx *di, p_draw_idx *out) {
 // when it covers one: g_mdx_stop), so only a draw met inside an open render pass splits it. Copies are found by record, count address and draw index (mdx_idx) in an open-addressing table, valid for one g_mdx_tag
 // (Kamura Village draws the same records with two counts between the same writes: keyed by the record alone, the second multi-draw found no copy and waited for the GPU each frame)
 #define MDX_SLOTS 65536   // a power of two; a scan fills at most a quarter
-#define MDXR_SLOTS 128    // contiguous OP_MULTI_DRAW ranges masked per epoch via mdx_mask_range (zero g_mdx table pollution)
+#define MDXR_SLOTS 128    // contiguous OP_MULTI_DRAW ranges masked per epoch via mdx_mask_range / GPU ICB (zero g_mdx table pollution)
+enum { MDX_ICB_MIN = 8, ICB_SLOTS = 8, ICB_CAP_INIT = 16384, ICB_CAP_MAX = 262144 };
+static int g_mdi_icb = -1;
+static inline int mdi_icb_on(void) {
+    if (__builtin_expect(g_mdi_icb >= 0, 1)) return g_mdi_icb;
+    const char *e = getenv("DM_NVN_MDI_ICB");
+    g_mdi_icb = !(e && !strcmp(e, "0"));
+    if (!g_mdi_icb) MLOG("DM_NVN_MDI_ICB=0: OP_MULTI_DRAW uses per-draw indirect masking instead of GPU ICB (diagnostic)");
+    return g_mdi_icb;
+}
 static const p_multi_draw *g_mdx_range;   // only while replaying a compact range through the GPU mask
 static uint64_t g_mdx_range_out;          // GPU address of the current record inside a contiguous mdx_mask_range output buffer
 static uint64_t g_mdx_range_ib_gpu, g_mdx_range_ib_len;   // compacted sparse index buffer for g_mdx_range (0 when non-sparse)
+static __unsafe_unretained id<MTLIndirectCommandBuffer> g_mdx_icb;   // active GPU-encoded ICB for the current draw_multi call (nil when not using ICB)
+static uint64_t g_mdx_icb_range_gpu;      // GPU address of MTLIndirectCommandBufferExecutionRange for g_mdx_icb
+static int g_mdx_icb_reject;              // set by draw_body if an unexpected non-ICB draw mode is entered; draw_multi falls back to mdx_mask_range
 typedef struct { uint64_t ind, cnt, out, tag, ibuf, ib_gpu, ib_len; uint32_t words, i; uint8_t itype; } mdx_ent;   // out: GPU address of the copy, 0 when the record or count is in no Metal buffer (those draws wait, mdi_live); words: full mdx.metal words (low 3 bits word count + high bits for pre-Apple10 pv_mesh); i: mdx_idx
-typedef struct { uint64_t ind, cnt, out, tag, ibuf, ib_gpu, ib_len; int64_t stride; uint32_t max_n, words; uint8_t itype; } mdxr_ent;   // contiguous OP_MULTI_DRAW range masked into 48-byte-spaced records at out
+typedef struct { uint64_t ind, cnt, out, tag, ibuf, ib_gpu, ib_len, icb_range_gpu; void *icb; int64_t stride; uint32_t max_n, words; uint8_t itype, prim, use_icb; } mdxr_ent;   // contiguous OP_MULTI_DRAW range: either masked into 48-byte-spaced records at out, or GPU-encoded into icb at icb_range_gpu
 typedef struct { uint64_t ind, site, gpu, tag; void *buf; uint8_t *cpu; } mdx_c0_ent;   // per-draw c0 slice whose +DMSH_C0_MESH_DIM mdx_mask filled on the GPU
-static mdx_ent g_mdx[MDX_SLOTS]; static mdx_c0_ent g_mdx_c0[MDX_SLOTS]; static mdxr_ent g_mdxr[MDXR_SLOTS]; static int g_mdx_n, g_mdx_c0_n, g_mdxr_n; static uint64_t g_mdx_tag = 1, g_mdx_ep = ~0ull, g_mdx_sub, g_mdx_sparse, g_mdx_runs, g_mdx_splits, g_mdx_draws, g_mdx_fast, g_mdx_pre, g_mdx_wr = ~0ull; static const uint8_t *g_mdx_stop;
+static mdx_ent g_mdx[MDX_SLOTS]; static mdx_c0_ent g_mdx_c0[MDX_SLOTS]; static mdxr_ent g_mdxr[MDXR_SLOTS]; static int g_mdx_n, g_mdx_c0_n, g_mdxr_n; static uint64_t g_mdx_tag = 1, g_mdx_ep = ~0ull, g_mdx_sub, g_mdx_sparse, g_mdx_runs, g_mdx_splits, g_mdx_draws, g_mdx_fast, g_mdx_pre, g_mdx_icb_calls, g_mdx_icb_max, g_mdx_wr = ~0ull; static const uint8_t *g_mdx_stop;
 // Sparse indirect index buffer compaction (dm/gfx/msl/mdx.metal sib_plan / sib_plan_range / sib_copy):
 // When an indirect indexed draw's index buffer lies inside a sparse virtual pool with mapped runs beyond its first
 // contiguous Metal buffer (e.g. a virtual geometry pool with an unmapped hole between vertex and index regions),
@@ -35213,7 +35244,7 @@ static sib_slot *sib_acquire(void) {
                 s = &g_sib_ring[i]; break;
             }
         }
-        if (!s) mtl_finish();
+        if (!s && g_fence) mtl_wait_at(g_fence, UINT64_MAX, WS_ALLOC);
     }
     if (!s) MDIE("sparse indirect index staging ring exhausted");
     uint64_t want_ib = atomic_load_explicit(&g_sib_ib_cap, memory_order_relaxed);
@@ -35259,6 +35290,75 @@ static sib_slot *sib_acquire(void) {
         atomic_store_explicit(&s->in_use, 0, memory_order_release);
     }];
     return s;
+}
+// Per-submission ring of private MTLIndirectCommandBuffers for GPU-encoded OP_MULTI_DRAW (dm/gfx/msl/mdx.metal icb_plan / icb_encode).
+// Slots are allocated lazily only when a game uses OP_MULTI_DRAW >= MDX_ICB_MIN, starting at ICB_CAP_INIT commands (~10.9 MB)
+// and auto-growing on completion if a submission's actual live draw count exceeds capacity.
+typedef struct { __strong id<MTLIndirectCommandBuffer> icb; __strong id<MTLBuffer> curs; uint64_t sub; uint32_t cap; _Atomic int in_use; } icb_slot;
+static icb_slot g_icb_ring[ICB_SLOTS];
+static icb_slot *g_icb_cur;
+static _Atomic uint32_t g_icb_cap = ICB_CAP_INIT;
+static icb_slot *icb_acquire(void) {
+    if (g_icb_cur && g_icb_cur->sub == g_sub_serial) return g_icb_cur;
+    icb_slot *s = NULL;
+    for (int pass = 0; pass < 2 && !s; pass++) {
+        for (int i = 0; i < ICB_SLOTS; i++) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&g_icb_ring[i].in_use, &expected, 1, memory_order_acq_rel, memory_order_relaxed)) {
+                s = &g_icb_ring[i]; break;
+            }
+        }
+        if (!s && g_fence) mtl_wait_at(g_fence, UINT64_MAX, WS_ALLOC);
+    }
+    if (!s) MDIE("multi-draw indirect command buffer ring exhausted");
+    uint32_t want_cap = atomic_load_explicit(&g_icb_cap, memory_order_relaxed);
+    int added = 0;
+    if (!s->icb || s->cap < want_cap) {
+        if (s->icb) defer_obj_release(s->icb);
+        MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+        desc.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+        desc.inheritPipelineState = YES;
+        desc.inheritBuffers = YES;
+        desc.maxVertexBufferBindCount = 0;
+        desc.maxFragmentBufferBindCount = 0;
+        s->icb = [g_dev newIndirectCommandBufferWithDescriptor:desc maxCommandCount:want_cap options:MTLResourceStorageModePrivate];
+        if (!s->icb) MDIE("multi-draw indirect command buffer (%u commands)", want_cap);
+        s->icb.label = @"MDX multi-draw ICB"; res_add(s->icb); s->cap = want_cap; added = 1;
+    }
+    if (!s->curs) {
+        s->curs = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        if (!s->curs) MDIE("multi-draw ICB cursor buffer");
+        s->curs.label = @"MDX ICB cursors"; res_add(s->curs); added = 1;
+    }
+    if (added) res_commit();
+    uint32_t *c = (uint32_t *)s->curs.contents;
+    c[0] = 0; c[1] = 0; c[2] = s->cap; c[3] = 0;
+    s->sub = g_sub_serial;
+    g_icb_cur = s;
+    id<MTLBuffer> curs_keep = s->curs;
+    uint32_t cap_used = s->cap;
+    [g_commit_blocks addObject:^{
+        const uint32_t *cc = (const uint32_t *)curs_keep.contents;
+        uint32_t req = cc[1];
+        if (req > cap_used) {
+            uint32_t cur = atomic_load_explicit(&g_icb_cap, memory_order_relaxed);
+            uint32_t next = cur;
+            while (next < req && next < ICB_CAP_MAX) next <<= 1;
+            if (next > ICB_CAP_MAX) next = ICB_CAP_MAX;
+            if (next > cur) atomic_store_explicit(&g_icb_cap, next, memory_order_relaxed);
+            static int n;
+            if (req > ICB_CAP_MAX) RED_ONCE(208, "multi-draw ICB exceeded %u live commands in one submission (%u requested; trailing draws truncated)", (unsigned)ICB_CAP_MAX, req);
+            else if (n++ < 4) MLOG("multi-draw ICB needed %u commands (cap %u); growing to %u", req, cap_used, next);
+        }
+        atomic_store_explicit(&s->in_use, 0, memory_order_release);
+    }];
+    return s;
+}
+static inline int mdx_icb_ok_m(const p_multi_draw *m, uint32_t words) {
+    if (!mdi_icb_on() || passdump()) return 0;
+    if (!m || m->max < MDX_ICB_MIN || (words >> 4) != 0) return 0;
+    if (m->itype == 0) return 0;
+    return m->prim == 0 || m->prim == 1 || m->prim == 3 || m->prim == 4 || m->prim == 5;
 }
 typedef struct { uint64_t lo, hi; } mdx_rng;
 static mdx_rng *g_mdx_rng; static int g_mdx_rng_n, g_mdx_rng_cap;
@@ -35357,15 +35457,23 @@ static int mdx_wanted_multi(const p_multi_draw *m) {
     p_draw_idx idx = {.prim = m->prim, .itype = m->itype, .instances = 1, .ibuf = m->ibuf, .ind = m->ind, .mdi_cnt = m->cnt};
     return m->itype < 0 ? mdx_wanted(&arr, NULL) : mdx_wanted(NULL, &idx);
 }
-static int mdxr_find_sib(uint64_t ind, uint64_t cnt, int64_t stride, uint32_t max_n, uint32_t words, uint64_t ibuf, uint8_t itype, uint64_t *out, uint64_t *ib_gpu, uint64_t *ib_len) {
+static int mdxr_find_icb(uint64_t ind, uint64_t cnt, int64_t stride, uint32_t max_n, uint32_t words, uint64_t ibuf, uint8_t itype, uint8_t prim, uint8_t use_icb, uint64_t *out, uint64_t *ib_gpu, uint64_t *ib_len, void **icb_out, uint64_t *range_gpu_out) {
     if (!mdx_live()) return 0;
     for (int i = 0; i < g_mdxr_n; i++) {
         const mdxr_ent *e = &g_mdxr[i];
-        if (e->tag == g_mdx_tag && e->ind == ind && e->cnt == cnt && e->stride == stride && e->max_n == max_n && e->words == words && e->ibuf == ibuf && e->itype == itype) {
-            *out = e->out; if (ib_gpu) *ib_gpu = e->ib_gpu; if (ib_len) *ib_len = e->ib_len; return 1;
+        if (e->tag == g_mdx_tag && e->ind == ind && e->cnt == cnt && e->stride == stride && e->max_n == max_n && e->words == words && e->ibuf == ibuf && e->itype == itype && e->prim == prim && e->use_icb == use_icb) {
+            if (out) *out = e->out;
+            if (ib_gpu) *ib_gpu = e->ib_gpu;
+            if (ib_len) *ib_len = e->ib_len;
+            if (icb_out) *icb_out = e->icb;
+            if (range_gpu_out) *range_gpu_out = e->icb_range_gpu;
+            return 1;
         }
     }
     return 0;
+}
+static int mdxr_find_sib(uint64_t ind, uint64_t cnt, int64_t stride, uint32_t max_n, uint32_t words, uint64_t ibuf, uint8_t itype, uint64_t *out, uint64_t *ib_gpu, uint64_t *ib_len) {
+    return mdxr_find_icb(ind, cnt, stride, max_n, words, ibuf, itype, 0, 0, out, ib_gpu, ib_len, NULL, NULL);
 }
 static int mdxr_find(uint64_t ind, uint64_t cnt, int64_t stride, uint32_t max_n, uint32_t words, uint64_t *out) {
     return mdxr_find_sib(ind, cnt, stride, max_n, words, 0, 0, out, NULL, NULL);
@@ -35404,8 +35512,8 @@ static int mdx_find_c0(uint64_t ind, uint64_t site, __unsafe_unretained id<MTLBu
 }
 static int csh_has(const uint8_t *p);
 static void lc_land_storage_range(uint64_t lo, uint64_t hi);
-static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_multi_draw *lead_m, uint32_t lead_extra) {
-    static id<MTLComputePipelineState> ps, ps_range, ps_sib, ps_sib_range, ps_sib_copy; static id<MTL4ArgumentTable> at; static int failed;
+static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_multi_draw *lead_m, uint32_t lead_extra, int allow_icb) {
+    static id<MTLComputePipelineState> ps, ps_range, ps_sib, ps_sib_range, ps_sib_copy, ps_icb_plan, ps_icb_enc; static id<MTL4ArgumentTable> at; static int failed;
     if (failed) return 0;
     if (!at) { NSError *e = nil; id<MTLLibrary> lib = host_lib("mdx", &e);
         id<MTLFunction> f = [lib newFunctionWithName:@"mdx_mask"];
@@ -35413,12 +35521,16 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
         id<MTLFunction> fs = [lib newFunctionWithName:@"sib_plan"];
         id<MTLFunction> fsr = [lib newFunctionWithName:@"sib_plan_range"];
         id<MTLFunction> fsc = [lib newFunctionWithName:@"sib_copy"];
+        id<MTLFunction> fip = [lib newFunctionWithName:@"icb_plan"];
+        id<MTLFunction> fie = [lib newFunctionWithName:@"icb_encode"];
         ps = f ? dev_cps(f, &e) : nil;
         ps_range = fr ? dev_cps(fr, &e) : nil;
         ps_sib = fs ? dev_cps(fs, &e) : nil;
         ps_sib_range = fsr ? dev_cps(fsr, &e) : nil;
         ps_sib_copy = fsc ? dev_cps(fsc, &e) : nil;
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = (ps && ps_range && ps_sib && ps_sib_range && ps_sib_copy) ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
+        ps_icb_plan = fip ? dev_cps(fip, &e) : nil;
+        ps_icb_enc = fie ? dev_cps(fie, &e) : nil;
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = (ps && ps_range && ps_sib && ps_sib_range && ps_sib_copy && ps_icb_plan && ps_icb_enc) ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
         if (!at) { failed = 1; MLOG("[RED] indirect-count multi-draw masking: cannot create the compute pipeline %s (those draws wait for the GPU)", e.localizedDescription.UTF8String); return 0; } }
     if (!mdx_live() || g_mdx_n > MDX_SLOTS / 4 || g_mdx_c0_n > MDX_SLOTS / 4 || g_mdxr_n >= MDXR_SLOTS) {
         g_mdx_tag++; g_mdx_n = 0; g_mdx_c0_n = 0; g_mdxr_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_sub_serial; g_mdx_sparse = nvn_sparse_gen(); g_mdx_wr = ~0ull;
@@ -35427,7 +35539,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
     int had_prior = g_mdx_n || g_mdx_c0_n || g_mdxr_n;
     enum { QMAX = MDX_SLOTS / 4 };
     static struct { mdx_ent *e; mdx_c0_ent *c0; uint64_t ind, cnt, iblo, cblo, site, ibuf; uint32_t i, words; uint8_t itype, sparse; } q[QMAX]; int nq = 0;
-    struct { mdxr_ent *e; uint64_t ind, lo, cnt, span, iblo, cblo, ibuf; int64_t stride; uint32_t max_n, words; uint8_t itype, sparse; } rq[MDXR_SLOTS]; int nrq = 0;
+    struct { mdxr_ent *e; uint64_t ind, lo, cnt, span, iblo, cblo, ibuf; int64_t stride; uint32_t max_n, words; uint8_t itype, prim, sparse, use_icb; } rq[MDXR_SLOTS]; int nrq = 0;
     uint64_t lo = UINT64_MAX, hi = 0; int unk = 0;   // sparse-backing hull of q[] and rq[], for OP_UPDATE_UB checks
     #define MDX_HULL(BLO, BYTES) do { if (!(BLO) || (BYTES) > UINT64_MAX - (BLO)) unk = 1; else { if ((BLO) < lo) lo = (BLO); if ((BLO) + (BYTES) > hi) hi = (BLO) + (BYTES); } } while (0)
     #define MDX_TAKE_IB(IND, CNT, I, W, IBUF, ITYPE, SP) do { uint32_t i_ = mdx_idx((W), (uint32_t)(I)); uint64_t kb_ = (SP) ? (IBUF) : 0; uint8_t kt_ = (SP) ? (uint8_t)(ITYPE) : 0; mdx_ent *e_ = mdx_slot_ib((IND), (CNT), (W), i_, kb_, kt_); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){(IND), (CNT), 0, g_mdx_tag, kb_, 0, 0, (W), i_, kt_}; g_mdx_n++; \
@@ -35444,19 +35556,22 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             uint64_t iblo_ = nvn_sparse_backing_span((IND), 12); \
             q[nq].e = need_e ? e_ : NULL; q[nq].c0 = need_c ? c0_ : NULL; q[nq].ind = (IND); q[nq].cnt = (IND) + 1; q[nq].iblo = iblo_; q[nq].cblo = 0; q[nq].site = (SITE); q[nq].ibuf = 0; q[nq].itype = 0; q[nq].sparse = 0; \
             q[nq].i = DMSH_MESH_GRID; q[nq++].words = 3u; MDX_HULL(iblo_, 12); } } while (0)
-    #define MDXR_TAKE(M, W) do { int64_t st_ = (M)->stride; uint32_t mn_ = (uint32_t)(M)->max, bw_ = (W) & 7u; \
+    #define MDXR_TAKE(M, W, ICB_ALLOW) do { int64_t st_ = (M)->stride; uint32_t mn_ = (uint32_t)(M)->max, bw_ = (W) & 7u; \
         int sp_ib_ = ((W) >> 4) == 0 && (M)->itype >= 1 && ib_is_sparse((M)->ibuf); \
-        uint64_t kb_ = sp_ib_ ? (M)->ibuf : 0; uint8_t kt_ = sp_ib_ ? (uint8_t)(M)->itype : 0; \
+        uint8_t ui_ = ((ICB_ALLOW) && mdx_icb_ok_m((M), (W))) ? 1 : 0; \
+        uint64_t kb_ = (sp_ib_ || (ui_ && (M)->itype >= 1)) ? (M)->ibuf : 0; \
+        uint8_t kt_ = (sp_ib_ || (ui_ && (M)->itype >= 1)) ? (uint8_t)(M)->itype : 0; \
+        uint8_t pr_ = ui_ ? (uint8_t)(M)->prim : 0; \
         uint64_t rlo_ = 0, sp_ = 0; \
         int dup_ = !mdx_multi_span((M)->ind, st_, mn_, 4ull * bw_, &rlo_, &sp_); \
-        for (int rk_ = 0; !dup_ && rk_ < g_mdxr_n; rk_++) if (g_mdxr[rk_].tag == g_mdx_tag && g_mdxr[rk_].ind == (M)->ind && g_mdxr[rk_].cnt == (M)->cnt && g_mdxr[rk_].stride == st_ && g_mdxr[rk_].max_n == mn_ && g_mdxr[rk_].words == (W) && g_mdxr[rk_].ibuf == kb_ && g_mdxr[rk_].itype == kt_) { dup_ = 1; break; } \
+        for (int rk_ = 0; !dup_ && rk_ < g_mdxr_n; rk_++) if (g_mdxr[rk_].tag == g_mdx_tag && g_mdxr[rk_].ind == (M)->ind && g_mdxr[rk_].cnt == (M)->cnt && g_mdxr[rk_].stride == st_ && g_mdxr[rk_].max_n == mn_ && g_mdxr[rk_].words == (W) && g_mdxr[rk_].ibuf == kb_ && g_mdxr[rk_].itype == kt_ && g_mdxr[rk_].prim == pr_ && g_mdxr[rk_].use_icb == ui_) { dup_ = 1; break; } \
         if (!dup_ && g_mdxr_n < MDXR_SLOTS && nrq < MDXR_SLOTS) { \
             uint64_t iblo_ = nvn_sparse_backing_span(rlo_, sp_), cblo_ = nvn_sparse_backing_span((M)->cnt, 4); \
-            mdxr_ent *re_ = &g_mdxr[g_mdxr_n++]; *re_ = (mdxr_ent){(M)->ind, (M)->cnt, 0, g_mdx_tag, kb_, 0, 0, st_, mn_, (W), kt_}; \
-            rq[nrq].e = re_; rq[nrq].ind = (M)->ind; rq[nrq].lo = rlo_; rq[nrq].cnt = (M)->cnt; rq[nrq].span = sp_; rq[nrq].iblo = iblo_; rq[nrq].cblo = cblo_; rq[nrq].ibuf = kb_; rq[nrq].itype = kt_; rq[nrq].sparse = (uint8_t)sp_ib_; rq[nrq].stride = st_; rq[nrq].max_n = mn_; rq[nrq++].words = (W); \
+            mdxr_ent *re_ = &g_mdxr[g_mdxr_n++]; *re_ = (mdxr_ent){(M)->ind, (M)->cnt, 0, g_mdx_tag, kb_, 0, 0, 0, NULL, st_, mn_, (W), kt_, pr_, ui_}; \
+            rq[nrq].e = re_; rq[nrq].ind = (M)->ind; rq[nrq].lo = rlo_; rq[nrq].cnt = (M)->cnt; rq[nrq].span = sp_; rq[nrq].iblo = iblo_; rq[nrq].cblo = cblo_; rq[nrq].ibuf = kb_; rq[nrq].itype = kt_; rq[nrq].prim = pr_; rq[nrq].sparse = (uint8_t)sp_ib_; rq[nrq].use_icb = ui_; rq[nrq].stride = st_; rq[nrq].max_n = mn_; rq[nrq++].words = (W); \
             MDX_HULL(iblo_, sp_); MDX_HULL(cblo_, 4); \
         } } while (0)
-    if (lead_m) MDXR_TAKE(lead_m, (lead_m->itype < 0 ? 4u : 5u) | lead_extra);
+    if (lead_m) MDXR_TAKE(lead_m, (lead_m->itype < 0 ? 4u : 5u) | lead_extra, allow_icb);
     else if (dw && dw->prim == DM_PRIM_MESH_TASKS) MDX_TAKE(dw->ind, dw->ind, DMSH_MESH_GRID, 0);
     else if (dw && dw->prim == DM_PRIM_MESH_TASKS_3D) MDX_TAKE_3D(dw->ind, g_exec_cur ? mdx_site(g_exec_cur, g_ret, g_ret_n) : 0);
     else if (dw) MDX_TAKE(dw->ind, dw->mdi_cnt ? dw->mdi_cnt : dw->ind, dw->mdi_i, 4u | lead_extra);
@@ -35531,7 +35646,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
                     if (!pe && mdx_multi_span(m->ind, m->stride, (uint32_t)m->max, 4ull * bw, &rlo, &spn)) {
                         const uint8_t *st = NULL;
                         if (MDX_UB_HIT(rlo, spn, &st) || MDX_UB_HIT(m->cnt, 4, &st)) { g_mdx_stop = st; break; }
-                        MDXR_TAKE(m, bw);
+                        MDXR_TAKE(m, bw, 1);
                     }
                 }
                 continue;
@@ -35609,7 +35724,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             }
             for (int k = 0; k < nrq; k++) {
                 mdxr_ent *re_ = &g_mdxr[g_mdxr_n++];
-                *re_ = (mdxr_ent){rq[k].ind, rq[k].cnt, 0, g_mdx_tag, rq[k].ibuf, 0, 0, rq[k].stride, rq[k].max_n, rq[k].words, rq[k].itype};
+                *re_ = (mdxr_ent){rq[k].ind, rq[k].cnt, 0, g_mdx_tag, rq[k].ibuf, 0, 0, 0, NULL, rq[k].stride, rq[k].max_n, rq[k].words, rq[k].itype, rq[k].prim, rq[k].use_icb};
                 rq[k].e = re_;
             }
         } else if (sparse_changed) {
@@ -35640,12 +35755,20 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
     typedef struct { uint64_t rec, cnt, out, pages, curs, disp, jobs; uint32_t i, words, isz, page_off, page_cnt; } sib_pjob;
     typedef struct { uint64_t rec, cnt, out, pages, curs, disp, jobs; int64_t stride; uint32_t max_n, words, isz, page_off, page_cnt; } sib_prjob;
     typedef struct { uint64_t jobs, out_ib; uint32_t jobs_cap, pad; } sib_cargs;
+    typedef struct {
+        uint64_t icb, rec, cnt, ib_gpu, ib_len, pages, scurs, sdisp, sjobs, range_out, disp_out, icurs;
+        int64_t stride;
+        uint32_t max_n, prim, itype, flags, page_off, page_cnt;
+    } icb_rjob;
+    typedef struct { uint64_t jobs; uint32_t n, pad; } icb_plan_args;
     _Static_assert(sizeof(mrjob) <= 48, "mrjob must fit in the 48-byte header before masked records");
     _Static_assert(sizeof(sib_prjob) <= 96, "sib_prjob must fit in the 96-byte header before masked records");
-    int nq_plain = 0, nq_sib = 0, nrq_sib = 0;
+    _Static_assert(sizeof(icb_rjob) == 128, "icb_rjob must match mdx.metal layout");
+    int nq_plain = 0, nq_sib = 0, nrq_sib = 0, nrq_icb = 0;
     for (int k = 0; k < nq; k++) { if (q[k].sparse) nq_sib++; else nq_plain++; }
-    for (int k = 0; k < nrq; k++) if (rq[k].sparse) nrq_sib++;
+    for (int k = 0; k < nrq; k++) { if (rq[k].sparse) nrq_sib++; if (rq[k].use_icb) nrq_icb++; }
     sib_slot *sib = (nq_sib || nrq_sib) ? sib_acquire() : NULL;
+    icb_slot *icbs = nrq_icb ? icb_acquire() : NULL;
     uint64_t sib_disp_gpu = 0;
     uint32_t sib_jobs_cap = sib ? (uint32_t)(sib->jobs.length / 32u) : 0;
     if (sib) {
@@ -35702,7 +35825,80 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
         }
     }
     if (nrq > 0) {
+        if (nrq_icb > 0 && icbs) {
+            size_t rjobs_bytes = (size_t)nrq_icb * sizeof(icb_rjob);
+            size_t ranges_bytes = ((size_t)nrq_icb * 8u + 15u) & ~(size_t)15u;
+            size_t disps_bytes = (size_t)nrq_icb * 16u;
+            id<MTLBuffer> ab;
+            size_t ao = arena_alloc(16u + rjobs_bytes + ranges_bytes + disps_bytes, &ab);
+            uint8_t *base_cpu = (uint8_t *)ab.contents + ao;
+            uint64_t base_gpu = ab.gpuAddress + ao;
+            icb_plan_args *pargs = (icb_plan_args *)base_cpu;
+            icb_rjob *rjobs = (icb_rjob *)(base_cpu + 16u);
+            uint64_t rjobs_gpu = base_gpu + 16u;
+            uint64_t ranges_gpu = rjobs_gpu + rjobs_bytes;
+            uint64_t disps_gpu = ranges_gpu + ranges_bytes;
+            uint64_t icb_res_id = icbs->icb.gpuResourceID._impl;
+            uint32_t ci = 0;
+            int icb_has_sib = 0;
+            for (int k = 0; k < nrq; k++) {
+                if (!rq[k].use_icb) continue;
+                void *mb; uint64_t mo, lg = 0, cg = 0;
+                if (!mtl_gpu_addr(rq[k].lo, rq[k].span, &mb, &mo, &lg) || !mtl_gpu_addr(rq[k].cnt, 4, &mb, &mo, &cg)) continue;
+                uint64_t rg = lg + (rq[k].ind - rq[k].lo);
+                int indexed = (rq[k].words & 7u) == 5u;
+                uint64_t ib_gpu = 0, ib_len = 0, pg_gpu = 0;
+                uint32_t pg_off = 0, pg_cnt = 0;
+                uint32_t flags = indexed ? 1u : 0u;
+                if (indexed) {
+                    if (rq[k].sparse) {
+                        if (!sib || !sib_pages_for(rq[k].ibuf, &pg_gpu, &pg_off, &pg_cnt)) continue;
+                        ib_gpu = sib->ib.gpuAddress;
+                        ib_len = sib->ib.length;
+                        flags |= 2u;
+                        icb_has_sib = 1;
+                    } else {
+                        if (!ib_gpu_addr_why(rq[k].ibuf, MTL_LEN_UNKNOWN, &ib_gpu, &ib_len, NULL)) continue;
+                    }
+                }
+                uint64_t range_g = ranges_gpu + 8ull * ci;
+                uint64_t disp_g = disps_gpu + 16ull * ci;
+                rjobs[ci] = (icb_rjob){
+                    .icb = icb_res_id, .rec = rg, .cnt = cg, .ib_gpu = ib_gpu, .ib_len = ib_len,
+                    .pages = pg_gpu, .scurs = (flags & 2u) ? sib->curs.gpuAddress : 0,
+                    .sdisp = (flags & 2u) ? sib_disp_gpu : 0, .sjobs = (flags & 2u) ? sib->jobs.gpuAddress : 0,
+                    .range_out = range_g, .disp_out = disp_g, .icurs = icbs->curs.gpuAddress,
+                    .stride = rq[k].stride, .max_n = rq[k].max_n, .prim = rq[k].prim,
+                    .itype = indexed ? (uint32_t)rq[k].itype : 0u, .flags = flags,
+                    .page_off = pg_off, .page_cnt = pg_cnt,
+                };
+                rq[k].e->icb = (__bridge void *)icbs->icb;
+                rq[k].e->icb_range_gpu = range_g;
+                if (flags & 2u) { rq[k].e->ib_gpu = ib_gpu; rq[k].e->ib_len = ib_len; }
+                ci++;
+                total_draws += rq[k].max_n;
+            }
+            if (ci > 0) {
+                pargs->jobs = rjobs_gpu; pargs->n = ci; pargs->pad = 0;
+                if (!ce) { ce = dispatch_enc(); [ce setArgumentTable:at]; }
+                if (icb_has_sib && !sib_dispatched && g_sib_ce_sub == g_sub_serial && g_sib_ce_last == (__bridge const void *)ce)
+                    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                at_addr(at, base_gpu, 0, "multi-draw ICB plan args", 0);
+                [ce setComputePipelineState:ps_icb_plan];
+                [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((ci + 63u) / 64u), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                [ce setComputePipelineState:ps_icb_enc];
+                for (uint32_t j = 0; j < ci; j++) {
+                    at_addr(at, rjobs_gpu + (uint64_t)j * sizeof(icb_rjob), 0, "multi-draw ICB encode job", 0);
+                    enc_c_dispatch_indirect(ce, disps_gpu + 16ull * j, MTLSizeMake(64, 1, 1));
+                }
+                if (icb_has_sib) sib_dispatched = 1;
+                static int once_icb;
+                if (!once_icb++) MLOG("multi-draw indirect command buffer: first run (%u range%s encoded on GPU, %u-command private ICB)", ci, ci == 1 ? "" : "s", icbs->cap);
+            }
+        }
         for (int k = 0; k < nrq; k++) {
+            if (rq[k].use_icb) continue;
             void *mb; uint64_t mo, lg = 0, cg = 0;
             if (!mtl_gpu_addr(rq[k].lo, rq[k].span, &mb, &mo, &lg) || !mtl_gpu_addr(rq[k].cnt, 4, &mb, &mo, &cg)) continue;
             uint64_t rg = lg + (rq[k].ind - rq[k].lo);
@@ -35750,14 +35946,15 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
     args_dirty_all();
     g_mdx_draws += total_draws; if (g_mdx_wr == ~0ull) g_mdx_wr = g_vbuf_write_epoch;
     if (!g_mdx_runs++) MLOG("indirect-count multi-draw masking: first time, %llu draws (their records are copied on the GPU, zeros past the count, before the render pass)", (unsigned long long)total_draws);
-    else if (g_mdx_runs % 3600 == 0) MLOG("indirect-count multi-draw masking: %llu times, %llu draws (%llu encoded alone, mdx_next), render pass split %llu times (scans at a pass's opening %llu); waits for the GPU-written count %llu",
-                                          (unsigned long long)g_mdx_runs, (unsigned long long)g_mdx_draws, (unsigned long long)g_mdx_fast, (unsigned long long)g_mdx_splits, (unsigned long long)g_mdx_pre, (unsigned long long)g_mdi_waits);
-    if (lead_has_rq) return rq[0].e ? rq[0].e->out : 0;
+    else if (g_mdx_runs % 3600 == 0) MLOG("indirect-count multi-draw masking: %llu times, %llu draws (%llu encoded alone, mdx_next; %llu ICB calls covering %llu max draws), render pass split %llu times (scans at a pass's opening %llu); waits for the GPU-written count %llu",
+                                          (unsigned long long)g_mdx_runs, (unsigned long long)g_mdx_draws, (unsigned long long)g_mdx_fast, (unsigned long long)g_mdx_icb_calls, (unsigned long long)g_mdx_icb_max, (unsigned long long)g_mdx_splits, (unsigned long long)g_mdx_pre, (unsigned long long)g_mdi_waits);
+    if (lead_has_rq) return rq[0].e ? (rq[0].e->out ? rq[0].e->out : rq[0].e->icb_range_gpu) : 0;
     if (lead_has_q) return q[0].e ? q[0].e->out : 0;
     return 0;
 }
-static uint64_t mdx_run_ex(const p_draw *dw, const p_draw_idx *di, uint32_t lead_extra) { return mdx_run_core(dw, di, NULL, lead_extra); }
-static uint64_t mdx_run_multi(const p_multi_draw *m, uint32_t lead_extra) { return mdx_run_core(NULL, NULL, m, lead_extra); }
+static uint64_t mdx_run_ex(const p_draw *dw, const p_draw_idx *di, uint32_t lead_extra) { return mdx_run_core(dw, di, NULL, lead_extra, 1); }
+static uint64_t mdx_run_multi_ex(const p_multi_draw *m, uint32_t lead_extra, int allow_icb) { return mdx_run_core(NULL, NULL, m, lead_extra, allow_icb); }
+static uint64_t mdx_run_multi(const p_multi_draw *m, uint32_t lead_extra) { return mdx_run_multi_ex(m, lead_extra, 1); }
 static uint64_t mdx_run(const p_draw *dw, const p_draw_idx *di) { return mdx_run_ex(dw, di, 0); }
 // A render pass about to open for a draw that is not such a multi-draw: the multi-draws after it (up to the next write, as mdx_run scans) are copied now, before the pass, so that none of
 // them opens the copy inside the pass and splits it. Mario Kart World's scene passes (2048x1152, colour and depth loaded again: 20 MB) were split this way at every frame. Once per epoch
@@ -36560,11 +36757,33 @@ static void draw_multi(const p_multi_draw *m) {
     uint32_t pv_ex = !pv_hw() ? pv_mdx_extra_bst(S.bst, dw, di) : 0;
     int big_ind = di && big_ind_should_resolve(di->ibuf);
     if (!big_ind && n <= MDX_SLOTS && mdx_wanted(dw, di) && !pv_ex) {
-        uint32_t bw = dw ? 4u : 5u; uint64_t og = 0, sib_ig = 0, sib_il = 0;
+        uint32_t bw = dw ? 4u : 5u; uint64_t og = 0, sib_ig = 0, sib_il = 0, icb_rg = 0; void *icb_ptr = NULL;
+        int can_icb = mdx_icb_ok_m(m, bw) && !g_vsdump_on && !g_ks_left && !S.tf_on && !S.rast_discard && !g_geo_program && !g_pvm.on && !g_mtk.on && !g_geo_mesh.on && !g_wl.on && !g_rp.fsp_pass;
+        if (can_icb) {
+            uint64_t kb_i = m->itype >= 1 ? m->ibuf : 0; uint8_t kt_i = m->itype >= 1 ? (uint8_t)m->itype : 0; uint8_t pr_i = (uint8_t)m->prim;
+            if (!mdxr_find_icb(m->ind, m->cnt, m->stride, n, bw, kb_i, kt_i, pr_i, 1, NULL, NULL, NULL, &icb_ptr, &icb_rg)) {
+                if (mdx_run_multi_ex(m, 0, 1))
+                    mdxr_find_icb(m->ind, m->cnt, m->stride, n, bw, kb_i, kt_i, pr_i, 1, NULL, NULL, NULL, &icb_ptr, &icb_rg);
+            }
+            if (icb_ptr && icb_rg) {
+                g_mdxc.next = NULL; g_pvm_mdxc.next = NULL;
+                g_mdx_icb = (__bridge id<MTLIndirectCommandBuffer>)icb_ptr;
+                g_mdx_icb_range_gpu = icb_rg;
+                g_mdx_icb_reject = 0;
+                arr.mdi_i = idx.mdi_i = 0;
+                draw(dw, di);
+                g_mdx_icb = nil; g_mdx_icb_range_gpu = 0;
+                if (!g_mdx_icb_reject) {
+                    g_md_masked_calls++; g_md_masked += n; g_mdx_icb_calls++; g_mdx_icb_max += n;
+                    return;
+                }
+                g_mdx_icb_reject = 0;
+            }
+        }
         int sp = di && m->itype >= 1 && ib_is_sparse(m->ibuf);
         uint64_t kb = sp ? m->ibuf : 0; uint8_t kt = sp ? (uint8_t)m->itype : 0;
         if (!mdxr_find_sib(m->ind, m->cnt, m->stride, n, bw, kb, kt, &og, &sib_ig, &sib_il)) {
-            og = mdx_run_multi(m, 0);
+            og = mdx_run_multi_ex(m, 0, 0);
             if (og) mdxr_find_sib(m->ind, m->cnt, m->stride, n, bw, kb, kt, &og, &sib_ig, &sib_il);
         }
         if (og) {
@@ -36899,6 +37118,10 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
 static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim, const p_draw *dw, const p_draw_idx *di,
                        const trst_ent *tr, uint64_t mdx, uint64_t sib_ig, uint64_t sib_il, int chain) {
     if (!dw && !di) return;
+    if (g_mdx_icb) {
+        enc_r_exec_icb(en, g_mdx_icb, g_mdx_icb_range_gpu);
+        return;
+    }
     // A draw with 0 primitives (the game does send count=0) draws no pixels, so skip encoding; Metal requires the count to be non-zero, otherwise the validation layer aborts on the spot (measured on the camp / wilderness / combat pages)
     if ((dw && dw->ind) || (di && di->ind)) {   // DrawArraysIndirect / DrawElementsIndirect: NVN's argument records {count, instances, first, base instance} and {count, instances, first index,
         // base vertex, base instance} have the layouts of MTLDrawPrimitivesIndirectArguments and MTLDrawIndexedPrimitivesIndirectArguments; quads, fans and 8-bit indices use the converted ones (ixc_run)
@@ -37193,9 +37416,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     __unsafe_unretained NvProg *bound_pr = nil;
     if (!g_geo_program && S.prog) {
         bound_pr = PROG_GET(S.prog);
-        if (!g_wl.on && wl_wanted(bound_pr, dw, di) && wl_draw(bound_pr, dw, di)) return;   // lines wider than a pixel (nvn_wline.inc)
-        if (!g_pvm.on && !g_wl.on && pv_mesh_wanted(bound_pr, dw, di) && pv_mesh_draw(bound_pr, dw, di)) return;   // pre-Apple10 LDTRAM per-vertex mesh fallback (nvn_pv_mesh.inc)
+        if (!g_wl.on && wl_wanted(bound_pr, dw, di)) { if (g_mdx_icb) { g_mdx_icb_reject = 1; return; } if (wl_draw(bound_pr, dw, di)) return; }   // lines wider than a pixel (nvn_wline.inc)
+        if (!g_pvm.on && !g_wl.on && pv_mesh_wanted(bound_pr, dw, di)) { if (g_mdx_icb) { g_mdx_icb_reject = 1; return; } if (pv_mesh_draw(bound_pr, dw, di)) return; }   // pre-Apple10 LDTRAM per-vertex mesh fallback (nvn_pv_mesh.inc)
         if (bound_pr && (dw ? dw->prim : di->prim) == 14 && bound_pr->sh[3] && bound_pr->sh[4]) {   // patches, with or without a geometry shader after the domain: nvn_tess.inc
+            if (g_mdx_icb) { g_mdx_icb_reject = 1; return; }
             if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
             if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
             ua_prepare_prog(bound_pr, 0x1f);
@@ -37203,6 +37427,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             tess_draw(bound_pr, dw, di); return;
         }
         if (bound_pr && bound_pr->sh[2] && bound_pr->sh[2]->geo_vertices) {
+            if (g_mdx_icb) { g_mdx_icb_reject = 1; return; }
             if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
             if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
             ua_prepare_prog(bound_pr, 0x1f);
@@ -37214,8 +37439,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (g_enc && g_rp.geo_nocolor != g_geo_omit_colors) rp_end();
     if (g_enc && g_rp.fsp_pass) rp_end();   // a face-split pass holds its one draw (fsp_plan)
     if (g_enc && !g_geo_program && !g_geo_mesh.on) pass_split_try();
-    int mdx_on = !g_pvm.on && ((dw && dw->mdi_cnt) || (di && (di->mdi_cnt || (di->ind && di->itype >= 1 && ib_is_sparse(di->ibuf))))) ? mdx_wanted(dw, di) : 0;   // an indirect-count multi-draw or sparse-index indirect draw masked/compacted on the GPU (mdx_run)
-    if (!g_pvm.on && !mdx_on && ((di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i)) || (dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)))) return;   // past the multi-draw's count
+    int mdx_on = !g_mdx_icb && !g_pvm.on && ((dw && dw->mdi_cnt) || (di && (di->mdi_cnt || (di->ind && di->itype >= 1 && ib_is_sparse(di->ibuf))))) ? mdx_wanted(dw, di) : 0;   // an indirect-count multi-draw or sparse-index indirect draw masked/compacted on the GPU (mdx_run)
+    if (!g_mdx_icb && !g_pvm.on && !mdx_on && ((di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i)) || (dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)))) return;   // past the multi-draw's count
     if (mdx_on && mdx_next(dw, di)) return;   // the next draw of a masked multi-draw: only the draw is encoded
     g_mdxc.next = NULL; g_pvm_mdxc.next = NULL;
     if (!S.prog) { RED_ONCE(18, "no program bound before the draw"); PD("Z %llu draw skipped: no program bound", g_stat_pass + !g_enc); return; }
@@ -37224,6 +37449,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     ua_prepare_prog(pr, 0x1f);
     if (__builtin_expect(pr && pr->c_img != 1, 0)) image_prepare(pr, 0x1f);
     if (__builtin_expect(pr && (pr->gs_miss[0] || pr->sh[2]), 0)) draw_gs_check(pr);   // a geometry stage left with no function (see prog_fold_gs)
+    if (g_mdx_icb && (S.tf_on || S.rast_discard)) { g_mdx_icb_reject = 1; return; }
     if (!g_geo_program && S.rast_discard && S.tf_on) { tf_draw(pr, dw, di); return; }
     // Feedback captures rasterized draws too (Donkey Kong Country: Tropical Freeze's fur).
     if (!g_geo_program && S.tf_on && pr && pr->sh[0] && pr->sh[0]->tf_fn) tf_draw(pr, dw, di);
@@ -37250,7 +37476,9 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     }
     if (!g_pvm.on && ixc_wanted(dw, di) && !ixc_find(dw, di)) ixc_run(dw, di);   // indirect quads / fans / 8-bit indices: converted on the GPU before the render pass, at their own place in the replay (see ixc_run)
     uint64_t mdx = 0, sib_ig = 0, sib_il = 0;   // the masked copy of the record (mdx_run); a draw it could not copy waits for the count instead
-    if (mdx_on) { uint64_t ind = dw ? dw->ind : di->ind, cnt = dw ? dw->mdi_cnt : di->mdi_cnt; int i = dw ? dw->mdi_i : di->mdi_i;
+    if (g_mdx_icb) {
+        // Already prepared in the per-submission ICB by draw_multi / mdx_run_core.
+    } else if (mdx_on) { uint64_t ind = dw ? dw->ind : di->ind, cnt = dw ? dw->mdi_cnt : di->mdi_cnt; int i = dw ? dw->mdi_i : di->mdi_i;
         uint32_t bw = dw ? 4u : (cnt ? 5u : (5u | 8u)); uint64_t kcnt = cnt ? cnt : ind;
         int sp = di && di->itype >= 1 && ib_is_sparse(di->ibuf);
         uint64_t kb = sp ? di->ibuf : 0; uint8_t kt = sp ? (uint8_t)di->itype : 0;
@@ -37331,10 +37559,12 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out;
     if (g_enc && g_pass.layered != g_rp_layered) rp_end();   // a layered pass only for layer-writing vertex shaders (see rp_begin_ex)
     if (g_enc && g_rp.sm_pass && draw_samples_rt(pr)) { PD("M %llu a draw in the slice-merged pass samples its attachment; split here", g_stat_pass); rp_end(); }
-    if (g_enc && g_rp.sm_pass && (g_wl.on || g_pvm.on)) { PD("M %llu a wide line or pv_mesh draw in the slice-merged pass: split here", g_stat_pass); rp_end(); }   // its pipeline is not amplified
+    if (g_enc && g_rp.sm_pass && (g_wl.on || g_pvm.on || g_mdx_icb)) { PD("M %llu a wide line, pv_mesh, or ICB multi-draw in the slice-merged pass: split here", g_stat_pass); rp_end(); }   // its pipeline is not amplified
     const trst_ent *tr = di ? trst_prepare(di) : NULL;
-    if (!g_enc && !g_rp_layered && !dual_c0 && g_exec_next && !g_geo_program && !g_wl.on && !g_pvm.on && sm_on()) sm_plan(pr);
+    if (!g_enc && g_exec_next) trst_prescan();
+    if (!g_enc && !g_rp_layered && !dual_c0 && g_exec_next && !g_geo_program && !g_wl.on && !g_pvm.on && !g_mdx_icb && sm_on()) sm_plan(pr);
     if (!g_enc && !g_rp_layered && !dual_c0 && !g_geo_program && !g_wl.on && !g_pvm.on && !g_mtk.on && !g_geo_mesh.on) fsp_plan(pr, dw, di);
+    if (g_mdx_icb && g_fsp_plan.on) { g_fsp_plan.on = 0; g_mdx_icb_reject = 1; return; }
     if (g_fsp_plan.on) fsm_plan(pr, dw, di);   // later face-split draws of the same level size that can join this pass (DM_NVN_FACE_MERGE)
     int is_rep = pc_tp() == g_pc_rep_tp;
     const nvn_refl *vertex = pr->sh[0] ? &pr->sh[0]->rf : NULL;
@@ -37373,13 +37603,14 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         sparse = sparse || sbuf_sparse_need_sh(gl, 2);
     }
     int pm_off = pool_rd && !img_rw && pool_mark_off();
-    int pm_split = !bc && pool_rd && !pm_off && pm_depth_late(pr, early_read_only) && pm_split_ok(pr);
+    int pm_split = !g_mdx_icb && !bc && pool_rd && !pm_off && pm_depth_late(pr, early_read_only) && pm_split_ok(pr);
     if (pm_split) pm_off = 1;
     uint8_t sb_checked = bc ? sb_checked_need(pr->sh[0], NULL)
                        : g_mtk.on ? sb_checked_need3(g_mtk.ts, g_mtk.ms, pr->sh[1])
                        : g_geo_mesh.on ? sb_checked_need3(pr->sh[0], g_geo_mesh.lean, pr->sh[1])
                        : sb_checked_need(pr->sh[0], pr->sh[1]);
-    uint16_t pso_flags = (uint16_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3) | ((bc & 3) << 4) | ((uint16_t)sb_checked << 8));
+    uint8_t use_icb = g_mdx_icb != nil;
+    uint16_t pso_flags = (uint16_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3) | ((bc & 3) << 4) | ((use_icb != 0) << 6) | ((uint16_t)sb_checked << 8));
     static uint16_t cur_pso_flags;
     static uint32_t cur_vbuf_bias;
     static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static NvProg *cur_pr; static uint64_t cur_ps_pass; static int cur_pull;   // cur_pull: a hybrid (pulling) pipeline, asked for again at the next draw
@@ -37402,7 +37633,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                              pr->pso_c_ps && pr->pso_c_stgen == g_pso_st_sgen && pr->pso_c_pass == g_pass.serial && pr->pso_c_flags == pso_flags, 1)) {
             cur_ps = (__bridge id<MTLRenderPipelineState>)pr->pso_c_ps; cur_pull = 0; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = 0;
         } else {
-            g_pso_amp = g_rp.sm_pass; g_pso_bc = bc; cur_ps = pso_get_pm(pr, pm_split ? 1 : -1, vbuf_bias); g_pso_amp = 0; g_pso_bc = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
+            g_pso_amp = g_rp.sm_pass; g_pso_bc = bc; g_pso_icb = use_icb; cur_ps = pso_get_pm(pr, pm_split ? 1 : -1, vbuf_bias); g_pso_amp = 0; g_pso_bc = 0; g_pso_icb = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
             if (cur_ps && !cur_pull && !vbuf_bias && !S.rast_discard && !g_rp.sm_pass && !g_pso_lmap && pc_tp() == g_pc_rep_tp) {
                 pr->pso_c_ps = (__bridge void *)cur_ps; pr->pso_c_stgen = g_pso_st_sgen; pr->pso_c_pass = g_pass.serial; pr->pso_c_flags = pso_flags;
             }
@@ -37411,7 +37642,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (!cur_ps && g_rp.sm_pass) {   // a draw whose amplified pipeline is not built yet (sm_amp_get queued it): the slice-merged pass ends and the draw opens a pass of its own
         g_sm_nwait++; PD("M %llu slice-merged pass: no amplified pipeline yet for vertex %s fragment %s; split here", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
         rp_end(); en = (id)rp_begin_ex(0); if (!en) return;
-        cur_ps = pso_get(pr, nil); cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull; }
+        g_pso_icb = use_icb; cur_ps = pso_get(pr, nil); g_pso_icb = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull; }
     uint32_t raster_mask = draw_color_writes(pr);   // Capture the physical mapping before resetting the merged pipeline state.
     uint8_t lm_copy[8]; const uint8_t *draw_lmap = g_pso_lmap ? memcpy(lm_copy, g_pso_lmap, sizeof lm_copy) : NULL;   // the same for the blend words (bz_bind, below)
     if (g_pso_lmap) { g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz); PSO_DIRTY(); }   // The next draw fetches again according to its own situation

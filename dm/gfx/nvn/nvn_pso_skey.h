@@ -12,7 +12,7 @@ typedef struct {
     uint32_t atest, logic;   // atest: 1 = drawn with the alpha test, the fragment from the shader's side library <key>_bx (nvn_mtl.m atest_key); last, so a prewarm row written before it reads as 0
                              // logic: 1 = drawn with a logic operation, the fragment from the side library <key>_bx (lop_key); in what was padding (0 in older rows)
     va_st attr_hi[16];       // NVN2's attributes 16 to 31 (pso_key_attr); last, so a prewarm row written before them reads as 0
-    uint8_t border, sb_checked, gmem_wide, pso_pad; // border: a sampler has a twin (border_need). sb_checked: keep bounded c[0] storage-buffer length-table tests (omits FN_OFF_SB; 0 = common fast path where eligible c[0] bindings fit). gmem_wide: enable >1 TiB 4-level radix gmem_map fallback (FN_OFF_GMEM_WIDE; 0 = common <=1 TiB L1/L2 fast path). Occupies the former uint32_t border slot (little-endian: byte 0 = border, bytes 1..3 were 0), keeping sizeof(pso_key) unchanged so older prewarm rows deserialize identically.
+    uint8_t border, sb_checked, gmem_wide, icb; // border: a sampler has a twin (border_need). sb_checked: keep bounded c[0] storage-buffer length-table tests (omits FN_OFF_SB; 0 = common fast path where eligible c[0] bindings fit). gmem_wide: enable >1 TiB 4-level radix gmem_map fallback (FN_OFF_GMEM_WIDE; 0 = common <=1 TiB L1/L2 fast path). icb: pipeline supports execution via MTLIndirectCommandBuffer (OP_MULTI_DRAW GPU ICB path). Occupies the former uint32_t border slot (little-endian: byte 0 = border, bytes 1..3 were 0), keeping sizeof(pso_key) unchanged so older prewarm rows deserialize identically.
     uint8_t early_read_only, pool_mark_off, sparse, bias_clamp; // early_read_only: a fragment with discard can test read-only depth early. pool_mark_off: bindless pool read marks compiled out (FN_OFF_POOL_MARK).
                                                                // sparse: a bounded storage/uniform binding needs the sparse page-table fallback (omits FN_OFF_SPARSE; 0 = common non-sparse fast path, else 2). Never 1: the byte's first version wrote 1 for the fast path, and prewarm rows from it are still in the lists, so pso_skey_parse reads 1 as 0.
                                                                // bias_clamp: software polygon-offset-before-clamp mode (0=off, 1=greater, 2=less, 3=any; DM_NVN_BIAS_CLAMP). Occupies former zero padding, keeping sizeof(pso_key) unchanged.
@@ -58,7 +58,7 @@ static inline void pso_skey_hex(const pso_skey *key, char *out) {
 }
 
 static inline int pso_skey_parse(const char *hex, pso_skey *out) {
-    size_t n = sizeof *out * 2, old2 = n - 2 * (sizeof out->k.border + sizeof out->k.sb_checked + sizeof out->k.gmem_wide + sizeof out->k.pso_pad + sizeof out->k.early_read_only + sizeof out->k.pool_mark_off + sizeof out->k.sparse + sizeof out->k.bias_clamp), old1 = old2 - 2 * sizeof out->k.attr_hi, old = old1 - 2 * (sizeof out->k.atest + sizeof out->k.logic);   // a row from before the border field, before the high attributes, or also before the alpha test field: the key without them
+    size_t n = sizeof *out * 2, old2 = n - 2 * (sizeof out->k.border + sizeof out->k.sb_checked + sizeof out->k.gmem_wide + sizeof out->k.icb + sizeof out->k.early_read_only + sizeof out->k.pool_mark_off + sizeof out->k.sparse + sizeof out->k.bias_clamp), old1 = old2 - 2 * sizeof out->k.attr_hi, old = old1 - 2 * (sizeof out->k.atest + sizeof out->k.logic);   // a row from before the border field, before the high attributes, or also before the alpha test field: the key without them
     if (!hex || (strlen(hex) != n && strlen(hex) != old2 && strlen(hex) != old1 && strlen(hex) != old)) return -1;
     if (strlen(hex) != n) { n = strlen(hex); memset(out, 0, sizeof *out); }
     uint8_t *p = (uint8_t *)out;
@@ -72,7 +72,7 @@ static inline int pso_skey_parse(const char *hex, pso_skey *out) {
     // keeping them would prewarm pipelines under keys live draws can never match.
     for (size_t i = offsetof(pso_skey, fz_desc) + sizeof out->fz_desc; i < offsetof(pso_skey, k); i++) if (p[i]) return -1;
     if (out->merged > 1 || out->fz > 1 || out->k.atest > 1 || out->k.logic > 1 || out->k.border > 1 ||
-        out->k.sb_checked > 1 || out->k.gmem_wide > 1 || out->k.pso_pad ||
+        out->k.sb_checked > 1 || out->k.gmem_wide > 1 || out->k.icb > 1 ||
         out->k.early_read_only > 1 || out->k.pool_mark_off > 1 || out->k.sparse > 2 || out->k.bias_clamp > 3) return -1;
     if (out->k.sparse == 1) out->k.sparse = 0;
     pso_key_norm(&out->k, out->merged);
@@ -92,7 +92,7 @@ static inline int pso_fz_valid(const pso_skey *sk) {
 // M rows carry their optional object shader separately. They never use a tile-specialized fragment or a vertex layout.
 static inline int pso_mesh_skey_parse(const char *hex, pso_skey *out) {
     if (pso_skey_parse(hex, out) || !out->vs[0] || (out->vs_stage != 4 && out->vs_stage != 7) ||
-        (out->fs[0] && out->fs_stage != 1) || out->merged || out->fz || out->k.bias_clamp ||
+        (out->fs[0] && out->fs_stage != 1) || out->merged || out->fz || out->k.bias_clamp || out->k.icb ||
         out->k.vs || out->k.fs || out->k.fsfn || !pso_formats_valid(out->k.cfmt, out->k.dfmt, out->k.sfmt)) return -1;
     out->vs_stage = 4;   // An older prewarm S row could load this mesh with NVN2's stage 7; warm_parse also checks the shader map.
     memset(out->k.attr, 0, sizeof out->k.attr);

@@ -155,3 +155,119 @@ kernel void sib_copy(device const sib_cargs *a [[buffer(0)]], uint g [[threadgro
     }
   }
 }
+
+// GPU-encoded MTLIndirectCommandBuffer (ICB) for OP_MULTI_DRAW (nvn_mtl.m mdx_run_core / draw_multi):
+// icb_plan runs 1 thread per OP_MULTI_DRAW range, reads the GPU-written count, atomically reserves
+// [location, location + actual) slots in the per-submission private ICB, and writes both the
+// MTLIndirectCommandBufferExecutionRange and the indirect dispatch arguments for icb_encode.
+// icb_encode runs via dispatchThreadgroupsWithIndirectBuffer for ONLY the live draws (0 threads for
+// masked-out slots), encoding render_command draw calls directly (and allocating sparse index slices
+// into sib->ib when flags bit 1 is set, feeding the same sib_copy pass).
+struct icb_curs { atomic_uint cmd_cur; atomic_uint req_total; uint icb_cap; uint pad; };
+struct icb_rjob {
+  command_buffer icb;
+  device const uchar *rec;
+  device const uint *cnt;
+  ulong ib_gpu;
+  ulong ib_len;
+  device const ulong *pages;
+  device sib_curs *scurs;
+  device sib_disp *sdisp;
+  device sib_job *sjobs;
+  device uint *range_out;
+  device uint *disp_out;
+  device icb_curs *icurs;
+  long stride;
+  uint max_n;
+  uint prim;
+  uint itype;
+  uint flags;   // bit 0 = indexed, bit 1 = sparse index buffer
+  uint page_off;
+  uint page_cnt;
+};
+struct icb_plan_args { device const icb_rjob *jobs; uint n; uint pad; };
+
+kernel void icb_plan(device const icb_plan_args *a [[buffer(0)]], uint t [[thread_position_in_grid]]) {
+  if (t >= a->n) return;
+  icb_rjob m = a->jobs[t];
+  uint actual = min(*m.cnt, m.max_n);
+  atomic_fetch_add_explicit(&m.icurs->req_total, actual, memory_order_relaxed);
+  uint cap = m.icurs->icb_cap;
+  uint loc = 0u, len = 0u;
+  if (actual > 0u) {
+    uint base = atomic_fetch_add_explicit(&m.icurs->cmd_cur, actual, memory_order_relaxed);
+    if (base < cap) {
+      loc = base;
+      len = min(actual, cap - base);
+    }
+  }
+  m.range_out[0] = loc;
+  m.range_out[1] = len;
+  m.disp_out[0] = (len + 63u) >> 6;
+  m.disp_out[1] = 1u;
+  m.disp_out[2] = 1u;
+}
+
+static inline primitive_type icb_prim(uint p) {
+  if (p == 0u) return primitive_type::point;
+  if (p == 1u) return primitive_type::line;
+  if (p == 3u) return primitive_type::line_strip;
+  if (p == 5u) return primitive_type::triangle_strip;
+  return primitive_type::triangle;
+}
+
+kernel void icb_encode(device const icb_rjob *j [[buffer(0)]], uint t [[thread_position_in_grid]]) {
+  icb_rjob m = *j;
+  uint loc = m.range_out[0];
+  uint len = m.range_out[1];
+  if (t >= len) return;
+  render_command cmd(m.icb, loc + t);
+  device const uint *src = (device const uint *)(m.rec + (long)t * m.stride);
+  primitive_type pt = icb_prim(m.prim);
+  if ((m.flags & 1u) == 0u) {
+    uint cnt = src[0], inst = src[1], first = src[2], binst = src[3];
+    if (!cnt || !inst) { cmd.reset(); return; }
+    cmd.draw_primitives(pt, first, cnt, inst, binst);
+    return;
+  }
+  uint cnt = src[0], inst = src[1], first = src[2], bv = src[3], binst = src[4];
+  if (!cnt || !inst) { cmd.reset(); return; }
+  uint isz = m.itype == 1u ? 2u : 4u;
+  ulong ib_addr = m.ib_gpu;
+  if ((m.flags & 2u) != 0u) {
+    ulong raw_bytes = ((ulong)cnt * (ulong)isz + 3ul) & ~3ul;
+    uint cap = m.scurs->ib_cap;
+    if (raw_bytes > (ulong)cap) {
+      atomic_fetch_or_explicit(&m.scurs->ovf_bytes, 1u, memory_order_relaxed);
+      cmd.reset();
+      return;
+    }
+    uint bytes = (uint)raw_bytes;
+    uint dst_byte = atomic_fetch_add_explicit(&m.scurs->byte_cur, bytes, memory_order_relaxed);
+    if (dst_byte > cap || bytes > cap - dst_byte) {
+      atomic_fetch_or_explicit(&m.scurs->ovf_bytes, 1u, memory_order_relaxed);
+      cmd.reset();
+      return;
+    }
+    uint ji = atomic_fetch_add_explicit(&m.sdisp->tg_x, 1u, memory_order_relaxed);
+    if (ji >= m.sdisp->jobs_cap) {
+      atomic_fetch_or_explicit(&m.scurs->ovf_jobs, 1u, memory_order_relaxed);
+      cmd.reset();
+      return;
+    }
+    m.sjobs[ji] = { m.pages, m.page_off, m.page_cnt, first, cnt, dst_byte, isz };
+    ib_addr = m.ib_gpu + (ulong)dst_byte;
+  } else {
+    ulong byte_off = (ulong)first * (ulong)isz;
+    if (byte_off >= m.ib_len) { cmd.reset(); return; }
+    ulong max_cnt = (m.ib_len - byte_off) / (ulong)isz;
+    if ((ulong)cnt > max_cnt) cnt = (uint)max_cnt;
+    if (!cnt) { cmd.reset(); return; }
+    ib_addr = m.ib_gpu + byte_off;
+  }
+  if (m.itype == 1u) {
+    cmd.draw_indexed_primitives(pt, cnt, (device const ushort *)ib_addr, inst, (int)bv, binst);
+  } else {
+    cmd.draw_indexed_primitives(pt, cnt, (device const uint *)ib_addr, inst, (int)bv, binst);
+  }
+}

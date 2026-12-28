@@ -269,11 +269,11 @@ int main(int argc, char **argv) {
     const char *fg = getenv("DM_FRAMEGEN"), *up = getenv("DM_UPSCALER");
     const char *aspect = getenv("DM_SCREEN_ASPECT"), *fps = getenv("DM_FPS_TARGET");
     if (ascension_framegen && fg && !strcmp(fg, "1") && up && !strcmp(up, "metalfx") &&
-        (!aspect || !strcmp(aspect, "0")) && fps && !strcmp(fps, "30")) {
+        (!aspect || !strcmp(aspect, "0") || !strcmp(aspect, "auto")) && fps && !strcmp(fps, "30")) {
         setenv("DM_NVN_ENC_THREAD", "0", 1);
         setenv("DM_PRESENT_LINK", "0", 1);
     } else if (ascension && fg && atoi(fg)) {
-        fprintf(stderr, "MetalFX frame generation needs 30 fps, MetalFX scene reconstruction and Original aspect. Retaining the selected display settings.\n");
+        fprintf(stderr, "MetalFX frame generation needs 30 fps, MetalFX scene reconstruction and either Original or Match Display. Retaining the selected display settings.\n");
         setenv("DM_FRAMEGEN", "0", 1);
     }
     setenv("DM_ROOT", sup, isolated); setenv("DM_ROMFS", romfs, 0); setenv("DM_TEMP", temp, isolated);

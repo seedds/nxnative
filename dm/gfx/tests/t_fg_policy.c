@@ -185,6 +185,15 @@ static void history_and_cost(void) {
 }
 
 static void camera_shape(void) {
+    uint64_t laptop = ((uint64_t)1200 << 32) | 1920;
+    float ar, angle;
+    CHECK(dm_fg_expanded_camera(laptop,1440,900,1920,1200,1,-1.6f,&ar,&angle)
+          && fabsf(ar-1.6f)<1e-5f && fabsf(angle-1.1171986f)<1e-5f,"16:10 projection and vertical angle");
+    CHECK(dm_fg_expanded_camera(laptop,953,596,1920,1200,1,1.6f,&ar,&angle),"rounded scene");
+    CHECK(!dm_fg_expanded_camera(laptop,1440,900,1920,1200,1,1.77778f,&ar,&angle),"stale projection");
+    CHECK(!dm_fg_expanded_camera(laptop,1440,900,1920,1080,1,1.6f,&ar,&angle),"wrong output");
+    CHECK(!dm_fg_expanded_camera(laptop,1280,720,1920,1200,1,1.6f,&ar,&angle),"wrong input");
+    CHECK(!dm_fg_expanded_camera(laptop,1440,900,1920,1200,0,NAN,&ar,&angle),"invalid projection");
     CHECK(dm_fg_camera_shape_verified(1920,1080),"original 16:9 scene keeps frame-generation eligibility");
     CHECK(dm_fg_camera_shape_verified(2560,1440),"original 16:9 reconstructed canvas keeps eligibility");
     CHECK(dm_fg_camera_shape_verified(683,384),"DRS integer rounding does not disable the original aspect");

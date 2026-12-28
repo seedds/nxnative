@@ -50,8 +50,9 @@ Set DM_NDVE_WINO=0 to select the previous kernels for comparison.
 BUILD 24
 --------
 Frame Generation remains off by default. For an experimental comparison
-select 30 FPS, Original aspect and MetalFX upscaling, then enable Frame
-Generation. Under Performance, Interpolation method offers MetalFX,
+use Match Display + Frame Generation under Performance for fullscreen
+with a 30 FPS base and MetalFX upscaling. Expanded layouts require a
+matching scene and camera projection. Original aspect also works. Under Performance, Interpolation method offers MetalFX,
 Automatic (projection for SDR, MetalFX for HDR at startup), or Motion
 Projection. The independent midpoint shader uses camera motion and
 local colour agreement. It retains current pixels in uncertain regions.

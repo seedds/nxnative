@@ -5,6 +5,7 @@
 #define NVN_FG_POLICY_H
 
 #include <stdint.h>
+#include <math.h>
 #include <stdatomic.h>
 
 // The captured Ocarina camera metadata is verified only for the original 16:9
@@ -15,6 +16,25 @@ static inline int dm_fg_camera_shape_verified(uint64_t width, uint64_t height) {
     if (!width || !height) return 0;
     double relative = ((double)width / (double)height) / (16.0 / 9.0);
     return relative >= 0.99 && relative <= 1.01;
+}
+
+// loader.c rounds expanded layouts to 48-line increments. Use the actual
+// projection scales, since the guest's scalar FOV can predate the patch.
+static inline int dm_fg_expanded_camera(uint64_t shape, uint64_t w, uint64_t h,
+                                        uint64_t ow, uint64_t oh, float sx, float sy,
+                                        float *aspect, float *vertical) {
+    uint32_t width = (uint32_t)shape, height = (uint32_t)(shape >> 32);
+    if (width != 1920 || height < 1104 || height > 1488 || height % 48 ||
+        !w || !h || !ow || !oh || !isfinite(sx) || !isfinite(sy) ||
+        fabsf(sx) < 1e-5f || fabsf(sy) < 1e-5f) return 0;
+    double target = (double)width / height;
+    double ratio = fabs((double)sy / sx);
+    if (fabs(((double)w/h)/target - 1) > .01 ||
+        fabs(((double)ow/oh)/target - 1) > .01 ||
+        fabs(ratio/target - 1) > .01) return 0;
+    *aspect = (float)ratio;
+    *vertical = 2.f * atanf(1.f / fabsf(sy));
+    return *vertical > 0 && *vertical < 3.141593f;
 }
 
 // A display epoch changes on route/refresh reconfiguration. A frame pair owns

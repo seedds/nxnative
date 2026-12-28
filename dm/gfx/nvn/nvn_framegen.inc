@@ -45,7 +45,7 @@ static _Atomic int g_asc_temporal;
 static _Atomic int g_asc_fg_mode = -1;   // -1 unread, 0 off, 1 on
 const char *mtl_framegen_status(void) {
     if (atomic_load(&g_asc_fg_mode) < 0) return "Awaiting renderer";
-    if (atomic_load(&g_fg_fallback) == 101) return "Inactive: expanded aspect camera metadata not verified";
+    if (atomic_load(&g_fg_fallback) == 101) return "Inactive: scene or camera mismatch";
     if (!atomic_load(&g_asc_fg_mode)) return "Off or unavailable; see requested setting and log";
     switch (atomic_load(&g_fg_fallback)) {
         case DM_FG_NO_CAPABILITY: return "Inactive: requires a 30 FPS target";
@@ -94,14 +94,6 @@ static int asc_fg_on(void) {
     if ((x = getenv("DM_FRAMEGEN_UPTO"))) g_fg_upto = atoi(x);
     if ((x = getenv("DM_FRAMEGEN_SHOT"))) { const char *c = strrchr(x, ':'); if (c && sscanf(c + 1, "%ld-%ld", &g_fg_shot_a, &g_fg_shot_b) == 2) g_fg_shot_dir = strndup(x, (size_t)(c - x)); }
     FG.last_frame = FG.last_encoded_frame = -2; FG.cam_frame = -1;
-    // loader.c publishes the actual rounded guest output size before rendering.
-    // The tall-screen patch changes projection, but the captured scalar camera
-    // metadata has not yet been proved equivalent. Do not allocate/encode FG.
-    uint64_t shape = atomic_load(&g_screen_shape);
-    if (v && shape && !dm_fg_camera_shape_verified((uint32_t)shape, shape >> 32)) {
-        atomic_store(&g_fg_fallback, 101); v = 0;
-        MLOG("frame generation inactive: expanded aspect camera metadata not verified; original HDR/SDR frames retained");
-    }
     if (v && !(g_q4 && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g_dev])) { MLOG("[RED] frame generation (DM_FRAMEGEN): this GPU has no Metal 4 MetalFX frame interpolator; frames are shown as the game draws them"); v = 0; }
     if (v && (strcmp(DM_GAME_ID, "0400486024DEC000") ||
               !dm_main_build() || strcmp(dm_main_build(), "e0f3ccfaf50065ae4ea01eb5aeb13b1a"))) v = 0;
@@ -299,14 +291,18 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
     FG.hdr_matched = 0;
     atomic_store(&g_fg_hooked, 1);
     long f = (long)atomic_load(&g_cur_frame); NSUInteger ow = (NSUInteger)orr->width, oh = (NSUInteger)orr->height;
-    // Defense in depth: an unexpected non-16:9 scene cannot bypass the startup
-    // gate through stale/unset screen state. No copies or interpolation precede
-    // this check, and returning to the original shape starts fresh history.
-    if (!dm_fg_camera_shape_verified(cw, ch) || !dm_fg_camera_shape_verified(ow, oh)) {
+    uint64_t shape = atomic_load(&g_screen_shape);
+    float cameraAspect = FG.cam[62], vertical = FG.cam[70];
+    int expanded = shape && !dm_fg_camera_shape_verified((uint32_t)shape, shape >> 32);
+    int compatible = expanded
+        ? FG.cam_frame == f && dm_fg_expanded_camera(shape, cw, ch, ow, oh,
+              FG.cam[28], FG.cam[33], &cameraAspect, &vertical)
+        : dm_fg_camera_shape_verified(cw, ch) && dm_fg_camera_shape_verified(ow, oh);
+    if (!compatible) {
         FG.prev_ok = FG.gen_ready = FG.warm = 0;
         FG.last_frame = FG.last_encoded_frame = -2;
         atomic_store(&g_fg_fallback, 101);
-        static int once; if (!once++) MLOG("frame generation inactive: non-16:9 scene/canvas has unverified camera metadata; genuine frame retained");
+        static int once; if (!once++) MLOG("frame generation inactive: camera or scene does not match display layout; genuine frame retained");
         return;
     }
     if (orr->xoffset || orr->yoffset || ow != out.width || oh != out.height || cw != color.width || ch != color.height) {
@@ -411,7 +407,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         [en setRenderPipelineState:FG.mv_pso]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
         id<MTL4FXFrameInterpolator> fi = FG.fi; id<MTLTexture> c1 = FG.c[cur], c0 = FG.c[prev], d1 = FG.d[cur], mv = FG.mv, gen = FG.gen, gup = FG.gen_up;
         int reset = FG.warm == 0 || dm_fg_history_reset((uint64_t)f,(uint64_t)FG.last_frame,(uint64_t)FG.last_encoded_frame,FG.prev_ok);
-        float nearp = FG.cam[56], farp = FG.cam[57], fov = FG.cam[70] * 57.29578f, aspect = FG.cam[62];
+        float nearp = FG.cam[56], farp = FG.cam[57], fov = vertical * 57.29578f, aspect = cameraAspect;
         if (g_fg_upto >= 3) {
         fg_barrier();
         if (asc_mid_pso) {

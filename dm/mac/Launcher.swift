@@ -621,6 +621,17 @@ struct LauncherView: View {
                 }
             }
             Section("Frame pacing") {
+                let match = ["DM_FULLSCREEN":"1", "DM_FPS_TARGET":"30", "DM_FRAMEGEN":"1",
+                             "DM_UPSCALER":"metalfx", "DM_SCREEN_ASPECT":"auto"]
+                if match.allSatisfy({ key, value in
+                    !m.fixed.contains(key) && m.settings.contains { $0.env == key && $0.accepts(value) }
+                }) {
+                    Button("Match Display + Frame Generation") {
+                        automaticDisplay = false
+                        for (key, value) in match { m.values[key] = value }
+                    }.disabled(!TVProfile.interpolation)
+                    Text("Switches to manual settings, fullscreen, MetalFX and a 30 FPS base. Matching frames can interpolate up to 60 FPS.").foregroundStyle(.secondary)
+                }
                 Text("The frame-rate target is a request. Enable the Performance HUD in Diagnostics to check actual pacing.").foregroundStyle(.secondary)
             }
         }

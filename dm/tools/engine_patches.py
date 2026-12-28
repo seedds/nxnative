@@ -424,10 +424,14 @@ def _locate_sword_shield_scheduler(module):
         raise MatchError(f'expected 1 Sword/Shield .bseq sequence clock, found {len(clock_hits)}')
     clock_fn, clock_cut = clock_hits[0]
 
-    # 4. Material animation evaluator: computes frintz s9, s8 once, then selects
-    # fractional vs whole frame via fcsel s0, s8, s9, eq for float and vector tracks.
-    # At 60 fps, forcing whole-frame evaluation on float tracks keeps 30 Hz atlas
-    # flipbooks (TranslateV0/TranslateU0) from sampling between texture rows.
+    # Keep the evaluator's own per-track whole-frame flag. The atlas rule below
+    # only changes interpolation inside its sampled float dispatch.
+    _locate_sword_shield_atlas(module)
+    return [(ctor_fn, [ctor_cut]), (pres_fn, [pres_cut]), (upd_fn, [upd_cut]), (clock_fn, [clock_cut])]
+
+
+def _locate_sword_shield_atlas(module):
+    words = module.text
     eval_hits = []
     for start, end in module.functions.items():
         if not (0x140 <= end - start <= 0x280):
@@ -449,28 +453,94 @@ def _locate_sword_shield_scheduler(module):
         flt_idx, vec_idx = fcsels
         flt_tail = fws[flt_idx + 1:min(flt_idx + 25, len(fws))]
         vec_tail = fws[vec_idx + 1:min(vec_idx + 25, len(fws))]
-        if (0xd63f0100 in flt_tail and 0xbd005680 in flt_tail        # blr x8; str s0, [x20, #0x54]
-                and 0xd63f0100 in vec_tail and 0x3d801a80 in vec_tail):  # blr x8; str q0, [x20, #0x60]
-            eval_hits.append((start, (flt_idx * 4, '000d291e', '2041201e',
-                                      'sample material float tracks on whole 30 Hz frames at 60 fps')))
+        # ldr x8, [x22, w8, uxtw #3]; blr x8; str s0, [x20, #0x54]; add x20, x20, #0x58
+        if 0xd63f0100 in vec_tail and 0x3d801a80 in vec_tail and 0xd63f0100 in flt_tail:
+            call = flt_idx + 1 + list(flt_tail).index(0xd63f0100)
+            if list(fws[call - 1:call + 3]) == [0xf8685ac8, 0xd63f0100, 0xbd005680, 0x91016294]:
+                eval_hits.append((start, frint_idx, call))
     if len(eval_hits) != 1:
         raise MatchError(f'expected 1 Sword/Shield material evaluator, found {len(eval_hits)}')
-    eval_fn, eval_cut = eval_hits[0]
+    evaluator, frint, call = eval_hits[0]
+    # The float evaluator loads the dispatch table through the GOT. Entry 2 is
+    # the sampled curve. Verify the two key loads, fraction and lerp together.
+    table_pc = evaluator + (frint + 4) * 4
+    page = adrp(words[table_pc // 4], table_pc)
+    load = ldr64(words[table_pc // 4 + 1])
+    if not page or page[0] != 22 or not load or load[:2] != (22, 22):
+        raise MatchError('missing material float dispatch table')
+    pointers = got_values(module.image)
+    table = pointers.get(page[1] + load[2])
+    sampler = pointers.get(table + 16) if table else None
+    lerp = [0x1e390009, 0x91001108, 0x1e230121, 0x1e213801, 0xbc695900, 0x1e202028, 0x54000129, 0x11000529,
+            0x1e2e1003, 0xbc695902, 0x1e232020, 0x540000aa, 0x1e203842, 0x1e220821, 0x1e212800, 0xd65f03c0]
+    if sampler is None or module.functions.get(sampler, 0) < sampler + 0x70 or list(words[sampler // 4 + 12:sampler // 4 + 28]) != lerp:
+        raise MatchError('unexpected material sampled float lerp')
+    return sampler, {'lerp_off': 0x60, 'return_off': (call + 1) * 4}, {'evaluator': evaluator}
 
-    return [
-        (ctor_fn, [ctor_cut]),
-        (pres_fn, [pres_cut]),
-        (upd_fn, [upd_cut]),
-        (clock_fn, [clock_cut]),
-        (eval_fn, [eval_cut]),
-    ]
+
+def _sword_shield_atlas_stub(ctx):
+    if not ctx.fps_mode:
+        return
+    site = ctx.base + ctx.found['lerp_off']
+    caller = ctx.others['evaluator'] + ctx.found['return_off']
+    ctx.site(site, '4238201e')
+    entry = ctx.here()
+    # The sampler is shared. Only the material float call has a bound track
+    # in x20, with the Game Freak parameter hash at +0x30.
+    original = entry + 30 * 4
+    ctx.emit(nso_asm.ADRP(16, ctx.here(), ctx.fps_mode))
+    ctx.emit(0x39400210 | ((ctx.fps_mode & 0xfff) << 10))
+    ctx.emit(nso_asm.CBNZW(16, ctx.here(), original) ^ 0x01000000)  # cbz w16, original
+    ctx.emit(nso_asm.ADRP(16, ctx.here(), caller))
+    ctx.emit(nso_asm.ADDI(16, 16, caller & 0xfff))
+    ctx.emit(nso_asm.CMPR(30, 16))
+    ctx.emit(nso_asm.BEQ(ctx.here(), original) ^ 1)
+    ctx.emit(nso_asm.LDRX(16, 20, 0x30 // 8))
+    for parameter in (b'TranslateU0', b'TranslateV0'):
+        name_hash = 0xcbf29ce484222645
+        for byte in parameter:
+            name_hash = (name_hash ^ byte) * 0x100000001b3 & 0xffffffffffffffff
+        for part in range(4):
+            ctx.emit((0xf2800011 if part else 0xd2800011) | (part << 21) | (((name_hash >> (part * 16)) & 0xffff) << 5))
+        ctx.emit(nso_asm.CMPR(16, 17))
+        if parameter == b'TranslateU0':
+            ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 7 * 4))
+        else:
+            ctx.emit(nso_asm.BEQ(ctx.here(), original) ^ 1)
+
+    # x8 is the sample array. Reaching lerp guarantees at least two keys.
+    # In the measured UV0 curves, atlases start with a hold or a tile
+    # step (1/16 .. <1 UV). Scrolls start with smaller steps or a multi-wrap
+    # reset. Double the distance since fmov cannot encode 1/16 directly.
+    ctx.emit(0x2d401103)  # ldp s3, s4, [x8]
+    ctx.emit(0x7ea3d483)  # fabd s3, s4, s3
+    ctx.emit(0x1e232863)  # fadd s3, s3, s3
+    ctx.emit(0x1e281004)  # fmov s4, #0.125
+    ctx.emit(0x1e202068)  # fcmp s3, #0
+    ctx.emit(0x1e241462)  # fccmp s3, s4, #2, ne
+    ctx.emit(0x1e201004)  # fmov s4, #2
+    ctx.emit(0x1e242462)  # fccmp s3, s4, #2, hs
+    ctx.emit(nso_asm.BEQ(ctx.here(), original) | 2)  # b.hs original
+    ctx.emit(0x1e2703e1)  # fmov s1, wzr (zero fractional weight)
+    assert ctx.here() == original
+    ctx.emit(0x1e203842)  # fsub s2, s2, s0
+    ctx.emit(nso_asm.B(ctx.here(), site + 4))
+    ctx.put(site, [nso_asm.B(site, entry)], 'hold material UV atlas tiles at 60 fps')
+
+
+sword_shield_atlas = {
+    'name': 'Pokémon Sword and Shield 60 Hz material atlas timing',
+    'anchor': 'the material evaluator and its sampled float dispatch table',
+    'locate': _locate_sword_shield_atlas,
+    'stub': _sword_shield_atlas_stub,
+    'others': ('evaluator',),
+    'reviewed': [{'lerp_off': 0x60, 'return_off': 0x13c}],
+}
 
 
 # Both profiles opt in. At DM_FPS_TARGET=60 (the profile default), select the
-# native 60 Hz scheduler periods, step the .bseq cutscene clock by 1 tick per
-# update instead of 2, and evaluate material float tracks on whole 30 Hz frames
-# so texture-atlas flipbooks do not sample between rows. At 30 or 0, every site
-# runs its original 30 Hz instruction unchanged.
+# native 60 Hz scheduler periods and step the .bseq cutscene clock by 1 tick per
+# update instead of 2. At 30 or 0, every site runs its original instruction.
 sword_shield_scheduler = {
     'name': 'Pokémon Sword and Shield 60 Hz scheduler and cutscenes',
     'fps_60': True,
@@ -480,7 +550,7 @@ sword_shield_scheduler = {
 sword_shield_scheduler_binding = [{
     'what': sword_shield_scheduler['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
     'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code',
-    'why': 'Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.',
+    'why': 'Sword and Shield select both scheduler periods in app code and hardcode +2 ticks per update in the .bseq clock.',
 }]
 
 
@@ -888,6 +958,11 @@ sword_shield_battle_timing = {
 
 sword_shield_timing_binding = [
     *sword_shield_scheduler_binding,
+    {
+        'what': sword_shield_atlas['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+        'checked': 'Sword 1.3.2 material float caller, sampled curve dispatch and UV tracks',
+        'why': 'Atlas offsets need whole frames to avoid sampling between tiles. Continuous material curves such as slow cloud rotation and scrolling need fractional frames.',
+    },
     {
         'what': sword_shield_ui_and_curves['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
         'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match SetTextSpeed (verifying all 6 native 30/60 fps tables), SetAutoWait, input repeat and all 22 Task curve evaluators structurally with zero false positives across unrelated titles',

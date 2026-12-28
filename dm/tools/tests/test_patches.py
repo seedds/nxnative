@@ -1283,16 +1283,16 @@ class Registry(unittest.TestCase):
 
     def test_sword_shield_scheduler_structural_locator(self):
         # Sword and Shield share one structural fps_60 rule covering the scheduler constructor, both app period setters, the .bseq clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2)
-        # and the material float-track evaluator (whole-frame fmov s0, s9 at 60 fps). Every site must fail closed if its anchor or verification check breaks.
+        # and a separate, caller-checked atlas sampler. Keep fractional material time in the evaluator.
         import struct
-        from engine_patches import sword_shield_battle_timing, sword_shield_scheduler, sword_shield_ui_and_curves
-        from nso_asm import ADRP, LDRX
-        from nso_match import resolve
+        from engine_patches import sword_shield_atlas, sword_shield_battle_timing, sword_shield_scheduler, sword_shield_ui_and_curves
+        from nso_asm import ADDI, ADRP, B, LDRX
+        from nso_match import locate_stubs, resolve
 
         for gid in ('0100ABF008968000', '01008DB008C2C000'):
             mod = MODS[REPO / f'dm/games/{gid}/patches.py']
             self.assertEqual(mod.MATCH_CUTS['main'], [sword_shield_scheduler, sword_shield_ui_and_curves])
-            self.assertEqual(mod.MATCH_STUBS['main'], [sword_shield_battle_timing])
+            self.assertEqual(mod.MATCH_STUBS['main'], [sword_shield_battle_timing, sword_shield_atlas])
         self.assertTrue(sword_shield_scheduler['fps_60'])
         self.assertTrue(callable(sword_shield_scheduler.get('locate')))
         self.assertTrue(sword_shield_ui_and_curves['fps_60'])
@@ -1367,11 +1367,15 @@ class Registry(unittest.TestCase):
             eval_ws = [0xd503201f] * (0x1e4 // 4)
             eval_ws[0] = 0xd503201f if bad_eval_save else 0x6dbc23e9       # stp d9, d8, [sp, #-0x40]!
             eval_ws[0x31] = 0x1e25c109                                   # frintz s9, s8
+            eval_ws[0x35] = ADRP(22, eval_va + 0xd4, 0x3110)
+            eval_ws[0x36] = LDRX(22, 22, 0x110 // 8)
             eval_ws[0x37] = 0x39414288                                   # ldrb w8, [x20, #0x50]
             eval_ws[0x39] = 0x7100011f                                   # cmp w8, #0
             eval_ws[0x3b] = 0x1e290d00                                   # fcsel s0, s8, s9, eq
+            eval_ws[0x4d] = 0xf8685ac8                                   # ldr x8, [x22, w8, uxtw #3]
             eval_ws[0x4e] = 0xd63f0100                                   # blr x8
             eval_ws[0x4f] = 0xbd005680                                   # str s0, [x20, #0x54]
+            eval_ws[0x50] = 0x91016294                                   # add x20, x20, #0x58
             eval_ws[0x58] = 0x39414288
             eval_ws[0x5a] = 0x7100011f
             eval_ws[0x5c] = 0x1e290d00
@@ -1379,9 +1383,14 @@ class Registry(unittest.TestCase):
             eval_ws[0x70] = 0x3d801a80                                   # str q0, [x20, #0x60]
             eval_ws[-1] = 0xd65f03c0
             img[eval_va:eval_va + 0x1e4] = struct.pack(f'<{len(eval_ws)}I', *eval_ws)
+            # The sampled float routine loads both keys before entering its lerp.
+            struct.pack_into('<16I', img, 0x930, 0x1e390009, 0x91001108, 0x1e230121, 0x1e213801,
+                             0xbc695900, 0x1e202028, 0x54000129, 0x11000529, 0x1e2e1003, 0xbc695902,
+                             0x1e232020, 0x540000aa, 0x1e203842, 0x1e220821, 0x1e212800, 0xd65f03c0)
 
             # R_AARCH64_RELATIVE (1027) entries for GOT and vtables
             relas = [
+                (0x3110, 0x3380), (0x3390, 0x900),
                 (got_vtable, vtable_va),
                 (got_table, table_va),
                 (vtable_va + 0x18, setter_va),
@@ -1397,9 +1406,9 @@ class Registry(unittest.TestCase):
             for i, (tag, val) in enumerate(dyn_entries):
                 struct.pack_into('<QQ', img, dyn_va + i * 16, tag, val)
 
-            # Minimal .eh_frame_hdr + CIE + FDEs for all 5 functions + setter/store
+            # Minimal .eh_frame_hdr + CIE + FDEs including the sampled float curve
             fns = [(setter_va, 0x20), (store_va, 0x10), (pres_va, 0x18), (upd_va, 0x18),
-                   (ctor_va, 0x200), (clock_va, 0x68), (eval_va, 0x1e4)]
+                   (ctor_va, 0x200), (clock_va, 0x68), (eval_va, 0x1e4), (0x900, 0x78)]
             eh_hdr, cie_va = 0x3800, 0x3900
             img[eh_hdr:eh_hdr + 4] = bytes((1, 0x1b, 3, 0x3b))
             struct.pack_into('<iI', img, eh_hdr + 4, cie_va - (eh_hdr + 4), len(fns))
@@ -1415,20 +1424,82 @@ class Registry(unittest.TestCase):
         for cnt_off in (0x7a0, 0x7a4):
             img, te = make_img(cnt_off=cnt_off)
             fps_offs = set()
-            # Without the battle/UI functions, the shared scheduler rule must still apply all 5 sites.
+            # Without the battle/UI functions, the scheduler and atlas rules still apply.
             cuts = resolve(img, te, [sword_shield_scheduler, sword_shield_ui_and_curves], report=lambda *_: None, fps_60=fps_offs)
-            self.assertEqual(len(cuts), 5)
-            self.assertEqual(len(fps_offs), 5)
+            self.assertEqual(len(cuts), 4)
+            self.assertEqual(len(fps_offs), 4)
             by_off = {off: (ob, nb) for off, ob, nb, _ in cuts}
             self.assertEqual(by_off[0x400], ('c90a9452893fa072', '69058a52c91fa072'))
             self.assertEqual(by_off[0x28c], ('e2030032', '02008052'))
             self.assertEqual(by_off[0x2b0], ('e2030032', '02008052'))
             self.assertEqual(by_off[0x654], ('08090011', '08050011'))
-            self.assertEqual(by_off[0x700 + 0x3b * 4], ('000d291e', '2041201e'))
+            self.assertNotIn(0x700 + 0x3b * 4, by_off)
+            (rule, base, others, found), = locate_stubs(img, te, [sword_shield_atlas], report=lambda *_: None)
+            words = []
+            entry = 0x800000
+            ctx = types.SimpleNamespace(base=base, others=others, found=found, fps_mode=0x9000000,
+                                        here=lambda entry=entry, words=words: entry + 4 * len(words), emit=words.append,
+                                        site=mock.Mock(), put=mock.Mock())
+            rule['stub'](ctx)
+            ctx.site.assert_called_once_with(0x960, '4238201e')
+            self.assertEqual(ctx.put.call_args.args[:2], (0x960, [B(0x960, entry)]))
+            self.assertEqual(words[3:5], [ADRP(16, entry + 12, 0x83c), ADDI(16, 16, 0x83c)])
+            self.assertEqual(words[-2:], [0x1e203842, B(ctx.here() - 4, 0x964)])
+
+        for address in (0x7d8, 0x834, 0x83c, 0x954, 0x960):
+            img, te = make_img()
+            struct.pack_into('<I', img, address, 0xd503201f)
+            self.assertEqual(locate_stubs(img, te, [sword_shield_atlas], report=lambda *_: None), [])
 
         for kwargs in ({'bad_periods': True}, {'bad_clock_step': True}, {'bad_eval_save': True}, {'split_vtable': True}):
             img, te = make_img(**kwargs)
             self.assertEqual(resolve(img, te, [sword_shield_scheduler], report=lambda *_: None), [])
+
+    @unittest.skipUnless(importlib.util.find_spec('unicorn'), 'optional ARM64 execution dependency: unicorn')
+    def test_sword_shield_atlas_interpolation(self):
+        import struct
+        from engine_patches import sword_shield_atlas
+
+        unicorn = importlib.import_module('unicorn')
+        arm = importlib.import_module('unicorn.arm64_const')
+        machine = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
+        machine.mem_map(0x10000, 0x5000)
+        words = []
+        entry, sampler, track, samples = 0x10000, 0x11000, 0x12000, 0x13000
+        ctx = types.SimpleNamespace(base=sampler, others={'evaluator': 0x11500}, found=sword_shield_atlas['reviewed'][0],
+                                    fps_mode=0x14000, here=lambda: entry + 4 * len(words), emit=words.append,
+                                    site=mock.Mock(), put=mock.Mock())
+        sword_shield_atlas['stub'](ctx)
+        machine.mem_write(entry, struct.pack(f'<{len(words)}I', *words))
+        # Finish the game's lerp with fmul s1,s1,s2 and fadd s0,s1,s0.
+        resume = sampler + ctx.found['lerp_off'] + 4
+        machine.mem_write(resume, struct.pack('<II', 0x1e220821, 0x1e212800))
+        caller = ctx.others['evaluator'] + ctx.found['return_off']
+        translate_u, translate_v, rotate = 0x0eb54e74fc217d10, 0x0ebf6074fc29f02b, 0xab1b537df968a543
+
+        def sample(parameter, first_step, *, mode=1, material=True):
+            machine.mem_write(ctx.fps_mode, bytes([mode]))
+            machine.mem_write(track + 0x30, struct.pack('<Q', parameter))
+            machine.mem_write(samples, struct.pack('<ff', 0, first_step))
+            machine.reg_write(arm.UC_ARM64_REG_X8, samples)
+            machine.reg_write(arm.UC_ARM64_REG_X20, track if material else 0)
+            machine.reg_write(arm.UC_ARM64_REG_X30, caller if material else caller + 4)
+            for register, value in ((arm.UC_ARM64_REG_S0, 0.3125), (arm.UC_ARM64_REG_S1, 0.5), (arm.UC_ARM64_REG_S2, 0.375)):
+                machine.reg_write(register, struct.unpack('<I', struct.pack('<f', value))[0])
+            machine.emu_start(entry, resume + 8, count=64)
+            self.assertEqual(machine.reg_read(arm.UC_ARM64_REG_PC), resume + 8)
+            return struct.unpack('<f', struct.pack('<I', machine.reg_read(arm.UC_ARM64_REG_S0)))[0]
+
+        self.assertEqual(sample(translate_v, 0), 0.3125)        # held first row
+        self.assertEqual(sample(translate_v, 1 / 16), 0.3125)   # starts mid-cycle
+        self.assertEqual(sample(translate_u, -1 / 8), 0.3125)
+        self.assertEqual(sample(translate_u, 1 / 48), 0.34375)  # cloud scroll
+        self.assertEqual(sample(translate_v, -0.01), 0.34375)   # continuous vertical scroll
+        self.assertEqual(sample(translate_v, 5.99), 0.34375)    # scroll starting at a wrap
+        self.assertEqual(sample(rotate, 1.5), 0.34375)
+        self.assertEqual(sample(rotate, 0), 0.34375)
+        self.assertEqual(sample(translate_v, 0, mode=0), 0.34375)
+        self.assertEqual(sample(translate_v, 0, material=False), 0.34375)
 
     def test_sword_shield_battle_ui_and_task_structural_locators(self):
         # Verify the structural locators and emitted instructions for SetTextSpeed, SetAutoWait, menu_repeat,

@@ -35549,7 +35549,8 @@ static inline int mdi_icb_on(void) {
     return g_mdi_icb;
 }
 static const p_multi_draw *g_mdx_range;   // only while replaying a compact range through the GPU mask
-static uint64_t g_mdx_range_out;          // GPU address of the current record inside a contiguous mdx_mask_range output buffer
+static uint64_t g_mdx_range_out;          // GPU address of the current record inside a contiguous mdx_mask_range / sib_plan_range output buffer
+static uint32_t g_mdx_range_words;        // mdx.metal words used to populate g_mdx_range_out (distinguishes native vs pv_mesh grid)
 static uint64_t g_mdx_range_ib_gpu, g_mdx_range_ib_len;   // compacted sparse index buffer for g_mdx_range (0 when non-sparse)
 static __unsafe_unretained id<MTLIndirectCommandBuffer> g_mdx_icb;   // active GPU-encoded ICB for the current draw_multi call (nil when not using ICB)
 static uint64_t g_mdx_icb_range_gpu;      // GPU address of MTLIndirectCommandBufferExecutionRange for g_mdx_icb
@@ -35963,7 +35964,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             q[nq].e = need_e ? e_ : NULL; q[nq].c0 = need_c ? c0_ : NULL; q[nq].ind = (IND); q[nq].cnt = (IND) + 1; q[nq].iblo = iblo_; q[nq].cblo = 0; q[nq].site = (SITE); q[nq].ibuf = 0; q[nq].itype = 0; q[nq].sparse = 0; \
             q[nq].i = DMSH_MESH_GRID; q[nq++].words = 3u; MDX_HULL(iblo_, 12); } } while (0)
     #define MDXR_TAKE(M, W, ICB_ALLOW) do { int64_t st_ = (M)->stride; uint32_t mn_ = (uint32_t)(M)->max, bw_ = (W) & 7u; \
-        int sp_ib_ = ((W) >> 4) == 0 && (M)->itype >= 1 && ib_is_sparse((M)->ibuf); \
+        int sp_ib_ = (M)->itype >= 1 && ib_is_sparse((M)->ibuf); \
         uint8_t ui_ = ((ICB_ALLOW) && mdx_icb_ok_m((M), (W))) ? 1 : 0; \
         uint64_t kb_ = (sp_ib_ || (ui_ && (M)->itype >= 1)) ? (M)->ibuf : 0; \
         uint8_t kt_ = (sp_ib_ || (ui_ && (M)->itype >= 1)) ? (uint8_t)(M)->itype : 0; \
@@ -35982,7 +35983,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
     else if (dw && dw->prim == DM_PRIM_MESH_TASKS_3D) MDX_TAKE_3D(dw->ind, g_exec_cur ? mdx_site(g_exec_cur, g_ret, g_ret_n) : 0);
     else if (dw) MDX_TAKE(dw->ind, dw->mdi_cnt ? dw->mdi_cnt : dw->ind, dw->mdi_i, 4u | lead_extra);
     else if (di) {
-        int sp_ib = !lead_extra && di->itype >= 1 && ib_is_sparse(di->ibuf);
+        int sp_ib = di->itype >= 1 && ib_is_sparse(di->ibuf);
         uint32_t w = 5u | lead_extra | (di->mdi_cnt ? 0u : 8u);
         MDX_TAKE_IB(di->ind, di->mdi_cnt ? di->mdi_cnt : di->ind, di->mdi_i, w, di->ibuf, di->itype, sp_ib);   // words 0 / 3: 1D / 3D indirect mesh draw; high bits: pre-Apple10 pv_mesh
     }
@@ -35990,9 +35991,10 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
     int lead_has_rq = lead_m && nrq > 0;
     if (g_mdx_range && (dw || di)) {
         const p_multi_draw *m = g_mdx_range;
+        int sp_r = di && di->itype >= 1 && ib_is_sparse(di->ibuf);   // pv_mdx_next / mdx_next look copies up by index buffer
         for (int i = (dw ? dw->mdi_i : di->mdi_i) + 1; i < m->max && nq < QMAX; i++) {
             uint64_t ind = m->ind + (uint64_t)i * (uint64_t)m->stride;
-            MDX_TAKE(ind, m->cnt, i, (dw ? 4u : 5u) | lead_extra);
+            MDX_TAKE_IB(ind, m->cnt, i, (dw ? 4u : 5u) | lead_extra, di ? di->ibuf : 0, di ? di->itype : 0, sp_r);
         }
     } else if (g_exec_next && g_ret_n <= 8) {   // later draws in replay order (current list → callers → the rest of this submission)
         op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n, .pass_multi = 1}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
@@ -36049,10 +36051,10 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
                         pe = m->itype < 0 ? pv_mdx_extra_bst(sp, &arr, NULL) : pv_mdx_extra_bst(sp, NULL, &idx);
                     }
                     uint64_t rlo, spn;
-                    if (!pe && mdx_multi_span(m->ind, m->stride, (uint32_t)m->max, 4ull * bw, &rlo, &spn)) {
+                    if (mdx_multi_span(m->ind, m->stride, (uint32_t)m->max, 4ull * bw, &rlo, &spn)) {
                         const uint8_t *st = NULL;
                         if (MDX_UB_HIT(rlo, spn, &st) || MDX_UB_HIT(m->cnt, 4, &st)) { g_mdx_stop = st; break; }
-                        MDXR_TAKE(m, bw, 1);
+                        MDXR_TAKE(m, bw | pe, !pe);
                     }
                 }
                 continue;
@@ -36077,8 +36079,9 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             } else if (x && x->ind) {
                 uint32_t pe = track_pv ? pv_mdx_extra_bst(sp, NULL, x) : 0;
                 if (pe) {
+                    int sp_ib = x->itype >= 1 && ib_is_sparse(x->ibuf);
                     if (MDX_UB_HIT(x->ind, 20, &st) || (x->mdi_cnt && MDX_UB_HIT(x->mdi_cnt, 4, &st))) { g_mdx_stop = st; break; }
-                    MDX_TAKE(x->ind, x->mdi_cnt ? x->mdi_cnt : x->ind, x->mdi_i, 5u | pe);
+                    MDX_TAKE_IB(x->ind, x->mdi_cnt ? x->mdi_cnt : x->ind, x->mdi_i, 5u | pe, x->ibuf, x->itype, sp_ib);
                 } else if (mdx_wanted(NULL, x)) {
                     int sp_ib = x->itype >= 1 && ib_is_sparse(x->ibuf);
                     if (MDX_UB_HIT(x->ind, 20, &st) || (x->mdi_cnt && MDX_UB_HIT(x->mdi_cnt, 4, &st))) { g_mdx_stop = st; break; }
@@ -37139,8 +37142,8 @@ static uint32_t draw_color_writes(__unsafe_unretained NvProg *pr) {
     return mask;
 }
 // Large calls take one record regardless of the declared maximum. The fast path masks the strided range in one
-// dispatch (mdx_mask_range, supporting positive, negative and zero strides); pre-Apple10 pv_mesh feeds mdx_run in
-// bounded batches; conversion paths need a resolved count. Beyond the mask table's capacity read the count once, so
+// dispatch (mdx_mask_range / sib_plan_range, supporting positive, negative and zero strides) for both native and
+// pre-Apple10 pv_mesh draws; conversion paths need a resolved count. Beyond the mask table's capacity read the count once, so
 // even an INT_MAX maximum with only a few live draws does not allocate or encode billions of masked draws.
 static void draw_multi(const p_multi_draw *m) {
     if (!m->cnt || m->max <= 0) return;
@@ -37162,9 +37165,9 @@ static void draw_multi(const p_multi_draw *m) {
     uint32_t n = (uint32_t)m->max;
     uint32_t pv_ex = !pv_hw() ? pv_mdx_extra_bst(S.bst, dw, di) : 0;
     int big_ind = di && big_ind_should_resolve(di->ibuf);
-    if (!big_ind && n <= MDX_SLOTS && mdx_wanted(dw, di) && !pv_ex) {
-        uint32_t bw = dw ? 4u : 5u; uint64_t og = 0, sib_ig = 0, sib_il = 0, icb_rg = 0; void *icb_ptr = NULL;
-        int can_icb = mdx_icb_ok_m(m, bw) && !g_vsdump_on && !g_ks_left && !S.tf_on && !S.rast_discard && !g_geo_program && !g_pvm.on && !g_mtk.on && !g_geo_mesh.on && !g_wl.on && !g_rp.fsp_pass;
+    if (!big_ind && n <= MDX_SLOTS && mdx_wanted(dw, di)) {
+        uint32_t bw = dw ? 4u : 5u, rw = bw | pv_ex; uint64_t og = 0, sib_ig = 0, sib_il = 0, icb_rg = 0; void *icb_ptr = NULL;
+        int can_icb = !pv_ex && mdx_icb_ok_m(m, bw) && !g_vsdump_on && !g_ks_left && !S.tf_on && !S.rast_discard && !g_geo_program && !g_pvm.on && !g_mtk.on && !g_geo_mesh.on && !g_wl.on && !g_rp.fsp_pass;
         if (can_icb) {
             uint64_t kb_i = m->itype >= 1 ? m->ibuf : 0; uint8_t kt_i = m->itype >= 1 ? (uint8_t)m->itype : 0; uint8_t pr_i = (uint8_t)m->prim;
             if (!mdxr_find_icb(m->ind, m->cnt, m->stride, n, bw, kb_i, kt_i, pr_i, 1, NULL, NULL, NULL, &icb_ptr, &icb_rg)) {
@@ -37188,17 +37191,17 @@ static void draw_multi(const p_multi_draw *m) {
         }
         int sp = di && m->itype >= 1 && ib_is_sparse(m->ibuf);
         uint64_t kb = sp ? m->ibuf : 0; uint8_t kt = sp ? (uint8_t)m->itype : 0;
-        if (!mdxr_find_sib(m->ind, m->cnt, m->stride, n, bw, kb, kt, &og, &sib_ig, &sib_il)) {
-            og = mdx_run_multi_ex(m, 0, 0);
-            if (og) mdxr_find_sib(m->ind, m->cnt, m->stride, n, bw, kb, kt, &og, &sib_ig, &sib_il);
+        if (!mdxr_find_sib(m->ind, m->cnt, m->stride, n, rw, kb, kt, &og, &sib_ig, &sib_il)) {
+            og = mdx_run_multi_ex(m, pv_ex, 0);
+            if (og) mdxr_find_sib(m->ind, m->cnt, m->stride, n, rw, kb, kt, &og, &sib_ig, &sib_il);
         }
         if (og) {
             g_md_masked_calls++; g_md_masked += n;
             g_mdxc.next = NULL; g_pvm_mdxc.next = NULL;
-            g_mdx_range = m; g_mdx_range_out = og; g_mdx_range_ib_gpu = sib_ig; g_mdx_range_ib_len = sib_il;
+            g_mdx_range = m; g_mdx_range_out = og; g_mdx_range_words = rw; g_mdx_range_ib_gpu = sib_ig; g_mdx_range_ib_len = sib_il;
             arr.mdi_i = idx.mdi_i = 0;
             draw(dw, di);
-            g_mdx_range_out = 0; g_mdx_range_ib_gpu = 0; g_mdx_range_ib_len = 0;
+            g_mdx_range_out = 0; g_mdx_range_words = 0; g_mdx_range_ib_gpu = 0; g_mdx_range_ib_len = 0;
             if (n > 1 && g_mdxc.next && g_mdxc.next == g_exec_cur && g_enc && g_mdxc.enc == (__bridge const void *)g_enc && g_mdxc.pass == g_stat_pass && g_mdxc.cnt == m->cnt && g_mdxc.i == 0 && !passdump()) {
                 if (dw) {
                     for (uint32_t i = 1; i < n; i++) enc_r_draw_indirect(g_enc, g_mdxc.mp, og + 48ull * i);
@@ -37206,26 +37209,24 @@ static void draw_multi(const p_multi_draw *m) {
                     for (uint32_t i = 1; i < n; i++) enc_r_draw_indexed_indirect(g_enc, g_mdxc.mp, g_mdxc.it, g_mdxc.ig, g_mdxc.il, og + 48ull * i);
                 }
                 g_stat_draw += n - 1; g_ua_rp_bar = g_fb_bar; g_mdx_fast += n - 1;
+            } else if (n > 1 && g_pvm_mdxc.next && g_pvm_mdxc.next == g_exec_cur && g_enc && g_pvm_mdxc.enc == (__bridge const void *)g_enc && g_pvm_mdxc.pass == g_stat_pass && g_pvm_mdxc.cnt == m->cnt && g_pvm_mdxc.i == 0 && !passdump()) {
+                pv_mdx_draw_range(og, n);
             } else {
                 for (uint32_t i = 1; i < n; i++) {
                     arr.mdi_i = idx.mdi_i = (int32_t)i;
                     arr.ind = idx.ind = m->ind + (uint64_t)i * (uint64_t)m->stride;
-                    g_mdx_range_out = og + 48ull * i; g_mdx_range_ib_gpu = sib_ig; g_mdx_range_ib_len = sib_il;
+                    g_mdx_range_out = og + 48ull * i; g_mdx_range_words = rw; g_mdx_range_ib_gpu = sib_ig; g_mdx_range_ib_len = sib_il;
                     draw(dw, di);
                 }
-                g_mdx_range_out = 0; g_mdx_range_ib_gpu = 0; g_mdx_range_ib_len = 0;
+                g_mdx_range_out = 0; g_mdx_range_words = 0; g_mdx_range_ib_gpu = 0; g_mdx_range_ib_len = 0;
             }
             g_mdx_range = NULL;
             g_mdxc.next = NULL; g_pvm_mdxc.next = NULL;
             return;
         }
     }
-    if (!big_ind && n <= MDX_SLOTS && mdx_wanted(dw, di) && pv_ex) {
-        g_mdx_range = m; g_md_masked_calls++; g_md_masked += n;
-    } else {
-        n = MIN(n, mdi_count(m->cnt));
-        arr.mdi_cnt = idx.mdi_cnt = 0; g_md_counted_calls++; g_md_counted += n;
-    }
+    n = MIN(n, mdi_count(m->cnt));
+    arr.mdi_cnt = idx.mdi_cnt = 0; g_md_counted_calls++; g_md_counted += n;
     for (uint32_t i = 0; i < n; i++) {
         arr.mdi_i = idx.mdi_i = (int32_t)i;
         arr.ind = idx.ind = m->ind + (uint64_t)i * (uint64_t)m->stride;

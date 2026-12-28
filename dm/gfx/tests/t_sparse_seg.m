@@ -1111,6 +1111,91 @@ int main(void) { @autoreleasepool {
             mtl_drain(); munmap(rtm, 65536);
         }
 
+        // 5i. Sparse virtual pool with an unmapped hole:
+        //     - standalone DrawElementsIndirect (pv_mesh_draw + sib_plan)
+        //     - inline multi-draw OP_DRAW_IDX (pv_mesh_draw + pv_mdx_next + sib_plan)
+        //     - prescanned OP_MULTI_DRAW after a leading direct draw (mdx_prescan + sib_plan_range + pv_mdx_draw_range, 0 pass splits)
+        {
+            const size_t HPSZ = 65536, HVSZ = 320u << 10, HOLE_END = 256u << 10;
+            uint8_t *hm0 = pages(HPSZ), *hm1 = pages(HPSZ);
+            pool_t hp0, hp1, hvirt;
+            pool_init_sz(&hp0, hm0, HPSZ, PHYS);
+            pool_init_sz(&hp1, hm1, HPSZ, PHYS);
+            pool_init_sz(&hvirt, NULL, HVSZ, VIRT_GPU);
+            CHECK("map sparse pool with unmapped hole for 5i", map_req1(&hvirt, &hp0, 0, 0, HPSZ) && map_req1(&hvirt, &hp1, HOLE_END, 0, HPSZ));
+            uint64_t hva = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&hvirt);
+            PvVert *hv = (PvVert *)(hm0 + 0x1000);
+            hv[0] = v6[6]; hv[1] = v6[7]; hv[2] = v6[8];                 // offscreen
+            hv[3] = verts[0]; hv[4] = verts[1]; hv[5] = verts[2];        // green
+            hv[6] = (PvVert){{-1.0f, -1.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};   // red (masked out)
+            hv[7] = (PvVert){{ 3.0f, -1.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
+            hv[8] = (PvVert){{-1.0f,  3.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
+            uint16_t *hidx = (uint16_t *)hm1;
+            for (uint16_t k = 0; k < 9; k++) hidx[k] = k;
+            uint32_t *hrec = (uint32_t *)(hm0 + 0x2000);
+            memset(hrec, 0, 16 * 20);
+            uint32_t base_fi = (uint32_t)(HOLE_END / 2u);
+            hrec[0]  = 3u; hrec[1]  = 1u; hrec[2]  = base_fi + 0u;   // offscreen
+            hrec[5]  = 3u; hrec[6]  = 1u; hrec[7]  = base_fi + 3u;   // green
+            hrec[10] = 3u; hrec[11] = 1u; hrec[12] = base_fi + 6u;   // red (index 2 >= count 2)
+            *(uint32_t *)(hm0 + 0x3000) = 2u;
+            CHECK("5i sparse pool with hole reports ib_is_sparse", ib_is_sparse(hva) == 1);
+            S.vbuf[0] = (NVNbufferRange){.address = hva + 0x1000, .size = sizeof(PvVert) * 9};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            p_draw_idx d5i = {.prim = 4, .itype = 1, .instances = 1, .ibuf = hva, .ind = hva + 0x2000 + 20};
+            CHECK("pv_mesh_draw handles standalone DrawElementsIndirect across sparse hole", pv_mesh_draw(npr, NULL, &d5i) == 1);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("pv_mesh_draw reads indices past unmapped sparse hole (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+            // Inline indirect-count multi-draw (OP_DRAW_IDX x 3) chains via pv_mdx_next over compacted sparse indices.
+            uint8_t icmd[256]; size_t ico = 0;
+            for (int k = 0; k < 3; k++) {
+                p_draw_idx dm = {.prim = 4, .itype = 1, .instances = 1, .ibuf = hva, .ind = hva + 0x2000 + 20u * (uint32_t)k, .mdi_cnt = hva + 0x3000, .mdi_i = k};
+                op_hdr hd = {OP_DRAW_IDX, (uint32_t)(8 + sizeof dm)};
+                memcpy(icmd + ico, &hd, 8); memcpy(icmd + ico + 8, &dm, sizeof dm); ico += 8 + sizeof dm;
+            }
+            op_hdr hend = {OP_END, 8}; memcpy(icmd + ico, &hend, 8);
+            uint64_t fast_before = g_pvm_fast;
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            mtl_exec(icmd);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("pv_mesh inline multi-draw chains via pv_mdx_next over sparse compacted IB", g_pvm_fast == fast_before + 2);
+            CHECK("pv_mesh inline multi-draw across sparse hole renders live green and masks past count", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+            // Prescanned OP_MULTI_DRAW (leading offscreen direct draw opens pass -> mdx_prescan uses MDXR_TAKE / sib_plan_range -> 0 splits, pv_mdx_draw_range).
+            uint16_t *hdir = (uint16_t *)(hm0 + 0x3100);
+            hdir[0] = 0; hdir[1] = 1; hdir[2] = 2;   // offscreen
+            uint8_t mcmd[256]; size_t mco = 0;
+            p_draw_idx lead = {.prim = 4, .itype = 1, .count = 3, .instances = 1, .ibuf = hva + 0x3100};   // offscreen direct draw
+            op_hdr hlead = {OP_DRAW_IDX, (uint32_t)(8 + sizeof lead)};
+            memcpy(mcmd + mco, &hlead, 8); memcpy(mcmd + mco + 8, &lead, sizeof lead); mco += 8 + sizeof lead;
+            p_multi_draw md5i = {.ind = hva + 0x2000, .cnt = hva + 0x3000, .ibuf = hva, .stride = 20, .max = 16, .prim = 4, .itype = 1};
+            op_hdr hmd = {OP_MULTI_DRAW, (uint32_t)(8 + sizeof md5i)};
+            memcpy(mcmd + mco, &hmd, 8); memcpy(mcmd + mco + 8, &md5i, sizeof md5i); mco += 8 + sizeof md5i;
+            memcpy(mcmd + mco, &hend, 8);
+            fast_before = g_pvm_fast;
+            uint64_t splits_before = g_mdx_splits;
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            mtl_exec(mcmd);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("pv_mesh OP_MULTI_DRAW is prescanned via MDXR_TAKE / sib_plan_range without splitting pass", g_mdx_splits == splits_before && g_mdxr_n > 0);
+            CHECK("pv_mesh OP_MULTI_DRAW uses pv_mdx_draw_range fast loop for trailing draws", g_pvm_fast == fast_before + 15);
+            CHECK("pv_mesh OP_MULTI_DRAW across sparse hole renders live green and masks past count", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&hvirt);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&hp0);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&hp1);
+            mtl_drain(); munmap(hm0, HPSZ); munmap(hm1, HPSZ);
+        }
+
         g_pv_hw = save_pv_hw;
         memset(&R, 0, sizeof R); state_reset();
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bigPool);

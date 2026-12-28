@@ -2,6 +2,17 @@
 #include <metal_stdlib>
 using namespace metal;
 struct mjob { device const uint *rec; device uint *cnt; device uint *out; uint i, words; };   // i: the draw's index in its multi-draw; for an indirect mesh draw (words 0/3) the mesh grid's limit; for words 3 cnt points to c0 + DMSH_C0_MESH_DIM
+// Pre-Apple10 LDTRAM mesh fallback (nvn_pv_mesh.inc): bits 4..7 of words = NVN primitive (4..7), bits 8..15 = P triangles per mesh threadgroup;
+// write MTLDispatchThreadgroupsIndirectArguments {groups_x, instances, 1} at +32 (out[8..10]) so drawMeshThreadgroupsWithIndirectBuffer runs with zero CPU sync.
+static inline void pvm_grid(device uint *out, uint words) {
+  uint prim = (words >> 4) & 15u;
+  if (!prim) return;
+  uint P = (words >> 8) & 255u;
+  uint c = out[0], inst = out[1];
+  uint np = prim == 4u ? c / 3u : (prim == 5u || prim == 6u) ? (c >= 2u ? c - 2u : 0u) : (c / 4u) * 2u;
+  uint gx = P ? (np + P - 1u) / P : 0u;
+  out[8] = inst ? gx : 0u; out[9] = gx ? inst : 0u; out[10] = 1u;
+}
 kernel void mdx_mask(device const mjob *j [[buffer(0)]], uint t [[thread_position_in_grid]]) {
   mjob m = j[t]; if (!m.out && !(m.words == 3u && m.cnt)) return;
   // An indirect mesh draw: NVN's {count, first} (words 0) or 3D {x, y, z} (words 3) as Metal's threadgroups {x, y, z}: {count, 1, 1} at +0 for a task shader's,
@@ -15,16 +26,7 @@ kernel void mdx_mask(device const mjob *j [[buffer(0)]], uint t [[thread_positio
   uint w = m.words & 7u;
   bool live = (m.words & 8u) != 0u || m.i < *m.cnt;
   for (uint k = 0; k < w; k++) m.out[k] = live ? m.rec[k] : 0u;
-  // Pre-Apple10 LDTRAM mesh fallback (nvn_pv_mesh.inc): bits 4..7 = NVN primitive (4..7), bits 8..15 = P triangles per mesh threadgroup;
-  // write MTLDispatchThreadgroupsIndirectArguments {groups_x, instances, 1} at +32 (out[8..10]) so drawMeshThreadgroupsWithIndirectBuffer runs with zero CPU sync.
-  uint prim = (m.words >> 4) & 15u;
-  if (prim) {
-    uint P = (m.words >> 8) & 255u;
-    uint c = m.out[0], inst = m.out[1];
-    uint np = prim == 4u ? c / 3u : (prim == 5u || prim == 6u) ? (c >= 2u ? c - 2u : 0u) : (c / 4u) * 2u;
-    uint gx = P ? (np + P - 1u) / P : 0u;
-    m.out[8] = inst ? gx : 0u; m.out[9] = gx ? inst : 0u; m.out[10] = 1u;
-  }
+  pvm_grid(m.out, m.words);
 }
 // Contiguous OP_MULTI_DRAW range: one job descriptor masks max_n strided records into 48-byte-spaced outputs.
 struct mrjob { device const uchar *rec; device const uint *cnt; device uint *out; long stride; uint max_n, words; };
@@ -36,14 +38,7 @@ kernel void mdx_mask_range(device const mrjob *j [[buffer(0)]], uint t [[thread_
   device const uint *src = (device const uint *)(m.rec + (long)t * m.stride);
   device uint *dst = m.out + (ulong)t * 12ul;
   for (uint k = 0; k < w; k++) dst[k] = live ? src[k] : 0u;
-  uint prim = (m.words >> 4) & 15u;
-  if (prim) {
-    uint P = (m.words >> 8) & 255u;
-    uint c = dst[0], inst = dst[1];
-    uint np = prim == 4u ? c / 3u : (prim == 5u || prim == 6u) ? (c >= 2u ? c - 2u : 0u) : (c / 4u) * 2u;
-    uint gx = P ? (np + P - 1u) / P : 0u;
-    dst[8] = inst ? gx : 0u; dst[9] = gx ? inst : 0u; dst[10] = 1u;
-  }
+  pvm_grid(dst, m.words);
 }
 
 // Sparse indirect index buffer compaction (nvn_mtl.m mdx_run_core / sib): when an indirect indexed draw's
@@ -98,6 +93,7 @@ kernel void sib_plan(device const sib_pjob *j [[buffer(0)]], uint t [[thread_pos
   if (!m.out) return;
   bool live = (m.words & 8u) != 0u || m.i < *m.cnt;
   sib_plan_one(m.rec, m.out, live, m.isz, m.pages, m.page_off, m.page_cnt, m.curs, m.disp, m.jobs);
+  pvm_grid(m.out, m.words);
 }
 
 struct sib_prjob {
@@ -112,6 +108,7 @@ kernel void sib_plan_range(device const sib_prjob *j [[buffer(0)]], uint t [[thr
   device const uint *src = (device const uint *)(m.rec + (long)t * m.stride);
   device uint *dst = m.out + (ulong)t * 12ul;
   sib_plan_one(src, dst, live, m.isz, m.pages, m.page_off, m.page_cnt, m.curs, m.disp, m.jobs);
+  pvm_grid(dst, m.words);
 }
 
 struct sib_cargs { device const sib_job *jobs; device uchar *out_ib; uint jobs_cap; uint pad; };

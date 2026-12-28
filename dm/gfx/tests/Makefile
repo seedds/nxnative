@@ -1490,6 +1490,11 @@ t_pv_mesh: t_pv_mesh.m ../tools/dmsh_pvm.py ../tools/dmsh_rewrite.py ../msl/mdx.
 .PHONY: check_t_pv_mesh
 check_t_pv_mesh: t_pv_mesh
 	MTL_DEBUG_LAYER=1 ./t_pv_mesh
+t_pv_mesh_sib: t_pv_mesh_sib.m ../tools/dmsh_pvm.py ../tools/dmsh_rewrite.py ../msl/mdx.metal
+	clang -O1 $(DEBUG) -Wall -Wno-unused-function -fobjc-arc -o $@ t_pv_mesh_sib.m -framework Metal -framework Foundation
+.PHONY: check_t_pv_mesh_sib
+check_t_pv_mesh_sib: t_pv_mesh_sib
+	MTL_DEBUG_LAYER=1 ./t_pv_mesh_sib
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

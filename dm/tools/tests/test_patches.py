@@ -6047,6 +6047,224 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_idtech_offline_blas_locator(self):
+        import struct
+        from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+        import engine_patches
+        import nso_asm
+        from nso_match import MatchError
+
+        rule, = [
+            r for r in engine_patches.MATCH_CUTS['main']
+            if r.get('locate') is engine_patches._locate_idtech_offline_blas
+        ]
+        locate = rule['locate']
+        str_va = 0x3040
+        cvar_va = 0x4020
+        prev_cvar_va = 0x4080
+        init_callee = 0x100
+        init_fn = 0x200
+        reader_fn = 0x400
+        second_fn = 0x500
+
+        def ldr64(rt, rn, off):
+            return 0xf9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+        def ldr32(rt, rn, off):
+            return 0xb9400000 | ((off // 4) << 10) | (rn << 5) | rt
+
+        def cbz_w(rt, disp_words):
+            return 0x34000000 | ((disp_words & 0x7ffff) << 5) | rt
+
+        def cbz_x(rt, disp_words):
+            return 0xb4000000 | ((disp_words & 0x7ffff) << 5) | rt
+
+        def mov_x(rd, rm):
+            return 0xaa0003e0 | (rm << 16) | rd
+
+        def mov_w(rd, rm):
+            return 0x2a0003e0 | (rm << 16) | rd
+
+        def build(init_words, reader_words, *, extra_fns=()):
+            cw = [
+                (init_callee, [0xd65f03c0]),
+                (init_fn, init_words),
+                (reader_fn, reader_words),
+                *extra_fns,
+            ]
+            funcs = {addr: addr + len(ws) * 4 for addr, ws in cw}
+            mod = _synth_module(
+                funcs=funcs,
+                code_writes=cw,
+                ro_writes=[(str_va, b'r_accelerationStructureEnableOfflineKiwi\x00')],
+                text_end=0x2000,
+                img_size=0x6000,
+            )
+            mod.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+            mod.md.detail = True
+            return mod
+
+        def canonical_init():
+            return [
+                _adrp_enc(0, init_fn, cvar_va),
+                _add_imm_enc(0, 0, cvar_va & 0xfff),
+                _adrp_enc(1, init_fn + 8, str_va),
+                _add_imm_enc(1, 1, str_va & 0xfff),
+                nso_asm.BL(init_fn + 16, init_callee),
+                0xd65f03c0,
+            ]
+
+        def canonical_reader(reg=2, base=reader_fn, gap1=(), gap2=()):
+            ws = [_adrp_enc(reg, base, cvar_va), *gap1]
+            ws.append(ldr64(reg, reg, cvar_va & 0xfff))
+            ws.extend(gap2)
+            val_off = len(ws) * 4
+            ws.extend([ldr32(reg, reg, 8), cbz_w(reg, 1), 0xd65f03c0])
+            return ws, val_off
+
+        # Positive 1: canonical x0-before-x1, x1-before-x0, interleaved adrp/add, and adjacent previous CVar init across bl.
+        inits_ok = {
+            'x0_before_x1': canonical_init(),
+            'x1_before_x0': [
+                _adrp_enc(8, init_fn, str_va),
+                _add_imm_enc(1, 8, str_va & 0xfff),
+                _adrp_enc(8, init_fn + 8, cvar_va),
+                _add_imm_enc(0, 8, cvar_va & 0xfff),
+                nso_asm.BL(init_fn + 16, init_callee),
+                0xd65f03c0,
+            ],
+            'interleaved': [
+                _adrp_enc(8, init_fn, cvar_va),
+                _adrp_enc(1, init_fn + 4, str_va),
+                _add_imm_enc(1, 1, str_va & 0xfff),
+                _add_imm_enc(0, 8, cvar_va & 0xfff),
+                nso_asm.BL(init_fn + 16, init_callee),
+                0xd65f03c0,
+            ],
+            'adjacent_prev_cvar_across_bl': [
+                _adrp_enc(0, init_fn, prev_cvar_va),
+                _add_imm_enc(0, 0, prev_cvar_va & 0xfff),
+                nso_asm.BL(init_fn + 8, init_callee),
+                _adrp_enc(1, init_fn + 12, str_va),
+                _add_imm_enc(1, 1, str_va & 0xfff),
+                _adrp_enc(0, init_fn + 20, cvar_va),
+                _add_imm_enc(0, 0, cvar_va & 0xfff),
+                nso_asm.BL(init_fn + 28, init_callee),
+                0xd65f03c0,
+            ],
+        }
+        r_ok, val_off = canonical_reader(
+            reg=2,
+            gap1=[mov_x(9, 10)],
+            gap2=[mov_x(11, 12), cbz_x(2, 3)],
+        )
+        for label, init_ws in inits_ok.items():
+            with self.subTest(pos=label):
+                mod = build(init_ws, r_ok)
+                cuts = mod.match_patch(rule)
+                self.assertEqual(len(cuts), 1)
+                self.assertEqual(cuts[0][0], reader_fn + val_off)
+                self.assertEqual(cuts[0][1], struct.pack('<I', ldr32(2, 2, 8)).hex())
+                self.assertEqual(cuts[0][2], struct.pack('<I', 0x52800002).hex())
+
+        # Positive 2: a valid reader and a clobbered unrelated load in the same binary -> only the valid reader is patched.
+        bad_reader, _ = canonical_reader(reg=2, base=second_fn, gap2=[mov_x(2, 3)])
+        mod_mixed = build(canonical_init(), r_ok, extra_fns=[(second_fn, bad_reader)])
+        cuts_mixed = mod_mixed.match_patch(rule)
+        self.assertEqual([c[0] for c in cuts_mixed], [reader_fn + val_off])
+
+        # Fail-closed Search 2 cases: broken register provenance, control flow, interior branch targets, or xzr/sp.
+        reader_bad_cases = {
+            'mov_x2_x3_before_ldr32': canonical_reader(reg=2, gap2=[mov_x(2, 3)])[0],
+            'mov_w2_w3_before_ldr32': canonical_reader(reg=2, gap2=[mov_w(2, 3)])[0],
+            'mov_x2_x3_before_ldr64': canonical_reader(reg=2, gap1=[mov_x(2, 3)])[0],
+            'post_index_writeback_before_ldr32': canonical_reader(reg=2, gap2=[0xf8408443])[0],  # ldr x3, [x2], #8
+            'bl_before_ldr64_callee_saved': canonical_reader(reg=19, gap1=[nso_asm.BL(reader_fn + 4, init_callee)])[0],
+            'bl_before_ldr32_callee_saved': canonical_reader(reg=19, gap2=[nso_asm.BL(reader_fn + 8, init_callee)])[0],
+            'uncond_b_before_ldr32': canonical_reader(reg=2, gap2=[_branch_enc(0x14000000, reader_fn + 8, reader_fn + 24)])[0],
+            'ret_before_ldr32': canonical_reader(reg=2, gap2=[0xd65f03c0])[0],
+            'xzr_sp_reg31': canonical_reader(reg=31)[0],
+            'branch_target_at_ldr64': [
+                cbz_w(0, 2),  # jumps to ldr64 at +8
+                _adrp_enc(2, reader_fn + 4, cvar_va),
+                ldr64(2, 2, cvar_va & 0xfff),
+                ldr32(2, 2, 8),
+                cbz_w(2, 1),
+                0xd65f03c0,
+            ],
+            'branch_target_at_ldr32': [
+                cbz_w(0, 3),  # jumps to ldr32 at +12
+                _adrp_enc(2, reader_fn + 4, cvar_va),
+                ldr64(2, 2, cvar_va & 0xfff),
+                ldr32(2, 2, 8),
+                cbz_w(2, 1),
+                0xd65f03c0,
+            ],
+        }
+        for label, bad_reader_ws in reader_bad_cases.items():
+            with self.subTest(bad_reader=label):
+                with self.assertRaises(MatchError):
+                    locate(build(canonical_init(), bad_reader_ws))
+
+        # Fail-closed Search 1 cases: broken provenance, cross-call bleed, clobbered x0/x1, interior target, or xzr/sp.
+        init_bad_cases = {
+            'mov_clobbers_r0_before_add_x0': [
+                _adrp_enc(8, init_fn, cvar_va),
+                mov_x(8, 3),
+                _add_imm_enc(0, 8, cvar_va & 0xfff),
+                _adrp_enc(1, init_fn + 12, str_va),
+                _add_imm_enc(1, 1, str_va & 0xfff),
+                nso_asm.BL(init_fn + 20, init_callee),
+                0xd65f03c0,
+            ],
+            'bl_between_x0_and_x1': [
+                _adrp_enc(0, init_fn, prev_cvar_va),
+                _add_imm_enc(0, 0, prev_cvar_va & 0xfff),
+                nso_asm.BL(init_fn + 8, init_callee),
+                _adrp_enc(1, init_fn + 12, str_va),
+                _add_imm_enc(1, 1, str_va & 0xfff),
+                nso_asm.BL(init_fn + 20, init_callee),
+                0xd65f03c0,
+            ],
+            'x0_clobbered_by_str_adrp': [
+                _adrp_enc(0, init_fn, cvar_va),
+                _add_imm_enc(0, 0, cvar_va & 0xfff),
+                _adrp_enc(0, init_fn + 8, str_va),
+                _add_imm_enc(1, 0, str_va & 0xfff),
+                nso_asm.BL(init_fn + 16, init_callee),
+                0xd65f03c0,
+            ],
+            'r0_xzr_sp': [
+                _adrp_enc(31, init_fn, cvar_va),
+                _add_imm_enc(0, 31, cvar_va & 0xfff),
+                _adrp_enc(1, init_fn + 8, str_va),
+                _add_imm_enc(1, 1, str_va & 0xfff),
+                nso_asm.BL(init_fn + 16, init_callee),
+                0xd65f03c0,
+            ],
+            'r_str_xzr_sp': [
+                _adrp_enc(0, init_fn, cvar_va),
+                _add_imm_enc(0, 0, cvar_va & 0xfff),
+                _adrp_enc(31, init_fn + 8, str_va),
+                _add_imm_enc(1, 31, str_va & 0xfff),
+                nso_asm.BL(init_fn + 16, init_callee),
+                0xd65f03c0,
+            ],
+            'branch_target_at_add_x0': [
+                cbz_w(9, 2),  # jumps to add x0 at +8
+                _adrp_enc(0, init_fn + 4, cvar_va),
+                _add_imm_enc(0, 0, cvar_va & 0xfff),
+                _adrp_enc(1, init_fn + 12, str_va),
+                _add_imm_enc(1, 1, str_va & 0xfff),
+                nso_asm.BL(init_fn + 20, init_callee),
+                0xd65f03c0,
+            ],
+        }
+        for label, bad_init_ws in init_bad_cases.items():
+            with self.subTest(bad_init=label):
+                with self.assertRaises(MatchError):
+                    locate(build(bad_init_ws, r_ok))
+
 
 if __name__ == '__main__':
     unittest.main()

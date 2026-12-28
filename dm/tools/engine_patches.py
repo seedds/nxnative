@@ -23,39 +23,77 @@ def _locate_idtech_offline_blas(module):
         raise MatchError('multiple r_accelerationStructureEnableOfflineKiwi strings')
 
     ws = module.text
-    starts = sorted(module.functions)
+    fn_of, _ = locator_searches(module)
+    targets_cache = {}
 
-    def fn_of(addr):
-        i = bisect.bisect_right(starts, addr) - 1
-        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
-            return starts[i]
-        return None
+    def fn_targets(fn_start):
+        got = targets_cache.get(fn_start)
+        if got is None:
+            got = Function(module, fn_start, []).branch_targets()
+            targets_cache[fn_start] = got
+        return got
+
+    def writes_or_breaks(word_idx, reg):
+        """True if ws[word_idx] cannot preserve `reg` on fall-through (clobbers `reg`, calls, jumps unconditionally, or is undecodable)."""
+        w = ws[word_idx]
+        if _is_branch_or_ret(w):
+            if (w & 0xff000010) != 0x54000000 and (w & 0x7e000000) not in (0x34000000, 0x36000000):
+                return True
+        insns = list(module.md.disasm(struct.pack('<I', w), word_idx * 4))
+        if len(insns) != 1:
+            return True
+        op = insns[0]
+        if op.mnemonic in (
+            'b', 'bl', 'br', 'blr', 'braa', 'brab', 'braaz', 'brabz',
+            'blraa', 'blrab', 'blraaz', 'blrabz', 'ret', 'retaa', 'retab',
+            'svc', 'hvc', 'smc', 'brk', 'hlt', 'udf',
+        ):
+            return True
+        try:
+            _, w_ids = op.regs_access()
+        except Exception:
+            return True
+        return any(_reg_num(op.reg_name(r)) == reg for r in w_ids)
 
     # Find idCVar::Init(x0=&cvar, x1="r_accelerationStructureEnableOfflineKiwi", ...) to recover the CVar's global address.
     cvar_addrs = set()
     str_page, str_off = pos & ~0xfff, pos & 0xfff
     for idx, w in enumerate(ws):
         page = adrp(w, idx * 4)
-        if page is None or page[1] != str_page:
+        if page is None or page[1] != str_page or page[0] == 31 or idx + 1 >= len(ws):
             continue
         r_str = page[0]
-        if idx + 1 >= len(ws):
-            continue
         w1 = ws[idx + 1]
         if (w1 & 0xffc003ff) != (0x91000000 | (r_str << 5) | 1) or ((w1 >> 10) & 0xfff) != str_off:
             continue
-        # Look nearby (within 8 instructions before/after) for adrp xR + add x0, xR, #imm computing &cvar.
-        lo = max(0, idx - 8)
-        hi = min(len(ws) - 1, idx + 8)
+        bounds = fn_of(idx * 4)
+        fn_lo, fn_hi = (bounds[0] // 4, bounds[1] // 4) if bounds is not None else (0, len(ws))
+        targets = fn_targets(bounds[0]) if bounds is not None else ()
+        if idx + 1 >= fn_hi or (idx + 1) * 4 in targets:
+            continue
+        # Look nearby (within 8 instructions before/after, same call setup) for adrp xR + add x0, xR, #imm computing &cvar.
+        lo = max(fn_lo, idx - 8)
+        hi = min(fn_hi - 1, idx + 8)
         for j in range(lo, hi):
             p0 = adrp(ws[j], j * 4)
-            if p0 is None:
+            if p0 is None or p0[0] == 31:
                 continue
             r0, pg0 = p0
-            for k in range(j + 1, min(len(ws), j + 5)):
+            for k in range(j + 1, min(fn_hi, j + 5)):
+                if k * 4 in targets:
+                    break
                 wk = ws[k]
                 if (wk & 0xffc003ff) == (0x91000000 | (r0 << 5) | 0):
-                    cvar_addrs.add(pg0 + ((wk >> 10) & 0xfff))
+                    span_lo, span_hi = min(j, idx), max(k, idx + 1)
+                    if not any(
+                        (m > span_lo and m * 4 in targets)
+                        or (m > k and writes_or_breaks(m, 0))
+                        or (m > idx + 1 and writes_or_breaks(m, 1))
+                        for m in range(span_lo, span_hi + 1)
+                    ):
+                        cvar_addrs.add(pg0 + ((wk >> 10) & 0xfff))
+                    break
+                if writes_or_breaks(k, r0):
                     break
 
     if len(cvar_addrs) != 1:
@@ -67,32 +105,45 @@ def _locate_idtech_offline_blas(module):
     by_fn = {}
     for idx, w in enumerate(ws):
         p = adrp(w, idx * 4)
-        if p is None or p[1] != cvar_page:
+        if p is None or p[1] != cvar_page or p[0] == 31:
             continue
         reg = p[0]
+        bounds = fn_of(idx * 4)
+        fn_end_i = bounds[1] // 4 if bounds is not None else len(ws)
+        targets = fn_targets(bounds[0]) if bounds is not None else ()
         ldr_idx = None
-        for k in range(idx + 1, min(len(ws), idx + 6)):
+        for k in range(idx + 1, min(fn_end_i, idx + 6)):
+            if k * 4 in targets:
+                break
             ld = ldr64(ws[k])
             if ld is not None and ld[0] == reg and ld[1] == reg and ld[2] == cvar_off:
                 ldr_idx = k
+                break
+            if writes_or_breaks(k, reg):
                 break
         if ldr_idx is None:
             continue
         # Match ldr wR, [xR, #8] (0xb9400800 | (reg << 5) | reg) followed by cbz/cbnz wR.
         want_ldr32 = 0xb9400800 | (reg << 5) | reg
         val_idx = None
-        for k in range(ldr_idx + 1, min(len(ws), ldr_idx + 5)):
+        for k in range(ldr_idx + 1, min(fn_end_i, ldr_idx + 5)):
+            if k * 4 in targets:
+                break
             if ws[k] == want_ldr32:
                 val_idx = k
                 break
-        if val_idx is None or val_idx + 1 >= len(ws):
+            if writes_or_breaks(k, reg):
+                break
+        if val_idx is None or val_idx + 1 >= fn_end_i:
             continue
         br = ws[val_idx + 1]
         if (br & 0xfe00001f) != (0x34000000 | reg):  # cbz / cbnz wR
             continue
-        fn = fn_of(val_idx * 4)
-        if fn is None:
+        if bounds is None:
+            if fn_of(val_idx * 4) is not None:
+                continue
             raise MatchError(f'r_accelerationStructureEnableOfflineKiwi read at {val_idx * 4:#x} outside any function')
+        fn = bounds[0]
         mov0 = 0x52800000 | reg  # mov wR, #0
         by_fn.setdefault(fn, []).append((
             val_idx * 4 - fn,

@@ -1,6 +1,7 @@
 // The NVN resource owner: nvn_owner.h says what it holds, what a lookup returns and the lock order. Moved from nvn_mtl.m (the serial tables, the sharing table, the change
 // generation, retirement's eligibility).
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include "nvn_owner.h"
 #include "nvn_tex.h"
 #include "../../host/dm.h"
@@ -867,6 +868,9 @@ id own_alias_publish_retired(const alias_key *k, id o) {
 // pool, taken over, upgraded) no longer holds the storage's bytes, and neither does the view. The parent's place there is checked in the same hold of g_smu as the view's entry
 // changes, so no entry names a view whose parent had already gone. Publishing first and taking the entry back with serial_del when the parent turned out gone (as tex_mtl_ did)
 // let another thread resolve the view in between, and for a finalized serial left it in the ghost table for good: serial_del ends a live entry only, which is what a finalize wants.
+static char g_direct_view_key;
+void own_view_mark_direct(id view) { if (view) objc_setAssociatedObject(view, &g_direct_view_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+int own_view_is_direct(id view) { return view && objc_getAssociatedObject(view, &g_direct_view_key) != nil; }
 static id view_parent(id o) { return [o respondsToSelector:@selector(parentTexture)] ? ((id<MTLTexture>)o).parentTexture : nil; }
 static int view_kept(id o) { return own_keeps_locked(o); }   // a pinned or shared object keeps its view valid
 int own_view_put(uint64_t k, const alias_key *pk, id<MTLTexture> view) {
@@ -876,6 +880,7 @@ int own_view_put(uint64_t k, const alias_key *pk, id<MTLTexture> view) {
     os_unfair_lock_unlock(&g_smu); return ok;
 }
 int own_view_drop_stale(uint64_t k, id view) {
+    if (own_view_is_direct(view)) return 0;
     os_unfair_lock_lock(&g_smu);
     id p = view_parent(view); int stale = p && !view_kept(view) && !view_kept(p);
     if (stale) {
@@ -898,6 +903,7 @@ int own_rename_locked(id from, id to, uint64_t serial) {
                 id<MTLTexture> dt = (id<MTLTexture>)to;
                 NSUInteger ns = v.textureType == MTLTextureType3D ? 1 : v.arrayLength * (v.textureType == MTLTextureTypeCube || v.textureType == MTLTextureTypeCubeArray ? 6 : 1);
                 repl = [dt newTextureViewWithPixelFormat:v.pixelFormat textureType:v.textureType levels:NSMakeRange(v.parentRelativeLevel, v.mipmapLevelCount) slices:NSMakeRange(v.parentRelativeSlice, ns) swizzle:v.swizzle];
+                if (repl && own_view_is_direct(v)) own_view_mark_direct(repl);
             }
         }
         if (!repl) continue;

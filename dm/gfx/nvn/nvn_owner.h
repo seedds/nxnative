@@ -117,6 +117,8 @@ int own_alias_overlaps_locked(const alias_key *k);                      // same;
 // same hold of g_smu as the entry it changes (docs/reference/nvn-objects.md, A finalized twin view left in the ghost ring)
 int own_view_put(uint64_t k, const alias_key *pk, id<MTLTexture> view);   // tex_put of the view only while its parent is pk's shared texture (pk marked looked up): 1 published, 0 nothing changed
 int own_view_drop_stale(uint64_t k, id view);        // a view no longer valid: 1, and k's live entry, or with none its ghost entry (and its place in the list), goes if it still names the view; 0 valid
+void own_view_mark_direct(id view);                  // mark a view owned outside g_alias (e.g. NvPkg twin handed over by cpu_unc_drop) so own_view_drop_stale leaves it alone
+int own_view_is_direct(id view);
 // An upgrade (a texture made again with more usage): every name of `from`, the serial tables, the pins and the sharing table, moves to `to` in place (a new epoch); then `put` (when not
 // nil) is published under serial unless the rename already named it there (an sRGB / linear twin passes its view made again on `to`). One hold of g_smu. → whether serial was one of from's names
 int own_upgrade(id from, id to, uint64_t serial, id put);

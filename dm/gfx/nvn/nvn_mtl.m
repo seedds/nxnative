@@ -6336,7 +6336,8 @@ static uint64_t bp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static uint64_t g_bp_t0;   // Time of process start (when this module is loaded)
 __attribute__((constructor)) static void bp_t0(void) { g_bp_t0 = bp_now(); }
 static int bootprof(void) { static int v = -1; if (v < 0) v = getenv("DM_BOOTPROF") != NULL; return v; }
-static uint64_t g_bp_lib_n, g_bp_lib_ns, g_bp_pso_n, g_bp_pso_ns, g_bp_up_bytes, g_bp_first_present;
+static uint64_t g_bp_lib_n, g_bp_lib_ns, g_bp_up_bytes, g_bp_first_present;
+static _Atomic uint64_t g_bp_pso_n, g_bp_pso_ns;   // Present samples these while the submit thread can still be replaying.
 static uint64_t g_up_total_ns;   // Cumulative upload time (same source as the per-frame @upload_ms)
 // ---------- Per-frame GPU time aggregation ----------
 #define GRING 1024
@@ -23487,7 +23488,7 @@ static id<MTLRenderPipelineState> hybrid_get_(const pso_key *k, NvShader *vs, Nv
     id<MTLRenderPipelineState> ps = pso_build_ex_sb(d, off, sb, &e, 0, &arch);
     if (!ps) { hy_base_kick_sb(d, off, sb); g_hy_none++; return nil; }
     // A draw returns its stand-in before recording pipeline time. Prediction already times the full scan.
-    if (for_draw) { g_bp_pso_n++; g_bp_pso_ns += bp_now() - t0; }
+    if (for_draw) { uint64_t elapsed = bp_now() - t0; g_bp_pso_n++; g_bp_pso_ns += elapsed; }
     g_hy_made++; pso_gen_put(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, k, ps, arch);
     return ps;
 }

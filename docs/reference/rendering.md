@@ -2692,6 +2692,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** `gp_begin` records the encoder it stamped, and `gp_end` ignores any other encoder, so the open pass keeps its label until its own end.
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) with `DM_NVN_GPUPROF=every:300` on the Mac (issue #531; one run in four, about frame 23,000). `t_gpuprof` ends an upload encoder inside a profiled pass; it runs in CPU CI. Not rerun in the game.
 
+### GPU profiles count the dispatches encoded
+
+- **Symptom:** `[gpuprof]` reports `dispatches 0` for a compute encoder that runs a geometry shader and packs its output.
+- **Cause:** the count went up when a caller asked for a dispatch encoder. Some callers use it for several dispatches. Others set up arguments, copy data or build an acceleration structure without a dispatch. Geometry setup and packing open a compute encoder directly, bypassing the count.
+- **Fix:** count each direct or indirect dispatch when encoding it, including when recording for the encode thread. Replaying the record does not count it again. An indirect command counts once even if the GPU reads zero groups. The timestamps and the log format stay the same.
+- **Found on:** `t_geometry_hazards` with `DM_NVN_GPUPROF=every:202` while looking at [issue #4568](https://github.com/seedds/nxnative/issues/4568). Frame 202 encodes one dispatch for geometry setup and four for the geometry shader and packing. Both encoders used to report zero. `t_gpuprof` checks direct, indirect, zero-dispatch and recorded/replayed compute encoders; it runs in CPU CI.
+
 ### An argument block reused after another shader of its stage encoded
 
 - **Symptom:** none seen in a game. A draw could bind a texture, sampler, storage or uniform buffer from before a binding change: the draw's shader had written its block earlier in the pass, another shader wrote a block on the same stage after the change, and the first shader drew again. [PR #2249](https://github.com/seedds/nxnative/pull/2249) found the mechanism by reading ([#1898](https://github.com/seedds/nxnative/pull/1898)'s 56e7ee16).

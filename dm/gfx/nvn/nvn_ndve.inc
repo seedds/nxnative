@@ -225,7 +225,7 @@ static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, void *wb, uint6
                 at_addr(at, wgpu + g_ndve_w[m][L->layer - 1], 0, "NDVE wino xform table slot", 0);
                 at_addr(at, g_nd.wino_w.gpuAddress + g_ndve_woff[L->layer - 1], 1, "NDVE wino xform table slot", 0);
                 at_addr(at, g_nd.wargs.gpuAddress + 256 * (NDVE_NL + xslot), 2, "NDVE wino xform table slot", 0);
-                [ce dispatchThreadgroups:MTLSizeMake(((uint32_t)(sh[1] * sh[2]) + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                enc_c_dispatch(ce, MTLSizeMake(((uint32_t)(sh[1] * sh[2]) + 63u) / 64u, 1, 1), MTLSizeMake(64, 1, 1));
             }
             [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
             g_nd.wino_valid = 1; g_nd.wino_w0 = g_nd.w0; g_nd.wino_wgpu = wgpu; g_nd.wino_model = m;
@@ -246,7 +246,7 @@ static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, void *wb, uint6
                 if (L->layer == 1) [at setTexture:rgba.gpuResourceID atIndex:0];
                 else if (L->k == NK_OUT) { [at setTexture:rgba.gpuResourceID atIndex:0]; [at setTexture:out.gpuResourceID atIndex:1]; }
                 const ndve_args *wa = (const ndve_args *)((uint8_t *)g_nd.wargs.contents + 256 * i);
-                [ce dispatchThreadgroups:MTLSizeMake(wa->tiles_x * wa->tiles_y, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                enc_c_dispatch(ce, MTLSizeMake(wa->tiles_x * wa->tiles_y, 1, 1), MTLSizeMake(128, 1, 1));
             } else {
                 [ce setComputePipelineState:g_nd.ps[L->k]];
                 at_addr(at, g_nd.args.gpuAddress + 256 * i, 4, "NDVE network table slot", 0);
@@ -257,7 +257,7 @@ static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, void *wb, uint6
                 at_addr(at, wgpu + g_ndve_b[m][L->layer - 1], 3, "NDVE network table slot", 0);
                 if (L->skip >= 0) at_addr(at, g_nd.t[L->skip].gpuAddress, 5, "NDVE network table slot", 0);
                 uint32_t groups = (a->tiles_x * a->tiles_y + 3) / 4;
-                [ce dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                enc_c_dispatch(ce, MTLSizeMake(groups, 1, 1), MTLSizeMake(128, 1, 1));
             }
         }
     } else {
@@ -269,7 +269,7 @@ static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, void *wb, uint6
             const ndve_args *a = (const ndve_args *)((uint8_t *)g_nd.args.contents + 256 * i);
             if (L->k == NK_PACK) {
                 [at setTexture:rgba.gpuResourceID atIndex:0]; at_addr(at, g_nd.t[L->out].gpuAddress, 1, "NDVE network table slot", 0);
-                [ce dispatchThreadgroups:MTLSizeMake((960 + 31) / 32, (540 + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                enc_c_dispatch(ce, MTLSizeMake((960 + 31) / 32, (540 + 3) / 4, 1), MTLSizeMake(32, 4, 1));
                 continue;
             }
             at_addr(at, g_nd.t[L->in].gpuAddress, 0, "NDVE network table slot", 0);
@@ -279,7 +279,7 @@ static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, void *wb, uint6
             if (L->k == NK_OUT) { [at setTexture:rgba.gpuResourceID atIndex:0]; [at setTexture:out.gpuResourceID atIndex:1]; }
             const int staged = L->k == NK_C16 || L->k == NK_C32 || L->k == NK_C64;   // conv3s_*: a threadgroup = 32 x RY outputs
             uint32_t groups = staged ? (a->W + 31) / 32 * a->tiles_y : (a->tiles_x * a->tiles_y + 3) / 4;
-            [ce dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_c_dispatch(ce, MTLSizeMake(groups, 1, 1), MTLSizeMake(128, 1, 1));
         }
     }
     [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // what follows waits for the image
@@ -301,13 +301,13 @@ static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin();
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_LUMA]]; [at setTexture:pic.gpuResourceID atIndex:0]; at_addr(at, g_nd.luma.gpuAddress, 1, "NDVE resampler table slot", 0);
-    [ce dispatchThreadgroups:MTLSizeMake(60, 135, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    enc_c_dispatch(ce, MTLSizeMake(60, 135, 1), MTLSizeMake(32, 8, 1));
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
     [ce setComputePipelineState:g_nd.ps[NK_RS]];
     at_addr(at, g_nd.luma.gpuAddress, 0, "NDVE resampler table slot", 0); at_addr(at, g_nd.wrs, 2, "NDVE resampler table slot", 0); at_addr(at, cb.gpuAddress + co, 3, "NDVE resampler table slot", 0);
     if (into) g_nd.game_rs = out;
     [at setTexture:pic.gpuResourceID atIndex:0]; [at setTexture:dith.gpuResourceID atIndex:1]; [at setTexture:(into ? into : out).gpuResourceID atIndex:2];
-    [ce dispatchThreadgroups:MTLSizeMake(80, 180, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    enc_c_dispatch(ce, MTLSizeMake(80, 180, 1), MTLSizeMake(128, 1, 1));
     [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
     enc_c_end(ce);
     args_dirty_all();
@@ -328,7 +328,7 @@ static void ndve_compare(id<MTLTexture> a, id<MTLTexture> b, int slot) {
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_CMP]]; [at setTexture:a.gpuResourceID atIndex:0]; [at setTexture:b.gpuResourceID atIndex:1];
     at_addr(at, g_nd.cnt.gpuAddress + 16 * slot, 1, "NDVE compare table slot", 0);
-    [ce dispatchThreadgroups:MTLSizeMake((a.width + 15) / 16, (a.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    enc_c_dispatch(ce, MTLSizeMake((a.width + 15) / 16, (a.height + 15) / 16, 1), MTLSizeMake(16, 16, 1));
     uint64_t *n = slot ? &g_nd.chk_rs : &g_nd.chk_net;
     if (++*n % 300 == 0) {
         id<MTLBuffer> snap = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];

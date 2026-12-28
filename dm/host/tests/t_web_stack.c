@@ -11,7 +11,7 @@ int dm_guest_as_contains(uintptr_t a) { return a >= guest_lo && a < guest_hi; }
 static int held, binds, signals, closes, expect_hidden, on_host;
 static atomic_int opened;
 static char root[] = "/tmp/nxnative-web-stack-XXXXXX";
-void dm_input_hold(int on) { held = on; }
+void dm_input_hold(int on) { held += on ? 1 : -1; assert(held == 0 || held == 1); }   // counted, as hle_hid.c does
 void hle_bind_system_event(void *g, int autoclear) { assert(g == g_ev_web && !autoclear); binds++; }
 void hle_clear_system_event(void *g) { assert(g == g_ev_web); }
 void hle_signal_system_event(void *g) { assert(g == g_ev_web); signals++; }

@@ -769,6 +769,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_hid` (`t_hold_end`): ten sources, let go and pressed again between two reads, a second page, a controller that leaves with the button down. No game or controller was used.
 - **Found on:** reading the code.
 
+### On iPhone and iPad, controller presses made behind the software keyboard, the user selector or an error reach the game
+
+- **Symptom:** a button pressed on a controller while one of these boxes is up acts in the game: at once in a game that reads its controllers on another thread, else as the box closes. A name field can open its keyboard again right after OK, from the A that opened it.
+- **Cause:** the box blocks only the guest thread that opened it. `front_ios.m` released the controllers once, as the box came up; every report after that (`DmGamepad.m`) reached the host as usual, an A still held included. On the Mac, `input_modal_begin` keeps the controllers away while the box is up. An offline web page holds the input in the host, but `dm_input_hold` was on or off, for one user.
+- **Fix:** general: `ShowKeyboard`, the inline keyboard (`hle_swkbd.c`), the user selector (`hle_account.c`) and the error applet (`hle_err.c`) hold the input while the front end shows their box, on both platforms, and `dm_input_hold` counts, so a box over a web page, or two boxes of two threads, give the input back when the last one ends. Where no box is shown (no window, `DM_KBD`, the selector and errors under `DM_KEYS` or `DM_CTL`), nothing is held. The controller applet's prompt (`front_ctrl_support`) keeps its own way.
+- **Check:** `t_hid` (`t_applet_boxes`) opens the four through their real take-overs, with a stand-in for the front end's box that presses a controller's buttons. No iPhone or iPad was used.
+- **Found on:** reading the code.
+
 ### One half of a split Joy-Con pair changed player when another controller joined or left
 
 - **Symptom:** two people share a Joy-Con pair, one Joy-Con each, and a third controller joins: the person on the second Joy-Con becomes another player, and the new controller takes over their place. The same when a controller that was there before the split leaves. In a game for two, that person had no player at all.

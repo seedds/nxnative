@@ -50,7 +50,7 @@ _Static_assert(sizeof(NpadState) == 0x28, "NpadState");
 static _Atomic uint64_t g_btn, g_axes, g_latch, g_sc_btn[DM_PLAYERS], g_sc_axes[DM_PLAYERS], g_sc_latch[DM_PLAYERS], g_pad_btn[DM_PLAYERS], g_pad_axes[DM_PLAYERS], g_pad_latch[DM_PLAYERS];
 static _Atomic uint64_t g_peek_latch;   // presses since the last dm_input_peek (the applet's reader)
 static _Atomic uint64_t g_joy_btn[DM_PLAYERS][2], g_joy_latch[DM_PLAYERS][2], g_joy_axes[DM_PLAYERS][2];   // each Joy-Con of a pad (dm_joy_set), beside the pad's merged state
-static _Atomic int g_hold;              // an applet holds the input (dm_input_hold)
+static _Atomic int g_hold;              // applets that hold the input (dm_input_hold)
 static _Atomic int g_stick_motion_on;
 static _Atomic int64_t g_sampling = 1 << 16;   // starts high so the history entries below the newest keep positive sampling numbers
 static uint64_t pack(int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
@@ -98,12 +98,11 @@ void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t 
 static int32_t pick(int32_t a, int32_t b);
 static int32_t ax(uint64_t v, int i);
 void dm_input_hold(int on) {
-    if (atomic_load(&g_hold) == on) return;
-    if (!on) {   // a press made for the applet is not the game's: neither one it has not read nor one still held. Before the hold goes, so that no read comes between
-        src_wait(&g_btn, &g_latch);
-        for (int p = 0; p < DM_PLAYERS; p++) { src_wait(&g_sc_btn[p], &g_sc_latch[p]); src_wait(&g_pad_btn[p], &g_pad_latch[p]); for (int s = 0; s < 2; s++) src_wait(&g_joy_btn[p][s], &g_joy_latch[p][s]); }
-    }
-    atomic_store(&g_hold, on);
+    if (on) { atomic_fetch_add(&g_hold, 1); return; }
+    // A press made for the applet is not the game's: neither one it has not read nor one still held. Before the hold goes, so that no read comes between
+    src_wait(&g_btn, &g_latch);
+    for (int p = 0; p < DM_PLAYERS; p++) { src_wait(&g_sc_btn[p], &g_sc_latch[p]); src_wait(&g_pad_btn[p], &g_pad_latch[p]); for (int s = 0; s < 2; s++) src_wait(&g_joy_btn[p][s], &g_joy_latch[p][s]); }
+    atomic_fetch_sub(&g_hold, 1);
 }
 void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
     uint64_t b = atomic_load(&g_btn) | atomic_exchange(&g_peek_latch, 0), k = atomic_load(&g_axes);

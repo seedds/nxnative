@@ -14,10 +14,13 @@ static _Atomic int applets;
 void dm_applet_enter(const char *name) { (void)name; atomic_fetch_add(&applets, 1); }
 void dm_applet_leave(void) { atomic_fetch_sub(&applets, 1); }
 
+static _Atomic int held;
+void dm_input_hold(int on) { atomic_fetch_add(&held, on ? 1 : -1); }   // hle_hid.c: the dialog keeps the game from the controllers
+
 static _Atomic int native_waiting;
 void dm_thread_native_wait(int entering) { atomic_fetch_add(&native_waiting, entering ? 1 : -1); }
 
-static _Atomic int calls, in_front, max_concurrent, seen_wait, seen_applet;
+static _Atomic int calls, in_front, max_concurrent, seen_wait, seen_applet, seen_held;
 static int reply = 1, hold_us;
 static char got_title[256], got_text[8192];
 int front_message(const char *title, const char *text) {
@@ -25,7 +28,7 @@ int front_message(const char *title, const char *text) {
     int prev = atomic_load(&max_concurrent);
     while (cur > prev && !atomic_compare_exchange_weak(&max_concurrent, &prev, cur)) {}
     atomic_store(&seen_wait, atomic_load(&native_waiting));
-    atomic_store(&seen_applet, atomic_load(&applets));
+    atomic_store(&seen_applet, atomic_load(&applets)); atomic_store(&seen_held, atomic_load(&held));
     atomic_fetch_add(&calls, 1);
     snprintf(got_title, sizeof got_title, "%s", title);
     snprintf(got_text, sizeof got_text, "%s", text);
@@ -55,7 +58,7 @@ static void log_begin(void) {
         perror("t_err: redirect stderr");
         exit(1);
     }
-    atomic_store(&calls, 0); atomic_store(&seen_wait, 0); atomic_store(&seen_applet, 0);
+    atomic_store(&calls, 0); atomic_store(&seen_wait, 0); atomic_store(&seen_applet, 0); atomic_store(&seen_held, 0);
     got_title[0] = got_text[0] = 0;
 }
 static void log_end(void) {
@@ -81,6 +84,7 @@ static void expect_dialog(const char *what, const char *title, const char *text)
     if (text) CHECK(!strcmp(got_text, text), "%s: text '%.80s', expected '%.80s'", what, got_text, text);
     CHECK(atomic_load(&seen_wait) == 1 && atomic_load(&native_waiting) == 0, "%s: native wait active in dialog (%d) and balanced (%d)", what, atomic_load(&seen_wait), atomic_load(&native_waiting));
     CHECK(atomic_load(&seen_applet) == 1 && atomic_load(&applets) == 0, "%s: applet open in dialog (%d) and balanced (%d)", what, atomic_load(&seen_applet), atomic_load(&applets));
+    CHECK(atomic_load(&seen_held) == 1 && atomic_load(&held) == 0, "%s: input held in dialog (%d) and given back (%d)", what, atomic_load(&seen_held), atomic_load(&held));
 }
 static void result_case(Result r, const char *title) { log_begin(); show_result(r); log_end(); expect_dialog("ShowError(Result)", title, NULL); }
 static void code_case(uint64_t c, const char *title) { log_begin(); show_code(c); log_end(); expect_dialog("ShowError(ErrorCode)", title, NULL); }

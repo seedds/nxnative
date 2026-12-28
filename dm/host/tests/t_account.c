@@ -12,11 +12,12 @@ int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
 static int waiting, has_window = 1;
 void *front_metal_layer(void) { return has_window ? (void *)1 : NULL; }
 void dm_thread_native_wait(int entering) { waiting += entering ? 1 : -1; assert(waiting >= 0); }
+static int held; void dm_input_hold(int on) { held += on ? 1 : -1; assert(held >= 0); }   // hle_hid.c: the picker keeps the game from the controllers
 static int choice, calls, can_create, can_skip, shown, use_picker_default;
 static unsigned choices, shown_open;
 static char shown_nicks[8][33];
 int front_user_select(const front_user *users, int n, int create, int skip) {
-    assert(waiting == 1); calls++; can_create = create; can_skip = skip; shown = n; choices = shown_open = 0;
+    assert(waiting == 1 && held == 1); calls++; can_create = create; can_skip = skip; shown = n; choices = shown_open = 0;
     memset(shown_nicks, 0, sizeof shown_nicks);
     for (int i = 0; i < n; i++) {
         choices |= 1u << users[i].slot;

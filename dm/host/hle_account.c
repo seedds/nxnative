@@ -4,6 +4,7 @@
 #include "hle.h"
 #include "front.h"
 #include "account_users.h"
+#include "dm_input.h"
 
 typedef struct { uint64_t v[2]; } Uid;
 typedef struct { uint64_t v[3]; } UserHandle;
@@ -119,8 +120,9 @@ static Result select_user(Uid *out, const uint8_t *settings, int creator) {
     int skip = settings && settings[0x82];
     if (!n && fresh < 0 && !skip) return RES_ACC_CANCELED;
     int auto_sel = selector_noninteractive();
-    int choice = auto_sel ? select_user_noninteractive(choices, n)
-                          : front_user_select(choices, n, fresh >= 0, skip);
+    int choice;
+    if (auto_sel) choice = select_user_noninteractive(choices, n);
+    else { dm_input_hold(1); choice = front_user_select(choices, n, fresh >= 0, skip); dm_input_hold(0); }   // what is pressed while the picker is up is not the game's
     if (choice == FRONT_USER_SKIP && skip) { *out = (Uid){{0, 0}}; return RES_OK; }
     if (choice == FRONT_USER_CREATE && fresh >= 0) {
         if (dm_account_create_user(fresh)) return RES_FAIL;

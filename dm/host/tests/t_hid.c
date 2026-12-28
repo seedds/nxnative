@@ -22,6 +22,10 @@ static int hid_mutex_lock(pthread_mutex_t *m) {
     return pthread_mutex_lock(m);
 }
 #include "../pad_slots.h"
+#include "../front.h"
+#include "../account_users.h"
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
 void dm_oe_execute(int index, const void *param, size_t n) { (void)index; (void)param; (void)n; }   // DM_CTL "program", "webshot", "amiibo": not exercised here
 void front_web_shot(const char *path) { (void)path; }
 int dm_amiibo_scan(const char *path) { (void)path; return 0; }
@@ -2824,6 +2828,94 @@ static void t_hold_end(void) {
     #undef GAME
     #undef SRC
 }
+// The host's own boxes over the game (front.h): the software keyboard, the user selector and an error. The box blocks the thread that opened it; the game's other threads read their
+// controllers on, and an iPhone reports the controllers all the while. None of it is the game's. The three services are the real ones, linked in and called through their
+// take-overs; the front end's part is box_up below, in which a controller is used while the box is up, as DmGamepad.m reports it: all released as the box comes up, then whole states
+int dm_sdk_major(void) { return 18; }
+size_t dm_sdk_swkbd_workbuf_offset(void) { return 0; }
+void guest_clock_freeze_for(int reason, int on) { (void)reason; (void)on; }
+void dm_thread_native_wait(int entering) { (void)entering; }
+int dm_account_create_user(int user) { (void)user; return -1; }
+void dm_account_nickname(int user, char *out, size_t cap) { snprintf(out, cap, "Player %d", user + 1); }
+int dm_account_preselected_user(void) { return 0; }
+int dm_account_user(const void *uid) { return dm_uid_user(uid); }
+unsigned dm_account_users(void) { return 3; }
+static int box_window = 1, box_calls; static uint64_t box_read; static void (*box_inside)(void);
+void *front_metal_layer(void) { return box_window ? &box_window : NULL; }
+static uint64_t box_game(void) { return npad_of(NPAD_NO1, STYLE_FULLKEY).buttons & 0x0f00ffffull; }
+static void box_up(void) {
+    box_calls++;
+    if (!box_window) return;
+    dm_pad_set(0, 0, 0, 0, 0);
+    dm_pad_set(DM_BTN_DOWN, 0, 0, 0, 0); box_read |= box_game();   // down is held, B tapped, then
+    dm_pad_set(0, 0, 0, 0, 0); dm_pad_set(DM_BTN_B, 0, 0, 0, 0); dm_pad_set(0, 0, 0, 0, 0);
+    if (box_inside) { box_inside(); dm_pad_set(0, 0, 0, 0, 0); }
+    dm_pad_set(DM_BTN_A, 0, 0, 0, 0); box_read |= box_game();      // A pressed, and the box closes with A down
+}
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap) {
+    (void)title; (void)sub; (void)guide; (void)initial; (void)min_chars; (void)max_chars; box_up(); if (!box_window) return -1;
+    snprintf(out, (size_t)out_cap, "Link"); return 1; }
+int front_message(const char *title, const char *text) { (void)title; (void)text; box_up(); return box_window ? 1 : -1; }
+int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) { (void)users; (void)count; (void)allow_create; (void)allow_skip; box_up(); return 1; }
+static void *box_hook(const char *name) {
+    unsigned long bytes = 0; const hle_force_ent *e = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
+    for (size_t i = 0; e && i < bytes / sizeof *e; i++) if (!strcmp(e[i].name, name)) return e[i].fn;
+    fprintf(stderr, "t_hid: %s is not taken over\n", name); exit(1);
+}
+static char box_text[32]; static int box_entered;
+static void box_enter(const void *arg) { (void)arg; box_entered++; }
+static int box_keyboard(void) {
+    static uint8_t arg[0x600]; struct { void *buf; uint64_t cap; } str = {box_text, sizeof box_text}; int32_t max = 8; memcpy(arg + 0x3ac, &max, 4);   // the buffer and the most characters
+    return ((Result (*)(void *, const void *))box_hook("_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE"))(&str, arg) == 0;
+}
+static int box_inline_keyboard(void) {
+    static uint64_t kb[64]; static const uint8_t arg[0x80]; int entered = box_entered;
+    ((unsigned (*)(void *, void *))box_hook("_ZN2nn5swkbd14InlineKeyboard10InitializeEPv"))(kb, NULL);
+    ((void (*)(void *, void (*)(const void *)))box_hook("_ZN2nn5swkbd14InlineKeyboard23SetDecidedEnterCallbackEPFvPKNS0_15DecidedEnterArgEE"))(kb, box_enter);
+    ((void (*)(void *, const void *))box_hook("_ZN2nn5swkbd14InlineKeyboard6AppearERKNS0_9AppearArgE"))(kb, arg);
+    for (int i = 0; i < 4 && box_entered == entered; i++) ((int (*)(void *))box_hook("_ZN2nn5swkbd14InlineKeyboard4CalcEv"))(kb);   // shown first, asked on a later frame
+    ((void (*)(void *))box_hook("_ZN2nn5swkbd14InlineKeyboard8FinalizeEv"))(kb);
+    return box_entered == entered + 1;
+}
+static int box_users(void) {
+    uint64_t uid[2] = {0}; static const uint8_t settings[0x98];
+    return ((Result (*)(void *, const void *))box_hook("_ZN2nn7account16ShowUserSelectorEPNS0_3UidERKNS0_21UserSelectionSettingsE"))(uid, settings) == 0 && dm_uid_user(uid) == 1;
+}
+static int box_error(void) { ((void (*)(Result))box_hook("_ZN2nn3err9ShowErrorENS_6ResultE"))(0x2a2); return 1; }
+static void box_over_error(void) { box_inside = NULL; box_keyboard(); }   // each service shows one box at a time
+static void box_over(void) { box_inside = NULL; box_error(); }
+static void t_applet_boxes(void) {
+    static const struct { const char *name; int (*open)(void); } box[] = {
+        {"software keyboard", box_keyboard}, {"inline keyboard", box_inline_keyboard}, {"user selector", box_users}, {"error", box_error}};
+    int leaks = 0;
+    #define BOX(c, what) do { char m_[160]; snprintf(m_, sizeof m_, "%s: %s", box[i].name, what); CHECK(c, m_); } while (0)
+    unsetenv("DM_KBD"); unsetenv("DM_KEYS"); unsetenv("DM_CTL");
+    g_mode = 1; ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); dm_pad_players(1); h_hid_SetStyles(0xffffffffu); dm_hid_opmode_changed(); dm_pad_set(0, 0, 0, 0, 0); box_game();
+    for (size_t i = 0; i < sizeof box / sizeof *box; i++) {
+        box_read = 0; box_calls = 0;
+        BOX(box[i].open() && box_calls == 1, "it is shown and answered");
+        uint64_t closed = box_game(); dm_pad_set(DM_BTN_A, 300, 0, 0, 0); closed |= box_game();
+        if (box_read | closed) { leaks++; fprintf(stderr, "%s: the game reads %#llx while the box is up, %#llx after it\n", box[i].name, (unsigned long long)box_read, (unsigned long long)closed); }
+        BOX(!box_read, "no press in it reaches the game's other threads");
+        BOX(!closed, "nor once it is closed: a tap in it, or the A still down");
+        dm_pad_set(0, 0, 0, 0, 0); box_game(); dm_pad_set(DM_BTN_A, 0, 0, 0, 0); BOX(box_game() == DM_BTN_A, "the next A is the game's");
+        dm_pad_set(0, 0, 0, 0, 0); box_game();
+        box_read = 0; box_calls = 0; box_inside = box[i].open == box_error ? box_over_error : box_over; BOX(box[i].open() && box_calls == 2, "a second one comes up over it");
+        BOX(!box_read && !box_game(), "the input is still held once that one is closed");
+        dm_pad_set(0, 0, 0, 0, 0); box_game(); dm_pad_set(DM_BTN_A, 0, 0, 0, 0); BOX(box_game() == DM_BTN_A, "and given back once both are");
+        dm_pad_set(0, 0, 0, 0, 0); box_game();
+    }
+    printf("presses made while a box was over the game reached it from %d of %zu boxes\n", leaks, sizeof box / sizeof *box);
+
+    // Without a window nothing is shown: a scripted button held down meanwhile stays the game's
+    box_window = 0; setenv("DM_KEYS", "A:1", 1); script_set(DM_BTN_A, 0, 0, 0, 0); CHECK(box_game() == DM_BTN_A, "a scripted run: A is down");
+    box_keyboard(); CHECK(box_game() == DM_BTN_A, "a scripted run without a window: A is still down after ShowKeyboard");
+    box_users(); box_error(); CHECK(box_game() == DM_BTN_A, "a scripted run without a window: and after the user selector and an error");
+    box_window = 1; box_calls = 0; box_users(); box_error(); CHECK(!box_calls && box_game() == DM_BTN_A, "a scripted run with a window: the selector and the error show nothing and hold nothing");
+    setenv("DM_KBD", "Zelda", 1); box_keyboard(); CHECK(!box_calls && box_game() == DM_BTN_A && !memcmp(box_text, "Z\0e\0l", 5), "DM_KBD answers the keyboard, which holds nothing");
+    unsetenv("DM_KBD"); unsetenv("DM_KEYS"); script_set(0, 0, 0, 0, 0); box_game();
+    #undef BOX
+}
 
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
@@ -2843,6 +2935,7 @@ int main(void) {
     t_joycon_presses_once();
     t_joycon_hold();
     t_hold_end();
+    t_applet_boxes();
     t_joycon_vibration_lifetime();
     t_unsupported_style();
     t_single_joy_fallback();

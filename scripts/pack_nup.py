@@ -518,6 +518,12 @@ def romfs_bytes(n, k, base):   # the bytes of the images packing version k write
     return size(romfs_of(k, base)) + sum(size(ks) for ks in sibling_romfs(n, k).values())
 
 
+def require_code(k):   # a RomFS-only base can supply an update's files but cannot be selected on its own
+    npdm = k.nup.child(k.exefs, b'main.npdm') if k.exefs != NO_DIR else None
+    if npdm is None or k.nup.child(k.exefs, b'main') is None: raise Error(f'{k.name}: no exefs/main and exefs/main.npdm')
+    return npdm
+
+
 def exefs(k, dst):   # the package's ExeFS into dst, kept as it is when every file there has the same content
     n = k.nup
     files = [(name, i) for name, isdir, i in n.children(k.exefs) if not isdir and not name.startswith(b'.')]
@@ -701,8 +707,8 @@ def _remove_entry(path):   # remove a generated file, symlink (without following
 def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=None):
     """One version (the base package, or an update package) → out/ExeFS, out/RomFS.img and its control data, and out/romfs_programs/<index>.img for each other program of the
     application (sibling_romfs); returns how pack() got this program's image. note receives metadata diagnostics and defaults to say."""
-    if k.exefs == NO_DIR or any(k.nup.child(k.exefs, f) is None for f in (b'main', b'main.npdm')): raise Error(f'{k.name}: no exefs/main and exefs/main.npdm')
-    if (pid := program_id(k.nup.read(k.nup.child(k.exefs, b'main.npdm')), f'{k.name} exefs/main.npdm')) != app: raise Error(f'{k.name}: program ID {pid:016X}, the base is {app:016X}')
+    npdm = require_code(k)
+    if (pid := program_id(k.nup.read(npdm), f'{k.name} exefs/main.npdm')) != app: raise Error(f'{k.name}: program ID {pid:016X}, the base is {app:016X}')
     own = romfs_of(k, base)
     if k.partial: say(f'{k.name} holds only what changed: laid over {own[-2].name}')
     _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again

@@ -2,7 +2,7 @@
 // (each app's launcher sets the folder the player chose in its Cloud saves: dm/mac/launcher.c from the Mac settings window, CloudSaves.m on the iPhone; "icloud" is iCloud Drive/nxnative Saves).
 // The folder holds one file per game, <folder>/<title ID>/save.dmsync (a folder named after the title ID is taken as the game's own): the committed save (DM_SAVE, DM_SAVE_device, and any DM_SAVE.size / DM_SAVE_device.size capacity records) packed into one file. iCloud replaces a file as a
 // whole but syncs a folder file by file, and a save that is half one device's and half the other's is worse than either.
-// When: the cloud's copy comes in at the game's first save mount (hle_fs.c, before the work directory is cloned from the committed save); the committed save goes out a few
+// When: the cloud's copy comes in at the game's first save mount (hle_fs.c, before the work directory is cloned from the committed save), or when the game extends its save before that; the committed save goes out a few
 // seconds after a Commit, on a thread of its own (the game never waits), when the iPhone app goes to the background, and from the Mac launcher once the host has exited.
 // Which way: <DM_SAVE>.sync keeps the hash of the save last known to be the same here and in the cloud, bound to the canonical cloud file path, title ID, and user slot (history missing or not matching those is treated as unverified). Only the cloud's changed: it comes in; only this one changed: it goes out;
 // both changed (played on both without syncing in between, or the first sync of a device that has a save of its own): the start decides. A front end that asks the
@@ -78,7 +78,7 @@ void save_store_release_all(void);
 int save_sync_choice_used(void);
 
 const char *dm_save_title(void);          // the application title ID the cloud file is named after (hle_fs.c: program 0's ID for multi-program apps, else DM_GAME_ID): shared by the host and iPhone launcher
-// The game's first save mount (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),
+// The game's first save mount, or its ExtendSaveData before that (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),
 // cleans leftover backup staging, brings the cloud's save in when it is the one to keep, keeps the start copy, and starts the sender.
 // 0 (SS_LOCK_OK): the save may be mounted (whether or not the cloud's came in);
 // 1 (SS_LOCK_BUSY): another process owns the save store (not mounted, not latched);

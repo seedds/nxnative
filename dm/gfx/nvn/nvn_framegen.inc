@@ -26,10 +26,15 @@ static _Atomic uint64_t g_fg_presented, g_fg_accepted, g_fg_budget_skips;
 static _Atomic uint64_t g_fg_present_ns, g_fg_interval_ns;
 static _Atomic int g_fg_queue_depth;
 static _Atomic uint64_t g_fg_outcomes[DM_FG_OUTCOME_COUNT], g_fg_attempts[128];
-static _Atomic uint64_t g_fg_generated_frame[128];
+// Submission-thread snapshots at the same scene boundary.
+static struct { uint64_t frame, prefix, epoch; int generated, scaled; } g_fg_phase[128];
+// Cumulative counts, including short runs of different rejection reasons.
+static _Atomic uint64_t g_fg_decisions[DM_FG_MISSED_DEADLINE + 1];
+static _Atomic uint64_t g_fg_prefix_used, g_fg_overlap_capped;
 static _Atomic int g_fg_fallback;
 static uint64_t g_fg_reserved_epoch, g_fg_reserved_real_ns; // g_pq_mu; protects pair order before presented callbacks
-enum { FG_COST_INTERPOLATION, FG_COST_RECONSTRUCTION, FG_COST_COMPOSITION, FG_COST_PRESENTATION, FG_COST_COUNT };
+enum { FG_COST_COMPOSITION, FG_COST_PRESENTATION, FG_COST_COUNT };
+static struct { uint64_t end, interp, scale, samples; } g_fg_mfx; // g_pq_mu
 static dm_fg_cost g_fg_cost[FG_COST_COUNT]; // g_pq_mu; unmeasured scopes remain zero
 static void fg_cost_note(unsigned scope, uint64_t attempt, double start, double end) {
     if (scope>=FG_COST_COUNT || !isfinite(start) || !isfinite(end) || !(start>0 && end>start) || end>(double)UINT64_MAX/1e9) return;
@@ -72,7 +77,10 @@ static _Atomic int g_fg_hooked;   // the hook was reached: an upscale of the gam
 static struct {
     id<MTL4FXFrameInterpolator> fi; NSUInteger iw, ih, ow, oh; MTLPixelFormat cvf; int bad;
     id<MTLTexture> c[2], d[2], mv, gen, gen_up, cv0, cv, depth_seen[4], win[FG_WIN];
-    uint64_t win_serial[FG_WIN], win_ticket[FG_WIN], win_next, win_id[FG_WIN];
+    uint64_t win_serial[FG_WIN], win_ticket[FG_WIN], win_id[FG_WIN];
+    unsigned win_next;
+    uint64_t capture_ns, capture_epoch;
+    double previous_vp[16];
     dm_fg_slot slot[FG_WIN]; double win_deadline[FG_WIN];
     dm_fg_pair pair, win_pair[FG_WIN];
     uint64_t attempt; double deadline; int reserved_slot;
@@ -283,6 +291,41 @@ static void fg_barrier(void) {   // as up_mfx_encode: MetalFX opens encoders of 
     [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
     [ce endEncoding];
 }
+// Sample the existing MetalFX command stream without splitting it or
+// introducing a GPU wait. A single heap stays alive for the renderer's
+// lifetime. Never resolve or reuse it until the tagged frame has retired.
+static id<MTL4CounterHeap> g_fg_phase_heap;
+static uint64_t g_fg_phase_pending, g_fg_phase_next;
+static id<MTL4CounterHeap> fg_phase_begin(uint64_t frame, uint64_t attempt) {
+    if (!frame || g_fg_phase_pending || attempt < g_fg_phase_next || rec_on()) return nil;
+    if (!g_fg_phase_heap) {
+        MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
+        hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 3;
+        NSError *err = nil;
+        g_fg_phase_heap = [g_dev newCounterHeapWithDescriptor:hd error:&err];
+        if (!g_fg_phase_heap) { g_fg_phase_next = UINT64_MAX; return nil; }
+    }
+    [g_fg_phase_heap invalidateCounterRange:NSMakeRange(0,3)];
+    g_fg_phase_pending = frame;
+    g_fg_phase_next = attempt + 16;
+    return g_fg_phase_heap;
+}
+static void fg_phase_poll(uint64_t frame) {
+    uint64_t end = 0;
+    if (!g_fg_phase_pending || frame <= g_fg_phase_pending ||
+        mtl_gpu_done(g_fg_phase_pending, &end) != 1) return;
+    g_fg_phase_pending = 0;
+    NSData *d = [g_fg_phase_heap resolveCounterRange:NSMakeRange(0,3)];
+    const MTL4TimestampHeapEntry *t = d.bytes;
+    uint64_t interp, scale;
+    if (!end || !t || d.length < 3*sizeof *t ||
+        !dm_fg_phase_ns(t[0].timestamp,t[1].timestamp,t[2].timestamp,
+                        [g_dev queryTimestampFrequency],&interp,&scale)) return;
+    pthread_mutex_lock(&g_pq_mu);
+    g_fg_mfx.end=end; g_fg_mfx.interp=interp; g_fg_mfx.scale=scale; g_fg_mfx.samples++;
+    pthread_mutex_unlock(&g_pq_mu);
+}
+
 // After the game's upscale of this frame (up_mfx_encode): color = the scene, linear RGBA16F (the scaler's input), out = the canvas the upscaled scene was just drawn into
 static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTexture> out, const NVNcopyRegion *orr, NSUInteger cw, NSUInteger ch) {
     if (!asc_fg_on()) return;
@@ -313,59 +356,96 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
     // Not in the first 300 upscaled frames: its shaders and the interpolator are made at first use, and making them under the boot's compile load is what framegen-stage1-v4
     // blames a crash in the shader compiler's cache on (a base M5). A stopgap as that patch's: the pipelines belong in the prebuilt set if this goes further
     { static int seen; if (seen < 300) { seen++; return; } }
-    // Admission precedes texture copies and interpolation. 8ms is an explicitly
-    // conservative estimate from the prior paired run, not a measured deadline.
-    // A sample already containing this path is compared directly, never charged twice.
-    double tick = 0, refresh = 0, now_s = CACurrentMediaTime();
+    // Prefer the last completed frame. Use f-2 when f-1 is still in
+    // flight, without crediting any unobserved progress in the queue.
+    fg_phase_poll((uint64_t)f);
+    double tick = 0, refresh = 0;
     uint64_t epoch=0;
     int cadence = front_framegen_timing_epoch(&tick, &refresh, &epoch);
-    uint64_t now = (uint64_t)(now_s * 1e9), sf = f >= 2 ? (uint64_t)f - 2 : 0;
-    uint64_t gs = 0, ge = 0; double gpu = mtl_gpu_ms(sf);
-    int valid_gpu = gpu > 0 && mtl_gpu_span(sf, &gs, &ge);
-    int generated = atomic_load(&g_fg_generated_frame[sf % 128]) == sf && sf != 0;
-    double period = 1.0 / 30.0, extra_ms = generated ? 0 : 8.0;
-    double deadline = cadence ? tick + floor((now_s + period - tick) / refresh) * refresh : 0;
+    uint64_t sf = f > 1 ? (uint64_t)f - 1 : 0;
+    uint64_t gs = 0, ge = 0, frontier = 0;
+    if (sf && !mtl_gpu_span(sf,&gs,&ge)) sf--;
+    double gpu = mtl_gpu_ms(sf);
+    uint64_t bound = gpu > 0 && mtl_gpu_span(sf,&gs,&ge)
+        ? dm_fg_gpu_bound((uint64_t)(gpu*1e6),gs,ge) : 0;
+    // Only completed, tagged work that precedes *both* upscale hooks
+    // counts. A pending command buffer gives no partial credit.
+    uint64_t prefix = mtl_gpu_completed_prefix((uint64_t)f,&frontier);
+    uint64_t now = (uint64_t)(CACurrentMediaTime()*1e9);
+    if (frontier > now || sf+1 != (uint64_t)f) prefix = 0;
+    unsigned idx = (unsigned)sf % 128;
+    int matched = sf && g_fg_phase[idx].frame == sf && g_fg_phase[idx].epoch == epoch;
+    int generated = matched && g_fg_phase[idx].generated;
+    unsigned here = (unsigned)f % 128;
+    g_fg_phase[here].frame = (uint64_t)f; g_fg_phase[here].epoch = epoch;
+    g_fg_phase[here].prefix = prefix;
+    g_fg_phase[here].generated = g_fg_phase[here].scaled = 0;
+    double period = 1.0 / 30.0;
+    double deadline = 0;
     dm_fg_cadence observed={epoch,tick>0?(uint64_t)(tick*1e9):0,refresh>0?(uint64_t)(refresh*1e9):0};
     dm_fg_pair pair={0};
     uint64_t previous_real=atomic_load(&g_fg_present_ns);
     pthread_mutex_lock(&g_pq_mu);
     if (g_fg_reserved_epoch==epoch && g_fg_reserved_real_ns>previous_real) previous_real=g_fg_reserved_real_ns;
+    // Composition and display are separate commits outside the game
+    // tags. Reserve them even on a sample containing MetalFX. Respect
+    // the measured full-resolution cost when no current samples exist.
+    const uint64_t max_age = 1000000000;
+    uint64_t tail = 0;
+    for (int n=0;n<FG_COST_COUNT;n++)
+        tail += dm_fg_cost_fresh(&g_fg_cost[n],now,max_age) ? g_fg_cost[n].duration_ns : 750000;
+    int recent = g_fg_mfx.end && g_fg_mfx.end <= now && now-g_fg_mfx.end <= max_age &&
+                 FG.iw == cw && FG.ih == ch && FG.ow == ow && FG.oh == oh;
+    uint64_t scale = recent ? g_fg_mfx.scale : 1250000;
+    uint64_t reserve = recent ? g_fg_mfx.interp + scale + 500000 :
+                       cw*ch >= 1920*1080 ? 11500000 : 8000000;
     pthread_mutex_unlock(&g_pq_mu);
-    cadence = cadence && dm_fg_pair_plan(&observed,now,deadline>0?(uint64_t)(deadline*1e9):0,
+    // Warmup encodes deliberately skip the unused secondary upscale.
+    uint64_t extra = generated ? (g_fg_phase[idx].scaled ? 0 : scale) : reserve;
+    uint64_t total = bound + extra + tail;
+    uint64_t credit = dm_fg_phase_credit(matched ? g_fg_phase[idx].prefix : 0,
+                                         prefix,total,reserve+tail);
+    if (credit) atomic_fetch_add(&g_fg_prefix_used,1);
+    if (bound && gpu*1e6 > bound+1000) atomic_fetch_add(&g_fg_overlap_capped,1);
+    uint64_t ready = 0;
+    dm_fg_remaining_ready(now,credit ? frontier : now,total-credit,bound != 0,&ready);
+    cadence = cadence && dm_fg_pair_plan(&observed,now,now + (uint64_t)(period*1e9),
                                          previous_real,(uint64_t)(period*1e9),500000,&pair);
     if (cadence) deadline=pair.generated_ns/1e9;
     dm_fg_admission admission = {
         .now_ns=now, .target_period_ns=(uint64_t)(period * 1e9),
         .display_interval_ns=(uint64_t)(refresh * 1e9), .cadence_tolerance_ns=500000,
-        .sample_end_ns=valid_gpu ? ge : 0, .max_sample_age_ns=250000000,
-        .sample_total_ns=gpu > 0 ? (uint64_t)(gpu * 1e6) : 0,
-        .additional_gpu_ns=(uint64_t)(extra_ms * 1e6),
-        // Conservative legacy upper bound, NOT measured remaining GPU work.
-        // Replace only once phase/queue-frontier measurements populate it.
-        .predicted_ready_ns=now + (uint64_t)(fmax(gpu, 0) * 1e6 + extra_ms * 1e6),
-        .deadline_ns=deadline > 0 ? (uint64_t)(deadline * 1e9) : 0,
+        .sample_end_ns=bound ? ge : 0, .max_sample_age_ns=250000000,
+        .sample_total_ns=bound, .additional_gpu_ns=generated ? 0 : extra,
+        .excluded_gpu_ns=tail + (generated ? extra : 0),
+        .sample_has_generation=generated, .sample_is_same_generated_path=generated,
+        .predicted_ready_ns=ready,
+        .deadline_ns=dm_fg_work_deadline(pair.generated_ns,now,(uint64_t)(period*1e9),FG.warm),
         .queued_real_frames=(unsigned)atomic_load(&g_fg_queue_depth), .max_queued_real_frames=1,
         // nvn_game_fps() may return 60 for recovery vsyncs at a real 30
         // FPS cap. Use the host cap published by present_period instead.
         .capable=dm_fg_base_eligible(mtl_present_cap_fps()), .cadence_valid=cadence, .deadline_valid=cadence,
-        .sample_has_generation=generated, .sample_is_same_generated_path=generated,
     };
     dm_fg_admission_reason reason = dm_fg_admit(&admission);
     // Reserve a composition slot before paying the interpolation cost. Its
     // allocator is protected by actual producer/reader completion, not real-frame tickets.
-    int k = (int)(FG.win_next % FG_WIN);
-    pthread_mutex_lock(&g_pq_mu);
-    int reusable = dm_fg_slot_reusable(&FG.slot[k]);
-    pthread_mutex_unlock(&g_pq_mu);
-    if (reason != DM_FG_ADMIT || !reusable) {
-        atomic_store(&g_fg_fallback, reason != DM_FG_ADMIT ? reason : DM_FG_QUEUE_BUSY);
+    int k = -1;
+    if (reason == DM_FG_ADMIT) {
+        pthread_mutex_lock(&g_pq_mu);
+        k = dm_fg_find_slot(FG.slot, FG_WIN, FG.win_next);
+        pthread_mutex_unlock(&g_pq_mu);
+        if (k < 0) { FG.busy++; reason = DM_FG_QUEUE_BUSY; }
+    }
+    atomic_fetch_add(&g_fg_decisions[reason], 1);
+    if (reason != DM_FG_ADMIT) {
+        atomic_store(&g_fg_fallback, reason);
         FG.prev_ok = FG.gen_ready = FG.warm = 0;
         uint64_t skipped = atomic_fetch_add(&g_fg_budget_skips, 1) + 1;
         if (skipped == 1 || skipped % 300 == 0)
-            MLOG("frame generation: %llu early skips, reason %d, %s, cap %d, pacing %d, observed refresh %.3f ms, GPU sample %.2f ms (%s), extra estimate %.2f ms",
+            MLOG("frame generation: %llu early skips, reason %d, %s, cap %d, pacing %d, observed refresh %.3f ms, GPU sample %.2f ms (%s), extra estimate %.2f ms, bounded GPU %.2f ms, prefix credit %.2f ms, display tail %.2f ms",
                  (unsigned long long)skipped, atomic_load(&g_fg_fallback), mtl_framegen_status(),
                  mtl_present_cap_fps(), mtl_fps_target(), refresh * 1000, gpu,
-                 generated ? "includes generation" : "baseline", extra_ms);
+                 generated ? "includes generation" : "baseline", extra/1e6, bound/1e6, credit/1e6, tail/1e6);
         return;
     }
     atomic_store(&g_fg_fallback, 0); FG.deadline = deadline; FG.reserved_slot = k; FG.pair=pair;
@@ -379,18 +459,30 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
       if ((lw != cw || lh != ch || ldw != dw) && n < 40) { n++; lw = cw; lh = ch; ldw = dw; char b[96] = ""; int k = 0;
           for (int i = 0; i < 4; i++) if (FG.depth_seen[i]) k += snprintf(b + k, sizeof b - k, " %lux%lu", (unsigned long)FG.depth_seen[i].width, (unsigned long)FG.depth_seen[i].height);
           MLOG("frame generation: scene %lux%lu, depth used %lux%lu, recent depth attachments:%s", (unsigned long)cw, (unsigned long)ch, (unsigned long)dw, (unsigned long)(dep ? dep.height : 0), b); } }
+    // No valid pair can use an incomplete capture. Do not copy a full scene
+    // or HUD canvas on those frames. Match the temporal path's gap guard.
+    if (!have_cam || !have_d) { FG.prev_ok = FG.warm = 0; return; }
+    double vp[16], inv[16], m[16];
+    for (int i = 0; i < 16; i++) vp[i] = FG.cam[12+i];
+    if (!fg_inv4(vp, inv)) { FG.prev_ok = FG.warm = 0; return; }
+    int ok = FG.prev_ok && FG.last_frame == f - 1 &&
+             dm_fg_capture_contiguous(FG.capture_ns, now, FG.capture_epoch, epoch);
+    if (ok) {
+        // Use the projection associated with the previous colour, including
+        // zoom changes, just as the temporal AA path does.
+        fg_mul4(FG.previous_vp, inv, m);
+        for (int i = 0; i < 16; i++) if (!isfinite((float)m[i])) ok = 0;
+    }
+    memcpy(FG.previous_vp, vp, sizeof vp);
+    FG.capture_ns = now; FG.capture_epoch = epoch;
     MTLOrigin o0 = MTLOriginMake(0, 0, 0);
     id<MTL4ComputeCommandEncoder> b = blit();
     enc_b_copy_texture(b, color, 0, 0, o0, MTLSizeMake(cw, ch, 1), FG.c[cur], 0, 0, o0);
-    if (have_d) enc_b_copy_texture(b, dep, 0, 0, o0, MTLSizeMake(cw, ch, 1), FG.d[cur], 0, 0, o0);
-    enc_b_copy_texture(b, out, 0, 0, o0, MTLSizeMake(ow, oh, 1), FG.cv0, 0, 0, o0);
+    enc_b_copy_texture(b, dep, 0, 0, o0, MTLSizeMake(cw, ch, 1), FG.d[cur], 0, 0, o0);
+    // Only the third and later encodes can reach fg_compose.
+    if (ok && FG.warm >= 2 && g_fg_upto >= 5)
+        enc_b_copy_texture(b, out, 0, 0, o0, MTLSizeMake(ow, oh, 1), FG.cv0, 0, 0, o0);
     FG.cv = out; FG.gen_ready = 0;
-    int ok = have_d && have_cam && FG.prev_ok && FG.last_frame == f - 1; double m[16];
-    if (ok) {   // reprojection = projection x previous view (floats 84-95 of this frame's block) x inverse(view-projection)
-        double cam[96], ic[16], pvp[16]; for (int i = 0; i < 96; i++) cam[i] = FG.cam[i];
-        double pv[16] = {cam[84], cam[85], cam[86], cam[87], cam[88], cam[89], cam[90], cam[91], cam[92], cam[93], cam[94], cam[95], 0, 0, 0, 1};
-        if (fg_inv4(&cam[12], ic)) { fg_mul4(&cam[28], pv, pvp); fg_mul4(pvp, ic, m); } else ok = 0;
-    }
     if (ok && g_fg_upto >= 2) {
         uint64_t next = atomic_load(&FG.made) + 1;
         if (!dm_fg_attempt_begin(&g_fg_attempts[next % 128], next)) {
@@ -411,6 +503,8 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         id<MTL4FXFrameInterpolator> fi = FG.fi; id<MTLTexture> c1 = FG.c[cur], c0 = FG.c[prev], d1 = FG.d[cur], mv = FG.mv, gen = FG.gen, gup = FG.gen_up;
         int reset = FG.warm == 0 || dm_fg_history_reset((uint64_t)f,(uint64_t)FG.last_frame,(uint64_t)FG.last_encoded_frame,FG.prev_ok);
         float nearp = FG.cam[56], farp = FG.cam[57], fov = vertical * 57.29578f, aspect = cameraAspect;
+        int scale_output = g_fg_upto == 4 || (g_fg_upto >= 5 && FG.warm >= 2);
+        id<MTL4CounterHeap> marks = scale_output && !asc_mid_pso ? fg_phase_begin((uint64_t)f,next) : nil;
         if (g_fg_upto >= 3) {
         fg_barrier();
         if (asc_mid_pso) {
@@ -432,20 +526,26 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
             fi.colorTexture = c1; fi.prevColorTexture = c0; fi.depthTexture = d1; fi.motionTexture = mv; fi.outputTexture = gen;
             fi.motionVectorScaleX = 1; fi.motionVectorScaleY = 1; fi.jitterOffsetX = 0; fi.jitterOffsetY = 0; fi.deltaTime = 1.0f / 30;
             fi.nearPlane = nearp; fi.farPlane = farp; fi.fieldOfView = fov; fi.aspectRatio = aspect; fi.depthReversed = NO; fi.shouldResetHistory = reset;
+            if (marks) [cb writeTimestampIntoHeap:marks atIndex:0];
             [fi encodeToCommandBuffer:cb];
+            if (marks) [cb writeTimestampIntoHeap:marks atIndex:1];
         });
         FG.last_encoded_frame=f;
         }
-        if (g_fg_upto >= 4) {
+        // The spatial scaler has no history. The first two reset outputs
+        // cannot be presented, so leave only interpolation active then.
+        if (scale_output) {
         fg_barrier();
         rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the generated scene through the game's own upscale, a second time
             sc.colorTexture = gen; sc.outputTexture = gup; sc.inputContentWidth = cw; sc.inputContentHeight = ch;
             [sc encodeToCommandBuffer:cb];
+            if (marks) [cb writeTimestampIntoHeap:marks atIndex:2];
         });
         }
         g_last_end_relaxed = 0; args_dirty_all(); g_pso_dirty = g_dss_dirty = 1;
         atomic_fetch_add(&FG.made, 1);
-        atomic_store(&g_fg_generated_frame[(uint64_t)f % 128], (uint64_t)f);
+        g_fg_phase[here].generated = g_fg_upto >= 3;
+        g_fg_phase[here].scaled = scale_output;
         if (++FG.warm >= 3 && g_fg_upto >= 5) FG.gen_ready = 1;
         else fg_finish(FG.attempt, DM_FG_REJECTED_UNAVAILABLE);   // the first two outputs after a new history are the new frame unchanged
     } else if (!ok) { if (FG.warm) FG.resets++; FG.warm = 0; }
@@ -515,6 +615,7 @@ static uint64_t fg_compose(const tex_t *t, const int crop[4], int *slot) {
     FG.win_id[k] = attempt; FG.win_deadline[k] = FG.deadline; FG.win_pair[k]=FG.pair;
     pthread_mutex_lock(&g_pq_mu);
     FG.slot[k].composition_submitted = attempt; FG.slot[k].queued = 1;
+    FG.win_next = (unsigned)(k + 1) % FG_WIN;
     if (g_fg_reserved_epoch!=FG.pair.epoch || g_fg_reserved_real_ns<FG.pair.real_ns) {
         g_fg_reserved_epoch=FG.pair.epoch; g_fg_reserved_real_ns=FG.pair.real_ns;
     }
@@ -569,7 +670,7 @@ static void fg_shown(int gen, double tt, double tin) {
         atomic_store(&g_fg_present_ns, (uint64_t)(tt * 1e9));
         last = tt;
     }
-    if (!gen && tin > 0 && nl < 600) lat[nl++] = (tt - tin) * 1e3;
+    if (!gen && tin > 0 && tt >= tin && nl < 600) lat[nl++] = (tt - tin) * 1e3;
     if (n == 600) {
         for (int i = 1; i < n; i++) { double x = iv[i]; int j = i - 1; while (j >= 0 && iv[j] > x) { iv[j + 1] = iv[j]; j--; } iv[j + 1] = x; }
         for (int i = 1; i < nl; i++) { double x = lat[i]; int j = i - 1; while (j >= 0 && lat[j] > x) { lat[j + 1] = lat[j]; j--; } lat[j + 1] = x; }
@@ -579,6 +680,16 @@ static void fg_shown(int gen, double tt, double tin) {
              g_asc_fg_mode > 0 ? "on" : "off", 600.0 / (last - first), ngen, iv[299], iv[569], iv[599], over, nl ? lat[nl / 2] : -1.0, nl ? lat[nl * 95 / 100] : -1.0,
              (unsigned long long)FG.made, (unsigned long long)FG.resets, (unsigned long long)FG.nocam, (unsigned long long)FG.nodepth, (unsigned long long)FG.busy,
              (unsigned long long)FG.late, (unsigned long long)FG.behind, (unsigned long long)FG.settling);
+        MLOG("frame cadence: p99 %.2f ms, real shown %.2f/s, generated shown %.2f/s",
+             iv[593], (600 - ngen) / (last - first), ngen / (last - first));
+        unsigned long long decisions[DM_FG_MISSED_DEADLINE + 1];
+        for (unsigned i = 0; i <= DM_FG_MISSED_DEADLINE; i++) decisions[i] = atomic_load(&g_fg_decisions[i]);
+        MLOG("frame generation decisions: admitted %llu, capability %llu, cadence/pair %llu, timing %llu, stale %llu, GPU budget %llu, queue/slot %llu, no deadline %llu, missed deadline %llu",
+             decisions[DM_FG_ADMIT], decisions[DM_FG_NO_CAPABILITY], decisions[DM_FG_NO_CADENCE],
+             decisions[DM_FG_NO_BASE_TIMING], decisions[DM_FG_STALE_TIMING], decisions[DM_FG_GPU_BUDGET],
+             decisions[DM_FG_QUEUE_BUSY], decisions[DM_FG_NO_DEADLINE], decisions[DM_FG_MISSED_DEADLINE]);
+        MLOG("frame generation GPU accounting: %llu decisions capped overlapping tags, %llu credited completed prefix",
+             (unsigned long long)atomic_load(&g_fg_overlap_capped), (unsigned long long)atomic_load(&g_fg_prefix_used));
         MLOG("frame generation totals: %llu early skips, %llu submitted, %llu presented",
              (unsigned long long)atomic_load(&g_fg_budget_skips),
              (unsigned long long)atomic_load(&g_fg_accepted),
@@ -587,11 +698,18 @@ static void fg_shown(int gen, double tt, double tin) {
              (unsigned long long)atomic_load(&g_fg_outcomes[DM_FG_PRESENTED]), (unsigned long long)atomic_load(&g_fg_outcomes[DM_FG_DROPPED]),
              (unsigned long long)atomic_load(&g_fg_outcomes[DM_FG_REJECTED_LATE]), (unsigned long long)atomic_load(&g_fg_outcomes[DM_FG_REJECTED_QUEUE]),
              (unsigned long long)atomic_load(&g_fg_outcomes[DM_FG_REJECTED_UNAVAILABLE]), (unsigned long long)atomic_load(&g_fg_outcomes[DM_FG_FAILED]));
-        dm_fg_cost cost[FG_COST_COUNT]; pthread_mutex_lock(&g_pq_mu); memcpy(cost,g_fg_cost,sizeof cost); pthread_mutex_unlock(&g_pq_mu);
+        dm_fg_cost cost[FG_COST_COUNT];
+        pthread_mutex_lock(&g_pq_mu);
+        memcpy(cost,g_fg_cost,sizeof cost);
+        uint64_t sampled=g_fg_mfx.end, interp=g_fg_mfx.interp, scale=g_fg_mfx.scale, count=g_fg_mfx.samples;
+        pthread_mutex_unlock(&g_pq_mu);
         uint64_t now=(uint64_t)(CACurrentMediaTime()*1e9);
-        MLOG("frame generation GPU scopes (latest completed, -1 unknown/stale): interpolation %.3f ms, reconstruction %.3f ms, composition %.3f ms, presentation %.3f ms; admission reserve remains an 8 ms estimate",
-             dm_fg_cost_fresh(&cost[0],now,1000000000)?cost[0].duration_ns/1e6:-1.0,dm_fg_cost_fresh(&cost[1],now,1000000000)?cost[1].duration_ns/1e6:-1.0,
-             dm_fg_cost_fresh(&cost[2],now,1000000000)?cost[2].duration_ns/1e6:-1.0,dm_fg_cost_fresh(&cost[3],now,1000000000)?cost[3].duration_ns/1e6:-1.0);
+        int fresh = sampled && sampled<=now && now-sampled<=1000000000;
+        MLOG("frame generation GPU scopes (latest completed, -1 unknown/stale): interpolation %.3f ms, reconstruction %.3f ms, composition %.3f ms, presentation %.3f ms; %llu MetalFX timestamp samples",
+             fresh?interp/1e6:-1.0, fresh?scale/1e6:-1.0,
+             dm_fg_cost_fresh(&cost[0],now,1000000000)?cost[0].duration_ns/1e6:-1.0,
+             dm_fg_cost_fresh(&cost[1],now,1000000000)?cost[1].duration_ns/1e6:-1.0,
+             (unsigned long long)count);
         n = nl = ngen = 0;
     }
     pthread_mutex_unlock(&mu);
@@ -609,7 +727,7 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     if ((layer.pixelFormat == MTLPixelFormatRGBA16Float) != (src.pixelFormat == MTLPixelFormatRGB10A2Unorm)) return 0;
     present_pipeline(layer.pixelFormat, present_route(src.pixelFormat, layer.pixelFormat));
     uint64_t seq = ++g_fg_pseq; int i = (int)(seq & 1);
-    if (!g_fg_palloc[i]) { g_fg_palloc[i] = [g_dev newCommandAllocator]; g_fg_pcb[i] = [g_dev newCommandBuffer]; g_fg_puv[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
+    if (!g_fg_palloc[i]) { g_fg_palloc[i] = [g_dev newCommandAllocator]; g_fg_pcb[i] = [g_dev newCommandBuffer]; g_fg_puv[i] = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
         if (!g_fg_palloc[i] || !g_fg_pcb[i] || !g_fg_puv[i]) { g_fg_palloc[i] = nil; return 0; }
         res_add(g_fg_puv[i]); }
     res_commit();
@@ -618,7 +736,7 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     pthread_mutex_unlock(&g_pq_mu);
     if (busy) return 0;
     id<CAMetalDrawable> dr = [layer nextDrawable];
-    if (!dr) return 0;
+    if (!dr || dr.texture.pixelFormat != layer.pixelFormat) return 0;
     double tick=0,refresh=0; uint64_t epoch=0;
     int cadence=front_framegen_timing_epoch(&tick,&refresh,&epoch);
     dm_fg_cadence c={epoch,tick>0?(uint64_t)(tick*1e9):0,refresh>0?(uint64_t)(refresh*1e9):0};
@@ -645,6 +763,9 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     pthread_mutex_unlock(&g_res_commit_mu);
     [g_q4 signalDrawable:dr];
     g_fg_pfence[i] = seq;
+    // The layer may change HDR route while a drawable is being encoded.
+    // The reader fence still belongs to the submitted GPU work on this exit.
+    if (dr.texture.pixelFormat != layer.pixelFormat) return 0;
     atomic_fetch_add(&g_fg_accepted, 1);
     [dr addPresentedHandler:^(id<MTLDrawable> d) {
         if (d.presentedTime > 0) {

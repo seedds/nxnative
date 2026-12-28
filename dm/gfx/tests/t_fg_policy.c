@@ -209,7 +209,59 @@ static void camera_shape(void) {
     CHECK(dm_fg_camera_shape_verified(UINT64_MAX,UINT64_MAX/16*9),"shape comparison does not overflow integer dimensions");
 }
 
+static void classic_pairs(void) {
+    dm_fg_slot slots[3] = {0};
+    CHECK(dm_fg_find_slot(slots,3,1)==1,"begin at selected ring position");
+    slots[1].queued=1; slots[2].reader_submitted=42;
+    CHECK(dm_fg_find_slot(slots,3,1)==0,"wrap past queued and GPU-owned slots");
+    slots[0].composition_submitted=1;
+    CHECK(dm_fg_find_slot(slots,3,1)<0,"never overwrite in-flight composition");
+    slots[2].reader_done=42;
+    CHECK(dm_fg_find_slot(slots,3,1)==2,"reader completion releases only the finished slot");
+    CHECK(dm_fg_find_slot(NULL,3,1)<0 && dm_fg_find_slot(slots,0,0)<0,"missing ring");
+    CHECK(dm_fg_schedule_real(0,1.016,1),"honor scheduled classic real frame");
+    CHECK(!dm_fg_schedule_real(1,1.016,1),"display link owns supplied drawable timing");
+    CHECK(!dm_fg_schedule_real(0,1,1.001) && !dm_fg_schedule_real(0,0,1),"late or absent reservation");
+    CHECK(!dm_fg_schedule_real(0,INFINITY,1),"invalid timestamp");
+    CHECK(dm_fg_capture_contiguous(1,33333334,2,2),"normal capture interval");
+    CHECK(!dm_fg_capture_contiguous(1,100000001,2,2),"long gap requires fresh history");
+    CHECK(!dm_fg_capture_contiguous(1,33333334,2,3),"route change requires fresh history");
+    CHECK(!dm_fg_capture_contiguous(1,1,2,2) && !dm_fg_capture_contiguous(0,1,2,2),"invalid capture interval");
+    _Atomic uint64_t token=0;
+    CHECK(dm_fg_attempt_begin(&token,1) && dm_fg_finish_once(&token,1,DM_FG_REJECTED_QUEUE)
+          && dm_fg_attempt_begin(&token,129),"suspended candidate releases token on wrap");
+}
+
+static void phase_timing(void) {
+    CHECK(dm_fg_gpu_bound(42,100,130)==30,"overlap cannot count beyond the enclosing GPU interval");
+    CHECK(dm_fg_gpu_bound(20,100,130)==20,"GPU idle gaps do not increase the tagged sum");
+    CHECK(!dm_fg_gpu_bound(20,0,130) && !dm_fg_gpu_bound(20,130,100),"invalid spans give no timing");
+    CHECK(dm_fg_phase_credit(12,10,30,8)==10,"only completed current work is credited");
+    CHECK(dm_fg_phase_credit(5,15,30,8)==5,"larger current prefix cannot consume the estimated tail");
+    CHECK(dm_fg_phase_credit(27,25,30,8)==22,"protect the full downstream reserve");
+    CHECK(!dm_fg_phase_credit(27,25,8,10) && !dm_fg_phase_credit(0,25,30,8),"unknown phase or insufficient sample has zero credit");
+    uint64_t a=0,b=0;
+    CHECK(dm_fg_phase_ns(500,192500,216500,24000000,&a,&b) && a==8000000 && b==1000000,"MetalFX counter ticks convert independently");
+    CHECK(!dm_fg_phase_ns(0,200,300,24000000,&a,&b) && !dm_fg_phase_ns(100,200,UINT64_MAX,24000000,&a,&b),"invalidated counters");
+    CHECK(!dm_fg_phase_ns(100,300,200,24000000,&a,&b) && !dm_fg_phase_ns(100,200,300,0,&a,&b),"invalid order or frequency");
+    CHECK(dm_fg_work_deadline(125,100,33,0)==133 && dm_fg_work_deadline(125,100,33,1)==133,"non-presenting history fits the real period");
+    CHECK(dm_fg_work_deadline(125,100,33,2)==125 && dm_fg_work_deadline(125,100,33,4)==125,"all visible candidates must meet their immutable tick");
+    CHECK(!dm_fg_work_deadline(90,100,33,0) && !dm_fg_work_deadline(0,100,33,0) && !dm_fg_work_deadline(UINT64_MAX,UINT64_MAX-5,33,0),"warmup never revives invalid timing");
+    dm_fg_admission m = good();
+    m.excluded_gpu_ns=1500000;
+    CHECK(dm_fg_admit(&m)==DM_FG_ADMIT,"separate tail commands fit once");
+    m.excluded_gpu_ns=2500000;
+    CHECK(dm_fg_admit(&m)==DM_FG_GPU_BUDGET,"separate tail commands must fit baseline budget");
+    m.sample_total_ns=32000000; m.additional_gpu_ns=0; m.sample_has_generation=m.sample_is_same_generated_path=1;
+    CHECK(dm_fg_admit(&m)==DM_FG_GPU_BUDGET,"combined tags exclude composition and display");
+    m.excluded_gpu_ns=1000000;
+    CHECK(dm_fg_admit(&m)==DM_FG_ADMIT,"generated path pays its actual tail without another interpolation reserve");
+    m.excluded_gpu_ns=UINT64_MAX;
+    CHECK(dm_fg_admit(&m)==DM_FG_GPU_BUDGET,"tail cost overflow cannot admit a candidate");
+}
+
 int main(void) {
+    phase_timing(); classic_pairs();
     admission(); ownership(); outcomes(); latency(); pair_timing(); history_and_cost(); camera_shape();
     printf("frame-generation policy: %d checks, %d failed\n", checks, failures);
     return failures != 0;

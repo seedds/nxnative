@@ -116,7 +116,11 @@ static int open_run(NSString *root) {
     return failed != 0;
 }
 
-static int open_mesh_run(void) {
+static int mesh_normal(void) { return 1; }
+static int mesh_warning(void) { return 2; }
+static uint64_t mesh_low_room(void) { return 1ull << 30; }
+static uint64_t mesh_room(void) { return 2ull << 30; }
+static int open_mesh_run(NSString *list) {
     NvShader *ts = shader_load(@"warm-ts", 3, 0), *ms = shader_load(@"warm-ms", 4, 0), *fs = shader_load(@"warm-fs", 1, 0);
     EXPECT("open-mesh: shaders loaded", 1, ts && ms && fs);
     if (!ts || !ms || !fs) return 1;
@@ -127,6 +131,32 @@ static int open_mesh_run(void) {
     id<MTLRenderPipelineState> ps = mtk_build(&mk, ts, ms, fs, &err, &arch);
     EXPECT("open-mesh: mtk_build succeeded", 1, ps != nil);
     EXPECT("open-mesh: served from archive without compiling", 1, arch == 1 && g_mtk_arch - a0 == 1 && g_mtk_built - b0 == 0);
+    warm_load_begin();
+    atomic_store(&g_warm_compile_only, 1);
+    atomic_store(&g_warm_capped, 1);
+    EXPECT("disabled preload leaves warm state alone", 0, warm_user_mesh(list, 0, mesh_normal));
+    g_warm_avail_fn = mesh_low_room;
+    EXPECT("low working set headroom skips lookup", 0, warm_user_mesh(list, 1, mesh_normal));
+    g_warm_avail_fn = mesh_room;
+    EXPECT("existing system warning skips lookup before a dispatch event", 0, warm_user_mesh(list, 1, mesh_warning));
+    atomic_store(&g_mp_cur, 1);
+    EXPECT("pressure skips lookup", 0, warm_user_mesh(list, 1, mesh_normal));
+    atomic_store(&g_mp_cur, 0);
+    uint64_t prior = g_mtk_built;
+    NSString *missing = [list stringByAppendingString:@".miss"];
+    pso_key other = mk; other.cfmt[0] = MTLPixelFormatRGBA16Float;
+    pso_skey alt; char hex[sizeof alt * 2 + 1];
+    pso_skey_from(&other, ms, fs, 0, NULL, &alt); pso_skey_hex(&alt, hex);
+    put(missing, [NSString stringWithFormat:@"M\twarm-ts\t%s\n", hex]);
+    EXPECT("different pixel format stays cold", 0, warm_user_mesh(missing, 1, mesh_normal));
+    EXPECT("unindexed variant publishes no pipeline", 0, g_warm_items.count);
+    EXPECT("one exact archive hit is retained", 1, warm_user_mesh(list, 1, mesh_normal));
+    g_warm_avail_fn = NULL;
+    EXPECT("preload keeps existing cap", 1, atomic_load(&g_warm_capped));
+    EXPECT("no live compilation", prior, g_mtk_built);
+    EXPECT("preload does not advance progress", 0, atomic_load(&g_warm_done));
+    warm_claim();
+    EXPECT("submit thread claimed the mesh pipeline", 1, g_pso_mtk.n);
     printf("t_pso_prewarm open-mesh: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }
@@ -141,7 +171,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         return mtl_pso_prebuild_tool() == 1 ? 0 : 1;
     }
     if (argc >= 3 && !strcmp(argv[1], "--open")) { mtl_init(); shmap_load(); return open_run(@(argv[2])); }
-    if (argc >= 2 && !strcmp(argv[1], "--open-mesh")) { mtl_init(); shmap_load(); return open_mesh_run(); }
+    if (argc >= 3 && !strcmp(argv[1], "--open-mesh")) { mtl_init(); shmap_load(); return open_mesh_run(@(argv[2])); }
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s/t_pso_prewarm.XXXXXX", getenv("TMPDIR") ?: "/tmp"); if (!mkdtemp(tmp)) abort();
     NSString *root = @(tmp), *msl = [root stringByAppendingFormat:@"/msl/b-%s", DMSH_CHAIN], *tables = [root stringByAppendingPathComponent:@"tables"];
     if (!fixtures(msl, tables)) { printf("t_pso_prewarm: no Metal compiler (xcrun metal), not run\n"); [NSFileManager.defaultManager removeItemAtPath:root error:nil]; return 0; }
@@ -368,7 +398,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSString *mkeys = [m_bundle stringByAppendingFormat:@"/%@-prewarm-00.keys", gpu];
         EXPECT("export mesh -> metal-tt: 1 archive and 1 keys file", 1, mtl4a(m_bundle).count == 1 && [NSFileManager.defaultManager fileExistsAtPath:mkeys]);
         NSDictionary *m_app = @{@"DM_PSO_BUNDLE": m_bundle, @"DM_PSO_ARCHIVE": @"off", @"DM_PSO_MANIFEST": @"off", @"DM_PSO_PREBUILD": @"0", @"MTL_DEBUG_LAYER": @"1"};
-        int mr = run_self(@[@"--open-mesh"], m_app, [root stringByAppendingPathComponent:@"mesh_open.log"]);
+        int mr = run_self(@[@"--open-mesh", m_list], m_app, [root stringByAppendingPathComponent:@"mesh_open.log"]);
         EXPECT("export mesh -> metal-tt -> open: exit 0", 0, mr);
         if (mr) fprintf(stderr, "%s\n", slurp([root stringByAppendingPathComponent:@"mesh_open.log"]).UTF8String);
     }

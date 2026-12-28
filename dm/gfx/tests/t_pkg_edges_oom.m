@@ -1,5 +1,5 @@
-// Edge-snapshot allocation failures in pkg_edges_take must not copy into NULL or leave partial edge metadata behind;
-// they must drop any partial snapshot, preserve the conservative re-upload fallback, and keep edge-snapshot accounting exact.
+// Edge-snapshot allocation failures in pkg_edges_take and pkg_edges_gpu must not copy into NULL or leave partial/stale edge snapshots behind;
+// they must drop any heap snapshot, preserve the conservative re-upload fallback, and keep edge-snapshot accounting exact.
 #import <Metal/Metal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,6 +124,43 @@ int main(void) { @autoreleasepool {
         pool[tex_off + tex_size - 16] ^= 0xAA;   // write inside edge1's own bytes
         EXPECT("happy: write inside edge1 is dirty", 0, pkg_edges_clean(pk, &t));
 
+        // 1b. Sub-page in-flight GPU writes (g_um and g_gwx/g_ubwp) on the same 4 KB page as a small packaged texture:
+        //     disjoint neighbor writes on the same 4 KB page must keep pkg_edges_clean() clean, while overlapping writes must bail out.
+        {
+            tex_t sm;
+            memset(&sm, 0, sizeof sm);
+            sm.serial = 1916924;
+            sm.mem = pool + 512;   // [512, 1024) inside page 0
+            sm.L.size = 512;
+            sm.d.width = 4; sm.d.height = 4; sm.d.depth = 1; sm.d.levels = 1; sm.d.format = 0x87;
+            NvPkg *spk = [NvPkg new];
+            spk->span = nvn_dirty_span(sm.mem, sm.L.size);
+            spk->stamp = nvn_dirty_now();
+            nvn_dirty_protect(sm.mem, sm.L.size);
+            pkg_edges_take(spk, &sm);
+            uint64_t base = (uint64_t)(uintptr_t)pool;
+            uint64_t live_fence = atomic_load(&g_done) + 5;
+            uint8_t dummy[256] = {0};
+            // In-flight g_um write at [0, 256) on the same 4 KB page (disjoint from [512, 1024))
+            um_put(base, base + 256, dummy, live_fence, atomic_load(&g_done));
+            pool[0] ^= 0x33;
+            EXPECT("sub-page g_um neighbor write keeps pkg_edges_clean clean", 1, pkg_edges_clean(spk, &sm));
+            // In-flight g_gwx + g_ubwp write at [2048, 2304) on the same 4 KB page (disjoint from [512, 1024))
+            gw_put(base + 2048, base + 2304, live_fence, atomic_load(&g_done));
+            pool[2048] ^= 0x33;
+            EXPECT("sub-page g_gwx neighbor write keeps pkg_edges_clean clean", 1, pkg_edges_clean(spk, &sm));
+            // In-flight g_um write overlapping [512, 576) inside the texture must bail out
+            um_put(base + 512, base + 576, dummy, live_fence, atomic_load(&g_done));
+            EXPECT("overlapping in-flight g_um write forces pkg_edges_clean bailout", 0, pkg_edges_clean(spk, &sm));
+            // Advance g_done past live_fence, then test overlapping g_gwx write
+            atomic_store(&g_done, live_fence);
+            uint64_t live_fence2 = live_fence + 5;
+            gw_put(base + 768, base + 832, live_fence2, live_fence);
+            EXPECT("overlapping in-flight g_gwx write forces pkg_edges_clean bailout", 0, pkg_edges_clean(spk, &sm));
+            atomic_store(&g_done, live_fence2);
+            spk = nil;
+        }
+
         // 2. Exact #3240 crash shape: edge0 succeeds, edge1 malloc returns NULL.
         pk->stamp = nvn_dirty_now();
         nvn_dirty_protect(t.mem, t.L.size);
@@ -203,6 +240,41 @@ int main(void) { @autoreleasepool {
         pk->edge[0] = pk->edge[1] = NULL;
         pk->edge_n[0] = pk->edge_n[1] = 0;
         free(eb_mem);
+
+        // 5b. Failed GPU shared-buffer allocation in pkg_edges_gpu (nil, null contents, undersized) must drop the stale heap
+        //     snapshots, record the failure, and fall back conservatively so restoring pre-store bytes cannot skip re-upload.
+        uint64_t fails_before = f0, fail_bytes_before = fb0;
+        FakeEdgeBuf *null_eb = [FakeEdgeBuf new];
+        null_eb->buf = NULL; null_eb->len = edge0_want + edge1_want;
+        FakeEdgeBuf *short_eb = [FakeEdgeBuf new];
+        short_eb->buf = tiny; short_eb->len = sizeof tiny;
+        FakeEdgeBuf *gpu_fail_bufs[3] = { nil, null_eb, short_eb };
+        const char *gpu_fail_names[3] = { "pkg_edges_gpu nil", "pkg_edges_gpu null contents", "pkg_edges_gpu undersized" };
+        for (int c = 0; c < 3; c++) {
+            pk->stamp = nvn_dirty_now();
+            nvn_dirty_protect(t.mem, t.L.size);
+            g_arm = 1; g_calls = 0; g_fail_on = 0;
+            pkg_edges_take(pk, &t);
+            g_arm = 0;
+            EXPECT(gpu_fail_names[c], 2, g_live_n);
+            fdev->next = gpu_fail_bufs[c];
+            g_dev = (id)fdev;
+            e0n = 1; e1s = 0; e1n = 1;
+            got_eb = pkg_edges_gpu(pk, &t, &e0n, &e1s, &e1n);
+            g_dev = old_dev;
+            EXPECT(gpu_fail_names[c], 1, got_eb == nil && pk->eb == nil);
+            EXPECT(gpu_fail_names[c], 1, e0n == 0 && e1n == 0 && e1s == ~0ull);
+            EXPECT(gpu_fail_names[c], 0, g_live_n);
+            EXPECT(gpu_fail_names[c], 1, pk->edge[0] == NULL && pk->edge[1] == NULL && pk->edge_n[0] == 0 && pk->edge_n[1] == 0);
+            mtl_pkg_edge_stats(&a0, &b0, &p0, &f0, &fb0);
+            EXPECT(gpu_fail_names[c], 0, a0);
+            EXPECT(gpu_fail_names[c], 0, b0);
+            EXPECT(gpu_fail_names[c], fails_before + (uint64_t)(c + 1), f0);
+            EXPECT(gpu_fail_names[c], fail_bytes_before + (uint64_t)(c + 1) * (edge0_want + edge1_want), fb0);
+            // Neighbor write while texture edge bytes match pre-store values must still force conservative re-upload.
+            pool[tex_off - 16] ^= 0x44;
+            EXPECT(gpu_fail_names[c], 0, pkg_edges_clean(pk, &t));
+        }
     }
 
     // 6. NvPkg dealloc subtracts heap-owned edge snapshots back to zero.

@@ -266,6 +266,8 @@ int main(int argc, char **argv) {
         const char *hdr = getenv("DM_EXPERIMENTAL_HDR"), *op = getenv("DM_OPMODE");
         setenv("DM_HDR", hdr && atoi(hdr) && op && atoi(op) ? "2" : "0", 0);
     }
+    // Prepare a bounded set of previously used pipelines. An explicit zero disables this.
+    if (ascension_latest_20261115) setenv("DM_PSO_USER_MESH", "64", 0);
     const char *fg = getenv("DM_FRAMEGEN"), *up = getenv("DM_UPSCALER");
     const char *aspect = getenv("DM_SCREEN_ASPECT"), *fps = getenv("DM_FPS_TARGET");
     if (ascension_framegen && fg && !strcmp(fg, "1") && up && !strcmp(up, "metalfx") &&

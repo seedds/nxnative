@@ -110,6 +110,37 @@ static inline int dm_fg_remaining_ready(uint64_t now, uint64_t queue_ready,
     *ready=start+remaining_ns; return 1;
 }
 
+// A tagged sum counts overlapping command buffers twice. Their enclosing
+// span can instead include idle gaps. The smaller of the two still bounds
+// the union from above. Invalid or incomplete timings have no budget value.
+static inline uint64_t dm_fg_gpu_bound(uint64_t sum, uint64_t first, uint64_t last) {
+    if (!first || last <= first) return 0;
+    return sum < last-first ? sum : last-first;
+}
+
+// The work seen before fg_frame is a subset of the completed sample.
+// Deduct at most the *smaller* of the two same-phase observations, only
+// for the deadline. Never deduct from the sustained 30 Hz budget, or
+// from the reserve for work downstream of this hook.
+static inline uint64_t dm_fg_phase_credit(uint64_t sample_prefix, uint64_t live_prefix,
+                                          uint64_t total, uint64_t downstream) {
+    uint64_t n = sample_prefix < live_prefix ? sample_prefix : live_prefix;
+    if (total <= downstream) return 0;
+    return n < total-downstream ? n : total-downstream;
+}
+
+// Timing markers use a GPU counter clock. Keep durations separate from
+// absolute presentation times. Reject invalidated and unwritten counters.
+static inline int dm_fg_phase_ns(uint64_t a, uint64_t b, uint64_t c, uint64_t hz,
+                                 uint64_t *interp, uint64_t *scale) {
+    if (!interp || !scale || !hz || !a || !(a < b && b < c) ||
+        c == UINT64_MAX || c-a >= hz) return 0;
+    uint64_t i = (uint64_t)((b-a)*(1e9/(double)hz));
+    uint64_t j = (uint64_t)((c-b)*(1e9/(double)hz));
+    if (!i || !j) return 0;
+    *interp=i; *scale=j; return 1;
+}
+
 typedef enum {
     DM_FG_ADMIT,
     DM_FG_NO_CAPABILITY,
@@ -132,6 +163,9 @@ typedef struct {
     // baseline-only sample may add a conservative estimate in additional_gpu_ns;
     // the caller must identify that estimate honestly in telemetry.
     uint64_t sample_generation_ns, additional_gpu_ns;
+    // Separate commits excluded from every tagged sample (composition
+    // and presentation), plus the absent spatial pass on a warmup sample.
+    uint64_t excluded_gpu_ns;
     uint64_t predicted_ready_ns, deadline_ns;
     unsigned queued_real_frames, max_queued_real_frames;
     int capable, cadence_valid, deadline_valid;
@@ -158,8 +192,9 @@ static inline dm_fg_admission_reason dm_fg_admit(const dm_fg_admission *a) {
         a->now_ns - a->sample_end_ns > a->max_sample_age_ns)
         return DM_FG_STALE_TIMING;
     uint64_t base = a->sample_total_ns - (a->sample_has_generation && !a->sample_is_same_generated_path ? a->sample_generation_ns : 0);
-    if (a->additional_gpu_ns >= a->target_period_ns ||
-        base > a->target_period_ns - a->additional_gpu_ns)
+    if (a->excluded_gpu_ns >= a->target_period_ns ||
+        a->additional_gpu_ns >= a->target_period_ns - a->excluded_gpu_ns ||
+        base > a->target_period_ns - a->excluded_gpu_ns - a->additional_gpu_ns)
         return DM_FG_GPU_BUDGET;
     if (a->queued_real_frames > a->max_queued_real_frames) return DM_FG_QUEUE_BUSY;
     if (!a->deadline_valid || !a->deadline_ns || !a->predicted_ready_ns)
@@ -168,6 +203,15 @@ static inline dm_fg_admission_reason dm_fg_admit(const dm_fg_admission *a) {
         a->predicted_ready_ns > a->deadline_ns)
         return DM_FG_MISSED_DEADLINE;
     return DM_FG_ADMIT;
+}
+
+// Capture plus the first two MetalFX encodes cannot yield a displayed
+// image. They still need headroom within one genuine frame, but a missed
+// intermediate tick alone need not keep discarding the new history.
+static inline uint64_t dm_fg_work_deadline(uint64_t generated, uint64_t now,
+                                          uint64_t period, int warm) {
+    if (!generated || generated <= now || !period || period > UINT64_MAX-now) return 0;
+    return warm < 2 && generated < now+period ? now+period : generated;
 }
 
 // Snapshot under the owning queue lock. A genuine-frame ticket becoming done is
@@ -181,6 +225,26 @@ typedef struct {
 static inline int dm_fg_slot_reusable(const dm_fg_slot *s) {
     return s && !s->queued && s->composition_done >= s->composition_submitted &&
            s->reader_done >= s->reader_submitted;
+}
+
+// Called under the presentation queue lock. Never recycle a pending GPU reader.
+static inline int dm_fg_find_slot(const dm_fg_slot *slots, int count, unsigned start) {
+    if (!slots || count <= 0) return -1;
+    unsigned k = start % (unsigned)count;
+    for (int i = 0; i < count; i++, k = (k + 1) % (unsigned)count)
+        if (dm_fg_slot_reusable(&slots[k])) return (int)k;
+    return -1;
+}
+
+// Supplied drawables are already timed by CAMetalDisplayLink. Only classic
+// presentation owns the absolute timestamp of the real half of a pair.
+static inline int dm_fg_schedule_real(int supplied, double target, double now) {
+    return !supplied && isfinite(target) && target > now && now > 0;
+}
+
+static inline int dm_fg_capture_contiguous(uint64_t then, uint64_t now,
+                                            uint64_t prior_epoch, uint64_t epoch) {
+    return then && now > then && now - then < 100000000 && epoch && prior_epoch == epoch;
 }
 
 typedef enum {

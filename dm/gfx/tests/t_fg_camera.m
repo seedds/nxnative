@@ -44,6 +44,22 @@ static void full_camera(float translation) {
 }
 
 int main(void) { @autoreleasepool {
+    uint64_t frontier = 0;
+    for (int i=0;i<4;i++) gpu_tag_begin(777);
+    CHECK(!mtl_gpu_completed_prefix(777,&frontier), "pending work grants no credit");
+    gpu_tag_done(777,1.0,1.008);
+    gpu_tag_done(777,1.005,1.01);
+    gpu_tag_done(777,1.001,1.004);
+    uint64_t prefix = mtl_gpu_completed_prefix(777,&frontier);
+    CHECK(prefix == 10000000 && frontier == 1010000000 && mtl_gpu_ms(777)<0,
+          "only completed work counts, without overlap or out-of-order duplicates");
+    gpu_tag_done(777,1.02,1.021);
+    CHECK(mtl_gpu_completed_prefix(777,&frontier) == (uint64_t)(1.021*1e9) - 1010000000,
+          "idle gaps are excluded");
+    gpu_tag_begin(777+GRING);
+    CHECK(!mtl_gpu_completed_prefix(777,&frontier) && !mtl_gpu_completed_prefix(777+GRING,&frontier),
+          "ring reuse discards old completion credit");
+    gpu_tag_done(777+GRING,0,0);
     setenv("DM_NVN_TBDR","0",1); setenv("DM_NVN_UB_DEFER","1",1); setenv("DM_NVN_UB_LAZY","160",1);
     mtl_init();
     mem=mmap(NULL,LEN,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
@@ -103,20 +119,30 @@ int main(void) { @autoreleasepool {
     S.ubo[0][0].addr=0; capture();
     CHECK(FG.cam_frame!=105,"invalid-address camera binding invalidates earlier same-frame camera");
 
-    // The expanded guest projection is not yet a verified MetalFX camera
-    // contract. Test the real guard before any resource setup or encoding.
+    // Verify an expanded scene on the actual hook, before resource setup.
+    mtl_present_screen(1920,1200);
     uint64_t made=atomic_load(&FG.made);
     FG.prev_ok=1; FG.warm=3; FG.last_frame=FG.last_encoded_frame=105;
     NVNcopyRegion tall={0,0,0,2560,1600,1};
+    camera_values(c,0); c[33]=16.f/9; fg_cam_note(c);
     fg_frame(nil,nil,nil,&tall,1920,1200);
-    CHECK(!FG.prev_ok && !FG.warm && !FG.gen_ready,"tall scene invalidates interpolation history before encoding");
-    CHECK(FG.last_frame==-2 && FG.last_encoded_frame==-2,"returning to 16:9 cannot inherit tall scene history");
-    CHECK(atomic_load(&FG.made)==made && !FG.fi,"unverified tall scene performs no interpolation or resource setup");
-    CHECK(atomic_load(&g_fg_fallback)==101,"actual tall scene reports its camera-contract limitation");
-    atomic_store(&g_asc_fg_mode,-1); setenv("DM_FRAMEGEN","1",1); mtl_present_screen(1920,1200);
-    CHECK(!asc_fg_on(),"tall screen blocks requested frame generation at startup");
-    CHECK(strstr(mtl_framegen_status(),"expanded aspect camera metadata")!=NULL,"Diagnostics names the actual inactive reason");
+    CHECK(!FG.prev_ok && !FG.warm && !FG.gen_ready,"stale projection invalidates interpolation history");
+    CHECK(FG.last_frame==-2 && FG.last_encoded_frame==-2,"no old history after a projection mismatch");
+    CHECK(atomic_load(&g_fg_fallback)==101 && strstr(mtl_framegen_status(),"scene or camera mismatch"),
+          "diagnostic identifies the rejected projection");
+    c[33]=-1.6f; fg_cam_note(c);
+    id<MTLTexture> scene=[g_dev newTextureWithDescriptor:[MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1920 height:1200 mipmapped:NO]];
+    id<MTLTexture> canvas=[g_dev newTextureWithDescriptor:[MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:2560 height:1600 mipmapped:NO]];
+    FG.prev_ok=1;
+    fg_frame(nil,scene,canvas,&tall,1920,1200);
+    CHECK(scene && canvas && FG.prev_ok && FG.match_cv==canvas,"matched 16:10 scene reaches warmup");
+    CHECK(atomic_load(&FG.made)==made && !FG.fi,"warmup does not interpolate");
+    id<MTLBuffer> shortUV=[g_dev newBufferWithLength:8*sizeof(float) options:MTLResourceStorageModeShared];
+    CHECK(shortUV && !present_encode_m4(nil,scene,canvas,NULL,shortUV,NULL),"reject undersized present uniforms before encoding");
     mtl_present_screen(0,0);
+
 
     clear_open_updates();
     printf("t_fg_camera: %d checks, %d failed\n",checks,failed); fflush(stdout);

@@ -588,7 +588,7 @@ struct LauncherView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(option[1]).font(.headline)
                                 Text((option[0] == "1" ? "1536 × 864" : "1920 × 1080") +
-                                     (m.values["DM_SCREEN_ASPECT"] == "auto" ? " · 16:9 baseline" : " docked"))
+                                     (m.values["DM_SCREEN_ASPECT"] == "auto" ? " · 16:9 reference" : " docked reference"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 0)
@@ -600,10 +600,10 @@ struct LauncherView: View {
                     .disabled(lockScene || m.fixed.contains(setting.env))
                 }
             }
-            Text(m.fixed.contains(setting.env) ? "Graphics quality is set by a launch override." : lockScene ? "Full resolution locks the docked Quality tier." : "Base sizes shown before render scale and dynamic resolution.")
+            Text(m.fixed.contains(setting.env) ? "Graphics quality is set by a launch override." : lockScene ? "Full resolution locks the docked Quality tier." : "The engine may render a smaller scene before upscaling.")
                 .font(.footnote).foregroundStyle(.secondary)
             if m.values["DM_SCREEN_ASPECT"] == "auto" {
-                Text("Matching a taller window keeps the scene width and increases its height. At 16:10, docked Performance is 1536 × 960 and Quality is 1920 × 1200. More pixels may increase GPU time.")
+                Text("At 16:10, the docked reference sizes are 1536 × 960 for Performance and 1920 × 1200 for Quality. Actual scene size depends on the engine.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }.padding(.vertical, 4)
@@ -657,7 +657,7 @@ struct LauncherView: View {
                         }
                         .disabled(TVProfile.fullScene.keys.contains { m.fixed.contains($0) })
                     if lockScene {
-                        Text("Targets 1920 × 1080 at 16:9 or 1920 × 1200 at 16:10 before upscaling. Uses docked Quality at 100% with dynamic resolution off. Frame rate may drop in demanding areas.").foregroundStyle(.secondary)
+                        Text("Uses docked Quality at 100% with dynamic resolution off. The engine can render below the reference size before MetalFX upscaling.").foregroundStyle(.secondary)
                     }
                     Toggle("Preserve detail on Retina displays", isOn: $retinaDetail)
                     if automaticDisplay {

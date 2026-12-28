@@ -4,10 +4,12 @@
 #include <stdio.h>
 
 Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, int, char *, int));
-static const char *front_reply; static char front_init[256]; static int front_calls, front_min;
+static const char *front_reply; static char front_init[256]; static int front_calls, front_min, held, held_wrong;
+void dm_input_hold(int on) { held += on ? 1 : -1; }   // hle_hid.c: the input box keeps the game from the controllers (t_hid tests what the game reads)
+void *front_metal_layer(void) { return &held; }
 int front_text_input(const char *t, const char *s, const char *g, const char *i, int min, int m, char *o, int c) {
     (void)t; (void)s; (void)g; (void)m;
-    ++front_calls; front_min = min; snprintf(front_init, sizeof front_init, "%s", i ? i : "");
+    ++front_calls; held_wrong += held != 1; front_min = min; snprintf(front_init, sizeof front_init, "%s", i ? i : "");
     if (!front_reply) return -1;
     snprintf(o, (size_t)c, "%s", front_reply);
     return 1;
@@ -296,6 +298,7 @@ int main(void) {
     appear(&keyboard, NULL);
     calc(&keyboard);
     CHECK(calc(&keyboard) == 1 && front_calls == 1 && front_init[0] == 0, "front_text_input must start empty on the next Appear without SetInputText");
+    CHECK(!held_wrong && !held, "the input box must hold the game's input while it is up, and only then");
     front_reply = NULL;
     finalize(&keyboard);
 

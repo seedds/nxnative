@@ -5,6 +5,7 @@
 // matching the controller applet (hle_hid.c). Network service errors stay log-only in hle_offline.c because the host itself cuts online services.
 #include "hle.h"
 #include "front.h"
+#include "dm_input.h"
 
 // Default for front ends (and unit tests) that do not implement front_message: nothing shown, log line only.
 __attribute__((weak)) int front_message(const char *title, const char *text) { (void)title; (void)text; return -1; }
@@ -114,7 +115,13 @@ static int err_show_text(const char *title, const char *text) {
     dm_thread_native_wait(1);
     pthread_mutex_lock(&g_show);
     LOG("err: the game shows an error: %s: %s", title, text);
-    int r = scripted_input() ? -1 : front_message(title, text);   // blocks until dismissed; -1: no window or unable to present
+    int r = -1;
+    if (!scripted_input()) {
+        int box = front_metal_layer() != NULL;
+        if (box) dm_input_hold(1);
+        r = front_message(title, text);
+        if (box) dm_input_hold(0);
+    }   // blocks until dismissed, and what is pressed meanwhile is not the game's; -1: no window or unable to present
     LOG("err: %s", r > 0 ? "the player closed the error dialog" : "no dialog (no window or scripted input), the call returns");
     pthread_mutex_unlock(&g_show);
     dm_thread_native_wait(0);

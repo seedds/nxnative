@@ -55,6 +55,8 @@ void dm_touch_set(const dm_touch *touches, int count) {
     [[NSNotificationCenter defaultCenter] postNotificationName:DuoHarnessInputDidChangeNotification object:nil];
 }
 
+void dm_input_hold(int on) { (void)on; }   // hle_swkbd.c's input box: the harness has no game reading behind it
+
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     dm_pad_set_player(0, buttons, lx, ly, rx, ry);
 }

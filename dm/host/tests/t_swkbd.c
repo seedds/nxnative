@@ -45,11 +45,17 @@ int dm_sdk_major(void) { return sdk_major; }
 size_t dm_sdk_swkbd_workbuf_offset(void) { return sdk_workbuf_offset; }
 
 // Input stub: record the arguments received and return as configured
-static const char *g_reply; static int g_ret, g_called; static char g_title[256], g_init[256]; static int g_min, g_max;
+static const char *g_reply; static int g_ret, g_called; static char g_title[256], g_sub[256], g_guide[256], g_init[256]; static int g_min, g_max;
 static int stub(const char *t, const char *s, const char *g, const char *i, int min, int m, char *o, int c) {
-    (void)s; (void)g; g_called++; snprintf(g_title, sizeof g_title, "%s", t); snprintf(g_init, sizeof g_init, "%s", i); g_min = min; g_max = m;
+    g_called++; snprintf(g_title, sizeof g_title, "%s", t); snprintf(g_sub, sizeof g_sub, "%s", s); snprintf(g_guide, sizeof g_guide, "%s", g); snprintf(g_init, sizeof g_init, "%s", i); g_min = min; g_max = m;
     if (g_ret > 0) snprintf(o, c, "%s", g_reply);
     return g_ret;
+}
+
+static const char *esc(const char *s) {   // bytes past ASCII as \xNN, for a failed check's message
+    static char o[1100]; char *p = o; *p = 0;
+    for (; *s; s++) p += (uint8_t)*s < 0x80 ? snprintf(p, 5, "%c", *s) : snprintf(p, 5, "\\x%02X", (uint8_t)*s);
+    return o;
 }
 
 static uint8_t arg[0x580], work[0x1000], sbuf[0x7d4];   // ShowKeyboardArg through SDK 18 (+0x518) and a hypothetical future offset (+0x560)
@@ -96,6 +102,17 @@ int main(void) {
     mkarg(1, 16, hero, 4); minlen = -2; memcpy(arg + 0x3b0, &minlen, 4); g_ret = 1; g_reply = "Hero";
     r = swkbd_show(&str, arg, stub);
     CHECK(r == 0 && g_min == 0, "negative minlen forwarded as %d, expected 0", g_min);
+
+    printf("1c a text cut inside a surrogate pair reaches the front end as valid UTF-8 (U+FFFD for the half)\n");
+    static const uint16_t cut_init[] = {'A', 'b', 0xD83D}, cut_sub[] = {0xDE00, 'x', 0}, cut_guide[] = {'a', 0xD83D, 'b', 0xD83D, 0xDE00, 0xD83D, 0xD83D, 0xDE00, 0};
+    mkarg(1, 16, cut_init, 3); g_ret = 1; g_reply = "Hero";
+    for (int i = 0; i < 65; i++) { uint16_t u = i < 64 ? 'n' : 0xD83D; memcpy(arg + 0x24 + i * 2, &u, 2); }   // the title fills its field, whose last unit starts a pair
+    memcpy(arg + 0xa6, cut_sub, sizeof cut_sub); memcpy(arg + 0x1a8, cut_guide, sizeof cut_guide);
+    r = swkbd_show(&str, arg, stub);
+    CHECK(r == 0 && strspn(g_title, "n") == 64 && !strcmp(g_title + 64, "\xEF\xBF\xBD"), "a title cut at its field's end decoded as '%s'", esc(g_title));
+    CHECK(!strcmp(g_sub, "\xEF\xBF\xBDx"), "a subtitle that starts with a second half decoded as '%s'", esc(g_sub));
+    CHECK(!strcmp(g_guide, "a\xEF\xBF\xBD" "b\xF0\x9F\x98\x80\xEF\xBF\xBD\xF0\x9F\x98\x80"), "a guide text with lone halves between whole pairs decoded as '%s'", esc(g_guide));
+    CHECK(!strcmp(g_init, "Ab\xEF\xBF\xBD"), "an initial text cut after a first half decoded as '%s'", esc(g_init));
 
     printf("2 cancel → 0x29F, buffer untouched\n");
     mkarg(1, 16, hero, 4); g_ret = 0;

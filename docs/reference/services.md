@@ -1504,6 +1504,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** reading the code (PR #4519); no game was run.
 - **Check:** `t_swkbd` (forwarding `minlen`, clamping negative values, inline keyboard passing 0) and the four `testSoftwareKeyboard…` cases on the minimum length in the [Duo harness](../../dm/ios/tests/duo/README.md) (`KeepsOKDisabledUntilTheTextIsLongEnough`, `ReturnKeyNeedsTheMinimumLength`, `CountsTheInitialTextInUTF16Units`, `CancelAndNoMinimumLength`), which run `swkbd_show` and `front_text_input` together.
 
+### A text cut inside an emoji ended the game at the software keyboard
+
+- **Symptom:** on the Mac the game ends as the software keyboard opens, with `Terminating app due to uncaught exception` and `Invalid parameter not satisfying: aString != nil` (the initial text) or `initWithString:: nil value` (the title). On iOS that text is missing from the box.
+- **Cause:** a character outside the basic plane is two UTF-16 units, and a game that cuts its text to a number of units can keep only the first. `swkbd_u16_to_u8` (`hle_swkbd.c`) encoded that half as three bytes of its own, which is not UTF-8, so the front end's `NSString` was nil, and AppKit raises on a nil title or field text.
+- **Fix:** general: half a pair becomes U+FFFD, and the rest of the text stays. Whole pairs are unchanged.
+- **Found on:** reading the code; no game was run.
+- **Check:** `t_swkbd` (title, subtitle, guide and initial text).
+
 ### The software keyboard reads the SDK's work buffer
 
 - **Symptom:** `CRASH sig=11` in `swkbd_u16_to_u8` under `swkbd_show` when the player opens the world-name keyboard. On SDK 18 and later: the keyboard opens without the text the game set (`swkbd: title '…' initial '' limit …` while the game had called `SetInitialText`).

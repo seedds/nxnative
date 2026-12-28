@@ -242,6 +242,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** `CloudSaves.m` retains the exact URL that successfully started access and stops access when the selection is replaced, cleared, or no longer resolves. The launcher disables folder changes during the prelaunch save check so it can finish using the selected folder.
 - **Found on:** code review of the shared iOS launcher. The grant lifecycle was checked with synthetic URLs and bookmarks.
 
+### A cloud-save folder changed during the Mac's check was never compared
+
+- **Symptom:** in a Mac app's settings window, a **Cloud saves** folder that holds another save is chosen while "Checking the cloud save…" shows. The game starts with this Mac's save without asking which one to play, and does not sync it. The log has `conflict=0` in the launcher's `save sync:` line, then `both changed: the cloud's save …; playing on with this device's`.
+- **Cause:** `start()` (`dm/mac/Launcher.swift`) reads the folder once and compares that one, while `launcher.c` reads it again for the host after Play. The User row was locked in between, `CloudSavesRow` was not. No save is lost: with `ask`, or a choice that names the old folder's save, the host replaces neither, and the next start asks.
+- **Fix:** the row is disabled while the check runs, as the User row and the iPhone launcher's Cloud saves row are, and can be used again when the check ends. The other settings stay open: they are not part of the comparison, and Play takes them as they are when the game starts.
+- **Limits:** the folder written into the app's preferences by another program during the check is still not compared.
+- **Check:** `test_launcher_storage.py` (`checkCloudSavesDuringPlay`): the real window off the screen, a real check held open, a folder without a question, one with, and one that cannot be read.
+- **Found on:** reading the code.
+
 ### A failed pull deleted this device's save
 
 - **Symptom:** `[RED] save sync: bringing the cloud's save in failed (errno=…): playing on with this device's`, and the game starts with the cloud's save; this device's is in neither its save folder nor `<save>-backups`.

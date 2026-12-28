@@ -470,7 +470,8 @@ int front_web_open(const char *dir, const char *path, const char *callback, int 
         NSArray *parts = [p componentsSeparatedByString:@"/"]; if (parts.count > 1) box.top = parts[0];
         front_web_attach(box);
         [box place];
-        NSString *q = [p stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLFragmentAllowedCharacterSet];
+        NSMutableCharacterSet *keep = [NSCharacterSet.URLFragmentAllowedCharacterSet mutableCopy]; [keep addCharactersInString:@"#"];   // the path's anchor, as its query, is not part of the file's name (web_find)
+        NSString *q = [p stringByAddingPercentEncodingWithAllowedCharacters:keep];
         [box.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:[@"dmweb://doc/" stringByAppendingString:q ?: @""]]]];   // NOLINT(clang-analyzer-nullability.NullablePassedToNonnull): percent-encoded, it always parses; a path that does not encode reaches the [RED] line of a page not found
         if (!hidden) { box.shown = YES; g_touch = 1; [box setHiddenState:NO]; [box startInput]; }
     });

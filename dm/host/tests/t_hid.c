@@ -1610,7 +1610,7 @@ static void t_live_rest(void) {
     uint64_t t = 300000000000ull; motion_now = guest_now = t;
     dm_motion_clear(0); dm_motion_clear_hid(0);
     float z[3] = {0, 0, 0}, a[3] = {0, 0, -1}, off[3] = {0.006f, 0.0035f, -0.0115f};
-    unsigned before = g_motion[0].count; dm_motion_set(0, z, z); CHECK(g_motion[0].count == before && !motion_live(0, &(motion_state){0}), "session: an all-zero sample is dropped");
+    unsigned before = g_motion[0].count; dm_motion_set(0, z, z); CHECK(g_motion[0].count == before && !motion_pick(0, NULL), "session: an all-zero sample is dropped");
     uint8_t cal[0x744]; uint32_t h = 0x3; memset(cal, 0xAB, sizeof cal);
     dm_motion_set(0, a, off);
     CHECK(h_hid_SixCalLoad(cal, &h) == RES_SIX_CAL_NONE && cal[0] == 0 && cal[0x743] == 0, "session: a GameController with its offset not learned: no stored calibration (the buffer zeroed)");
@@ -1965,6 +1965,77 @@ static void t_pair_halves(void) {
     dm_pad_players(1); atomic_store(&g_ids_supported, ids_was);
     unsetenv("DM_IMU_NOISE"); imu_env_read();
     h_hid_SetStyles(0xffffffffu); h_hid_ImuDisable(); guest_now = motion_now = 1000000000ull; g_phone_mode = -1;
+}
+
+// IsSixAxisSensorAtRest queries the same per-handle stream as GetSixAxisSensorStates / GetNpadImuSamples: split halves, independent pair halves, paused or detached halves,
+// merged 1P pairs, disconnected handles and player 1's shake eligibility.
+static void t_six_rest_joycon(void) {
+    g_mode = 1; dm_pad_players(1); g_phone_mode = 0; hwm_clear();
+    uint32_t ids_was = atomic_load(&g_ids_supported);
+    atomic_store(&g_shake_t0, 0); atomic_store(&g_shake_end, 0);
+    uint64_t t = 900000000000ull; motion_now = guest_now = t;
+    const uint32_t no1 = NPAD_NO1, fk = 0x3, jd_l = 0x5, jd_r = 0x10005, jl = 0x6, jr = 0x10107, con = 0x13;
+    float a[3] = {0, 0, -1}, zero[3] = {0, 0, 0}, turn[3] = {0, 1, 0}, side[3] = {1, 0, 0};
+
+    // Null, console and disconnected handles report at rest even while player 1 is turning.
+    h_hid_SetStyles(0xffffffffu);
+    dm_motion_set(0, a, turn);
+    CHECK(h_hid_SixRest(NULL), "six rest: null handle is at rest");
+    CHECK(!h_hid_SixRest(&fk), "six rest: connected FullKey handle is turning");
+    CHECK(h_hid_SixRest(&jd_l) && h_hid_SixRest(&jl) && h_hid_SixRest(&con), "six rest: disconnected and console handles stay at rest");
+    dm_motion_clear(0);
+
+    // Split pair: left on No1 (0x6) and right on No2 (0x10107, no player 2); each handle checks its own Joy-Con and old pair handles stay disconnected.
+    ids((const uint32_t[]){0, 1, 2, 3, NPAD_HANDHELD}, 5);
+    h_hid_SetStyles(STYLE_FULLKEY | STYLE_JOYDUAL | STYLE_JOYLEFT | STYLE_JOYRIGHT);
+    dm_joy_attach(0, 3); h_hid_JoySingle(&no1);
+    dm_motion_set_joy(0, 0, a, zero, t); dm_motion_set_joy(0, 1, a, turn, t); dm_motion_set_hid(0, a, zero, t);
+    CHECK(h_hid_SixRest(&jl) && !h_hid_SixRest(&jr), "six rest: split right on No2 reports turning while left on No1 is still");
+    motion_now = guest_now = (t += 10000000ull);
+    dm_motion_set_joy(0, 0, a, turn, t); dm_motion_set_joy(0, 1, a, zero, t); dm_motion_set_hid(0, a, zero, t);
+    CHECK(!h_hid_SixRest(&jl) && h_hid_SixRest(&jr), "six rest: split left on No1 reports turning while right and merged stream are still");
+    CHECK(h_hid_SixRest(&jd_l) && h_hid_SixRest(&jd_r) && h_hid_SixRest(&fk), "six rest: disconnected pair/FullKey handles stay at rest while split");
+    h_hid_JoyDual(&no1);
+
+    // Intact pair: each half checks its own stream; a paused or detached half is at rest even while the other half and merged stream turn.
+    h_hid_SetStyles(STYLE_HANDHELD | STYLE_JOYDUAL);
+    motion_now = guest_now = (t += 10000000ull);
+    dm_motion_set_joy(0, 0, a, zero, t); dm_motion_set_joy(0, 1, a, turn, t); dm_motion_set_hid(0, a, side, t);
+    CHECK(h_hid_SixRest(&jd_l) && !h_hid_SixRest(&jd_r), "six rest: intact pair left at rest while right and merged stream turn");
+    motion_now = guest_now = (t += 10000000ull);
+    dm_motion_set_joy(0, 0, a, turn, t); dm_motion_set_joy(0, 1, a, zero, t); dm_motion_set_hid(0, a, zero, t);
+    CHECK(!h_hid_SixRest(&jd_l) && h_hid_SixRest(&jd_r), "six rest: intact pair left turning while right and merged stream are still");
+    motion_now = guest_now = (t += 400000000ull);   // left pauses past MOTION_STALE_NS
+    dm_motion_set_joy(0, 1, a, turn, t); dm_motion_set_hid(0, a, side, t);
+    CHECK(h_hid_SixRest(&jd_l) && !h_hid_SixRest(&jd_r), "six rest: paused left half is at rest while right and merged stream turn");
+    dm_joy_attach(0, 2);   // left detached from paired L+R
+    CHECK(h_hid_SixRest(&jd_l) && !h_hid_SixRest(&jd_r), "six rest: detached left half is at rest while right turns");
+    dm_joy_attach(0, 0); dm_joy_attach(0, 2);   // right Joy-Con alone from the start: both pair handles read it
+    CHECK(!h_hid_SixRest(&jd_l) && !h_hid_SixRest(&jd_r), "six rest: single right Joy-Con from the start drives both pair handles");
+    motion_now = guest_now = (t += 10000000ull);
+    dm_motion_set_joy(0, 1, a, zero, t);
+    CHECK(h_hid_SixRest(&jd_l) && h_hid_SixRest(&jd_r), "six rest: single right Joy-Con at rest reports at rest on both pair handles");
+    dm_joy_attach(0, 0); dm_motion_clear_joy(0, 0); dm_motion_clear_joy(0, 1); dm_motion_clear_hid(0);
+
+    // Merged 1P game with a Joy-Con pair on player 2: each handle checks player 2's corresponding half.
+    ids((const uint32_t[]){0, NPAD_HANDHELD}, 2); dm_pad_players(0x3);
+    motion_now = guest_now = (t += 10000000ull);
+    dm_joy_attach(1, 3); dm_motion_set_joy(1, 0, a, turn, t); dm_motion_set_joy(1, 1, a, zero, t); dm_motion_set_hid(1, a, side, t);
+    CHECK(!h_hid_SixRest(&jd_l) && h_hid_SixRest(&jd_r), "six rest: merged 1P pair checks each Joy-Con half separately");
+    dm_joy_attach(1, 2);
+    CHECK(h_hid_SixRest(&jd_l) && h_hid_SixRest(&jd_r), "six rest: merged 1P pair with lost left half is at rest");
+    dm_joy_attach(1, 0); dm_motion_clear_joy(1, 0); dm_motion_clear_joy(1, 1); dm_motion_clear_hid(1);
+    dm_pad_players(1); atomic_store(&g_ids_supported, ids_was);
+
+    // Scripted shake on player 1 affects FullKey (KIND_PAD) but not Joy-Con handles (KIND_DUAL), matching six_source.
+    atomic_store(&g_shake_t0, t - 1000000ull); atomic_store(&g_shake_end, t + 100000000ull);
+    h_hid_SetStyles(0xffffffffu);
+    CHECK(!h_hid_SixRest(&fk), "six rest: player 1 FullKey is not at rest while shaking");
+    h_hid_SetStyles(STYLE_HANDHELD | STYLE_JOYDUAL);
+    dm_joy_attach(0, 3);
+    CHECK(h_hid_SixRest(&jd_l) && h_hid_SixRest(&jd_r), "six rest: Joy-Con pair ignores player 1 shake, matching its samples");
+    atomic_store(&g_shake_t0, 0); atomic_store(&g_shake_end, 0);
+    dm_joy_attach(0, 0); h_hid_SetStyles(0xffffffffu); guest_now = motion_now = 1000000000ull; g_phone_mode = -1;
 }
 
 // A still, clean live source (identical samples, as a quantized sensor at rest) at 33 and 67 Hz: the game never gets two identical ticks in a row, and the values stay within the dither
@@ -2768,6 +2839,7 @@ int main(void) {
     t_single_joy_as_pair();
     t_live_still_dither();
     t_pair_halves();
+    t_six_rest_joycon();
     t_live_delay();
     t_live_delay_paths();
     t_live_delay_swap();

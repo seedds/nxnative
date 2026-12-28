@@ -1073,6 +1073,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the host's six-axis handles use the console's numbering too (`six_style_index`, `six_style_bit` in `hle_hid.c`; devices 0 to 2 for every style, as SDKs differ in the device they give; a style set of several styles gets the one the npad is shown in; the stored calibration of device 2 is device 0's), so the SDK's handles and the host's read the same everywhere; `t_hid.c` checks both kinds, player 2's npad and a split pair's left and right Joy-Cons.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536).
 
+### A moving Joy-Con reports that it is at rest
+
+- **Symptom:** `IsSixAxisSensorAtRest` returns true for a turning Joy-Con on the second npad of a split pair, reads the wrong half (the merged stream) for the left Joy-Con of a pair, or reports motion on a paused/detached half or disconnected handle while its own samples are flat.
+- **Cause:** `h_hid_SixRest` looked up the player with `player_of` and read the merged motion stream (`motion_live`) without checking handle connectivity. The second npad of a split pair has no separate player (`player_of` returns `-1`), real Joy-Con front ends feed per-half motion into `g_joy_motion` and only one side into the merged stream, and disconnected handles bypassed `six_connected`.
+- **Fix:** gate `h_hid_SixRest` on `six_connected(*h)` and resolve the stream via `npad_resolve` and `six_stream` (as `six_states` and `GetNpadImuSamples` do). Read the latest fresh gyro via `motion_copy` without advancing sample playback, and apply player 1's shake only to handles where `ref.kind < KIND_DUAL`.
+- **Check:** `t_hid` (`t_six_rest_joycon`) covers split pairs (`0x6`, `0x10107`), independent left/right motion on an intact pair (`0x5`, `0x10005`), paused and detached halves, single Joy-Con shown as a pair, merged 1P pairs, disconnected/null/console handles, and player 1 shake on FullKey vs Joy-Con handles.
+- **Open:** physical Joy-Con pair verification is pending.
+- **Found on:** host HID code inspection and [t_hid.c](../../dm/host/tests/t_hid.c) fixtures ([PR #4564](https://github.com/seedds/nxnative/pull/4564)).
+
 ### The Npad IMU sample holds the acceleration first
 
 - **Symptom:** a Switch 2 game's motion calibration never completes and, with a real controller, what it moves turns by itself in circles while the controller lies still: Nintendo Switch Sports Resort's "place the Joy-Con on a flat surface" ends after 30 s with "No se ha podido completar la calibración" every time, and its paddle spins. A probe on the fusion's output sample (`DM_PROBE=sdk:6d7118@x22+0x40`: `GetUnbiasedAcceleration` z, then `GetUnbiasedAngularVelocity` in deg/s) reads an acceleration of 0 G and an angular velocity of about +560 deg/s about z with a flat sensor and no controller.

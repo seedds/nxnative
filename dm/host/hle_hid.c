@@ -1568,7 +1568,6 @@ static live_motion *motion_pick(int p, motion_state *out) {
     if (best && out && !motion_copy(best, out)) best = NULL;   // gone stale since: none
     return best;
 }
-static int motion_live(int p, motion_state *out) { return motion_pick(p, out) != NULL; }
 // One Joy-Con's sensor: its own stream while fresh; NULL (the host's flat sensor) once it has reported its own motion and is still attached but its stream went quiet (a
 // Joy-Con 2 skipping reports, for any length of time), as the pad's merged stream holds the controller in another frame (a sideways Joy-Con's, a quarter turn away); else
 // the pad's merged one (a controller that reports no per-Joy-Con motion, or a Joy-Con not attached)
@@ -2509,10 +2508,12 @@ HLE_FORCE("_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axi
     if (imu_log_setup_due(&stop_count)) LOG("six stop h=%#x", h ? *h : 0u);
 }
 HLE_FORCE("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", "six-axis sensor current state", void, h_hid_SixState, SixAxisState *s, const uint32_t *h) { six_states(s, 1, *h); }
-HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "six-axis sensor at rest: yes unless player 1's is shaking or a live controller is turning", unsigned, h_hid_SixRest, const uint32_t *h) {
-    int pl = player_of(*h >> 8 & 0xff); motion_state ms;
-    if (motion_live(pl, &ms)) return fabsf(ms.gyro[0]) + fabsf(ms.gyro[1]) + fabsf(ms.gyro[2]) < 0.01f && !(pl == 0 && shaking(guest_ns()));
-    return pl != 0 || !shaking(guest_ns());
+HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "six-axis sensor at rest: yes unless this sensor is turning or shaking", unsigned, h_hid_SixRest, const uint32_t *h) {
+    if (!h || !six_connected(*h)) return 1;
+    npad_ref ref = npad_resolve(*h >> 8 & 0xff); motion_state ms;
+    live_motion *m = six_stream(*h, ref, ref.pad);
+    int still = !m || !motion_copy(m, &ms) || fabsf(ms.gyro[0]) + fabsf(ms.gyro[1]) + fabsf(ms.gyro[2]) < 0.01f;
+    return still && !(ref.pad == 0 && ref.kind < KIND_DUAL && shaking(guest_ns()));
 }
 // SDK 4's ConsoleSixAxisSensor is the console's built-in sensor, separate from the Npad sensors.
 // The SDK's standard getter writes the 32-bit handle 0x13. The host provides no console sensor to

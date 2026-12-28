@@ -100,7 +100,7 @@ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, i
         R.has_rt = 1;
         R.rt.n = 1;
         R.rt.color[0] = &rt;
-        S.prog = pg;
+        state_bind_program(&(p_bind_program){.prog = pg, .stages = 3});
         S.ds.dt = S.ds.dw = S.ds.st = 0;
         S.poly.cull = 0;
         S.color.blend_en = 0;
@@ -174,7 +174,7 @@ static int run_cleared(prog_t *pg, NVNmemoryPool *physical, uint8_t *pool, int i
     lc_push();
     int queued = g_nlc == 1;
     R.rt = (p_set_rt){.n = 1, .color = {&rt}};
-    S.prog = pg;
+    state_bind_program(&(p_bind_program){.prog = pg, .stages = 3});
     S.ds.dt = S.ds.dw = S.ds.st = 0;
     S.poly.cull = 0;
     S.color.blend_en = 0;

@@ -58,6 +58,12 @@ static void upload_all(upl *u, int n, uint64_t *made, unsigned *batches) {
 int main(void) { @autoreleasepool {
     mtl_init();
     CHECK("GPU deswizzle is available", g_nvn_deswz_gpu);
+    CHECK("oversized single texture starts once", !up_over_budget(0, 0, SIZE_MAX, 1));
+    CHECK("overflow-sized source splits a nonempty batch", up_over_budget(1, 0, SIZE_MAX, 1));
+    CHECK("exact combined fit", !up_over_budget(32u<<20, 32u<<20, 32u<<20, 32u<<20));
+    CHECK("one extra page splits", up_over_budget(32u<<20, 32u<<20, (32u<<20)+getpagesize(), 32u<<20));
+    CHECK("direct write needs no scratch", !up_scratch_extra(0));
+    if (getenv("DM_NVN_UPLOAD_SRC_MB")) CHECK("explicit source policy wins", !up_combined());
     uint8_t *mem = mmap(NULL, POOL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (mem == MAP_FAILED) abort();
     pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = mem, .size = POOL_SIZE, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
@@ -132,7 +138,10 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 3; i++) make(&big[i], mem, &pool, (size_t)(16 + 72 * i) << 20, 4096, 4096, 100 + i);
     upload_all(big, 3, &made, &batches);
     printf("big: %llu source buffers for 3 textures, %u batches\n", (unsigned long long)made, batches);
-    if (up_src_budget()) {
+    if (up_combined()) {
+        CHECK("combined budget reserves each 64 MiB source with its 64 MiB staging", batches == 3 && made == 3);
+        CHECK("only two preflight splits", g_up_combined_splits == 2);
+    } else if (up_src_budget()) {
         CHECK("the source budget splits before each 64 MiB texture", batches == 3);
         CHECK("each texture needs only the source buffer in its own batch", made == 3);
     } else {

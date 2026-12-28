@@ -6898,6 +6898,7 @@ static void up_slot_held_sync(void) {
     atomic_store_explicit(&g_up_slot_held_bytes, held, memory_order_relaxed);
 }
 static size_t g_up_slot_want[3], g_up_batch_bytes; static int g_up_over_used;
+static uint64_t g_up_combined_splits;
 static size_t g_up_src_bytes;   // page-rounded bytes of the open batch's zero-copy sources
 static size_t up_src_budget(void) {
     static size_t bytes = SIZE_MAX;
@@ -6908,6 +6909,16 @@ static size_t up_src_budget(void) {
         bytes = mb > 0 && (unsigned long long)mb <= (SIZE_MAX >> 20) && !*end ? (size_t)mb << 20 : 0;
     }
     return bytes;
+}
+// Ascension opts in. An explicit source-only budget (including zero) keeps
+// the old policy. Sparse gathers must never split between their page runs.
+static int up_combined(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *src = getenv("DM_NVN_UPLOAD_SRC_MB"), *e = getenv("DM_NVN_UPLOAD_COMBINED");
+        on = (!src || !*src) && e && atoi(e) == 1;
+    }
+    return on;
 }
 static int up_reuse(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_UPLOAD_REUSE"); on = !e || atoi(e); } return on; }
 static int up_retained(id<MTLBuffer> b, unsigned slot) { return b && (b == g_up_slot_blk[slot] || b == g_up_slot_over[slot]); }
@@ -7003,6 +7014,7 @@ static void up_idle_sweep(uint64_t now, uint64_t idle, int pressure) {
         said_ns = now;
         size_t held = 0;
         for (unsigned s = 0; s < 3; s++) held += g_up_slot_blk[s].length + g_up_slot_over[s].length;
+        if (up_combined()) MLOG("upload reservation: %llu combined budget splits", (unsigned long long)g_up_combined_splits);
         MLOG("upload staging: slots hold %zu MiB; %llu blocks allocated, %llu trimmed (%llu MiB total)", held >> 20,
              (unsigned long long)g_up_blocks_new, (unsigned long long)g_up_idle_n, (unsigned long long)(g_up_idle_bytes >> 20));
     }
@@ -7166,6 +7178,29 @@ static void up_diag(void) { @autoreleasepool {
     MLOG("upload staging blocks%s: %llu created in total, swapped within a batch %llu times (%llu MB of old blocks swapped out); swapped-out blocks still alive now %lu, %llu MB, still in the residency set %lu; GPU allocated %llu MB, residency set %lu objects, deferred-release queue %lu", fol && !chg ? " (settled)" : "",
          (unsigned long long)g_up_blocks_new, (unsigned long long)g_up_swaps, (unsigned long long)(g_up_swap_bytes >> 20), alive, (unsigned long long)(abytes >> 20), inres, (unsigned long long)(g_dev.currentAllocatedSize >> 20), nres, ndef);
 } }
+// Like MacNativeGames' upload reservation, charge the source and private
+// scratch together before registering the source. Our first block can be
+// smaller than 32 MiB or already retained at its previous high-water mark.
+static size_t up_scratch_extra(size_t bytes) {
+    if (!bytes) return 0;
+    if (bytes > SIZE_MAX - 255) return SIZE_MAX;
+    size_t need = (bytes + 255u) & ~(size_t)255u;
+    if (g_up_block && need <= g_up_block_size - g_up_block_off) return 0;
+    if (g_up_block || need > UP_BLOCK_SIZE) return MAX(need, (size_t)UP_BLOCK_SIZE);
+    size_t demand = up_reuse() ? MAX(need, g_up_slot_want[g_up_cur_slot]) : need;
+    return MAX(up_slot_block_size(demand), (size_t)g_up_slot_blk[g_up_cur_slot].length);
+}
+static int up_over_budget(size_t sources, size_t staging, size_t incoming, size_t extra) {
+    // One oversized texture may use an empty batch. Never add sizes that
+    // may overflow, and retain the exact-fit case.
+    if (!sources && !staging) return 0;
+    size_t left = UP_BATCH_BYTES;
+    if (sources > left) return 1;
+    left -= sources;
+    if (staging > left) return 1;
+    left -= staging;
+    return incoming > left || extra > left - incoming;
+}
 static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
     size_t need = (n + 255u) & ~((size_t)255u);
     size_t extra = MAX(need, UP_BLOCK_SIZE);
@@ -7385,7 +7420,7 @@ static void sps_note(uint64_t lo, uint64_t n) {
     if (g_nsps >= SPS_N && g_sps[i].fence > g_done && g_sps[i].fence > g_sps_lost) g_sps_lost = g_sps[i].fence;
     g_sps[i].lo = lo; g_sps[i].hi = lo + n; g_sps[i].fence = f; g_nsps++;
 }
-static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int may_split);
+static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int may_split, size_t scratch);
 // A gather reads the physical memory behind a texture once: through zero-copy buffers that the open upload batch holds and retires (up_big_src), not through the pools' own buffers, which
 // mtl_gpu_addr puts into the residency set for good, committed on the spot (pool_res). Resident Evil 4 had 148 pools and 777 MB wired that way by the forest, against 8 and 52 MB with
 // the CPU gather (issue #2350). Its pages lie scattered through the pools: a buffer per run of pages made 193,000 in 5 minutes, residency commits 2.4 s against 0.9 s while it loaded;
@@ -7397,7 +7432,7 @@ static struct { uintptr_t a, b; __unsafe_unretained id<MTLBuffer> buf; } g_sp_sr
 static int sp_src_gpu(uint64_t a, uint64_t len, uint64_t *g) {
     if (g_sp_src_seq != g_up_seq) { g_nsp_src = 0; g_sp_src_seq = g_up_seq; }
     for (int k = 0; k < g_nsp_src; k++) if (a >= g_sp_src[k].a && a + len <= g_sp_src[k].b) { *g = g_sp_src[k].buf.gpuAddress + (a - g_sp_src[k].a); return 1; }
-    uint64_t o; void *b; id<MTLBuffer> u = up_big_src(a, len, &o, 0);   // every source the sparse gather's page table names must stay in this batch
+    uint64_t o; void *b; id<MTLBuffer> u = up_big_src(a, len, &o, 0, 0);   // every source the sparse gather's page table names must stay in this batch
     if (!u) return mtl_gpu_addr(a, len, &b, &o, g);
     if (g_nsp_src < SP_SRC_N) { g_sp_src[g_nsp_src].a = a - o; g_sp_src[g_nsp_src].b = a - o + u.length; g_sp_src[g_nsp_src++].buf = u; }
     *g = u.gpuAddress + o; return 1;
@@ -7581,20 +7616,27 @@ static void rgb3_pack_rows(uint8_t *dst, size_t drow, size_t dimg, const uint8_t
 // nil elsewhere (or if it is refused: the caller looks the address up as usual). The GPU only reads it, so it is made over the pages the upload has just protected, not through pool_buf,
 // which would make them writable again and the texture count as written at once
 static uint64_t g_up_src_made;   // source buffers made (t_upload_src)
-static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int may_split) {
+static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int may_split, size_t scratch) {
     // Not once the raw memory table holds the whole pool (big_full): the lookup finds that buffer. Ocarina of Time's first scene made 4,664 of these in one batch, 2.1 GB counted against the working set for pages already wired
     pthread_mutex_lock(&g_mu); int k = big_of(addr), in = k >= 0 && !g_big[k].full;
     if (k < 0 && len) { int i = pool_held(addr, len); in = i >= 0 && !g_pools[i].res && !pool_in_gmem(&g_pools[i]); }
     pthread_mutex_unlock(&g_mu);
-    if (!in || !len) return nil;
-    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)addr & ~(pg - 1), b = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);
-    // The staging budget does not count guest pages. End the batch only between textures so its completion can release those pages without invalidating a source already being assembled.
+    if (!len) return nil;
+    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)addr & ~(pg - 1);
+    if (len > UINTPTR_MAX - (pg - 1) || addr > UINTPTR_MAX - (pg - 1) - len) return nil;
+    uintptr_t b = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);
     size_t budget = up_src_budget();
+    if (may_split && up_combined() && up_over_budget(g_up_src_bytes, g_up_staging_bytes, in ? b - a : 0, up_scratch_extra(scratch))) {
+        g_up_combined_splits++;
+        up_flush();
+        up_begin();
+    }
+    if (!in) return nil;
     if (may_split && budget && g_up_src_bytes && b - a > budget - MIN(g_up_src_bytes, budget)) { up_flush(); up_begin(); }
     id<MTLBuffer> buf = [g_dev newBufferWithBytesNoCopy:(void *)a length:b - a options:MTLResourceStorageModeShared deallocator:nil];
     if (!buf) return nil;
     g_up_src_made++;
-    if (budget) g_up_src_bytes += b - a;
+    if (budget || up_combined()) g_up_src_bytes += b - a;
     res_add(buf); [g_up_keep addObject:buf]; *off = (uint64_t)addr - a;
     return buf;
 }
@@ -7682,7 +7724,15 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     void *mb; uint64_t mo;
     // A texture in a large pool (BIG_MIN) or one that holds only textures is read through a buffer of its own, held by the upload batch: a one-time read must not leave that memory wired for good
     id<MTLBuffer> upsrc = nil; unsigned src_batch = 0;   // the upload batch that holds upsrc (g_up_seq)
-    if (!linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 1); src_batch = g_up_seq; if (upsrc) mb = (__bridge void *)upsrc; }
+    if (!linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu) {
+        up_begin();
+        // Direct writes need no scratch. If the view is refused the normal
+        // staging split and source rebind below still protect the fallback.
+        size_t scratch = direct && !need && !((uintptr_t)t->mem & 7) ? 0 : (total ? total : 16);
+        upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 1, scratch);
+        src_batch = g_up_seq;
+        if (upsrc) mb = (__bridge void *)upsrc;
+    }
     // Deswizzle a sparse pool's texture directly through its GPU page table. DM_NVN_ZBLOCK takes the CPU path to count blocks there.
     uint64_t *spt = NULL, spn = 0;
     t_tex_upload_lookup = 1;
@@ -7731,7 +7781,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         // up_alloc may have flushed the batch that held the first source buffer: only then the new batch needs one of its own. Made for every texture, each staged upload from a large pool
         // put its storage twice into the residency set (Switch Sports Resort's first court frame: 855 textures, 1.8 GB of source buffers for 908 MB of storage; t_upload_src)
         if (upsrc && g_up_seq != src_batch) {
-            upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 0);
+            upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 0, 0);
             mb = (__bridge void *)upsrc;   // if the new buffer was refused, fall back to the CPU instead of using the old batch's address
         }
         size_t off = 0; int enc_ok = g_up_ce != nil && mb != NULL, nb0 = g_nup_blits;

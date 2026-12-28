@@ -270,6 +270,7 @@ int main(int argc, char **argv) {
     if (ascension_latest_20261115) {
         setenv("DM_PSO_USER_MESH", "64", 0);
         setenv("DM_PSO_USER_RENDER", "64", 0);
+        setenv("DM_NVN_UPLOAD_COMBINED", "1", 0);
     }
     const char *fg = getenv("DM_FRAMEGEN"), *up = getenv("DM_UPSCALER");
     const char *aspect = getenv("DM_SCREEN_ASPECT"), *fps = getenv("DM_FPS_TARGET");

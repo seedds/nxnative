@@ -861,6 +861,8 @@ t_upload_src: $(OBJ_DIR)/t/t_upload_src.m.o $(MTL_T_OBJ)
 check_t_upload_src: t_upload_src
 	DM_NVN_UPLOAD_SRC_MB=0 MTL_DEBUG_LAYER=1 ./t_upload_src
 	DM_NVN_UPLOAD_SRC_MB=96 MTL_DEBUG_LAYER=1 ./t_upload_src
+	env -u DM_NVN_UPLOAD_SRC_MB DM_NVN_UPLOAD_COMBINED=1 DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_upload_src
+	env -u DM_NVN_UPLOAD_SRC_MB DM_NVN_UPLOAD_COMBINED=1 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_upload_src
 t_upload_budget: $(OBJ_DIR)/t/t_upload_budget.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_upload_budget: t_upload_budget

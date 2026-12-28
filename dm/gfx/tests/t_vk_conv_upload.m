@@ -4,6 +4,7 @@
 // VK_EXT_4444_formats and GPU compute buffer <-> image conversion (conv_b2i / conv_i2b) are covered end to end: extension advertisement, feature query,
 // non-mutating const vkCreateDevice pNext chain, format properties (TRANSFER_SRC_BIT advertised, UNIFORM_TEXEL_BUFFER_BIT withheld), linear and optimal
 // A4R4G4B4/A4B4G4R4 per-channel verification, round-trip B2I -> I2B for all six converted formats, same-submit GPU-written staging, sub-rects/strides/arrays/3D.
+// Memory freed before the images bound to it (test_memory_freed_first): later submits leave their texels as they were.
 #include "../vk/hle_vk.m"
 int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
 void *front_metal_layer(void) { return NULL; }
@@ -101,6 +102,55 @@ static void check_all_texels(const uint8_t *got, uint32_t bpp, const uint8_t *wa
         }
     }
     CHECK(ok, "%s", label);
+}
+
+// Vulkan lets memory be freed before the images bound to it are destroyed. A converted linear image is unpacked from its memory at every submit, also one that does not use the image,
+// so it has to keep that memory: its texels stay as they were, and images of other memory go on following theirs.
+typedef struct { VkImage im; const char *name; uint32_t bpp; uint8_t want[4]; } conv_case;
+static VkImage conv_image(VkDevice dev, VkFormat f, VkDeviceMemory mem, VkDeviceSize off) {
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR, .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
+    VkImage im = NULL;
+    VkResult result = h_vkCreateImage(dev, &ci, NULL, &im);
+    CHECK(result == VK_SUCCESS && im && im->size <= 4096, "format %d image created", (int)f);
+    if (result != VK_SUCCESS || !im) exit(1);
+    CHECK(h_vkBindImageMemory(dev, im, mem, off) == VK_SUCCESS && im->tex, "format %d image bound at %llu", (int)f, (unsigned long long)off);
+    return im;
+}
+static VkDeviceMemory conv_memory(VkDevice dev, uint8_t fill, uint8_t **p) {
+    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 8192, .memoryTypeIndex = 1};
+    VkDeviceMemory mem = NULL; void *mapped = NULL;
+    CHECK(h_vkAllocateMemory(dev, &ai, NULL, &mem) == VK_SUCCESS && h_vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped, "8 KiB of memory allocated and mapped");
+    if (!mapped) exit(1);
+    *p = memset(mapped, fill, 8192); return mem;
+}
+static void check_conv(const conv_case *c, const char *when) {
+    uint8_t got[W * H * 4] = {0}; char label[160];
+    readback_tex(c->im->tex, c->bpp, W, H, got);
+    snprintf(label, sizeof label, "%s, %s", c->name, when); check_all_texels(got, c->bpp, c->want, label);
+}
+static void test_memory_freed_first(VkDevice dev) {
+    enum { NEW = 64 };
+    uint8_t *pa, *pb, *p; VkDeviceMemory a = conv_memory(dev, 0xA5, &pa), b = conv_memory(dev, 0xA5, &pb), later[NEW];
+    __weak id<MTLBuffer> freed;
+    @autoreleasepool {
+        conv_case first = {conv_image(dev, VK_FORMAT_B4G4R4A4_UNORM_PACK16, a, 0), "B4G4R4A4 at offset 0 of freed memory", 4, {0xAA, 0x55, 0xAA, 0x55}};
+        conv_case kept = {conv_image(dev, VK_FORMAT_R4G4_UNORM_PACK8, b, 0), "R4G4 in memory that stays", 2, {0xAA, 0x55}};
+        conv_case second = {conv_image(dev, VK_FORMAT_R4G4_UNORM_PACK8, a, 4096), "R4G4 at offset 4096 of freed memory", 2, {0xAA, 0x55}};
+        submit_empty();
+        check_conv(&first, "first submit"); check_conv(&second, "first submit"); check_conv(&kept, "first submit");
+
+        // The memory goes, and new memory with other bytes comes, as when a game changes scenes: some of it lies where the old memory did
+        freed = a->buf; h_vkFreeMemory(dev, a, NULL);
+        for (int i = 0; i < NEW; i++) later[i] = conv_memory(dev, 0x3C, &p);
+        memset(pb, 0x3C, 8192); kept.want[0] = 0x33; kept.want[1] = 0xCC;
+        submit_empty();
+        check_conv(&first, "submit after the free"); check_conv(&second, "submit after the free"); check_conv(&kept, "submit after a change");
+        h_vkDestroyImage(dev, first.im, NULL); h_vkDestroyImage(dev, second.im, NULL); h_vkDestroyImage(dev, kept.im, NULL);
+    }
+    CHECK(!freed, "the freed memory's buffer goes with its last image");
+    h_vkFreeMemory(dev, b, NULL); for (int i = 0; i < NEW; i++) h_vkFreeMemory(dev, later[i], NULL);
+    submit_empty();
 }
 
 int main(void) {
@@ -682,6 +732,7 @@ int main(void) {
     cleanup:
         h_vkDestroyImage(dev, im, NULL);
         h_vkFreeMemory(dev, mem, NULL);
+        test_memory_freed_first(dev);
     }
     printf("Vulkan converted texture upload: %d checks, %d failed\n", checks, fails);
     return fails != 0;

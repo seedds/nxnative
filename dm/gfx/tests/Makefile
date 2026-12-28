@@ -1176,7 +1176,7 @@ check_t_vk_1d: RUN_ENV = MTL_DEBUG_LAYER=1
 t_vk_clear_int: $(OBJ_DIR)/vk/t/t_vk_clear_int.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_clear_int: RUN_ENV = MTL_DEBUG_LAYER=1
-# Converted linear images (R4G4, B4G4R4A4, B5G6R5, B5G5R5A1) upload unconditionally on the first submit even when guest bytes match 0xA5, then skip unchanged submits
+# Converted linear images (R4G4, B4G4R4A4, B5G6R5, B5G5R5A1) upload unconditionally on the first submit even when guest bytes match 0xA5, then skip unchanged submits; memory freed before its images is not read
 t_vk_conv_upload: $(OBJ_DIR)/vk/t/t_vk_conv_upload.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_conv_upload: RUN_ENV = MTL_DEBUG_LAYER=1

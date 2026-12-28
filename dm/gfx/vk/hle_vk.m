@@ -431,7 +431,7 @@ struct VkBuffer_T { VkDeviceSize size; VkBufferUsageFlags usage; VkDeviceMemory 
 struct VkBufferView_T { VkBuffer buf; const fmt_t *f; VkDeviceSize off, range; __strong id<MTLTexture> tex; };
 struct VkImage_T { __strong id<MTLTexture> tex; const fmt_t *f; VkFormat fmt; VkImageType type; uint32_t w, h, d, mips, layers, samples; VkDeviceSize size; uint64_t serial;
                   VkImageUsageFlags usage; uint32_t pitch;   // pitch: row pitch of a linear image (its texture is made over the bound memory), 0 otherwise
-                  VkDeviceMemory cmem; VkDeviceSize coff; uint8_t *shadow; uint8_t conv_synced;   // a linear image of a converted format (fmt_t.conv): its memory, last unpacked bytes, and whether the first upload completed
+                  __strong id<MTLBuffer> cbuf; VkDeviceSize coff; uint8_t *shadow; uint8_t conv_synced;   // a linear image of a converted format (fmt_t.conv): its memory's buffer (a reference of its own: Vulkan lets the memory be freed before the image is destroyed), last unpacked bytes, and whether the first upload completed
                   int swap; };   // one of a swap chain's images: the swap chain owns it
 struct VkImageView_T { __strong id<MTLTexture> tex; VkImage img; VkFormat fmt; };
 struct VkSampler_T { __strong id<MTLSamplerState> s; __strong VkSamplerMetal *ref; };
@@ -1154,7 +1154,7 @@ static void conv_sync(void) {
     static uint8_t *tmp; static size_t tcap;
     pthread_mutex_lock(&g_convmu);
     for (size_t i = 0; i < g_nconv; i++) {
-        VkImage im = g_conv[i]; id<MTLBuffer> b = mem_buf(im->cmem); if (!b || !im->tex) continue;
+        VkImage im = g_conv[i]; id<MTLBuffer> b = im->cbuf; if (!b || !im->tex) continue;
         const uint8_t *src = (const uint8_t *)b.contents + im->coff;
         if (im->conv_synced && !memcmp(src, im->shadow, im->size)) continue;
         uint32_t ob = conv_ob(im->f->conv); size_t need = (size_t)im->w * im->h * ob;
@@ -1219,7 +1219,7 @@ VKB(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAl
 }
 // A swap chain's image is not the game's to destroy, but Super Mario 3D All-Stars' Super Mario 64 destroys the images vkGetSwapchainImagesKHR gave it as it tears down (main+0x9500) and keeps the
 // swap chain, as the console's driver lets it: ignored, or the swap chain would go on using freed memory
-VKB(vkDestroyImage, void, VkDevice d, VkImage im, const VkAllocationCallbacks *a) { (void)d; (void)a; if (im && im->swap) return; if (im) { if (im->shadow) conv_remove(im); im->tex = nil; free(im->shadow); free(im); } }
+VKB(vkDestroyImage, void, VkDevice d, VkImage im, const VkAllocationCallbacks *a) { (void)d; (void)a; if (im && im->swap) return; if (im) { if (im->shadow) conv_remove(im); im->tex = nil; im->cbuf = nil; free(im->shadow); free(im); } }
 VK(vkGetImageMemoryRequirements, void, VkDevice d, VkImage im, VkMemoryRequirements *r) {
     (void)d; r->alignment = 4096; r->size = (im->size + 4095) & ~4095ull; r->memoryTypeBits = 7;
 }
@@ -1243,7 +1243,7 @@ VKB(vkBindImageMemory, VkResult, VkDevice d, VkImage im, VkDeviceMemory m, VkDev
             td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageShaderRead; im->tex = [g_dev newTextureWithDescriptor:td];
         }
         if (!im->tex) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        im->cmem = m; im->coff = off; im->shadow = zalloc(im->size); im->conv_synced = 0;
+        im->cbuf = b; im->coff = off; im->shadow = zalloc(im->size); im->conv_synced = 0;
         conv_add(im);
         return VK_SUCCESS;
     }

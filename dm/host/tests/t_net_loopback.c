@@ -1,4 +1,4 @@
-// Offline UDP startup, datagram semantics, and SSL initialization.
+// Offline TCP/UDP loopback, EventFd, and SSL initialization.
 #include "../hle_net.c"
 __thread _Atomic int dm_host_work;
 #include <assert.h>
@@ -25,6 +25,20 @@ static void *receiver(void *p) {
 static void *delayed_sender(void *p) {
     uint8_t *addr = p; dm_guest_sleep_ns(20000000); int s = h_nsk_Socket(2, 2, 17); assert(s >= 0);
     assert(dm_sk_sendto(s, "ping", 4, 0, addr, 16) == 4); assert(h_sk_Close(s) == 0); return NULL;
+}
+typedef struct { uint8_t addr[16]; int payload_size; } tcp_client_arg;
+static void *tcp_delayed_client(void *p) {
+    tcp_client_arg *a = p; dm_guest_sleep_ns(20000000);
+    int c = h_sk_Socket(2, 1, 6); assert(c >= DM_LOCAL_FD_BASE);
+    assert(h_sk_Connect(c, a->addr, 16) == 0);
+    uint8_t *buf = malloc((size_t)a->payload_size); assert(buf);
+    for (int i = 0; i < a->payload_size; i++) buf[i] = (uint8_t)(i * 31 + 7);
+    int off = 0;
+    while (off < a->payload_size) {
+        long w = h_sk_Write(c, buf + off, (unsigned long)(a->payload_size - off));
+        assert(w > 0); off += (int)w;
+    }
+    free(buf); assert(h_sk_Close(c) == 0); return NULL;
 }
 
 static void ssl_lifecycle(void) {
@@ -88,11 +102,11 @@ int main(void) {
     int stranger = h_nsk_Socket(2, 2, 0); assert(stranger >= 0 && dm_sk_sendto(stranger, "drop", 4, 0, b, 16) == 4);
     assert(h_nsk_Recv(other, data, sizeof data, 0) == -1 && h_sk_GetLastError() == SK_EAGAIN); assert(h_sk_Close(stranger) == 0);
 
-    // Remote traffic and TCP never become host network activity.
+    // Remote traffic and unsupported families never become host network activity.
     uint8_t remote[16]; address(remote, 0x08080808, 53);
     assert(dm_sk_sendto(self, "dns", 3, 0, remote, 16) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
     assert(h_nsk_Connect(other, remote, 16) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
-    assert(h_nsk_Socket(2, 1, 0) == -1 && h_nsk_Socket(10, 2, 0) == -1);
+    assert(h_nsk_Socket(10, 2, 0) == -1 && h_nsk_Socket(1, 1, 0) == -1 && h_nsk_Socket(2, 3, 0) == -1);
     assert(dm_sk_sendto(self, data, SK_UDP_MAX + 1, 0, a, 16) == -1 && h_sk_GetLastError() == SK_EMSGSIZE);
 
     // Poll and Select observe UDP and EventFd together, including an arrival after the wait starts.
@@ -169,7 +183,9 @@ int main(void) {
     int close_on_exec = h_sk_Socket(2, SK_SOCK_CLOEXEC | 2, 0); assert(close_on_exec >= 0 && h_sk_Fcntl(close_on_exec, 1, 0) == 1 && h_sk_Fcntl(close_on_exec, 3, 0) == 0);
     int both = h_sk_Socket(2, SK_SOCK_CLOEXEC | SK_SOCK_NONBLOCK | 2, 17); assert(both >= 0 && h_sk_Fcntl(both, 1, 0) == 1 && h_sk_Fcntl(both, 3, 0) == SK_NONBLOCK);
     assert(h_sk_Close(immediate) == 0 && h_sk_Close(close_on_exec) == 0 && h_sk_Close(both) == 0);
-    assert(h_sk_Socket(2, 0x40000002, 0) == -1 && h_sk_Socket(2, SK_SOCK_NONBLOCK | 1, 0) == -1);
+    assert(h_sk_Socket(2, 0x40000002, 0) == -1 && h_sk_Socket(2, 1, 17) == -1 && h_sk_Socket(2, 2, 6) == -1);
+    int tcp_nb = h_sk_Socket(2, SK_SOCK_NONBLOCK | SK_SOCK_CLOEXEC | 1, 6); assert(tcp_nb >= DM_LOCAL_FD_BASE);
+    assert(h_sk_Fcntl(tcp_nb, 1, 0) == 1 && h_sk_Fcntl(tcp_nb, 3, 0) == SK_NONBLOCK && h_sk_Close(tcp_nb) == 0);
     // Offline host entries accept IPv4 literals. DNS and cancel handles stay unavailable.
     void *ai_res = (void *)1;
     assert(h_sk_GetAddrInfo("127.0.0.1", "80", NULL, &ai_res) == 4 && ai_res == NULL);
@@ -189,5 +205,92 @@ int main(void) {
     assert(h_libc_Write(posix_ev, &ev_val, sizeof ev_val) == sizeof ev_val);
     ev_val = 0; assert(h_libc_Read(posix_ev, &ev_val, sizeof ev_val) == sizeof ev_val && ev_val == 5);
     assert(h_libc_Close(posix_ev) == 0);
+
+    // Offline loopback TCP: single-threaded socketpair pattern (libuv / curl wakeup pipe), full-duplex streaming, half-close/EOF, backpressure, poll/select, and SDK 21 0x03030000 tags.
+    int srv = h_sk_Socket(2, 1, 0); assert(srv >= DM_LOCAL_FD_BASE);
+    int opt = 1; unsigned optlen = sizeof opt;
+    assert(h_sk_GetSockOpt(srv, 0xffff, 0x1008, &opt, &optlen) == 0 && opt == 1);
+    assert(h_sk_GetSockOpt(srv, 0xffff, 0x1016, &opt, &optlen) == 0 && opt == 6);
+    assert(h_sk_GetSockOpt(srv, 0xffff, 2, &opt, &optlen) == 0 && opt == 0);
+    opt = 1; assert(h_sk_SetSockOpt(srv, 6, 1, &opt, sizeof opt) == 0);
+    opt = 0; assert(h_sk_GetSockOpt(srv, 6, 1, &opt, &optlen) == 0 && opt == 1);
+    opt = 1; assert(h_sk_SetSockOpt(srv, 0xffff, 0x800, &opt, sizeof opt) == 0 && h_sk_SetSockOpt(srv, 0xffff, 8, &opt, sizeof opt) == 0);
+    uint8_t lb[16]; address(lb, 0x7f000001, 0);
+    assert(h_sk_Bind(srv, lb, 16) == 0 && h_sk_Listen(srv, 4) == 0);
+    assert(h_sk_GetSockOpt(srv, 0xffff, 2, &opt, &optlen) == 0 && opt == 1);
+    n = 16; assert(h_sk_GetSockName(srv, lb, &n) == 0 && n == 16 && port_of(lb));
+
+    int cli = h_sk_Socket(2, 1, 0); assert(cli >= DM_LOCAL_FD_BASE);
+    assert(h_sk_Connect(cli, remote, 16) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
+    uint8_t unused_lb[16]; address(unused_lb, 0x7f000001, (uint16_t)(port_of(lb) ^ 1));
+    assert(h_sk_Connect(cli, unused_lb, 16) == -1 && h_sk_GetLastError() == SK_ECONNREFUSED);
+    assert(h_sk_Connect(cli, lb, 16) == 0);
+    assert(h_sk_Connect(cli, lb, 16) == -1 && h_sk_GetLastError() == SK_EISCONN);
+
+    // Client can write before accept(), and listener reports POLLIN immediately.
+    sk_pollfd lp = {srv, SK_POLLIN | SK_POLLOUT, 0};
+    assert(h_sk_Poll(&lp, 1, 0) == 1 && lp.revents == SK_POLLIN);
+    assert(h_sk_Write(cli, "hello ", 6) == 6);
+    uint8_t peer_a[16]; n = sizeof peer_a;
+    int acc = h_sk_Accept(srv, peer_a, &n); assert(acc >= DM_LOCAL_FD_BASE && n == 16 && peer_a[4] == 127 && port_of(peer_a));
+    assert(h_sk_Poll(&lp, 1, 0) == 0 && lp.revents == 0);
+    assert(h_sk_Close(srv) == 0);
+
+    // Full-duplex streaming, MSG_PEEK, MSG_WAITALL, and SDK 21 nnmusl 0x03030000-tagged POSIX poll / read / write / fcntl / close.
+    int tagged_acc = acc | SK_NNMUSL_SOCK_TAG, tagged_cli = cli | SK_NNMUSL_SOCK_TAG;
+    assert(h_libc_Write(tagged_cli, "world", 5) == 5);
+    sk_pollfd tp = {tagged_acc, SK_POLLIN, 0};
+    assert(h_libc_Poll(&tp, 1, 0) == 1 && tp.fd == tagged_acc && tp.revents == SK_POLLIN);
+    memset(data, 0, sizeof data);
+    assert(h_sk_Recv(acc, data, 5, SK_MSG_PEEK) == 5 && !memcmp(data, "hello", 5));
+    assert(h_libc_Read(tagged_acc, data, 11) == 11 && !memcmp(data, "hello world", 11));
+    assert(h_libc_Fcntl(tagged_acc, 4, SK_NONBLOCK) == 0 && h_libc_Fcntl(tagged_acc, 3, 0) == SK_NONBLOCK);
+    assert(h_libc_Read(tagged_acc, data, 4) == -1 && h_sk_GetLastError() == SK_EAGAIN);
+    assert(h_libc_Write(tagged_acc, "reply", 5) == 5);
+    assert(h_sk_Recv(cli, data, 5, SK_MSG_WAITALL) == 5 && !memcmp(data, "reply", 5));
+
+    // Half-close (SHUT_WR) delivers EOF to the peer while the reverse direction stays writable; full close reports POLLHUP and EPIPE.
+    assert(h_sk_Shutdown21(cli, 1) == 0);
+    assert(h_sk_Write(cli, "x", 1) == -1 && h_sk_GetLastError() == SK_EPIPE);
+    assert(h_libc_Poll(&tp, 1, 0) == 1 && (tp.revents & SK_POLLIN));
+    assert(h_libc_Read(tagged_acc, data, 4) == 0);
+    assert(h_libc_Write(tagged_acc, "ok", 2) == 2 && h_sk_Read(cli, data, 2) == 2 && !memcmp(data, "ok", 2));
+    assert(h_libc_Close(tagged_cli) == 0);
+    tp.events = SK_POLLIN | SK_POLLOUT;
+    assert(h_libc_Poll(&tp, 1, 0) == 1 && (tp.revents & SK_POLLHUP) && !(tp.revents & SK_POLLOUT));
+    assert(h_libc_Write(tagged_acc, "z", 1) == -1 && h_sk_GetLastError() == SK_EPIPE);
+    assert(h_libc_Close(tagged_acc) == 0);
+
+    // Closing a listener with an unaccepted client releases the queued pipe cleanly and reports EOF/POLLHUP to the client.
+    int srv2 = h_sk_Socket(2, 1, 0), cli2 = h_sk_Socket(2, 1, 0);
+    address(lb, 0x7f000001, 0);
+    assert(h_sk_Bind(srv2, lb, 16) == 0 && h_sk_Listen(srv2, 1) == 0);
+    n = 16; assert(h_sk_GetSockName(srv2, lb, &n) == 0);
+    assert(h_sk_Connect(cli2, lb, 16) == 0);
+    assert(h_sk_Close(srv2) == 0);
+    sk_pollfd cp2 = {cli2, SK_POLLIN, 0};
+    assert(h_sk_Poll(&cp2, 1, 0) == 1 && (cp2.revents & (SK_POLLIN | SK_POLLHUP)) == (SK_POLLIN | SK_POLLHUP));
+    assert(h_sk_Read(cli2, data, 4) == 0 && h_sk_Close(cli2) == 0);
+
+    // Blocking accept, concurrent streaming across ring growth and wraparound under small SO_RCVBUF backpressure.
+    int srv3 = h_sk_Socket(2, 1, 6); assert(srv3 >= DM_LOCAL_FD_BASE);
+    int small_buf = 2048; assert(h_sk_SetSockOpt(srv3, 0xffff, 0x1002, &small_buf, sizeof small_buf) == 0);
+    tcp_client_arg tc = {.payload_size = 20000}; address(tc.addr, 0x7f000001, 0);
+    assert(h_sk_Bind(srv3, tc.addr, 16) == 0 && h_sk_Listen(srv3, 2) == 0);
+    n = 16; assert(h_sk_GetSockName(srv3, tc.addr, &n) == 0);
+    assert(pthread_create(&thread, NULL, tcp_delayed_client, &tc) == 0);
+    int acc3 = h_sk_Accept(srv3, NULL, NULL); assert(acc3 >= DM_LOCAL_FD_BASE);
+    uint8_t *got = malloc((size_t)tc.payload_size); assert(got);
+    int total = 0;
+    for (;;) {
+        long r3 = h_sk_Read(acc3, got + total, (unsigned long)(tc.payload_size - total < 137 ? tc.payload_size - total : 137));
+        if (r3 == 0) break;
+        assert(r3 > 0); total += (int)r3;
+        if (total == tc.payload_size) { assert(h_sk_Read(acc3, data, 1) == 0); break; }
+    }
+    assert(total == tc.payload_size);
+    for (int i = 0; i < tc.payload_size; i++) assert(got[i] == (uint8_t)(i * 31 + 7));
+    free(got); pthread_join(thread, NULL);
+    assert(h_sk_Close(acc3) == 0 && h_sk_Close(srv3) == 0);
     puts("ok t_net_loopback"); return 0;
 }

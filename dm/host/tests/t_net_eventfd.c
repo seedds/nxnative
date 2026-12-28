@@ -80,7 +80,7 @@ int main(void) {
     for (int i = 0; i < EFD_MAX; i++) assert(h_sk_Close(all[i]) == 0);
 
     // What needs the network stays offline
-    assert(h_nsk_Socket(2, 1, 0) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
+    assert(h_nsk_Socket(10, 1, 0) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
     sk_pollfd bad = {DM_LOCAL_FD_BASE + EFD_MAX, SK_POLLIN, 0};
     assert(h_nsk_Poll(&bad, 1, 0) == 0 && bad.revents == 0);   // one the host never made: nothing ready, as a socket with nothing to say
     sk_pollfd none = {-1, SK_POLLIN, 0x7f};

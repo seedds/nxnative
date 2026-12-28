@@ -66,7 +66,7 @@ HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEP8addrinfo", "pairs with GetAddrInfo", vo
 HLE_FORCE("_ZN2nn6socket11GAIStrErrorENS0_7AiErrnoE", "resolver error text", const char *, h_sk_GaiStr, int e) { return dm_net_enabled() ? dm_net_gai_strerror(e) : "network unavailable"; }
 // SDK 11's overloads with plain sockaddr / int arguments (Big Brain Academy: Brain vs. Brain, through Pia)
 HLE_FORCE("_ZN2nn6socket7ConnectEiPK8sockaddrj", "local UDP (offline BSD service)", int, h_sk_Connect2, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
-HLE_FORCE("_ZN2nn6socket6AcceptEiP8sockaddrPj", "offline (cut); network mode: the host's TCP accept", int, h_sk_Accept2, int s, void *a, unsigned *n) { return dm_net_enabled() ? dm_sk_accept(s, a, n) : -1; }
+HLE_FORCE("_ZN2nn6socket6AcceptEiP8sockaddrPj", "local TCP (offline BSD service); network mode: the host's TCP accept", int, h_sk_Accept2, int s, void *a, unsigned *n) { return dm_sk_accept(s, a, n); }
 HLE_FORCE("_ZN2nn6socket11GetSockNameEiP8sockaddrPj", "local UDP (offline BSD service)", int, h_sk_GetSockName2, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 0); }
 HLE_FORCE("_ZN2nn6socket10GetSockOptEiiiPvPj", "local UDP (offline BSD service)", int, h_sk_GetSockOpt2, int s, int l, int o, void *v, unsigned *n) { return dm_sk_getopt(s, l, o, v, n); }
 HLE_FORCE("_ZN2nn6socket10SetSockOptEiiiPKvj", "local UDP (offline BSD service)", int, h_sk_SetSockOpt2, int s, int l, int o, const void *v, unsigned n) { return dm_sk_setopt(s, l, o, v, n); }
@@ -185,8 +185,8 @@ HLE_FORCE("_ZN2nn3web11ShowWebPageEPNS0_18WebPageReturnValueERKNS0_14ShowWebPage
 // Octopath Traveler 0 imports the offline HTML page applet too (pages shipped in the game's HTML document NCA, which the host does not extract)
 
 // ---------- C interface (nnsocket* / nnssl*): offline as well. The arguments are all in registers and the host does not look at them ----------
-HLE_FORCE("nnsocketAccept", "offline (cut); network mode: the host's TCP accept", int, h_c_sk_Accept, int s, void *a, unsigned *n) { return dm_net_enabled() ? dm_sk_accept(s, a, n) : -1; }
-HLE_FORCE("nnsocketListen", "offline (cut); network mode: the host's TCP listen", int, h_c_sk_Listen, int s, int n) { return dm_net_enabled() ? dm_sk_listen(s, n) : -1; }
+HLE_FORCE("nnsocketAccept", "local TCP (offline BSD service); network mode: the host's TCP accept", int, h_c_sk_Accept, int s, void *a, unsigned *n) { return dm_sk_accept(s, a, n); }
+HLE_FORCE("nnsocketListen", "local TCP (offline BSD service); network mode: the host's TCP listen", int, h_c_sk_Listen, int s, int n) { return dm_sk_listen(s, n); }
 HLE_FORCE("nnsocketShutdown", "local UDP (offline BSD service)", int, h_c_sk_Shutdown, int s, int h) { return dm_sk_shutdown(s, h); }
 // The C interface has no layout of its own: network mode answers in the layout of the C++ resolver the game imports (net_socket.h)
 HLE_FORCE("nnsocketGetAddrInfoWithOptions", "name resolution with resolver options: offline EAI_FAIL; network mode literals / DNS in online mode (options ignored)", int, h_c_sk_GaiOpt, const char *h, const char *s, const void *hint, void **res, const void *o, unsigned long n) {

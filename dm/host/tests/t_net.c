@@ -439,12 +439,15 @@ int main(int argc, char **argv) {
     }
     dm_nifm_set_local_mode(0);
 
-    // POSIX libc close / fcntl / read / write route open host sockets to dm_sk_* and forward regular nnmusl fds (0..63) to SDK libc.
+    // POSIX libc close / fcntl / read / write / poll route open host sockets (raw or SDK 21 0x03030000-tagged) to dm_sk_* and forward regular nnmusl fds (0..63) to SDK libc.
     int pf = h_sk_Socket(2, 2, 0);
     CHECK(pf >= DM_NET_FD_BASE, "POSIX routing test socket allocated in network range");
-    CHECK((h_libc_Fcntl(pf, 3, 0) & 0x800) == 0 && h_libc_Fcntl(pf, 4, 0x800) == 0 && (h_libc_Fcntl(pf, 3, 0) & 0x800), "POSIX fcntl configures open host socket");
+    int tpf = pf | SK_NNMUSL_SOCK_TAG;
+    sk_pollfd tpoll = {tpf, SK_POLLOUT, 0};
+    CHECK(h_libc_Poll(&tpoll, 1, 0) == 1 && tpoll.fd == tpf && (tpoll.revents & SK_POLLOUT), "POSIX poll unwraps SDK 21 0x03030000-tagged host socket without mutating fd");
+    CHECK((h_libc_Fcntl(tpf, 3, 0) & 0x800) == 0 && h_libc_Fcntl(tpf, 4, 0x800) == 0 && (h_libc_Fcntl(pf, 3, 0) & 0x800), "POSIX fcntl configures open host socket (raw and SDK 21 tagged)");
     CHECK(g_sdk_fcntl_fd == -1, "POSIX fcntl on host socket does not fall through to SDK");
-    CHECK(h_libc_Close(pf) == 0 && g_sdk_close_fd == -1, "POSIX close closes open host socket without calling SDK");
+    CHECK(h_libc_Close(tpf) == 0 && g_sdk_close_fd == -1, "POSIX close closes open SDK 21 tagged host socket without calling SDK");
     char fbuf[4] = {0};
     CHECK(h_libc_Fcntl(3, 4, 0x800) == 42 && g_sdk_fcntl_fd == 3 && g_sdk_fcntl_cmd == 4 && g_sdk_fcntl_arg == 0x800, "POSIX fcntl forwards non-socket fd to SDK");
     CHECK(h_libc_Read(3, fbuf, sizeof fbuf) == 4 && g_sdk_read_fd == 3 && !memcmp(fbuf, "RRRR", 4), "POSIX read forwards non-socket fd to SDK");

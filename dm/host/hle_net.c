@@ -1,4 +1,4 @@
-// Network services stay offline by default. The BSD service additionally supplies process-local UDP and EventFd transports, which offline engines use for their own threads.
+// Network services stay offline by default. The BSD service additionally supplies process-local TCP/UDP and EventFd transports, which offline engines use for their own threads.
 // DM_NETWORK=lan / online (net_socket.h) puts the game's sockets and event descriptors on the host instead (hle_net_backend.c), and nifm reports the interface.
 #include "hle.h"
 #include "hle_net.h"
@@ -101,12 +101,13 @@ HLE_FORCE("nnsslInitialize", "offline ssl initialization reference", Result, h_s
 HLE_FORCE("nnsslInitializeWithConcurrencyLimit", "offline ssl initialization reference", Result, h_ssl_InitializeLimit, unsigned limit) { (void)limit; return ssl_init(); }
 HLE_FORCE("nnsslFinalize", "releases an offline ssl initialization reference", Result, h_ssl_Finalize, void) { return ssl_finalize(); }
 
-// ---------- BSD service: local UDP/EventFd work offline; remote networking stays unavailable ----------
-// Local transports are used even by offline games: RakNet sends a startup datagram to itself in Divinity: Original Sin 2, and Unity 6's baselib_Socket / UnityTransport uses
-// loopback UDP for solo play in Chained Beasts. No host socket is opened. Descriptors belong to this service, not Darwin's fd table, start at DM_LOCAL_FD_BASE (64..127) so
-// they never collide with nnmusl stdio (0..2) or regular files, and stay inside 1024-bit fd_set arrays. Address and flag layouts follow Horizon's BSD ABI, while errno numbers
-// are Horizon's Linux errno numbers (matching sdk's nn::socket::detail::GetLastError / GetLastErrno reading *__errno_location() directly, and hle_net_backend.c).
-// IPv4 payloads retain packet boundaries; the per-endpoint queue holds at most 256 packets / 1 MiB.
+// ---------- BSD service: local TCP/UDP and EventFd work offline; remote networking stays unavailable ----------
+// Local transports are used even by offline games: RakNet sends a startup datagram to itself in Divinity: Original Sin 2, Unity 6's baselib_Socket / UnityTransport uses
+// loopback UDP for solo play in Chained Beasts, and libuv / socketpair shims (Star Fox's HTTP loop) use loopback TCP pairs (127.0.0.1) for wake-ups. No host socket is opened.
+// Descriptors belong to this service, not Darwin's fd table, start at DM_LOCAL_FD_BASE (64..127) so they never collide with nnmusl stdio (0..2) or regular files, and stay inside
+// 1024-bit fd_set arrays. Address and flag layouts follow Horizon's BSD ABI, while errno numbers are Horizon's Linux errno numbers (matching sdk's nn::socket::detail::GetLastError /
+// GetLastErrno reading *__errno_location() directly, and hle_net_backend.c). IPv4 UDP retains packet boundaries (at most 256 packets / 1 MiB); IPv4 loopback TCP streams use
+// per-direction bounded ring buffers allocated lazily up to SO_RCVBUF.
 #define SK_ENETDOWN 100
 static __thread int t_skerr = SK_ENETDOWN;
 // The game's own errno, in both offline and network modes. On Horizon nn::socket's errno is the C library's: detail::GetLastError / GetLastErrno / SetLastErrno read and write
@@ -136,27 +137,88 @@ void dm_guest_sleep_ns(int64_t ns);
 void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns);
 static int sk_idle(int64_t ms) { dm_guest_sleep_ns((ms < 0 ? 100 : ms) * 1000000); return 0; }
 typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
-enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLPRI = 2, SK_POLLOUT = 4, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 4, SK_POLLNVAL = 0x20,
-       SK_EBADF = 9, SK_EAGAIN = 11, SK_EINVAL = 22, SK_EDESTADDRREQ = 89, SK_EMSGSIZE = 90, SK_ENOPROTOOPT = 92, SK_EOPNOTSUPP = 95,
-       SK_EADDRINUSE = 98, SK_ENOBUFS = 105, SK_ENOTCONN = 107,
-       SK_NONBLOCK = 0x800, SK_MSG_PEEK = 2, SK_MSG_DONTWAIT = 0x80, SK_UDP = 2, SK_EFD = 1,
+enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLPRI = 2, SK_POLLOUT = 4, SK_POLLERR = 8, SK_POLLHUP = 0x10, SK_POLLNVAL = 0x20, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 4,
+       SK_EBADF = 9, SK_EAGAIN = 11, SK_EINVAL = 22, SK_EPIPE = 32, SK_EDESTADDRREQ = 89, SK_EMSGSIZE = 90, SK_ENOPROTOOPT = 92, SK_EOPNOTSUPP = 95,
+       SK_EADDRINUSE = 98, SK_ENOBUFS = 105, SK_EISCONN = 106, SK_ENOTCONN = 107, SK_ECONNREFUSED = 111,
+       SK_NONBLOCK = 0x800, SK_MSG_PEEK = 2, SK_MSG_WAITALL = 0x40, SK_MSG_DONTWAIT = 0x80, SK_EFD = 1, SK_UDP = 2, SK_TCP = 3,
        SK_SOCK_NONBLOCK = 0x20000000, SK_SOCK_CLOEXEC = 0x10000000,   // in a socket() type, above its low four bits, as dm_net_socket reads them
-       SK_UDP_MAX = 65507, SK_QUEUE_MAX = 1024 * 1024, SK_PACKET_MAX = 256, SK_DEFAULT_BUF = 256 * 1024 };
+       SK_NNMUSL_TAG_MASK = 0x7fff0000, SK_NNMUSL_SOCK_TAG = 0x03030000,   // SDK 21+ nnmusl tags POSIX socket() / accept() fds with 0x03030000 and strips & 0xffff on dispatch
+       SK_UDP_MAX = 65507, SK_QUEUE_MAX = 1024 * 1024, SK_PACKET_MAX = 256, SK_DEFAULT_BUF = 256 * 1024, SK_BACKLOG_MAX = 16, SK_PIPE_INIT_CAP = 4096 };
 typedef struct sk_packet { struct sk_packet *next; uint32_t addr; uint16_t port; size_t size; uint8_t data[]; } sk_packet;
+typedef struct sk_pipe {
+    struct sk_pipe *accept_next;
+    uint8_t *buf[2];
+    size_t cap[2], max_cap[2], head[2], len[2];
+    int shut_write[2], closed[2], refs;
+    uint32_t addr[2];
+    uint16_t port[2];
+} sk_pipe;
 static struct {
     uint64_t count, generation; int used, flags, fdflags;
     uint32_t addr, peer_addr; uint16_t port, peer_port;
-    int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf, ip_tos, ip_ttl, mcast_ttl, mcast_loop;
-    int no_offload;   // SO_NO_OFFLOAD (0x4000) | SO_NO_DDP (0x8000) as set: FreeBSD's offload hints, which a socket keeps and a local UDP socket has no use for
+    int connected, listening, accepted, backlog, accept_count, pipe_side;
+    int shut_read, shut_write, reuse, broadcast, keepalive, nosigpipe, nodelay, linger_on, linger_sec;
+    int rcvbuf, sndbuf, ip_tos, ip_ttl, mcast_ttl, mcast_loop;
+    int no_offload;   // SO_NO_OFFLOAD (0x4000) | SO_NO_DDP (0x8000) as set: FreeBSD's offload hints, which a socket keeps and a local socket has no use for
     int64_t recv_timeout, send_timeout; sk_packet *head, *tail; size_t queued; unsigned packets;
+    sk_pipe *pipe, *accept_head, *accept_tail;
 } g_efd[EFD_MAX];
 static uint64_t g_sk_generation;
 static uint16_t g_sk_ephemeral = 49152;
 static pthread_mutex_t g_efd_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_efd_c = PTHREAD_COND_INITIALIZER;
 static int sk_slot(int fd) { return fd >= DM_LOCAL_FD_BASE && fd < DM_LOCAL_FD_BASE + EFD_MAX ? fd - DM_LOCAL_FD_BASE : -1; }
+static int sk_untag(int fd) { return fd >= 0 && (fd & SK_NNMUSL_TAG_MASK) == SK_NNMUSL_SOCK_TAG ? (fd & 0xffff) : fd; }
+static int sk_is_sock(int kind) { return kind == SK_UDP || kind == SK_TCP; }
 static int sk_kind_locked(int fd) { int s = sk_slot(fd); return s >= 0 ? g_efd[s].used : 0; }
 static int efd_used(int fd) { return sk_kind_locked(fd) == SK_EFD; }
+static void sk_pipe_release_locked(sk_pipe *pipe, int side) {
+    if (!pipe) return;
+    pipe->shut_write[side] = 1;
+    pipe->closed[side] = 1;
+    if (--pipe->refs <= 0) { free(pipe->buf[0]); free(pipe->buf[1]); free(pipe); }
+}
+static long sk_pipe_write_locked(sk_pipe *pipe, int dst, const uint8_t *src, size_t n) {
+    size_t avail = pipe->len[dst] < pipe->max_cap[dst] ? pipe->max_cap[dst] - pipe->len[dst] : 0;
+    size_t take = n < avail ? n : avail;
+    if (!take) return 0;
+    size_t need = pipe->len[dst] + take;
+    if (need > pipe->cap[dst]) {
+        size_t ncap = pipe->cap[dst] ? pipe->cap[dst] : SK_PIPE_INIT_CAP;
+        while (ncap < need && ncap < pipe->max_cap[dst]) ncap = ncap > pipe->max_cap[dst] / 2 ? pipe->max_cap[dst] : ncap * 2;
+        if (ncap < need) ncap = need;
+        uint8_t *nb = malloc(ncap);
+        if (!nb) return -SK_ENOBUFS;
+        if (pipe->len[dst]) {
+            size_t first = pipe->cap[dst] - pipe->head[dst];
+            if (first > pipe->len[dst]) first = pipe->len[dst];
+            memcpy(nb, pipe->buf[dst] + pipe->head[dst], first);
+            if (pipe->len[dst] > first) memcpy(nb + first, pipe->buf[dst], pipe->len[dst] - first);
+        }
+        free(pipe->buf[dst]); pipe->buf[dst] = nb; pipe->cap[dst] = ncap; pipe->head[dst] = 0;
+    }
+    size_t tail = (pipe->head[dst] + pipe->len[dst]) % pipe->cap[dst];
+    size_t first = pipe->cap[dst] - tail;
+    if (first > take) first = take;
+    memcpy(pipe->buf[dst] + tail, src, first);
+    if (take > first) memcpy(pipe->buf[dst], src + first, take - first);
+    pipe->len[dst] += take;
+    return (long)take;
+}
+static size_t sk_pipe_read_locked(sk_pipe *pipe, int src, uint8_t *dst, size_t n, int peek) {
+    size_t take = n < pipe->len[src] ? n : pipe->len[src];
+    if (!take) return 0;
+    size_t first = pipe->cap[src] - pipe->head[src];
+    if (first > take) first = take;
+    memcpy(dst, pipe->buf[src] + pipe->head[src], first);
+    if (take > first) memcpy(dst + first, pipe->buf[src], take - first);
+    if (!peek) {
+        pipe->head[src] = (pipe->head[src] + take) % pipe->cap[src];
+        pipe->len[src] -= take;
+        if (!pipe->len[src]) pipe->head[src] = 0;
+    }
+    return take;
+}
 static int sk_new_locked(int kind) {
     for (int i = 0; i < EFD_MAX; i++) if (!g_efd[i].used) {
         memset(&g_efd[i], 0, sizeof g_efd[i]); g_efd[i].used = kind; g_efd[i].generation = ++g_sk_generation;
@@ -181,8 +243,12 @@ static int efd_create(uint64_t v, int flags) {
 int dm_sk_socket(int family, int type, int protocol) {
     if (dm_net_enabled()) return dm_net_socket(family, type, protocol);
     unsigned base = (unsigned)type & 0xf, flags = (unsigned)type & ~0xfu;
-    if (family != 2 || base != 2 || (protocol && protocol != 17) || (flags & ~(unsigned)(SK_SOCK_NONBLOCK | SK_SOCK_CLOEXEC))) return sk_fail();
-    dm_host_mutex_lock(&g_efd_m); int s = sk_new_locked(SK_UDP);
+    if (family != 2 || (flags & ~(unsigned)(SK_SOCK_NONBLOCK | SK_SOCK_CLOEXEC))) return sk_fail();
+    int kind = 0;
+    if (base == 2 && (!protocol || protocol == 17)) kind = SK_UDP;
+    else if (base == 1 && (!protocol || protocol == 6)) kind = SK_TCP;
+    else return sk_fail();
+    dm_host_mutex_lock(&g_efd_m); int s = sk_new_locked(kind);
     if (s >= 0) { g_efd[s].flags = flags & SK_SOCK_NONBLOCK ? SK_NONBLOCK : 0; g_efd[s].fdflags = flags & SK_SOCK_CLOEXEC ? 1 : 0; }
     pthread_mutex_unlock(&g_efd_m); return s < 0 ? sk_error(-s) : DM_LOCAL_FD_BASE + s;
 }
@@ -194,7 +260,11 @@ int dm_sk_close(int fd) {
     if (!g_efd[s].used) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
     sk_packet *p = g_efd[s].head;
     while (p) { sk_packet *next = p->next; free(p); p = next; }
-    g_efd[s].head = g_efd[s].tail = NULL; g_efd[s].used = 0; pthread_cond_broadcast(&g_efd_c);
+    g_efd[s].head = g_efd[s].tail = NULL;
+    if (g_efd[s].pipe) { sk_pipe_release_locked(g_efd[s].pipe, g_efd[s].pipe_side); g_efd[s].pipe = NULL; }
+    for (sk_pipe *q = g_efd[s].accept_head; q;) { sk_pipe *next = q->accept_next; q->accept_next = NULL; sk_pipe_release_locked(q, 1); q = next; }
+    g_efd[s].accept_head = g_efd[s].accept_tail = NULL; g_efd[s].accept_count = 0; g_efd[s].listening = 0;
+    g_efd[s].used = 0; pthread_cond_broadcast(&g_efd_c);
     pthread_mutex_unlock(&g_efd_m); return 0;
 }
 static int efd_read(int fd, uint64_t *out) {
@@ -235,7 +305,8 @@ static void sk_addr_write(void *a, unsigned *n, uint32_t addr, uint16_t port) {
     memcpy(a, b, *n < sizeof b ? *n : sizeof b); *n = sizeof b;
 }
 static int sk_port_free(int slot, uint32_t addr, uint16_t port) {
-    for (int i = 0; i < EFD_MAX; i++) if (i != slot && g_efd[i].used == SK_UDP && g_efd[i].port == port && (!addr || !g_efd[i].addr || addr == g_efd[i].addr)) {
+    int kind = g_efd[slot].used;
+    for (int i = 0; i < EFD_MAX; i++) if (i != slot && g_efd[i].used == kind && !g_efd[i].accepted && g_efd[i].port == port && (!addr || !g_efd[i].addr || addr == g_efd[i].addr)) {
         int both = g_efd[i].reuse & g_efd[slot].reuse;
         if (!(both & 0x200) && !((both & 4) && addr != g_efd[i].addr)) return 0;
     }
@@ -257,7 +328,9 @@ int dm_sk_bind(int fd, const void *a, unsigned n) {
     uint32_t addr; uint16_t port; if (sk_addr_read(a, n, &addr, &port)) return -1;
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
-    dm_host_mutex_lock(&g_efd_m); int err = g_efd[s].used == SK_UDP ? sk_bind_locked(s, addr, port) : SK_EBADF; pthread_mutex_unlock(&g_efd_m);
+    dm_host_mutex_lock(&g_efd_m);
+    int err = !sk_is_sock(g_efd[s].used) ? SK_EBADF : (g_efd[s].used == SK_TCP && (g_efd[s].listening || g_efd[s].connected)) ? SK_EINVAL : sk_bind_locked(s, addr, port);
+    pthread_mutex_unlock(&g_efd_m);
     return err ? sk_error(err) : 0;
 }
 int dm_sk_connect(int fd, const void *a, unsigned n) {
@@ -268,11 +341,41 @@ int dm_sk_connect(int fd, const void *a, unsigned n) {
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
     dm_host_mutex_lock(&g_efd_m); int err = 0;
-    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
-    else {
+    if (g_efd[s].used == SK_UDP) {
         if (!g_efd[s].port && (err = sk_bind_locked(s, 0, 0))) {}
         else { g_efd[s].connected = !disconnect; g_efd[s].peer_addr = addr ? addr : 0x7f000001; g_efd[s].peer_port = port; }
-    }
+    } else if (g_efd[s].used == SK_TCP) {
+        if (disconnect || g_efd[s].listening) err = SK_EINVAL;
+        else if (g_efd[s].connected) err = SK_EISCONN;
+        else {
+            uint32_t target_addr = addr ? addr : 0x7f000001;
+            int listener = -1;
+            for (int i = 0; i < EFD_MAX; i++) if (g_efd[i].used == SK_TCP && g_efd[i].listening && g_efd[i].port == port && (!g_efd[i].addr || g_efd[i].addr == target_addr)) {
+                if (listener < 0 || (g_efd[i].addr && !g_efd[listener].addr)) listener = i;
+            }
+            if (listener < 0 || g_efd[listener].accept_count >= g_efd[listener].backlog) err = SK_ECONNREFUSED;
+            else if (!g_efd[s].port && (err = sk_bind_locked(s, 0, 0))) {}
+            else {
+                sk_pipe *pipe = calloc(1, sizeof *pipe);
+                if (!pipe) err = SK_ENOBUFS;
+                else {
+                    pipe->refs = 2;
+                    pipe->max_cap[0] = (size_t)g_efd[s].rcvbuf;
+                    pipe->max_cap[1] = (size_t)g_efd[listener].rcvbuf;
+                    pipe->addr[0] = g_efd[s].addr ? g_efd[s].addr : 0x7f000001;
+                    pipe->port[0] = g_efd[s].port;
+                    pipe->addr[1] = g_efd[listener].addr ? g_efd[listener].addr : target_addr;
+                    pipe->port[1] = g_efd[listener].port;
+                    g_efd[s].pipe = pipe; g_efd[s].pipe_side = 0; g_efd[s].connected = 1;
+                    g_efd[s].peer_addr = pipe->addr[1]; g_efd[s].peer_port = pipe->port[1];
+                    if (g_efd[listener].accept_tail) g_efd[listener].accept_tail->accept_next = pipe;
+                    else g_efd[listener].accept_head = pipe;
+                    g_efd[listener].accept_tail = pipe; g_efd[listener].accept_count++;
+                    pthread_cond_broadcast(&g_efd_c);
+                }
+            }
+        }
+    } else err = SK_EBADF;
     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
 }
 int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
@@ -281,7 +384,7 @@ int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
     dm_host_mutex_lock(&g_efd_m); int err = 0;
-    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
+    if (!sk_is_sock(g_efd[s].used)) err = SK_EBADF;
     else {
         if (peer && !g_efd[s].connected) err = SK_ENOTCONN;
         else sk_addr_write(a, n, peer ? g_efd[s].peer_addr : g_efd[s].addr, peer ? g_efd[s].peer_port : g_efd[s].port);
@@ -293,11 +396,18 @@ int dm_sk_shutdown(int fd, int how) {
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
     dm_host_mutex_lock(&g_efd_m); int err = 0;
-    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
+    if (!sk_is_sock(g_efd[s].used)) err = SK_EBADF;
     else if (how < 0 || how > 2) err = SK_EINVAL;
     else {
         if (!g_efd[s].connected) err = SK_ENOTCONN;
-        else { if (how != 1) g_efd[s].shut_read = 1; if (how != 0) g_efd[s].shut_write = 1; pthread_cond_broadcast(&g_efd_c); }
+        else {
+            if (how != 1) g_efd[s].shut_read = 1;
+            if (how != 0) {
+                g_efd[s].shut_write = 1;
+                if (g_efd[s].pipe) g_efd[s].pipe->shut_write[g_efd[s].pipe_side] = 1;
+            }
+            pthread_cond_broadcast(&g_efd_c);
+        }
     }
     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
 }
@@ -322,22 +432,45 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
     dm_host_mutex_lock(&g_efd_m); int err = 0;
-    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
+    if (!sk_is_sock(g_efd[s].used)) err = SK_EBADF;
     else if (level == 0xffff && (option == 0x1006 || option == 0x1005) && size >= 16) {
         int64_t tv[2]; memcpy(tv, value, sizeof tv);
         if (tv[0] < 0 || tv[0] > INT64_MAX / 1000000000 - 1 || tv[1] < 0 || tv[1] >= 1000000) err = SK_EINVAL;
         else if (option == 0x1006) g_efd[s].recv_timeout = tv[0] * 1000000000 + tv[1] * 1000;
         else g_efd[s].send_timeout = tv[0] * 1000000000 + tv[1] * 1000;
+    } else if (level == 0xffff && option == 0x80) {
+        if (size < 8) err = SK_EINVAL;
+        else { int lg[2]; memcpy(lg, value, sizeof lg); g_efd[s].linger_on = !!lg[0]; g_efd[s].linger_sec = lg[1]; }
     } else if (level == 0xffff && size >= sizeof(int)) {
         int v; memcpy(&v, value, sizeof v);
         if (option == 4 || option == 0x200) { g_efd[s].reuse &= ~option; if (v) g_efd[s].reuse |= option; }
         // Horizon's sockets are FreeBSD's, where SO_NO_OFFLOAD and SO_NO_DDP are plain so_options bits any socket takes. Crysis 3 Remastered's CryNetwork sets
         // SO_NO_OFFLOAD on its two wake-up sockets at start-up (main+0x102666c) and gives up its socket manager for a null one when the call fails
         else if (option == 0x4000 || option == 0x8000) { g_efd[s].no_offload &= ~option; if (v) g_efd[s].no_offload |= option; }
+        else if (option == 8) g_efd[s].keepalive = !!v;
         else if (option == 0x20) g_efd[s].broadcast = !!v;
+        else if (option == 0x800) g_efd[s].nosigpipe = !!v;
         else if (option == 0x1001 || option == 0x1002) {
             if (v <= 0) err = SK_EINVAL;
-            else { if (v > SK_QUEUE_MAX) v = SK_QUEUE_MAX; if (option == 0x1001) g_efd[s].sndbuf = v; else g_efd[s].rcvbuf = v; }
+            else {
+                if (v > SK_QUEUE_MAX) v = SK_QUEUE_MAX;
+                if (option == 0x1001) g_efd[s].sndbuf = v;
+                else {
+                    g_efd[s].rcvbuf = v;
+                    if (g_efd[s].pipe) {
+                        int side = g_efd[s].pipe_side;
+                        size_t mc = (size_t)v;
+                        if (mc < g_efd[s].pipe->len[side]) mc = g_efd[s].pipe->len[side];
+                        g_efd[s].pipe->max_cap[side] = mc;
+                        pthread_cond_broadcast(&g_efd_c);
+                    }
+                }
+            }
+        } else err = SK_ENOPROTOOPT;
+    } else if (level == 6 && g_efd[s].used == SK_TCP) {
+        if (option == 1) {
+            if (size < sizeof(int)) err = SK_EINVAL;
+            else { int v; memcpy(&v, value, sizeof v); g_efd[s].nodelay = !!v; }
         } else err = SK_ENOPROTOOPT;
     } else if (level == 0) {
         // Basic IPPROTO_IP options (IP_TOS, IP_TTL, IP_MULTICAST_TTL, IP_MULTICAST_LOOP) used by UE4 FUdpSocketBuilder on local UDP sockets.
@@ -368,7 +501,7 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
     dm_host_mutex_lock(&g_efd_m); int err = 0, v = 0;
-    if (g_efd[s].used != SK_UDP) err = SK_EBADF;
+    if (!sk_is_sock(g_efd[s].used)) err = SK_EBADF;
     else if (level == 0) {
         if (option == 3 || option == 4) {
             if (*size < sizeof v) err = SK_EINVAL;
@@ -379,16 +512,29 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
             else if (*size >= sizeof v) { memcpy(value, &v, sizeof v); *size = sizeof v; }
             else err = SK_EINVAL;
         } else err = SK_ENOPROTOOPT;
+    } else if (level == 6 && g_efd[s].used == SK_TCP) {
+        if (option == 1) {
+            if (*size < sizeof v) err = SK_EINVAL;
+            else { v = g_efd[s].nodelay; memcpy(value, &v, sizeof v); *size = sizeof v; }
+        } else err = SK_ENOPROTOOPT;
     } else if (level != 0xffff) err = SK_ENOPROTOOPT;
     else if ((option == 0x1006 || option == 0x1005) && *size >= 16) {
         int64_t ns = option == 0x1006 ? g_efd[s].recv_timeout : g_efd[s].send_timeout;
         int64_t tv[2] = {ns / 1000000000, ns % 1000000000 / 1000}; memcpy(value, tv, sizeof tv); *size = sizeof tv;
+    } else if (option == 0x80) {
+        if (*size < 8) err = SK_EINVAL;
+        else { int lg[2] = {g_efd[s].linger_on, g_efd[s].linger_sec}; memcpy(value, lg, sizeof lg); *size = sizeof lg; }
     } else if (*size < sizeof v) err = SK_EINVAL;
     else {
-        if (option == 0x1008) v = 2; else if (option == 0x1007) v = 0; else if (option == 0x1016) v = 17;
+        if (option == 0x1008) v = g_efd[s].used == SK_TCP ? 1 : 2;
+        else if (option == 0x1007) v = 0;
+        else if (option == 0x1016) v = g_efd[s].used == SK_TCP ? 6 : 17;
+        else if (option == 2) v = !!g_efd[s].listening;
         else if (option == 4 || option == 0x200) v = !!(g_efd[s].reuse & option);
+        else if (option == 8) v = g_efd[s].keepalive;
         else if (option == 0x4000 || option == 0x8000) v = g_efd[s].no_offload & option;   // FreeBSD returns the option's bit
         else if (option == 0x20) v = g_efd[s].broadcast;
+        else if (option == 0x800) v = g_efd[s].nosigpipe;
         else if (option == 0x1001) v = g_efd[s].sndbuf; else if (option == 0x1002) v = g_efd[s].rcvbuf;
         else err = SK_ENOPROTOOPT;
         if (!err) { memcpy(value, &v, sizeof v); *size = sizeof v; }
@@ -397,14 +543,36 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
 }
 long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const void *a, unsigned al) {
     if (sk_net(fd)) return dm_net_send(fd, data, n, flags, a, al);
-    if ((!data && n) || n > SK_UDP_MAX) return sk_error(n > SK_UDP_MAX ? SK_EMSGSIZE : SK_EINVAL);
+    if (!data && n) return sk_error(SK_EINVAL);
     if (flags & ~(SK_MSG_DONTWAIT | 4 | 0x20000)) return sk_error(SK_EOPNOTSUPP);
     uint32_t addr = 0; uint16_t port = 0; if (a && sk_addr_read(a, al, &addr, &port)) return -1;
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
     dm_host_mutex_lock(&g_efd_m); long r = -1; int err = 0;
+    if (g_efd[s].used == SK_TCP) {
+        if (!g_efd[s].connected || !g_efd[s].pipe) { err = SK_ENOTCONN; goto done; }
+        if (!n) { r = 0; goto done; }
+        uint64_t gen = g_efd[s].generation, start = guest_ns();
+        for (;;) {
+            if (g_efd[s].used != SK_TCP || g_efd[s].generation != gen) { err = SK_EBADF; break; }
+            sk_pipe *pipe = g_efd[s].pipe;
+            int side = g_efd[s].pipe_side, peer = 1 - side;
+            if (!pipe) { err = SK_ENOTCONN; break; }
+            if (g_efd[s].shut_write || pipe->shut_write[side] || pipe->closed[peer]) { err = SK_EPIPE; break; }
+            long wrote = sk_pipe_write_locked(pipe, peer, data, n);
+            if (wrote < 0) { err = (int)-wrote; break; }
+            if (wrote > 0) { pthread_cond_broadcast(&g_efd_c); r = wrote; break; }
+            if (flags & SK_MSG_DONTWAIT || g_efd[s].flags & SK_NONBLOCK) { err = SK_EAGAIN; break; }
+            int64_t left = g_efd[s].send_timeout ? g_efd[s].send_timeout - (int64_t)(guest_ns() - start) : 100000000;
+            if (left <= 0) { err = SK_EAGAIN; break; }
+            if (dm_detclock_enabled() && left > 1000000) left = 1000000;
+            dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left);
+        }
+        goto done;
+    }
     if (g_efd[s].used != SK_UDP) { err = SK_EBADF; goto done; }
-    if (g_efd[s].shut_write) { err = 32; goto done; }
+    if (n > SK_UDP_MAX) { err = SK_EMSGSIZE; goto done; }
+    if (g_efd[s].shut_write) { err = SK_EPIPE; goto done; }
     if (!a) { if (!g_efd[s].connected) { err = SK_EDESTADDRREQ; goto done; } addr = g_efd[s].peer_addr; port = g_efd[s].peer_port; }
     if (!port) { err = SK_EINVAL; goto done; }
     if (!addr) addr = 0x7f000001;
@@ -459,11 +627,53 @@ long dm_sk_write(int fd, const void *data, unsigned long size) {
 long dm_sk_recvfrom(int fd, void *data, unsigned long n, int flags, void *a, unsigned *al) {
     if (sk_net(fd)) return dm_net_recv(fd, data, n, flags, a, al);
     if ((!data && n) || (a && !al)) return sk_error(SK_EINVAL);
-    if (flags & ~(SK_MSG_DONTWAIT | SK_MSG_PEEK)) return sk_error(SK_EOPNOTSUPP);
+    if (flags & ~(SK_MSG_DONTWAIT | SK_MSG_PEEK | SK_MSG_WAITALL)) return sk_error(SK_EOPNOTSUPP);
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
     dm_host_mutex_lock(&g_efd_m); long r = -1; int err = 0;
+    if (g_efd[s].used == SK_TCP) {
+        if (!g_efd[s].connected || !g_efd[s].pipe) { err = SK_ENOTCONN; goto done; }
+        if (!n) { r = 0; goto done; }
+        uint64_t gen = g_efd[s].generation, start = guest_ns();
+        size_t total = 0;
+        for (;;) {
+            if (g_efd[s].used != SK_TCP || g_efd[s].generation != gen) { err = SK_EBADF; break; }
+            if (g_efd[s].shut_read) { r = (long)total; break; }
+            sk_pipe *pipe = g_efd[s].pipe;
+            int side = g_efd[s].pipe_side, peer = 1 - side;
+            if (!pipe) { err = SK_ENOTCONN; break; }
+            if (pipe->len[side]) {
+                size_t got = sk_pipe_read_locked(pipe, side, (uint8_t *)data + total, n - total, !!(flags & SK_MSG_PEEK));
+                total += got;
+                if (!(flags & SK_MSG_PEEK)) pthread_cond_broadcast(&g_efd_c);
+                if ((flags & SK_MSG_PEEK) || !(flags & SK_MSG_WAITALL) || total == n) {
+                    if (al) *al = 0;
+                    r = (long)total; break;
+                }
+                continue;
+            }
+            if (pipe->shut_write[peer] || pipe->closed[peer]) {
+                if (total && al) *al = 0;
+                r = (long)total; break;
+            }
+            if (flags & SK_MSG_DONTWAIT || g_efd[s].flags & SK_NONBLOCK) {
+                if (total) { if (al) *al = 0; r = (long)total; }
+                else err = SK_EAGAIN;
+                break;
+            }
+            int64_t left = g_efd[s].recv_timeout ? g_efd[s].recv_timeout - (int64_t)(guest_ns() - start) : 100000000;
+            if (left <= 0) {
+                if (total) { if (al) *al = 0; r = (long)total; }
+                else err = SK_EAGAIN;
+                break;
+            }
+            if (dm_detclock_enabled() && left > 1000000) left = 1000000;
+            dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left);
+        }
+        goto done;
+    }
     if (g_efd[s].used != SK_UDP) { err = SK_EBADF; goto done; }
+    if (flags & SK_MSG_WAITALL) { err = SK_EOPNOTSUPP; goto done; }
     uint64_t gen = g_efd[s].generation, start = guest_ns();
     for (;;) {
         if (g_efd[s].used != SK_UDP || g_efd[s].generation != gen) { err = SK_EBADF; break; }
@@ -490,8 +700,22 @@ static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open, const uint64_t gen
         p[i].revents = 0; int s = sk_slot(p[i].fd);
         if (s < 0 || !(open >> s & 1)) continue;
         if (!g_efd[s].used || g_efd[s].generation != generation[s]) { p[i].revents = SK_POLLNVAL; ready++; continue; }
-        if (g_efd[s].used == SK_EFD ? g_efd[s].count != 0 : (g_efd[s].head != NULL || g_efd[s].shut_read)) p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
-        if (g_efd[s].used == SK_EFD || !g_efd[s].shut_write) p[i].revents |= p[i].events & (SK_POLLOUT | SK_POLLWRNORM);
+        if (g_efd[s].used == SK_TCP) {
+            if (g_efd[s].listening) {
+                if (g_efd[s].accept_head) p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
+            } else if (g_efd[s].connected && g_efd[s].pipe) {
+                sk_pipe *pipe = g_efd[s].pipe;
+                int side = g_efd[s].pipe_side, peer = 1 - side;
+                if (pipe->len[side] || pipe->shut_write[peer] || pipe->closed[peer] || g_efd[s].shut_read)
+                    p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
+                if (!g_efd[s].shut_write && !pipe->shut_write[side] && !pipe->closed[peer] && pipe->len[peer] < pipe->max_cap[peer])
+                    p[i].revents |= p[i].events & (SK_POLLOUT | SK_POLLWRNORM);
+                if (pipe->closed[peer]) p[i].revents |= SK_POLLHUP;
+            }
+        } else {
+            if (g_efd[s].used == SK_EFD ? g_efd[s].count != 0 : (g_efd[s].head != NULL || g_efd[s].shut_read)) p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
+            if (g_efd[s].used == SK_EFD || !g_efd[s].shut_write) p[i].revents |= p[i].events & (SK_POLLOUT | SK_POLLWRNORM);
+        }
         if (p[i].revents) ready++;
     }
     return ready;
@@ -545,7 +769,7 @@ int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t 
     for (int k = 0; k < 3; k++) if (sets[k]) for (int fd = 0; fd < nfds; fd++) sets[k][fd >> 6] &= ~(1ull << (fd & 63));
     int n = 0;
     for (int i = 0; i < np; i++) {
-        int16_t gone = net ? (int16_t)(p[i].revents & (8 | 0x10)) : 0;   // a host socket's error or hangup makes a read or write return at once, so select reports it ready
+        int16_t gone = (int16_t)(p[i].revents & (SK_POLLERR | SK_POLLHUP));   // an error or hangup makes a read or write return at once, so select reports it ready
         if ((p[i].revents & (SK_POLLIN | SK_POLLRDNORM) || (gone && p[i].events & SK_POLLIN)) && r) { r[p[i].fd >> 6] |= 1ull << (p[i].fd & 63); n++; }
         if ((p[i].revents & SK_POLLOUT || (gone && p[i].events & SK_POLLOUT)) && w) { w[p[i].fd >> 6] |= 1ull << (p[i].fd & 63); n++; }
         if (p[i].revents & SK_POLLPRI && e) { e[p[i].fd >> 6] |= 1ull << (p[i].fd & 63); n++; }
@@ -555,8 +779,57 @@ int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t 
 SKF("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", h_sk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
 SKF("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", h_sk_Bind, int s, const void *a, unsigned n) { return dm_sk_bind(s, a, n); }
 SKF("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", h_sk_Connect, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
-int dm_sk_listen(int fd, int backlog) { return sk_net(fd) ? dm_net_listen(fd, backlog) : sk_fail(); }
-int dm_sk_accept(int fd, void *a, unsigned *n) { return sk_net(fd) ? dm_net_accept(fd, a, n) : sk_fail(); }
+int dm_sk_listen(int fd, int backlog) {
+    if (sk_net(fd)) return dm_net_listen(fd, backlog);
+    int s = sk_slot(fd);
+    if (s < 0) return sk_error(SK_EBADF);
+    dm_host_mutex_lock(&g_efd_m); int err = 0;
+    if (g_efd[s].used != SK_TCP) err = g_efd[s].used == SK_UDP ? SK_EOPNOTSUPP : SK_EBADF;
+    else if (g_efd[s].connected) err = SK_EINVAL;
+    else if (!g_efd[s].port && (err = sk_bind_locked(s, 0, 0))) {}
+    else {
+        g_efd[s].listening = 1;
+        g_efd[s].backlog = backlog <= 0 ? 1 : backlog > SK_BACKLOG_MAX ? SK_BACKLOG_MAX : backlog;
+    }
+    pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
+}
+int dm_sk_accept(int fd, void *a, unsigned *n) {
+    if (sk_net(fd)) return dm_net_accept(fd, a, n);
+    if (a && !n) return sk_error(SK_EINVAL);
+    int s = sk_slot(fd);
+    if (s < 0) return sk_error(SK_EBADF);
+    dm_host_mutex_lock(&g_efd_m); int r = -1, err = 0;
+    if (g_efd[s].used != SK_TCP) { err = g_efd[s].used == SK_UDP ? SK_EOPNOTSUPP : SK_EBADF; goto done; }
+    if (!g_efd[s].listening) { err = SK_EINVAL; goto done; }
+    uint64_t gen = g_efd[s].generation, start = guest_ns();
+    for (;;) {
+        if (g_efd[s].used != SK_TCP || g_efd[s].generation != gen || !g_efd[s].listening) { err = SK_EBADF; break; }
+        if (g_efd[s].accept_head) {
+            int acc = sk_new_locked(SK_TCP);
+            if (acc < 0) { err = -acc; break; }
+            sk_pipe *pipe = g_efd[s].accept_head;
+            g_efd[s].accept_head = pipe->accept_next;
+            if (!g_efd[s].accept_head) g_efd[s].accept_tail = NULL;
+            pipe->accept_next = NULL; g_efd[s].accept_count--;
+            g_efd[acc].pipe = pipe; g_efd[acc].pipe_side = 1; g_efd[acc].connected = 1; g_efd[acc].accepted = 1;
+            g_efd[acc].flags = g_efd[s].flags; g_efd[acc].reuse = g_efd[s].reuse;
+            g_efd[acc].rcvbuf = g_efd[s].rcvbuf; g_efd[acc].sndbuf = g_efd[s].sndbuf;
+            g_efd[acc].nodelay = g_efd[s].nodelay; g_efd[acc].keepalive = g_efd[s].keepalive;
+            g_efd[acc].nosigpipe = g_efd[s].nosigpipe; g_efd[acc].no_offload = g_efd[s].no_offload;
+            g_efd[acc].addr = pipe->addr[1]; g_efd[acc].port = pipe->port[1];
+            g_efd[acc].peer_addr = pipe->addr[0]; g_efd[acc].peer_port = pipe->port[0];
+            sk_addr_write(a, n, g_efd[acc].peer_addr, g_efd[acc].peer_port);
+            r = DM_LOCAL_FD_BASE + acc; break;
+        }
+        if (g_efd[s].flags & SK_NONBLOCK) { err = SK_EAGAIN; break; }
+        int64_t left = g_efd[s].recv_timeout ? g_efd[s].recv_timeout - (int64_t)(guest_ns() - start) : 100000000;
+        if (left <= 0) { err = SK_EAGAIN; break; }
+        if (dm_detclock_enabled() && left > 1000000) left = 1000000;
+        dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left);
+    }
+done:
+    pthread_mutex_unlock(&g_efd_m); return r < 0 ? sk_error(err) : r;
+}
 SKF("_ZN2nn6socket6ListenEii", h_sk_Listen, int s, int n) { return dm_sk_listen(s, n); }
 SKF("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", h_sk_Accept, int s, void *a, unsigned *n) { return dm_sk_accept(s, a, n); }
 SKF("_ZN2nn6socket5CloseEi", h_sk_Close, int s) { return dm_sk_close(s); }
@@ -575,12 +848,27 @@ HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "name resolution: IPv4 literals
 HLE_FORCE("_ZN2nn6socket12SetAllocatorEPNS_14MemoryResourceE", "socket library allocator; no guest session", Result, h_sk_SetAlloc, void *r) { (void)r; return RES_OK; }
 SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
 // The C library's poll (SDK 21's nnmusl, Star Fox): it needs the socket state of the initialization cut above and fails with EFAULT without it, which the game's loop takes as fatal, so it goes
-// to the host's Poll too
-SKF("poll", h_libc_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
+// to the host's Poll too. SDK 21+ nnmusl socket()/accept() tag returned fds with 0x03030000 and nnmusl poll() strips & 0xffff before calling nn::socket::Poll; strip the tag on a scratch copy
+// so caller pollfd.fd stays intact and both tagged (nnmusl socket) and untagged (nn::socket::*) descriptors work in offline and network modes.
+SKF("poll", h_libc_Poll, void *f, unsigned long n, int t) {
+    sk_pollfd *p = f;
+    if (!p || !n || n > DM_NET_FD_END) return dm_sk_poll(f, n, t);
+    int tagged = 0;
+    for (unsigned long i = 0; i < n; i++) if (p[i].fd >= 0 && (p[i].fd & SK_NNMUSL_TAG_MASK) == SK_NNMUSL_SOCK_TAG) { tagged = 1; break; }
+    if (!tagged) return dm_sk_poll(f, n, t);
+    sk_pollfd stack_tmp[EFD_MAX], *tmp = stack_tmp, *heap = NULL;
+    if (n > EFD_MAX) { heap = malloc(n * sizeof *heap); if (!heap) return sk_error(12); tmp = heap; }
+    for (unsigned long i = 0; i < n; i++) tmp[i] = (sk_pollfd){sk_untag(p[i].fd), p[i].events, 0};
+    int r = dm_sk_poll(tmp, n, t);
+    if (r >= 0) for (unsigned long i = 0; i < n; i++) p[i].revents = tmp[i].revents;
+    free(heap);
+    return r;
+}
 // SDK nnmusl's multi-purpose POSIX descriptor operations (close, fcntl, read, write) consult nnmusl's internal fd table (kind == 4 for sockets, e.g. SDK 22 sdk+0x9e040) before
-// forwarding to nn::socket. Because dm_sk_socket / dm_net_socket replace nn::socket::Socket without populating nnmusl's table, calling POSIX fcntl/close/read/write on a host
-// socket (Unity 6 baselib_Socket / UnityTransport in Chained Beasts, main+0x1c92238) fails with EBADF in nnmusl. Route open host socket descriptors to dm_sk_* and forward all
-// other descriptors (stdio and regular open() files in 0..63) to the SDK's own C library function. h_libc_Fcntl is non-variadic because AAPCS64 passes the 3rd arg in x2.
+// forwarding to nn::socket, or (SDK 21) strip the 0x03030000 socket tag. Because dm_sk_socket / dm_net_socket replace nn::socket::Socket without populating nnmusl's table, calling
+// POSIX fcntl/close/read/write on a host socket (Unity 6 baselib_Socket / UnityTransport in Chained Beasts, main+0x1c92238) fails with EBADF in nnmusl. Route open host socket
+// descriptors (raw or 0x03030000-tagged) to dm_sk_* and forward all other descriptors (stdio and regular open() files in 0..63) to the SDK's own C library function.
+// h_libc_Fcntl is non-variadic because AAPCS64 passes the 3rd arg in x2.
 static void *sk_orig_sym(_Atomic uintptr_t *slot, const char *name) {
     uintptr_t p = atomic_load_explicit(slot, memory_order_acquire);
     if (!p) {
@@ -591,22 +879,26 @@ static void *sk_orig_sym(_Atomic uintptr_t *slot, const char *name) {
     return p == 1 ? NULL : (void *)p;
 }
 HLE_FORCE("close", "host socket close when fd is a host socket, else SDK nnmusl close", int, h_libc_Close, int fd) {
-    if (sk_owns_open(fd)) return dm_sk_close(fd);
+    int u = sk_untag(fd);
+    if (sk_owns_open(u)) return dm_sk_close(u);
     static _Atomic uintptr_t orig; int (*fn)(int) = sk_orig_sym(&orig, "close");
     return fn ? fn(fd) : sk_error(SK_EBADF);
 }
 HLE_FORCE("fcntl", "host socket fcntl when fd is a host socket, else SDK nnmusl fcntl", int, h_libc_Fcntl, int fd, int cmd, intptr_t arg) {
-    if (sk_owns_open(fd)) return dm_sk_fcntl(fd, cmd, (int)arg);
+    int u = sk_untag(fd);
+    if (sk_owns_open(u)) return dm_sk_fcntl(u, cmd, (int)arg);
     static _Atomic uintptr_t orig; int (*fn)(int, int, intptr_t) = sk_orig_sym(&orig, "fcntl");
     return fn ? fn(fd, cmd, arg) : sk_error(SK_EBADF);
 }
 HLE_FORCE("read", "host socket/EventFd read when fd is a host socket, else SDK nnmusl read", long, h_libc_Read, int fd, void *buf, unsigned long n) {
-    if (sk_owns_open(fd)) return dm_sk_read(fd, buf, n);
+    int u = sk_untag(fd);
+    if (sk_owns_open(u)) return dm_sk_read(u, buf, n);
     static _Atomic uintptr_t orig; long (*fn)(int, void *, unsigned long) = sk_orig_sym(&orig, "read");
     return fn ? fn(fd, buf, n) : sk_error(SK_EBADF);
 }
 HLE_FORCE("write", "host socket/EventFd write when fd is a host socket, else SDK nnmusl write", long, h_libc_Write, int fd, const void *buf, unsigned long n) {
-    if (sk_owns_open(fd)) return dm_sk_write(fd, buf, n);
+    int u = sk_untag(fd);
+    if (sk_owns_open(u)) return dm_sk_write(u, buf, n);
     static _Atomic uintptr_t orig; long (*fn)(int, const void *, unsigned long) = sk_orig_sym(&orig, "write");
     return fn ? fn(fd, buf, n) : sk_error(SK_EBADF);
 }

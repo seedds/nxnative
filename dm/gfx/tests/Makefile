@@ -1011,7 +1011,7 @@ t_image_attachment_store: $(OBJ_DIR)/t/t_image_attachment_store.m.o $(MTL_T_OBJ)
 check_t_image_attachment_store: RUN_ENV = MTL_DEBUG_LAYER=1
 t_image_primitive_id: $(OBJ_DIR)/t/t_image_primitive_id.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-t_unwritten_store: $(OBJ_DIR)/t/t_unwritten_store.m.o $(MTL_T_OBJ)
+t_unwritten_store: $(OBJ_DIR)/t/t_unwritten_store.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_unwritten_store: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1
 t_upgrade_alias: $(OBJ_DIR)/t/t_upgrade_alias.m.o $(MTL_T_OBJ)

@@ -3821,6 +3821,7 @@ typedef struct {
     int late_res;           // open pass has a draw reading memory in a stage after the vertex stage
     int vdraws;             // draws since last vertex-stage barrier (bit 0 vertex, bit 1 task/mesh)
     uint16_t att_wrote;     // planes cleared or written in this pass (FB_DS_* bits, colour slot k at bit k + 2)
+    uint16_t unused_dc;     // attachments (0..7 color, 8 depth, 9 stencil) opened with MTLLoadActionDontCare by pass_unused_load_mask; any draw or clear touching one splits the pass first
 } nvn_rp_state_t;
 static nvn_rp_state_t g_rp;
 static uint64_t g_order_vbar;   // ordering barriers kept inside the pass as a vertex-to-vertex barrier (prog_swrites)
@@ -12718,8 +12719,12 @@ static uint64_t g_fb_bar;       // cache-invalidating game barriers so far (text
 static uint64_t g_fb_tex_bar;   // texture-cache-invalidating game barriers so far (excludes INVALIDATE_SHADER alone)
 static uint64_t g_pass_fb_bar;  // g_fb_bar when the current render pass opened
 static uint64_t g_rt_sub_n, g_rt_sub_depth_n;
-@class NvProg;
+@class NvProg; @class NvShader;
 static int rt_depth_preattach_try(p_set_rt *out_super);
+static uint32_t pass_draw_used_mask_shaders(__unsafe_unretained NvShader *vs, __unsafe_unretained NvShader *fs,
+                                            const chmask_st *cm, const color_st *col,
+                                            const ds_st *ds, const p_depth_bounds *dbnd,
+                                            int rast_discard, uint32_t load_mask);
 static uint32_t pass_unused_load_mask(uint32_t load_mask);
 static const p_draw *g_fd_dw; static const p_draw_idx *g_fd_di; static __unsafe_unretained NvProg *g_fd_pr;
 static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_t load_mask);
@@ -13491,7 +13496,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
 static void *rp_begin_ex_ref(int clear_only);
 #define rp_begin_ex(clear_only) ((__bridge id<MTL4RenderCommandEncoder>)rp_begin_ex_ref(clear_only))
 static NSUInteger g_rp_aw; static int g_rp_whole;
-static id<MTL4RenderCommandEncoder> rp_begin(void) { if (g_enc && g_rp_aw) rp_end(); g_rp_whole = 1; id<MTL4RenderCommandEncoder> e = rp_begin_ex(0); g_rp_whole = 0; return e; }   // the callers draw anywhere in the target (see g_rp_aw)
+static id<MTL4RenderCommandEncoder> rp_begin(void) { if (g_enc && (g_rp_aw || g_rp.unused_dc)) rp_end(); g_rp_whole = 1; id<MTL4RenderCommandEncoder> e = rp_begin_ex(0); g_rp_whole = 0; return e; }   // the callers draw anywhere in the target (see g_rp_aw, g_rp.unused_dc)
 static void *rp_begin_ex_(int clear_only);
 static void *rp_begin_ex_ref(int clear_only) { AP_B; void *e = rp_begin_ex_(clear_only); AP_E(1); return e; }
 static void bare_dims(NSUInteger *w, NSUInteger *h);
@@ -13748,6 +13753,7 @@ static void *rp_begin_ex_(int clear_only) {
             load_mask |= 1u << 9;
         if (load_mask) {
             unused_dc = pass_unused_load_mask(load_mask);
+            g_rp.unused_dc = (uint16_t)unused_dc;
             for (int i = 0; i < R.rt.n && i < 8; i++)
                 if (unused_dc >> i & 1) pd.colorAttachments[i].loadAction = MTLLoadActionDontCare;
             if (unused_dc & (1u << 8)) pd.depthAttachment.loadAction = MTLLoadActionDontCare;
@@ -32261,7 +32267,7 @@ static int rt_ncolor(const p_set_rt *a) { int n = a->n; while (n > 0 && !a->colo
 // Xenoblade Chronicles: Definitive Edition binds its 8-target G-buffer for each character's skinning draw, then the first 5 of them with the same depth for the character's draws
 static int rtsub_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_SUBSET", 1); if (!m) MLOG("DM_NVN_RT_SUBSET=0: a leading part of the open pass's targets begins a pass of its own"); } return sw_on(m); }
 static int rt_sub_depth_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_SUB_DEPTH", 1); if (!m) MLOG("DM_NVN_RT_SUB_DEPTH=0: depth-drop and depth-preattach pass continuations are off"); } return sw_on(m); }
-static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
+static int rt_leads(const p_set_rt *a, const p_set_rt *b) {   // the targets alone: all a scan can compare before the pass is open (g_pass still describes the one before it)
     int na = rt_ncolor(a), nb = rt_ncolor(b);
     int depth_drop = rt_sub_depth_on() && a->depth != NULL && b->depth == NULL;
     if (nb < 1 || nb > na) return 0;
@@ -32269,9 +32275,12 @@ static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
     if (nb == na && !depth_drop) return 0;
     p_set_rt x = *a; x.n = nb; for (int k = nb; k < 8; k++) { x.color[k] = NULL; x.has_cview[k] = 0; }
     if (depth_drop) { x.depth = NULL; x.has_dview = 0; }
-    if (!rt_same(&x, b)) return 0;
+    return rt_same(&x, b);
+}
+static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
+    if (!rt_leads(a, b)) return 0;
     NSUInteger bw = 0, bh = 0; uint32_t bsamp = 0;
-    for (int k = 0; k < nb; k++) {
+    for (int k = 0, nb = rt_ncolor(b); k < nb; k++) {
         const tex_t *t = b->color[k]; if (!t || rt_dup_slot(b, k) || nvn_fmt_bc(t->d.format)) continue;
         uint32_t lv = b->has_cview[k] && b->cview[k].set_levels ? b->cview[k].base_level : 0, w = 0, h = 0;
         tex_lsize(t, lv, &w, &h, NULL); bw = bw ? MIN(bw, w) : w; bh = bh ? MIN(bh, h) : h; bsamp = t->d.samples > 1 ? gpu_samples((uint32_t)t->d.samples) : 1;
@@ -37855,6 +37864,20 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         PD("M %llu dual-source MRT pass split (dual_c0 %d -> %d)", g_stat_pass, g_rp.dual_c0, dual_c0);
         rp_end();
     }
+    if (__builtin_expect(g_enc && g_rp.unused_dc, 0)) {
+        // An attachment opened with DontCare by pass_unused_load_mask has no tile contents in this pass.
+        // If a later draw (for example from a coalesced submission) needs it, close this pass first so
+        // sd_finish elides its unwritten store and the next pass loads the intact DRAM contents.
+        uint32_t need = (g_mtk.on || g_geo_mesh.on || g_pvm.on || g_wl.on || g_geo_program ||
+                         g_fb_n || g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq ||
+                         !pr || pr->sh[2] || pr->sh[3] || pr->sh[4])
+            ? g_rp.unused_dc
+            : pass_draw_used_mask_shaders(pr->sh[0], pr->sh[1], &S.chmask, &S.color, &S.ds, &S.dbnd, S.rast_discard, g_rp.unused_dc);
+        if (need) {
+            PD("M %llu draw uses an attachment opened without load (%#x); pass split here", g_stat_pass, need);
+            rp_end();
+        }
+    }
     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
     if (R.has_sc && !g_enc && !S.rast_discard && !(R.sc.x <= 0 && R.sc.y <= 0 && (long)R.sc.x + R.sc.w > 0 && (long)R.sc.y + R.sc.h > 0)) {
@@ -38604,10 +38627,11 @@ static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
     }
     return ps;
 }
+// An empty direct grid invokes no shader and changes no resources. Metal
+// rejects it; indirect counts belong to the GPU and are left untouched.
+static int dispatch_empty(const p_dispatch *dp) { return !dp->ind && (!dp->x || !dp->y || !dp->z); }
 static void dispatch_(const p_dispatch *dp) {
-    // An empty direct grid invokes no shader and changes no resources. Metal
-    // rejects it; indirect counts belong to the GPU and are left untouched.
-    if (!dp->ind && (!dp->x || !dp->y || !dp->z)) return;
+    if (dispatch_empty(dp)) return;
     g_wr_epoch++; g_mdx_epoch++;
     if (!S.cprog) { RED_ONCE(27, "no program bound before the dispatch"); return; }
     // DispatchComputeIndirect: the group counts {x, y, z} at ind (MTLDispatchThreadgroupsIndirectArguments) are usually written by the GPU earlier in the frame; Metal reads them when the dispatch runs
@@ -38707,10 +38731,11 @@ static void dispatch_(const p_dispatch *dp) {
     bufsnap_after(cs, ce);
 }
 // Image stores into a side of a compressed-alias pair (image_prepare noted them) go into its other side when the dispatch is encoded, also one the host's own kernels took over
-// (ndve_engine_dispatch, up_mfx_encode return early): left waiting, its copy came after the next pass, which may read the other side. Not while a draw's pass is open (a dispatch
-// that encoded nothing: its notes are the pass's, copied when it ends)
+// (ndve_engine_dispatch, up_mfx_encode return early): left waiting, its copy came after the next pass, which may read the other side. Not while a draw's pass is open (an empty
+// dispatch: its notes are the pass's, copied when it ends)
 static void dispatch(const p_dispatch *dp) {
     dispatch_(dp);
+    if (g_enc && !dispatch_empty(dp)) rp_end();   // one skipped for an error ends the pass too, matching pass_unused_load_mask
     if (g_nbcp && !g_enc) bcp_flush();
     if (g_nua_pend && !g_enc) ua_flush(0);
 }
@@ -42132,17 +42157,11 @@ static int sh_has_mem_write(__unsafe_unretained NvShader *sh) {
     }
     return 0;
 }
-static uint32_t pass_draw_used_mask(const prog_t *const bst[5], const chmask_st *cm, const color_st *col,
-                                    const ds_st *ds, const p_depth_bounds *dbnd, int rast_discard, uint32_t load_mask) {
-    if (bst[2] || bst[3] || bst[4]) return load_mask;
-    if (!bst[0]) return 0;
-    __unsafe_unretained NvProg *p0 = bst[0]->serial ? serial_get(bst[0]->serial) : nil;
-    if (!p0) return load_mask;
-    __unsafe_unretained NvShader *vs = p0->sh[0];
+static uint32_t pass_draw_used_mask_shaders(__unsafe_unretained NvShader *vs, __unsafe_unretained NvShader *fs,
+                                            const chmask_st *cm, const color_st *col,
+                                            const ds_st *ds, const p_depth_bounds *dbnd,
+                                            int rast_discard, uint32_t load_mask) {
     if (!vs) return 0;
-    __unsafe_unretained NvProg *p1 = bst[1] ? (bst[1] == bst[0] ? p0 : (bst[1]->serial ? serial_get(bst[1]->serial) : nil)) : nil;
-    if (bst[1] && !p1) return load_mask;
-    __unsafe_unretained NvShader *fs = p1 ? p1->sh[1] : nil;
     if (sh_has_mem_write(vs) || sh_has_mem_write(fs)) return load_mask;
     if (rast_discard) return 0;
     uint32_t used = 0;
@@ -42161,6 +42180,19 @@ static uint32_t pass_draw_used_mask(const prog_t *const bst[5], const chmask_st 
     if (ds->dt || ds->dw || dbnd->on) used |= load_mask & (1u << 8);
     if (ds->st) used |= load_mask & (1u << 9);
     return used;
+}
+static uint32_t pass_draw_used_mask(const prog_t *const bst[5], const chmask_st *cm, const color_st *col,
+                                    const ds_st *ds, const p_depth_bounds *dbnd, int rast_discard, uint32_t load_mask) {
+    if (bst[2] || bst[3] || bst[4]) return load_mask;
+    if (!bst[0]) return 0;
+    __unsafe_unretained NvProg *p0 = bst[0]->serial ? serial_get(bst[0]->serial) : nil;
+    if (!p0) return load_mask;
+    __unsafe_unretained NvShader *vs = p0->sh[0];
+    if (!vs) return 0;
+    __unsafe_unretained NvProg *p1 = bst[1] ? (bst[1] == bst[0] ? p0 : (bst[1]->serial ? serial_get(bst[1]->serial) : nil)) : nil;
+    if (bst[1] && !p1) return load_mask;
+    __unsafe_unretained NvShader *fs = p1 ? p1->sh[1] : nil;
+    return pass_draw_used_mask_shaders(vs, fs, cm, col, ds, dbnd, rast_discard, load_mask);
 }
 static uint32_t pf_chan_bits(MTLPixelFormat f) {
     switch (f) {
@@ -42461,6 +42493,8 @@ static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_
 // Bounded, zero-malloc scan of the pass about to open: returns the subset of load_mask (bits 0..7 color, 8 depth, 9 stencil)
 // that no draw in this pass reads or writes, so those attachments can take MTLLoadActionDontCare (pairing with sd_finish's
 // MTLStoreActionDontCare to avoid DRAM tile traffic while keeping attachment formats and PSOs identical).
+// Accurate within the current command list (scanning past ops that can no-op and comparing leading target prefixes by targets
+// alone), and backed by g_rp.unused_dc so a later draw or mid-pass clear from a coalesced submission splits the pass cleanly.
 static uint32_t pass_unused_load_mask(uint32_t load_mask) {
     if (g_fb_n || g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq ||
         !g_exec_next || g_ret_n > 8 || g_geo_program || g_mtk.on || g_geo_mesh.on || g_pvm.on || g_wl.on)
@@ -42480,13 +42514,10 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
     for (int guard = 0; guard < 128; guard++) {
         int prev_rest = op.rest_i;
         if (!op_next(&op, &q, &hq, &aq)) {
-            g_rt_diff = saved_diff;
-            // Reaching the end of the current lookahead leaves g_enc open across OP_END so nq_worker can
-            // coalesce another NQ_COMMANDS node into this pass; only a clean end with a pending deferred
-            // unbind (which exec_drain_pending(OP_END) flushes before mtl_exec returns) proves the pass ends.
-            return (!op.bad && unb) ? (load_mask & ~used) : 0;
+            if (op.bad) goto bail;
+            goto ends;
         }
-        if (unb && (op.rest_i != prev_rest || !unb_keeps(hq.op))) { g_rt_diff = saved_diff; return load_mask & ~used; }
+        if (unb && (op.rest_i != prev_rest || !unb_keeps(hq.op))) goto ends;
         switch (hq.op) {
             case OP_BIND_PROGRAM:
                 bst_apply_bind(bst, aq);
@@ -42520,36 +42551,28 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
                 const p_set_rt *r = aq;
                 int empty = !r->depth;
                 for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
-                if (empty) { if (!can_unb) { g_rt_diff = saved_diff; return load_mask & ~used; } unb = 1; break; }
+                if (empty) { if (!can_unb) goto ends; unb = 1; break; }
                 unb = 0;
-                if (can_cont && (rt_same(cur, r) || (can_sub && rt_prefix(cur, r)))) break;
-                g_rt_diff = saved_diff;
-                return load_mask & ~used;
+                if (can_cont && (rt_same(cur, r) || (can_sub && rt_leads(cur, r)))) break;
+                goto ends;
             }
-            case OP_DISPATCH: {
-                const p_dispatch *dp = aq;
-                if (csh_has(q) || (!dp->ind && (!dp->x || !dp->y || !dp->z))) break;
-                g_rt_diff = saved_diff;
-                return load_mask & ~used;
-            }
+            case OP_DISPATCH:
+                if (csh_has(q) || dispatch_empty(aq)) break;
+                goto ends;
             case OP_COPY_B2T:
                 if (!((const p_copy_b2t *)aq)->tex) break;
-                g_rt_diff = saved_diff;
-                return load_mask & ~used;
-            case OP_COPY_T2T: {
-                const p_copy_t2t *c = aq;
-                if (!c->src || !c->dst) break;
-                g_rt_diff = saved_diff;
-                return load_mask & ~used;
-            }
+                goto ends;
+            case OP_COPY_T2T:
+                if (!((const p_copy_t2t *)aq)->src || !((const p_copy_t2t *)aq)->dst) break;
+                goto ends;
             case OP_CLEAR_BUF:
                 if (!((const p_clear_buf *)aq)->size) break;
-                g_rt_diff = saved_diff;
-                return load_mask & ~used;
+                goto ends;
             case OP_COPY_T2B: case OP_CLEAR_TEX: case OP_DLSS:
-                g_rt_diff = saved_diff;
-                return load_mask & ~used;
+                goto ends;
+            // These can do nothing (switched off, empty, no-op relocate) and leave the pass open
             case OP_DRAW_TEX: case OP_AS_BUILD: case OP_AS_COPY: case OP_RT_DISPATCH:
+                break;
             case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_TF_STATE:
                 goto bail;
             case OP_UPDATE_UB: case OP_COPY_B2B: case OP_BARRIER: case OP_SCISSOR:
@@ -42564,8 +42587,10 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
         }
     }
 bail:
+    used = load_mask;
+ends:
     g_rt_diff = saved_diff;
-    return 0;
+    return load_mask & ~used;
 }
 #include "nvn_accel.inc"
 #include "nvn_raytrace_dispatch.inc"

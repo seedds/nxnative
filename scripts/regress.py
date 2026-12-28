@@ -55,6 +55,7 @@
 #   {"schema": "nxnative-regress/1", "command", "mode": "quick"|"full", "status", "exit", "started", "secs", "machine": {model, gpu, macos, xcode},
 #    "baseline": {"rev", "sha"}, "candidate": {"rev", "sha", "dirty"},
 #    "games": {<title ID>: {"name", "status", "reasons": [text], "known": [text], "secs": {"chain", "smoke"},
+#       "baseline_reused": bool (check only, once the smoke baseline is loaded),
 #       "chain": {"kind": "nvn"|"vk"|"gl", "baseline": BUILD, "candidate": BUILD, "newly_failing": [{"key", "status", "error"}], "added_failing": [same],
 #                 "newly_passing": [key],
 #                 "changed": {"msl", "reflection", "variants", "shaders", "keys": [key, at most 200]}, "added": n, "removed": n,
@@ -1914,11 +1915,13 @@ def cmd_check(a, smoke=True):
                 context = smoke_context(g, bart, route, a, rep['machine'])
                 if bf.is_file() and json.loads(bf.read_text()).get('context') != context:
                     say(f'  {g.id}: the stored {mode} baseline of {base.id} has different inputs or run settings: recording it again'); bf.unlink()
-                if not bf.is_file():
+                baseline_reused = bf.is_file()
+                if not baseline_reused:
                     say(f'  {g.id}: no stored {mode} baseline for {base.id}: recording it')
                     runs = smoke_series(g, base, bart, route, a.quick, 'baseline', a, a.runs)
                     bf.parent.mkdir(parents=True, exist_ok=True); bf.write_text(json.dumps({'route': route, 'runs': runs, 'tree': base.id, 'context': context}, indent=1))
                 bruns = json.loads(bf.read_text())['runs']
+                gr['baseline_reused'] = baseline_reused
                 cruns = smoke_series(g, cand, cart, route, a.quick, 'candidate', a, a.runs)
                 lv, known, d = smoke_diff(bruns, cruns, route)
                 for k, v in lv.items(): levels[k] += v
@@ -2266,6 +2269,7 @@ def report_md(rep):
         for x in d.get('new_red', [])[:15]: L.append(f"  - new RED ×{x['count']}: `{x['text']}`")
         if d.get('shots'): L.append('  - screenshots (s: dHash bits / RGB diff / baseline noise): ' + ', '.join(f"{t}: {v['dhash_bits']}/{v['rgb_diff']}/{v['baseline_noise']}" for t, v in d['shots'].items()))
         sm = g.get('smoke') or {}
+        if g.get('baseline_reused'): L.append('  - reused the stored smoke baseline')
         for label in ('baseline', 'candidate'):
             for r in sm.get(label, []):
                 pb = r.get('prebuild') or {}

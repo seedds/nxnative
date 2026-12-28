@@ -247,6 +247,35 @@ lets_go_frame_period_binding = [{
 }]
 
 
+def _swsh_material_time():
+    """Keep whole frames except for the three scrolling/rotating skybox tracks."""
+    words = []
+
+    def compare(offset, name, instruction):
+        # The material binder stores its 64-bit name hashes in the track.
+        name_hash = 0xcbf29ce484222645
+        for byte in name:
+            name_hash = (name_hash ^ byte) * 0x100000001b3 & 0xffffffffffffffff
+        words.append(nso_asm.LDRX(10, 20, offset // 8))
+        for part in range(4):
+            immediate = (name_hash >> (part * 16)) & 0xffff
+            words.append((0xf280000b if part else 0xd280000b) | (part << 21) | (immediate << 5))  # mov[k] x11
+        words.append(instruction)
+
+    # x20+0x10 is the material, +0x30 the parameter. Each cloud also has
+    # other UV tracks, so both names must match.
+    compare(0x10, b'skybox_01_cloud01_tp', nso_asm.CMPR(10, 11))
+    compare(0x10, b'skybox_01_cloud03_tp', 0xfa4b1144)  # ccmp x10, x11, #4, ne
+    compare(0x30, b'TranslateU0', 0xfa4b0140)           # ccmp x10, x11, #0, eq
+    words.append(0x1e290d00)                            # fcsel s0, s8, s9, eq
+    compare(0x10, b'skybox_01_cloud02_tp', nso_asm.CMPR(10, 11))
+    compare(0x30, b'RotateUV0', 0xfa4b0140)             # ccmp x10, x11, #0, eq
+    words.append(0x1e200d00)                            # fcsel s0, s8, s0, eq
+    # Respect the game's explicit whole-frame flag even on a matching track.
+    words.extend([0x3941428a, 0x7100015f, 0x1e290c00])  # ldrb w10, [x20, #0x50]; cmp w10, #0; fcsel s0, s0, s9, eq
+    return struct.pack(f'<{len(words)}I', *words).hex()
+
+
 def _locate_sword_shield_scheduler(module):
     """Locate Pokémon Sword/Shield's 60 Hz scheduler, .bseq sequence clock and material float evaluator structurally."""
     image = module.image
@@ -451,8 +480,14 @@ def _locate_sword_shield_scheduler(module):
         vec_tail = fws[vec_idx + 1:min(vec_idx + 25, len(fws))]
         if (0xd63f0100 in flt_tail and 0xbd005680 in flt_tail        # blr x8; str s0, [x20, #0x54]
                 and 0xd63f0100 in vec_tail and 0x3d801a80 in vec_tail):  # blr x8; str q0, [x20, #0x60]
-            eval_hits.append((start, (flt_idx * 4, '000d291e', '2041201e',
-                                      'sample material float tracks on whole 30 Hz frames at 60 fps')))
+            # Only use x10, x11 and NZCV where the following sub, ldrh and cmp
+            # overwrite them before use. Keep the existing cut on other layouts.
+            replacement = '2041201e'
+            reason = 'sample material float tracks on whole 30 Hz frames at 60 fps'
+            if list(flt_tail[:3]) == [0xcb08012a, 0x7940014b, 0x71001d7f]:
+                replacement = _swsh_material_time()
+                reason = 'sample whole material frames except for three skybox cloud tracks at 60 fps'
+            eval_hits.append((start, (flt_idx * 4, '000d291e', replacement, reason)))
     if len(eval_hits) != 1:
         raise MatchError(f'expected 1 Sword/Shield material evaluator, found {len(eval_hits)}')
     eval_fn, eval_cut = eval_hits[0]

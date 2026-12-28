@@ -1283,9 +1283,9 @@ class Registry(unittest.TestCase):
 
     def test_sword_shield_scheduler_structural_locator(self):
         # Sword and Shield share one structural fps_60 rule covering the scheduler constructor, both app period setters, the .bseq clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2)
-        # and the material float-track evaluator (whole-frame fmov s0, s9 at 60 fps). Every site must fail closed if its anchor or verification check breaks.
+        # and the material float-track evaluator. Every site must fail closed if its anchor or verification check breaks.
         import struct
-        from engine_patches import sword_shield_battle_timing, sword_shield_scheduler, sword_shield_ui_and_curves
+        from engine_patches import _swsh_material_time, sword_shield_battle_timing, sword_shield_scheduler, sword_shield_ui_and_curves
         from nso_asm import ADRP, LDRX
         from nso_match import resolve
 
@@ -1299,7 +1299,7 @@ class Registry(unittest.TestCase):
         self.assertTrue(callable(sword_shield_ui_and_curves.get('locate')))
         self.assertTrue(callable(sword_shield_battle_timing.get('locate')))
 
-        def make_img(*, cnt_off=0x7a4, bad_periods=False, bad_clock_step=False, bad_eval_save=False, split_vtable=False):
+        def make_img(*, cnt_off=0x7a4, eval_va=0x700, bad_periods=False, bad_clock_step=False, bad_eval_save=False, split_vtable=False):
             img = bytearray(0x6000)
             te = 0x3000
             struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'
@@ -1315,7 +1315,6 @@ class Registry(unittest.TestCase):
             upd_va = 0x2a0
             ctor_va = 0x300
             clock_va = 0x600
-            eval_va = 0x700
 
             # Period table
             p0, p1 = (16_666_667, 33_333_334) if not bad_periods else (16_666_667, 16_666_667)
@@ -1370,6 +1369,7 @@ class Registry(unittest.TestCase):
             eval_ws[0x37] = 0x39414288                                   # ldrb w8, [x20, #0x50]
             eval_ws[0x39] = 0x7100011f                                   # cmp w8, #0
             eval_ws[0x3b] = 0x1e290d00                                   # fcsel s0, s8, s9, eq
+            eval_ws[0x3c:0x3f] = [0xcb08012a, 0x7940014b, 0x71001d7f]   # overwrite x10, x11 and flags
             eval_ws[0x4e] = 0xd63f0100                                   # blr x8
             eval_ws[0x4f] = 0xbd005680                                   # str s0, [x20, #0x54]
             eval_ws[0x58] = 0x39414288
@@ -1412,8 +1412,8 @@ class Registry(unittest.TestCase):
             struct.pack_into('<iiiii', img, 0x24, dyn_va - 0x20, 0, 0, eh_hdr - 0x20, eh_hdr + 12 + len(fns) * 8 - 0x20)
             return img, te
 
-        for cnt_off in (0x7a0, 0x7a4):
-            img, te = make_img(cnt_off=cnt_off)
+        for cnt_off, eval_va in ((0x7a0, 0x700), (0x7a4, 0x1a40)):
+            img, te = make_img(cnt_off=cnt_off, eval_va=eval_va)
             fps_offs = set()
             # Without the battle/UI functions, the shared scheduler rule must still apply all 5 sites.
             cuts = resolve(img, te, [sword_shield_scheduler, sword_shield_ui_and_curves], report=lambda *_: None, fps_60=fps_offs)
@@ -1424,11 +1424,47 @@ class Registry(unittest.TestCase):
             self.assertEqual(by_off[0x28c], ('e2030032', '02008052'))
             self.assertEqual(by_off[0x2b0], ('e2030032', '02008052'))
             self.assertEqual(by_off[0x654], ('08090011', '08050011'))
-            self.assertEqual(by_off[0x700 + 0x3b * 4], ('000d291e', '2041201e'))
+            site = eval_va + 0x3b * 4
+            self.assertEqual(by_off[site], ('000d291e', _swsh_material_time()))
+            # If the two scratch registers or flags might be live, keep the whole-frame cut.
+            for index in range(3):
+                altered = bytearray(img)
+                struct.pack_into('<I', altered, site + 4 * (index + 1), 0xd503201f)
+                fallback = resolve(altered, te, [sword_shield_scheduler], report=lambda *_: None)
+                self.assertEqual([new for address, _, new, _ in fallback if address == site], ['2041201e'])
 
         for kwargs in ({'bad_periods': True}, {'bad_clock_step': True}, {'bad_eval_save': True}, {'split_vtable': True}):
             img, te = make_img(**kwargs)
             self.assertEqual(resolve(img, te, [sword_shield_scheduler], report=lambda *_: None), [])
+
+    @unittest.skipUnless(importlib.util.find_spec('unicorn'), 'optional ARM64 execution dependency: unicorn')
+    def test_sword_shield_cloud_tracks(self):
+        import struct
+        from engine_patches import _swsh_material_time
+
+        unicorn = importlib.import_module('unicorn')
+        arm = importlib.import_module('unicorn.arm64_const')
+        machine = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
+        code, track = 0x10000, 0x11000
+        machine.mem_map(code, 0x2000)
+        instructions = bytes.fromhex(_swsh_material_time())
+        machine.mem_write(code, instructions)
+        machine.reg_write(arm.UC_ARM64_REG_X20, track)
+        machine.reg_write(arm.UC_ARM64_REG_S8, 0x3fc00000)  # 1.5
+        machine.reg_write(arm.UC_ARM64_REG_S9, 0x3f800000)  # 1.0
+        # Bound material and parameter hashes observed in a Sword 1.3.2 wild battle.
+        cloud1, cloud2, cloud3 = 0xc27178227a2048cf, 0x68f73e1adc18ab38, 0x3ea334147c202a09
+        scroll, rotation, vertical = 0x0eb54e74fc217d10, 0xab1b537df968a543, 0x0ebf6074fc29f02b
+        allowed = {(cloud1, scroll), (cloud2, rotation), (cloud3, scroll)}
+        for material in (cloud1, cloud2, cloud3, 0xe69dcf21c3fcd76d, cloud1 ^ (1 << 48)):
+            for parameter in (scroll, rotation, vertical, scroll ^ (1 << 48)):
+                for whole in (0, 1):
+                    machine.mem_write(track + 0x10, struct.pack('<Q', material))
+                    machine.mem_write(track + 0x30, struct.pack('<Q', parameter))
+                    machine.mem_write(track + 0x50, bytes([whole]))
+                    machine.emu_start(code, code + len(instructions))
+                    fractional = not whole and (material, parameter) in allowed
+                    self.assertEqual(machine.reg_read(arm.UC_ARM64_REG_S0), 0x3fc00000 if fractional else 0x3f800000)
 
     def test_sword_shield_battle_ui_and_task_structural_locators(self):
         # Verify the structural locators and emitted instructions for SetTextSpeed, SetAutoWait, menu_repeat,

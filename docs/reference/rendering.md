@@ -3812,6 +3812,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** encode the pending clear before changing an attachment of that framebuffer. Unchanged attachments still allow the clear to fold into the next draw pass.
 - **Found on:** Timespinner 1.0.0 ([PR #1864](https://github.com/seedds/nxnative/pull/1864)). Empty layers were clearing the texture where the earlier layers had already been composed.
 
+### GL draws after an attachment change go into the old images
+
+- **Symptom:** a layer or an effect is drawn into the previous render target and its own target stays empty, or draws are still hidden by a depth buffer the game has detached. No red line. It needs a game that keeps one framebuffer object and changes its attachments with no clear, copy or readback between the draws.
+- **Cause:** `pass_ensure` keeps the open pass while `fb_gen` gives the same number: the sum of the framebuffer's change count and the counts of its images. `fb_attach_obj` added one for the change, but an image that left took its own count out of the sum: one for a renderbuffer with storage, one for a texture that was given another size. The two cancelled out.
+- **Fix:** `fb_attach_obj` ends the pass that is open on that framebuffer, as `fb_detach_obj` (deleted images) and `glDrawBuffers` do. While a pass is open its images stay the same ones, so the sum only grows and still shows new storage. Attaching the same image again keeps the pass.
+- **Check:** `t_gl_imports` (`test_framebuffer_attachment_change`, its GPU run): eight changes between two draws, with the pixels of both targets and the number of passes; five of them fail without the fix.
+- **Found on:** reading the code; no game is known to hit it.
+
 ### GL framebuffer sRGB conversion
 
 - **Symptom:** an sRGB framebuffer object still converts colour writes and blend reads with `GL_FRAMEBUFFER_SRGB` off, or the game's window stays dark with it on. In Tomb Raider's Remastered opening cave, nearly the entire image is black.

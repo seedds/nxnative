@@ -274,7 +274,9 @@ namespace Ryujinx.Graphics.Shader.Translation
                 Operation[] code = functions[i].Code;
                 if (rayTracing && i != 0)
                 {
-                    RayTracingControlFlow.ValidateOperations(code);
+                    ulong faddr = _program.GetFunctionById(i).Address;
+                    bool anyHit = RayTracingProgram.Entries.Any(e => e.Address == faddr && e.Stage == RayTracingStage.AnyHit);
+                    RayTracingControlFlow.ValidateOperations(code, anyHit);
                     code = NativeFunctionState.CheckLocalMemory(code, resourceManager.LocalMemoryId, Continuations.Fault,
                         RayTracingProgram.LocalMemoryBias, RayTracingProgram.LocalMemoryBytes);
                     code = NativeFunctionState.Lower(code, Continuations.Registers, Continuations.Fault);
@@ -373,7 +375,28 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             resourceManager.UnifyArrayTypes(funcs);   // nxnative
 
-            return Generate(
+            // Large RT libraries can exceed SPIR-V's 0x3fffff ID bound in a single
+            // module. Split into a driver shard + entry shards linked into one metallib.
+            if (rayTracing && Options.TargetLanguage == TargetLanguage.Spirv)
+            {
+                int entryCount = functions.Length - 1;
+                int CountOps(Function f)
+                {
+                    int n = 0;
+                    foreach (BasicBlock b in f.Blocks) n += b.Operations.Count;
+                    return n;
+                }
+                int totalOps = 0;
+                for (int i = 0; i < funcs.Count; i++) totalOps += CountOps(funcs[i]);
+                if (entryCount > 16 || totalOps > 250000)
+                {
+                    return GenerateShardedRt(
+                        funcs, entryCount, AttributeUsage, GetDefinitions(asCompute), Definitions,
+                        resourceManager, usedFeatures, clipDistancesWritten);
+                }
+            }
+
+            ShaderProgram single = Generate(
                 funcs,
                 AttributeUsage,
                 GetDefinitions(asCompute),
@@ -381,6 +404,96 @@ namespace Ryujinx.Graphics.Shader.Translation
                 resourceManager,
                 usedFeatures,
                 clipDistancesWritten);
+
+            if (rayTracing && Options.TargetLanguage == TargetLanguage.Spirv &&
+                single.BinaryCode != null && single.BinaryCode.Length >= 16 &&
+                BitConverter.ToUInt32(single.BinaryCode, 12) > 0x3fffffu)
+            {
+                return GenerateShardedRt(
+                    funcs, functions.Length - 1, AttributeUsage, GetDefinitions(asCompute), Definitions,
+                    resourceManager, usedFeatures, clipDistancesWritten);
+            }
+
+            return single;
+        }
+
+        private ShaderProgram GenerateShardedRt(
+            IReadOnlyList<Function> funcs,
+            int entryCount,
+            AttributeUsage attributeUsage,
+            ShaderDefinitions definitions,
+            ShaderDefinitions originalDefinitions,
+            ResourceManager resourceManager,
+            FeatureFlags usedFeatures,
+            byte clipDistancesWritten)
+        {
+            Function Named(Function f, string name) =>
+                new(f.Blocks, name, f.ReturnsValue, f.InArgumentsCount, f.OutArgumentsCount);
+            Function EmptyStub(string name)
+            {
+                BasicBlock b = new(0);
+                b.Operations.AddLast(new Operation(Instruction.Return, (Operand)null));
+                return new Function([b], name, false, 0, 0);
+            }
+            int CountOps(Function f)
+            {
+                int n = 0;
+                foreach (BasicBlock b in f.Blocks) n += b.Operations.Count;
+                return n;
+            }
+
+            List<ShaderShard> shards = new();
+            // 1. Driver shard: real main0 calling empty stubs for entries 1..entryCount.
+            List<Function> driverFuncs = new(funcs.Count) { funcs[0] };
+            for (int i = 1; i <= entryCount; i++) driverFuncs.Add(EmptyStub($"dmsh_rt_entry_{i}"));
+            for (int i = entryCount + 1; i < funcs.Count; i++) driverFuncs.Add(funcs[i]);
+            ShaderProgram driverProg = Generate(driverFuncs, attributeUsage, definitions, originalDefinitions,
+                resourceManager, usedFeatures, clipDistancesWritten);
+            shards.Add(new ShaderShard("driver", [], driverProg.BinaryCode));
+
+            // 2. Partition entries 1..entryCount into balanced shards well below SPIR-V's 0x3fffff ID limit.
+            List<List<int>> batches = new();
+            List<int> current = new();
+            int currentOps = 0;
+            const int MaxShardOps = 35000;
+            for (int i = 1; i <= entryCount; i++)
+            {
+                int ops = CountOps(funcs[i]);
+                if (current.Count > 0 && currentOps + ops > MaxShardOps)
+                {
+                    batches.Add(current);
+                    current = new();
+                    currentOps = 0;
+                }
+                current.Add(i);
+                currentOps += ops;
+            }
+            if (current.Count > 0) batches.Add(current);
+
+            for (int bi = 0; bi < batches.Count; bi++)
+            {
+                HashSet<int> owned = batches[bi].ToHashSet();
+                BasicBlock mainBlock = new(0);
+                foreach (int idx in batches[bi])
+                    mainBlock.Operations.AddLast(new Operation(Instruction.Call, null, OperandHelper.Const(idx)));
+                mainBlock.Operations.AddLast(new Operation(Instruction.Return, (Operand)null));
+                Function synthMain = new([mainBlock], "fun0", false, 0, 0);
+
+                List<Function> shardFuncs = new(funcs.Count) { synthMain };
+                for (int i = 1; i <= entryCount; i++)
+                {
+                    string name = $"dmsh_rt_entry_{i}";
+                    shardFuncs.Add(owned.Contains(i) ? Named(funcs[i], name) : EmptyStub(name));
+                }
+                for (int i = entryCount + 1; i < funcs.Count; i++) shardFuncs.Add(funcs[i]);
+
+                ShaderProgram sp = Generate(shardFuncs, attributeUsage, definitions, originalDefinitions,
+                    resourceManager, usedFeatures, clipDistancesWritten);
+                shards.Add(new ShaderShard($"shard{bi}", batches[bi].Select(i => $"dmsh_rt_entry_{i}").ToArray(), sp.BinaryCode));
+            }
+
+            driverProg.Shards = shards;
+            return driverProg;
         }
 
         private ShaderProgram Generate(

@@ -5,7 +5,7 @@ using System.Linq;
 
 namespace Ryujinx.Graphics.Shader.Translation
 {
-    public enum RayTracingStage { RayGeneration = 0, ClosestHit = 7, Miss = 8 }
+    public enum RayTracingStage { RayGeneration = 0, AnyHit = 5, ClosestHit = 7, Miss = 8 }
 
     // Addresses describe the caller's immutable linked input image. Logical IDs
     // belong to this backend, not to an RTCore build or a game's function names.
@@ -13,17 +13,24 @@ namespace Ryujinx.Graphics.Shader.Translation
         ulong Address, int LogicalId, int OwnerId, RayTracingStage Stage, int FrameBytes);
     public readonly record struct RayTracingModuleRange(ulong Address, int Length);
     public readonly record struct RayTracingLogicalMove(ulong Address, ulong OriginalLowWord, int LogicalId);
+    public readonly record struct RayTracingRodataMove(ulong Address, ulong OriginalLowWord, int TargetIndex, bool IsHigh);
 
     public sealed class RayTracingProgram
     {
         // Scene, dispatch parameters, fault report and immutable instance SBT
         // words. The accessor allocates native resources after these bindings.
-        public const int ReservedBindings = 5; // Includes the translator's support buffer at0.
+        public const int ReservedBindings = 5; // Includes the translator's support buffer at 0.
         public const int SceneBinding = 1, ParametersBinding = 2, ErrorsBinding = 3, InstanceSbtBinding = 4;
         public const int ImageClassBase = 16, ImageClassCount = 8, MembershipBase = ImageClassBase + ImageClassCount;
         public IReadOnlyList<RayTracingEntry> Entries { get; }
         public IReadOnlyList<RayTracingModuleRange> Modules { get; }
         public IReadOnlyDictionary<ulong, RayTracingLogicalMove> LogicalMoves { get; }
+        public IReadOnlyDictionary<ulong, RayTracingRodataMove> RodataMoves { get; }
+        public int RodataTargetCount { get; }
+        public int RodataBase { get; }
+        public int ParameterWords { get; }
+        public int ContinuationBytes { get; }
+        public int NativeStackBytes { get; }
         public int LocalMemoryBytes { get; }
         public int LocalMemoryBias => 0x10000;
         public int CoreOffset { get; }
@@ -32,12 +39,17 @@ namespace Ryujinx.Graphics.Shader.Translation
         public RayTracingProgram(IReadOnlyList<RayTracingEntry> entries,
                                  IReadOnlyList<RayTracingModuleRange> modules,
                                  IReadOnlyList<RayTracingLogicalMove> logicalMoves,
-                                 int coreOffset = 0, int descriptorOffset = 0x140)
+                                 int coreOffset = 0, int descriptorOffset = 0x140,
+                                 int nativeStackBytes = 0,
+                                 int rodataTargetCount = 0,
+                                 IReadOnlyList<RayTracingRodataMove> rodataMoves = null)
         {
             if (coreOffset < 0 || (coreOffset & 63) != 0 || descriptorOffset < 0 || (descriptorOffset & 15) != 0 ||
                 (long)coreOffset + 0x140 > 0x10000 || (long)descriptorOffset + 0x1430 > 0x10000 ||
                 (coreOffset < (long)descriptorOffset + 0x1430 && descriptorOffset < (long)coreOffset + 0x140))
                 throw new ArgumentException("RT runtime resources need aligned, disjoint constant-bank extents.");
+            if (nativeStackBytes < 0 || nativeStackBytes > 0x10000 || rodataTargetCount < 0 || rodataTargetCount > 2048)
+                throw new ArgumentException("Invalid RT native stack or rodata target count.");
             CoreOffset = coreOffset; DescriptorOffset = descriptorOffset;
             if (entries == null || modules == null || logicalMoves == null || entries.Count == 0 || modules.Count == 0)
                 throw new ArgumentException("A ray-tracing program needs entry points and bounded code modules.");
@@ -60,7 +72,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 if ((entry.Address & 15) != 0 || !Inside(entry.Address) ||
                     entry.LogicalId <= 0 || entry.LogicalId >= 0x8000 || !ids.TryAdd(entry.LogicalId, entry) ||
                     !addresses.Add(entry.Address) || entry.FrameBytes < 0 || entry.FrameBytes > 0x10000 ||
-                    entry.Stage is not (RayTracingStage.RayGeneration or RayTracingStage.ClosestHit or RayTracingStage.Miss))
+                    entry.Stage is not (RayTracingStage.RayGeneration or RayTracingStage.AnyHit or RayTracingStage.ClosestHit or RayTracingStage.Miss))
                     throw new ArgumentException("Invalid or duplicate RT entry point.");
             }
             foreach (RayTracingEntry entry in functions)
@@ -78,15 +90,33 @@ namespace Ryujinx.Graphics.Shader.Translation
                     !moves.TryAdd(move.Address, move))
                     throw new ArgumentException("Unsupported or duplicate logical-ID MOV relocation.");
             }
+            Dictionary<ulong, RayTracingRodataMove> roMoves = new();
+            if (rodataMoves != null)
+            {
+                foreach (RayTracingRodataMove move in rodataMoves)
+                {
+                    if (!Inside(move.Address) || (move.Address & 15) != 0 ||
+                        move.TargetIndex < 0 || move.TargetIndex >= rodataTargetCount ||
+                        move.OriginalLowWord >= 1ul << 32 || (move.OriginalLowWord & 0xfff) is not (0x802 or 0x882) ||
+                        moves.ContainsKey(move.Address) || !roMoves.TryAdd(move.Address, move))
+                        throw new ArgumentException("Unsupported or duplicate rodata MOV relocation.");
+                }
+            }
             Entries = Array.AsReadOnly(functions);
             Modules = Array.AsReadOnly(ranges);
             LogicalMoves = new ReadOnlyDictionary<ulong, RayTracingLogicalMove>(moves);
-            // Depth-one traversal: a raygen frame plus a closest/miss frame.
-            // Metal owns traversal state; no NVIDIA traversal-helper frame is
-            // silently charged to the guest's independently checked arena.
+            RodataMoves = new ReadOnlyDictionary<ulong, RayTracingRodataMove>(roMoves);
+            RodataTargetCount = rodataTargetCount;
+            int membershipWords = functions.Max(x => x.LogicalId) / 32 + 1;
+            RodataBase = MembershipBase + membershipWords;
+            ParameterWords = (RodataBase + rodataTargetCount * 2 + 3) & ~3;
+            // Depth-one traversal: a raygen frame plus a closest/miss frame,
+            // plus optional callee-saved native stack space (R1) kept disjoint from R8.
             int raygen = functions.Where(x => x.Stage == RayTracingStage.RayGeneration).Max(x => x.FrameBytes);
             int callback = functions.Where(x => x.Stage != RayTracingStage.RayGeneration).Select(x => x.FrameBytes).DefaultIfEmpty().Max();
-            LocalMemoryBytes = checked((Math.Max(32, raygen + callback) + 31) & ~31);
+            ContinuationBytes = checked((Math.Max(32, raygen + callback) + 31) & ~31);
+            NativeStackBytes = checked((nativeStackBytes + 31) & ~31);
+            LocalMemoryBytes = checked(ContinuationBytes + NativeStackBytes);
             if (LocalMemoryBytes > 0x10000) throw new ArgumentException("RT continuation arena exceeds 64 KiB.");
         }
     }

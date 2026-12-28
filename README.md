@@ -43,6 +43,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Hogwarts Legacy](dm/games/04009570209F8000/README.md)
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md)
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
+- [Indiana Jones and the Great Circle](dm/games/0400C11023B5A000/README.md) — title, 3D main menu, and opening Peru gameplay tested with the Mac development build
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
 - [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
 - [Kunitsu-Gami: Path of the Goddess](dm/games/04000470212CE000/README.md)

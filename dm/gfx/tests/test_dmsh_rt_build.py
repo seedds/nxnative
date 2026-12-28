@@ -178,13 +178,13 @@ class RtBuild(unittest.TestCase):
     def test_group_records_isolates_unsupported_and_unparseable_modules(self):
         good, _ = record(1, fingerprint=bytes(range(16)))
         bad_stack, marks = record(2, fingerprint=bytes(16))
-        bad_stack = dict(bad_stack, control=replace(bad_stack['control'], marks['fixed'] + 8, 'I', 32))
+        bad_stack = dict(bad_stack, control=replace(bad_stack['control'], marks['fixed'] + 8, 'I', 0x10001))
         bad_ctl = dict(good, key=3, control=good['control'][:0x67])
         groups, unparsed = group_records([bad_ctl, bad_stack, good])
         self.assertEqual(list(groups), [bytes(16), bytes(range(16))])
         self.assertEqual([k for k, _ in unparsed], [3])
         self.assertEqual([m.key for m in make_job(groups[bytes(range(16))]).modules], [1])
-        with self.assertRaisesRegex(InvalidModule, 'native RT stack'):
+        with self.assertRaisesRegex(InvalidModule, 'native stack'):
             make_job(groups[bytes(16)])
         with self.assertRaisesRegex(InvalidModule, 'conflicting'):
             group_records([good, dict(good, code=bytes(len(good['code'])))])
@@ -205,7 +205,12 @@ class RtBuild(unittest.TestCase):
 
     def test_native_memory_and_unsupported_link_variants(self):
         item, marks = record()
-        for offset, fmt, value in ((marks['entry0'] + 4, 'I', 16), (marks['fixed'] + 8, 'I', 32),
+        # Bounded native stack and module160 bytes are supported and added to local_memory_bytes.
+        stacked = dict(item, control=replace(replace(item['control'], marks['entry0'] + 4, 'I', 16), marks['fixed'] + 8, 'I', 32))
+        job = make_job([stacked])
+        self.assertEqual(job.native_stack_bytes, 64)
+        self.assertEqual(job.local_memory_bytes, 96 + 64)
+        for offset, fmt, value in ((marks['entry0'] + 4, 'I', 0x10001), (marks['fixed'] + 8, 'I', 0x10001),
                                    (marks['selector'], 'i', 0), (marks['reloc'] + 8, 'Q', 1)):
             with self.subTest(offset=offset), self.assertRaises(InvalidModule):
                 make_job([dict(item, control=replace(item['control'], offset, fmt, value))])

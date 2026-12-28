@@ -258,7 +258,12 @@ static partial class SwshXlate
             (ulong)node["address"], (int)node["id"], (int)node["owner"], (RayTracingStage)(int)node["kind"], (int)node["frame"])).ToArray();
         var modules = spec["modules"].AsArray().Select(node => new RayTracingModuleRange((ulong)node["address"], (int)node["length"])).ToArray();
         var moves = spec["moves"].AsArray().Select(node => new RayTracingLogicalMove((ulong)node["address"], (ulong)node["template"], (int)node["id"])).ToArray();
-        return new RayTracingProgram(entries, modules, moves, (int)spec["core_offset"], (int)spec["descriptor_offset"]);
+        int nativeStack = spec["native_stack_bytes"] is JsonNode ns ? (int)ns : 0;
+        int rodataTargets = spec["rodata_targets"] is JsonNode rt ? rt.AsArray().Count : 0;
+        var rodataMoves = spec["rodata_moves"] is JsonNode rm
+            ? rm.AsArray().Select(node => new RayTracingRodataMove((ulong)node["address"], (ulong)node["template"], (int)node["target"], (bool)node["high"])).ToArray()
+            : null;
+        return new RayTracingProgram(entries, modules, moves, (int)spec["core_offset"], (int)spec["descriptor_offset"], nativeStack, rodataTargets, rodataMoves);
     }
 
     static int Main(string[] args)
@@ -298,7 +303,8 @@ static partial class SwshXlate
                     ctx = Context(acc);
                     p = ctx.Translate(geometry);
                 }
-                if (UsesFloat64(p.BinaryCode))   // Tears of the Kingdom 1.4.3: 30 shaders used double and failed in the Metal compiler
+                bool usesF64 = p.Shards != null ? p.Shards.Any(s => UsesFloat64(s.BinaryCode)) : UsesFloat64(p.BinaryCode);
+                if (usesF64)   // Tears of the Kingdom 1.4.3: 30 shaders used double and failed in the Metal compiler
                 {
                     job["softfloat64"] = true; acc = new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
                     ctx = Context(acc);
@@ -310,7 +316,15 @@ static partial class SwshXlate
                     var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
                     File.WriteAllBytes(Path.Combine(outDir, key + ".reader.spv"), reader.GenerateVertexPassthroughForCompute().BinaryCode);
                 }
-                File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), VertexCounterLowering.Apply(code, (string)job["stage"], p.BinaryCode, acc.Notes));
+                if (p.Shards != null)
+                {
+                    foreach (ShaderShard shard in p.Shards)
+                        File.WriteAllBytes(Path.Combine(outDir, $"{key}.{shard.Name}.spv"), shard.BinaryCode);
+                }
+                else
+                {
+                    File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), VertexCounterLowering.Apply(code, (string)job["stage"], p.BinaryCode, acc.Notes));
+                }
                 var res = new JsonObject
                 {
                     ["key"] = key, ["stage"] = (string)job["stage"], ["notes"] = new JsonArray(acc.Notes.ConvertAll(n => (JsonNode)n).ToArray()),
@@ -323,9 +337,12 @@ static partial class SwshXlate
                     ["version"] = 1, ["scene_binding"] = RayTracingProgram.SceneBinding,
                     ["parameters_binding"] = RayTracingProgram.ParametersBinding, ["errors_binding"] = RayTracingProgram.ErrorsBinding,
                     ["instance_sbt_binding"] = RayTracingProgram.InstanceSbtBinding,
-                    ["parameter_words"] = (RayTracingProgram.MembershipBase + (rt.Entries.Max(e => e.LogicalId) / 32 + 1) + 3) & ~3,
+                    ["parameter_words"] = rt.ParameterWords,
                     ["image_class_base"] = RayTracingProgram.ImageClassBase, ["membership_base"] = RayTracingProgram.MembershipBase,
+                    ["rodata_base"] = rt.RodataBase, ["rodata_targets"] = rt.RodataTargetCount,
                     ["local_bytes"] = rt.LocalMemoryBytes, ["local_bias"] = rt.LocalMemoryBias,
+                    ["native_stack_bytes"] = rt.NativeStackBytes,
+                    ["vft_dispatch"] = rt.Entries.Count > 16,
                     ["core_offset"] = rt.CoreOffset, ["descriptor_offset"] = rt.DescriptorOffset,
                     ["entries"] = job["rt"]["entries"].DeepClone(),
                 };
@@ -354,6 +371,22 @@ static partial class SwshXlate
                     foreach (var s in p.Info.FirstStores)
                         fs.Add((JsonNode)new JsonObject { ["reg"] = s.Reg, ["word"] = s.Word, ["value"] = s.Value });
                     res["first_store"] = fs;
+                }
+                if (p.Shards != null)
+                {
+                    var shardArr = new JsonArray();
+                    foreach (ShaderShard shard in p.Shards)
+                    {
+                        var fnArr = new JsonArray();
+                        foreach (string fn in shard.Functions) fnArr.Add((JsonNode)fn);
+                        shardArr.Add((JsonNode)new JsonObject
+                        {
+                            ["name"] = shard.Name,
+                            ["file"] = $"{key}.{shard.Name}.spv",
+                            ["funcs"] = fnArr,
+                        });
+                    }
+                    res["rt_shards"] = shardArr;
                 }
                 File.WriteAllText(Path.Combine(outDir, key + ".res.json"), res.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                 ok++;

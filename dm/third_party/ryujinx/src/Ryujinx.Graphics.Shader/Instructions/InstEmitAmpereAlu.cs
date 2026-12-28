@@ -1275,12 +1275,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         private static Operand ALogicalMoveSource(EmitterContext context)
         {
-            if (context.TranslatorContext.RayTracingProgram is RayTracingProgram program &&
-                program.LogicalMoves.TryGetValue(context.CurrOp.Address, out RayTracingLogicalMove move))
+            if (context.TranslatorContext.RayTracingProgram is RayTracingProgram program)
             {
-                if (context.CurrOp.RawOpCode != move.OriginalLowWord)
-                    throw AFail(context, "logical-ID MOV template differs from metadata plan");
-                return Const(move.LogicalId);
+                if (program.LogicalMoves.TryGetValue(context.CurrOp.Address, out RayTracingLogicalMove move))
+                {
+                    if (context.CurrOp.RawOpCode != move.OriginalLowWord)
+                        throw AFail(context, "logical-ID MOV template differs from metadata plan");
+                    return Const(move.LogicalId);
+                }
+                if (program.RodataMoves.TryGetValue(context.CurrOp.Address, out RayTracingRodataMove roMove))
+                {
+                    if (context.CurrOp.RawOpCode != roMove.OriginalLowWord)
+                        throw AFail(context, "rodata MOV template differs from metadata plan");
+                    int word = program.RodataBase + roMove.TargetIndex * 2 + (roMove.IsHigh ? 1 : 0);
+                    return context.Load(StorageKind.ConstantBuffer, RayTracingResources.ParametersBinding,
+                        Const(0), Const(word / 4), Const(word & 3));
+                }
             }
             return null;
         }

@@ -1294,11 +1294,21 @@ NVN(nvnTextureGetSamples, int, const NVNtexture *t) { return CTX(t)->d.samples; 
 NVN(nvnTextureGetMemoryPool, NVNmemoryPool *, const NVNtexture *t) { return (NVNmemoryPool *)CTX(t)->pool; }
 NVN(nvnTextureGetMemoryOffset, ptrdiff_t, const NVNtexture *t) { return (ptrdiff_t)CTX(t)->off; }
 // The GPU address of the texture's storage (DRAGON QUEST XI S, Unreal Engine 4.18, asks for it at start): pool address + offset, the same address space as nvnMemoryPoolGetBufferAddress.
-// A texture in storage the CPU cannot reach (CPU_NO_ACCESS), block-linear and not a buffer texture, has its content in a Metal texture of its own (a render target, a GPU-made image): its
-// storage's bytes are never its texels here, so a raw pointer to them would find nothing the GPU wrote, and its address does not put the pool into the raw pool table. Ocarina of Time
-// asks for its render targets' addresses, which lie in virtual pools over one 305 MB physical pool; through them and the mappings that pool was wired whole.
+// A block-linear non-buffer texture in CPU_NO_ACCESS or CPU_UNCACHED (write-combined) storage, or one marked COMPRESSIBLE or uncompressed IMAGE in CPU_CACHED storage, keeps its texels
+// in a private Metal texture (never read from guest pool bytes by raw global memory), so its address does not put the pool into gmem_map or g_vtouch. Ocarina of Time asks for its render
+// targets' addresses over a 305 MB physical pool; Indiana Jones asks for its textures' addresses over 241 pools (735 MB) and its 1,520 MB CPU_UNCACHED texture heap.
 static int tex_bytes_elsewhere(const tex_t *o) {
-    return o->pool && (o->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && o->d.target != NVN_TEXTURE_TARGET_BUFFER && !(o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
+    if (!o->pool || o->d.target == NVN_TEXTURE_TARGET_BUFFER ||
+        (o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)))
+        return 0;
+    if (o->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED)) return 1;
+    if (o->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) return 1;
+    if (o->d.flags & NVN_TEXTURE_FLAGS_IMAGE) {
+        int bw = 1, bh = 1;
+        nvn_fmt_bpb(o->d.format, &bw, &bh);
+        if (bw == 1 && bh == 1) return 1;
+    }
+    return 0;
 }
 NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
     const tex_t *o = CTX(t);
@@ -5775,6 +5785,9 @@ NVN(nvnProgramGetShaderGroupHandle, void, const NVNprogram *p, nvn_rt_group grou
     mtl_rt_group_handle((const prog_t *)p,group.indices,out16);
     pthread_mutex_unlock(&g_sub_mu);
 }
+// Metal owns per-invocation private/threadgroup scratch directly, so guest NVN
+// RT programs need no GPU-side scratch buffer allocation.
+NVN_NOPROTO(nvnProgramGetScratchBytesPerWarp, uint64_t, const NVNprogram *p) { (void)p; return 0; }
 // NVN2: sizing writes all requested results. CPU build/geometry descriptions are
 // deliberately retained as pointers here and snapshotted at QueueSubmitCommands,
 // matching the SDK control-record interpreter (not at recording or worker replay).
@@ -5789,6 +5802,9 @@ NVN_NOPROTO(nvnCommandBufferCopyAccelerationStructure, void, NVNcommandBuffer *c
 }
 NVN_NOPROTO(nvnCommandBufferCompactAccelerationStructure, void, NVNcommandBuffer *c, uint64_t source, uint64_t destination) {
     p_as_copy *p=REC(c,OP_AS_COPY,p_as_copy);*p=(p_as_copy){source,destination,1,0};
+}
+NVN_NOPROTO(nvnCommandBufferRelocateAccelerationStructure, void, NVNcommandBuffer *c, uint64_t address) {
+    p_as_copy *p=REC(c,OP_AS_COPY,p_as_copy);*p=(p_as_copy){address,address,2,0};
 }
 NVN_NOPROTO(nvnCommandBufferBindAccelerationStructure, void, NVNcommandBuffer *c, int stage, int slot, uint64_t address) {
     p_bind_as *p=REC(c,OP_BIND_AS,p_bind_as);*p=(p_bind_as){(uint32_t)stage,(uint32_t)slot,address};
@@ -6407,6 +6423,19 @@ const uint8_t **nvn_sparse_buffer_pages(uint64_t a, uint64_t *n, uint64_t direct
     }
     os_unfair_lock_unlock(&g_vp_mu);
     return pages;
+}
+// Mapped span from guest address a to the highest mapped page of its sparse virtual pool (0 if not in a sparse pool or above page_top).
+uint64_t nvn_vpool_mapped_span(uint64_t a) {
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    uint64_t span = 0;
+    os_unfair_lock_lock(&g_vp_mu);
+    const struct vpool *v = vpool_find_locked(a);
+    if (v) {
+        uint64_t off = a - (uint64_t)(uintptr_t)v->base;
+        if (off < v->page_top) span = v->page_top - off;
+    }
+    os_unfair_lock_unlock(&g_vp_mu);
+    return span;
 }
 void nvn_sparse_protect_tile(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect_tile, 0); }
 // The physical memory behind the 64 KB tile at a: its first page when all 16 are mapped and consecutive, NULL otherwise (nvn_mtl.m keys shared sparse tiles by it, sp_share)

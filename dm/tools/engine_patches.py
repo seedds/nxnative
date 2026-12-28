@@ -13,6 +13,99 @@ from monolith_fps import locate_interval_setter, setter_current_got_offsets
 from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target, locator_searches
 
 
+def _locate_idtech_offline_blas(module):
+    """Disable Switch 2 pre-baked NVIDIA BVH BLASes (r_accelerationStructureEnableOfflineKiwi) so Motor / id Tech builds Metal BLASes at runtime."""
+    marker = b'r_accelerationStructureEnableOfflineKiwi\x00'
+    pos = module.image.find(marker)
+    if pos < 0:
+        raise MatchError('not a Motor/id Tech Switch 2 binary (no r_accelerationStructureEnableOfflineKiwi)')
+    if module.image.find(marker, pos + 1) >= 0:
+        raise MatchError('multiple r_accelerationStructureEnableOfflineKiwi strings')
+
+    ws = module.text
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    # Find idCVar::Init(x0=&cvar, x1="r_accelerationStructureEnableOfflineKiwi", ...) to recover the CVar's global address.
+    cvar_addrs = set()
+    str_page, str_off = pos & ~0xfff, pos & 0xfff
+    for idx, w in enumerate(ws):
+        page = adrp(w, idx * 4)
+        if page is None or page[1] != str_page:
+            continue
+        r_str = page[0]
+        if idx + 1 >= len(ws):
+            continue
+        w1 = ws[idx + 1]
+        if (w1 & 0xffc003ff) != (0x91000000 | (r_str << 5) | 1) or ((w1 >> 10) & 0xfff) != str_off:
+            continue
+        # Look nearby (within 8 instructions before/after) for adrp xR + add x0, xR, #imm computing &cvar.
+        lo = max(0, idx - 8)
+        hi = min(len(ws) - 1, idx + 8)
+        for j in range(lo, hi):
+            p0 = adrp(ws[j], j * 4)
+            if p0 is None:
+                continue
+            r0, pg0 = p0
+            for k in range(j + 1, min(len(ws), j + 5)):
+                wk = ws[k]
+                if (wk & 0xffc003ff) == (0x91000000 | (r0 << 5) | 0):
+                    cvar_addrs.add(pg0 + ((wk >> 10) & 0xfff))
+                    break
+
+    if len(cvar_addrs) != 1:
+        raise MatchError(f'expected 1 r_accelerationStructureEnableOfflineKiwi CVar address, found {len(cvar_addrs)}')
+    cvar_addr = next(iter(cvar_addrs))
+    cvar_page, cvar_off = cvar_addr & ~0xfff, cvar_addr & 0xfff
+
+    # Locate every CVar::GetBool() site: adrp xR, #cvar_page ... ldr xR, [xR, #cvar_off] ... ldr wR, [xR, #8] ; cbz/cbnz wR
+    by_fn = {}
+    for idx, w in enumerate(ws):
+        p = adrp(w, idx * 4)
+        if p is None or p[1] != cvar_page:
+            continue
+        reg = p[0]
+        ldr_idx = None
+        for k in range(idx + 1, min(len(ws), idx + 6)):
+            ld = ldr64(ws[k])
+            if ld is not None and ld[0] == reg and ld[1] == reg and ld[2] == cvar_off:
+                ldr_idx = k
+                break
+        if ldr_idx is None:
+            continue
+        # Match ldr wR, [xR, #8] (0xb9400800 | (reg << 5) | reg) followed by cbz/cbnz wR.
+        want_ldr32 = 0xb9400800 | (reg << 5) | reg
+        val_idx = None
+        for k in range(ldr_idx + 1, min(len(ws), ldr_idx + 5)):
+            if ws[k] == want_ldr32:
+                val_idx = k
+                break
+        if val_idx is None or val_idx + 1 >= len(ws):
+            continue
+        br = ws[val_idx + 1]
+        if (br & 0xfe00001f) != (0x34000000 | reg):  # cbz / cbnz wR
+            continue
+        fn = fn_of(val_idx * 4)
+        if fn is None:
+            raise MatchError(f'r_accelerationStructureEnableOfflineKiwi read at {val_idx * 4:#x} outside any function')
+        mov0 = 0x52800000 | reg  # mov wR, #0
+        by_fn.setdefault(fn, []).append((
+            val_idx * 4 - fn,
+            struct.pack('<I', want_ldr32).hex(),
+            struct.pack('<I', mov0).hex(),
+            f'Motor/id Tech offline BLAS disable (r_accelerationStructureEnableOfflineKiwi): ldr w{reg},[x{reg},#8] → mov w{reg},#0',
+        ))
+
+    if not by_fn:
+        raise MatchError('found r_accelerationStructureEnableOfflineKiwi CVar but 0 GetBool() readers')
+    return sorted(by_fn.items())
+
+
 def _locate_redengine_va_reserve(module):
     """Locate REDengine 3's 48 GiB AllocateAddressRegion wrapper and its 8 GiB + 32 GiB sub-range initializer."""
     ws = module.text
@@ -3184,6 +3277,12 @@ MATCH_CUTS = {'main': [
     # traps with 0xe03. Shrinking the reservation to 2.75 GiB (384 MiB small-block + 2.25 GiB TLSF + 73.7 MiB fixed pools = 2.697 GiB) leaves >530 MiB of TLSF growth headroom
     # (more than the Switch's 3.21 GiB app pool can physically commit beside the fixed and GPU pools) and ~615 MiB of room for separate regions inside the standard 4.375 GiB iPhone
     # alias region. Marked alias_only so the Mac loader restores the original 48 / 8 / 32 GiB instructions under its 64 GiB alias region (GitHub issue #3384).
+    # Motor / id Tech 7+ on Switch 2 ("Kiwi") ships pre-baked compressed NVIDIA hardware BVH BLASes (r_accelerationStructureEnableOfflineKiwi=1),
+    # decompressed on CPU and relocated via nvnCommandBufferRelocateAccelerationStructure. Opaque NVIDIA BVH blobs cannot run on Apple Silicon Metal GPUs;
+    # forcing the CVar's GetBool() readers to 0 falls back to the engine's own runtime nvnCommandBufferBuildAccelerationStructures path from model geometry.
+    {'name': 'Motor/id Tech offline NVIDIA BLAS disable (build Metal BLASes at runtime)',
+     'locate': _locate_idtech_offline_blas},
+
     {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region',
      'alias_only': True,
      'locate': _locate_redengine_va_reserve},

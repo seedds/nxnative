@@ -913,7 +913,7 @@ def glslc_section(d, h, size):
     output), u32 type (0 = GPU code)}; a GPU code header adds +0x30 control offset, +0x34 code offset (both from the section's data), +0x38 code length, +0x3c control length.
     → [(control, code)] of each GPU code section, or None"""
     _, n, first, stride = glslc_layout(d, h); secs = []
-    if not 0 < n <= 16 or h + first + stride * n > len(d): return None
+    if not 0 < n <= 1024 or h + first + stride * n > len(d): return None
     for i in range(n):
         s = h + first + stride * i
         ssz, soff, typ = struct.unpack_from('<3I', d, s)
@@ -925,10 +925,15 @@ def glslc_section(d, h, size):
 
 def glslc_program(d, h, size, label):
     """A GLSLC output of several stages, compiled together as one program (Baba Is You: each of the 120 outputs in Assets.dat holds a pixel and a vertex shader, then a reflection section): every
-    GPU code section by the section headers. Its stages pair with each other (var_pairs), not as single-stage programs (separable_pairs). [] when a section fails the triple check or two share a stage"""
+    GPU code section by the section headers. Its stages pair with each other (var_pairs), not as single-stage programs (separable_pairs). An NVN2 raytracing pipeline output (Indiana Jones and the
+    Great Circle's renderprogdxrpipeline) packs many independent rt shader modules into one GLSLC output, each returned separately without a #var suffix. [] when a section fails the triple check or
+    non-rt stages share a stage"""
     secs = glslc_section(d, h, size) or []
     sts = [glslc_stage(ctl, code) for ctl, code in secs]
-    if len(secs) < 2 or len(set(sts)) < len(sts) or any(not st or check(label, st, ctl, code) for st, (ctl, code) in zip(sts, secs)): return []
+    if len(secs) < 2 or any(not st or check(label, st, ctl, code) for st, (ctl, code) in zip(sts, secs)): return []
+    if all(st == 'rt' for st in sts):
+        return [(f'{label}#GLSLC@{h:#x}#rt{i}', 'rt', ctl, code) for i, (ctl, code) in enumerate(secs)]
+    if len(set(sts)) < len(sts): return []
     return [(f'{label}#GLSLC@{h:#x}#var', st, ctl, code) for st, (ctl, code) in zip(sts, secs)]
 
 GLSLC_MAGIC = b'\x91\x68\x86\x19'
@@ -4970,7 +4975,8 @@ def idcl_shaders(path, rel, entries):
                 data = oodle(data, size)
             if len(data) != size:
                 red(f'{label}: IDCL shader payload length does not match its directory')
-            found.extend(glslc_shaders(data, label))
+            if GLSLC_MAGIC in data:
+                found.extend(glslc_shaders(data, label))
     return found
 
 
@@ -8970,9 +8976,9 @@ def plan_jobs(files, heads, romfs_v, main_v):
     liquid = [(p, r, (LIQUID_ARC, n)) for p, r in files if heads[p][:3] == LIQUID_ARC and (n := liquid_index(p)) is not None]
     liquid_files = {p[:-4] + ext for p, _, _ in liquid for ext in ('.idx', '.str', '.dat')}
     vc_work, vc_stores = vc_jobs(files, heads)
-    idcl_files = [(p, r) for p, r in files if heads[p] == idcl.MAGIC]
+    idcl_files = [(p, r) for p, r in files if heads[p] in idcl.MAGICS]
     res_jobs, res_archives = idtech_res_jobs(files, heads)
-    files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and p not in res_archives and heads[p] != idcl.MAGIC]
+    files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and p not in res_archives and heads[p] not in idcl.MAGICS]
     def starting(*magics): return [(p, r) for p, r in files if heads[p][:4] in magics]
 
     big = liquid + res_jobs + [j for p, r in files for j in (linkdata_jobs(p, r) or [])]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file

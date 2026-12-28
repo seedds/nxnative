@@ -68,14 +68,31 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     }
     {   // plain pools
-        uint8_t *a = pages(LEN), *b = pages(LEN); pool_t cpu, none; pool_init(&cpu, a, CPU_POOL); pool_init(&none, b, CPU_NONE);
+        uint8_t *a = pages(LEN), *b = pages(LEN), *c = pages(LEN);
+        pool_t cpu, none, uc;
+        pool_init(&cpu, a, CPU_POOL);
+        pool_init(&none, b, CPU_NONE);
+        pool_init(&uc, c, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
         tex_addr(&cpu, 4096, 0);
-        CHECK("a texture address in CPU-visible storage puts its pool in, as before", in_table((uint64_t)(uintptr_t)a + 4096));
+        CHECK("a plain texture address in CPU_CACHED storage puts its pool in", in_table((uint64_t)(uintptr_t)a + 4096));
         tex_addr(&none, 4096, 0);
         CHECK("a block-linear texture's address in a CPU_NO_ACCESS pool does not", !in_table((uint64_t)(uintptr_t)b + 4096) && !pool_resident((uint64_t)(uintptr_t)b));
         h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&none);
         CHECK("the pool's own address does", in_table((uint64_t)(uintptr_t)b + 4096));
-        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpu); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&none);
+        tex_addr(&uc, 4096, 0);
+        CHECK("a block-linear texture's address in a CPU_UNCACHED pool does not wire the pool", !in_table((uint64_t)(uintptr_t)c + 4096) && !pool_resident((uint64_t)(uintptr_t)c));
+        tex_addr(&uc, 131072, NVN_TEXTURE_FLAGS_LINEAR);
+        CHECK("a linear texture in CPU_UNCACHED still puts its pool in", in_table((uint64_t)(uintptr_t)c + 131072) && pool_resident((uint64_t)(uintptr_t)c));
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpu); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&none); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&uc);
+    }
+    {   // CPU_CACHED pool with COMPRESSIBLE or uncompressed IMAGE textures stays out of gmem_map
+        uint8_t *a = pages(LEN), *b = pages(LEN);
+        pool_t p1, p2; pool_init(&p1, a, CPU_POOL); pool_init(&p2, b, CPU_POOL);
+        tex_addr(&p1, 4096, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        CHECK("a COMPRESSIBLE texture in CPU_CACHED does not put its pool in gmem_map", !in_table((uint64_t)(uintptr_t)a + 4096));
+        tex_addr(&p2, 4096, NVN_TEXTURE_FLAGS_IMAGE);
+        CHECK("an uncompressed IMAGE texture in CPU_CACHED does not put its pool in gmem_map", !in_table((uint64_t)(uintptr_t)b + 4096));
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
     }
     {   // 305 MB GPU-only physical pool (as Ocarina of Time's render-target pool): >= BIG_MIN (256 MB), so a 200 KB lookup wires only its chunk, not the whole pool
         const size_t sz = 305u << 20;

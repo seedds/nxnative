@@ -55,7 +55,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 localMemorySize = rayTracingProgram?.LocalMemoryBytes ?? gpuAccessor.QueryComputeLocalMemorySize();
 
                 program = ampere ? Decoder.DecodeAmpere(definitions, gpuAccessor, address,
-                    rayTracingProgram?.Entries.Select(e => e.Address).ToArray(), rayTracingProgram != null) : Decoder.Decode(definitions, gpuAccessor, address);
+                    rayTracingProgram?.Entries.Select(e => e.Address).ToArray(), rayTracingProgram != null,
+                    rayTracingProgram?.Entries.Where(e => e.Stage == RayTracingStage.AnyHit).Select(e => e.Address).ToHashSet()) : Decoder.Decode(definitions, gpuAccessor, address);
                 if (rayTracingProgram != null) RayTracingControlFlow.ValidateDecoded(program, rayTracingProgram);
             }
             else

@@ -67,6 +67,20 @@ class PlannedMove:
 
 
 @dataclass(frozen=True)
+class PlannedRodataTarget:
+    key: int
+    offset: int
+
+
+@dataclass(frozen=True)
+class PlannedRodataMove:
+    address: int
+    template: int
+    target: int
+    high: bool
+
+
+@dataclass(frozen=True)
 class BuiltJob:
     code: bytes
     modules: tuple[PlannedModule, ...]
@@ -74,6 +88,9 @@ class BuiltJob:
     layout: tuple[ResourceLayout, ...]
     fingerprint: bytes
     local_memory_bytes: int
+    native_stack_bytes: int = 0
+    rodata_targets: tuple[PlannedRodataTarget, ...] = ()
+    rodata_moves: tuple[PlannedRodataMove, ...] = ()
 
     @property
     def module_entries(self) -> Mapping[int, tuple[PlannedEntry, ...]]:
@@ -84,18 +101,25 @@ class BuiltJob:
     def rt(self) -> dict:
         """A fresh JSON-safe translator job; mutating it cannot alter this plan."""
         offsets = {resource.name: resource.offset for resource in self.layout}
-        return {
+        result = {
             'core_offset': offsets['coreParams'],
             'descriptor_offset': offsets['descriptorBaseArray'],
             'modules': [{'address': module.address, 'length': module.length} for module in self.modules],
             'entries': [entry.job_record() for module in self.modules for entry in module.entries],
             'moves': [dict(address=move.address, template=move.template, id=move.id) for move in self.moves],
         }
+        if self.native_stack_bytes:
+            result['native_stack_bytes'] = self.native_stack_bytes
+        if self.rodata_targets:
+            result['rodata_targets'] = [dict(key=f'{t.key:016x}', offset=t.offset) for t in self.rodata_targets]
+            result['rodata_moves'] = [dict(address=m.address, template=m.template, target=m.target, high=m.high)
+                                      for m in self.rodata_moves]
+        return result
 
     @property
     def manifest(self) -> dict:
         """Our versioned manifest, without interpreting RTCore's fingerprint."""
-        return {
+        result = {
             'version': MANIFEST_VERSION,
             'fingerprint': self.fingerprint.hex(),
             'code_alignment': CODE_ALIGNMENT,
@@ -113,6 +137,11 @@ class BuiltJob:
                         for m in self.modules],
             'rt': self.rt,
         }
+        if self.native_stack_bytes:
+            result['native_stack_bytes'] = self.native_stack_bytes
+        if self.rodata_targets:
+            result['rodata_targets'] = [dict(key=f'{t.key:016x}', offset=t.offset) for t in self.rodata_targets]
+        return result
 
 
 def _sha(data: bytes) -> str:
@@ -151,8 +180,9 @@ def _parse_record(control: bytes, code: bytes) -> Module:
 
 def _module(control: bytes, code: bytes) -> Module:
     module = _parse_record(control, code)
-    _require(module.native_module160_bytes == 0 and all(e.native_stack_bytes == 0 for e in module.entries),
-             'unsupported native RT stack requirement')
+    _require(module.native_module160_bytes <= 0x10000 and
+             all(e.native_stack_bytes <= 0x10000 for e in module.entries),
+             'RT native stack requirement exceeds 64 KiB')
     _require(all(e.kind == 0 or len(e.regions) == 1 for e in module.entries),
              'unsupported non-raygen continuation regions')
     _require(all(e.continuation_frame_bytes <= 0x10000 for e in module.entries),
@@ -220,9 +250,12 @@ def make_job(records: Iterable[Mapping]) -> BuiltJob:
     unique = _dedupe(records)
     image = bytearray()
     modules, moves = [], []
+    rodata_targets: list[PlannedRodataTarget] = []
+    rodata_index: dict[tuple[int, int], int] = {}
+    rodata_moves: list[PlannedRodataMove] = []
     fingerprint, layout = b'', ()
     next_id = 1
-    raygen_frame, callback_frame = -1, 0
+    raygen_frame, callback_frame, native_stack = -1, 0, 0
     for key, (control, code) in sorted(unique.items()):
         module = _module(control, code)
         _require(next_id + len(module.regions) <= 0x8000, 'RT library exceeds positive signed16 logical IDs')
@@ -250,13 +283,28 @@ def make_job(records: Iterable[Mapping]) -> BuiltJob:
                 raygen_frame = max(raygen_frame, entry.continuation_frame_bytes)
             else:
                 callback_frame = max(callback_frame, entry.continuation_frame_bytes)
+            if entry.native_stack_bytes or module.native_module160_bytes:
+                native_stack = max(native_stack, entry.native_stack_bytes + module.native_module160_bytes)
         modules.append(PlannedModule(key, address, len(code), _sha(control), _sha(module.metadata),
                                      _sha(code), tuple(entries)))
         moves.extend(PlannedMove(address + m.relocation.instruction_offset, m.relocation.template,
                                  m.target_logical_id) for m in plan.relocations)
+        for m in plan.rodata_relocations:
+            tkey = (key, m.relocation.target)
+            idx = rodata_index.get(tkey)
+            if idx is None:
+                idx = len(rodata_targets)
+                rodata_index[tkey] = idx
+                rodata_targets.append(PlannedRodataTarget(key, m.relocation.target))
+            rodata_moves.append(PlannedRodataMove(address + m.relocation.instruction_offset,
+                                                  m.relocation.template, idx, m.high))
         next_id += len(module.regions)
     _require(raygen_frame >= 0, 'RT library has no ray-generation entry')
+    _require(len(rodata_targets) <= 2048, 'RT rodata target count exceeds limit')
     arena = (max(32, raygen_frame + callback_frame) + 31) & -32
-    _require(arena <= 0x10000, 'RT continuation arena exceeds 64 KiB')
+    native_stack_aligned = (native_stack + 31) & -32
+    total_local = arena + native_stack_aligned
+    _require(total_local <= 0x10000, 'RT continuation arena exceeds 64 KiB')
     return BuiltJob(bytes(image), tuple(modules), tuple(sorted(moves, key=lambda m: m.address)),
-                    layout, fingerprint, arena)
+                    layout, fingerprint, total_local, native_stack_aligned,
+                    tuple(rodata_targets), tuple(sorted(rodata_moves, key=lambda m: m.address)))

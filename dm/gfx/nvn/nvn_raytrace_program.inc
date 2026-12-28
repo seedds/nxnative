@@ -5,8 +5,15 @@
 @interface NvRayLibrary : NSObject { @public
     NvShader *shader;
     id<MTLComputePipelineState> pipeline;
+    id<MTLComputePipelineState> basePipeline;
+    id<MTLVisibleFunctionTable> vft;
+    NSString *libName;
+    NSArray *visNames;
+    NSMutableArray *vftBins;
     id<MTLBuffer> bank0;
     uint32_t parameterWords, localBytes, localBias, coreOffset, descriptorOffset;
+    uint32_t rodataBase, rodataTargetCount;
+    NSArray *rodataTargets;
     NSDictionary *moduleEntries, *moduleAsSlots, *catalogByKey;
 } @end
 @implementation NvRayLibrary @end
@@ -14,6 +21,7 @@
 @interface NvRayProgram : NSObject { @public
     NvRayLibrary *library;
     NSData *membership;
+    NSData *rodataAddrs;
     uint64_t tag;
     NSArray<NSDictionary *> *modules;
     int asSlot;
@@ -139,7 +147,7 @@ static NvRayLibrary *rtp_library(NSString *name) {
             uint32_t logical, owner, kind, frame, entryIndex, regionIndex;
             if (!rtp_u32(function[@"id"], &logical) || !logical || logical > INT16_MAX || byId[@(logical)] ||
                 !rtp_u32(function[@"owner"], &owner) || !owner || owner > INT16_MAX ||
-                !rtp_u32(function[@"kind"], &kind) || (kind != 0 && kind != 7 && kind != 8) ||
+                !rtp_u32(function[@"kind"], &kind) || (kind != 0 && kind != 5 && kind != 7 && kind != 8) ||
                 !rtp_u32(function[@"frame"], &frame) || frame > o->localBytes ||
                 !rtp_u32(function[@"entry_index"], &entryIndex) || !rtp_u32(function[@"region_index"], &regionIndex) ||
                 (regionIndex == 0 ? (owner != logical || owners[@(entryIndex)] != nil) :
@@ -151,7 +159,32 @@ static NvRayLibrary *rtp_library(NSString *name) {
         }
         byKey[key] = module;
     }
-    if (o->parameterWords != ((DMSH_RT_MEMBERSHIP + maxId / 32 + 1 + 3) & ~3u)) { rtp_error("membership parameter extent disagrees with logical IDs"); return nil; }
+    o->rodataBase = DMSH_RT_MEMBERSHIP + maxId / 32 + 1;
+    o->rodataTargetCount = 0;
+    id rawRodata = catalog[@"rodata_targets"];
+    if (rawRodata != nil) {
+        if (![rawRodata isKindOfClass:NSArray.class]) { rtp_error("catalog rodata_targets is not an array"); return nil; }
+        NSArray *roList = rawRodata;
+        for (id item in roList) {
+            if (![item isKindOfClass:NSDictionary.class]) { rtp_error("rodata target is not a record"); return nil; }
+            NSString *rk = item[@"key"]; uint32_t roff = 0;
+            NSDictionary *rmod = rtp_hex(rk, 16) ? byKey[rk] : nil;
+            if (!rmod || !rtp_u32(item[@"offset"], &roff) || roff >= [rmod[@"length"] unsignedIntValue]) {
+                rtp_error("rodata target key/offset is invalid"); return nil;
+            }
+        }
+        o->rodataTargetCount = (uint32_t)roList.count;
+        o->rodataTargets = [roList copy];
+    }
+    if (rt[@"rodata_base"] != nil) {
+        uint32_t rb = 0;
+        if (!rtp_u32(rt[@"rodata_base"], &rb) || rb != o->rodataBase) { rtp_error("rodata_base disagrees with logical IDs"); return nil; }
+    }
+    if (rt[@"rodata_targets"] != nil) {
+        uint32_t rc = 0;
+        if (!rtp_u32(rt[@"rodata_targets"], &rc) || rc != o->rodataTargetCount) { rtp_error("rodata_targets count disagrees with catalog"); return nil; }
+    }
+    if (o->parameterWords != ((o->rodataBase + o->rodataTargetCount * 2u + 3u) & ~3u)) { rtp_error("membership/rodata parameter extent disagrees with logical IDs"); return nil; }
     NSArray *resources = catalog[@"resources"];
     NSMutableSet *resourceNames = [NSMutableSet set];
     if (![resources isKindOfClass:NSArray.class] || resources.count != 2) { rtp_error("named RT resource layout is missing"); return nil; }
@@ -167,8 +200,16 @@ static NvRayLibrary *rtp_library(NSString *name) {
         [resourceNames addObject:name];
     }
     o->moduleEntries = [entries copy]; o->moduleAsSlots = [asSlots copy]; o->catalogByKey = [byKey copy];
-    NSError *error = nil; o->pipeline = cps_new(shader->fn, &error);
-    if (!o->pipeline) { rtp_error("%s pipeline failed: %s", name.UTF8String, error.localizedDescription.UTF8String); return nil; }
+    o->libName = [name copy];
+    NSError *error = nil;
+    NSArray *visNames = [rt[@"visible_functions"] isKindOfClass:NSArray.class] ? rt[@"visible_functions"] : nil;
+    if (visNames && visNames.count) {
+        o->visNames = [visNames copy];
+        o->vftBins = [NSMutableArray arrayWithCapacity:visNames.count];
+    } else {
+        o->pipeline = cps_new(shader->fn, &error);
+        if (!o->pipeline) { rtp_error("%s pipeline failed: %s", name.UTF8String, error.localizedDescription.UTF8String); return nil; }
+    }
     o->bank0 = [g_dev newBufferWithLength:0x10000 options:MTLResourceStorageModeShared];
     if (!o->bank0) { rtp_error("could not allocate the readonly RT bank0"); return nil; }
     memset(o->bank0.contents, 0, o->bank0.length);
@@ -184,8 +225,8 @@ static __attribute__((unused)) NvProg *rtp_restore(uint64_t serial) {
     NvRayProgram *saved = g_rtp_recipes[@(serial)];
     if (!saved) return nil;
     NvRayProgram *rt = [NvRayProgram new];
-    rt->library = saved->library; rt->membership = saved->membership; rt->modules = saved->modules;
-    rt->asSlot = saved->asSlot; rt->tag = saved->tag;
+    rt->library = saved->library; rt->membership = saved->membership; rt->rodataAddrs = saved->rodataAddrs;
+    rt->modules = saved->modules; rt->asSlot = saved->asSlot; rt->tag = saved->tag;
     NvProg *object = [NvProg new]; object->raytracing = rt;
     prog_serial_put(serial, object);
     return object;
@@ -198,9 +239,11 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         return rtp_error("initialization requires a fresh program");
     if (count <= 0 || !modules) return rtp_error("initialization requires a nonempty module array");
     if ((uint64_t)count > (UINT64_MAX - (uintptr_t)modules) / sizeof *modules) return rtp_error("module descriptor array overflows its address range");
-    if (traceDepth != 1 || callableDepth || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
+    // NVN2 ProgramBuilderSetDefaults sets callableDepth=2; programs with no callable shaders never invoke it (and dispatch rejects non-empty callable SBTs).
+    if (traceDepth != 1 || callableDepth > 31 || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
     NvRayLibrary *library = nil; NSString *libraryName = nil;
     NSMutableArray *snapshots = [NSMutableArray array]; NSMutableSet<NSNumber *> *asSlots = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSNumber *> *moduleDataByKey = [NSMutableDictionary dictionary];
     NSMutableData *membership = nil;
     for (int i = 0; i < count; i++) {
         NVNshaderData input; uint8_t header[0x68];
@@ -222,7 +265,8 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         if (!library) {
             if (!rtp_library_name(key, &libraryName)) return 0;
             library = rtp_library(libraryName); if (!library) return 0;
-            membership = [NSMutableData dataWithLength:(library->parameterWords - DMSH_RT_MEMBERSHIP) * sizeof(uint32_t)];
+            uint32_t memWords = library->rodataTargetCount ? (library->rodataBase - DMSH_RT_MEMBERSHIP) : (library->parameterWords - DMSH_RT_MEMBERSHIP);
+            membership = [NSMutableData dataWithLength:memWords * sizeof(uint32_t)];
         }
         NSDictionary *catalog = library->catalogByKey[key];
         if ((uintptr_t)input.control > UINT64_MAX - metaOffset) return rtp_error("module %d metadata address overflows", i);
@@ -233,36 +277,107 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         uint32_t *mask = membership.mutableBytes;
         for (NSDictionary *entry in entries) { unsigned logical = [entry[@"id"] unsignedIntValue]; mask[logical / 32] |= 1u << (logical & 31); }
         [asSlots addObjectsFromArray:library->moduleAsSlots[key]];
+        moduleDataByKey[key] = @(input.data);
         [snapshots addObject:@{@"key":key, @"entries":entries, @"metadata_sha256":metadataSha}];
     }
     if (!library) return 0;
     if (asSlots.count != 1) return rtp_error("program requires %lu AS slots; the current kernel supports exactly one", (unsigned long)asSlots.count);
-    NvRayProgram *rt = [NvRayProgram new]; rt->library = library; rt->membership = [membership copy]; rt->modules = [snapshots copy];
-    rt->asSlot = asSlots.anyObject.intValue;
+    if (library->visNames.count) {
+        NSMutableIndexSet *want = [NSMutableIndexSet indexSet];
+        const uint32_t *mask = membership.bytes;
+        NSUInteger maxBits = membership.length * 8;
+        for (NSUInteger vi = 0; vi < library->visNames.count; vi++) {
+            NSUInteger lid = vi + 1;
+            if (lid < maxBits && (mask[lid / 32] & (1u << (lid & 31)))) [want addIndex:vi];
+        }
+        __block BOOL needCompile = !library->pipeline || !library->vft;
+        if (!needCompile) {
+            [want enumerateIndexesUsingBlock:^(NSUInteger vi, BOOL *stop) {
+                if (vi >= library->vftBins.count || library->vftBins[vi] == (id)[NSNull null]) { needCompile = YES; *stop = YES; }
+            }];
+        }
+        if (needCompile) {
+            NSError *verr = nil;
+            id<MTLVisibleFunctionTable> vft = library->vft;
+            id<MTLComputePipelineState> ps = cps_new_rt_vft(library->shader, library->libName, library->visNames, want,
+                                                            library->vftBins, &library->basePipeline, &vft, &verr);
+            if (!ps) return rtp_error("%s visible-function pipeline failed: %s", library->libName.UTF8String, verr.localizedDescription.UTF8String);
+            library->pipeline = ps;
+            library->vft = vft;
+        }
+    }
+    NSData *rodataAddrs = nil;
+    if (library->rodataTargetCount) {
+        NSMutableData *ro = [NSMutableData dataWithLength:library->rodataTargetCount * sizeof(uint64_t)];
+        uint64_t *roPtr = ro.mutableBytes;
+        for (uint32_t ri = 0; ri < library->rodataTargetCount; ri++) {
+            NSDictionary *t = library->rodataTargets[ri];
+            NSNumber *baseNum = moduleDataByKey[t[@"key"]];
+            if (!baseNum) { roPtr[ri] = 0; continue; }
+            uint64_t addr = baseNum.unsignedLongLongValue + [t[@"offset"] unsignedLongLongValue];
+            void *rbuf = NULL; uint64_t roff = 0, rgpu = 0;
+            if (!mtl_gpu_addr(addr, 4, &rbuf, &roff, &rgpu))
+                return rtp_error("module rodata address %#llx is outside a memory pool", (unsigned long long)addr);
+            roPtr[ri] = addr;
+        }
+        rodataAddrs = [ro copy];
+    }
+    NvRayProgram *rt = [NvRayProgram new]; rt->library = library; rt->membership = [membership copy]; rt->rodataAddrs = rodataAddrs;
+    rt->modules = [snapshots copy]; rt->asSlot = asSlots.anyObject.intValue;
     NvProg *object = [NvProg new]; object->raytracing = rt;
     uint64_t serial = nvn_new_serial(); rt->tag = serial;
     if (!g_rtp_recipes) g_rtp_recipes = [NSMutableDictionary dictionary];
     NvRayProgram *recipe = [NvRayProgram new];
-    recipe->library = rt->library; recipe->membership = rt->membership; recipe->modules = rt->modules;
-    recipe->asSlot = rt->asSlot; recipe->tag = rt->tag;
+    recipe->library = rt->library; recipe->membership = rt->membership; recipe->rodataAddrs = rt->rodataAddrs;
+    recipe->modules = rt->modules; recipe->asSlot = rt->asSlot; recipe->tag = rt->tag;
     g_rtp_recipes[@(serial)] = recipe;
     prog_serial_put(serial, object); program->serial = serial; program->nstage = 0;
     return 1;
     }
 }
 
-void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *out16) {
-    if (!program || !indices || !out16 || !program->serial) MDIE("[RED] shader-group handle requires an initialized RT program and output");
-    NvProg *object = serial_get(program->serial); NvRayProgram *rt = [object isKindOfClass:NvProg.class] ? object->raytracing : nil;
-    if (!rt || indices[0] < 0 || (NSUInteger)indices[0] >= rt->modules.count || indices[1] != -1 || indices[2] != -1)
-        MDIE("[RED] unsupported RT shader-group tuple or program");
-    NSArray *entries = rt->modules[(NSUInteger)indices[0]][@"entries"]; NSDictionary *primary = nil;
+static NSDictionary *rtp_primary_entry(NvRayProgram *rt, int32_t modIndex) {
+    if (modIndex < 0 || (NSUInteger)modIndex >= rt->modules.count)
+        MDIE("[RED] RT shader-group module index %d out of range", modIndex);
+    NSArray *entries = rt->modules[(NSUInteger)modIndex][@"entries"];
+    NSDictionary *primary = nil;
     for (NSDictionary *entry in entries) if ([entry[@"region_index"] unsignedIntValue] == 0) {
         if (primary) MDIE("[RED] shader-group module contains multiple primary entries; tuple selection is unsupported");
         primary = entry;
     }
     if (!primary) MDIE("[RED] shader-group module has no primary entry");
-    uint32_t id_ = [primary[@"id"] unsignedIntValue], kind = [primary[@"kind"] unsignedIntValue];
-    uint32_t words[4] = {id_ | kind << 16, 0, (uint32_t)rt->tag, (uint32_t)(rt->tag >> 32)};
+    return primary;
+}
+
+void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *out16) {
+    if (!program || !indices || !out16 || !program->serial) MDIE("[RED] shader-group handle requires an initialized RT program and output");
+    NvProg *object = serial_get(program->serial); NvRayProgram *rt = [object isKindOfClass:NvProg.class] ? object->raytracing : nil;
+    if (!rt || indices[2] != -1)
+        MDIE("[RED] unsupported RT shader-group tuple or program");
+    uint32_t w0 = 0, w1 = 0;
+    if (indices[0] >= 0 && indices[1] == -1) {
+        NSDictionary *primary = rtp_primary_entry(rt, indices[0]);
+        uint32_t id_ = [primary[@"id"] unsignedIntValue], kind = [primary[@"kind"] unsignedIntValue];
+        w0 = id_ | (kind << 16);
+    } else if (indices[0] >= 0 && indices[1] >= 0) {
+        NSDictionary *ch = rtp_primary_entry(rt, indices[0]);
+        NSDictionary *ah = rtp_primary_entry(rt, indices[1]);
+        uint32_t chId = [ch[@"id"] unsignedIntValue], chKind = [ch[@"kind"] unsignedIntValue];
+        uint32_t ahId = [ah[@"id"] unsignedIntValue], ahKind = [ah[@"kind"] unsignedIntValue];
+        if (chKind != 7 || ahKind != 5)
+            MDIE("[RED] RT hit-group tuple (%d,%d,-1) has unexpected kinds (%u,%u)", indices[0], indices[1], chKind, ahKind);
+        w0 = chId | (7u << 16);
+        w1 = ahId;
+    } else if (indices[0] == -1 && indices[1] >= 0) {
+        NSDictionary *ah = rtp_primary_entry(rt, indices[1]);
+        uint32_t ahId = [ah[@"id"] unsignedIntValue], ahKind = [ah[@"kind"] unsignedIntValue];
+        if (ahKind != 5)
+            MDIE("[RED] RT any-hit-only tuple (-1,%d,-1) has unexpected kind %u", indices[1], ahKind);
+        w0 = 7u << 16;
+        w1 = ahId;
+    } else {
+        MDIE("[RED] unsupported RT shader-group tuple (%d,%d,%d)", indices[0], indices[1], indices[2]);
+    }
+    uint32_t words[4] = {w0, w1, (uint32_t)rt->tag, (uint32_t)(rt->tag >> 32)};
     memcpy(out16, words, sizeof words);   // Device integer 0x7a is 32; native writer owns only this 16-byte prefix.
 }

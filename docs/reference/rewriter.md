@@ -708,6 +708,13 @@ To enroll a cut for any game's own module:
 - **Check:** `dm/tools/tests/test_nso_match.py` (`test_sdk_wide_rules_apply_to_nnsdk_in_subsdk`) and `dm/tools/tests/test_profile_guess.py` (`test_ounce_in_subsdk`).
 - **Found on:** [Hogwarts Legacy (Switch 2)](../../dm/games/04009570209F8000/README.md) (`v0`, SDK 20.5.7 in `subsdk0`, node-area cut matched at `subsdk0+0x14de78` / `+0x14df04`).
 
+### Motor / id Tech offline NVIDIA hardware BVH toggle
+
+- **Symptom:** An id Tech 7+ / Motor Switch 2 title loads pre-baked Switch 2 NVIDIA hardware BVHs directly from disk into acceleration-structure memory instead of calling `nvnCommandBufferBuildAccelerationStructure`, leaving Metal with no built `MTLAccelerationStructure` for those meshes.
+- **Cause:** Switch 2 Motor titles ship offline-built NVIDIA Ampere hardware BVHs gated on the cvar `r_accelerationStructureEnableOfflineKiwi` (default `1`). Metal cannot consume opaque NVIDIA BVH bytes directly; the engine already has a full runtime `BuildAccelerationStructure` path when the cvar is `0`.
+- **Fix:** general (`engine`, `structural`) in `dm/tools/engine_patches.py` (`_locate_idtech_offline_blas`): locate the `r_accelerationStructureEnableOfflineKiwi` cvar descriptor from its string xref, find every direct `.text` loader of its value field (`+0x28`), and patch those loads to `mov wReg, #0` so the engine always uses its runtime BLAS build path (a necessary workaround for Switch 2 pre-baked NVIDIA hardware BVHs outside our control).
+- **Found on:** [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game) (`v0` / `1.0.3`, structural match at `main+0x2d8b074` and `main+0x2d8ccb8`).
+
 ## Checking a rewriter change
 
 Rewrite every extracted module of every title with the old and the new `patch_nso.py` and compare all outputs; only `build_src.sha256` (the rewriter's own hash) may differ for titles the change is not meant for.

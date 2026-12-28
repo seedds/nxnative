@@ -26,13 +26,14 @@ namespace Ryujinx.Graphics.Shader.Translation
             _ = DirectTarget(instruction);
         }
 
-        public static void ValidateReturn(InstOp instruction)
+        public static void ValidateReturn(InstOp instruction, bool anyHit = false)
         {
             AmpereOp op = new(instruction);
+            int expectedRa = anyHit ? 6 : 4;
             if (op.Opcode != AmpereOpcodes.Ret || op.Bit(91) || !op.Bit(85) || !op.Bit(86) ||
-                op.Ra != 4 || op.Field(32, 82) != 0 || !UnconditionalSecondary(op))
+                op.Ra != expectedRa || op.Field(32, 82) != 0 || !UnconditionalSecondary(op))
             {
-                throw new InvalidOperationException("RT returns require RET.ABS.NODEC R4:R5 with zero offset and secondary predicate PT.");
+                throw new InvalidOperationException($"RT returns require RET.ABS.NODEC R{expectedRa}:R{expectedRa + 1} with zero offset and secondary predicate PT.");
             }
         }
 
@@ -59,7 +60,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             return target;
         }
 
-        public static void ValidateInstruction(InstOp instruction)
+        public static void ValidateInstruction(InstOp instruction, bool anyHit = false)
         {
             if (!instruction.IsAmpere || instruction.Name == InstName.Invalid)
             {
@@ -69,7 +70,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             switch (op.Opcode)
             {
                 case AmpereOpcodes.Call: ValidateCall(instruction); break;
-                case AmpereOpcodes.Ret: ValidateReturn(instruction); break;
+                case AmpereOpcodes.Ret: ValidateReturn(instruction, anyHit); break;
                 case AmpereOpcodes.Bra: _ = DirectTarget(instruction); break;
                 // The ordinary emitter discards BMOV's barrier/GPR effects.
                 // Such an instruction cannot participate in an RPC proof.
@@ -89,17 +90,18 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public static void ValidateDecoded(DecodedProgram decoded, RayTracingProgram program)
         {
-            HashSet<ulong> entries = program.Entries.Select(x => x.Address).ToHashSet();
+            Dictionary<ulong, RayTracingEntry> entries = program.Entries.ToDictionary(x => x.Address);
             if (decoded.Count() != entries.Count)
             {
                 throw new InvalidOperationException("Every declared RT entry must be decoded exactly once.");
             }
             foreach (DecodedFunction function in decoded)
             {
-                if (!entries.Contains(function.Address))
+                if (!entries.TryGetValue(function.Address, out RayTracingEntry entry))
                 {
                     throw new InvalidOperationException("An RT helper must remain inside its caller's control-flow graph.");
                 }
+                bool anyHit = entry.Stage == RayTracingStage.AnyHit;
                 RayTracingModuleRange module = program.Modules.Single(x =>
                     function.Address >= x.Address && function.Address - x.Address < (ulong)x.Length);
                 bool Inside(ulong address) => (address & 15) == 0 && address >= module.Address &&
@@ -117,7 +119,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                         {
                             throw new InvalidOperationException("An RT instruction escapes its native code module.");
                         }
-                        ValidateInstruction(instruction);
+                        ValidateInstruction(instruction, anyHit);
                         int opcode = new AmpereOp(instruction).Opcode;
                         if ((opcode is AmpereOpcodes.Bra or AmpereOpcodes.Call) && !Inside(DirectTarget(instruction)))
                         {
@@ -135,8 +137,9 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
         }
 
-        public static void ValidateOperations(Operation[] operations)
+        public static void ValidateOperations(Operation[] operations, bool anyHit = false)
         {
+            int rpcLo = anyHit ? 6 : 4, rpcHi = rpcLo + 1;
             foreach (Operation operation in operations)
             {
                 if (operation.Inst is Instruction.Call or Instruction.Discard)
@@ -144,19 +147,19 @@ namespace Ryujinx.Graphics.Shader.Translation
                     throw new InvalidOperationException("RT native entries require proved driver returns and direct CFG transfers.");
                 }
                 bool Rpc(Operand operand) => operand is { Type: OperandType.Register } &&
-                    operand.GetRegister() is { Type: RegisterType.Gpr, Index: 4 or 5 };
+                    operand.GetRegister() is { Type: RegisterType.Gpr } reg && (reg.Index == rpcLo || reg.Index == rpcHi);
                 for (int index = 0; index < operation.SourcesCount; index++)
                 {
                     if (Rpc(operation.GetSource(index)))
                     {
-                        throw new InvalidOperationException("An RT native entry reads driver RPC R4:R5 as data.");
+                        throw new InvalidOperationException($"An RT native entry reads driver RPC R{rpcLo}:R{rpcHi} as data.");
                     }
                 }
                 for (int index = 0; index < operation.DestsCount; index++)
                 {
                     if (Rpc(operation.GetDest(index)))
                     {
-                        throw new InvalidOperationException("An RT native entry overwrites driver RPC R4:R5.");
+                        throw new InvalidOperationException($"An RT native entry overwrites driver RPC R{rpcLo}:R{rpcHi}.");
                     }
                 }
             }

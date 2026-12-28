@@ -171,7 +171,20 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     break;
 
                 case SReg.TIdX:
-                    src = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(0));
+                    if (context.TranslatorContext.RayTracingProgram != null)
+                    {
+                        ShaderDefinitions defs = context.TranslatorContext.Definitions;
+                        Operand tx = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(0));
+                        Operand ty = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(1));
+                        Operand tz = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(2));
+                        src = context.IAdd(tx, context.IAdd(
+                            context.IMultiply(ty, Const(defs.ComputeLocalSizeX)),
+                            context.IMultiply(tz, Const(defs.ComputeLocalSizeX * defs.ComputeLocalSizeY))));
+                    }
+                    else
+                    {
+                        src = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(0));
+                    }
                     break;
                 case SReg.TIdY:
                     src = context.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(1));

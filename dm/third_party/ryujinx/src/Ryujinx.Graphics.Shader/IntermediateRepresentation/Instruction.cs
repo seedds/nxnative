@@ -150,6 +150,12 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         QuadSwap,
         // nxnative: Ampere TTU inline RayQuery step (InstEmitAmpereTtu): reads/writes private ttu_state memory and advances SPIR-V RayQueryKHR.
         TtuStep,
+        // nxnative: fine-grained RayQuery ops for RT pipelines with any-hit and multi-SBT traversal.
+        RayQueryInit,
+        RayQueryProceed,
+        RayQueryReadHit,
+        RayQueryConfirm,
+        RayQueryTerminate,
 
         Count,
 

@@ -18,6 +18,7 @@ static int checks, failures;
 #define NVN(name,ret,...) static ret h_##name(__VA_ARGS__); \
     static const NVNT_##name signature_##name __attribute__((unused))=h_##name; \
     static ret h_##name(__VA_ARGS__)
+#define NVN_NOPROTO(name,ret,...) static ret h_##name(__VA_ARGS__)
 
 static jmp_buf fatal;
 static int expecting_fatal;
@@ -123,6 +124,7 @@ static void builder(void) {
     CHECK(program_seen==(prog_t *)&program && modules_seen==modules && modules_seen[0].data==0x123456789);
     CHECK(count_seen==3 && trace_seen==1 && callable_seen==0 && flags_seen==0x81000000u);
     CHECK(((prog_t *)&program)->serial==123);
+    CHECK(h_nvnProgramGetScratchBytesPerWarp(&program)==0);
     CHECK(program_records == 1 && recorded_program.serial == 123);
     backend_result=0;
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0 && ((prog_t *)&program)->serial==0);

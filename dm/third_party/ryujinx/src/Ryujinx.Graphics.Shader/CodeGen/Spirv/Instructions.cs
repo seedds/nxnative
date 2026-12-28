@@ -55,6 +55,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.BitwiseOr,                GenerateBitwiseOr);
             Add(Instruction.Call,                     GenerateCall);
             Add(Instruction.RayQueryTrace,            GenerateRayQueryTrace);
+            Add(Instruction.RayQueryInit,             GenerateRayQueryInit);
+            Add(Instruction.RayQueryProceed,          GenerateRayQueryProceed);
+            Add(Instruction.RayQueryReadHit,          GenerateRayQueryReadHit);
+            Add(Instruction.RayQueryConfirm,          GenerateRayQueryConfirm);
+            Add(Instruction.RayQueryTerminate,        GenerateRayQueryTerminate);
             Add(Instruction.TtuStep,                  GenerateTtuStep);
             Add(Instruction.Ceiling,                  GenerateCeiling);
             Add(Instruction.Clamp,                    GenerateClamp);

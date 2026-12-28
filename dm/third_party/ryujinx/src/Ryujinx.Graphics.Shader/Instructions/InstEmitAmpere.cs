@@ -676,9 +676,26 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         public static void ARet(EmitterContext context)
         {
-            if (context.TranslatorContext.RayTracingProgram != null)
+            if (context.TranslatorContext.RayTracingProgram is RayTracingProgram program)
             {
-                RayTracingControlFlow.ValidateReturn(context.CurrOp);
+                ulong addr = context.CurrOp.Address;
+                bool anyHit = false;
+                foreach (RayTracingModuleRange mod in program.Modules)
+                {
+                    if (addr >= mod.Address && addr - mod.Address < (ulong)mod.Length)
+                    {
+                        foreach (RayTracingEntry entry in program.Entries)
+                        {
+                            if (entry.Address >= mod.Address && entry.Address - mod.Address < (ulong)mod.Length)
+                            {
+                                anyHit = entry.Stage == RayTracingStage.AnyHit;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                RayTracingControlFlow.ValidateReturn(context.CurrOp, anyHit);
                 context.Return();
                 return;
             }

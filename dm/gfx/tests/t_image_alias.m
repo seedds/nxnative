@@ -131,26 +131,45 @@ static void depth_planes(pool_t *pool) {
 }
 static void separate_storage(pool_t *pool, id<MTLHeap> original) {
     pool_t other_pool=*pool; other_pool.mem+=14<<20; other_pool.size=2<<20;
-    pool_t cpu_pool=*pool; cpu_pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
-    tex_t t[8];
+    pool_t cpu_pool=*pool; cpu_pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
+    pool_t cpu_init_pool=*pool; cpu_init_pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
+    cpu_init_pool.mem+=13<<20; cpu_init_pool.size=1<<20;
+    memset(cpu_init_pool.mem, 0x5a, 64*64*4);
+    tex_t t[12];
     for (int i=0;i<8;i++) {
         t[i]=image(i<2?&other_pool:i<4?&cpu_pool:pool,994000+i,(i%2+1)*64,64);
         if (i>=4) { t[i].off=8<<20; t[i].mem=pool->mem+t[i].off; }
         if (i>=6) t[i].d.format=NVN_FORMAT_R32UI;
         nvn_tex_layout(&t[i].d,&t[i].L); mtl_tex_init(&t[i]);
     }
+    for (int i=8;i<10;i++) {
+        t[i]=image(&cpu_init_pool,994000+i,(i%2+1)*64,64);
+        nvn_tex_layout(&t[i].d,&t[i].L); mtl_tex_init(&t[i]);
+    }
+    // Uncompressed IMAGE-only (without COMPRESSIBLE) and multi-mip resolution families
+    for (int i=10;i<12;i++) {
+        t[i]=image(&cpu_pool,994000+i,(i%2+1)*64,64);
+        t[i].off=1<<20; t[i].mem=cpu_pool.mem+t[i].off;
+        t[i].d.flags=NVN_TEXTURE_FLAGS_IMAGE; t[i].d.levels=4;
+        nvn_tex_layout(&t[i].d,&t[i].L); mtl_tex_init(&t[i]);
+    }
     id<MTLTexture> p=tex_mtl(&t[0]), o=tex_mtl(&t[4]), f=tex_mtl(&t[6]);
+    id<MTLTexture> c0=tex_mtl(&t[2]), c1=tex_mtl(&t[3]);
+    id<MTLTexture> ci0=tex_mtl(&t[8]), ci1=tex_mtl(&t[9]);
+    id<MTLTexture> mm0=tex_mtl(&t[10]), mm1=tex_mtl(&t[11]);
     CHECK(p.heap && p.heap!=original,"another physical pool gets a separate heap");
     CHECK(o.heap && o.heap!=original && o.heap!=p.heap,"another offset gets a separate heap");
     CHECK(f.heap && f.heap!=o.heap && f.heap!=original,"another format cannot join an existing heap");
     CHECK(f.heap==tex_mtl(&t[7]).heap,"integer images reuse backing when Metal hides atomic usage");
     CHECK(tex_atomic_capable(f) && tex_atomic_capable(tex_mtl(&t[7])),"integer aliases retain shader-atomic capability");
-    id<MTLTexture> c2=tex_mtl(&t[2]), c3=tex_mtl(&t[3]);
-    CHECK(c2.heap && c2.heap==c3.heap && c2.heap!=original && c2.heap!=p.heap,"CPU-visible resolution families share a placement heap");
-    pixels(p,0x18273645); pixels(o,0x29384756); pixels(f,0x3a495867); pixels(c2,0x4b5a6978); pixels(c3,0x5c6b7a89);
+    CHECK(c0.heap && c0.heap==c1.heap && c0.heap!=original && c0.heap!=p.heap,"zeroed CPU-visible resolution families share a placement heap");
+    CHECK(!ci0.heap && !ci1.heap,"CPU-visible resolution families with non-zero initial storage keep tex_init_fill");
+    CHECK(mm0.heap && mm0.heap==mm1.heap && !mm0.allowGPUOptimizedContents && !mm1.allowGPUOptimizedContents,"IMAGE-only multi-mip resolution families share an uncompressed placement heap");
+    pixels(p,0x18273645); pixels(o,0x29384756); pixels(f,0x3a495867); pixels(c0,0x4b5a6978); pixels(c1,0x5c6b7a89); pixels(mm0,0x6d7c8b9a);
     atomic_pixel(f,0x3a495867);
-    for (int i=0;i<8;i++) mtl_tex_release(&t[i]);
-    mtl_alias_drop_pool(&other_pool); mtl_alias_drop_pool(&cpu_pool);
+    for (int i=0;i<12;i++) mtl_tex_release(&t[i]);
+    memset(cpu_init_pool.mem, 0, 64*64*4);
+    mtl_alias_drop_pool(&other_pool); mtl_alias_drop_pool(&cpu_pool); mtl_alias_drop_pool(&cpu_init_pool);
 }
 // IMAGE-only (no COMPRESSIBLE) resolution families in CPU-visible (CPU_UNCACHED) pools share one placement heap; single-description
 // CPU-visible IMAGE textures stay on their ordinary path and keep tex_init_fill; block-compressed IMAGE textures stay out of g_image_desc.
@@ -657,6 +676,21 @@ int main(void) { @autoreleasepool {
     id<MTLTexture> dz0=tex_mtl(&dz[0]), dz2=tex_mtl(&dz[2]);
     CHECK(dz0.heap!=nil && dz0.heap==dz2.heap,"depth sizes without the image flag share one allocation");
     CHECK(dz0.width==1882 && dz2.width==1920,"each depth size keeps its own dimensions");
+    CHECK(res_bytes(dz0)==0 && res_bytes(dz2)==0,"res_bytes returns 0 for heap-placed textures so residency accounting does not double-count the heap");
+    // tex_upgrade on a family member migrates the whole family to a superset-usage heap instead of splitting out standalone allocations
+    tex_t up[2]; for (int i=0;i<2;i++) { up[i]=image(&pool,992100+i,256+i*64,256); up[i].off=13<<20; up[i].mem=pool.mem+up[i].off; up[i].d.format=NVN_FORMAT_R32F;
+        up[i].d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&up[i].d,&up[i].L); mtl_tex_init(&up[i]); }
+    id<MTLTexture> u0=tex_mtl(&up[0]), u1=tex_mtl(&up[1]);
+    CHECK(u0.heap!=nil && u0.heap==u1.heap,"R32F family members start on the same heap");
+    id<MTLTexture> u0_up=tex_upgrade(&up[0], u0, MTLTextureUsageShaderWrite, u0.pixelFormat);
+    id<MTLTexture> u1_after=tex_mtl(&up[1]);
+    CHECK(u0_up.heap!=nil && u0_up.heap==u1_after.heap,"tex_upgrade migrates the whole family together onto one heap");
+    CHECK((u0_up.usage & MTLTextureUsageShaderWrite)!=0,"upgraded family member carries the requested usage");
+    // A new sibling created with a subset of the migrated heap's usage reuses the same heap
+    tex_t up2=image(&pool,992102,288,256); up2.off=13<<20; up2.mem=pool.mem+up2.off; up2.d.format=NVN_FORMAT_R32F;
+    up2.d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&up2.d,&up2.L); mtl_tex_init(&up2);
+    CHECK(tex_mtl(&up2).heap==u0_up.heap,"a later sibling with subset usage reuses the migrated family heap");
+    for (int i=0;i<2;i++) mtl_tex_release(&up[i]); mtl_tex_release(&up2); u0=nil; u1=nil; u0_up=nil; u1_after=nil;
     tex_t lin=image(&pool,992010,128,64); lin.off=14<<20; lin.mem=pool.mem+lin.off; lin.d.flags|=NVN_TEXTURE_FLAGS_LINEAR; mtl_tex_init(&lin);
     tex_t lin2=lin; lin2.serial=992011; lin2.d.width=256; mtl_tex_init(&lin2);
     CHECK(!tex_mtl(&lin).heap,"linear images stay outside physical image sharing");

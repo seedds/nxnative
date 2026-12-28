@@ -20,7 +20,8 @@ namespace Ryujinx.Graphics.Shader.Decoders
             IGpuAccessor gpuAccessor,
             ulong startAddress,
             IReadOnlyList<ulong> entryPoints = null,
-            bool returnToDriver = false)
+            bool returnToDriver = false,
+            IReadOnlySet<ulong> anyHitEntries = null)
         {
             if (returnToDriver)
             {
@@ -28,14 +29,14 @@ namespace Ryujinx.Graphics.Shader.Decoders
                 {
                     throw new ArgumentException("RT decoding needs aligned native entry points.");
                 }
-                return DecodeAmpere(definitions, gpuAccessor, startAddress, [], entryPoints, true);
+                return DecodeAmpere(definitions, gpuAccessor, startAddress, [], entryPoints, true, anyHitEntries);
             }
 
             HashSet<ulong> jumps = [];
 
             while (true)
             {
-                DecodedProgram program = DecodeAmpere(definitions, gpuAccessor, startAddress, jumps, entryPoints, false);
+                DecodedProgram program = DecodeAmpere(definitions, gpuAccessor, startAddress, jumps, entryPoints, false, null);
                 bool changed = false;
 
                 foreach (DecodedFunction function in program)
@@ -66,7 +67,8 @@ namespace Ryujinx.Graphics.Shader.Decoders
             ulong startAddress,
             HashSet<ulong> jumps,
             IReadOnlyList<ulong> entryPoints,
-            bool returnToDriver)
+            bool returnToDriver,
+            IReadOnlySet<ulong> anyHitEntries)
         {
             Context context = new(gpuAccessor);
             Dictionary<ulong, BrxTableAmpere> brxTables = new();
@@ -92,6 +94,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
 
             while (functionsQueue.TryDequeue(out DecodedFunction currentFunction))
             {
+                bool anyHit = anyHitEntries != null && anyHitEntries.Contains(currentFunction.Address);
                 List<Block> blocks = [];
                 Queue<Block> workQueue = new();
                 Dictionary<ulong, Block> visited = new();
@@ -150,7 +153,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
                             }
                         }
 
-                        FillBlockAmpere(definitions, gpuAccessor, context, currBlock, limitAddress, startAddress, returnToDriver);
+                        FillBlockAmpere(definitions, gpuAccessor, context, currBlock, limitAddress, startAddress, returnToDriver, anyHit);
 
                         if (currBlock.OpCodes.Count != 0)
                         {
@@ -247,7 +250,8 @@ namespace Ryujinx.Graphics.Shader.Decoders
             Block block,
             ulong limitAddress,
             ulong startAddress,
-            bool returnToDriver)
+            bool returnToDriver,
+            bool anyHit)
         {
             ulong address = block.Address;
             InstOp op;
@@ -277,7 +281,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
 
                 op = AmpereTable.GetOp(address, words[0], words[1]);
                 AmpereOp a = new(op);
-                if (returnToDriver) RayTracingControlFlow.ValidateInstruction(op);
+                if (returnToDriver) RayTracingControlFlow.ValidateInstruction(op, anyHit);
 
                 switch (a.Opcode)
                 {

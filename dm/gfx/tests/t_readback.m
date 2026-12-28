@@ -689,6 +689,20 @@ static void store_kinds(void) { @autoreleasepool {
     }
     h_nvnCommandBufferFinalize(&cmd); h_nvnSyncFinalize(&sync);
     h_nvnTextureFinalize(&qt); h_nvnTextureFinalize(&pt); h_nvnTextureFinalize(&rgb); h_nvnTextureFinalize(&bc);
+    // CPU_UNCACHED (write-combined) pools skip GPU-to-storage mirroring for non-packaged, non-CPU-written GPU-only textures
+    {
+        pool_t ucpool = {.magic=MAGIC('P','O','O','L'), .mem=mem, .size=POOL, .flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        tex_t plain = {.magic=MAGIC('T','E','X',0), .serial=980001, .pool=&ucpool, .mem=m + 0xB0000, .off=0xB0000};
+        plain.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=64, .height=64, .depth=1, .levels=1, .samples=1};
+        nvn_tex_layout(&plain.d, &plain.L);
+        EXPECT("CPU_UNCACHED non-packaged non-CPU-written texture skips gsb_target", 0, gsb_target(&plain));
+        plain.has_layout = 1;
+        EXPECT("CPU_UNCACHED packaged texture still mirrors via gsb_target", 1, gsb_target(&plain));
+        plain.has_layout = 0;
+        pool_t cpool = {.magic=MAGIC('P','O','O','L'), .mem=mem, .size=POOL, .flags=NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        plain.pool = &cpool;
+        EXPECT("CPU_CACHED non-packaged texture still mirrors via gsb_target", 1, gsb_target(&plain));
+    }
     nvn_dirty_remove_range(mem); mtl_pool_del(mem); free(mem);
 } }
 

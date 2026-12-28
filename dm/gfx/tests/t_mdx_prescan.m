@@ -318,6 +318,71 @@ static int run_ub_in_hull(const char *name, uint8_t *pool, prog_t *green, prog_t
     mtl_tex_release(&rt);
     return good;
 }
+// Sparse indirect index buffer compaction (sib_plan / sib_plan_range / sib_copy):
+// A virtual pool with an unmapped hole between [0, 64 KB) and [256 KB, 320 KB) holds u16 indices in the upper
+// mapped span. Both MultiDrawElementsIndirectCount and standalone DrawElementsIndirect pass ibuf = vbase with
+// firstIndex landing across the hole; GPU compaction must copy the indices and paint the target red.
+static int run_sparse_ib(uint8_t *pool, prog_t *green, prog_t *red, int multi) {
+    const size_t PSZ = 128u << 10, VSZ = 320u << 10, HOLE_END = 256u << 10;
+    uint8_t *pmem = mmap(NULL, PSZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (pmem == MAP_FAILED) abort();
+    memset(pmem, 0, PSZ);
+    // Upper 64 KB of physical pool (mapped at vbase + 256 KB) holds triangle indices {0, 1, 2} at +64 KB
+    uint16_t *ix = (uint16_t *)(pmem + 65536);
+    ix[0] = 0; ix[1] = 1; ix[2] = 2;
+    pool_t phys = {0}, virt = {0};
+    pool_builder_t pb = {.mem = pmem, .size = PSZ, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_PHYSICAL};
+    pool_builder_t vb = {.mem = NULL, .size = VSZ, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_VIRTUAL};
+    if (!h_nvnMemoryPoolInitialize((NVNmemoryPool *)&phys, (const NVNmemoryPoolBuilder *)&pb)) abort();
+    if (!h_nvnMemoryPoolInitialize((NVNmemoryPool *)&virt, (const NVNmemoryPoolBuilder *)&vb)) abort();
+    uint64_t vbase = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
+    map_req mr[2] = {
+        {.phys = (NVNmemoryPool *)&phys, .voff = 0, .poff = 0, .size = 65536},
+        {.phys = (NVNmemoryPool *)&phys, .voff = (int64_t)HOLE_END, .poff = 65536, .size = 65536},
+    };
+    if (!h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&virt, 2, (const NVNmappingRequest *)mr)) abort();
+
+    uint64_t base = (uint64_t)(uintptr_t)pool;
+    uint32_t *rec = (uint32_t *)(pool + 256);
+    memset(rec, 0, 4 * 20);
+    // {indexCount=3, instanceCount=1, firstIndex=HOLE_END/2, baseVertex=0, baseInstance=0}
+    rec[0] = 3; rec[1] = 1; rec[2] = (uint32_t)(HOLE_END / 2); rec[3] = 0; rec[4] = 0;
+    *(uint32_t *)pool = 1;
+
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+    h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+    if (multi) h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 256, base, 2, 20);
+    else h_nvnCommandBufferDrawElementsIndirect(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 256);
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td]; res_add(out);
+    mtl_tex_init(&rt); serial_put(rt.serial, out);
+    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+    state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    mtl_sub_begin();
+    mtl_exec((const uint8_t *)(uintptr_t)handle);
+    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+    free((void *)(uintptr_t)handle);
+    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+    int good = done && ib_is_sparse(vbase) && c[0] == 255 && c[1] == 0;
+    printf("%-44s pixel=%u,%u sparse=%d %s\n", multi ? "sparse ibuf MultiDrawElementsIndirectCount" : "sparse ibuf DrawElementsIndirect", c[0], c[1], ib_is_sparse(vbase), good ? "ok" : "FAILED");
+    mtl_tex_release(&rt);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
+    munmap(pmem, PSZ);
+    return good;
+}
+
 int main(void) {
     @autoreleasepool {
         mtl_init();
@@ -385,6 +450,8 @@ int main(void) {
         failures += !run_ub_in_hull("2-CB disjoint OP_UPDATE_UB in hull", pool, &pg[0], &pg[1], 1);
         failures += !run_ub_in_hull("2-CB overlapping OP_UPDATE_UB on count", pool, &pg[0], &pg[1], 2);
         failures += !run_ub_in_hull("2-CB overlapping OP_UPDATE_UB on record", pool, &pg[0], &pg[1], 3);
+        failures += !run_sparse_ib(pool, &pg[0], &pg[1], 1);
+        failures += !run_sparse_ib(pool, &pg[0], &pg[1], 0);
         for (int k = 0; k < 3; k++) serial_del(pg[k].serial);
         h_nvnMemoryPoolFinalize(&physical);
         mtl_drain();

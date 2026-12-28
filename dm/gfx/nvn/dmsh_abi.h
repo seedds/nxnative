@@ -152,6 +152,7 @@
 #define DMSH_KIND_RT_INSTANCE_SBT "rt_instance_sbt"
 #define DMSH_KIND_RT_BANK0 "rt_bank0"
 #define DMSH_KIND_RT_BANK3 "rt_bank3"
+#define DMSH_KIND_RT_VFT "rt_vft"
 #define DMSH_RT_CORE_BYTES 0x140
 #define DMSH_RT_DESCRIPTOR_BYTES 0x1430
 #define DMSH_RT_DESCRIPTOR_C0_BYTES 0x430

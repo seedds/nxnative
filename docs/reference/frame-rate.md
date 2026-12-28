@@ -1687,12 +1687,12 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_framegen` (pacing, halfway moving square, still HUD, drop pause, non-blocking allocator and snapshot ring, crops and downscaling, sRGB `RGBA8Unorm_sRGB` / `BGRA8Unorm_sRGB` 1:1 + `fg_scale` transfer-function and SDR/MetalFX/HDR presentation coverage, `RGB10A2Unorm → RGBA8Unorm_sRGB` transition, unsupported-format `[RED]` logging, 5-level periodic tilted stairs under rotation (#3904), plus `stab` synthetic quality/sharpness/HUD and `bench` sustained GPU benchmarks: 4.85 ms p50 at 1920×1080 and 5.12 ms p50 at 2560×1440 on an Apple M4 Pro).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game); sRGB swapchain support on [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md#found-on-this-game) ([issue #3622](https://github.com/seedds/nxnative/issues/3622)).
 
-### Frame 1 includes SyncWait time from startup
+### Frame 1 includes waits and submit work from startup
 
-- **Symptom:** `DM_NVN_TSV` can show a positive `@sync_ms` on frame 1 even when the game made no `nvnSyncWait` call between the first two presents. `DM_SLOWFRAME` uses the same value if it reports that frame.
-- **Cause:** the first present established the frame timing baseline but left startup waits in `g_sync_ns`. The second present took the whole sum for frame 1.
-- **Fix:** clear `g_sync_ns` alongside the acquire and present-queue wait counters at the first present. This changes only the reported time.
-- **Found on:** reading `hle_nvn.c` and [t_nvn.c](../../dm/gfx/tests/t_nvn.c). The test waits on a busy queue before the first present, then presents four times without a SyncWait. With `DM_NVN_TSV` set, expect `@sync_ms` of `0.000` on frames 1–3.
+- **Symptom:** `DM_NVN_TSV` can show a positive `@sync_ms` on frame 1 with no `nvnSyncWait` between the first two presents. Startup submits can inflate `@sub_wall_ms`, `@sub_cpu_ms` and `@sub_instr` on that row too.
+- **Cause:** the first non-offscreen present established the timing baseline but left startup waits and submit costs in the per-frame sums. The next present took the whole sums for frame 1.
+- **Fix:** discard amounts already added to each of these counters at the first non-offscreen present, alongside the acquire and present-queue waits. Concurrent work, including replay of that present, can still post after the reset. Each counter has its own boundary. This leaves cumulative totals and scheduling alone.
+- **Found on:** [t_nvn.c](../../dm/gfx/tests/t_nvn.c) waits before presenting four times. With `DM_NVN_TSV` set, expect `@sync_ms` of `0.000` on frames 1–3. In [t_present_lifetime.m](../../dm/gfx/tests/t_present_lifetime.m), also set `DM_SLOWFRAME=1` from launch to measure startup CPU and instructions. At the first `h_nvnWindowFinalize`, while replay is held, the three per-frame submit sums should be zero even though the cumulative sums already include startup.
 
 ### Acquire-wait telemetry measures elapsed pacing time
 

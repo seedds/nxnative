@@ -1,14 +1,18 @@
 """Shared DM_NVN_PASSDUMP parsing and attachment byte-size helpers for the tbdr_* analysis tools."""
 import re
 
-# Attachment bytes/pixel keyed by MTLPixelFormat raw value.
+# Attachment bytes/pixel keyed by MTLPixelFormat. Colour widths match mtl_pf_bytes in nvn_mtl.m.
 # Combined Depth32Float_Stencil8 (260) is 5 bytes total (4B depth + 1B stencil);
 # tbdr_budget.py splits d/s rows 4/1.
 BPP = {
-    10: 1, 20: 2, 25: 2, 30: 2,
-    53: 4, 55: 4, 60: 4, 65: 4,
-    70: 4, 71: 4, 80: 4, 81: 4, 90: 4, 92: 4, 93: 4,
-    103: 8, 105: 8, 115: 8, 125: 16,
+    10: 1, 11: 1, 12: 1, 13: 1, 14: 1,
+    20: 2, 22: 2, 23: 2, 24: 2, 25: 2,
+    30: 2, 31: 2, 32: 2, 33: 2, 34: 2, 40: 2, 41: 2, 42: 2, 43: 2,
+    53: 4, 54: 4, 55: 4, 60: 4, 62: 4, 63: 4, 64: 4, 65: 4,
+    70: 4, 71: 4, 72: 4, 73: 4, 74: 4, 80: 4, 81: 4,
+    90: 4, 91: 4, 92: 4, 93: 4, 94: 4,
+    103: 8, 104: 8, 105: 8, 110: 8, 112: 8, 113: 8, 114: 8, 115: 8,
+    123: 16, 124: 16, 125: 16,
     250: 2, 252: 4, 253: 1, 255: 4, 260: 5,
 }
 

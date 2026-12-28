@@ -115,6 +115,9 @@ int main(void) { @autoreleasepool {
     @try { gp_end(upload); } @catch (NSException *x) { CHECK(0, "another queue's encoder got the open pass's timestamp"); }
     CHECK(upload.stamps == 0 && g_gp_cur == k, "another queue's encoder does not close the open pass");
     gp_end(pass); CHECK(pass.stamps == 2 && pass.last == 2 * (NSUInteger)k + 1 && g_gp_cur < 0, "the pass's own end writes its end stamp");
+    CHECK(g_gp_lab[k].cpu_begin > 0 && g_gp_lab[k].cpu_end >= g_gp_lab[k].cpu_begin, "profiled encoder records monotonic submit-thread CPU begin and end");
+    gp_begin(pass, 'R', nil); int open_k = g_gp_cur;
+    CHECK(g_gp_lab[open_k].cpu_begin >= g_gp_lab[k].cpu_begin && g_gp_lab[open_k].cpu_end == 0, "unclosed encoder leaves cpu_end zero until gp_end");
     g_fence = 150; atomic_store(&g_cur_frame, 16); gp_begin(nil, 'C', nil); [event completeAll];
 
     // >2,048 encoders chain across multiple counter heaps in one slot without dropping encoders.

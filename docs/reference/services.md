@@ -2403,6 +2403,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Check:** `t_web_stack` (`failed_pages`: shown, hidden, after the end, started again, and the call that waits) and `t_web_apple` (one report). What WebKit reports as a load error was checked with a real `WKWebView` in a window that was not shown (macOS 26.6): a file type the host does not name (`.xhtml`, no extension; "Frame load interrupted") and `window.stop()` while loading; not a page whose script goes on to another page.
 - **Found on:** reading the code; no game is known to show it.
 
+### An offline page opened at an anchor was not found
+
+- **Symptom:** a page whose document path ends in an anchor (`help.htdocs/index.html#part2`) does not show: `[RED] web: the page asked for dmweb://doc/help.htdocs/index.html%23part2, which its document does not have`, then `the page could not be shown (Frame load interrupted)`, and the call returns at once with exit reason 0. With a query before the anchor the page shows, but its script finds `%23part2` at the end of the query and no anchor.
+- **Cause:** `hle_web.c` looks the file up without the query and the anchor, but `front_web_open` percent-encoded the `#`, which made the anchor a part of the file's name or of the query.
+- **Fix:** the `#` stays as it is in the page's URL, as the `?` does.
+- **Check:** `t_web_apple` (`document_paths`: `front_web_open`'s own URL, answered by the page's own scheme handler, with and without a query and an anchor); with a real `WKWebView` (macOS 26.6) the page loads, reads its `location.hash` and stands at the anchor.
+- **Found on:** reading the code; no game is known to open a page this way, and what a console does with such a path was not checked.
+
 ### Every undrawn extension code point is a ring
 
 - **Symptom:** a crash in the font engine at boot with the null glyph, from a code point no message uses (`main+0x62d20` on 1.0.0, `main+0x63780` on 1.1.4); `?` in text for an icon the stand-in does not draw.

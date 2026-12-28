@@ -1564,7 +1564,7 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
     if not why:
         if reused(kf, key) is not None: return disp
         if reused(skf, skey) is not None:   # keep generated shader tables and refresh copied profile files
-            copy_in(lambda p: p.name in DERIVED_SHADER_TABLES)
+            copy_in(lambda p: p.name in DERIVED_SHADER_TABLES or (not shader_only and p.name == 'gl_capture.tsv'))
             say(f'derived profile {pdir}: copied files changed, the split\'s tables kept'); return disp
         why = 'no split key' if not skf.is_file() else 'the split\'s inputs changed'
     say(f'derived profile {pdir}: made again ({why})')

@@ -77,6 +77,13 @@ static void as_sbt_recycle(id<MTLBuffer> b, uint64_t fence) {
     if(_compactSize)defer_obj_at(_compactSize,0,fence);
 }
 @end
+@interface NvAsCopy : NSObject
+@property NvAccel *source;
+@property const void *pool;
+@property uint64_t guestSize;
+@end
+@implementation NvAsCopy
+@end
 // A buffer is a view of pool bytes, so its Initialize/Finalize cannot prove the
 // opaque contents dead. Keep address identities until an overlapping AS write or
 // pool retirement. This conservatively retains freed suballocations in a pool
@@ -84,8 +91,10 @@ static void as_sbt_recycle(id<MTLBuffer> b, uint64_t fence) {
 // g_as_copied tracks raw buffer-to-buffer copies of built AS storage so a
 // subsequent nvnCommandBufferRelocateAccelerationStructure(cmdBuf, dst) can
 // materialize the relocated Metal AS at dst even if src was overwritten.
+// Entries track the destination pool for retirement and detach copy-on-write
+// if the source NvAccel is later mutated in place before relocation.
 static NSMutableDictionary<NSNumber *, NvAccel *> *g_as;
-static NSMutableDictionary<NSNumber *, NvAccel *> *g_as_copied;
+static NSMutableDictionary<NSNumber *, NvAsCopy *> *g_as_copied;
 static pthread_mutex_t g_as_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static NvAccel *as_find(uint64_t address) {
@@ -94,23 +103,90 @@ static NvAccel *as_find(uint64_t address) {
 }
 static void as_note_b2b(uint64_t src, uint64_t dst, uint64_t size) {
     if (!size || src == dst) return;
+    uint64_t src_end = src <= UINT64_MAX - size ? src + size : UINT64_MAX;
+    uint64_t dst_end = dst <= UINT64_MAX - size ? dst + size : UINT64_MAX;
+    int interesting = 0;
     pthread_mutex_lock(&g_as_mu);
-    if (!g_as.count && !g_as_copied.count) { pthread_mutex_unlock(&g_as_mu); return; }
-    NvAccel *exact = g_as[@(src)] ?: g_as_copied[@(src)];
-    if (exact) {
-        if (!g_as_copied) g_as_copied = [NSMutableDictionary dictionary];
-        g_as_copied[@(dst)] = exact;
-    } else if (g_as.count) {
-        uint64_t end = src <= UINT64_MAX - size ? src + size : UINT64_MAX;
-        for (NSNumber *k in g_as) {
-            uint64_t addr = k.unsignedLongLongValue;
-            if (addr >= src && addr < end) {
-                if (!g_as_copied) g_as_copied = [NSMutableDictionary dictionary];
-                g_as_copied[@(dst + (addr - src))] = g_as[k];
+    if (g_as.count || g_as_copied.count) {
+        NvAccel *exact = g_as[@(src)] ?: g_as_copied[@(src)].source;
+        if (exact && exact.guestSize <= size) interesting = 1;
+        if (!interesting) {
+            for (NSNumber *k in g_as) {
+                uint64_t addr = k.unsignedLongLongValue;
+                if (addr >= src && addr < src_end && g_as[k].guestSize <= src_end - addr) { interesting = 1; break; }
+            }
+        }
+        if (!interesting) {
+            for (NSNumber *k in g_as_copied) {
+                uint64_t addr = k.unsignedLongLongValue;
+                NvAsCopy *c = g_as_copied[k];
+                if ((addr >= src && addr < src_end && c.guestSize <= src_end - addr) ||
+                    (addr < dst_end && dst < addr + c.guestSize)) {
+                    interesting = 1; break;
+                }
             }
         }
     }
     pthread_mutex_unlock(&g_as_mu);
+    if (!interesting) return;
+
+    // Acquire g_mu before g_as_mu (same lock order as as_new / as_drop_pool)
+    // so destination pool lookup is atomic with pool retirement.
+    NSMutableArray *gone = [NSMutableArray array];
+    os_unfair_lock_lock(&g_mu);
+    int pi = pool_find(dst, 1);
+    const void *dst_pool = pi >= 0 ? g_pools[pi].key : NULL;
+    pthread_mutex_lock(&g_as_mu);
+    NSMutableArray<NSNumber *> *dst_keys = nil;
+    NSMutableArray<NvAccel *> *sources = nil;
+    if (dst_pool) {
+        for (NSNumber *k in g_as) {
+            uint64_t addr = k.unsignedLongLongValue;
+            NvAccel *v = g_as[k];
+            if (addr >= src && addr < src_end && v.guestSize <= src_end - addr) {
+                uint64_t off = addr - src;
+                if (dst <= UINT64_MAX - off) {
+                    if (!dst_keys) { dst_keys = [NSMutableArray array]; sources = [NSMutableArray array]; }
+                    [dst_keys addObject:@(dst + off)];
+                    [sources addObject:v];
+                }
+            }
+        }
+        for (NSNumber *k in g_as_copied) {
+            uint64_t addr = k.unsignedLongLongValue;
+            NvAsCopy *c = g_as_copied[k];
+            if (addr >= src && addr < src_end && c.guestSize <= src_end - addr && !g_as[k]) {
+                uint64_t off = addr - src;
+                if (dst <= UINT64_MAX - off) {
+                    if (!dst_keys) { dst_keys = [NSMutableArray array]; sources = [NSMutableArray array]; }
+                    [dst_keys addObject:@(dst + off)];
+                    [sources addObject:c.source];
+                }
+            }
+        }
+    }
+    for (NSNumber *k in g_as_copied.allKeys) {
+        uint64_t addr = k.unsignedLongLongValue;
+        NvAsCopy *old = g_as_copied[k];
+        if (addr < dst_end && dst < addr + old.guestSize) {
+            [gone addObject:old];
+            [g_as_copied removeObjectForKey:k];
+        }
+    }
+    for (NSUInteger i = 0; i < dst_keys.count; i++) {
+        uint64_t daddr = dst_keys[i].unsignedLongLongValue;
+        NvAccel *s = sources[i];
+        if (s.guestSize > UINT64_MAX - daddr) continue;
+        NvAsCopy *entry = [NvAsCopy new];
+        entry.source = s;
+        entry.pool = dst_pool;
+        entry.guestSize = s.guestSize;
+        if (!g_as_copied) g_as_copied = [NSMutableDictionary dictionary];
+        if (g_as_copied[dst_keys[i]]) [gone addObject:g_as_copied[dst_keys[i]]];
+        g_as_copied[dst_keys[i]] = entry;
+    }
+    pthread_mutex_unlock(&g_as_mu);
+    os_unfair_lock_unlock(&g_mu);
 }
 uint64_t mtl_as_resource_id(uint64_t address) {
     NvAccel *a = as_find(address);
@@ -436,6 +512,10 @@ static void as_evict_locked(uint64_t address, uint64_t guest_size, NvAccel *keep
         if(v==keep) continue;
         if(old<address+guest_size && address<old+v.guestSize) { [gone addObject:v];[g_as removeObjectForKey:key]; }
     }
+    for(NSNumber *key in g_as_copied.allKeys) {
+        uint64_t old=key.unsignedLongLongValue;NvAsCopy *v=g_as_copied[key];
+        if(old<address+guest_size && address<old+v.guestSize) { [gone addObject:v];[g_as_copied removeObjectForKey:key]; }
+    }
 }
 static void as_set_guest_size(uint64_t address, NvAccel *a, uint64_t guest_size) {
     NSMutableArray *gone=[NSMutableArray array];
@@ -517,6 +597,50 @@ static void as_mtl3_exec(void (^encode)(id<MTLAccelerationStructureCommandEncode
     rec_publish();
     g_last_end_relaxed=0;
 }
+// Copy-on-write snapshot of `a` before an in-place build, refit, or copy
+// overwrites `a.object` and its metadata, so any pending relocation recorded by
+// CopyBufferToBuffer receives the geometry that existed at copy time.
+static void as_detach_copied(NvAccel *a) {
+    if (!a) return;
+    NSMutableArray<NvAsCopy *> *refs = nil;
+    pthread_mutex_lock(&g_as_mu);
+    if (g_as_copied.count) {
+        for (NvAsCopy *c in g_as_copied.allValues) {
+            if (c.source == a) {
+                if (!refs) refs = [NSMutableArray array];
+                [refs addObject:c];
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_as_mu);
+    if (!refs) return;
+    NvAccel *snap = [NvAccel new];
+    snap.guestSize = a.guestSize;
+    snap.guestMetaSize = a.guestMetaSize;
+    snap.pool = a.pool;
+    snap.flags = a.flags;
+    snap.instances = a.instances;
+    snap.children = a.children;
+    snap.sbt = a.sbt;
+    snap.object = [g_dev newAccelerationStructureWithSize:a.object.size];
+    if (!snap.object) MDIE("[RED] Metal AS snapshot allocation of %llu bytes failed", (unsigned long long)a.object.size);
+    res_add(snap.object);
+    if (as_use_mtl3()) {
+        blit_raw();
+        id<MTLAccelerationStructure> src = a.object, dst = snap.object;
+        as_mtl3_exec(^(id<MTLAccelerationStructureCommandEncoder> e) {
+            [e copyAccelerationStructure:src toAccelerationStructure:dst];
+        });
+    } else {
+        id<MTL4ComputeCommandEncoder> e = blit();
+        as_barrier();
+        [e copyAccelerationStructure:a.object toAccelerationStructure:snap.object];
+        as_barrier();
+    }
+    pthread_mutex_lock(&g_as_mu);
+    for (NvAsCopy *c in refs) if (c.source == a) c.source = snap;
+    pthread_mutex_unlock(&g_as_mu);
+}
 static void as_exec_build(const p_as_build *p) {
     for(uint64_t i=0;i<p->count;i++) {
         const nvn_as_build *b=&p->builds[i];as_validate(b);
@@ -554,7 +678,7 @@ static void as_exec_build(const p_as_build *p) {
         // a larger allocation for a smaller AS does not falsely evict adjacent ASes.
         NvAccel *a=source && (!b->source || b->source==b->destination)?source:
             previous && previous.instances==instances && previous.object.size>=metal_size?previous:as_new(b->destination,metal_size,guest_size);
-        if(a==previous || a==source) as_set_guest_size(b->destination,a,guest_size);
+        if(a==previous || a==source) { as_detach_copied(a); as_set_guest_size(b->destination,a,guest_size); }
         else args_dirty_all();
         a.flags=b->flags;a.instances=instances;a.children=children;a.sbt=sbt;a.guestMetaSize=meta_size;
         g_as_dirty=1;
@@ -599,8 +723,8 @@ static void as_exec_copy(const p_as_copy *p) {
     NvAccel *source = nil;
     if (relocate) {
         pthread_mutex_lock(&g_as_mu);
-        source = g_as_copied[@(p->destination)];
-        if (source) [g_as_copied removeObjectForKey:@(p->destination)];
+        NvAsCopy *copied = g_as_copied[@(p->destination)];
+        if (copied) { source = copied.source; [g_as_copied removeObjectForKey:@(p->destination)]; }
         pthread_mutex_unlock(&g_as_mu);
         if (!source) {
             if (as_find(p->destination)) return; // already resident at destination (no-op relocate)
@@ -628,7 +752,7 @@ static void as_exec_copy(const p_as_copy *p) {
         MDIE("[RED] AS copy source and destination storage overlap");
     NvAccel *previous=as_find(p->destination);
     NvAccel *a=(previous && previous!=source && previous.instances==source.instances && previous.object.size>=metal_size)?previous:as_new(p->destination,metal_size,guest_size);
-    if(a==previous) as_set_guest_size(p->destination,a,guest_size);
+    if(a==previous) { as_detach_copied(a); as_set_guest_size(p->destination,a,guest_size); }
     else args_dirty_all();
     a.flags=source.flags;a.instances=source.instances;a.children=source.children;a.sbt=source.sbt;a.guestMetaSize=source.guestMetaSize;
     g_as_dirty=1;

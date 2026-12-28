@@ -26,13 +26,14 @@ static uint8_t *memory;
 static const size_t memory_size = 32u << 20;
 static size_t memory_used = 65536;
 static pool_t pool;
-static NVNbuffer buffers[96];
+static NVNbuffer buffers[128];
 static unsigned buffer_count;
 static NVNcommandBuffer commands;
 static void (*calculate)(const NVNdevice *,const nvn_as_build *,uint64_t *,uint64_t *,uint64_t *);
 static void (*build_as)(NVNcommandBuffer *,uint64_t,const nvn_as_build *,uint64_t,const nvn_as_post *);
 static void (*copy_as)(NVNcommandBuffer *,uint64_t,uint64_t);
 static void (*compact_as)(NVNcommandBuffer *,uint64_t,uint64_t);
+static void (*relocate_as)(NVNcommandBuffer *,uint64_t);
 static void (*bind_structure)(NVNcommandBuffer *,int,int,uint64_t);
 static void *as_proc(const char *name) {
     void *p=(void *)h_nvnDeviceGetProcAddress(NULL,name);
@@ -44,7 +45,7 @@ static void *as_proc(const char *name) {
 static uint64_t guest_buffer(size_t n) {
     n = (n + 255) & ~(size_t)255;
     if (!n) n = 256;
-    if (memory_used + n > memory_size || buffer_count == 96) { fprintf(stderr,"test storage exhausted\n"); exit(2); }
+    if (memory_used + n > memory_size || buffer_count == 128) { fprintf(stderr,"test storage exhausted\n"); exit(2); }
     NVNbufferBuilder b = {0};
     h_nvnBufferBuilderSetDefaults(&b);
     h_nvnBufferBuilderSetStorage(&b,(NVNmemoryPool *)&pool,(ptrdiff_t)memory_used,n);
@@ -172,6 +173,7 @@ static int run(void) { @autoreleasepool {
     build_as=as_proc("nvnCommandBufferBuildAccelerationStructures");
     copy_as=as_proc("nvnCommandBufferCopyAccelerationStructure");
     compact_as=as_proc("nvnCommandBufferCompactAccelerationStructure");
+    relocate_as=as_proc("nvnCommandBufferRelocateAccelerationStructure");
     bind_structure=as_proc("nvnCommandBufferBindAccelerationStructure");
     if (posix_memalign((void **)&memory,(size_t)getpagesize(),memory_size)) return 2;
     memset(memory,0,memory_size);
@@ -587,6 +589,127 @@ static int run(void) { @autoreleasepool {
             float err_c = 0.0f;
             for (int i = 0; i < 9; i++) { float e = fabsf(baked_c[i] - points[i]); if (e > err_c) err_c = e; }
             CHECK(blk_off >= 0x100 && err_c < 1e-4f, "compacting a BLAS preserves its position-independent baked triangle metadata");
+        }
+        // 5. CopyBufferToBuffer + RelocateAccelerationStructure isolation across in-place
+        // rebuild, in-place refit, in-place copy overwrite, single-submission ordering,
+        // and source-pool finalization before relocate.
+        {
+            float z0_pts[] = {-1,-1,0, 1,-1,0, 0,1,0};
+            float z1_pts[] = {-1,-1,1, 1,-1,1, 0,1,1};
+            uint64_t rverts = guest_buffer(sizeof z0_pts);
+            uint64_t rinst_buf = guest_buffer(128);
+            nvn_as_geometry rtri = {.type=1,.triangles={.vertices=rverts,.vertex_count=3,.vertex_format=NVN_FORMAT_RGB32F,
+                .vertex_stride=12,.indices=indices,.index_count=3,.index_type=2,.flags=1}};
+            nvn_as_build rsrc = storage(&rtri, NVN_AS_ALLOW_UPDATE);
+            nvn_as_build rother = storage(&rtri, 0);
+            nvn_as_geometry rtop_g = {.type=3,.instances={.address=rinst_buf,.count=2}};
+            nvn_as_build rtop = storage(&rtop_g, 0);
+            uint64_t rdst_rebuild = guest_buffer(rsrc.destination_size);
+            uint64_t rdst_same_sub = guest_buffer(rsrc.destination_size);
+            uint64_t rdst_refit = guest_buffer(rsrc.destination_size);
+            uint64_t rdst_copy = guest_buffer(rsrc.destination_size);
+
+            // 5a. Build z=0 -> CopyBufferToBuffer -> rebuild src in place with z=1 -> relocate dst.
+            memcpy((void *)(uintptr_t)rverts, z0_pts, sizeof z0_pts);
+            begin(); record_build(&rsrc, NULL); replay(end()); finish();
+            uint64_t rsrc_id = mtl_as_resource_id(rsrc.destination);
+            begin();
+            h_nvnCommandBufferCopyBufferToBuffer(&commands, rsrc.destination, rdst_rebuild, rsrc.destination_size, 0);
+            replay(end()); finish();
+            begin();
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rverts, sizeof z1_pts, 0, sizeof z1_pts, z1_pts);
+            record_build(&rsrc, NULL);
+            replay(end()); finish();
+            CHECK(mtl_as_resource_id(rsrc.destination) == rsrc_id, "in-place rebuild after B2B copy preserves source Metal resource identity");
+            packed_instance rinst_dst[] = {instance(0,2,17,1,rdst_rebuild), instance(4,5,29,2,rdst_rebuild)};
+            begin();
+            relocate_as(&commands, rdst_rebuild);
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rinst_buf, sizeof rinst_dst, 0, sizeof rinst_dst, rinst_dst);
+            record_build(&rtop, NULL); bind_as(8, 14, rtop.destination);
+            replay(end()); expect_two(8, 14, 0, 8, 5);
+            // Source itself holds the rebuilt z=1 geometry (distances 7, 4).
+            packed_instance rinst_src[] = {instance(0,2,17,1,rsrc.destination), instance(4,5,29,2,rsrc.destination)};
+            begin();
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rinst_buf, sizeof rinst_src, 0, sizeof rinst_src, rinst_src);
+            record_build(&rtop, NULL); bind_as(8, 14, rtop.destination);
+            replay(end()); expect_two(8, 14, 0, 7, 4);
+
+            // 5b. Same submission: build z=0 -> B2B copy -> rebuild src to z=1 -> relocate dst -> TLAS -> ray query.
+            packed_instance rinst_same[] = {instance(0,2,17,1,rdst_same_sub), instance(4,5,29,2,rdst_same_sub)};
+            begin();
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rverts, sizeof z0_pts, 0, sizeof z0_pts, z0_pts);
+            record_build(&rsrc, NULL);
+            h_nvnCommandBufferCopyBufferToBuffer(&commands, rsrc.destination, rdst_same_sub, rsrc.destination_size, 0);
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rverts, sizeof z1_pts, 0, sizeof z1_pts, z1_pts);
+            record_build(&rsrc, NULL);
+            relocate_as(&commands, rdst_same_sub);
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rinst_buf, sizeof rinst_same, 0, sizeof rinst_same, rinst_same);
+            record_build(&rtop, NULL); bind_as(8, 14, rtop.destination);
+            replay(end()); expect_two(8, 14, 0, 8, 5);
+
+            // 5c. Build z=0 -> B2B copy -> in-place refit of src to z=1 -> relocate dst.
+            nvn_as_build rrefit = rsrc;
+            rrefit.operation = 1; rrefit.source = rsrc.destination;
+            uint64_t rupd = UINT64_MAX;
+            mtl_as_sizes(&rrefit, NULL, NULL, &rupd);
+            if (!rupd) rrefit.scratch = rrefit.scratch_size = 0;
+            packed_instance rinst_refit[] = {instance(0,2,17,1,rdst_refit), instance(4,5,29,2,rdst_refit)};
+            begin();
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rverts, sizeof z0_pts, 0, sizeof z0_pts, z0_pts);
+            record_build(&rsrc, NULL);
+            h_nvnCommandBufferCopyBufferToBuffer(&commands, rsrc.destination, rdst_refit, rsrc.destination_size, 0);
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rverts, sizeof z1_pts, 0, sizeof z1_pts, z1_pts);
+            record_build(&rrefit, NULL);
+            relocate_as(&commands, rdst_refit);
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rinst_buf, sizeof rinst_refit, 0, sizeof rinst_refit, rinst_refit);
+            record_build(&rtop, NULL); bind_as(8, 14, rtop.destination);
+            replay(end()); expect_two(8, 14, 0, 8, 5);
+
+            // 5d. Build z=0 -> B2B copy -> in-place CopyAccelerationStructure(z=1 -> src) -> relocate dst.
+            packed_instance rinst_copy[] = {instance(0,2,17,1,rdst_copy), instance(4,5,29,2,rdst_copy)};
+            begin();
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rverts, sizeof z1_pts, 0, sizeof z1_pts, z1_pts);
+            record_build(&rother, NULL);
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rverts, sizeof z0_pts, 0, sizeof z0_pts, z0_pts);
+            record_build(&rsrc, NULL);
+            h_nvnCommandBufferCopyBufferToBuffer(&commands, rsrc.destination, rdst_copy, rsrc.destination_size, 0);
+            copy_as(&commands, rother.destination, rsrc.destination);
+            relocate_as(&commands, rdst_copy);
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rinst_buf, sizeof rinst_copy, 0, sizeof rinst_copy, rinst_copy);
+            record_build(&rtop, NULL); bind_as(8, 14, rtop.destination);
+            replay(end()); expect_two(8, 14, 0, 8, 5);
+
+            // 5e. Staging pool finalized between CopyBufferToBuffer and RelocateAccelerationStructure.
+            uint8_t *stage_mem = NULL;
+            CHECK(!posix_memalign((void **)&stage_mem, getpagesize(), 65536), "staging AS pool allocates");
+            if (!stage_mem) exit(2);
+            memset(stage_mem, 0, 65536);
+            NVNmemoryPool stage_pool; NVNmemoryPoolBuilder stage_pb = {0};
+            h_nvnMemoryPoolBuilderSetDefaults(&stage_pb);
+            h_nvnMemoryPoolBuilderSetStorage(&stage_pb, stage_mem, 65536);
+            h_nvnMemoryPoolBuilderSetFlags(&stage_pb, 0x24);
+            CHECK(h_nvnMemoryPoolInitialize(&stage_pool, &stage_pb), "staging AS memory pool initializes");
+            NVNbuffer stage_buf; NVNbufferBuilder stage_bb = {0};
+            h_nvnBufferBuilderSetDefaults(&stage_bb);
+            h_nvnBufferBuilderSetStorage(&stage_bb, &stage_pool, 0, rsrc.destination_size);
+            CHECK(h_nvnBufferInitialize(&stage_buf, &stage_bb), "staging AS buffer initializes");
+            nvn_as_build rstage = rsrc;
+            rstage.destination = h_nvnBufferGetAddress(&stage_buf);
+            uint64_t rdst_perm = guest_buffer(rsrc.destination_size);
+            begin();
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rverts, sizeof z0_pts, 0, sizeof z0_pts, z0_pts);
+            record_build(&rstage, NULL);
+            h_nvnCommandBufferCopyBufferToBuffer(&commands, rstage.destination, rdst_perm, rstage.destination_size, 0);
+            replay(end()); finish();
+            h_nvnBufferFinalize(&stage_buf);
+            h_nvnMemoryPoolFinalize(&stage_pool);
+            free(stage_mem);
+            packed_instance rinst_perm[] = {instance(0,2,17,1,rdst_perm), instance(4,5,29,2,rdst_perm)};
+            begin();
+            relocate_as(&commands, rdst_perm);
+            h_nvnCommandBufferUpdateUniformBuffer(&commands, rinst_buf, sizeof rinst_perm, 0, sizeof rinst_perm, rinst_perm);
+            record_build(&rtop, NULL); bind_as(8, 14, rtop.destination);
+            replay(end()); expect_two(8, 14, 0, 8, 5);
         }
     }
 

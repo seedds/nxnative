@@ -137,6 +137,7 @@ int dm_oe_request_exit(void (*done)(void)) {
 }
 void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc.): change the state and push 30 / 31 according to the switches the game has turned on
     int old = dm_opmode(); if (old == m) return;
+    dm_touch_mode_change();   // before the mode, so no handheld read finds a tap made in console mode
     g_opmode = m;
     LOG("oe operation mode %d → %d", old, m);
     dm_hid_opmode_changed();   // player 1's npad moved: the style events first, so the game finds the new npads when the notification sends it to look

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Per-frame attachment bandwidth budget table (target 120 fps, ≤ 20 GB/s → ≤ 170 MB per frame): from one frame of the DM_NVN_PASSDUMP data stream, list load / store MB per pass,
 # sorted by their sum in descending order. Load is counted from P rows with load (clear / dontcare not counted); store is counted from the P rows' attachments, minus those the Z rows judge dontcare (store lookahead).
-# Combined depth-stencil formats (fmt 260 = Depth32Float_Stencil8) are split as depth 4 + stencil 1 bytes: d rows record the depth plane, s rows (stencil-only attachment) record the stencil plane.
+# Use one capture per log. For combined depth and stencil (fmt 260), P can describe only depth.
+# Z gives each plane's mip, slice and store. Only the matching alias descriptor gives the omitted stencil load.
 # Texture sampling reads (supplementary column, rough estimate):
 #   fullscreen-class passes (draw vertex count ≤ 6 and ≤ 3 draws; draw count from the d rows of PASSDUMP_ALL, or else the number of fragment program binding rows): for each sampled bound view, min(whole bound view bytes, target pixel count × bytes per texel);
 #   geometry-class passes: target pixel count × number of texture slots declared by the fragment shaders in the pass (take the max) × average bytes per texel of the sampled textures (about one sample per pixel per slot; material textures have mips).
@@ -38,16 +39,15 @@ for l in open(log, errors='replace'):
     f, k, p, r = m.groups()
     if FR is None: FR = f
     if f != FR: continue
-    p = int(p); e = P.setdefault(p, {'att': [], 'load': 0, 'store': 0})
+    p = int(p); e = P.setdefault(p, {'att': [], 'd': [], 's': [], 'stencil': []})
     if k == 'P':
         a = parse_p_body(r)
         if not a: continue
-        slot, ser, fmt, w, h, lv, sl, act = a
-        b = att_bytes(w, h, lv, fmt)
-        if fmt == 260: b = b // 5 * (4 if slot == 'd' else 1)
-        e['att'].append((slot, ser, lv, sl, b, act))
+        e['att'].append(a)
         att_desc[p].append(r)
-        tgt.setdefault(p, max(w >> lv, 1) * max(h >> lv, 1))
+    elif k == 'A':
+        a = re.match(r'alias: s0 (\d+)x(\d+) fmt (\d+) load (\d+)\b', r)
+        if a: e['stencil'].append(tuple(map(int, a.groups())))
     elif k == 'B':
         b = re.match(r'st\d+ (?:tex|tbuf) reg\d+ tid=(\d+) real ser=(\d+) fmt=(\d+) (\d+)x(\d+)x(\d+)', r)
         if b:
@@ -58,7 +58,11 @@ for l in open(log, errors='replace'):
         if rr: sampled[p].add(int(rr.group(1)))
     elif k == 'Z':
         z = re.match(r'(c|d|s) ser=(\d+) lv(\d+) sl(\d+) (dontcare|store)', r)
-        if z and z.group(5) == 'dontcare': dead.add((p, z.group(1), int(z.group(2)), int(z.group(3)), int(z.group(4))))
+        if z:
+            slot, action = z[1], z[5]
+            ser, lv, sl = map(int, z.group(2, 3, 4))
+            if slot in ('d', 's'): e[slot].append((ser, lv, sl, action))
+            if action == 'dontcare': dead.add((p, slot, ser, lv, sl))
     elif k == 'F' and 'merge with the next pass' in r: fused.add(p)
     elif k == 'K' and ' st1 ' in f' {r} ':
         key = r.split('key=')[1].split()[0].replace('_b', ''); shader[p][nm.get(key, key[:8])] += 1; fskeys[p].add(key)
@@ -69,8 +73,26 @@ for l in open(log, errors='replace'):
 ALLD = any(ndraw.values())   # classify by draw count when per-draw rows exist, otherwise by the number of fragment program binding rows (when only the first is recorded, many small quads are misclassified as fullscreen class)
 rows = []
 for p, e in P.items():
-    ld = sum(b for *_, b, act in e['att'] if act == 'load')
-    st = sum(b for slot, ser, lv, sl, b, act in e['att'] if (p, slot[0], ser, lv, sl) not in dead)
+    ld = st = 0
+    labels = []
+    slots = [a[0] for a in e['att']]
+    for (slot, ser, fmt, w, h, lv, sl, act), detail in zip(e['att'], att_desc[p]):
+        if slot in ('d', 's') and slots.count(slot) == 1:
+            # P omits both coordinates in current depth and stencil dumps. Never override an explicit view.
+            end = e[slot]
+            if len(end) == 1 and end[0][0] == ser and ' lv' not in detail and ' sl' not in detail:
+                lv, sl = end[0][1:3]
+            if (slot == 'd' and fmt == 260 and 's' not in slots and len(end) == len(e['s']) == 1
+                    and end[0][:3] == e['s'][0][:3] == (ser, lv, sl)):
+                sb = att_bytes(w, h, lv, fmt, 's')
+                if e['stencil'] == [(w, h, fmt, 1)]: ld += sb   # MTLLoadActionLoad
+                if e['s'][0][3] == 'store': st += sb
+        b = att_bytes(w, h, lv, fmt)
+        if fmt == 260: b = b // 5 * (4 if slot == 'd' else 1)
+        if act == 'load': ld += b
+        if (p, slot[0], ser, lv, sl) not in dead: st += b
+        tgt.setdefault(p, max(w >> lv, 1) * max(h >> lv, 1))
+        labels.append(f'{slot}:{ser}' + (f'/lv{lv}' if lv else ''))
     px = tgt.get(p, 0); tx = 0
     nd = ndraw[p] if ALLD else sum(shader[p].values())
     if maxvc[p] <= 6 and nd <= 3:   # fullscreen class (draw vertices ≤ 6 and ≤ 3 draws; many small quads such as UI count as geometry class)
@@ -80,7 +102,7 @@ for p, e in P.items():
     elif sampled[p]:    # geometry class
         bp = [TBPP.get(v[1], 4) for s_ in sampled[p] for v in texinfo[p].get(s_, ())] or [4]
         tx = px * max([tex_slots(k_) for k_ in fskeys[p]] or [4]) * (sum(bp) / len(bp))
-    rows.append((ld + st + tx, ld, st, tx, p, ' '.join(f'{slot}:{ser}' + (f'/lv{lv}' if lv else '') for slot, ser, lv, sl, b, act in e['att']), ', '.join(shader[p])[:40]))
+    rows.append((ld + st + tx, ld, st, tx, p, ' '.join(labels), ', '.join(shader[p])[:40]))
 tl = sum(r[1] for r in rows) / 1e6; ts = sum(r[2] for r in rows) / 1e6; tt = sum(r[3] for r in rows) / 1e6
 print(f'frame {FR}: {len(rows)} passes; attachments load {tl:.1f} + store {ts:.1f} = {tl + ts:.1f} MB (budget {BUDGET:.0f}, over by {tl + ts - BUDGET:+.1f}); texture sampling (rough estimate{"" if ALLD else ", no per-draw rows, coarse classification"}) {tt:.1f} MB; total bandwidth {tl + ts + tt:.1f} MB')
 print('total MB | att. load | att. store | tex. sampling | pass | attachments | main fragment shaders')

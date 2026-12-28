@@ -2692,6 +2692,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** `gp_begin` records the encoder it stamped, and `gp_end` ignores any other encoder, so the open pass keeps its label until its own end.
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) with `DM_NVN_GPUPROF=every:300` on the Mac (issue #531; one run in four, about frame 23,000). `t_gpuprof` ends an upload encoder inside a profiled pass; it runs in CPU CI. Not rerun in the game.
 
+### Indirect compute grids in the pass dump
+
+- **Symptom:** a `DM_NVN_PASSDUMP` `g` row shows `0x0x0` or `99x99x99` for an indirect dispatch, and the counts in parentheses can also disagree with the grid.
+- **Cause:** the row printed the unused direct dimensions and sampled the argument buffer on the CPU before pending GPU writes could land. An unreadable buffer appeared as three zeros.
+- **Fix:** `g` describes a request before pipeline selection. Direct requests give the requested dimensions. Indirect requests give the argument address, `cpu_at_replay` (or `unavailable`) and `gpu_grid=unknown`. The first dispatch message for a built-in kernel also gives the indirect address in place of dimensions. Metal reads the counts at execution time. A request alone cannot establish that a dispatch was encoded or ran.
+- **Found on:** `t_tg_spill` seeds `1x1x1` on the CPU and queues GPU writes for `1024x1x1`. Both it and `t_dispatch_own` put 99 in the unused dimensions. Set `DM_NVN_PASSDUMP=0` to inspect frame zero in either test.
+
 ### GPU profiles count the dispatches encoded
 
 - **Symptom:** `[gpuprof]` reports `dispatches 0` for a compute encoder that runs a geometry shader and packs its output.

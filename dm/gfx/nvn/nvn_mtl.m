@@ -38618,8 +38618,19 @@ static void dispatch_(const p_dispatch *dp) {
     NvShader *cs = pr->sh[5];
     if (!cs) { RED_ONCE(28, "the dispatched program has no compute shader (or it is not mapped)"); return; }
     if (dp->ind) ind_fly_put(cs->key, dp->ind, io, ib);
-    if (passdump()) { uint32_t n[3] = {0, 0, 0}; if (dp->ind && nvn_host_readable(dp->ind, 12)) memcpy(n, (const void *)(uintptr_t)dp->ind, 12);
-        PD("g %llu dispatch %s %ux%ux%u indirect=%#llx (now %u %u %u)", g_stat_pass, cs->key, dp->x, dp->y, dp->z, (unsigned long long)dp->ind, n[0], n[1], n[2]); }
+    if (passdump()) {
+        const char *key = cs->key[0] ? cs->key : cs->builtin ? cs->builtin : "?";
+        if (!dp->ind) PD("g %llu dispatch %s %dx%dx%d indirect=0 (request)", g_stat_pass, key, dp->x, dp->y, dp->z);
+        else {
+            char cpu[40] = "unavailable";
+            uint32_t n[3];
+            if (nvn_host_readable(dp->ind, sizeof n)) {
+                memcpy(n, (const void *)(uintptr_t)dp->ind, sizeof n);
+                snprintf(cpu, sizeof cpu, "%ux%ux%u", n[0], n[1], n[2]);
+            }
+            PD("g %llu dispatch %s indirect=%#llx (request) cpu_at_replay=%s gpu_grid=unknown", g_stat_pass, key, (unsigned long long)dp->ind, cpu);
+        }
+    }
     int ndve = cs->builtin ? -1 : ndve_dispatch_index(cs);
     id<MTLComputePipelineState> ps = nil;
     if (ndve < 0 && !(ps = dispatch_pso(cs))) return;
@@ -38629,8 +38640,11 @@ static void dispatch_(const p_dispatch *dp) {
         if (!mtl_addr(u->addr, 4, &ub, &uo) || !mtl_addr(a0->addr, 8, &sb, &so) || !mtl_addr(a1->addr, 8, &db, &dof)) { RED_ONCE(30, "embedded compute kernel %s does not have all its buffers bound", cs->builtin); return; }
         if (!cs->logged++) {
             module_t *m = module_of((void *)dp->caller);
-            MLOG("embedded compute kernel %s first dispatch: call site %s+%#llx, threadgroups %dx%dx%d, element count (current CPU-side value) %u", cs->builtin, m ? m->name : "?",
-                 m ? (unsigned long long)(dp->caller - (uint64_t)m->base) : (unsigned long long)dp->caller, dp->x, dp->y, dp->z, *(uint32_t *)u->addr);
+            char grid[64];
+            if (dp->ind) snprintf(grid, sizeof grid, "indirect at %#llx", (unsigned long long)dp->ind);
+            else snprintf(grid, sizeof grid, "%dx%dx%d", dp->x, dp->y, dp->z);
+            MLOG("embedded compute kernel %s first dispatch: call site %s+%#llx, threadgroups %s, element count (current CPU-side value) %u", cs->builtin, m ? m->name : "?",
+                 m ? (unsigned long long)(dp->caller - (uint64_t)m->base) : (unsigned long long)dp->caller, grid, *(uint32_t *)u->addr);
         }
         if (g_nlc) lc_land();
         if (g_nrtmd) rt_mirror_drain();

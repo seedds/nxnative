@@ -1,0 +1,45 @@
+# Hyperdimension Neptunia Unlimited 1.03 (Switch, v196608, Japanese release), Unity 6000.3.13f1 IL2CPP, CRIWARE, FMOD, NintendoSDK_movie, Nintendo SDK 21.4.4, NVN.
+
+# ---- Identity ----
+title_id	01005A901EE3E000
+program_id	01005A901EE3E000
+
+# ---- App ----
+name	Hyperdimension Neptunia Unlimited
+ipa	HyperdimensionNeptuniaUnlimited.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.03	main=38d106cc56d947d1189eae7015ac429f	subsdk0=fc537f0b21c880e89d6f247d22a150ca	sdk=148394139d9d26ca8afd5c9ba5d30601
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Resource/CPK/MOVIE_000.CPK
+zip_store	.bundle:.cpk:.dat:.png:.ress:.metallib
+
+# ---- Memory ----
+# main.npdm declares 16 MiB of system resources. Under the compact iOS-sized alias layout
+# (0x118000000 = 4.375 GiB), Unity's address regions reach +2.75 GB (2.01 GB mapped out of
+# the 3.21 GB application pool) through the Chapter 0 opening aerial battle, leaving 1.63 GB headroom.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Hyperdimension Neptunia Unlimited shaders
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero
+
+# ---- Frame rate ----
+# Native Switch pacing is 60 fps on menus/title (present interval 1) and 30 fps in gameplay/cutscenes
+# (Application.targetFrameRate 30, NVN vSyncCount 2). The host's Unity internal-call matcher switches
+# both to 60 fps / vSyncCount 1 for locked 60 fps gameplay.
+fps_target	60

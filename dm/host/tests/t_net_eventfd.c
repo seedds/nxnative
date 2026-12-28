@@ -6,8 +6,9 @@ __thread _Atomic int dm_host_work;
 #include <time.h>
 #include <unistd.h>
 
-void dm_guest_sleep_ns(int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, 0); }
-void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; pthread_cond_timedwait_relative_np(c, m, &ts); }
+static __thread int64_t t_last_sleep_ns = -1, t_last_wait_ns = -1;
+void dm_guest_sleep_ns(int64_t ns) { t_last_sleep_ns = ns; struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, 0); }
+void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { t_last_wait_ns = ns; struct timespec ts = {ns / 1000000000, ns % 1000000000}; pthread_cond_timedwait_relative_np(c, m, &ts); }
 uint64_t guest_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
 int dm_detclock_enabled(void) { return 0; }
 
@@ -57,6 +58,18 @@ int main(void) {
     t0 = guest_ns();
     assert(h_sk_Select(1024, only, NULL, NULL, tv) == 0 && only[15] == 0 && guest_ns() - t0 >= 15000000);
     assert(h_sk_Select(0, NULL, NULL, NULL, tv) == 0);
+    // Partial milliseconds in Select round up to whole milliseconds; zero stays an immediate poll.
+    int64_t tv_zero[2] = {0, 0}, tv_sub[2] = {0, 500}, tv_one[2] = {0, 1000}, tv_frac[2] = {0, 1500}, tv_cap[2] = {0x7fffffff / 1000, 999999};
+    t_last_sleep_ns = -1; assert(h_sk_Select(0, NULL, NULL, NULL, tv_zero) == 0 && t_last_sleep_ns == 0);
+    t_last_sleep_ns = -1; assert(h_sk_Select(0, NULL, NULL, NULL, tv_sub) == 0 && t_last_sleep_ns == 1000000);
+    t_last_sleep_ns = -1; assert(h_sk_Select(0, NULL, NULL, NULL, tv_one) == 0 && t_last_sleep_ns == 1000000);
+    t_last_sleep_ns = -1; assert(h_sk_Select(0, NULL, NULL, NULL, tv_frac) == 0 && t_last_sleep_ns == 2000000);
+    rs[fd >> 6] |= 1ull << (fd & 63);
+    t_last_wait_ns = -1; assert(h_sk_Select(fd + 1, rs, NULL, NULL, tv_zero) == 0 && !(rs[fd >> 6] >> (fd & 63) & 1) && t_last_wait_ns == -1);
+    rs[fd >> 6] |= 1ull << (fd & 63);
+    t_last_wait_ns = -1; assert(h_sk_Select(fd + 1, rs, NULL, NULL, tv_sub) == 0 && !(rs[fd >> 6] >> (fd & 63) & 1) && t_last_wait_ns > 0 && t_last_wait_ns <= 1000000);
+    ws[fd >> 6] |= 1ull << (fd & 63);
+    assert(h_sk_Select(fd + 1, NULL, ws, NULL, tv_cap) == 1 && (ws[fd >> 6] >> (fd & 63) & 1));
 
     int sem = h_sk_EventFd(2, 1 | 2);   // one at a time
     assert(sem == DM_LOCAL_FD_BASE + 1);

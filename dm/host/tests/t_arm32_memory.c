@@ -1,4 +1,5 @@
 // The memory hle_arm32.c hands out in a 32-bit game's 4 GiB window, through the real host code: the aux pool that movie input and the system fonts share, and what each thread takes.
+// Also where its system calls and counter reads enter the host: they stop while the game is suspended, as a 64-bit game's.
 // The guest side is HLE slots: a guest thread's entry is the address of a take-over the test defines, so CreateThread, thread_main, arm32_thread_init, arm32_call and ExitThread are the host's own.
 // Each case runs in a process of its own, because the host ends the game (FATAL, abort) when a pool runs out.
 #define DM_ARM32_IMPL
@@ -18,9 +19,15 @@ void guest_thread_init(void), arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx)
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size); void dm_guest_thread_join(void *tt);
 int svc_thread(int num, uint64_t *regs);
 uint64_t svc_dispatch(int num, uint64_t *regs) { return (uint64_t)svc_thread(num, regs); }   // hle_svc.c in the host: only thread SVCs are called here
-uint64_t guest_ticks(void) { return 0; }
-Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) { (void)h; (void)m; (void)size; abort(); }
+uint64_t arm32_read_cntpct(void);
+Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) { (void)h; (void)m; (void)size; return 0; }
 uint32_t arm32_pop_notification(void) { abort(); }
+// Host facilities hle_os.c (the guest clock) names and these cases do not use
+module_t *g_mod; int g_nmod;
+void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }
+int dm_sdk_modules(module_t **out, int max) { (void)out; (void)max; return 0; }
+int dm_sdk_ounce(void) { return 0; }
+void crash_watch_frame(void) {}
 
 static int g_fails, g_checks;
 static _Atomic uint32_t *g_done;   // shared with the parent: how far a case got before the host ended it
@@ -146,6 +153,54 @@ static void case_helpers(void) {
     CHECK(ran == STARTS && !atomic_load(&g_wrong), "%d helper threads (an audio renderer opened and closed): %d ran, %u found something else in their region", STARTS, ran, atomic_load(&g_wrong));
 }
 
+// ---- The game suspended (guest_clock_freeze_for): its threads stop at a counter read, and for an applet or the Mac's focus pause also as a system call returns (hle.c gate_dispatch) ----
+enum { COUNTER, SLEEP, IPC, DOORS };
+typedef struct { int kind; _Atomic int entered, done; } door_t;
+static void *door_thread(void *p) {
+    door_t *d = p; guest_thread_init(); arm32_thread_init(ARM32_STACK_START + 0x1000u);
+    atomic_store(&d->entered, 1);
+    if (d->kind == COUNTER) arm32_read_cntpct(); else svc32(d->kind == SLEEP ? 0x0B : 0x21, 1000, 0, 0, 0, NULL);
+    atomic_store(&d->done, 1); return NULL;
+}
+static int door_held(int reason, int kind, int want) {   // 1: a thread that comes in while the game is suspended for this reason stays until the game goes on
+    door_t d = {.kind = kind}; pthread_t t;
+    guest_clock_freeze_for(reason, 1);
+    assert(!pthread_create(&t, NULL, door_thread, &d));
+    while (!atomic_load(&d.entered)) usleep(100);
+    if (want) usleep(100000); else while (!atomic_load(&d.done)) usleep(100);   // one that must not be held is waited for: main's alarm ends the case if it is
+    int held = !atomic_load(&d.done);
+    guest_clock_freeze_for(reason, 0); pthread_join(t, NULL); assert(atomic_load(&d.done));
+    return held;
+}
+static _Atomic int g_frames_stop; static int g_frames, g_frames_zero;
+static void *frame_thread(void *p) {   // a game's frame pacing: the time since the last frame, by the counter
+    (void)p; guest_thread_init(); arm32_thread_init(ARM32_STACK_START + 0x1000u);
+    for (uint64_t last = arm32_read_cntpct(); !atomic_load(&g_frames_stop); g_frames++) {
+        usleep(2000); uint64_t now = arm32_read_cntpct(); g_frames_zero += now == last; last = now;
+    }
+    return NULL;
+}
+static void case_suspended(void) {
+    guest_start();
+    static const struct { int reason, svc; const char *name; } why[] = {
+        {1, 0, "in the background"}, {3, 0, "NVN preparation"}, {4, 0, "opening the pipeline archive"}, {DM_CLOCK_APPLET, 1, "an applet that suspends the game"}, {DM_CLOCK_MAC_FOCUS, 1, "the Mac's focus pause"}};
+    static const char *const word[] = {"ran on", "held"};
+    for (unsigned i = 0; i < sizeof why / sizeof *why; i++) {
+        int h[DOORS]; for (int k = 0; k < DOORS; k++) h[k] = door_held(why[i].reason, k, k == COUNTER || why[i].svc);
+        CHECK(h[COUNTER] && h[SLEEP] == why[i].svc && h[IPC] == why[i].svc, "%s: a counter read %s, SleepThread %s, an IPC request %s (system calls: %s expected)",
+              why[i].name, word[h[COUNTER]], word[h[SLEEP]], word[h[IPC]], word[why[i].svc]);
+    }
+    // The thread that prepares, or draws, while the game is suspended is in host work: guest code it calls back must not wait for itself
+    guest_clock_freeze_for(3, 1); guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 1); dm_host_work++;
+    arm32_read_cntpct(); svc32(0x0B, 1000, 0, 0, 0, NULL);
+    dm_host_work--; guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 0); guest_clock_freeze_for(3, 0);
+    CHECK(1, "a thread in host work is not held");
+    pthread_t t; assert(!pthread_create(&t, NULL, frame_thread, NULL));
+    usleep(50000); guest_clock_freeze_for(1, 1); usleep(200000); guest_clock_freeze_for(1, 0); usleep(50000);
+    atomic_store(&g_frames_stop, 1); pthread_join(t, NULL);
+    CHECK(!g_frames_zero, "0.2 s in the background: %d of a thread's %d frames measured a frame time of 0", g_frames_zero, g_frames);
+}
+
 int main(void) {
     static const struct { const char *name; void (*fn)(void); } cases[] = {
         {"system fonts, then a movie", case_fonts_first},
@@ -153,6 +208,7 @@ int main(void) {
         {"guest threads", case_threads},
         {"the other ways a thread ends", case_ends},
         {"host helper threads", case_helpers},
+        {"the game suspended", case_suspended},
     };
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (pthread_key_create(&g_key18, NULL) || pthread_key_create(&g_keytls, NULL) || pthread_key_create(&g_keytlr, NULL) || pthread_key_create(&g_keygate, NULL)) return 2;

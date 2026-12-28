@@ -146,8 +146,8 @@ $(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
 $(B)/arm32_bridges_gen.h: ../../tools/gen_arm32_bridges.py $(wildcard ../hle_*.c) | $(B)
 	"$(PYTHON)" ../../tools/gen_arm32_bridges.py $@
-$(B)/t_arm32_memory: t_arm32_memory.c t_condvar_stub.c ../hle_arm32.c ../arm32_entry.S ../hle_thread.c ../thread.c ../hle_guestthread.c ../arm32.h ../hle.h ../dm.h $(GAME_H) $(B)/arm32_bridges_gen.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_REAL_THREAD $(GINC) -I$(B) -o $@ t_arm32_memory.c t_condvar_stub.c ../hle_arm32.c ../arm32_entry.S ../hle_thread.c ../thread.c ../hle_guestthread.c
+$(B)/t_arm32_memory: t_arm32_memory.c t_condvar_stub.c ../hle_arm32.c ../arm32_entry.S ../hle_thread.c ../thread.c ../hle_guestthread.c ../hle_os.c ../arm32.h ../hle.h ../dm.h $(GAME_H) $(B)/arm32_bridges_gen.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_REAL_THREAD -DDM_TEST_GUEST_CLOCK $(GINC) -I$(B) -o $@ t_arm32_memory.c t_condvar_stub.c ../hle_arm32.c ../arm32_entry.S ../hle_thread.c ../thread.c ../hle_guestthread.c ../hle_os.c
 .PHONY: arm32-memory
 arm32-memory: $(B)/t_arm32_memory
 	$(B)/t_arm32_memory

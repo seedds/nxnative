@@ -142,11 +142,11 @@ static void guest_wait_for(unsigned mask) {
 // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
 __thread uint64_t dm_clock_reads;
 __thread uint64_t dm_clock_ticks[4];
-void guest_clock_read_wait(void) {
-    dm_clock_reads++;
+void guest_clock_wait(void) {
     if (!atomic_load(&g_gfz_wait)) return;
     guest_wait_for(atomic_load(&dm_host_work) ? GFZ_APPLET : GFZ_WAIT_MASK);
 }
+void guest_clock_read_wait(void) { dm_clock_reads++; guest_clock_wait(); }
 void guest_applet_wait(void) {
     unsigned mask = atomic_load_explicit(&dm_host_work, memory_order_relaxed) ? GFZ_APPLET : GFZ_PARK_MASK;
     if (!(atomic_load_explicit(&g_gfz_wait, memory_order_relaxed) & mask)) return;

@@ -258,6 +258,7 @@ void dm_movie_active(int active);   // iOS movie decoder recovery waits for acti
 enum { DM_CLOCK_APPLET = 5, DM_CLOCK_MAC_FOCUS = 6 };   // AlwaysSuspend library applet; Mac focus pause
 void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (hle_os.c)
 void guest_clock_read_wait(void);     // A guest read of the system counter: counts it in dm_clock_reads and waits during suspension or preparation
+void guest_clock_wait(void);          // The wait alone, for a 32-bit game's counter read, which is not counted (hle_arm32.c)
 void dm_clock_poll(uint64_t site, const uint64_t *regs);   // Tight clock-polling spin loop back-off (hle_thread.c)
 void guest_applet_wait(void);         // Before returning from a guest SVC or spin-wait gate (AlwaysSuspend applet or Mac focus pause)
 extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)

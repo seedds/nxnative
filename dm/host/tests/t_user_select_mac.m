@@ -9,7 +9,9 @@
 //   5. A visible game window or utility panel attaches the alert as its child window (binding it to that window's ordering group and Space), keeps FullScreenAuxiliary and level
 //      above it, recovers even if first order-in is constrained to another display when the window is already on mainScreen, and detaches cleanly on close.
 //   6. Non-ASCII UTF-8 nicknames render intact rather than in the system encoding, and truncated invalid UTF-8 falls back to empty.
+//   7. So do the texts under a box's title (front_text_apple.h): the software keyboard's subtitle and guide text, the controller prompt's hint and count.
 #import "../user_select_mac.h"
+#import "../front_text_apple.h"
 #import <objc/runtime.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -261,6 +263,21 @@ int main(void) {
         run_case(&utf8);
         CHECK(strcmp(utf8.title0, "\xe5\xa4\xaa\xe9\x83\x8e (user 1) - in use") == 0, "UTF-8 nickname is preserved in the Mac user picker");
         CHECK(strcmp(utf8.title1, " (user 2)") == 0, "truncated invalid UTF-8 nickname falls back to empty instead of garbled");
+
+        const struct { const char *a, *b; NSString *want; const char *what; } lines[] = {
+            {"Player 1", "Enter a name", @"Player 1\nEnter a name", "an ASCII subtitle and guide text are two lines"},
+            {"Spieler hinzuf\xc3\xbcgen", "Gr\xc3\xb6\xc3\x9f" "e w\xc3\xa4hlen", @"Spieler hinzuf\u00FCgen\nGr\u00F6\u00DFe w\u00E4hlen", "accented letters are preserved"},
+            {"\xe3\x83\x97\xe3\x83\xac\xe3\x82\xa4\xe3\x83\xa4\xe3\x83\xbc", "\xe5\x90\x8d\xe5\x89\x8d", @"\u30D7\u30EC\u30A4\u30E4\u30FC\n\u540D\u524D", "Japanese is preserved"},
+            {"\xf0\x9f\x98\x80", "", @"\U0001F600", "a character outside the basic plane is preserved, with no line for an empty guide text"},
+            {NULL, "%s %@ \xe5\x90\x8d", @"%s %@ \u540D", "a guide text alone has no line above it, and its % is only text"},
+            {NULL, NULL, @"", "no texts are an empty text"},
+            {"A\xe5\xa4", "Name", @"Name", "a text that is not UTF-8 is left out, the other one stays"},
+        };
+        for (size_t i = 0; i < sizeof lines / sizeof *lines; i++) {
+            NSString *got = front_text_lines(lines[i].a, lines[i].b);
+            CHECK([got isEqualToString:lines[i].want], lines[i].what);
+            if (![got isEqualToString:lines[i].want]) fprintf(stderr, "    \"%s\" instead of \"%s\"\n", got.UTF8String, lines[i].want.UTF8String);
+        }
     }
     printf("t_user_select_mac: %d of %d checks failed\n", fails, checks);
     return fails != 0;

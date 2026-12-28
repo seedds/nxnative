@@ -19,6 +19,7 @@
 #include "ios_audio_session.h"
 #include "session_events.h"
 #import "front_hdr_apple.h"
+#import "front_text_apple.h"
 #include "hle.h"
 #include "dm.h"
 #include "haptics_apple.h"
@@ -725,7 +726,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!g_layer) return -1;
     __block int r = 0; __block NSString *text = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
+    NSString *t = title && *title ? @(title) : @"", *m = front_text_lines(sub, guide);
     NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
     NSUInteger min_len = min_chars > 0 ? (NSUInteger)min_chars : 0;
     if (min_len > 1) m = [m stringByAppendingFormat:@"%sAt least %lu characters are needed here.", m.length ? "\n" : "", (unsigned long)min_len];   // why OK is disabled

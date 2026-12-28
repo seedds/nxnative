@@ -1470,6 +1470,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** reading the code (PR #4519); no game was run.
 - **Check:** `t_swkbd` (forwarding `minlen`, clamping negative values, inline keyboard passing 0) and the four `testSoftwareKeyboard…` cases on the minimum length in the [Duo harness](../../dm/ios/tests/duo/README.md) (`KeepsOKDisabledUntilTheTextIsLongEnough`, `ReturnKeyNeedsTheMinimumLength`, `CountsTheInitialTextInUTF16Units`, `CancelAndNoMinimumLength`), which run `swkbd_show` and `front_text_input` together.
 
+### Accented and Japanese texts were garbled in the software keyboard's box
+
+- **Symptom:** the explanation in the software keyboard's box (the game's subtitle and guide text) shows `Spieler hinzuf√ºgen` for "Spieler hinzufügen", on the Mac and on iOS, while the box's title and text field are right. The same in the Mac's controller prompt with a front end's texts (`DM_CTRL_PROMPT_TEXT`), and for display names in the log line `DM_SCREEN=… names no screen (available: …)`.
+- **Cause:** these texts were put together with `%s` in an `NSString` format, which reads a C string in the system encoding (Mac OS Roman), not in UTF-8. ASCII texts are the same in both.
+- **Fix:** general: `front_text_lines` (`front_text_apple.h`), which both front ends use, and the log line take them in as `NSString`s. A game's, a front end's or the player's text never goes into an `NSString` format with `%s`; `printf` and `LOG` are fine.
+- **Found on:** reading the code; no game was run.
+- **Check:** `t_user_select_mac` (`front_text_lines`).
+
 ### A text cut inside an emoji ended the game at the software keyboard
 
 - **Symptom:** on the Mac the game ends as the software keyboard opens, with `Terminating app due to uncaught exception` and `Invalid parameter not satisfying: aString != nil` (the initial text) or `initWithString:: nil value` (the title). On iOS that text is missing from the box.

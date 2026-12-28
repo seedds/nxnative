@@ -23,6 +23,7 @@
 #include "front_mac_present.h"
 #include "front_mac_input.h"
 #import "front_hdr_apple.h"
+#import "front_text_apple.h"
 #import "front_mac_prefs.h"
 #include "dm_input.h"
 #include "stick_deadzone.h"
@@ -1073,7 +1074,7 @@ static void cp_show(void) {   // the card, built again when its count or its don
     const char *env = getenv("DM_CTRL_PROMPT_TEXT"); char t[CP_TEXTS][256];
     for (int i = 0; i < CP_TEXTS; i++) cp_text(env, i, &g_cp, t[i], sizeof t[i]);
     GCExtendedGamepad *g = nil; for (GCController *c in GCController.controllers) if ((g = c.extendedGamepad)) break;
-    NSView *cv = g_win.contentView, *v = hq_card_view(cv.bounds, @(t[CP_TEXT_TITLE]), [NSString stringWithFormat:@"%s\n%s", t[CP_TEXT_HINT], t[CP_TEXT_COUNT]], @(t[CP_TEXT_DONE]),
+    NSView *cv = g_win.contentView, *v = hq_card_view(cv.bounds, @(t[CP_TEXT_TITLE]), front_text_lines(t[CP_TEXT_HINT], t[CP_TEXT_COUNT]), @(t[CP_TEXT_DONE]),
                                                    @(t[CP_TEXT_CANCEL]), g.buttonA.sfSymbolsName, g.buttonB.sfSymbolsName, on);
     if (g_cp_view) [g_cp_view removeFromSuperview];
     [cv addSubview:v]; if (!g_cp_view) hq_fade(v, 1);
@@ -2573,7 +2574,7 @@ void front_run(void (*guest)(void)) {
             } else {
                 NSMutableString *avail = [NSMutableString new];
                 for (int i = 0; info && i < n; i++)
-                    [avail appendFormat:@"%s#%d '%s' (id %u)", i ? ", " : "", i, info[i].name ?: "", info[i].display_id];
+                    [avail appendFormat:@"%s#%d '%@' (id %u)", i ? ", " : "", i, all[i].localizedName, info[i].display_id];   // %@: the name is UTF-8, which %s would not read as such
                 LOG("front end: DM_SCREEN=%s names no screen (available: %s); macOS places the window",
                     screen_env, avail.length ? avail.UTF8String : "none");
             }
@@ -2823,7 +2824,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
         input_modal_begin();
         dm_touch_set(NULL, 0);
         int min_len = min_chars > 0 ? min_chars : 0;
-        NSString *info = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
+        NSString *info = front_text_lines(sub, guide);
         for (;;) {
             NSAlert *a = [NSAlert new];
             a.messageText = title && *title ? @(title) : @"Input";

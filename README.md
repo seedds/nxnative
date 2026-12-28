@@ -75,6 +75,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md)
 - [Resident Evil Requiem](dm/games/0400A58024718000/README.md)
 - [Resident Evil Village Gold Edition](dm/games/0400B78024F7E000/README.md)
+- [SHINOBI: Art of Vengeance](dm/games/04008D30269A4000/README.md) — title, opening movie and Oboro Village tested with the Mac development build
 - [SnowRunner](dm/games/0400B3E026C64000/README.md) — title, main menu and opening Michigan scene tested with the Mac development build
 - [Sonic Racing: CrossWorlds Nintendo Switch 2 Edition](dm/games/04006E001823C001/README.md) — opening, 3D hub and E-Stadium Grand Prix race tested with the Mac development build
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)

@@ -19,5 +19,5 @@ From a fresh save, wait through or advance the opening with A. Open the first ch
 
 ## Open
 
-- One Mac run stopped in the timeline after the window was covered and uncovered. A one-second `nvnSyncWait` on a deferred acquire expired, and the game logged `gfx_ngfx.cpp:863:Sync() failed`. The failure did not recur during three 1.4-second cover cycles at boot, twelve shorter cycles in Time Warp, or a separate forced two-second display-link stall during boot. The cause of the original timeout remains unknown.
+- One Mac run stopped in the timeline after the window was covered and uncovered. A one-second `nvnSyncWait` on a deferred acquire expired, and the game logged `gfx_ngfx.cpp:863:Sync() failed`. The failure did not recur during three 1.4-second cover cycles at boot, twelve shorter cycles in Time Warp, or a separate forced two-second display-link stall during boot. The cause of the original timeout remains unknown. In a test, the same call [ran out whenever the display link stayed silent](../../../docs/reference/frame-rate.md#a-finite-nvnsyncwait-runs-out-while-the-display-link-is-silent), which is fixed; that does not explain why the forced stall at boot passed, and the timeline has not been run again since.
 - The base version by itself, other games in the collection, other play modes, and iOS remain untested. Final Mac and iOS packages were skipped.

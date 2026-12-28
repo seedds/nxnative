@@ -31946,7 +31946,7 @@ static int rt_ncolor(const p_set_rt *a) { int n = a->n; while (n > 0 && !a->colo
 // Xenoblade Chronicles: Definitive Edition binds its 8-target G-buffer for each character's skinning draw, then the first 5 of them with the same depth for the character's draws
 static int rtsub_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_SUBSET", 1); if (!m) MLOG("DM_NVN_RT_SUBSET=0: a leading part of the open pass's targets begins a pass of its own"); } return sw_on(m); }
 static int rt_sub_depth_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_SUB_DEPTH", 1); if (!m) MLOG("DM_NVN_RT_SUB_DEPTH=0: depth-drop and depth-preattach pass continuations are off"); } return sw_on(m); }
-static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
+static int rt_leads(const p_set_rt *a, const p_set_rt *b) {   // the targets alone: all a scan can compare before the pass is open (g_pass still describes the one before it)
     int na = rt_ncolor(a), nb = rt_ncolor(b);
     int depth_drop = rt_sub_depth_on() && a->depth != NULL && b->depth == NULL;
     if (nb < 1 || nb > na) return 0;
@@ -31954,9 +31954,12 @@ static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
     if (nb == na && !depth_drop) return 0;
     p_set_rt x = *a; x.n = nb; for (int k = nb; k < 8; k++) { x.color[k] = NULL; x.has_cview[k] = 0; }
     if (depth_drop) { x.depth = NULL; x.has_dview = 0; }
-    if (!rt_same(&x, b)) return 0;
+    return rt_same(&x, b);
+}
+static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
+    if (!rt_leads(a, b)) return 0;
     NSUInteger bw = 0, bh = 0; uint32_t bsamp = 0;
-    for (int k = 0; k < nb; k++) {
+    for (int k = 0, nb = rt_ncolor(b); k < nb; k++) {
         const tex_t *t = b->color[k]; if (!t || rt_dup_slot(b, k) || nvn_fmt_bc(t->d.format)) continue;
         uint32_t lv = b->has_cview[k] && b->cview[k].set_levels ? b->cview[k].base_level : 0, w = 0, h = 0;
         tex_lsize(t, lv, &w, &h, NULL); bw = bw ? MIN(bw, w) : w; bh = bh ? MIN(bh, h) : h; bsamp = t->d.samples > 1 ? gpu_samples((uint32_t)t->d.samples) : 1;
@@ -38276,10 +38279,11 @@ static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
     }
     return ps;
 }
+// An empty direct grid invokes no shader and changes no resources. Metal
+// rejects it; indirect counts belong to the GPU and are left untouched.
+static int dispatch_empty(const p_dispatch *dp) { return !dp->ind && (!dp->x || !dp->y || !dp->z); }
 static void dispatch_(const p_dispatch *dp) {
-    // An empty direct grid invokes no shader and changes no resources. Metal
-    // rejects it; indirect counts belong to the GPU and are left untouched.
-    if (!dp->ind && (!dp->x || !dp->y || !dp->z)) return;
+    if (dispatch_empty(dp)) return;
     g_wr_epoch++; g_mdx_epoch++;
     if (!S.cprog) { RED_ONCE(27, "no program bound before the dispatch"); return; }
     // DispatchComputeIndirect: the group counts {x, y, z} at ind (MTLDispatchThreadgroupsIndirectArguments) are usually written by the GPU earlier in the frame; Metal reads them when the dispatch runs
@@ -38378,10 +38382,11 @@ static void dispatch_(const p_dispatch *dp) {
     bufsnap_after(cs, ce);
 }
 // Image stores into a side of a compressed-alias pair (image_prepare noted them) go into its other side when the dispatch is encoded, also one the host's own kernels took over
-// (ndve_engine_dispatch, up_mfx_encode return early): left waiting, its copy came after the next pass, which may read the other side. Not while a draw's pass is open (a dispatch
-// that encoded nothing: its notes are the pass's, copied when it ends)
+// (ndve_engine_dispatch, up_mfx_encode return early): left waiting, its copy came after the next pass, which may read the other side. Not while a draw's pass is open (an empty
+// dispatch: its notes are the pass's, copied when it ends)
 static void dispatch(const p_dispatch *dp) {
     dispatch_(dp);
+    if (g_enc && !dispatch_empty(dp)) rp_end();   // one skipped for an error ends the pass too: pass_unused_load_mask counted on it
     if (g_nbcp && !g_enc) bcp_flush();
     if (g_nua_pend && !g_enc) ua_flush(0);
 }
@@ -41915,6 +41920,7 @@ static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_
 // Bounded, zero-malloc scan of the pass about to open: returns the subset of load_mask (bits 0..7 color, 8 depth, 9 stencil)
 // that no draw in this pass reads or writes, so those attachments can take MTLLoadActionDontCare (pairing with sd_finish's
 // MTLStoreActionDontCare to avoid DRAM tile traffic while keeping attachment formats and PSOs identical).
+// Only an op that is certain to end the pass proves it: a later draw in the same pass would find undefined tiles, and store them.
 static uint32_t pass_unused_load_mask(uint32_t load_mask) {
     if (g_fb_n || g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq ||
         !g_exec_next || g_ret_n > 8 || g_geo_program || g_mtk.on || g_geo_mesh.on || g_pvm.on || g_wl.on)
@@ -41933,8 +41939,11 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
     const uint8_t *q; op_hdr hq; const void *aq;
     for (int guard = 0; guard < 128; guard++) {
         int prev_rest = op.rest_i;
-        if (!op_next(&op, &q, &hq, &aq)) { g_rt_diff = saved_diff; return load_mask & ~used; }
-        if (unb && (op.rest_i != prev_rest || !unb_keeps(hq.op))) { g_rt_diff = saved_diff; return load_mask & ~used; }
+        if (!op_next(&op, &q, &hq, &aq)) {   // the end of the list ends the pass only after an unbind (exec_drain_pending): the queue may join the next list to it (mtl_sub_can_coalesce)
+            if (unb && !op.bad) goto ends;
+            goto bail;
+        }
+        if (unb && (op.rest_i != prev_rest || !unb_keeps(hq.op))) goto ends;
         switch (hq.op) {
             case OP_BIND_PROGRAM:
                 bst_apply_bind(bst, aq);
@@ -41968,20 +41977,25 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
                 const p_set_rt *r = aq;
                 int empty = !r->depth;
                 for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
-                if (empty) { if (!can_unb) { g_rt_diff = saved_diff; return load_mask & ~used; } unb = 1; break; }
+                if (empty) { if (!can_unb) goto ends; unb = 1; break; }
                 unb = 0;
-                if (can_cont && (rt_same(cur, r) || (can_sub && rt_prefix(cur, r)))) break;
-                g_rt_diff = saved_diff;
-                return load_mask & ~used;
+                if (can_cont && (rt_same(cur, r) || (can_sub && rt_leads(cur, r)))) break;
+                goto ends;
             }
             case OP_DISPATCH:
-                if (!csh_has(q)) { g_rt_diff = saved_diff; return load_mask & ~used; }
+                if (csh_has(q) || dispatch_empty(aq)) break;
+                goto ends;
+            case OP_COPY_B2T:
+                if (!((const p_copy_b2t *)aq)->tex) break;
+                goto ends;
+            case OP_COPY_T2T:
+                if (!((const p_copy_t2t *)aq)->src || !((const p_copy_t2t *)aq)->dst) break;
+                goto ends;
+            case OP_COPY_T2B: case OP_CLEAR_TEX: case OP_DLSS:
+                goto ends;
+            // These can do nothing (switched off, of size zero, no texture) and leave the pass open
+            case OP_DRAW_TEX: case OP_CLEAR_BUF: case OP_AS_BUILD: case OP_AS_COPY: case OP_RT_DISPATCH:
                 break;
-            case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_DRAW_TEX:
-            case OP_CLEAR_TEX: case OP_DLSS: case OP_AS_BUILD: case OP_AS_COPY:
-            case OP_RT_DISPATCH: case OP_CLEAR_BUF:
-                g_rt_diff = saved_diff;
-                return load_mask & ~used;
             case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_TF_STATE:
                 goto bail;
             case OP_UPDATE_UB: case OP_COPY_B2B: case OP_BARRIER: case OP_SCISSOR:
@@ -41995,9 +42009,11 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
                 break;
         }
     }
-bail:
+bail:   // the pass may go on past what this scan sees, or uses everything
+    used = load_mask;
+ends:
     g_rt_diff = saved_diff;
-    return 0;
+    return load_mask & ~used;
 }
 #include "nvn_accel.inc"
 #include "nvn_raytrace_dispatch.inc"

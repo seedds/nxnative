@@ -75,7 +75,10 @@ static void binding_cases(void) {
     sp.ws = sp.wt = sp.wr = 0; mtl_reg_samp(31, &sp);
     CHECK(!border_need(sh, 1), "wrapping without a border needs no correction");
     sp.ws = sp.wt = sp.wr = 5; sp.reduction = 1; mtl_reg_samp(31, &sp);
-    CHECK(!border_need(sh, 1), "min reduction keeps its existing nearest-colour behavior");
+    g_samp_red_hw = 1; CHECK(!border_need(sh, 1), "min reduction keeps its existing nearest-colour behavior");
+    g_samp_red_hw = 0; mtl_reg_samp(31, &sp); CHECK(border_need(sh, 1), "a GPU without reduction samplers reduces in the shader");
+    sp.reduction = 0; sp.ws = sp.wt = sp.wr = 0; mtl_reg_samp(31, &sp); CHECK(!border_need(sh, 1), "an averaging sampler needs no reduction");
+    g_samp_red_hw = -1;
     b->reg = g_nsreg + 1; CHECK(!border_need(sh, 1), "an unregistered sampler needs no correction");
     S.samp[3][7] = 0;
 }
@@ -268,6 +271,38 @@ static void gpu_case(id<MTLComputePipelineState> p, int live, int sid, const flo
         for (int c = 0; c < 4; c++) CHECK(fabsf(got[4 * i + c] - ref[c]) < 6e-3f, "border %g,%g,%g,%g mask %u live %d at (%g, %g) channel %d: %g, expected %g", B[0], B[1], B[2], B[3], mask, live, UV[i][0], UV[i][1], c, got[4 * i + c], ref[c]); }
 }
 
+// A min / max reduction the GPU lacks (samp_red_emu; forced here on every GPU): each level of a chain, through the production sampler, its twin and the block, against the texels a linear sample weighs
+static void reduce_case(id<MTLComputePipelineState> p, int live, int reduction, int minf) {
+    enum { RW = 13, RH = 9, LV = 3, N = 512 }; static float px[LV][RH][RW][4], in[N][4]; uint32_t seed = 77 + reduction;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:RW height:RH mipmapped:YES]; d.mipmapLevelCount = LV; d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> t = [g_dev newTextureWithDescriptor:d];
+    for (int m = 0; m < LV; m++) { for (int y = 0; y < RH; y++) for (int x = 0; x < RW; x++) for (int c = 0; c < 4; c++) { seed = seed * 1664525 + 1013904223; px[m][y][x][c] = (float)(seed >> 12) / (1 << 20); }
+        [t replaceRegion:MTLRegionMake2D(0, 0, RW >> m, RH >> m) mipmapLevel:m withBytes:px[m] bytesPerRow:sizeof px[m][0]]; }
+    g_samp_red_hw = 0; int sid = 21 + reduction + 4 * minf; samp_par sp = {0}; sp.magf = 1; sp.minf = (uint8_t)minf; sp.ws = sp.wt = sp.wr = 7; sp.lod_max = 13; sp.reduction = (uint8_t)reduction; mtl_reg_samp(sid, &sp);
+    os_unfair_lock_lock(&g_rmu); id<MTLSamplerState> s = samp_by_id(sid); int twin = g_sview_w[sid] != NULL; uint64_t rid = g_srid[sid], rid_w = g_srid_w[sid]; float k[4]; memcpy(k, g_sbk[sid], 16); os_unfair_lock_unlock(&g_rmu);
+    CHECK(s && twin, "reduction %d: a sampler and its nearest twin", reduction); if (!s || !twin) return;
+    id<MTLBuffer> block = [g_dev newBufferWithLength:DMSH_BORDER_K + 16 options:MTLResourceStorageModeShared], args = [g_dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+    uint32_t one = 1; memcpy((uint8_t *)block.contents + (reduction == 1 ? DMSH_BORDER_RMIN : DMSH_BORDER_RMAX), &one, 4); memcpy((uint8_t *)block.contents + DMSH_BORDER_K, k, 16);
+    uint64_t a[4] = { t.gpuResourceID._impl, rid, rid_w, block.gpuAddress }; memcpy(args.contents, a, 32);
+    for (int i = 0; i < N; i++) { int m = i % LV, w = RW >> m, h = RH >> m; seed = seed * 1664525 + 1013904223; int x = (int)(seed >> 8) % (w - 1), y = (int)(seed >> 18) % (h - 1);   // even: a texel corner, as pyramids sample; odd: inside the four texels, or on a texel's centre
+        float fx = i & 1 ? (i & 2 ? 0 : 0.25f) : 0.5f, fy = i & 1 ? 0.75f : 0.5f; in[i][0] = (x + 0.5f + fx) / w; in[i][1] = (y + 0.5f + fy) / h; in[i][2] = m; }
+    id<MTLBuffer> uv = [g_dev newBufferWithBytes:in length:sizeof in options:MTLResourceStorageModeShared], out = [g_dev newBufferWithLength:16 * N options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = q_cb(); id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:p]; [e setBuffer:args offset:0 atIndex:0]; [e setBuffer:out offset:0 atIndex:1]; [e setBuffer:uv offset:0 atIndex:2];
+    [e useResource:t usage:MTLResourceUsageRead]; [e useResource:block usage:MTLResourceUsageRead];
+    [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "reduction %d: GPU work completed", reduction);
+    int bad = 0; const float *got = out.contents;
+    for (int i = 0; i < N; i++) { int m = minf > 1 ? i % LV : 0, w = RW >> m, h = RH >> m; float X = in[i][0] * w - 0.5f, Y = in[i][1] * h - 0.5f; int x0 = (int)floorf(X + 1 / 512.f), y0 = (int)floorf(Y + 1 / 512.f), x1 = X - x0 > 1 / 512.f ? x0 + 1 : x0, y1 = Y - y0 > 1 / 512.f ? y0 + 1 : y0;
+        #define PX(x, y) px[m][MIN(MAX(y, 0), h - 1)][MIN(MAX(x, 0), w - 1)][c]
+        for (int c = 0; c < 4; c++) { float r[4] = { PX(x0, y0), PX(x1, y0), PX(x0, y1), PX(x1, y1) }, v = r[0]; for (int j = 1; j < 4; j++) v = reduction == 1 ? fminf(v, r[j]) : fmaxf(v, r[j]); bad += got[4 * i + c] != v; }
+        #undef PX
+    }
+    if (live) CHECK(!bad, "%s reduction, min filter %d: %d of %d channels wrong", reduction == 1 ? "min" : "max", minf, bad, 4 * N);
+    else CHECK(bad, "the reduction is compiled out with the border corrections");
+    g_samp_red_hw = -1;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     choice((float[4]){0.5f, 0.5f, 0.5f, 0.5f}, 5, 0, 1, 0);   // Tears of the Kingdom's grass bend map
     choice((float[4]){0.25f, 0.5f, 0.75f, 1}, 5, 0, 1, 1);     // opaque: kept with opaque black, corrected with opaque white
@@ -284,6 +319,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     mtl_init();
     specialization_cases();
+    if (argc > 2) {   // the rewritten shader with an explicit LOD
+        NSError *error = nil; NSString *src = [NSString stringWithContentsOfFile:@(argv[2]) encoding:NSUTF8StringEncoding error:&error];
+        id<MTLLibrary> lib = src ? [g_dev newLibraryWithSource:src options:nil error:&error] : nil; id<MTLFunction> fn = lib ? fn_spec(lib, @"main0", [MTLFunctionConstantValues new], &error) : nil;
+        id<MTLComputePipelineState> p = fn ? cps_new_b(fn, 0, &error) : nil, p_off = fn ? cps_new_b(fn, 1, &error) : nil;
+        CHECK(p && p_off, "the explicit LOD shader compiles: %s", error.localizedDescription.UTF8String);
+        if (p && p_off && [g_dev supports32BitFloatFiltering]) { for (int r = 1; r < 3; r++) for (int f = 1; f < 4; f += 2) reduce_case(p, 1, r, f); reduce_case(p_off, 0, 2, 3); }
+    }
     if (argc > 1) {   // the rewritten shader
         NSError *error = nil; NSString *src = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:&error];
         id<MTLLibrary> lib = src ? [g_dev newLibraryWithSource:src options:nil error:&error] : nil;

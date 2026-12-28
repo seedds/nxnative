@@ -430,6 +430,15 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** reduction samplers filter mips linearly (`samp_by_id`): at the integer LODs reductions are used with, that is the same level.
 - **Found on:** [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md): its depth pyramid is built with a min-reduction sampler (`SamplerBuilderSetReductionFilter 1`; `151607c7a92386cc` samples the level above at an explicit LOD).
 
+### Min / max samplers average on GPUs before Apple10
+
+- **Symptom:** none seen in a game yet. In `t_border`, a min or max sampler gives the average of its texels on an M4 Pro, without an error from Metal.
+- **Cause:** GPUs before Apple10 (M1-M4) ignore `MTLSamplerDescriptor.reductionMode`. A depth pyramid built or read that way is not the bound an occlusion test expects.
+- **Fix:** a chain and host change. On those GPUs the host marks the sampler in the border block (`DMSH_BORDER_RMIN` / `DMSH_BORDER_RMAX`) and gives it a nearest twin (`samp_red_emu`), and the shader takes the min or max of the texels a linear sample weighs (`dmsh_rewrite.py` `REDUCE_HELPERS`). Pipelines without such a sampler compile it out.
+- **Limits:** only 2D samples at an explicit LOD, as pyramids are read; other samples, and rectangle textures, still average.
+- **Check:** `make -C dm/gfx/tests check_t_border`.
+- **Found on:** [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game), which builds its depth pyramid (`1c05016bce687c1b`) and culls triangles (`6ba05db781669681`) with a max sampler. Its missing character parts have another cause: they stay missing with this fix.
+
 ### Raised anisotropy on single-level textures
 
 - **Symptom:** with **Texture filtering** at 8x or 16x (`DM_NVN_ANISO`), Stray's shaded areas turned red: shadowed walls, pipes and ground in the first playable scene were bright red where the Switch shows rust and moss. 4x and **Game default** were clean. No `[RED]` line.

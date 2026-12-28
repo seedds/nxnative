@@ -15991,6 +15991,20 @@ static void **g_sview_wg; static uint64_t *g_srid_wg;   // matching game-anisotr
 static void **g_sview_u; static uint64_t *g_srid_u;   // unnormalized-coordinate twin for NVN_TEXTURE_TARGET_RECTANGLE textures/views (retained, lazily created)
 static void **g_sview_wu; static uint64_t *g_srid_wu;   // matching unnormalized border twin when a rectangle texture uses a custom-border sampler (retained, NULL = none)
 static _Atomic int g_has_rect_tex;   // 1 once any NVN_TEXTURE_TARGET_RECTANGLE texture or view has been registered
+static int g_samp_red_hw = -1;   // whether the GPU's samplers reduce (Apple10); -1 not asked yet
+// A min / max reduction the GPU lacks: Metal averages without an error, so the shader reduces through a nearest twin (dmsh_rewrite.py REDUCE_HELPERS)
+static int samp_red_emu(const samp_par *p) {
+    if (p->reduction != 1 && p->reduction != 2) return 0;
+    if (g_samp_red_hw < 0 && g_dev) {
+        g_samp_red_hw = [g_dev supportsFamily:MTLGPUFamilyApple10] ? 1 : 0;
+        if (!g_samp_red_hw) MLOG("min / max reduction samplers: this GPU averages them, reduced in the shaders");
+    }
+    return g_samp_red_hw == 0;
+}
+static int samp_twin_need(const samp_par *p) {
+    int bn, bw; float k[4]; const uint8_t wrap[3] = {p->ws, p->wt, p->wr};
+    return nvn_border(p->border, wrap, p->reduction, &bn, &bw, k) || samp_red_emu(p);
+}
 static _Atomic int g_border_any;   // a sampler needing corrections has been registered (sticky). Set before its lazy Metal creation, so its very first draw keeps the corrections
 static int border_need(__unsafe_unretained NvShader *sh, int nvn_stage);
 // Memory pool Finalize: for texture IDs whose registered texture lives on this pool, drop the cached MTLTexture (view or base texture). The cache used to be released only when the ID was registered again,
@@ -16951,8 +16965,7 @@ void mtl_reg_samp(int sid, const samp_par *sp) {
     g_sreg_ok[id_] = sp != NULL;
     if (sp) {
         g_sreg[id_] = *sp;
-        int bn, bw; float k[4]; const uint8_t wrap[3] = {sp->ws, sp->wt, sp->wr};
-        if (nvn_border(sp->border, wrap, sp->reduction, &bn, &bw, k)) atomic_store(&g_border_any, 1);
+        if (samp_twin_need(sp)) atomic_store(&g_border_any, 1);
     }
     reg_bump(id_, 1);
     os_unfair_lock_unlock(&g_rmu);
@@ -17638,8 +17651,9 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     // Reduction (NVN 1 min / 2 max): the minimum or maximum of the texels a filtered sample covers, per channel (Metal 26). Pokémon Legends: Z-A builds its depth pyramid with a min sampler
     // (151607c7a92386cc reads the level above at an explicit LOD) and tests occlusion boxes against it; averaged, the pyramid is nearer than the scene at depth edges. Metal ignores the reduction
     // with a nearest or no mip filter, so such samplers filter mips linearly: at the integer LODs reductions are used with that gives the same level, and a sampler without mips keeps to the base
-    // level through the LOD clamp
-    if (p.reduction == 1 || p.reduction == 2) {
+    // level through the LOD clamp. GPUs before Apple10 average whatever the mode (samp_red_emu)
+    int red = samp_red_emu(&p);
+    if (!red && (p.reduction == 1 || p.reduction == 2)) {
         d.reductionMode = p.reduction == 1 ? MTLSamplerReductionModeMinimum : MTLSamplerReductionModeMaximum;
         if (d.mipFilter == MTLSamplerMipFilterNotMipmapped) { d.lodMinClamp = 0; d.lodMaxClamp = 0; }
         d.mipFilter = MTLSamplerMipFilterLinear;
@@ -17656,7 +17670,15 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
         if (g) { g_sview_g[sid] = (void *)CFBridgingRetain(g); g_srid_g[sid] = g.gpuResourceID._impl; }
         d.maxAnisotropy = raised;
     }
-    if (s && twin) {
+    if (s && red) {
+        d.minFilter = d.magFilter = MTLSamplerMinMagFilterNearest; d.maxAnisotropy = 1; d.lodBias = 0;
+        if (d.mipFilter != MTLSamplerMipFilterNotMipmapped) d.mipFilter = MTLSamplerMipFilterNearest;
+        id<MTLSamplerState> t = [g_dev newSamplerStateWithDescriptor:d];
+        if (t) {
+            int mips = p.minf > 1; g_sview_w[sid] = (void *)CFBridgingRetain(t); g_srid_w[sid] = t.gpuResourceID._impl;
+            g_sbk[sid][0] = mips ? p.lod_bias : 0; g_sbk[sid][1] = mips ? lod_min : 0; g_sbk[sid][2] = mips ? lod_max : 0; g_sbk[sid][3] = 0;
+        }
+    } else if (s && twin) {
         d.borderColor = (MTLSamplerBorderColor)bw; id<MTLSamplerState> t = [g_dev newSamplerStateWithDescriptor:d];
         if (t) { g_sview_w[sid] = (void *)CFBridgingRetain(t); g_srid_w[sid] = t.gpuResourceID._impl; memcpy(g_sbk[sid], k, sizeof k); }
         if (t && raised_aniso) {   // matching game-anisotropy border twin so r + (w - r) * k never mixes raised and game anisotropy
@@ -29329,8 +29351,7 @@ static int border_need(__unsafe_unretained NvShader *sh, int nvn_stage) {
             for (int k_ = 0; k_ < ns && !need; k_++) {
                 int sid = sids[k_];
                 if (sid > 0 && sid < g_nsreg && g_sreg_ok[sid]) {
-                    const samp_par *p = &g_sreg[sid]; int bn, bw; float k[4]; const uint8_t wrap[3] = {p->ws, p->wt, p->wr};
-                    need = nvn_border(p->border, wrap, p->reduction, &bn, &bw, k);
+                    need = samp_twin_need(&g_sreg[sid]);
                 }
             }
             os_unfair_lock_unlock(&g_rmu);
@@ -29346,8 +29367,7 @@ static int border_need(__unsafe_unretained NvShader *sh, int nvn_stage) {
         if (!b->bw || (b->kind != NVN_RB_SAMP && b->kind != NVN_RB_SAMPT && b->kind != NVN_RB_SAMPU && b->kind != NVN_RB_SAMPI)) continue;
         int sid = bind_sid(nvn_stage, b);
         if (sid > 0 && sid < g_nsreg && g_sreg_ok[sid]) {
-            const samp_par *p = &g_sreg[sid]; int bn, bw; float k[4]; const uint8_t wrap[3] = {p->ws, p->wt, p->wr};
-            need = nvn_border(p->border, wrap, p->reduction, &bn, &bw, k);
+            need = samp_twin_need(&g_sreg[sid]);
         }
     }
     os_unfair_lock_unlock(&g_rmu);
@@ -30865,7 +30885,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     static uint64_t bl_pass[NVN_RESOURCE_STAGES]; static int bl_all = -1; if (bl_all < 0) bl_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;   // Record on every new encode (otherwise only the first time per pass per stage)
     int bl = passdump() && (bl_all || g_kd_force || bl_pass[nvn_stage] != g_stat_pass);
     if (bl) { bl_pass[nvn_stage] = g_stat_pass; PD("K %llu st%d key=%s nb=%d", g_stat_pass, nvn_stage, sh->key[0] ? sh->key : sh->builtin ? sh->builtin : "?", sh->rf.nb); }
-    uint32_t bmask = 0; float bk[DMSH_BORDER_SAMPLERS][4];   // the border colour block (see nvn_border.h): the twins that correct, their factors
+    uint32_t bmask = 0, rmask[2] = {0}; float bk[DMSH_BORDER_SAMPLERS][4];   // the border colour block (see nvn_border.h): the twins that correct, their factors
     // The offset table (dmsh_abi.h DMSH_TBIAS_BANK), as long as the shader declares it: each buffer image's and buffer texture's element offset (tbuf_lead), an array's one per element;
     // 0 for an aligned texture, an unbound slot or a texture of another kind
     uint32_t *tbias = NULL; uint64_t tbias_gpu = 0; __unsafe_unretained id<MTLBuffer> tbias_buf = nil;
@@ -30995,7 +31015,9 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                 if (rect) { uint64_t r_ = 0; id<MTLSamplerState> ru = samp_rect(sid, 1, &r_); if (ru) { ss = ru; slots[aid] = r_; } else { ss = (__bridge id<MTLSamplerState>)g_sview_w[sid]; slots[aid] = g_srid_w[sid]; } }
                 else if (lone && g_sview_wg[sid]) { ss = (__bridge id<MTLSamplerState>)g_sview_wg[sid]; slots[aid] = g_srid_wg[sid]; }
                 else { ss = (__bridge id<MTLSamplerState>)g_sview_w[sid]; slots[aid] = g_srid_w[sid]; }
-                bmask |= 1u << (b->bw - 1); memcpy(bk[b->bw - 1], g_sbk[sid], sizeof bk[0]);
+                if (!samp_red_emu(&g_sreg[sid])) bmask |= 1u << (b->bw - 1);
+                else if (!rect) rmask[g_sreg[sid].reduction == 2] |= 1u << (b->bw - 1);
+                memcpy(bk[b->bw - 1], g_sbk[sid], sizeof bk[0]);
             } else if (rect && !b->bw && ss) {
                 uint64_t r_ = 0; id<MTLSamplerState> ru = samp_rect(sid, 0, &r_);
                 if (ru) { ss = ru; slots[aid] = r_; } else slots[aid] = samp_rid(sid);
@@ -31438,12 +31460,13 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     }
     if (sh->rf.border) {   // the border colour block: all zero (the shared zero bank) unless a twin corrects, then its mask and factors (dmsh_abi.h DMSH_BORDER_*)
         int reg = 0, aid = sh->rf.b[sh->rf.border - 1].aid;
-        if (!bmask) { slots[aid] = zero_bank_gpu(); USE(zero_bank(), MTLResourceUsageRead); }
+        uint32_t any = bmask | rmask[0] | rmask[1];
+        if (!any) { slots[aid] = zero_bank_gpu(); USE(zero_bank(), MTLResourceUsageRead); }
         else {
-            int n = 32 - __builtin_clz(bmask); __unsafe_unretained id<MTLBuffer> db; arena_at at = arena_take_u(DMSH_BORDER_K + 16 * n, &db); uint8_t *d = at.cpu;
-            memset(d, 0, DMSH_BORDER_K); memcpy(d, &bmask, 4); memcpy(d + DMSH_BORDER_K, bk, 16 * n);
+            int n = 32 - __builtin_clz(any); __unsafe_unretained id<MTLBuffer> db; arena_at at = arena_take_u(DMSH_BORDER_K + 16 * n, &db); uint8_t *d = at.cpu;
+            memset(d, 0, DMSH_BORDER_K); memcpy(d, &bmask, 4); memcpy(d + DMSH_BORDER_RMIN, &rmask[0], 4); memcpy(d + DMSH_BORDER_RMAX, &rmask[1], 4); memcpy(d + DMSH_BORDER_K, bk, 16 * n);
             slots[aid] = at.gpu; USE(db, MTLResourceUsageRead);
-            if (bl) PD("B %llu st%d border mask=%#x", g_stat_pass, nvn_stage, bmask);
+            if (bl) PD("B %llu st%d border mask=%#x reduction min=%#x max=%#x", g_stat_pass, nvn_stage, bmask, rmask[0], rmask[1]);
         }
     }
     #undef USE

@@ -17,6 +17,7 @@ import dmsh_fetch   # noqa: E402
 import dmsh_geometry   # noqa: E402
 
 from dmsh_reflect import reflect   # noqa: E402
+import dmsh_metalwa   # noqa: E402
 from dmsh_rewrite import border_emu   # noqa: E402
 
 HEAD = '#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n'
@@ -71,6 +72,9 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
 }
 '''
 
+# the same with its LOD in a variable, as a depth pyramid is read
+LOD_KERNEL = KERNEL.replace('constant float2* uv', 'constant float4* uv').replace('uv[i], level(0.0));', '_12, level(_13));').replace('    out[i] =', '    float2 _12 = uv[i].xy;\n    float _13 = uv[i].z;\n    out[i] =')
+
 # an integer texture beside a float one, each with its sampler, and an image with an attribute after its id (SPIRV-Cross's interlock) as the last member
 INTEGER = HEAD + '''struct spvDescriptorSetBuffer0
 {
@@ -112,9 +116,9 @@ class Rewrite(unittest.TestCase):
         out = border_emu(GRASS)
         self.assertIn('dm_bs(spvDescriptorSet0.fp_t_tcb_8.sample(spvDescriptorSet0.fp_t_tcb_8Smplr, select(_182, float2(0.0), isnan(_182))), spvDescriptorSet0.dm_border, 0u, '
                       'spvDescriptorSet0.fp_t_tcb_8, spvDescriptorSet0.fp_t_tcb_8Smplr_w, select(_182, float2(0.0), isnan(_182))).xy', out)
-        self.assertEqual(out.count('dm_bs('), 5, 'the helper, and four samples through the scalar sampler: one, one inside another (copied into its twin sample), the outer one')
+        self.assertEqual((out.count('dm_bs('), out.count('dm_bsl(')), (4, 3), 'the helpers, dm_bsl\'s call, and four samples through the scalar sampler: one, one inside another at an explicit LOD (copied into its twin sample), the outer one')
         self.assertIn('spvDescriptorSet0.fp_t2d_cb14_0[1].sample(spvDescriptorSet0.fp_t2d_cb14_0Smplr[1], _182)', out, 'a sampler array keeps its samples')
-        inner = 'dm_bs(spvDescriptorSet0.fp_t_tcb_8.sample(spvDescriptorSet0.fp_t_tcb_8Smplr, _182, level(0.0)), spvDescriptorSet0.dm_border, 0u, spvDescriptorSet0.fp_t_tcb_8, spvDescriptorSet0.fp_t_tcb_8Smplr_w, _182, level(0.0))'
+        inner = 'dm_bsl(spvDescriptorSet0.fp_t_tcb_8.sample(spvDescriptorSet0.fp_t_tcb_8Smplr, _182, level(0.0)), spvDescriptorSet0.dm_border, 0u, spvDescriptorSet0.fp_t_tcb_8, spvDescriptorSet0.fp_t_tcb_8Smplr_w, _182, level(0.0), 0.0)'
         self.assertEqual(out.count(inner), 2, 'the inner sample, rewritten, in both of the outer one\'s samples')
 
     def test_stages_and_the_function_constant(self):
@@ -124,6 +128,18 @@ class Rewrite(unittest.TestCase):
         self.assertIn('if (DM_BORDER_LIVE && (b->mask >> i & 1u))', frag)
         self.assertIn(f'constant bool dm_border_off [[function_constant({abi.BORDER_FC})]];', kern, 'a kernel too (nvn_mtl.m cps_new_b, by its specialized descriptor)')
         self.assertIn('#define DM_BORDER_LIVE dm_border_live', kern)
+
+    def test_explicit_lod_samples_pass_the_lod(self):
+        out = border_emu(LOD_KERNEL)
+        self.assertIn('spvDescriptorSet0.cp_t_tcb_8Smplr_w, _12, level(_13), _13);', out, 'dm_reduce picks the level itself')
+        self.assertIn('uint mask, rmin, rmax;', out, 'abi.BORDER_RMIN and BORDER_RMAX')
+        self.assertIn('static inline float4 dm_reduce(', out)
+        plain = border_emu(KERNEL.replace(', level(0.0)', ', bias(0.0)'))
+        self.assertNotIn('dm_reduce(', plain, 'only shaders with explicit LOD samples take the helper')
+
+    def test_subgroup_shaders_take_the_metal_workarounds(self):
+        src = border_emu(LOD_KERNEL.replace('    out[i] =', '    if (simd_any(i == 0u)) return;\n    out[i] ='))
+        dmsh_metalwa.apply(src)   # refuses two functions of one name
 
     def test_integer_textures_keep_their_samples(self):
         out = border_emu(INTEGER)
@@ -161,7 +177,7 @@ class Rewrite(unittest.TestCase):
     def test_compiles(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name, src in (('grass', GRASS), ('kernel', KERNEL), ('integer', INTEGER)):
+            for name, src in (('grass', GRASS), ('kernel', KERNEL), ('lod', LOD_KERNEL), ('integer', INTEGER)):
                 msl = root / (name + '.metal'); msl.write_text(border_emu(src))
                 for sdk in ('macosx', 'iphoneos'):
                     with self.subTest(shader=name, sdk=sdk):
@@ -174,7 +190,8 @@ class Rewrite(unittest.TestCase):
         self.assertEqual([n for _, n, _ in members(out)], ['cp_t_tcb_8', 'cp_t_tcb_8Smplr', 'cp_t_tcb_8Smplr' + abi.BORDER_TWIN, abi.BORDER_MEMBER], 't_border fills these four')
         with tempfile.TemporaryDirectory(prefix='border_') as directory:
             path = Path(directory) / 'kernel.metal'; path.write_text(out)
-            r = subprocess.run([os.environ['DM_TEST_BORDER'], str(path)], capture_output=True, text=True)
+            lod = Path(directory) / 'lod.metal'; lod.write_text(border_emu(LOD_KERNEL))
+            r = subprocess.run([os.environ['DM_TEST_BORDER'], str(path), str(lod)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

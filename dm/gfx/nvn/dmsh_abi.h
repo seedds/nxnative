@@ -214,6 +214,8 @@
 // Border colours Metal has no sampler state for (it has transparent black, opaque black and opaque white): the build gives each sampler member a shader samples through a twin,
 // <member>_w, and the shader a block it reads per sample, r + (twin sample - r) * k when the sampler's bit is set (dmsh_rewrite.py border_emu, nvn_border.h)
 #define DMSH_BORDER_SAMPLERS 32          // sampler members one shader corrects (the bits of the block's mask word at byte 0; members past these keep Metal's nearest colour)
+#define DMSH_BORDER_RMIN 4               // byte offset of the word whose bits mark min reduction samplers the GPU lacks (dmsh_rewrite.py REDUCE_HELPERS, nvn_mtl.m samp_red_emu); k = {LOD bias, min, max}
+#define DMSH_BORDER_RMAX 8               // the same for max reduction
 #define DMSH_BORDER_K 0x10               // byte offset of sampler bit i's factors k (a float4) in the block: DMSH_BORDER_K + 16 i
 #define DMSH_BORDER_TWIN "_w"            // the suffix of a twin sampler member's name
 #define DMSH_BORDER_MEMBER "dm_border"   // the name of the block's member in the argument buffer

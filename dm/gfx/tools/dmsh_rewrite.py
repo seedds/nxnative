@@ -1348,7 +1348,7 @@ def gather_offsets(msl):
 # previous map with clamp-to-border and border 0.5 (upright): read as transparent black, every row that scrolled in flattened the grass. Samples through sampler arrays, compares
 # and gathers keep the nearest Metal colour
 BORDER_HELPERS = f'''
-struct dm_border_t {{ uint mask; float4 k[{abi.BORDER_SAMPLERS}]; }};
+struct dm_border_t {{ uint mask, rmin, rmax; float4 k[{abi.BORDER_SAMPLERS}]; }};
 static inline __attribute__((always_inline)) float4 dm_bmix(float4 r, float4 w, float4 k) {{ return r + (w - r) * k; }}
 static inline __attribute__((always_inline)) float dm_bmix(float r, float w, float4 k) {{ return r + (w - r) * k.x; }}
 template<typename V, typename T, typename... A> static inline __attribute__((always_inline)) V dm_bs(V r, constant dm_border_t* b, uint i, T t, sampler w, A... a)
@@ -1356,6 +1356,25 @@ template<typename V, typename T, typename... A> static inline __attribute__((alw
     if (DM_BORDER_LIVE && (b->mask >> i & 1u)) r = dm_bmix(r, t.sample(w, a...), b->k[i]);
     return r;
 }}
+'''
+
+# Min / max reduction samplers: Apple GPUs before Apple10 (M1-M4) ignore MTLSamplerDescriptor.reductionMode and average. A depth pyramid built or read with averages is not the bound an
+# occlusion test expects: Indiana Jones and the Great Circle builds its pyramid (1c05016bce687c1b) and culls triangles (6ba05db781669681) with a max sampler. There the host marks the sampler
+# in rmin / rmax and its twin filters nearest: the shader takes the min / max of the texels a linear sample weighs (weights of 8 bits; a texel of weight 0 does not count). Only 2D samples at
+# an explicit LOD, as pyramids are read; the mip level is the nearest one
+REDUCE_HELPERS = '''static inline float4 dm_reduce(texture2d<float> t, sampler w, float2 uv, float lod, float4 k, bool mx)
+{
+    uint m = uint(clamp(ceil(clamp(lod + k.x, k.y, k.z) - 0.5f), 0.0f, float(t.get_num_mip_levels() - 1u)));
+    float2 sz = float2(t.get_width(m), t.get_height(m)), p = floor((uv * sz - 0.5f) * 256.0f + 0.5f) / 256.0f, q = floor(p);
+    float2 a = (q + 0.5f) / sz, c = select(a, (q + 1.5f) / sz, p > q);
+    float4 s0 = t.sample(w, a, level(float(m))), s1 = t.sample(w, float2(c.x, a.y), level(float(m))), s2 = t.sample(w, float2(a.x, c.y), level(float(m))), s3 = t.sample(w, c, level(float(m)));
+    return mx ? max(max(s0, s1), max(s2, s3)) : min(min(s0, s1), min(s2, s3));
+}
+static inline __attribute__((always_inline)) float4 dm_bsl(float4 r, constant dm_border_t* b, uint i, texture2d<float> t, sampler w, float2 uv, level l, float lod)
+{
+    if (DM_BORDER_LIVE && ((b->rmin | b->rmax) >> i & 1u)) return dm_reduce(t, w, uv, lod, b->k[i], (b->rmax >> i & 1u) != 0u);
+    return dm_bs(r, b, i, t, w, uv, l);
+}
 '''
 
 # The corrections also depend on the function constant abi.BORDER_FC: the host sets it (true: off) for a pipeline whose draw or dispatch binds no sampler with a twin, the usual case,
@@ -1375,6 +1394,8 @@ def border_emu(msl):
     members = [(m.group(1).strip(), m.group(2), int(m.group(3))) for m in re.finditer(r'^\s*(.+?)\s+(\w+)\s*\[\[id\((\d+)\)(?:\s*,\s*\w+\(\d+\))*\]\];', body.group(1), re.M)]
     samplers = [n for ty, n, _ in members if ty == 'sampler']
     ftex = {n for ty, n, _ in members if re.fullmatch(r'(texture|depth)\w*<float(,.*)?>', ty)}
+    tex2d = {n for ty, n, _ in members if ty == 'texture2d<float>'}
+    reduce = False
     call = re.compile(r'spvDescriptorSet0\.(\w+)\.sample\(spvDescriptorSet0\.(\w+), ')
     used = {m.group(2) for m in call.finditer(msl) if m.group(1) in ftex}
     bit = {n: i for i, n in enumerate([n for n in samplers if n in used][:abi.BORDER_SAMPLERS])}
@@ -1390,9 +1411,11 @@ def border_emu(msl):
         while depth:
             depth += {'(': 1, ')': -1}.get(msl[i], 0); i += 1
         args = msl[m.end():i - 1]
+        lod = re.search(r', level\(([\w.]+)\)$', args) if m.group(1) in tex2d else None
+        if lod: args += f', {lod.group(1)}'; reduce = True   # dm_bs's explicit LOD form (REDUCE_HELPERS): Metal's level keeps its value private; a name of its own, as dmsh_metalwa takes no overloads
         twin = f'spvDescriptorSet0.{m.group(2)}{abi.BORDER_TWIN}'
-        msl = msl[:m.start()] + f'dm_bs({msl[m.start():i]}, spvDescriptorSet0.{abi.BORDER_MEMBER}, {bit[m.group(2)]}u, spvDescriptorSet0.{m.group(1)}, {twin}, {args})' + msl[i:]
-    return msl.replace('using namespace metal;\n', 'using namespace metal;\n' + BORDER_LIVE_FC + BORDER_HELPERS, 1)
+        msl = msl[:m.start()] + f'{"dm_bsl" if lod else "dm_bs"}({msl[m.start():i]}, spvDescriptorSet0.{abi.BORDER_MEMBER}, {bit[m.group(2)]}u, spvDescriptorSet0.{m.group(1)}, {twin}, {args})' + msl[i:]
+    return msl.replace('using namespace metal;\n', 'using namespace metal;\n' + BORDER_LIVE_FC + BORDER_HELPERS + (REDUCE_HELPERS if reduce else ''), 1)
 
 # gl_FragCoord.z against a depth the shader read. NVIDIA stores a fragment's depth as the z its pixel shader reads, so a shader can test a fragment against a depth image of its own surface and
 # find them equal. Apple's GPU stores a value below the [[position]].z its fragment shader reads at some pixels: by up to one ulp of z plus a fraction of the depth's step across a pixel

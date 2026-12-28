@@ -761,6 +761,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_hid` (`t_joycon_hold`): a pair, both halves of a split pair, and a press made while the game does not read. No controller was used.
 - **Found on:** reading the code.
 
+### The button that closes an offline web page also acts in the game
+
+- **Symptom:** B closes one of the game's offline web pages (`hle_web.c`), such as its manual, and the game's own menu behind it goes back a step too; A on the page's button also confirms something in the game.
+- **Cause:** the page ends on the press, so `dm_input_hold(0)` comes while the button is still down. It dropped the presses the game had not read, not the buttons held. The game had read none while the page was up, so its next read was a new press.
+- **Fix:** general (`hle_hid.c`): when the hold ends, each source (keyboard, controller, Joy-Con, script) keeps the buttons it holds apart (`src_wait`, `BTN_WAIT`). Such a button counts again once its source has reported it let go; other buttons, other players and the sticks count at once. The front ends report a controller's whole state at every change, so clearing the button alone would bring it back with the next move of a stick. A read takes the hold's state before the buttons, so one that is under way as the page ends reports nothing.
+- **Check:** `t_hid` (`t_hold_end`): ten sources, let go and pressed again between two reads, a second page, a controller that leaves with the button down. No game or controller was used.
+- **Found on:** reading the code.
+
 ### One half of a split Joy-Con pair changed player when another controller joined or left
 
 - **Symptom:** two people share a Joy-Con pair, one Joy-Con each, and a third controller joins: the person on the second Joy-Con becomes another player, and the new controller takes over their place. The same when a controller that was there before the split leaves. In a game for two, that person had no player at all.

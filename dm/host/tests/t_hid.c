@@ -2731,6 +2731,99 @@ static void t_joycon_hold(void) {
     joycon_report(0, 1, 0, 0, 0); joycon_report(0, 0, 0, 0, 0); dm_input_hold(0);
     h_hid_JoyDual(&no1); dm_joy_attach(0, 0); buttons_of(no1, STYLE_FULLKEY); dm_pad_players(1);
 }
+// An offline web page closes on the press (web_apple.m), and dm_input_hold(0) comes while the player's thumb is still on the button: the game must not read that button until it was
+// let go once. Every source on its own, as its front end reports it: whole state at each event, so the button still held comes again with every move of a stick
+static void src_keyboard(uint64_t b, int32_t x) { dm_input_set(b, x, 0, 0, 0); }
+static void src_pad(uint64_t b, int32_t x) { dm_pad_set(b, x, 0, 0, 0); }
+static void src_pad2(uint64_t b, int32_t x) { dm_pad_set_player(1, b, x, 0, 0, 0); }
+static void src_script(uint64_t b, int32_t x) { script_set(b, x, 0, 0, 0); }
+static void src_script2(uint64_t b, int32_t x) { script_set_player(1, b, x, 0, 0, 0); }
+static void src_joy_left(uint64_t b, int32_t x) { joycon_report(0, 0, b, x, 0); }
+static void src_joy_right(uint64_t b, int32_t x) { joycon_report(0, 1, b, x, 0); }
+static void hold_over(void) { dm_input_hold(0); }
+static void t_hold_end(void) {
+    enum { WHOLE, PAIR, SPLIT, HALF };   // player 1's controller: a whole one, a Joy-Con pair on one npad or on two, one Joy-Con on its own
+    static const struct { const char *name; void (*report)(uint64_t, int32_t); int joy; uint32_t id, style; uint64_t closes, other; } src[] = {
+        {"keyboard / touch gamepad", src_keyboard, WHOLE, NPAD_NO1, STYLE_FULLKEY, DM_BTN_B, DM_BTN_A},
+        {"player 1's controller", src_pad, WHOLE, NPAD_NO1, STYLE_FULLKEY, DM_BTN_B, DM_BTN_A},
+        {"player 2's controller", src_pad2, WHOLE, 1, STYLE_FULLKEY, DM_BTN_B, DM_BTN_A},
+        {"DM_KEYS / DM_CTL", src_script, WHOLE, NPAD_NO1, STYLE_FULLKEY, DM_BTN_B, DM_BTN_A},
+        {"DM_KEYS / DM_CTL, player 2", src_script2, WHOLE, 1, STYLE_FULLKEY, DM_BTN_B, DM_BTN_A},
+        {"Joy-Con pair, right", src_joy_right, PAIR, NPAD_NO1, STYLE_JOYDUAL, DM_BTN_B, DM_BTN_A},
+        {"Joy-Con pair, left", src_joy_left, PAIR, NPAD_NO1, STYLE_JOYDUAL, DM_BTN_DOWN, DM_BTN_RIGHT},
+        {"split pair, second half", src_joy_right, SPLIT, 1, STYLE_JOYRIGHT, DM_BTN_RSR, DM_BTN_RSL},
+        {"split pair, first half", src_joy_left, SPLIT, NPAD_NO1, STYLE_JOYLEFT, DM_BTN_DOWN, DM_BTN_LSL},
+        {"one Joy-Con", src_joy_right, HALF, NPAD_NO1, STYLE_JOYRIGHT, DM_BTN_B, DM_BTN_RSL},
+    };
+    const uint32_t no1 = NPAD_NO1; int leaks = 0;
+    #define GAME() (npad_of(src[i].id, src[i].style).buttons & 0x0f00ffffull)
+    #define SRC(c, what) do { char m_[160]; snprintf(m_, sizeof m_, "%s: %s", src[i].name, what); CHECK(c, m_); } while (0)
+    g_mode = 1; ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); dm_pad_players(3); h_hid_SetStyles(0xffffffffu); dm_hid_opmode_changed();
+    for (size_t i = 0; i < sizeof src / sizeof *src; i++) {
+        const uint64_t b = src[i].closes, o = src[i].other; void (*report)(uint64_t, int32_t) = src[i].report;
+        if (src[i].joy) { dm_pad_players(1); dm_joy_attach(0, src[i].joy == HALF ? 2 | DM_JOY_ALONE : 3); if (src[i].joy == SPLIT) h_hid_JoySingle(&no1); }
+        report(0, 0); GAME();
+        SRC(npad_of(src[i].id, src[i].style).attributes & ATTR_CONNECTED, "the game sees this controller");
+        dm_input_hold(1); report(b, 0); uint64_t behind = GAME();
+        dm_input_hold(0); uint64_t closed = GAME();
+        report(b, 300); uint64_t moved = GAME();
+        if (closed | moved) { leaks++; fprintf(stderr, "%s: the page is up: the game reads %#llx; closed: %#llx; the stick moves: %#llx\n", src[i].name, (unsigned long long)behind, (unsigned long long)closed, (unsigned long long)moved); }
+        SRC(!behind, "nothing while the page is up");
+        SRC(!closed, "the button that closed the page is still down and not the game's");
+        SRC(!moved, "nor when the controller reports it again");
+        report(b | o, 300); SRC(GAME() == o, "another button pressed meanwhile is the game's at once");
+        report(b, 0); SRC(!GAME(), "that one let go");
+        report(0, 0); SRC(!GAME(), "let go: nothing");
+        report(b, 0); SRC(GAME() == b, "pressed again: the game's");
+        report(0, 0); GAME();
+        dm_input_hold(1); report(b, 0); dm_input_hold(0); report(0, 0); report(b, 0);
+        SRC(GAME() == b && GAME() == b, "let go and pressed again between two reads: a press, held");
+        report(0, 0); SRC(!GAME(), "and let go");
+        dm_input_hold(1); report(b, 0); dm_input_hold(0); report(0, 0); report(b, 0); report(0, 0);
+        uint64_t tap = GAME(); SRC(tap == b && !GAME(), "let go and tapped between two reads: one press");
+        report(b, 0); GAME(); dm_input_hold(1); GAME(); dm_input_hold(0);
+        SRC(!GAME(), "a button held since before the page: not a new press when it closes");
+        report(0, 0); GAME();
+        dm_input_hold(1); report(0, 20000); dm_input_hold(0);
+        NpadState s = npad_of(src[i].id, src[i].style);
+        SRC(s.lx == 20000 || s.rx == 20000, "a tilted stick is the game's as soon as the page closes");
+        report(0, 0); GAME();
+        if (src[i].joy) { if (src[i].joy == SPLIT) h_hid_JoyDual(&no1); dm_joy_attach(0, 0); dm_pad_players(3); buttons_of(no1, STYLE_FULLKEY); }
+    }
+    printf("the button that closes the page reached the game from %d of %zu sources\n", leaks, sizeof src / sizeof *src);
+
+    // A one-player game reads every controller as player 1: player 2's held button waits, the same button of player 1's controller does not
+    ids((uint32_t[]){0, NPAD_HANDHELD}, 2);
+    dm_input_hold(1); dm_pad_set_player(1, DM_BTN_B, 0, 0, 0, 0); dm_input_hold(0);
+    CHECK(!buttons_of(no1, STYLE_FULLKEY), "a one-player game: the second controller's button that closed the page is not player 1's press");
+    dm_pad_set(DM_BTN_B, 0, 0, 0, 0); CHECK(buttons_of(no1, STYLE_FULLKEY) == DM_BTN_B, "a one-player game: the first controller's B is");
+    dm_pad_set(0, 0, 0, 0, 0); CHECK(!buttons_of(no1, STYLE_FULLKEY), "a one-player game: let go there, still held here: nothing");
+    dm_pad_set_player(1, 0, 0, 0, 0, 0); buttons_of(no1, STYLE_FULLKEY);
+    ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3);
+
+    // The page's end opens another one while the button is down: that page takes it as a press once it was let go, as the game does
+    uint64_t pb; int32_t pa[4];
+    dm_input_hold(1); dm_pad_set(DM_BTN_B, 0, 0, 0, 0); dm_input_hold(0); dm_input_hold(1); dm_input_peek(&pb, pa);   // as web_apple.m startInput, which leaves out what this returns
+    dm_input_peek(&pb, pa); CHECK(!pb, "a second page: the button that closed the first is no press in it");
+    dm_pad_set(0, 0, 0, 0, 0); dm_pad_set(DM_BTN_B, 0, 0, 0, 0); dm_input_peek(&pb, pa); CHECK(pb == DM_BTN_B, "a second page: pressed again it is");
+    dm_input_hold(0); CHECK(!buttons_of(no1, STYLE_FULLKEY), "a second page: and closes that one without reaching the game");
+    dm_pad_set(0, 0, 0, 0, 0); buttons_of(no1, STYLE_FULLKEY);
+
+    // The controller goes away with the button down; the one that takes its slot starts fresh
+    dm_input_hold(1); dm_pad_set_player(1, DM_BTN_B, 0, 0, 0, 0); dm_input_hold(0);
+    dm_pad_players(1); dm_pad_players(3); dm_pad_set_player(1, DM_BTN_B, 0, 0, 0, 0);
+    CHECK(buttons_of(1, STYLE_FULLKEY) == DM_BTN_B, "a controller that left with the button down: the next one's first press is the game's");
+    dm_pad_set_player(1, 0, 0, 0, 0, 0); buttons_of(1, STYLE_FULLKEY);
+
+    // The page ends on the front end's thread while the game's is in the middle of a read, after it took the buttons (DM_REC's lock is a point in between)
+    dm_input_hold(1); dm_pad_set(DM_BTN_B, 0, 0, 0, 0);
+    atomic_store(&g_rec_on, 1); turn_mutex = &g_rec_mu; lock_turn = hold_over; uint64_t during = buttons_of(no1, STYLE_FULLKEY);
+    turn_mutex = NULL; atomic_store(&g_rec_on, 0); memset(g_rec, 0, sizeof g_rec);
+    CHECK(!lock_turn && !during && !buttons_of(no1, STYLE_FULLKEY), "a read under way as the page ends does not see the button either");
+    dm_pad_set(0, 0, 0, 0, 0); buttons_of(no1, STYLE_FULLKEY); dm_pad_players(1);
+    #undef GAME
+    #undef SRC
+}
 
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
@@ -2749,6 +2842,7 @@ int main(void) {
     t_joycons();
     t_joycon_presses_once();
     t_joycon_hold();
+    t_hold_end();
     t_joycon_vibration_lifetime();
     t_unsupported_style();
     t_single_joy_fallback();

@@ -89,8 +89,9 @@ int dm_joy_mouse_wanted(void);   // 1 once the game has set up the mouse sensors
 uint32_t dm_joy_npad(int player, int side);   // the npad id of one Joy-Con of player + 1's pad (side 0 left, 1 right): each half of a split pair has its own npad
 uint32_t dm_player_npad(int player);  // the npad id the game reads player p + 1 on: Handheld (0x20) or No1 (0) for player 1, No n (id n - 1) for player n, unless the game swapped npads (SwapNpadAssignment) or the other half of a split Joy-Con pair has that one
 // A library applet in front of the game (the offline web page, hle_web.c / web_apple.m): while held, the game reads no buttons and centred sticks on every npad, as an application
-// out of focus does, and presses made meanwhile are dropped when the hold ends. dm_input_peek reads what the applet sees: every path ORed (any controller drives it), each stick
-// axis the most deflected one, plus the presses since the last peek (a tap between two peeks is reported once). Any thread
+// out of focus does. When the hold ends, presses made meanwhile are dropped, and a button still down (the one that closed the page) counts again only once its source has reported
+// it let go; the sticks are the game's at once. dm_input_peek reads what the applet sees: every path ORed (any controller drives it), each stick axis the most deflected one, plus
+// the presses since the last peek (a tap between two peeks is reported once). Any thread
 void dm_input_hold(int on);
 void dm_input_peek(uint64_t *buttons, int32_t axes[4]);
 

@@ -24,6 +24,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;kernel void k(uint i[[thread_position_in_grid]]){(void)i;}" options:nil error:&error];
     id<MTLFunction> function=lib ? [lib newFunctionWithName:@"k"] : nil;
     CHECK("ordinary compute function",function != nil); if(!function)return 1;
+    lean->fn=function; lean->geo_pso_sb=cps_sb_mask(lean);
     lean->geo_pso=[g_dev newComputePipelineStateWithFunction:function error:&error];
     CHECK("ordinary compute pipeline",lean->geo_pso != nil); if(!lean->geo_pso)return 1;
     for(int i=0;i<3;i++)g_geo_lean_k[i]=lean->geo_pso;

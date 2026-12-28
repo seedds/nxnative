@@ -3359,8 +3359,13 @@ def chain_tables(py, repo, sh, env, logs, g, chain):
     return True
 
 
-def heap_checked(g):   # the heap check's stamp in the profile ("# heap check: ..."): its result is kept, later runs skip it
-    return any(l.startswith('# heap check: ') for l in (g.dir / 'game.tsv').read_text(encoding='utf-8').splitlines())
+HEAP_UNSEEN = ('the host stopped before', 'no nnMain within')   # how a heap check's boot ended when it says nothing about the game's heap; such a boot is always the check's last
+
+
+def heap_checked(g):
+    """The heap check's stamp in the profile ("# heap check: ..."): its result is kept and later runs skip it, unless its last boot stopped before it showed the game's heap (HEAP_UNSEEN).
+    That is no result: a later host or rewrite may get further, and the profile still has its guessed heap region (GitHub issues #4157 and #3782: exit 0 in nninitStartup)"""
+    return any(l.startswith('# heap check: ') and not any(x in l for x in HEAP_UNSEEN) for l in (g.dir / 'game.tsv').read_text(encoding='utf-8').splitlines())
 
 
 def heap_check(repo, d, patched, work, env, logs, g):
@@ -3368,7 +3373,8 @@ def heap_check(repo, d, patched, work, env, logs, g):
     its heap request decides the alias / heap split of the guest block, and only a run shows it (Wonder asks for 1.44 GB, Tears of the Kingdom for 2.09 GB, which Engage's split
     has no room for). The game boots in the Mac host (headless and silent, no shader libraries) until its first heap request is answered or fails, or until it has run
     HEAP_CHECK_NNMAIN_SECS in nnMain without one (Engage sets none): a few seconds. A boot that resized the heap region (mem_alias / mem_reserve) is followed by another on the new
-    layout, up to HEAP_CHECK_ROUNDS, since the checks behind the request (the app pool's) run only once it fits. The keys go into the profile (profile_guess.py heap_signals), which is stamped"""
+    layout, up to HEAP_CHECK_ROUNDS, since the checks behind the request (the app pool's) run only once it fits. The keys go into the profile (profile_guess.py heap_signals), which is stamped
+    with how each boot ended; the next build checks again when the last one stopped early (heap_checked)"""
     PROG.stage('heap check')
     host, rd, log = work / 'tools/dmhost', work / 'tmp/heap_run', logs / 'heap_check.log'
     # Up to HEAP_CHECK_ROUNDS boots: a heap request that did not fit the heap region stops the first one there (mem_alias / mem_reserve set), and only the next boot reaches the app pool
@@ -3394,16 +3400,21 @@ def heap_check(repo, d, patched, work, env, logs, g):
         for k, (v, why) in sig.items(): say(f'heap check: {k} {v}: {why}')
         m = re.search(r'\[mem\] heap ([0-9.]+ GB)', text)
         how = ('the heap request did not fit' if 'SetHeapSize OOM' in text else 'the heap did not fit the app pool less used memory' if re.search(r'\[mem\] SetHeapSize \S+ > app pool \S+ less used memory', text)
-               else f'heap {m.group(1)}' if m else 'no heap set' if '>>> nnMain' in text
-               else f'the host stopped before nnMain (exit {rc})' if rc is not None else 'no nnMain within the time limit')
+               else f'heap {m.group(1)}' if m
+               else f'the host stopped before {"the end of the check window" if ">>> nnMain" in text else "nnMain"} (exit {rc})' if rc is not None
+               else 'no heap set' if '>>> nnMain' in text else 'no nnMain within the time limit')
         hows.append(how)
-        if sig: g = set_keys(g, sig, 'Heap check on the Mac'); set_all.update(sig)
+        if sig:   # the region check judged the layout as it was: when an earlier build ran it, it runs again
+            g = set_keys(g, sig, 'Heap check on the Mac', edit=lambda lines: [l for l in lines if not l.startswith('# address regions: ')]); set_all.update(sig)
         if not sig.keys() & {'mem_alias', 'mem_reserve'}: break   # the heap region as it was: another boot would stop where this one did
     how = ', then '.join(hows)
-    p = g.dir / 'game.tsv'; atomic_text(p, p.read_text(encoding='utf-8') + f'\n# heap check: {time.strftime("%Y-%m-%d")}, {how}' + (f'; set {", ".join(set_all)}' if set_all else '') + '\n')
-    if not m and '>>> nnMain' not in text and 'SetHeapSize OOM' not in text:   # stopped before any heap request: worth a look before the IPA is tried
-        PROG.say(f'[RED] heap check: {how}; ---- last lines of {log} ----\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=20)).rstrip('\n'))
-    PROG.end(f'{how} in {hms(time.time() - t0)}' + (f'; set {", ".join(set_all)}' if set_all else ''))
+    p = g.dir / 'game.tsv'; stamp = f'# heap check: {time.strftime("%Y-%m-%d")}, {how}' + (f'; set {", ".join(set_all)}' if set_all else '')
+    old = p.read_text(encoding='utf-8'); new, n = re.subn(r'(?m)^# heap check: .*$', lambda _: stamp, old)   # in place of the stamp of a check that stopped early
+    atomic_text(p, new if n else f'{old}\n{stamp}\n')
+    unseen = not heap_checked(g)
+    if unseen or (not m and '>>> nnMain' not in text and 'SetHeapSize OOM' not in text):   # stopped before any heap request, or at one the pool refused: worth a look before the IPA is tried
+        PROG.say(f'[RED] heap check: {how}{": the next build checks again" if unseen else ""}; ---- last lines of {log} ----\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=20)).rstrip('\n'))
+    PROG.end(f'{how} in {hms(time.time() - t0)}' + (f'; set {", ".join(set_all)}' if set_all else ''), warn=unseen)
     return type(g)(g.dir)
 
 
@@ -5262,7 +5273,7 @@ def _main(args, cleanup):
                     + sum(tree_size(d)[1] for d in (dump_sibs or {}).values()) for ver, (b, u) in picks.items()} if dump else {})
     gb = (0 if existing else sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
     if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
-    heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (once per provisional profile: it stamps the profile)
+    heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (until one has seen the game's heap: it stamps the profile)
     PROG.plan((0 if existing else len(versions)) + bool(fam['dlc'] or aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
     nx = None if (dump or existing) else find_nx_extract(repo, env)
     dirs = {}

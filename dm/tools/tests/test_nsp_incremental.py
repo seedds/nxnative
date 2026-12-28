@@ -353,6 +353,46 @@ class DeriveProfile(Base):
         self.assertEqual((g.get('mem_alias'), g.values('mem_used')), ('0x50000000', []))   # the host charges the used memory it reports: no module size to make up for
         self.assertIn('the heap request did not fit, then the heap did not fit the app pool less used memory; set mem_alias', g.table('game.tsv').read_text())
 
+    def test_a_heap_check_whose_boot_stopped_early_runs_again(self):   # its stamp counted as a finished check, so every later build kept the guessed heap (GitHub issues #4157 and #3782: exit 0 before nnMain)
+        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x118000000\nmem_reserve\t0x140000000\nmem_stack\t0x10000000\napp_pool\t0xcd500000\n')
+        logs = self.tmp / 'logs'; logs.mkdir(); patched = self.tmp / 'work/patched_v65536'; patched.parent.mkdir(); patched.with_name(patched.name + '.key').write_text('a' * 64 + '\n')
+        too_big = ('>>> nninitStartup\n[dm] SetHeapSize OOM: req 0xc6600000 > cap 0x8000000\n', 134); fits = ('>>> nninitStartup\n[dm] [mem] heap 3.10 GB (heap region 3.12 GB)\n', None)
+        def build(*boots):   # main's rule: the check runs unless the profile's stamp says it is done. boots: the host log and exit code (None: still running) of each boot to come; (boots taken, mem_alias after them)
+            left, g = list(boots), game.Game(self.pdir)
+            def boot(*args): text, rc = left.pop(0); (logs / 'heap_check.log').write_text(text); return rc
+            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+                if not nsp.heap_checked(g): g = nsp.heap_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, g)
+            return len(boots) - len(left), g.get('mem_alias')
+        def stamps(): return [l.split(', ', 1)[1] for l in (self.pdir / 'game.tsv').read_text().splitlines() if l.startswith('# heap check: ')]
+        for how, first, sized, then, last in (
+                ('the host stopped before nnMain (exit 0)', [('>>> nninitStartup\n[dm] svcExitProcess\n', 0)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias'),
+                ('no nnMain within the time limit', [('>>> nninitStartup\n', None)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias'),
+                ('the heap request did not fit, then the host stopped before nnMain (exit 1); set mem_alias', [too_big, ('>>> nninitStartup\n', 1)], '0x58000000', [fits], 'heap 3.10 GB'),
+                ('the host stopped before the end of the check window (exit 134)', [('>>> nnMain\n', 134)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias')):
+            with self.subTest(how):
+                shutil.rmtree(self.pdir, ignore_errors=True); self.derive(); nsp.PROG.reset_mock()
+                self.assertEqual(build(*first), (len(first), sized)); said, end, stamped = nsp.PROG.say.call_args, nsp.PROG.end.call_args, stamps()
+                with (self.pdir / 'game.tsv').open('a') as f: f.write(f'\n# address regions: 2026-12-27, no address regions (rewrite {"a" * 12})\n')   # the region check of the same build
+                self.assertEqual(build(*then), (len(then), '0x58000000'), 'the next build, whose host gets the game to its heap request')
+                self.assertEqual((stamped, stamps()), ([how], [last]))   # one stamp, which says how the last check ended
+                self.assertEqual(nsp.region_checked(game.Game(self.pdir), patched), 'set ' not in last)   # another layout: the region check runs again
+                self.assertEqual(build(fits), (0, '0x58000000'), 'the check is done')
+                self.assertIn('[RED] heap check: ' + how.partition('; ')[0] + ': the next build checks again', said.args[0]); self.assertTrue(end.kwargs['warn'])
+        shutil.rmtree(self.pdir); self.derive()   # a game that sets no heap: still running at the end of its time in nnMain, so the check is done
+        self.assertEqual((build(('>>> nnMain\n', None)), stamps(), build(fits)), ((1, '0x118000000'), ['no heap set'], (0, '0x118000000'))); self.assertFalse(nsp.PROG.end.call_args.kwargs.get('warn'))
+
+    def test_a_finished_heap_check_stays_done(self):   # the stamps of earlier versions too; only one whose last boot stopped early is not
+        for how, done in (('heap 3.10 GB', True), ('no heap set; set stdalloc_cap', True), ('the heap request did not fit, then heap 3.10 GB; set mem_alias, depth_mode', True),
+                          ('the heap request did not fit', True), ('the heap request did not fit, then the heap did not fit the app pool less used memory; set mem_alias', True),
+                          ('the host stopped before nnMain (exit 0)', False), ('the host stopped before nnMain (exit 134); set depth_mode', False), ('no nnMain within the time limit', False),
+                          ('the heap request did not fit, then the host stopped before nnMain (exit -6); set mem_alias', False)):
+            with self.subTest(how):
+                self.derive(); p = self.pdir / 'game.tsv'; text = p.read_text()
+                self.assertFalse(nsp.heap_checked(game.Game(self.pdir)))
+                p.write_text(text + f'\n# heap check: 2026-12-17, {how}\n')
+                self.assertEqual(nsp.heap_checked(game.Game(self.pdir)), done)
+                p.write_text(text)
+
     def check_boot(self, name, log):   # a check on the derived profile, whose boot writes this log; the profile after it
         logs = self.tmp / 'logs'; logs.mkdir(exist_ok=True); patched = self.tmp / 'work/patched_v65536'
         def boot(*args): (logs / f'{name}_check.log').write_text(log); return 0

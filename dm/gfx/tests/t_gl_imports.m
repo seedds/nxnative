@@ -2731,6 +2731,57 @@ static int test_framebuffer_attachment_change(void) {
     printf("GL framebuffer attachment changes: %u of %u right\n", n - bad, n); return bad != 0;
 }
 
+// glClipControl: an upper-left origin turns what is drawn over within the viewport, and nothing else. The viewport and scissor rectangles stay on their rows, and a triangle keeps its
+// face, since GL changes the sign of its area with the origin (ARB_clip_control, issue 4). Every draw covers the upper half of clip space, in a viewport over rows 1 and 2 of four
+static void test_clip_control(int gpu) {
+    void (*clip)(GLenum, GLenum) = import("glClipControl");
+    assert(h_eglGetProcAddress("glClipControlEXT") == (void *)clip);
+    dev_init();
+    EGLContext ctx = h_eglCreateContext(NULL, NULL, NULL, NULL); assert(ctx);
+    assert(h_eglMakeCurrent(NULL, NULL, NULL, ctx) && g_ctx_fixed);
+#define CLIP_IS(O, D) do { GLint o_ = 0, d_ = 0; h_glGetIntegerv(GL_CLIP_ORIGIN, &o_); h_glGetIntegerv(GL_CLIP_DEPTH_MODE, &d_); assert(o_ == (O) && d_ == (D)); } while (0)
+    CLIP_IS(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    clip(GL_UPPER_LEFT, GL_ZERO_TO_ONE); assert(h_glGetError() == GL_NO_ERROR); CLIP_IS(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+    clip(GL_ZERO_TO_ONE, GL_ZERO_TO_ONE); assert(h_glGetError() == GL_INVALID_ENUM);
+    clip(GL_LOWER_LEFT, GL_UPPER_LEFT); assert(h_glGetError() == GL_INVALID_ENUM); CLIP_IS(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+    clip(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE); CLIP_IS(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+#undef CLIP_IS
+    if (gpu) {
+        GLuint tex, fb, vao; uint8_t px[16];
+        h_glGenTextures(1, &tex); h_glBindTexture(GL_TEXTURE_2D, tex);
+        h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        h_glGenVertexArrays(1, &vao); h_glBindVertexArray(vao); h_glEnableClientState(GL_VERTEX_ARRAY);
+        const GLfloat ccw[] = {-1, 0, 3, 0, -1, 2}, cw[] = {-1, 0, -1, 2, 3, 0};
+        h_glClearColor(0, 0, 0, 1); h_glViewport(0, 1, 1, 2);
+#define DRAW(V, R, G) do { h_glVertexPointer(2, GL_FLOAT, 0, V); h_glColor4f(R, G, 0, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3); } while (0)
+#define ROWS(C, R0, R1, R2, R3) do { h_glReadPixels(0, 0, 1, 4, GL_RGBA, GL_UNSIGNED_BYTE, px); \
+        assert(px[C] == (R0) && px[4 + C] == (R1) && px[8 + C] == (R2) && px[12 + C] == (R3)); } while (0)
+        // both origins in one pass: red above, then green below
+        h_glClear(GL_COLOR_BUFFER_BIT); DRAW(ccw, 1, 0); clip(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE); DRAW(ccw, 0, 1);
+        ROWS(0, 0, 0, 255, 0); ROWS(1, 0, 255, 0, 0);
+        // the scissor rectangle is in window coordinates: row 1 takes the red draw, row 2 nothing of the green one
+        h_glClear(GL_COLOR_BUFFER_BIT); h_glEnable(GL_SCISSOR_TEST);
+        h_glScissor(0, 1, 1, 1); DRAW(ccw, 1, 0); h_glScissor(0, 2, 1, 1); DRAW(ccw, 0, 1);
+        ROWS(0, 0, 255, 0, 0); ROWS(1, 0, 0, 0, 0);
+        h_glDisable(GL_SCISSOR_TEST);
+        // back faces culled: the same triangle is drawn with either origin
+        h_glEnable(GL_CULL_FACE); h_glCullFace(GL_BACK);
+        for (int up = 0; up < 2; up++) for (int front_cw = 0; front_cw < 2; front_cw++) {
+            clip(up ? GL_UPPER_LEFT : GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE); h_glFrontFace(front_cw ? GL_CW : GL_CCW);
+            int row1 = up ? 255 : 0, row2 = up ? 0 : 255;
+            h_glClear(GL_COLOR_BUFFER_BIT); DRAW(ccw, 1, 0); DRAW(cw, 0, 1);
+            ROWS(front_cw, 0, row1, row2, 0); ROWS(!front_cw, 0, 0, 0, 0);
+        }
+#undef DRAW
+#undef ROWS
+        h_glDeleteVertexArrays(1, &vao); h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(1, &tex); assert(h_glGetError() == GL_NO_ERROR);
+    }
+    assert(h_eglReleaseThread());
+    assert(h_eglDestroyContext(NULL, ctx));
+}
+
 static void test_image_copies(void) {
     const uint8_t block[16] = {255, 255, 0, 0, 0, 0, 0, 0, 0, 0xf8};   // one red BC3 block
     GLuint tex[3]; h_glGenTextures(3, tex);
@@ -4031,6 +4082,7 @@ int main(int argc, char **argv) {
     test_core_gl_completeness();
     test_fate_calls();
     test_fixed_function(!cpu);
+    test_clip_control(!cpu);
     if (!cpu) {
         test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding(); test_delete_framebuffer_flushes_deferred_clear(); test_framebuffer_attachment_ownership(); test_framebuffer_completeness(); test_window_surface_zero_init(); test_pixel_pack_pbo_and_unsupported_stage();
         int gl_ticks0 = atomic_load(&g_gl_frame_ticks);

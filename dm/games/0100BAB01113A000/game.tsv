@@ -1,0 +1,36 @@
+# Neon Abyss 1.0.7 (Switch, v458752), Unity 2018.4.31f1 IL2CPP, FMOD, NintendoSDK_movie, Nintendo SDK 10.4.1, NVN.
+
+# ---- Identity ----
+title_id	0100BAB01113A000
+program_id	0100BAB01113A000
+
+# ---- App ----
+name	Neon Abyss
+ipa	NeonAbyss.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.0.7	main=58027b9209aa584b86f4b87ebbc712c3	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/rooms
+zip_store	.bank:.dat:.mp4:.resource:.unity3d:.metallib
+
+# ---- Memory ----
+# main.npdm declares 16 MiB of system resources. Unity reserves a 3.14 GiB StandardAllocator address region at alias +0.06 GiB (reaching +3.21 GiB), fitting inside the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Neon Abyss shaders
+
+# The game calls nvnDeviceSetDepthMode with near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero

@@ -22,12 +22,12 @@ struct GameDetailView: View {
     @State private var envOverrides: [String: String] = [:]
     @State private var showAdvancedSettings = false
 
-    @State private var cloudSavesFolder = ""
+    @State private var cloudSavesFolder = SavedField()
     @State private var selectedUserSlot = 1
-    @State private var lanPeers = ""
-    @State private var keyMap = ""
-    @State private var padMap = ""
-    @State private var playerEnvText = ""
+    @State private var lanPeers = SavedField()
+    @State private var keyMap = SavedField()
+    @State private var padMap = SavedField()
+    @State private var playerEnvText = SavedField()
     @State private var envSaveFeedback: String?
 
     @State private var cheatsOverview: CheatsOverview?
@@ -93,6 +93,13 @@ struct GameDetailView: View {
         }
         .onAppear { reloadAll() }
         .onChange(of: game.id) { _, _ in reloadAll() }
+        // the game, its settings window and other apps write the same choices while this page is open
+        .onChange(of: isRunning) { _, running in
+            if !running { reloadSaved() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            reloadSaved()
+        }
         .alert("Saved source not found", isPresented: Binding(
             get: { missingSourcePath != nil },
             set: { if !$0 { missingSourcePath = nil } }
@@ -390,16 +397,16 @@ struct GameDetailView: View {
                         HStack {
                             Text("Preselected User")
                                 .frame(width: 150, alignment: .leading)
-                            Picker("", selection: $selectedUserSlot) {
+                            Picker("", selection: Binding(
+                                get: { selectedUserSlot },
+                                set: { selectedUserSlot = $0; game.preferences.selectedUserSlot = $0 }
+                            )) {
                                 ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: SaveAndLogInspector.resolveSaveURL(for: game))]) { user in
                                     Text("User \(user.slot): \(user.nickname)").tag(user.slot)
                                 }
                             }
                             .labelsHidden()
                             .frame(maxWidth: 260)
-                            .onChange(of: selectedUserSlot) { _, newValue in
-                                game.preferences.selectedUserSlot = newValue
-                            }
                         }
 
                         Divider()
@@ -407,20 +414,18 @@ struct GameDetailView: View {
                         HStack {
                             Text("Cloud Saves Folder")
                                 .frame(width: 150, alignment: .leading)
-                            TextField("Off (or 'icloud' for iCloud Drive)", text: $cloudSavesFolder)
+                            TextField("Off (or 'icloud' for iCloud Drive)", text: $cloudSavesFolder.text)
                                 .textFieldStyle(.roundedBorder)
-                                .onSubmit { game.preferences.cloudSavesFolder = cloudSavesFolder }
+                                .onSubmit { cloudSavesFolder.save(to: game.preferences, \.cloudSavesFolder) }
                             Button("Choose…") {
                                 pickCloudFolder()
                             }
                             Button("iCloud") {
-                                cloudSavesFolder = "icloud"
-                                game.preferences.cloudSavesFolder = "icloud"
+                                setCloudFolder("icloud")
                             }
-                            if !cloudSavesFolder.isEmpty {
+                            if !cloudSavesFolder.text.isEmpty {
                                 Button("Clear") {
-                                    cloudSavesFolder = ""
-                                    game.preferences.cloudSavesFolder = ""
+                                    setCloudFolder("")
                                 }
                             }
                         }
@@ -430,36 +435,36 @@ struct GameDetailView: View {
                         HStack {
                             Text("LAN Peers")
                                 .frame(width: 150, alignment: .leading)
-                            TextField("IPv4 addresses (comma or space separated)", text: $lanPeers)
+                            TextField("IPv4 addresses (comma or space separated)", text: $lanPeers.text)
                                 .textFieldStyle(.roundedBorder)
-                                .onSubmit { game.preferences.lanPeers = lanPeers }
+                                .onSubmit { lanPeers.save(to: game.preferences, \.lanPeers) }
                         }
 
                         HStack {
                             Text("Controller Map")
                                 .frame(width: 150, alignment: .leading)
-                            TextField("e.g. A=B,B=A,X=Y,Y=X", text: $padMap)
+                            TextField("e.g. A=B,B=A,X=Y,Y=X", text: $padMap.text)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.body.monospaced())
-                                .onSubmit { game.preferences.padMap = padMap }
+                                .onSubmit { padMap.save(to: game.preferences, \.padMap) }
                         }
 
                         HStack {
                             Text("Keyboard Map")
                                 .frame(width: 150, alignment: .leading)
-                            TextField("DM_KEYMAP override", text: $keyMap)
+                            TextField("DM_KEYMAP override", text: $keyMap.text)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.body.monospaced())
-                                .onSubmit { game.preferences.keyMap = keyMap }
+                                .onSubmit { keyMap.save(to: game.preferences, \.keyMap) }
                         }
 
                         HStack {
                             Spacer()
                             Button("Save Preferences") {
-                                game.preferences.cloudSavesFolder = cloudSavesFolder
-                                game.preferences.lanPeers = lanPeers
-                                game.preferences.padMap = padMap
-                                game.preferences.keyMap = keyMap
+                                cloudSavesFolder.save(to: game.preferences, \.cloudSavesFolder)
+                                lanPeers.save(to: game.preferences, \.lanPeers)
+                                padMap.save(to: game.preferences, \.padMap)
+                                keyMap.save(to: game.preferences, \.keyMap)
                             }
                             .controlSize(.small)
                         }
@@ -473,7 +478,7 @@ struct GameDetailView: View {
                         Text("One KEY=VALUE per line in ~/Library/Application Support/nxnative/\(game.titleID)/env.txt. Overrides saved choices above.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextEditor(text: $playerEnvText)
+                        TextEditor(text: $playerEnvText.text)
                             .font(.system(.body, design: .monospaced))
                             .frame(minHeight: 90, maxHeight: 150)
                             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.15)))
@@ -696,7 +701,7 @@ struct GameDetailView: View {
                 .padding(.horizontal, 20)
             }
 
-            if cheatsOverview?.safeModeFlagPresent == true {
+            if cheatsOverview?.safeModeFlagPresent == true && !isRunning {   // a running game with cheats on has the flag too
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
                     Text("Safe-mode flag detected from a previous crash with cheats active. The host will start with cheats off until restored in the in-game Cheats window.")
@@ -753,7 +758,8 @@ struct GameDetailView: View {
                                                 Toggle(entry.displayName, isOn: Binding(
                                                     get: { entry.enabled },
                                                     set: { newVal in
-                                                        toggleCheat(buildFile: buildFile, entry: entry, enabled: newVal)
+                                                        try? CheatsStore.setCheat(entry.id, enabled: newVal, buildID: buildFile.buildID, in: overview)
+                                                        reloadCheats()
                                                     }
                                                 ))
                                             } else if entry.kind == .master {
@@ -1004,11 +1010,16 @@ struct GameDetailView: View {
         }
     }
 
+    /// The page opens, or shows another game: text typed before is not this game's.
     private func reloadAll() {
         cheatImportError = nil
-        reloadSettings()
-        reloadCheats()
-        saveSummary = SaveAndLogInspector.inspectSaves(for: game)
+        cloudSavesFolder = SavedField()
+        lanPeers = SavedField()
+        keyMap = SavedField()
+        padMap = SavedField()
+        playerEnvText = SavedField()
+        prewarmStatus = nil
+        reloadSaved()
         if selectedTab == .logs {
             reloadLog()
         } else {
@@ -1016,11 +1027,21 @@ struct GameDetailView: View {
         }
     }
 
+    /// What is saved now; text that is not saved yet stays.
+    private func reloadSaved() {
+        reloadSettings()
+        reloadCheats()
+        saveSummary = SaveAndLogInspector.inspectSaves(for: game)
+    }
+
     private func reloadSettings() {
         let overrides = PreferencesStore.mergedEnvOverrides(
             playerEnvURL: game.playerEnvURL,
             bundleEnvURL: game.bundleEnvURL
         )
+        if !updatingPrewarm, prewarmStatus == nil || overrides != envOverrides {   // the answer of an update stays
+            prewarmStatus = PrewarmListUpdate.installedSummary(for: game, envOverrides: overrides)
+        }
         envOverrides = overrides
         settingsFile = game.loadSettingsFile()
         if let file = settingsFile {
@@ -1029,16 +1050,13 @@ struct GameDetailView: View {
             settingValues = [:]
         }
 
-        cloudSavesFolder = game.preferences.cloudSavesFolder
+        cloudSavesFolder.reload(game.preferences.cloudSavesFolder)
         prewarmUpload = game.preferences.prewarmUpload
-        if !updatingPrewarm {
-            prewarmStatus = PrewarmListUpdate.installedSummary(for: game, envOverrides: overrides)
-        }
         selectedUserSlot = game.preferences.selectedUserSlot
-        lanPeers = game.preferences.lanPeers
-        keyMap = game.preferences.keyMap
-        padMap = game.preferences.padMap
-        playerEnvText = (try? String(contentsOf: game.playerEnvURL, encoding: .utf8)) ?? ""
+        lanPeers.reload(game.preferences.lanPeers)
+        keyMap.reload(game.preferences.keyMap)
+        padMap.reload(game.preferences.padMap)
+        playerEnvText.reload((try? String(contentsOf: game.playerEnvURL, encoding: .utf8)) ?? "")
         envSaveFeedback = nil
     }
 
@@ -1058,19 +1076,6 @@ struct GameDetailView: View {
 
     private func filteredLogText(_ snap: LogSnapshot) -> String {
         snap.filteredText(redOnly: logRedOnly, search: logSearch)
-    }
-
-    private func toggleCheat(buildFile: CheatBuildFile, entry: CheatEntry, enabled: Bool) {
-        var enabledKeys = buildFile.entries
-            .filter { $0.kind == .cheat && $0.enabled }
-            .map(\.id)
-        if enabled {
-            if !enabledKeys.contains(entry.id) { enabledKeys.append(entry.id) }
-        } else {
-            enabledKeys.removeAll { $0 == entry.id }
-        }
-        try? CheatsStore.writeEnabledKeys(enabledKeys, to: buildFile.enabledFileURL)
-        reloadCheats()
     }
 
     private func copyBuildID(_ buildID: String) {
@@ -1108,26 +1113,31 @@ struct GameDetailView: View {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
-            cloudSavesFolder = url.path
-            game.preferences.cloudSavesFolder = url.path
+            setCloudFolder(url.path)
         }
+    }
+
+    private func setCloudFolder(_ folder: String) {
+        game.preferences.cloudSavesFolder = folder
+        cloudSavesFolder = SavedField(game.preferences.cloudSavesFolder)
     }
 
     private func savePlayerEnvFile() {
         do {
-            try FileManager.default.createDirectory(at: game.applicationSupportURL, withIntermediateDirectories: true)
-            let trimmed = playerEnvText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                if FileManager.default.fileExists(atPath: game.playerEnvURL.path) {
-                    try FileManager.default.removeItem(at: game.playerEnvURL)
+            if playerEnvText.isEdited {   // else the file may be newer than the text
+                let text = playerEnvText.text
+                try FileManager.default.createDirectory(at: game.applicationSupportURL, withIntermediateDirectories: true)
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if FileManager.default.fileExists(atPath: game.playerEnvURL.path) {
+                        try FileManager.default.removeItem(at: game.playerEnvURL)
+                    }
+                } else {
+                    try (text.hasSuffix("\n") ? text : text + "\n")
+                        .write(to: game.playerEnvURL, atomically: true, encoding: .utf8)
                 }
-            } else {
-                try (playerEnvText.hasSuffix("\n") ? playerEnvText : playerEnvText + "\n")
-                    .write(to: game.playerEnvURL, atomically: true, encoding: .utf8)
             }
-            reloadSettings()
-            reloadCheats()
-            saveSummary = SaveAndLogInspector.inspectSaves(for: game)
+            playerEnvText = SavedField()
+            reloadSaved()
             envSaveFeedback = "Saved"
         } catch {
             envSaveFeedback = "Error: \(error.localizedDescription)"

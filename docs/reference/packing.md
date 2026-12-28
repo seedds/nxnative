@@ -985,6 +985,14 @@
 - **Fix:** `finish` sets the window's `animationBehavior` to `.none` before the order-out, and `dm_mac_launcher` calls `CATransaction.flush()` after `run()` returns, before it hands back to `launcher.c`. Neither alone was enough. Check: a copy of the window with a timed Play and a `CGWindowListCopyWindowInfo` probe while the thread then blocks; the window was still listed 2 and 4 s after Play before the fix, and gone 3 times in 3 after it. `test_launcher_storage.py` and `test_nsp_mac_app.py` pass.
 - **Found on:** the Mac app of [Breath of the Wild](../../dm/games/01007EF00011E000/README.md); applies to every Mac app.
 
+### The Mac GUI's game page writes old choices over the game's
+
+- **Symptom:** with a game's page left open in `NxNative.app` while the game runs, one click on a cheat there turns the cheats switched on in the game off again (and those switched off on), also in the running game. **Save Preferences**, or Return in a field nobody changed, turns cloud saves off after a folder was chosen in the game's own settings window; LAN peers and the controller and keyboard maps can go back to old values the same way.
+- **Cause:** `GameDetailView` read the choices and the cheat list once, when it opened. A click wrote `<build ID>.enabled` whole from that list, though the host rewrites the file on every toggle in the game, and **Save Preferences** wrote all four fields, changed or not; an old empty field removes its key.
+- **Fix:** `CheatsStore.setCheat` reads the files again and changes the one cheat. A `SavedField` keeps the saved value beside the text, so only text the player changed is written. The page reads everything again when its game ends and when the app comes to the front, and leaves text that is not saved yet alone (**Save env.txt** and **Reset to Tested Defaults** dropped it before).
+- **Check:** `swift test --package-path gui`: `testCheatClickKeepsWhatTheGameChangedSinceThePageLoaded`, `testSavePreferencesKeepsWhatTheGamesSettingsWindowSaved`.
+- **Found on:** reading the code; applies to every game started or set up beside its open page. No player report is known.
+
 ### A reused Mac app reports an earlier source commit
 
 - **Symptom:** packing after a checkout-only change reports `reused (inputs unchanged)`, but `Info.plist` still names the earlier `DMCommit`; build-provenance checks reject the app.

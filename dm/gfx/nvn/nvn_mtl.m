@@ -20250,7 +20250,6 @@ static int pso4_on(void) {
             MTLCaptureManager *m = [MTLCaptureManager sharedCaptureManager];
             int trace = [m supportsDestination:MTLCaptureDestinationGPUTraceDocument], tools = [m supportsDestination:MTLCaptureDestinationDeveloperTools];
             if (trace || tools) { v = 0; MLOG("render pipelines through the MTLDevice: Metal may capture GPU frames in this run (%s)", tools ? "Xcode" : TARGET_OS_IPHONE ? "MetalCaptureEnabled" : "MTL_CAPTURE_ENABLED"); }
-            else MLOG("render pipelines from Metal 4 bases and the pipeline archive (Metal cannot capture GPU frames in this run)");
         }
     }
     return v;
@@ -21164,7 +21163,7 @@ static int arch_admit(ArchPlan *plan, NSString *device) {
         bytes += n; files++;
     }
     uint64_t free, largest;
-    if (!arch_vm_room(&free, &largest)) { MLOG("archive admission: address-space bounds unavailable: pipelines through the MTLDevice, no archives, prebuild or captures"); return 0; }
+    if (!arch_vm_room(&free, &largest)) { MLOG("archive admission: cannot read the address-space map: pipelines through the MTLDevice, no archives, prebuild or captures"); return 0; }
     // Leave 2 GiB for growth after this early reading: the #2444 BotW Mac census held about 1.8 GiB in Metal shader caches, shared GPU buffers, malloc and stacks beside
     // the guest and archives. This is a conservative host policy, not a measured phone requirement. Requiring the entire set plus that reserve in one gap also bounds the
     // simultaneous opens without assuming that fragmented free space can fit their mappings. Even an empty cache must leave room for the compiler and its later captures.
@@ -22055,7 +22054,11 @@ static void arch_warm_drain(void) {
     if (g_arch_warm_bg_q) dispatch_sync(g_arch_warm_bg_q, ^{});
 }
 static void pso4_init_once(void) {
-        if (!pso4_on() || ![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) return;   // no Metal 4 compiler (t_pso_pending's fake device): the MTLDevice path
+        if (!pso4_on()) return;
+        if (![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) {
+            MLOG("render pipelines through the MTLDevice: device does not support the Metal 4 compiler");
+            return;
+        }
         const char *e = getenv("DM_PSO_ARCHIVE"); NSString *user = pso_user_path();
         g_arch_dir = e && !strcmp(e, "off") ? nil : e && *e ? @(e) : user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_archive"] : nil;
         ArchPlan *plan = arch_plan(g_arch_dir);
@@ -22150,15 +22153,17 @@ static void pso4_init_once(void) {
         g_arch4 = arch; g_arch4p = archp;
         NSError *ce = nil; g_comp4 = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&ce];
         if (g_comp4) g_arch_warm_comp = g_comp4;
-        if (!g_comp4) MLOG("[RED] no Metal 4 compiler (%s): render pipelines are built through the MTLDevice", ce.localizedDescription.UTF8String);
+        if (!g_comp4) MLOG("[RED] no Metal 4 compiler (%s): render pipelines are built through the MTLDevice", ce.localizedDescription.UTF8String ?: "no error reported");
         else if (g_arch_dir) {
             g_ep = ep_new();
             atomic_store(&g_ep_t0, bp_now());
             if (g_ep) {
                 atexit(arch_at_exit);   // what is not written yet, written at quit (mtl_arch_save)
                 atomic_store(&g_arch_cap, 1);
-            } else MLOG("[RED] pipeline archive: Metal made no pipeline serializer: nothing is captured into %s", g_arch_dir.UTF8String);
+            } else MLOG("[RED] pipeline archive: could not initialize capture into %s", g_arch_dir.UTF8String);
         }
+        if (g_comp4) MLOG("Metal 4 render pipeline compiler selected (pipeline archive captures %s, Metal cannot capture GPU frames in this run)",
+                          g_arch_cap ? "enabled" : "disabled");
         // Start warming verified bundled pair/compute archives off the submit thread while arch_open's pages are hot (#4007).
         if (g_comp4 && !g_pre_tool) arch_warm_bg_all(1);
 }

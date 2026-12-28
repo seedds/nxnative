@@ -431,6 +431,46 @@ static void pixel_at(tex_t *t, NSUInteger x, NSUInteger y, int r, int g, int b, 
     const uint8_t *p = (const uint8_t *)buf.contents;
     CHECK(p[0] == r && p[1] == g && p[2] == b && p[3] == 255, label);
 }
+static void scene_render_area(const prog_t *red_pg, const prog_t *green_pg) {
+    if (strcmp(DM_GAME_ID, "0400486024DEC000")) return;
+    tex_t scene = texture(882040);
+    scene.d.width = 1559; scene.d.height = 974;
+    nvn_tex_layout(&scene.d, &scene.L);
+    p_set_rt rt = {.n = 1}; rt.color[0] = &scene;
+    p_clear_color blue = {.index = 0, .rgba = {0, 0, 1, 1}, .mask = 15};
+    p_scissor full = {.w = 1559, .h = 974}, first = {.x = 15, .y = 20, .w = 98, .h = 81};
+    p_scissor next = {.x = 160, .y = 309, .w = 41, .h = 110};
+    chain seed = {0};
+    emit(&seed, OP_SET_RT, &rt, sizeof rt);
+    emit(&seed, OP_SCISSOR, &full, sizeof full);
+    emit(&seed, OP_CLEAR_COLOR, &blue, sizeof blue);
+    for (int mode = 0; mode < 5; mode++) {
+        chain c = {0};
+        if (mode == 2) c = seed;
+        else emit(&c, OP_SET_RT, &rt, sizeof rt);
+        program(&c, red_pg, 3); emit(&c, OP_SCISSOR, &first, sizeof first); triangle(&c);
+        if (mode == 3) emit(&c, OP_SET_RT, &rt, sizeof rt);
+        if (mode == 4) for (int i = 0; i < 130; i++) emit(&c, OP_SCISSOR, &first, sizeof first);
+        p_scissor last = mode == 1 ? full : next;
+        emit(&c, OP_SCISSOR, &last, sizeof last); program(&c, green_pg, 3); triangle(&c);
+        uint64_t bounded = g_scene_area_count, outside = g_scene_area_outside;
+        CHECK(seeded_replay(&seed, &c) == 1, "scene scissors stay in one pass");
+        if (mode == 0 && scene_area_on()) {
+            CHECK(g_rp_aw == 201 && g_rp_ah == 419, "native scene uses the exact scissor union");
+            CHECK(g_scene_area_count == bounded + 2 && g_scene_area_outside == outside + 2 * (1559 * 974 - 201 * 419),
+                  "warm and replay count only pixels outside the two bounded passes");
+        } else {
+            CHECK(!g_rp_aw && !g_rp_ah && g_scene_area_count == bounded,
+                  "wide, cleared, joined, scan-exhausted or disabled scene passes keep the full area");
+        }
+        pixel_at(&scene, 171, 340, 0, 255, 0, "second scene rectangle rendered green");
+        if (mode != 1) {
+            pixel_at(&scene, 31, 40, 255, 0, 0, "first scene rectangle rendered red");
+            pixel_at(&scene, 1558, 973, 0, 0, 255, "bottom-right pixel outside scene rectangles unchanged");
+        } else pixel_at(&scene, 1558, 973, 0, 255, 0, "later full-scene draw reaches the bottom right");
+    }
+    mtl_tex_release(&scene);
+}
 static void large_render_area(const prog_t *red_pg, const prog_t *green_pg, tex_t *other) {
     // 4096x4096 = 16M pixels (hits the large-target render-area threshold).
     tex_t big = texture(882030);
@@ -559,6 +599,7 @@ int main(void) { @autoreleasepool {
     replay_vertex_handles(&pg, lib, &t, &depth, &other);
     replay_handles(&pg,&green_pg,lib,pr->sh[0],&t,&cp); handles(&t);
     leading_subset(&pg,&green_pg,lib,pr->sh[0]);
+    scene_render_area(&pg,&green_pg);
     large_render_area(&pg,&green_pg,&t);
     mtl_tex_release(&t); mtl_tex_release(&cp);
     mtl_tex_release(&depth); mtl_tex_release(&other);

@@ -73,6 +73,16 @@ static inline int dm_fg_pair_valid(const dm_fg_pair *p, const dm_fg_cadence *c,
     return phase<=tolerance || c->interval_ns-phase<=tolerance;
 }
 
+// A missed generated deadline leaves a reusable drawable only if the
+// presenter hasn't handed it to a GPU queue. The real frame revalidates
+// the display path after its own HDR update, with no generated target.
+static inline int dm_fg_drawable_reusable(uint64_t acquired_epoch, uint64_t current_epoch,
+                                          int active, int same_layer_device, int same_format_route,
+                                          uint64_t width, uint64_t height, double layer_w, double layer_h) {
+    return acquired_epoch && acquired_epoch == current_epoch && active && same_layer_device &&
+           same_format_route && width && height && width == layer_w && height == layer_h;
+}
+
 // Zero means ordinary genuine presentation, with no added buffering. In
 // particular a rejected/expired generated frame never reserves a delayed real.
 static inline uint64_t dm_fg_pair_real_target(const dm_fg_pair *p, int generated_submitted, uint64_t now) {
@@ -116,6 +126,59 @@ static inline int dm_fg_remaining_ready(uint64_t now, uint64_t queue_ready,
 static inline uint64_t dm_fg_gpu_bound(uint64_t sum, uint64_t first, uint64_t last) {
     if (!first || last <= first) return 0;
     return sum < last-first ? sum : last-first;
+}
+
+// Compute the union of complete command-buffer intervals. Feedback from
+// multiple queues is not ordered. Sort only the bounded local snapshot, and
+// leave gaps (CPU translation, idle time) out. A GPU interval can itself
+// contain idle time, so this remains an upper bound on active GPU work.
+enum { DM_FG_SPANS = 64 };
+typedef struct { uint64_t start, end; } dm_fg_span;
+static inline uint64_t dm_fg_union_ns(dm_fg_span *v, unsigned count) {
+    if (!v || !count || count > DM_FG_SPANS) return 0;
+    for (unsigned i=0; i<count; i++) {
+        dm_fg_span x = v[i];
+        if (!x.start || x.end <= x.start || x.end == UINT64_MAX) return 0;
+        unsigned j=i;
+        while (j && v[j-1].start > x.start) { v[j]=v[j-1]; j--; }
+        v[j]=x;
+    }
+    uint64_t end=0, ns=0;
+    for (unsigned i=0; i<count; i++) {
+        if (v[i].end <= end) continue;
+        ns += v[i].end - (v[i].start > end ? v[i].start : end);
+        end = v[i].end;
+    }
+    return ns;
+}
+// Keep 125 us of slack on the union and never move the prior bound by
+// over 1.5 ms. Prefix credit is a separate, deadline-only calculation.
+static inline uint64_t dm_fg_union_bound(uint64_t prior, uint64_t covered) {
+    if (!covered || prior <= covered || prior-covered <= 125000) return prior;
+    uint64_t overlap = prior-covered-125000;
+    return prior - (overlap > 1500000 ? 1500000 : overlap);
+}
+
+// Only a stable series of measured, scaled MetalFX pairs can bridge a
+// short gap between probes. Use the slowest of the last three, with extra
+// margin. The caller validates the input, output and display identity.
+typedef struct { uint64_t end, ns; } dm_fg_probe;
+static inline uint64_t dm_fg_reserve_ns(const dm_fg_probe p[3], uint64_t now,
+                                        uint64_t fallback, int *bridged) {
+    *bridged=0;
+    if (!p || !p[0].end || p[0].end > now || !p[0].ns || p[0].ns >= 1000000000) return fallback;
+    if (now-p[0].end <= 1000000000) return p[0].ns + 500000;
+    if (fallback != 8000000 || now-p[0].end > 4000000000ull) return fallback;
+    uint64_t lo=p[0].ns, hi=lo;
+    for (unsigned i=1; i<3; i++) {
+        if (!p[i].end || p[i].end >= p[i-1].end || p[0].end-p[i].end > 3000000000ull ||
+            !p[i].ns || p[i].ns >= 1000000000) return fallback;
+        if (p[i].ns < lo) lo=p[i].ns;
+        if (p[i].ns > hi) hi=p[i].ns;
+    }
+    if (hi-lo > 500000 || hi+750000 >= fallback) return fallback;
+    *bridged=1;
+    return hi < 6500000 ? 7250000 : hi+750000;
 }
 
 // The work seen before fg_frame is a subset of the completed sample.

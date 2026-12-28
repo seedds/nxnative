@@ -191,18 +191,25 @@ static int open_mesh_run(NSString *list) {
     mesh_priority_note(0, 80000000, "warm-ts", hex);
     mesh_priority_note(1, 33333333, "warm-ts", hex);
     EXPECT("cold compile and fast hit ignored", 0, g_mesh_priority.count);
+    mesh_priority_note(1, 154000000, "warm-ts", hex);
+    mesh_priority_note(1, 86000000, "next-ts", hex);
     for (int i=0; i<20; ++i) {
         char task[24]; snprintf(task, sizeof task, "unused-%d", i);
         mesh_priority_note(1, 40000000, task, hex);
     }
     mesh_priority_note(1, 40000000, "warm-ts", hex);
     mesh_priority_note(1, 40000000, "warm-ts", hex);
+    EXPECT("slowest survives recent overflow and repeated faster hit", 1, [g_mesh_priority.firstObject hasPrefix:@"M\twarm-ts\t"]);
+    EXPECT("second peak still sorted", 1, [g_mesh_priority[1] hasPrefix:@"M\tnext-ts\t"]);
+    EXPECT("newer breaks ties", 1, [g_mesh_priority[2] hasPrefix:@"M\tunused-19\t"]);
+    mesh_priority_note(1, 34000000, "too-cheap", hex);
+    EXPECT("smaller hit leaves full list intact", 1, [g_mesh_priority.lastObject hasPrefix:@"M\tunused-6\t"]);
     EXPECT("local history bounded", MESH_PRIORITY_MAX, g_mesh_priority.count);
     put(mesh_priority_path(missing), @"M\tinvalid\tdeadbeef\nR\tbad\n");
     EXPECT("reject malformed or non-mesh records", 0, mesh_priority_read(missing).count);
     mesh_priority_save(missing);
     EXPECT("save retains exact recent rows", MESH_PRIORITY_MAX, mesh_priority_read(missing).count);
-    EXPECT("newest row wins", 1, [mesh_priority_read(missing).firstObject hasPrefix:@"M\twarm-ts\t"]);
+    EXPECT("highest cost row wins", 1, [mesh_priority_read(missing).firstObject hasPrefix:@"M\twarm-ts\t"]);
     EXPECT("original file untouched", 1, [[NSString stringWithContentsOfFile:missing encoding:NSUTF8StringEncoding error:nil] hasPrefix:@"M\twarm-ts\t"]);
     EXPECT("pressure wins over slow rows", 0, warm_user_pair(missing, 1, 0, mesh_warning));
     setenv("DM_PSO_MESH_PRIORITY","0",1);

@@ -71,6 +71,17 @@ int main(void) { @autoreleasepool {
           rh_new_heap_size(64u << 20, 1, 6ull << 30) == (68u << 20) &&
           rh_new_heap_size(8u << 20, 0, 6ull << 30) == (8u << 20),
           "new recycled heap size skips slack under 6 GiB working set and caps slack at RH_SLACK otherwise");
+    {   // Model a large depth heap without allocating hundreds of MiB for this policy check.
+        const uint64_t now = 2 * RH_IDLE_NS;
+        rh_ent list[] = {{ .size = 24u << 20, .t = now - 10 }, { .size = 16u << 20, .t = now - 20 },
+                         { .size = 300u << 20, .t = now }};
+        CHECK(rh_trim_pick(list, 3, 340u << 20, RH_CAP, now) == 2, "oversize depth heap goes before smaller reusable heaps");
+        CHECK(rh_trim_pick(list, 2, 40u << 20, RH_CAP, now) == 2, "smaller heaps remain eligible for reuse");
+        CHECK(rh_trim_pick(list, 2, 40u << 20, 32u << 20, now) == 1, "ordinary capacity eviction chooses the oldest");
+        CHECK(rh_trim_pick(list, 2, 40u << 20, 40u << 20, now) == 2, "an exact fit stays resident");
+        CHECK(rh_trim_pick(list, 2, 40u << 20, RH_CAP, now - 21) == 2, "a concurrent return cannot underflow the idle clock");
+        CHECK(rh_trim_pick(list, 2, 40u << 20, RH_CAP, now - 20 + RH_IDLE_NS) == 1, "idle threshold evicts the oldest");
+    }
     pool_t pool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = mem, .size = 64 << 20};
     mtl_sub_begin();
     {   // the census with no texture of its own in the residency set: its formats line says so (it printed the unwritten buffer)

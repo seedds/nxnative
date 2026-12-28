@@ -37,10 +37,13 @@ static dm_fg_draw_wait g_fg_draw_wait; // g_pq_mu
 static uint64_t g_fg_draw_calls, g_fg_draw_ns, g_fg_draw_max_ns; // g_pq_mu
 static _Atomic uint64_t g_fg_expired, g_fg_incomplete, g_fg_phase_miss, g_fg_drawable_miss;
 static _Atomic uint64_t g_fg_before_draw, g_fg_wait_draw, g_fg_cadence_draw, g_fg_encode_draw;
+static _Atomic uint64_t g_fg_draw_reused, g_fg_draw_discarded;
+static _Atomic int g_fg_hooked;   // the hook was reached: an upscale of the game's was drawn by MetalFX (up_mfx_encode_from -> fg_frame)
+static _Atomic uint64_t g_fg_unions, g_fg_union_adjusted, g_fg_union_ns, g_fg_bridged, g_fg_extra_admit;
 static _Atomic int g_fg_fallback;
 static uint64_t g_fg_reserved_epoch, g_fg_reserved_real_ns; // g_pq_mu; protects pair order before presented callbacks
 enum { FG_COST_COMPOSITION, FG_COST_PRESENTATION, FG_COST_COUNT };
-static struct { uint64_t end, combined, samples; NSUInteger iw, ih, ow, oh; } g_fg_mfx; // g_pq_mu
+static struct { uint64_t end, combined, samples, epoch; NSUInteger iw, ih, ow, oh; dm_fg_probe probe[3]; } g_fg_mfx; // g_pq_mu
 static dm_fg_cost g_fg_cost[FG_COST_COUNT]; // g_pq_mu; unmeasured scopes remain zero
 static void fg_cost_note(unsigned scope, uint64_t attempt, double start, double end) {
     if (scope>=FG_COST_COUNT || !isfinite(start) || !isfinite(end) || !(start>0 && end>start) || end>(double)UINT64_MAX/1e9) return;
@@ -89,7 +92,6 @@ static _Atomic int g_fg_seen;
 static int g_fg_view, g_fg_flip, g_fg_pause = 1;
 static int g_fg_upto = 9;   // DM_FRAMEGEN_UPTO=<n>, to split the cost in play: 0 nothing drawn, 1 the three copies, 2 + motion pass, 3 + interpolation, 4 + second upscale, 5 + window picture (not shown), 9 all
 static float g_fg_soft;   // the real frame's upscale blends this share of a bilinear picture in (up_mfx_encode's soft); the generated frame's does the same (fg_comp)
-static _Atomic int g_fg_hooked;   // the hook was reached: an upscale of the game's was drawn by MetalFX (up_mfx_encode_from -> fg_frame)
 static struct {
     id<MTL4FXFrameInterpolator> fi; NSUInteger iw, ih, ow, oh; MTLPixelFormat cvf; int bad;
     id<MTLTexture> c[2], d[2], mv, gen, gen_up, cv0, cv, depth_seen[4], win[FG_WIN];
@@ -316,10 +318,10 @@ static void fg_barrier(void) {
     mfx_order(g_cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil);
 }
 // Sample the existing MetalFX command stream without splitting it or
-// introducing a GPU wait. A single heap stays alive for the renderer's
-// lifetime. Never resolve or reuse it until the tagged frame has retired.
+// introducing a GPU wait. Only resolve and reuse a heap after positive
+// retirement of its tagged frame.
 static id<MTL4CounterHeap> g_fg_phase_heap;
-static uint64_t g_fg_phase_pending, g_fg_phase_next, g_fg_phase_last_ns;
+static uint64_t g_fg_phase_epoch, g_fg_phase_pending, g_fg_phase_next, g_fg_phase_last_ns;
 static NSUInteger g_fg_phase_iw, g_fg_phase_ih, g_fg_phase_ow, g_fg_phase_oh;
 static id<MTL4CounterHeap> fg_phase_begin(uint64_t frame, uint64_t attempt, uint64_t now) {
     if (!frame || g_fg_phase_pending || !dm_fg_sample_due(attempt,g_fg_phase_next,now,g_fg_phase_last_ns) || rec_on()) return nil;
@@ -331,6 +333,7 @@ static id<MTL4CounterHeap> fg_phase_begin(uint64_t frame, uint64_t attempt, uint
         if (!g_fg_phase_heap) { g_fg_phase_next = UINT64_MAX; return nil; }
     }
     [g_fg_phase_heap invalidateCounterRange:NSMakeRange(0,2)];
+    g_fg_phase_epoch = g_fg_phase[frame % 128].epoch;
     g_fg_phase_pending = frame;
     g_fg_phase_iw=FG.iw; g_fg_phase_ih=FG.ih; g_fg_phase_ow=FG.ow; g_fg_phase_oh=FG.oh;
     g_fg_phase_last_ns = now;
@@ -339,8 +342,18 @@ static id<MTL4CounterHeap> fg_phase_begin(uint64_t frame, uint64_t attempt, uint
 }
 static void fg_phase_poll(uint64_t frame) {
     uint64_t end = 0;
-    if (!g_fg_phase_pending || frame <= g_fg_phase_pending ||
-        mtl_gpu_done(g_fg_phase_pending, &end) != 1) return;
+    if (!g_fg_phase_pending || frame <= g_fg_phase_pending) return;
+    int done = mtl_gpu_done(g_fg_phase_pending, &end);
+    if (!done) return;
+    if (done < 0) {
+        // An extended suspension can wrap the tag ring. Never resolve or
+        // reuse an unconfirmed heap. Retire it on the ordered queue.
+        if (frame - g_fg_phase_pending < GRING) return;
+        defer_obj_release(g_fg_phase_heap);
+        g_fg_phase_heap = nil;
+        g_fg_phase_pending = 0;
+        return;
+    }
     g_fg_phase_pending = 0;
     NSData *d = [g_fg_phase_heap resolveCounterRange:NSMakeRange(0,2)];
     const MTL4TimestampHeapEntry *t = d.bytes;
@@ -349,6 +362,15 @@ static void fg_phase_poll(uint64_t frame) {
         !dm_fg_phase_ns(t[0].timestamp,t[1].timestamp,
                         [g_dev queryTimestampFrequency],&combined)) return;
     pthread_mutex_lock(&g_pq_mu);
+    if (g_fg_mfx.epoch != g_fg_phase_epoch || end <= g_fg_mfx.end ||
+        g_fg_mfx.iw!=g_fg_phase_iw || g_fg_mfx.ih!=g_fg_phase_ih ||
+        g_fg_mfx.ow!=g_fg_phase_ow || g_fg_mfx.oh!=g_fg_phase_oh) {
+        memset(g_fg_mfx.probe,0,sizeof g_fg_mfx.probe);
+    }
+    g_fg_mfx.epoch=g_fg_phase_epoch;
+    g_fg_mfx.probe[2]=g_fg_mfx.probe[1];
+    g_fg_mfx.probe[1]=g_fg_mfx.probe[0];
+    g_fg_mfx.probe[0]=(dm_fg_probe){end,combined};
     g_fg_mfx.end=end; g_fg_mfx.combined=combined; g_fg_mfx.samples++;
     g_fg_mfx.iw=g_fg_phase_iw; g_fg_mfx.ih=g_fg_phase_ih; g_fg_mfx.ow=g_fg_phase_ow; g_fg_mfx.oh=g_fg_phase_oh;
     pthread_mutex_unlock(&g_pq_mu);
@@ -415,6 +437,21 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
     double gpu = mtl_gpu_ms(sf);
     uint64_t bound = gpu > 0 && mtl_gpu_span(sf,&gs,&ge)
         ? dm_fg_gpu_bound((uint64_t)(gpu*1e6),gs,ge) : 0;
+    uint64_t prior_bound = bound;
+    // A recent completed frame is the only source of sustained GPU credit.
+    // Keep f-2 on the conservative path if the previous frame is pending.
+    if (bound && sf+1 == (uint64_t)f && cadence && epoch && g_fg_phase[sf%128].frame == sf &&
+        g_fg_phase[sf%128].epoch == epoch) {
+        uint64_t covered = mtl_gpu_union_ns(sf);
+        if (covered) {
+            atomic_fetch_add(&g_fg_unions,1);
+            bound = dm_fg_union_bound(bound,covered);
+            if (bound < prior_bound) {
+                atomic_fetch_add(&g_fg_union_adjusted,1);
+                atomic_fetch_add(&g_fg_union_ns,prior_bound-bound);
+            }
+        }
+    }
     // Only completed, tagged work that precedes *both* upscale hooks
     // counts. A pending command buffer gives no partial credit.
     uint64_t prefix = mtl_gpu_completed_prefix((uint64_t)f,&frontier);
@@ -442,14 +479,16 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
     uint64_t tail = 0;
     for (int n=0;n<FG_COST_COUNT;n++)
         tail += dm_fg_cost_fresh(&g_fg_cost[n],now,max_age) ? g_fg_cost[n].duration_ns : 750000;
-    int recent = g_fg_mfx.end && g_fg_mfx.end <= now && now-g_fg_mfx.end <= max_age &&
+    int same = epoch && g_fg_mfx.epoch == epoch &&
                  g_fg_mfx.iw == cw && g_fg_mfx.ih == ch && g_fg_mfx.ow == ow && g_fg_mfx.oh == oh;
     // A timestamp waits for earlier work but later work can overlap it.
     // Only use the combined interval. A sample from an unscaled warmup
     // still needs a separate budget for the missing spatial upscale.
     uint64_t scale = 1250000;
-    uint64_t reserve = recent ? g_fg_mfx.combined + 500000 :
-                       cw*ch >= 1920*1080 ? 11500000 : 8000000;
+    int bridged = 0;
+    uint64_t fallback = cw*ch >= 1920*1080 ? 11500000 : 8000000;
+    uint64_t reserve = dm_fg_reserve_ns(same ? g_fg_mfx.probe : NULL,now,fallback,&bridged);
+    if (bridged && !generated) atomic_fetch_add(&g_fg_bridged,1);
     pthread_mutex_unlock(&g_pq_mu);
     // Warmup encodes deliberately skip the unused secondary upscale.
     uint64_t extra = generated ? (g_fg_phase[idx].scaled ? 0 : scale) : reserve;
@@ -502,6 +541,8 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         pthread_mutex_unlock(&g_pq_mu);
         if (k < 0) { FG.busy++; reason = DM_FG_QUEUE_BUSY; }
     }
+    if (reason == DM_FG_ADMIT && prior_bound + (bridged && !generated ? fallback : extra) + tail > admission.target_period_ns)
+        atomic_fetch_add(&g_fg_extra_admit,1);
     atomic_fetch_add(&g_fg_decisions[reason], 1);
     if (reason != DM_FG_ADMIT) {
         atomic_store(&g_fg_fallback, reason);
@@ -610,6 +651,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
             enc_r_end(pass);
         } else rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
             fi.colorTexture = c1; fi.prevColorTexture = c0; fi.depthTexture = d1; fi.motionTexture = mv; fi.outputTexture = gen;
+            if (reset) atomic_fetch_add(&FG.resets,1);
             fi.motionVectorScaleX = 1; fi.motionVectorScaleY = 1; fi.jitterOffsetX = 0; fi.jitterOffsetY = 0; fi.deltaTime = 1.0f / 30;
             fi.nearPlane = nearp; fi.farPlane = farp; fi.fieldOfView = fov; fi.aspectRatio = aspect; fi.depthReversed = NO; fi.shouldResetHistory = reset;
             if (marks) [cb writeTimestampIntoHeap:marks atIndex:0];
@@ -637,7 +679,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
             if (FG.warm <= 2) atomic_fetch_add(&g_fg_warmups,1);
             fg_finish(FG.attempt, DM_FG_REJECTED_UNAVAILABLE);
         }
-    } else if (!ok) { if (FG.warm) FG.resets++; FG.warm = 0; }
+    } else if (!ok) { FG.warm = 0; }
     FG.prev_ok = have_d && have_cam; FG.last_frame = f; FG.cur = prev;
 }
 // At the present (present_enqueue, the game's thread): the generated frame's window picture into a ring texture of the host's, in a command buffer of its own committed
@@ -792,6 +834,8 @@ static void fg_shown(int gen, double tt, double tin) {
         MLOG("frame generation drawable misses: %llu before request, %llu acquiring, %llu cadence or deadline, %llu encoding",
              (unsigned long long)atomic_load(&g_fg_before_draw), (unsigned long long)atomic_load(&g_fg_wait_draw),
              (unsigned long long)atomic_load(&g_fg_cadence_draw), (unsigned long long)atomic_load(&g_fg_encode_draw));
+        MLOG("frame generation late drawables: %llu reused for native, %llu discarded",
+             (unsigned long long)atomic_load(&g_fg_draw_reused), (unsigned long long)atomic_load(&g_fg_draw_discarded));
         MLOG("frame generation totals: %llu early skips, %llu submitted, %llu presented",
              (unsigned long long)atomic_load(&g_fg_budget_skips),
              (unsigned long long)atomic_load(&g_fg_accepted),
@@ -806,6 +850,10 @@ static void fg_shown(int gen, double tt, double tin) {
         uint64_t sampled=g_fg_mfx.end, combined=g_fg_mfx.combined, count=g_fg_mfx.samples;
         uint64_t draws=g_fg_draw_calls, wait=g_fg_draw_ns, max_wait=g_fg_draw_max_ns;
         pthread_mutex_unlock(&g_pq_mu);
+        MLOG("frame generation GPU budget: %llu complete unions, %llu adjusted by %.3f ms total, %llu stable estimates, %llu extra admissions",
+             (unsigned long long)atomic_load(&g_fg_unions), (unsigned long long)atomic_load(&g_fg_union_adjusted),
+             atomic_load(&g_fg_union_ns)/1e6, (unsigned long long)atomic_load(&g_fg_bridged),
+             (unsigned long long)atomic_load(&g_fg_extra_admit));
         MLOG("frame generation colour history: %llu rotated, %llu copied",
              (unsigned long long)atomic_load(&g_fg_rotations), (unsigned long long)atomic_load(&g_fg_copies));
         MLOG("frame generation continuity: %llu history only, %llu paused for drawable stalls, %llu acquisitions, wait mean %.3f ms, max %.3f ms",
@@ -826,7 +874,7 @@ static void fg_shown(int gen, double tt, double tin) {
 // The generated frame onto the screen, ahead of its real frame (present_main; the present thread takes the drawable itself: DM_PRESENT_LINK=0). Command allocators of its
 // own (two, in turn), as #2241 gives the picture after a generated frame one, so neither present waits for the other's GPU work
 static id<MTL4CommandAllocator> g_fg_palloc[2]; static id<MTL4CommandBuffer> g_fg_pcb[2]; static id<MTLBuffer> g_fg_puv[2]; static uint64_t g_fg_pfence[2], g_fg_pdone[2], g_fg_pseq;
-static int present_gen(const tex_t *t, double target, double deadline, int slot, uint64_t attempt, const int crop[4]) {
+static int present_gen(const tex_t *t, double target, double deadline, int slot, uint64_t attempt, const int crop[4], fg_drawable_handoff *handoff) {
     if (!(target>0 && deadline>0) || CACurrentMediaTime()>=target) { fg_drawable_late(attempt,&g_fg_before_draw); return 0; }
     id<MTLTexture> src = tex_mtl(t);
     if (!src || dm_focus_now() != 1 || atomic_load(&g_gpu_lost)) return 0;
@@ -861,6 +909,13 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     int cadence=front_framegen_timing_epoch(&tick,&refresh,&epoch);
     dm_fg_cadence c={epoch,tick>0?(uint64_t)(tick*1e9):0,refresh>0?(uint64_t)(refresh*1e9):0};
     if (!cadence || !dm_fg_pair_valid(&FG.win_pair[slot],&c,(uint64_t)(CACurrentMediaTime()*1e9),500000) || target>deadline+1e-9) {
+        // No waitForDrawable, GPU write, signal, or presentation has run.
+        // Only the real half of this same pair may consume this drawable.
+        if (handoff && acquired >= target) {
+            handoff->drawable = dr;
+            handoff->epoch = FG.win_pair[slot].epoch;
+            handoff->route = present_route(src.pixelFormat, dr.texture.pixelFormat);
+        }
         fg_drawable_late(attempt,acquired >= target ? &g_fg_wait_draw : &g_fg_cadence_draw); return 0;
     }
 

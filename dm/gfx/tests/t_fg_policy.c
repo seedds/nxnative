@@ -348,7 +348,68 @@ static void continuity(void) {
     CHECK(!dm_fg_draw_paused(&w,8,555000000),"streak cannot cross route change");
 }
 
+static void drawable_handoff(void) {
+    CHECK(dm_fg_drawable_reusable(7,7,1,1,1,2560,1600,2560,1600),"same live display route and dimensions");
+    CHECK(!dm_fg_drawable_reusable(7,8,1,1,1,2560,1600,2560,1600),"display epoch changed");
+    CHECK(!dm_fg_drawable_reusable(0,0,1,1,1,2560,1600,2560,1600),"no confirmed epoch");
+    CHECK(!dm_fg_drawable_reusable(7,7,0,1,1,2560,1600,2560,1600),"inactive or display-link presentation");
+    CHECK(!dm_fg_drawable_reusable(7,7,1,0,1,2560,1600,2560,1600),"different layer or GPU");
+    CHECK(!dm_fg_drawable_reusable(7,7,1,1,0,2560,1600,2560,1600),"HDR or source route changed");
+    CHECK(!dm_fg_drawable_reusable(7,7,1,1,1,2560,1600,1920,1600),"width changed");
+    CHECK(!dm_fg_drawable_reusable(7,7,1,1,1,2560,1600,2560,1440),"height changed");
+    CHECK(!dm_fg_drawable_reusable(7,7,1,1,1,0,0,0,0),"empty drawable");
+    CHECK(!dm_fg_drawable_reusable(7,7,1,1,1,2560,1600,2560,NAN),"invalid layer size");
+}
+
+static void gpu_budget(void) {
+    // Independent discrete reference for overlapping, nested, reversed
+    // submission order and idle gaps. Shuffle the interval lengths as well.
+    unsigned seed=17;
+    int correct=1;
+    for (int j=0; j<4096; j++) {
+        unsigned n=1+j%DM_FG_SPANS;
+        unsigned char used[512]={0};
+        dm_fg_span v[DM_FG_SPANS];
+        for (unsigned i=0;i<n;i++) {
+            seed=1664525u*seed+1013904223u;
+            unsigned a=1+(seed>>9)%480, b=a+1+(seed%31);
+            v[i]=(dm_fg_span){a,b};
+            for (;a<b;a++) used[a]=1;
+        }
+        unsigned u=0;
+        for (unsigned i=0;i<512;i++) u+=used[i];
+        if (dm_fg_union_ns(v,n)!=u) correct=0;
+    }
+    CHECK(correct,"4096 interval sets match the discrete union reference");
+    dm_fg_span v[2]={{1,10},{5,5}};
+    CHECK(!dm_fg_union_ns(v,2),"zero-duration interval invalidates a mixed frame");
+    CHECK(!dm_fg_union_ns(v,DM_FG_SPANS+1),"overfull union rejected before reading");
+    CHECK(dm_fg_union_bound(27000000,26000000)==26125000,"keep union timing margin");
+    CHECK(dm_fg_union_bound(27000000,22000000)==25500000,"cap reduction at 1.5 ms");
+    CHECK(dm_fg_union_bound(27000000,0)==27000000,"missing union");
+    CHECK(dm_fg_union_bound(27000000,27001000)==27000000,"rounding cannot reduce the estimate");
+    dm_fg_probe p[3]={{3500000000,6810000},{3000000000,6602000},{2400000000,6912000}};
+    int used=0;
+    CHECK(dm_fg_reserve_ns(p,4000000000,8000000,&used)==7310000 && !used,"fresh cost unchanged");
+    CHECK(dm_fg_reserve_ns(p,5000000000,8000000,&used)==7662000 && used,"slowest of three with extra margin");
+    CHECK(dm_fg_reserve_ns(p,5000000000,11500000,&used)==11500000 && !used,"no extrapolation to 1080p");
+    CHECK(dm_fg_reserve_ns(p,7500000001,8000000,&used)==8000000 && !used,"stale probes");
+    CHECK(dm_fg_reserve_ns(NULL,5000000000,8000000,&used)==8000000 && !used,"route or size changed");
+    CHECK(dm_fg_reserve_ns(p,2000000000,8000000,&used)==8000000 && !used,"future timestamp");
+    p[2].ns=7700000;
+    CHECK(dm_fg_reserve_ns(p,5000000000,8000000,&used)==8000000 && !used,"unstable sample set");
+    p[2].ns=6810000; p[2].end=0;
+    CHECK(dm_fg_reserve_ns(p,5000000000,8000000,&used)==8000000 && !used,"two samples insufficient");
+    p[2].end=400000000;
+    CHECK(dm_fg_reserve_ns(p,5000000000,8000000,&used)==8000000 && !used,"widely spaced samples");
+    p[2].end=2000000000;
+    for (int i=0;i<3;i++) p[i].ns=4000000;
+    CHECK(dm_fg_reserve_ns(p,5000000000,8000000,&used)==7250000 && used,"lower limit on extrapolation");
+}
+
 int main(void) {
+    gpu_budget();
+    drawable_handoff();
     continuity(); capture_only(); phase_timing(); classic_pairs();
     admission(); ownership(); outcomes(); latency(); pair_timing(); history_and_cost(); camera_shape();
     printf("frame-generation policy: %d checks, %d failed\n", checks, failures);

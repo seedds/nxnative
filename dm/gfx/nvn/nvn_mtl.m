@@ -882,17 +882,33 @@ static void tu_upgrade(id old_t, id new_t) {
     }
     os_unfair_lock_unlock(&g_tu_lk);
 }
-// When a submission begins: heaps that waited RH_IDLE_NS, and the oldest past RH_CAP bytes, leave the residency set and are freed; all of them when memory is short (mem_trim). → bytes freed
+// Called with the waiting list locked. A heap larger than the entire idle
+// budget (e.g. the 12288-square depth target) would evict every older heap
+// before being evicted itself. Drop it first, then resume oldest-first.
+// A GPU completion may have returned a heap after this sweep sampled now.
+static unsigned rh_trim_pick(const rh_ent *list, unsigned n, uint64_t bytes, uint64_t cap, uint64_t now) {
+    unsigned old = 0;
+    for (unsigned i = 0; i < n; i++) {
+        if (bytes > cap && list[i].size > cap) return i;
+        if (list[i].t < list[old].t) old = i;
+    }
+    if (n && (bytes > cap || (now >= list[old].t && now - list[old].t >= RH_IDLE_NS))) return old;
+    return n;
+}
+// Trim at submission start. On memory pressure release everything without repeatedly searching for the oldest entry.
 static uint64_t rh_trim_n(int all, unsigned *n_out) {
-    if (!g_rh_n) { if (n_out) *n_out = 0; return 0; }
+    os_unfair_lock_lock(&g_rh_lk);
+    unsigned waiting = g_rh_n;
+    os_unfair_lock_unlock(&g_rh_lk);
+    if (!waiting) { if (n_out) *n_out = 0; return 0; }
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC), bytes = 0; unsigned n = 0;
     uint64_t cap = rh_cap_bytes(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0);
     for (;;) {
         void *drop[64]; unsigned nd = 0;
         os_unfair_lock_lock(&g_rh_lk);
         while (g_rh_n && nd < 64) {
-            unsigned old = 0; for (unsigned i = 1; i < g_rh_n; i++) if (g_rh[i].t < g_rh[old].t) old = i;
-            if (!all && now - g_rh[old].t < RH_IDLE_NS && g_rh_bytes <= cap) break;
+            unsigned old = all ? g_rh_n - 1 : rh_trim_pick(g_rh, g_rh_n, g_rh_bytes, cap, now);
+            if (old == g_rh_n) break;
             drop[nd++] = g_rh[old].heap; bytes += g_rh[old].size; g_rh_bytes -= g_rh[old].size; g_rh[old] = g_rh[--g_rh_n];
         }
         int more = all && g_rh_n;
@@ -5600,6 +5616,13 @@ static uint64_t g_up_total_ns;   // Cumulative upload time (same source as the p
 #define GRING 1024
 // t0 / t1: the frame's earliest GPUStart / latest GPUEnd; c0: its earliest commit to g_q4 (gpu_tag_commit); all mach absolute time, ns
 static struct { _Atomic uint64_t frame, ns, t0, t1, c0, covered; _Atomic int pending; } g_gpu[GRING];
+// Fixed storage, written by completion callbacks without holding locks.
+// Keep it separate so ordinary GPU time queries still use the compact ring.
+static struct {
+    _Atomic unsigned count;
+    _Atomic int invalid;
+    struct { _Atomic uint64_t start, end; } spans[DM_FG_SPANS];
+} g_gpu_intervals[GRING];
 static _Atomic uint64_t g_cur_frame;
 // ---------- Same-process alternating measurement (DM_NVN_UB, off by default: without the environment variable the code below only adds one 'is it enabled' check) ----------
 // On a hot real device the system keeps adjusting power / frequency, and segment comparison (segments A and B each run for a minute) cannot resolve differences of <10%; within the same run, toggle by phase in turn and take differences of adjacent phase pairs, so the drift cancels.
@@ -5714,6 +5737,8 @@ static void gpu_tag_begin(uint64_t f) {
     unsigned k = f % GRING; uint64_t tag = f + 1;
     if (atomic_load_explicit(&g_gpu[k].frame, memory_order_relaxed) != tag) {
         atomic_store_explicit(&g_gpu[k].frame, 0, memory_order_release);
+        atomic_store_explicit(&g_gpu_intervals[k].count, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_gpu_intervals[k].invalid, !atomic_load_explicit(&g_fg_hooked,memory_order_relaxed), memory_order_relaxed);
         atomic_store_explicit(&g_gpu[k].ns, 0, memory_order_relaxed);
         atomic_store_explicit(&g_gpu[k].covered, 0, memory_order_relaxed);
         atomic_store_explicit(&g_gpu[k].t0, UINT64_MAX, memory_order_relaxed);
@@ -5738,12 +5763,19 @@ static void gpu_tag_done(uint64_t f, double g0, double g1) {
         double d = g1 - g0;
         atomic_fetch_add_explicit(&g_gpu[k].ns, (uint64_t)(d * 1e9), memory_order_relaxed);
         uint64_t s0 = (uint64_t)(g0 * 1e9), s1 = (uint64_t)(g1 * 1e9), v;
+        if (!atomic_load_explicit(&g_gpu_intervals[k].invalid,memory_order_relaxed)) {
+            unsigned slot = atomic_fetch_add_explicit(&g_gpu_intervals[k].count,1,memory_order_relaxed);
+            if (slot < DM_FG_SPANS) {
+                atomic_store_explicit(&g_gpu_intervals[k].spans[slot].start,s0,memory_order_relaxed);
+                atomic_store_explicit(&g_gpu_intervals[k].spans[slot].end,s1,memory_order_relaxed);
+            }
+        }
         for (v = atomic_load_explicit(&g_gpu[k].t0, memory_order_relaxed); s0 < v && !atomic_compare_exchange_weak_explicit(&g_gpu[k].t0, &v, s0, memory_order_relaxed, memory_order_relaxed);) {}
         for (v = atomic_load_explicit(&g_gpu[k].t1, memory_order_relaxed); s1 > v && !atomic_compare_exchange_weak_explicit(&g_gpu[k].t1, &v, s1, memory_order_relaxed, memory_order_relaxed);) {}
         // Only count the completed interval beyond the previous high-water
         // mark. Out-of-order feedback can undercount but never adds overlap.
         if (s1 > v) atomic_fetch_add_explicit(&g_gpu[k].covered, s1 - MAX(s0, v), memory_order_release);
-    }
+    } else atomic_store_explicit(&g_gpu_intervals[k].invalid,1,memory_order_relaxed);
     atomic_fetch_sub_explicit(&g_gpu[k].pending, 1, memory_order_release);
 }
 // The commit of a frame's command buffer to g_q4 at t (mach absolute time, ns), right before the commit call: the frame's earliest one stays (mtl_gpu_queue_ms)
@@ -5766,6 +5798,27 @@ static uint64_t mtl_gpu_completed_prefix(uint64_t f, uint64_t *frontier) {
     if (!ns || !end || atomic_load_explicit(&g_gpu[k].frame, memory_order_acquire) != f + 1) return 0;
     *frontier = end;
     return ns;
+}
+// Never consume an in-flight or partially recorded set. The last pending
+// decrement publishes earlier callback stores through the release sequence.
+// A very busy frame retains the existing sum/span bound on capacity overflow.
+static uint64_t mtl_gpu_union_ns(uint64_t f) {
+    unsigned k = f % GRING;
+    if (atomic_load_explicit(&g_gpu[k].frame,memory_order_acquire) != f+1 ||
+        atomic_load_explicit(&g_gpu[k].pending,memory_order_acquire) ||
+        atomic_load_explicit(&g_gpu_intervals[k].invalid,memory_order_relaxed)) return 0;
+    unsigned n=atomic_load_explicit(&g_gpu_intervals[k].count,memory_order_relaxed);
+    if (!n || n > DM_FG_SPANS) return 0;
+    dm_fg_span spans[DM_FG_SPANS];
+    for (unsigned i=0;i<n;i++) {
+        spans[i].start=atomic_load_explicit(&g_gpu_intervals[k].spans[i].start,memory_order_relaxed);
+        spans[i].end=atomic_load_explicit(&g_gpu_intervals[k].spans[i].end,memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&g_gpu[k].pending,memory_order_acquire) ||
+        atomic_load_explicit(&g_gpu_intervals[k].invalid,memory_order_relaxed) ||
+        atomic_load_explicit(&g_gpu_intervals[k].count,memory_order_relaxed) != n ||
+        atomic_load_explicit(&g_gpu[k].frame,memory_order_acquire) != f+1) return 0;
+    return dm_fg_union_ns(spans,n);
 }
 double mtl_gpu_ms(uint64_t f) {
     unsigned k = f % GRING; uint64_t tag = f + 1;
@@ -11559,6 +11612,14 @@ static int g_dual_c0, g_enc_dual_c0;
 // (e.g. past the scan bound), and anything else that needs the pass (rp_begin), ends it first.
 static NSUInteger g_rp_aw, g_rp_ah; static void rt_dims(NSUInteger *tw, NSUInteger *th);
 static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph);
+static int scene_area_scan(NSUInteger *pw, NSUInteger *ph);
+static uint64_t g_scene_area_count, g_scene_area_outside, g_scene_area_fallback;
+static int scene_area_on(void) {
+    if (strcmp(DM_GAME_ID, "0400486024DEC000")) return 0;
+    static int m = -1;
+    if (m < 0) m = sw_mode("DM_NVN_SCENE_AREA", 1);
+    return sw_on(m);
+}
 static int g_rp_whole;   // the pass about to open must cover the whole target (rp_begin)
 static int g_rt_merged;         // The current pass has already been continued (at least one same-target SetRenderTargets was merged in)
 static int g_rt_sub;            // the game's targets are a leading part of the open pass's (g_rt_super): the pass goes on with the others attached and unwritten (rt_prefix)
@@ -12509,6 +12570,20 @@ static void *rp_begin_ex_(int clear_only) {
     if (rpa_ok && g_pass.tw * g_pass.th >= (1u << 24)) {
         NSUInteger w = 0, h = 0;
         if (rpa_scan(g_pass.tw, g_pass.th, &w, &h)) { pd.renderTargetWidth = w; pd.renderTargetHeight = h; g_rp_aw = w; g_rp_ah = h; }
+    } else if (rpa_ok && g_pass.tw * g_pass.th >= (1u << 20) && g_pass.samples == 1 && !unused_dc &&
+               !dup_omit && !g_geo_omit_colors && !g_dual_c0 && !g_sm_pass && !g_fsp_pass &&
+               !g_rt_merged && !g_rt_sub && !g_nbcrt && !g_nbcp && !g_nrtm && scene_area_on()) {
+        NSUInteger w, h;
+        if (scene_area_scan(&w, &h)) {
+            pd.renderTargetWidth = g_rp_aw = w;
+            pd.renderTargetHeight = g_rp_ah = h;
+            // Area only. Actual traffic depends on tile alignment, compression and final store decisions.
+            g_scene_area_outside += g_pass.tw * g_pass.th - w * h;
+            if (++g_scene_area_count == 1 || !(g_scene_area_count % 300))
+                MLOG("scene render area: %llu bounded passes, %llu pixels outside, %llu live splits",
+                     (unsigned long long)g_scene_area_count, (unsigned long long)g_scene_area_outside,
+                     (unsigned long long)g_scene_area_fallback);
+        }
     }
     if (g_vis_on) {
         // Slots used up (one submission exceeds VIS_SLOTS counting passes): continue in a new overflow buffer. A ring buffer must not be retired (it is still used in rotation, and retiring removes it from the residency set); only a previous overflow buffer is
@@ -22645,6 +22720,7 @@ static int warm_user_render_one(WarmTask *t) {
 enum { MESH_PRIORITY_MAX = 16 };
 static os_unfair_lock g_mesh_priority_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableOrderedSet<NSString *> *g_mesh_priority;
+static uint64_t g_mesh_priority_ns[MESH_PRIORITY_MAX]; // descending peak wait, same lock and indices
 static int mesh_priority_on(void) {
     const char *e = getenv("DM_PSO_MESH_PRIORITY");
     return e && !strcmp(e, "1");
@@ -22657,9 +22733,23 @@ static void mesh_priority_note(int archived, uint64_t ns, const char *task, cons
     NSString *row = [NSString stringWithFormat:@"M\t%s\t%s", task, hex];
     os_unfair_lock_lock(&g_mesh_priority_lock);
     if (!g_mesh_priority) g_mesh_priority = [NSMutableOrderedSet orderedSet];
-    [g_mesh_priority removeObject:row];
-    [g_mesh_priority insertObject:row atIndex:0];
-    if (g_mesh_priority.count > MESH_PRIORITY_MAX) [g_mesh_priority removeObjectAtIndex:MESH_PRIORITY_MAX];
+    // A short run of small stalls near shutdown must not evict the most
+    // expensive first-use states. Keep exact keys, most recent first on
+    // a tie. Durations stay in memory, preserving the existing file format.
+    NSUInteger prior = [g_mesh_priority indexOfObject:row];
+    if (prior != NSNotFound) {
+        ns = MAX(ns, g_mesh_priority_ns[prior]);
+        [g_mesh_priority removeObjectAtIndex:prior];
+        for (NSUInteger i=prior;i<g_mesh_priority.count;i++) g_mesh_priority_ns[i]=g_mesh_priority_ns[i+1];
+    }
+    NSUInteger pos = 0;
+    while (pos < g_mesh_priority.count && g_mesh_priority_ns[pos] > ns) pos++;
+    if (pos < MESH_PRIORITY_MAX) {
+        if (g_mesh_priority.count == MESH_PRIORITY_MAX) [g_mesh_priority removeObjectAtIndex:MESH_PRIORITY_MAX-1];
+        for (NSUInteger i=g_mesh_priority.count;i>pos;i--) g_mesh_priority_ns[i]=g_mesh_priority_ns[i-1];
+        g_mesh_priority_ns[pos]=ns;
+        [g_mesh_priority insertObject:row atIndex:pos];
+    }
     os_unfair_lock_unlock(&g_mesh_priority_lock);
 }
 static NSArray<NSString *> *mesh_priority_read(NSString *path) {
@@ -33629,7 +33719,14 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         PD("M %llu a draw in the continued pass samples an attachment (%s); split here", g_stat_pass, g_dsr_why ?: "?"); { static int nw; if (nw++ < 6) MLOG("continued pass split: %s (pass %llu)", g_dsr_why ?: "?", g_stat_pass); } rp_end(); }
     if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_pass_order || g_pass_vdraws), 0)) order_draw(pr, g_sm_pass || g_geo_mesh.on || g_mtk.on || g_pvm.on);   // a write after an ordering barrier or earlier draws in the pass
     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
-    if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
+    if (g_enc && g_rp_aw) {
+        int scene = g_pass.tw * g_pass.th < (1u << 24);
+        if (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah ||
+            (scene && (S.rast_discard || S.tf_on || g_rt_merged || g_rt_sub || g_mtk.on || g_geo_mesh.on || g_geo_program || g_pvm.on || g_wl.on))) {
+            if (scene) g_scene_area_fallback++;
+            rp_end();   // a later submission may leave the planned render area
+        }
+    }
     if (R.has_rt && __builtin_expect(g_enc ? g_pass.dup_omit != 0 : rt_dup_has(&R.rt), 0)) {
         uint8_t cur_omit = g_enc ? g_pass.dup_omit : rt_dup_omit(&R.rt, R.dup_prefer);
         uint8_t want = rt_draw_write_slots(&R.rt, pr->sh[1]);
@@ -37556,6 +37653,64 @@ static int draw_binding_op(uint32_t op) {   // changes draw state without access
 static int unb_keeps(uint32_t op) {   // state an open pass carries over to the targets set again (see g_unb)
     return draw_binding_op(op) || op == OP_SET_RT || op == OP_SET_TEX_POOL || op == OP_SET_SAMP_POOL || op == OP_JUMP || op == OP_CALL;
 }
+// A short, complete scan for ordinary Ascension passes below the large-target threshold.
+// Reduce only the attached render area. Keep the original viewport and texture dimensions.
+// As in draw_body, use the recorded Metal scissor directly even for a lower-left viewport.
+// A joined pass, unbounded scan or unsupported command keeps the full render area.
+static int scene_area_scan(NSUInteger *pw, NSUInteger *ph) {
+    NSUInteger tw = g_pass.tw, th = g_pass.th;
+    if (!g_exec_next || g_ret_n > 8 || S.rast_discard || S.tf_on || g_geo_program ||
+        g_mtk.on || g_geo_mesh.on || g_pvm.on || g_wl.on || g_fb_n || g_pso_lmap || g_pso_fsfn) return 0;
+    p_scissor sc = R.sc;
+    NSUInteger w = 0, h = 0;
+    op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
+    memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    int draw = 1;
+    for (int guard = 0; guard < 128; guard++) {
+        if (draw) {
+            if (sc.x < 0 || sc.y < 0 || sc.w <= 0 || sc.h <= 0) return 0;
+            w = MAX(w, (NSUInteger)sc.x + sc.w);
+            h = MAX(h, (NSUInteger)sc.y + sc.h);
+            if (w > tw || h > th || w * h * 2 > tw * th) return 0;
+            draw = 0;
+        }
+        op_hdr op; const void *a;
+        if (!op_next(&cur, NULL, &op, &a)) {
+            if (cur.bad) return 0;
+            break;
+        }
+        if (guard == 127) return 0;
+        switch (op.op) {
+            case OP_SCISSOR: sc = *(const p_scissor *)a; break;
+            case OP_DRAW:
+                if (DM_IS_MESH_TASKS(((const p_draw *)a)->prim)) return 0;
+                // fall through
+            case OP_DRAW_IDX: draw = 1; break;
+            case OP_SET_RT: {
+                const p_set_rt *r = a;
+                const char *saved = g_rt_diff;
+                int joins = (!rt_ncolor(r) && !r->depth) || rt_same(&R.rt, r) || rt_prefix_slots(&R.rt, r);
+                g_rt_diff = saved;
+                if (joins) return 0;
+                goto complete;
+            }
+            case OP_RAST_DISCARD: case OP_VP_SWIZZLE: return 0;
+            case OP_BARRIER: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: break;
+            default: if (!draw_binding_op(op.op)) return 0;
+        }
+    }
+complete:
+    for (int i = 0; i < g_nsd; i++) {
+        const sd_att *a = &g_sd[i];
+        id<MTLTexture> t = (__bridge id<MTLTexture>)a->fam_tex;
+        if (!a->load || a->wrote || a->fam_san || a->lv || a->sl || t.textureType != MTLTextureType2D ||
+            t.sampleCount != 1 || t.width != tw || t.height != th || t.parentTexture || t.buffer || t.isSparse ||
+            t.storageMode != MTLStorageModePrivate) return 0;
+    }
+    if (!g_nsd) return 0;
+    *pw = w; *ph = h;
+    return 1;
+}
 // Far corner of the union of scissors for the draws that can continue in the large-target pass being opened (see g_rp_aw).
 // Returns 1 with (*pw, *ph) when the union fits within half the target, or 0 to leave the pass covering the whole target.
 static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph) {
@@ -39536,7 +39691,14 @@ static void present_ring_free(void) {   // caller drained g_pq_inflight (every c
     for (int k = 0; k < 3; k++) if (g_pring[k].tex) { res_remove(g_pring[k].tex); g_pring[k].tex = g_pring[k].view = nil; freed = 1; }
     if (freed) res_commit();
 }
-static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
+// Classic presentation only. This local belongs to a single queue item
+// and carries an untouched drawable across the two autorelease pools.
+typedef struct {
+    id<CAMetalDrawable> __strong drawable;
+    uint64_t epoch;
+    int route;
+} fg_drawable_handoff;
+static int present_now_with_handoff(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed, fg_drawable_handoff *handoff) {
     t_present_vi = (flags & PRESENT_VI_HDR) != 0;
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
@@ -39610,9 +39772,27 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     present_pipeline(layer.pixelFormat, present_route(src.pixelFormat, layer.pixelFormat));   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
     if (atomic_load_explicit(&g_cap_pending, memory_order_acquire)) grab_capture(src, crop);   // Clean native-resolution screenshot (dm_gfx_capture_next)
-    uint64_t dt0 = now_ns();
-    id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
-    if (!supplied) g_drawable_ns += now_ns() - dt0;
+    id<CAMetalDrawable> dr = supplied;
+    if (handoff && handoff->drawable) {
+        double tick, interval; uint64_t epoch = 0;
+        CGSize size = layer.drawableSize;
+        id<MTLTexture> tex = handoff->drawable.texture;
+        int active = !supplied && target_ts == 0 && dm_focus_now() == 1 &&
+                     front_framegen_timing_epoch(&tick, &interval, &epoch);
+        if (dm_fg_drawable_reusable(handoff->epoch, epoch, active,
+                handoff->drawable.layer == layer && layer.device == g_dev && tex.device == g_dev,
+                tex.pixelFormat == layer.pixelFormat && handoff->route == present_route(src.pixelFormat, layer.pixelFormat),
+                tex.width, tex.height, size.width, size.height)) {
+            dr = handoff->drawable;
+            atomic_fetch_add(&g_fg_draw_reused,1);
+        } else atomic_fetch_add(&g_fg_draw_discarded,1);
+        handoff->drawable = nil; // release a mismatch before asking for another drawable
+    }
+    if (!dr) {
+        uint64_t dt0 = now_ns();
+        dr = [layer nextDrawable];
+        g_drawable_ns += now_ns() - dt0;
+    }
     if (!dr) return 0;
     int alloc_i = g_fg_owing ? 3 + (int)(g_fg_shown % 3) : (int)(ticket % 3);
     if (!g_present_alloc4[alloc_i]) {   // frame generation's own three, at its first picture after a generated frame
@@ -39792,6 +39972,9 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 #endif
     (void)frame;
     return 1;
+}
+static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
+    return present_now_with_handoff(src, serial, period, frame, ticket, crop, ev_val, flags, supplied, target_ts, latch_ts, snap_v, pin_serial, pin_handed, NULL);
 }
 // ---------- Present thread ----------
 // NVN semantics: QueuePresentTexture only queues the present and returns immediately (the game often calls it while holding a lock; iOS real device: synchronously waiting for nextDrawable inside it
@@ -40368,13 +40551,14 @@ static void *present_main(void *arg) {
         int submitted;
         ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v);
         int fg_show = 0; double gen_target = 0, real_target = 0;
+        fg_drawable_handoff handoff = {0};
         if (it.gen_id) {
             tex_t fg_t = {0}; fg_t.magic = MAGIC('T','E','X',0); fg_t.serial = it.gen;
             t_present_vi = !!(it.flags & PRESENT_VI_HDR);
             t_present_origin_ll = !!(it.flags & PRESENT_ORIGIN_LL);
             if (atomic_load(&g_present_suspended)) fg_finish(it.gen_id, DM_FG_REJECTED_QUEUE);
             else if (fg_pace(it.gen_slot, it.gen_id, it.gen_deadline, fg_waiting, &gen_target, &real_target)) {
-                @autoreleasepool { fg_show = present_gen(&fg_t, gen_target, it.gen_deadline, it.gen_slot, it.gen_id, it.crop); }
+                @autoreleasepool { fg_show = present_gen(&fg_t, gen_target, it.gen_deadline, it.gen_slot, it.gen_id, it.crop, &handoff); }
                 if (!fg_show) fg_finish(it.gen_id, DM_FG_REJECTED_UNAVAILABLE);
             }
             pthread_mutex_lock(&g_pq_mu); FG.slot[it.gen_slot].queued = 0; pthread_mutex_unlock(&g_pq_mu);
@@ -40383,7 +40567,11 @@ static void *present_main(void *arg) {
             if (it.gen_src) { CFRelease(it.gen_src); it.gen_src = NULL; }
             id<MTLTexture> src = it.src ? CFBridgingRelease(it.src) : nil; it.src = NULL;
             uint64_t pin_ser = it.t.serial < EXT_SERIAL ? it.t.serial : 0; int pin_handed = 0;
-            submitted = !atomic_load(&g_present_suspended) && src && present_now(src, it.t.serial, fg_show ? it.period * 0.5 : it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, nil, fg_show ? real_target : 0, 0, it.snap_v, pin_ser, &pin_handed);
+            submitted = !atomic_load(&g_present_suspended) && src && present_now_with_handoff(src, it.t.serial, fg_show ? it.period * 0.5 : it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, nil, fg_show ? real_target : 0, 0, it.snap_v, pin_ser, &pin_handed, &handoff);
+            if (handoff.drawable) { // skipped or suspended before drawable selection
+                handoff.drawable = nil;
+                atomic_fetch_add(&g_fg_draw_discarded,1);
+            }
             if (pin_ser && !pin_handed) mtl_tex_unpin(pin_ser);
         }
         pthread_mutex_lock(&g_pq_mu);

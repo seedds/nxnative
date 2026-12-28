@@ -3083,9 +3083,9 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
             // present queue until a drain (docs/reference/frame-rate.md, "A callback the system moved was taken for a silent link at 120 fps"). Never less than two 60 Hz periods
             uint64_t lt = period > 1000000000ull / 60 ? 2 * period : 2 * (1000000000ull / 60);
             if (!link_ready(o)) *waited = 1;
-            if (timeout_ns < lt) {
+            if (timeout_ns < lt && (!mtl_link_silent() || link_ready(o))) {
                 if (!link_wait(o, timeout_ns)) return 0;
-            } else if (!link_wait(o, lt)) {
+            } else if (timeout_ns < lt || !link_wait(o, lt)) {
                 follow = 0;
                 uint64_t n2 = now_ns();
                 if (at > n2) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }

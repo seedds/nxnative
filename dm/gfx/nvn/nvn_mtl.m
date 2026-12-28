@@ -45191,16 +45191,20 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
             uint64_t pel = pnow >= pfrom ? pnow - pfrom : 0, rem = pel >= pns ? 0 : pns - pel;
             if (rem < wait_ns) wait_ns = rem;
         }
-        if (!g_stall_t0 && left < wait_ns) {   // caller's deadline is shorter than the stall threshold: wait without triggering a stall drop
-            struct timespec rel = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
-            pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel);
-            continue;
+        if (!g_stall_t0 && left < wait_ns) {   // caller's deadline is shorter than the stall threshold: wait without triggering a stall drop, unless the frame has stood here that long, over several such waits
+            double t_in = g_pq[(tk - 1) % PQ].t_in;
+            if (t_in > 0 && CACurrentMediaTime() - t_in >= STALL_NS / 1e9) wait_ns = 0;
+            else {
+                struct timespec rel = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+                pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel);
+                continue;
+            }
         }
         struct timespec ts = link_deadline(wait_ns);
         // Already determined to be in a stall (when the display link comes back the callback first clears g_stall_t0, then records the display-link tick time): no longer wait 100 ms in vain every frame, drop directly, and the game proceeds by its own display-link wait timeout (about two ticks)
         if (!g_stall_t0 && wait_ns && (pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &ts) != ETIMEDOUT || g_pq_done >= tk)) continue;
         uint64_t now = now_ns(), last = __atomic_load_n(&g_link_tick_ns, __ATOMIC_RELAXED);
-        if (dl != UINT64_MAX && now >= dl) { pthread_mutex_unlock(&g_pq_mu); return 0; }
+        if (dl != UINT64_MAX) left = now >= dl ? 0 : dl - now;   // at 0 a silent link's frame is still dropped; if it is not dropped below, return 0 at once
         if (g_pq_read >= tk) continue;
         // A covered window's link is silent until link_sync lets it go (front_window_covered): no stall of an active app, no probation fail, no rescue
         int active = link_watchdog_active(); uint64_t since = dm_focus_in_since();
@@ -45208,15 +45212,16 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
         uint64_t pelapsed = now >= pfrom ? now - pfrom : 0;
         int probe_failed = active && g_link_probe_at && pelapsed >= pns;
         if (!probe_failed && (now < last || now - last < STALL_NS)) {
+            if (!left) { pthread_mutex_unlock(&g_pq_mu); return 0; }
             uint64_t w = wait_ns ? wait_ns : STALL_NS;
-            if (dl != UINT64_MAX && dl - now < w) w = dl - now;
+            if (left < w) w = left;
             struct timespec rel = {(time_t)(w / 1000000000ull), (long)(w % 1000000000ull)};
             pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel);
             continue;
         }   // The display link is still running, it is just not this one's turn yet: keep waiting (bounded, no busy spinning)
         if (dl != UINT64_MAX && g_pq_inflight) {   // wait for an active present to finish before dropping later tickets, honoring caller deadline
-            uint64_t w = dl - now;
-            struct timespec rel = {(time_t)(w / 1000000000ull), (long)(w % 1000000000ull)};
+            if (!left) { pthread_mutex_unlock(&g_pq_mu); return 0; }
+            struct timespec rel = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
             pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel);
             continue;
         }
@@ -45264,6 +45269,7 @@ uint64_t mtl_udc_saved_bytes(void) { return g_udc_saved_bytes; }
 int mtl_has_window(void) { return front_metal_layer() != NULL; }
 int mtl_link_active(void) { return link_on(); }
 int mtl_link_stalled(void) { return __atomic_load_n(&g_stall_t0, __ATOMIC_RELAXED) != 0; }   // the display link has gone silent and mtl_present_wait drops frames (see STALL_NS) until it calls back
+int mtl_link_silent(void) { uint64_t last = __atomic_load_n(&g_link_tick_ns, __ATOMIC_RELAXED), now = now_ns(); return last && now >= last && now - last >= STALL_NS; }   // no callback for STALL_NS: short finite pacing waits fall back to the host clock so they can reach present_wait_timeout
 void mtl_link_pause(int on) { CAMetalDisplayLink *l = g_link; if (l) l.paused = on != 0; }   // For testing (DM_TEST_BG): imitates the system stopping the display-link callback in the background
 int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     if (!mtl_link_active()) return 0;

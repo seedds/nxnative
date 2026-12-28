@@ -111,7 +111,7 @@ static int alive(__weak id<MTLTexture> *weak, int n) { int k = 0; @autoreleasepo
 
 // Controllable virtual clock, sleep, display-link and ticket hooks for deterministic ownership/timeout tests
 static uint64_t g_fake_now, g_fake_done_tk, g_fake_ready_at, g_fake_sleep_total, g_fake_wait_last_tmo;
-static int g_fake_sleep_calls, g_fake_wait_calls, g_fake_link_on, g_fake_link_succeed;
+static int g_fake_sleep_calls, g_fake_wait_calls, g_fake_link_on, g_fake_link_silent, g_fake_link_succeed;
 static uint64_t fake_now(void) { return g_fake_now; }
 static void fake_sleep(uint64_t ns) { g_fake_sleep_calls++; g_fake_sleep_total += ns; g_fake_now += ns; }
 static int fake_ready(uint64_t tk) { return !tk || tk <= g_fake_done_tk || (g_fake_ready_at && g_fake_now >= g_fake_ready_at); }
@@ -127,6 +127,7 @@ static int fake_wait(uint64_t tk, uint64_t timeout_ns) {
     return 0;
 }
 static int fake_link_active(void) { return g_fake_link_on; }
+static int fake_link_silent(void) { return g_fake_link_silent; }
 static int fake_link_wait(int vsyncs, uint64_t timeout_ns) {
     (void)vsyncs;
     g_fake_now += timeout_ns;
@@ -135,14 +136,14 @@ static int fake_link_wait(int vsyncs, uint64_t timeout_ns) {
 static void hooks_install(void) {
     g_fake_now = 1000000000ull; g_fake_done_tk = 0; g_fake_ready_at = 0;
     g_fake_sleep_total = 0; g_fake_wait_last_tmo = 0; g_fake_sleep_calls = 0; g_fake_wait_calls = 0;
-    g_fake_link_on = 0; g_fake_link_succeed = 0; g_next_acq = 0;
+    g_fake_link_on = 0; g_fake_link_silent = 0; g_fake_link_succeed = 0; g_next_acq = 0;
     g_vk_now_ns = fake_now; g_vk_sleep_ns = fake_sleep; g_vk_ticket_ready = fake_ready; g_vk_ticket_wait = fake_wait;
-    g_vk_link_active = fake_link_active; g_vk_link_wait_tick = fake_link_wait;
+    g_vk_link_active = fake_link_active; g_vk_link_silent = fake_link_silent; g_vk_link_wait_tick = fake_link_wait;
 }
 static void hooks_restore(void) {
     g_next_acq = 0;
     g_vk_now_ns = vk_now_default; g_vk_sleep_ns = vk_sleep_default; g_vk_ticket_ready = vk_ticket_ready_default;
-    g_vk_ticket_wait = vk_ticket_wait_default; g_vk_link_active = mtl_link_active; g_vk_link_wait_tick = mtl_link_wait_tick;
+    g_vk_ticket_wait = vk_ticket_wait_default; g_vk_link_active = mtl_link_active; g_vk_link_silent = mtl_link_silent; g_vk_link_wait_tick = mtl_link_wait_tick;
 }
 
 typedef struct { VkSwapchainKHR sc; uint32_t idx; } delayed_present_arg;
@@ -215,13 +216,19 @@ static void test_ownership_and_timeouts(void) {
               "pacing-bounded timeout consumed exactly one budget and left fence/index untouched");
         CHECK(g_next_acq == t0 + 16000000ull, "timed-out acquire did not advance g_next_acq");
 
-        // 5. Display-link timeout at finite deadline does NOT fall through to nanosleep
-        g_fake_link_on = 1; g_fake_link_succeed = 0; g_fake_sleep_calls = 0;
+        // 5. Display-link timeout at finite deadline does NOT fall through to nanosleep while link is alive,
+        //    but a link already silent for STALL_NS falls through to ticket wait so short finite acquires can recover
+        g_fake_link_on = 1; g_fake_link_silent = 0; g_fake_link_succeed = 0; g_fake_sleep_calls = 0; g_fake_wait_calls = 0;
         t0 = g_fake_now;
         CHECK(h_vkAcquireNextImageKHR(&g_device, sc, 4000000ull, NULL, f, &sentinel) == VK_TIMEOUT, "display-link finite timeout returns VK_TIMEOUT");
-        CHECK(g_fake_now - t0 == 4000000ull && g_fake_sleep_calls == 0 && sentinel == 0xdeadbeefu && atomic_load(&f->val) == FENCE_NONE,
+        CHECK(g_fake_now - t0 == 4000000ull && g_fake_sleep_calls == 0 && g_fake_wait_calls == 0 && sentinel == 0xdeadbeefu && atomic_load(&f->val) == FENCE_NONE,
               "display-link timeout did not fall through to nanosleep");
-        g_fake_link_on = 0;
+        g_fake_link_silent = 1; g_next_acq = g_fake_now; g_fake_wait_calls = 0; g_fake_wait_last_tmo = 0;
+        t0 = g_fake_now;
+        CHECK(h_vkAcquireNextImageKHR(&g_device, sc, 4000000ull, NULL, f, &sentinel) == VK_TIMEOUT, "silent display link reaches ticket wait on short finite timeout");
+        CHECK(g_fake_wait_calls == 1 && g_fake_wait_last_tmo == 4000000ull && g_fake_now - t0 == 4000000ull && g_fake_sleep_calls == 0,
+              "silent display link passed full 4 ms budget to ticket wait without extra sleep");
+        g_fake_link_on = 0; g_fake_link_silent = 0;
 
         // 6. Single monotonic deadline shared across pacing (3 ms) + pending ticket wait (remaining 7 ms -> expires at 10 ms total)
         t0 = g_fake_now;

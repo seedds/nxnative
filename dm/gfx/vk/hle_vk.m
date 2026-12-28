@@ -31,7 +31,7 @@
 #include <time.h>
 
 int mtl_fps_target(void);   // nvn_mtl.m: 60, or 30 when the frame rate is halved
-int mtl_link_active(void); int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns);   // nvn_mtl.m: whether the display link presents, and the wait for its ticks
+int mtl_link_active(void); int mtl_link_silent(void); int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns);   // nvn_mtl.m: whether the display link presents, whether it has been silent for STALL_NS, and the wait for its ticks
 void dm_vi_layer_crop(int c[4]);   // hle_vi.c: x, y, w, h the game last cropped its layer to (all 0 = none)
 
 #define VLOG(...) LOG("[vk] " __VA_ARGS__)
@@ -4832,6 +4832,7 @@ static int (*g_vk_ticket_ready)(uint64_t tk) = vk_ticket_ready_default;
 static int (*g_vk_ticket_wait)(uint64_t tk, uint64_t timeout_ns) = vk_ticket_wait_default;
 static void (*g_vk_sleep_ns)(uint64_t ns) = vk_sleep_default;
 static int (*g_vk_link_active)(void) = mtl_link_active;
+static int (*g_vk_link_silent)(void) = mtl_link_silent;
 static int (*g_vk_link_wait_tick)(int vsyncs, uint64_t timeout_ns) = mtl_link_wait_tick;
 
 static uint64_t vk_rem_ns(uint64_t dl) {
@@ -4874,17 +4875,16 @@ static int vk_try_claim(VkSwapchainKHR sc, uint32_t idx, uint64_t expected_tk) {
 static int vk_pace_wait(uint64_t dl, uint64_t *next_acq_out) {
     uint64_t period = 1000000000ull / (uint64_t)mtl_fps_target();
     if (g_vk_link_active()) {
-        uint64_t cap = 2 * period;
-        if (dl != UINT64_MAX) {
-            uint64_t rem = vk_rem_ns(dl);
-            if (!rem) return 0;
+        uint64_t cap = 2 * period, rem = vk_rem_ns(dl);
+        if (dl != UINT64_MAX && !rem) return 0;
+        if (!(rem < cap && g_vk_link_silent())) {
             if (rem < cap) cap = rem;
+            if (g_vk_link_wait_tick((int)(60 / mtl_fps_target()), cap)) {
+                *next_acq_out = g_vk_now_ns() + period;
+                return 1;
+            }
+            if (dl != UINT64_MAX && g_vk_now_ns() >= dl) return 0;   // caller deadline expired: do not fall through to nanosleep
         }
-        if (g_vk_link_wait_tick((int)(60 / mtl_fps_target()), cap)) {
-            *next_acq_out = g_vk_now_ns() + period;
-            return 1;
-        }
-        if (dl != UINT64_MAX && g_vk_now_ns() >= dl) return 0;   // caller deadline expired: do not fall through to nanosleep
     }
     uint64_t now = g_vk_now_ns();
     if (g_next_acq > now) {

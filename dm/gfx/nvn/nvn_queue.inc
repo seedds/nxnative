@@ -1003,6 +1003,8 @@ int nvn_queue_present_wait_timeout(uint64_t ticket, uint64_t timeout_ns) {
     }
     uint64_t physical=r->present, copy=r->copy; pthread_mutex_unlock(&nq_mu);
     if(!physical && !copy) return 1;
+    // Without a snapshot copy the display link has to take the frame: the bounded form of nvn_queue_present_wait's wait, which drops the frame when the link has gone silent (nvn_mtl.m STALL_NS)
+    if(!copy) { uint64_t el=now_ns()-start; return mtl_present_wait_timeout(physical,el>=timeout_ns?0:timeout_ns-el); }
     for(;;) {
         if(mtl_present_texture_ready(physical,copy)) return 1;
         uint64_t el=now_ns()-start; if(el>=timeout_ns) return 0;

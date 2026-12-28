@@ -3117,8 +3117,7 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
     }
     {
         uint64_t sa = 0;
-        if (!mtl_snap_acquire_wait_timeout(acq_rem_ns(timeout_ns, deadline), &sa)) return 0;   // ring capacity is waited for before drawing, where the game does not hold its present lock
-        if (sa) *waited = 1;
+        if (!mtl_snap_acquire_wait_timeout(acq_rem_ns(timeout_ns, deadline), &sa, waited)) return 0;   // ring capacity is waited for before drawing, where the game does not hold its present lock
         pace_ns += sa;
     }
     atomic_fetch_add(&g_acq_wait_ns, pace_ns);

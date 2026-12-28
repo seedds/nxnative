@@ -45504,7 +45504,7 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken);
 // Under g_pq_mu: with frame generation a slot's ticket is tk + 1 (its owed real picture runs before tk + 1 is taken, or is skipped when it is), so the slot is free once
 // the display link (or present thread) has taken tk + 1 without waiting for tk + 1's GPU completion behind the game's next frame (#2582).
 static int snap_slot_free(uint64_t ticket) { return ticket <= g_pq_done || (fg_on() && ticket <= g_pq_read); }
-int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns) {
+int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns, int *waited) {
     if (waited_ns) *waited_ns = 0;
     if (!mtl_snap_on() || atomic_load(&g_present_discard)) return 1;
     int k = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n);
@@ -45545,11 +45545,12 @@ int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns) {
     }
     if (ws_on()) ws_put(WS_SNAP, w0, blocked);
     if (waited_ns) *waited_ns = ws_t0() - w0;
+    if (blocked && waited) *waited = 1;
     return 1;
 }
 uint64_t mtl_snap_acquire_wait(void) {
     uint64_t w = 0;
-    mtl_snap_acquire_wait_timeout(UINT64_MAX, &w);
+    mtl_snap_acquire_wait_timeout(UINT64_MAX, &w, NULL);
     return w;
 }
 int mtl_snap_acquire_ready(void) {

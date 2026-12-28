@@ -762,7 +762,7 @@ int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t 
         for (int k = 0; k < 3; k++) if (sets[k] && sets[k][fd >> 6] >> (fd & 63) & 1) { in = 1; ev |= ask[k]; }
         if (in) p[np++] = (sk_pollfd){fd, ev, 0};
     }
-    int64_t ms = tv ? (tv[0] > 0x7fffffff / 1000 ? 0x7fffffff : tv[0] * 1000 + tv[1] / 1000) : -1;
+    int64_t ms = tv ? (tv[0] > 0x7fffffff / 1000 ? 0x7fffffff : tv[0] * 1000 + (tv[1] + 999) / 1000) : -1;
     if (ms > 0x7fffffff) ms = 0x7fffffff;
     if (dm_sk_poll(p, (uint64_t)np, (int)ms) < 0) { free(heap); return -1; }
     for (int i = 0; i < np; i++) if (p[i].revents & SK_POLLNVAL) { free(heap); return sk_error(SK_EBADF); }

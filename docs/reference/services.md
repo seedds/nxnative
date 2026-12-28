@@ -1264,6 +1264,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Taiko Risshiden V DX](../../dm/games/0100346017304000/README.md) (SDK 12.3.3, Koei Tecmo's KTGL).
 - **Two-argument `InitializeGesture`:** SDK 20.5.15 has an overload `nn::hid::InitializeGesture(int, int)`, whose SDK body opens the hid service and aborts in `sm::Initialize` (Result 0xe15) on the host; it is taken over as the other one is ([PRAGMATA](../../dm/games/0400C76024710000/README.md)).
 
+### A tap lost after a two-finger gesture
+
+- **Symptom:** in a game that takes its taps from `hid::GetGestureStates` (as [Taiko Risshiden V DX](../../dm/games/0100346017304000/README.md) does), one tap after a pinch (or any touch of two or more fingers) does nothing; the tap after it works. `DM_TOUCH_LOG=1` shows type 2 (Cancel) as the last gesture entry after the fingers left, with no type 0 (Idle) after it, then type 3 (Touch) without attribute 0x10 and type 2 again for the lost tap.
+- **Cause:** when the finger count changes, `gesture_sample` (`hle_touch.c`) writes a Cancel and starts over at the next sample. Every other entry that ends a gesture forces one more step, which writes Idle; this one did not. With no finger left at the next sample nothing had changed, so the Cancel stayed the newest entry, and the next touch, however much later, counted as part of the cancelled gesture: no IsNewTouch, and a Cancel instead of a Tap when it lifts. yuzu does not force that step either, but it samples every 4 ms and so nearly always sees the last finger alone first; the host samples when the game reads, a frame apart. With 60 reads a second and fingers that lift 15 ms apart, 90 of 100 following taps were lost.
+- **Fix:** the Cancel of a changed finger count forces the next step as the others do. A finger still down then starts its Touch as before; no finger gives Idle. For every game.
+- **Check:** `t_gesture` lifts two and three fingers a read apart, keeps one down after the Cancel and adds a late second finger; 5 of its checks fail without the fix. Not run in a game.
+- **Found on:** reading the code.
+
 ### Pinching with the Mac mouse
 
 - **Symptom:** a handheld game asks for a pinch to zoom out, but a mouse drag moves the camera instead. On a MacBook trackpad a right-drag is hard or impossible to do, and a two-finger pinch did nothing.

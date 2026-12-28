@@ -1,6 +1,11 @@
 // Read back all three attachment planes after production replay, with lookahead disabled.
 // Compare store elision against an interleaved store-all control and literal pixel values.
+#define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
+#undef nvn_game_fps
+#define g_ft g_ft_hle
+#include "../nvn/hle_nvn.c"
+#undef g_ft
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -28,7 +33,8 @@ static void seed(void) {
     enc_r_end(enc_r_begin(p));
 }
 typedef struct { uint8_t color[256]; float depth[64]; uint8_t stencil[64]; uint64_t saved; double gpu_ms, wall_ms; } result;
-static result run(int mode) {
+enum { NOTHING, UNBIND, OTHER_TARGETS };   // what follows the draw in the list
+static result run_then(int mode, int next) {
     static uint64_t frame; uint64_t started=bp_now(); mtl_set_frame(++frame);
     state_reset(); memset(&R,0,sizeof R); mtl_sub_begin(); seed();
     S.ds=(ds_st){.dt=1,.dw=mode==1||mode==7||mode==MASKED_COLOR,.df=NVN_DEPTH_FUNC_LESS,.st=mode==2,
@@ -38,13 +44,15 @@ static result run(int mode) {
     S.st_ref[0]=S.st_ref[1]=0x36;
     S.st_vmask[0]=S.st_vmask[1]=S.st_wmask[0]=S.st_wmask[1]=255;
     if (mode==MASKED_COLOR || mode==REMAPPED_COLOR) S.chmask.mask&=~0xfu;
-    struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr end; } code={0};
+    struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr next_h; p_set_rt next; op_hdr end; } code={0};
     code.rt_h=(op_hdr){OP_SET_RT,sizeof(op_hdr)+sizeof(p_set_rt)};
     code.rt=(p_set_rt){.n=1,.depth=&depth}; code.rt.color[0]=&color;
     code.pr_h=(op_hdr){OP_BIND_PROGRAM,sizeof(op_hdr)+sizeof(p_bind_program)};
     code.pr=(p_bind_program){mode==REMAPPED_COLOR?&remapped_program:mode==NO_COLOR_OUTPUT?&no_color_program:&program,3};
     code.draw_h=(op_hdr){OP_DRAW,sizeof(op_hdr)+sizeof(p_draw)};
-    code.draw=(p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES,0,3}; code.end=(op_hdr){OP_END,sizeof(op_hdr)};
+    code.draw=(p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES,0,3}; code.next_h=code.end=(op_hdr){OP_END,sizeof(op_hdr)};
+    if (next) code.next_h=(op_hdr){OP_SET_RT,sizeof(op_hdr)+sizeof(p_set_rt)};
+    if (next==OTHER_TARGETS) code.next.depth=&depth;
     uint64_t before=g_udc_saved_bytes;
     if (mode==3) { // A pending clear changes the backing planes even when the later draw does not.
         R.has_rt=1; R.rt=code.rt;
@@ -57,7 +65,15 @@ static result run(int mode) {
             g_pso_lmap=lmap;
             g_pso_fsfn=prog_get(&remapped_program)->sh[1]->fn;
         }
+        // These alias test draws call udc_note_draw directly, outside replay.
+        // Expose the possible writer to the scanner before opening the encoder.
+        NvProg *writer = mode >= 4 && mode <= 7 ? prog_get(&program) : nil;
+        if (writer) writer->c_iw = 2;
         mtl_exec((const uint8_t *)&code);
+        if (writer) {
+            CHECK(!g_pass_unused_dc, "a possible shader writer keeps every load");
+            writer->c_iw = 0;
+        }
         if (mode>=4 && mode<=7) { // Unknown writable aliases must force stores, even with read-only depth state.
             NvProg *alias=[NvProg new]; alias->sh[1]=[NvShader new];
             alias->sh[1]->rf.color_mask=1; alias->sh[1]->rf.nb=1;
@@ -78,13 +94,172 @@ static result run(int mode) {
     result r={0}; memcpy(r.color,b[0].contents,256); memcpy(r.depth,b[1].contents,256); memcpy(r.stencil,b[2].contents,64);
     r.saved=g_udc_saved_bytes-before; r.gpu_ms=mtl_gpu_ms(frame); r.wall_ms=(bp_now()-started)/1e6; return r;
 }
+// An attachment opened without its contents (pass_unused_load_mask) must never be read or written later in the same pass:
+// in-list scans see across no-op ops and leading target prefixes (keeping one pass), and g_pass_unused_dc splits the pass
+// cleanly if a coalesced submission later touches an unloaded attachment (keeping one pass when usage stays unchanged).
+// Everything goes through the real NVN calls and the real queue; only nvn_queue_test_hold makes two submits wait together.
+#define P(name) ((NVNT_##name)nvn_lookup(#name))
+enum { PW = 64, PH = 64, PBYTES = PW * PH * 4, OTHER = 128, POOL_BYTES = 8 << 20, COLOR_OFF = 0x200000, DEPTH_OFF = 0x280000, OUT_OFF = 0x300000, COLOR2_OFF = 0x380000, DEPTH2_OFF = 0x480000 };
+static NVNdevice nv_device; static NVNqueue nv_queue; static NVNmemoryPool nv_pool; static NVNcommandBuffer nv_cmd;
+static NVNtexture nv_color, nv_depth, other_color, other_depth; static NVNprogram nv_green, nv_red; static uint8_t *nv_memory; static NVNbufferAddress nv_out;
+static void need(int ok, const char *what) { if (!ok) { fprintf(stderr, "FAIL: setup: %s\n", what); exit(2); } }
+static void nv_submit(int n, const NVNcommandHandle *h) { P(nvnQueueSubmitCommands)(&nv_queue, n, h); P(nvnQueueFlush)(&nv_queue); }
+static void nv_finish(void) {
+    NVNsync sync; P(nvnSyncInitialize)(&sync, &nv_device);
+    P(nvnQueueFenceSync)(&nv_queue, &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0); P(nvnQueueFlush)(&nv_queue);
+    NVNsyncWaitResult r = P(nvnSyncWait)(&sync, 5000000000ull); P(nvnSyncFinalize)(&sync);
+    need(r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED, "the submission completes");
+    need(!mtl_last_commit_error(), "the submission has no error");
+}
+static void nv_targets(const NVNtexture *c, const NVNtexture *d) { P(nvnCommandBufferSetRenderTargets)(&nv_cmd, 1, &c, NULL, d, NULL); }
+static void nv_begin(const NVNtexture *c, const NVNtexture *d, int size) {   // each list sets its own targets, viewport and scissor, as games do
+    P(nvnCommandBufferBeginRecording)(&nv_cmd); nv_targets(c, d);
+    const float viewport[] = {0, 0, size, size}; P(nvnCommandBufferSetViewports)(&nv_cmd, 0, 1, viewport); P(nvnCommandBufferSetScissor)(&nv_cmd, 0, 0, size, size);
+}
+static NVNcommandHandle nv_end(void) { return P(nvnCommandBufferEndRecording)(&nv_cmd); }
+static void nv_state(int color_writes, int depth_test, int depth_write, NVNdepthFunc func, int stencil_equal) {
+    NVNchannelMaskState m; P(nvnChannelMaskStateSetDefaults)(&m); P(nvnChannelMaskStateSetChannelMask)(&m, 0, color_writes, color_writes, color_writes, color_writes); P(nvnCommandBufferBindChannelMaskState)(&nv_cmd, &m);
+    NVNdepthStencilState s; P(nvnDepthStencilStateSetDefaults)(&s); P(nvnDepthStencilStateSetDepthTestEnable)(&s, depth_test); P(nvnDepthStencilStateSetDepthWriteEnable)(&s, depth_write); P(nvnDepthStencilStateSetDepthFunc)(&s, func);
+    P(nvnDepthStencilStateSetStencilTestEnable)(&s, stencil_equal); P(nvnDepthStencilStateSetStencilFunc)(&s, NVN_FACE_FRONT_AND_BACK, NVN_STENCIL_FUNC_EQUAL);
+    P(nvnCommandBufferBindDepthStencilState)(&nv_cmd, &s);
+    P(nvnCommandBufferSetStencilValueMask)(&nv_cmd, NVN_FACE_FRONT_AND_BACK, 0xff); P(nvnCommandBufferSetStencilRef)(&nv_cmd, NVN_FACE_FRONT_AND_BACK, 0x2d);
+}
+static void nv_draw(NVNprogram *p) { P(nvnCommandBufferBindProgram)(&nv_cmd, p, 3); P(nvnCommandBufferDrawArrays)(&nv_cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3); }
+static void nv_texture(NVNtexture *t, NVNformat format, int size, unsigned offset) {
+    NVNtextureBuilder b = {0}; P(nvnTextureBuilderSetDefaults)(&b); P(nvnTextureBuilderSetDevice)(&b, &nv_device); P(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D);
+    P(nvnTextureBuilderSetSize2D)(&b, size, size); P(nvnTextureBuilderSetFormat)(&b, format); P(nvnTextureBuilderSetStorage)(&b, &nv_pool, offset);
+    need(P(nvnTextureInitialize)(t, &b), "texture");
+}
+static void nv_program(NVNprogram *p, id<MTLLibrary> lib, NSString *fragment) {
+    NvProg *c = [NvProg new]; c->sh[0] = [NvShader new]; c->sh[0]->fn = [lib newFunctionWithName:@"v"];
+    c->sh[1] = [NvShader new]; c->sh[1]->stage = 1; c->sh[1]->rf.color_known = 1; c->sh[1]->rf.color_mask = 1; c->sh[1]->fn = [lib newFunctionWithName:fragment];
+    need(P(nvnProgramInitialize)(p, &nv_device), "program"); prog_t *t = (prog_t *)p; t->serial = nvn_new_serial(); serial_put(t->serial, c);
+}
+enum { LESS, GREATER, STENCIL, COLOR, SCENES };
+static const char *const scene_name[] = {"depth, LESS", "depth, GREATER", "stencil", "colour beside a scissor"};
+// What comes between the pass's first draw, which does not use the attachment, and the later one, which does
+enum { FINISH, TWO_SUBMITS, ONE_SUBMIT, EMPTY_DISPATCH, DISPATCH_NO_PROGRAM, SKIPPED_DRAW_TEXTURE, EMPTY_CLEAR_BUFFER, DEPTH_DROPPED, WAYS };
+static const char *const way_name[] = {"a finish (control)", "two submits, joined", "two lists of one submit", "an empty dispatch", "a dispatch without a program", "a DrawTexture switched off", "a ClearBuffer of 0 bytes", "the depth target unbound for a draw"};
+static void later_draw(int scene) {
+    nv_state(1, scene == LESS || scene == GREATER, 0, scene == GREATER ? NVN_DEPTH_FUNC_GREATER : NVN_DEPTH_FUNC_LESS, scene == STENCIL);
+    if (scene == COLOR) P(nvnCommandBufferSetScissor)(&nv_cmd, 0, 0, PW / 2, PH);
+    nv_draw(&nv_green);
+}
+static int open_pass_scene(int scene, int way, uint64_t *passes, uint64_t *loaded) {
+    // The frame so far: blue, depth .75, stencil 0x2d. The triangles are at depth .5
+    const float blue[] = {0, 0, 1, 1}, grey[] = {.3f, .4f, .5f, .6f};
+    nv_begin(&nv_color, &nv_depth, PW); P(nvnCommandBufferClearColor)(&nv_cmd, 0, blue, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .75f, 1, 0x2d, 0xff);
+    NVNcommandHandle h = nv_end(); nv_submit(1, &h); nv_finish();
+    // A pass on larger targets, as every frame has: it leaves its own contents in the GPU's tile memory
+    nv_begin(&other_color, &other_depth, OTHER); P(nvnCommandBufferClearColor)(&nv_cmd, 0, grey, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, scene == GREATER ? .1f : .2f, 1, 0x11, 0xff);
+    nv_state(1, 1, 1, NVN_DEPTH_FUNC_LESS, 0); nv_draw(&nv_red); h = nv_end(); nv_submit(1, &h); nv_finish();
+    // The first draw: red without a depth or stencil test, or (COLOR) depth only
+    NVNcommandHandle list[2]; int lists = 1;
+    nv_begin(&nv_color, &nv_depth, PW); nv_state(scene != COLOR, scene == COLOR, scene == COLOR, NVN_DEPTH_FUNC_ALWAYS, 0); nv_draw(&nv_red);
+    switch (way) {
+        case FINISH: case TWO_SUBMITS: case ONE_SUBMIT: list[0] = nv_end(); lists = 2; nv_begin(&nv_color, &nv_depth, PW); break;
+        case EMPTY_DISPATCH: P(nvnCommandBufferDispatchCompute)(&nv_cmd, 0, 1, 1); break;
+        case DISPATCH_NO_PROGRAM: P(nvnCommandBufferDispatchCompute)(&nv_cmd, 1, 1, 1); break;
+        case SKIPPED_DRAW_TEXTURE: {
+            const NVNdrawTextureRegion r = {0, 0, PW, PH};
+            P(nvnCommandBufferSetRenderEnable)(&nv_cmd, 0); P(nvnCommandBufferDrawTexture)(&nv_cmd, 0, &r, &r); P(nvnCommandBufferSetRenderEnable)(&nv_cmd, 1); break; }
+        case EMPTY_CLEAR_BUFFER: P(nvnCommandBufferClearBuffer)(&nv_cmd, nv_out, 0, 0); break;
+        case DEPTH_DROPPED: nv_targets(&nv_color, NULL); nv_draw(&nv_red); nv_targets(&nv_color, &nv_depth); break;
+    }
+    later_draw(scene);
+    list[lists - 1] = nv_end();
+    uint64_t p0 = g_stat_pass, l0 = g_bw_load;
+    nvn_queue_test_hold(1);
+    if (way == TWO_SUBMITS || way == FINISH) {
+        nv_submit(1, &list[0]);
+        if (way == FINISH) { nvn_queue_test_hold(0); nv_finish(); nvn_queue_test_hold(1); }
+        nv_submit(1, &list[1]);
+    } else nv_submit(lists, list);
+    nvn_queue_test_hold(0); nv_finish();
+    *passes = g_stat_pass - p0; *loaded = g_bw_load - l0;
+    const NVNcopyRegion region = {0, 0, 0, PW, PH, 1};
+    P(nvnCommandBufferBeginRecording)(&nv_cmd); P(nvnCommandBufferCopyTextureToBuffer)(&nv_cmd, &nv_color, NULL, &region, nv_out, 0); h = nv_end(); nv_submit(1, &h); nv_finish();
+    static const uint8_t green[4] = {0, 255, 0, 255}, red[4] = {255, 0, 0, 255}, blue8[4] = {0, 0, 255, 255};
+    int wrong = 0;
+    for (int y = 0; y < PH; y++) for (int x = 0; x < PW; x++)
+        wrong += !!memcmp(nv_memory + OUT_OFF + (y * PW + x) * 4, scene == GREATER ? red : scene == COLOR && x >= PW / 2 ? blue8 : green, 4);
+    return wrong;
+}
+static void open_pass_checks(id<MTLLibrary> lib) {
+    NVNdeviceBuilder db = {0}; P(nvnDeviceBuilderSetDefaults)(&db); need(P(nvnDeviceInitialize)(&nv_device, &db), "device");
+    NVNqueueBuilder qb = {0}; P(nvnQueueBuilderSetDefaults)(&qb); P(nvnQueueBuilderSetDevice)(&qb, &nv_device); need(P(nvnQueueInitialize)(&nv_queue, &qb), "queue");
+    need(!posix_memalign((void **)&nv_memory, getpagesize(), POOL_BYTES), "pool storage"); memset(nv_memory, 0, POOL_BYTES);
+    NVNmemoryPoolBuilder pb = {0}; P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetDevice)(&pb, &nv_device);
+    P(nvnMemoryPoolBuilderSetStorage)(&pb, nv_memory, POOL_BYTES); P(nvnMemoryPoolBuilderSetFlags)(&pb, 0x24); need(P(nvnMemoryPoolInitialize)(&nv_pool, &pb), "memory pool");
+    NVNbufferBuilder bb = {0}; NVNbuffer out; P(nvnBufferBuilderSetDefaults)(&bb); P(nvnBufferBuilderSetDevice)(&bb, &nv_device);
+    P(nvnBufferBuilderSetStorage)(&bb, &nv_pool, OUT_OFF, PBYTES); need(P(nvnBufferInitialize)(&out, &bb), "readback buffer"); nv_out = P(nvnBufferGetAddress)(&out);
+    static uint8_t control[1 << 18];
+    need(P(nvnCommandBufferInitialize)(&nv_cmd, &nv_device), "command buffer"); P(nvnCommandBufferAddCommandMemory)(&nv_cmd, &nv_pool, 0, COLOR_OFF); P(nvnCommandBufferAddControlMemory)(&nv_cmd, control, sizeof control);
+    nv_texture(&nv_color, NVN_FORMAT_RGBA8, PW, COLOR_OFF); nv_texture(&nv_depth, NVN_FORMAT_DEPTH32F_STENCIL8, PW, DEPTH_OFF);
+    nv_texture(&other_color, NVN_FORMAT_RGBA8, OTHER, COLOR2_OFF); nv_texture(&other_depth, NVN_FORMAT_DEPTH32F_STENCIL8, OTHER, DEPTH2_OFF);
+    nv_program(&nv_green, lib, @"green"); nv_program(&nv_red, lib, @"f");
+    for (int scene = 0; scene < SCENES; scene++) for (int way = 0; way < WAYS; way++) {
+        uint64_t passes, loaded; int wrong = open_pass_scene(scene, way, &passes, &loaded);
+        checks++; failed += wrong != 0;
+        printf("%s: %-24s %-36s wrong pixels %4d of %d, passes %llu, loaded %llu bytes\n", wrong ? "FAIL" : "ok  ", scene_name[scene], way_name[way], wrong, PW * PH, (unsigned long long)passes, (unsigned long long)loaded);
+        // In-list continuations stay in one pass; finish, error-skipped dispatch, and coalesced submits that begin using an unloaded attachment split cleanly into two
+        if (way == DEPTH_DROPPED)
+            CHECK(passes == 3, "dropping and restoring depth starts separate passes on this renderer");
+        else if (way == ONE_SUBMIT || way == EMPTY_DISPATCH || way == SKIPPED_DRAW_TEXTURE || way == EMPTY_CLEAR_BUFFER)
+            CHECK(passes == 1, "in-list continuation stays in one render pass");
+        else
+            CHECK(passes == 2, "finish, failed dispatch, or coalesced unloaded-attachment use splits into two passes");
+    }
+    // Two coalesced submits that both leave depth/stencil unused stay in one pass and still elide the depth/stencil loads
+    {
+        const float blue[] = {0, 0, 1, 1}, grey[] = {.3f, .4f, .5f, .6f};
+        nv_begin(&nv_color, &nv_depth, PW); P(nvnCommandBufferClearColor)(&nv_cmd, 0, blue, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .75f, 1, 0x2d, 0xff);
+        NVNcommandHandle h = nv_end(); nv_submit(1, &h); nv_finish();
+        nv_begin(&other_color, &other_depth, OTHER); P(nvnCommandBufferClearColor)(&nv_cmd, 0, grey, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .2f, 1, 0x11, 0xff);
+        nv_state(1, 1, 1, NVN_DEPTH_FUNC_LESS, 0); nv_draw(&nv_red); h = nv_end(); nv_submit(1, &h); nv_finish();
+        NVNcommandHandle l0, l1;
+        nv_begin(&nv_color, &nv_depth, PW); nv_state(1, 0, 0, NVN_DEPTH_FUNC_ALWAYS, 0); nv_draw(&nv_red); l0 = nv_end();
+        nv_begin(&nv_color, &nv_depth, PW); nv_state(1, 0, 0, NVN_DEPTH_FUNC_ALWAYS, 0); P(nvnCommandBufferSetScissor)(&nv_cmd, 0, 0, PW / 2, PH); nv_draw(&nv_green); l1 = nv_end();
+        uint64_t p0 = g_stat_pass, b0 = g_bw_load;
+        nvn_queue_test_hold(1); nv_submit(1, &l0); nv_submit(1, &l1); nvn_queue_test_hold(0); nv_finish();
+        CHECK(g_stat_pass - p0 == 1, "coalesced submits with matching unused attachments stay in one render pass");
+        CHECK(g_bw_load - b0 == PBYTES, "coalesced submits with unused depth/stencil still elide depth/stencil loads");
+        // Verify DRAM depth was preserved untouched by testing against .75 in a later pass
+        nv_begin(&nv_color, &nv_depth, PW); nv_state(1, 1, 0, NVN_DEPTH_FUNC_LESS, 0); nv_draw(&nv_green); h = nv_end(); nv_submit(1, &h); nv_finish();
+        const NVNcopyRegion region = {0, 0, 0, PW, PH, 1};
+        P(nvnCommandBufferBeginRecording)(&nv_cmd); P(nvnCommandBufferCopyTextureToBuffer)(&nv_cmd, &nv_color, NULL, &region, nv_out, 0); h = nv_end(); nv_submit(1, &h); nv_finish();
+        static const uint8_t green[4] = {0, 255, 0, 255};
+        int wrong = 0; for (int i = 0; i < PW * PH; i++) wrong += !!memcmp(nv_memory + OUT_OFF + i * 4, green, 4);
+        CHECK(wrong == 0, "DRAM depth preserved across coalesced pass with elided depth load");
+    }
+    // A coalesced submit that issues a scissored ClearColor (clear_color_tri -> rp_begin) after a depth-only pass with color DontCare splits cleanly and preserves pixels outside the scissor
+    {
+        const float blue[] = {0, 0, 1, 1}, green_f[] = {0, 1, 0, 1}, grey[] = {.3f, .4f, .5f, .6f};
+        nv_begin(&nv_color, &nv_depth, PW); P(nvnCommandBufferClearColor)(&nv_cmd, 0, blue, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .75f, 1, 0x2d, 0xff);
+        NVNcommandHandle h = nv_end(); nv_submit(1, &h); nv_finish();
+        nv_begin(&other_color, &other_depth, OTHER); P(nvnCommandBufferClearColor)(&nv_cmd, 0, grey, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .2f, 1, 0x11, 0xff);
+        nv_state(1, 1, 1, NVN_DEPTH_FUNC_LESS, 0); nv_draw(&nv_red); h = nv_end(); nv_submit(1, &h); nv_finish();
+        NVNcommandHandle l0, l1;
+        nv_begin(&nv_color, &nv_depth, PW); nv_state(0, 1, 1, NVN_DEPTH_FUNC_ALWAYS, 0); nv_draw(&nv_red); l0 = nv_end();
+        nv_begin(&nv_color, &nv_depth, PW); P(nvnCommandBufferSetScissor)(&nv_cmd, 0, 0, PW / 2, PH); P(nvnCommandBufferClearColor)(&nv_cmd, 0, green_f, 15); l1 = nv_end();
+        nvn_queue_test_hold(1); nv_submit(1, &l0); nv_submit(1, &l1); nvn_queue_test_hold(0); nv_finish();
+        const NVNcopyRegion region = {0, 0, 0, PW, PH, 1};
+        P(nvnCommandBufferBeginRecording)(&nv_cmd); P(nvnCommandBufferCopyTextureToBuffer)(&nv_cmd, &nv_color, NULL, &region, nv_out, 0); h = nv_end(); nv_submit(1, &h); nv_finish();
+        static const uint8_t green[4] = {0, 255, 0, 255}, blue8[4] = {0, 0, 255, 255};
+        int wrong = 0;
+        for (int y = 0; y < PH; y++) for (int x = 0; x < PW; x++)
+            wrong += !!memcmp(nv_memory + OUT_OFF + (y * PW + x) * 4, x < PW / 2 ? green : blue8, 4);
+        CHECK(wrong == 0, "coalesced scissored ClearColor preserves pixels beside scissor after elided color load");
+    }
+}
+static result run(int mode) { return run_then(mode, NOTHING); }
 int main(int argc,char **argv) { @autoreleasepool {
     int bench=argc>1&&!strcmp(argv[1],"--bench"); if(bench) { width=1920; height=1080; repeats=32; }
     mtl_init();
     color.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGBA8,.width=width,.height=height,.depth=1,.levels=1,.samples=1};
     depth.d=color.d; depth.d.format=NVN_FORMAT_DEPTH32F_STENCIL8;
     NSError *error=nil;
-    id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;vertex float4 v(uint n[[vertex_id]]){float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return float4(p[n],.5,1);}\nfragment float4 f(){return float4(1,0,0,1);} fragment void no_color(){}" options:nil error:&error];
+    id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;vertex float4 v(uint n[[vertex_id]]){float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return float4(p[n],.5,1);}\nfragment float4 f(){return float4(1,0,0,1);} fragment float4 green(){return float4(0,1,0,1);} fragment void no_color(){}" options:nil error:&error];
     CHECK(lib!=nil,"literal test shaders compile"); if (!lib) return 1;
     NvProg *pr=[NvProg new]; pr->sh[0]=[NvShader new]; pr->sh[1]=[NvShader new];
     pr->sh[0]->fn=[lib newFunctionWithName:@"v"]; pr->sh[1]->fn=[lib newFunctionWithName:@"f"];
@@ -112,50 +287,20 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(bench) printf("BENCH trial %d on_gpu_ms %.6f on_wall_ms %.6f saved_mb %.3f\n",case_id,on.gpu_ms,on.wall_ms,on.saved/1e6);
     }
     if (!bench) {
-        // Verify load elision (g_bw_load): bare OP_END has an uncertain pass boundary (nq_worker can coalesce another
-        // list into g_enc), so unused loads are preserved; an explicit pass boundary still elides unused loads.
-        uint64_t l0 = g_bw_load;
-        result r_nc = run(NO_COLOR_OUTPUT);
-        CHECK(g_bw_load - l0 == 576, "bare OP_END preserves attachment loads when pass boundary is uncertain");
-        CHECK(r_nc.color[0] == 0 && r_nc.color[3] == 255 && r_nc.stencil[0] == 0x2d, "bare OP_END preserves DRAM color and stencil");
-
-        // Explicit pass boundary (deferred unbind drained at OP_END): unused color and stencil loads are elided.
-        {
-            static uint64_t f_ub = 900; mtl_set_frame(++f_ub);
-            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
-            S.ds = (ds_st){.dt = 1, .df = NVN_DEPTH_FUNC_LESS};
-            struct {
-                op_hdr rt_h; p_set_rt rt;
-                op_hdr pr_h; p_bind_program pr;
-                op_hdr draw_h; p_draw draw;
-                op_hdr unb_h; p_set_rt unb;
-                op_hdr end;
-            } code = {0};
-            code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
-            code.rt = (p_set_rt){.n = 1, .depth = &depth}; code.rt.color[0] = &color;
-            code.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
-            code.pr = (p_bind_program){&no_color_program, 3};
-            code.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
-            code.draw = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
-            code.unb_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
-            code.end = (op_hdr){OP_END, sizeof(op_hdr)};
-            uint64_t lb = g_bw_load;
-            mtl_exec_rest(NULL, 0);
-            mtl_exec((const uint8_t *)&code);
-            rp_end();
-            uint64_t loaded = g_bw_load - lb;
-            id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
-            id<MTLBuffer> sb = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-            [blit() copyFromTexture:tex_mtl(&color) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
-            [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:sb destinationOffset:0 destinationBytesPerRow:8 destinationBytesPerImage:64 options:MTLBlitOptionStencilFromDepthStencil];
-            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "explicit-unbind load elision submission completes");
-            const uint8_t *px = rb.contents, *st = sb.contents;
-            CHECK(loaded == 256, "unused color and stencil attachments skip DRAM tile loads when unbind closes pass");
-            CHECK(px[0] == 0 && px[3] == 255 && st[0] == 0x2d, "unused DontCare load+store preserves DRAM color and stencil");
+        // Verify load elision (g_bw_load): unused attachments skip DRAM tile loads while preserving pixels,
+        // both when the pass ends inside its command list (unbind, other targets) and when it ends at OP_END (backed by g_pass_unused_dc if coalesced).
+        static const struct { int next; uint64_t loaded; const char *name; } ends[] = {{UNBIND, 256, "an unbind"}, {OTHER_TARGETS, 256, "other targets"}, {NOTHING, 256, "the end of the list"}};
+        for (int i = 0; i < 3; i++) {
+            uint64_t l0 = g_bw_load;
+            result r_nc = run_then(NO_COLOR_OUTPUT, ends[i].next); uint64_t loaded = g_bw_load - l0;
+            printf("depth-only draw, then %s: loaded %llu bytes, expected %llu\n", ends[i].name, (unsigned long long)loaded, (unsigned long long)ends[i].loaded);
+            CHECK(loaded == ends[i].loaded, "unused color and stencil attachments skip DRAM tile loads (only read depth loads)");
+            CHECK(r_nc.color[0] == 0 && r_nc.color[3] == 255 && r_nc.stencil[0] == 0x2d, "unused DontCare load+store preserves DRAM color and stencil");
         }
 
         // Coalesced second command list and zero-sized mid-pass dispatch: an 8x8 green image receiving a no-color draw
-        // followed by a half-width red draw in the same open render pass must preserve all 32 untouched green pixels.
+        // followed by a half-width red draw must preserve all 32 untouched green pixels (splitting cleanly on coalesced
+        // color use via g_pass_unused_dc, and staying in one pass across a zero-sized mid-pass dispatch).
         for (int scenario = 0; scenario < 2; scenario++) {
             static uint64_t f_coal = 950; mtl_set_frame(++f_coal);
             state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
@@ -229,7 +374,7 @@ int main(int argc,char **argv) { @autoreleasepool {
                 mtl_exec((const uint8_t *)&list);
             }
             rp_end();
-            CHECK(g_stat_pass == p0 + 1, scenario == 0 ? "coalesced lists stay in one render pass" : "zero-sized dispatch stays in one render pass");
+            CHECK(g_stat_pass == p0 + (scenario == 0 ? 2 : 1), scenario == 0 ? "coalesced list touching elided colour splits into two passes" : "zero-sized dispatch stays in one render pass");
             id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
             [blit() copyFromTexture:tex_mtl(&color) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
             CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pixel-preservation submission completes");
@@ -246,5 +391,6 @@ int main(int argc,char **argv) { @autoreleasepool {
                 : "zero-sized mid-pass dispatch preserves all 32 untouched green pixels");
         }
     }
+    if (!bench) open_pass_checks(lib);
     printf("UNWRITTEN_STORE %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

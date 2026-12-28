@@ -138,6 +138,7 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     for (int k = 0; k < GEO_CAPTURE_WORDS; k++) gc.slot[k] = (int16_t)k;   // every word, in order
     memcpy((uint8_t *)output.contents + offset, &gc, sizeof gc);
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = 1, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
+    ub_padded_prepare_sh(vs, 0, 1);
     vbuf_prepare(&vs->rf, &range, NULL);   // the vertices the capture reads: streams it reads past get zeros there (vbuf_need)
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
@@ -1438,6 +1439,8 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
         int r = geo_prep(pr, dw, di, &g_geo_run[n], 0, 0);
         if (r <= 0) break;
         if (g_nlc && ((g_geo_run[n].capture_words && lc_stage_conflicts(g_geo_run[n].vs, 0)) || lc_stage_conflicts(g_geo_run[n].gs, 2))) break;
+        // The shared capture encoder cannot be interrupted by an opaque uniform copy.
+        if (g_geo_run[n].capture_words && ub_padded_prepare_sh(g_geo_run[n].vs, 0, 0)) break;
         g_geo_run[n].why = why;
         if (geo_run_conflict(&run, &g_geo_run[n].access)) { g_geo_dependency_splits++; break; }
         geo_run_note(&run, &g_geo_run[n].access);
@@ -1680,6 +1683,8 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
         enc_c_dispatch(ce0, MTLSizeMake(1, 1, 1), MTLSizeMake(tn, 1, 1));
     }
     enc_c_end(ce0);
+    ub_padded_prepare_sh(vs, 0, 1);
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
 
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
@@ -1694,6 +1699,8 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
     enc_r_draw_indirect(re, MTLPrimitiveTypePoint, cap_args_gpu);
     enc_r_end(re);
 
+    ub_padded_prepare_sh(j.gs, 2, 1);
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTL4ComputeCommandEncoder> ce1 = enc_c_begin();
     geo_gs_gpu(ce1, &j, pack);
     enc_c_end(ce1);
@@ -1720,6 +1727,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         if (j0->capture_words) lc_resolve_stage(j0->vs, 0);
         if (g_nlc) lc_resolve_stage(j0->gs, 2);
     }
+    if (j0->capture_words) ub_padded_prepare_sh(j0->vs, 0, 1);
     id<MTLComputePipelineState> __strong *pack = geo_pack_psos(); if (!pack) return;
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
@@ -1737,6 +1745,11 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         if (i) {
             const uint8_t *p; op_hdr h; const void *a;
             while (op_next(&cur, &p, &h, &a) && p != g_geo_run[i].op) state_op(h.op, a);
+        }
+        if (ub_padded_prepare_sh(g_geo_run[i].gs, 2, 0)) {
+            if (ce) { enc_c_end(ce); ce = nil; }
+            ub_padded_prepare_sh(g_geo_run[i].gs, 2, 1);
+            if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
         }
         if (!ce) ce = enc_c_begin();
         geo_gs_one(ce, &g_geo_run[i]);

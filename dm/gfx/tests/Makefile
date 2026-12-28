@@ -979,9 +979,9 @@ t_image_attachment_store: $(OBJ_DIR)/t/t_image_attachment_store.m.o $(MTL_T_OBJ)
 check_t_image_attachment_store: RUN_ENV = MTL_DEBUG_LAYER=1
 t_image_primitive_id: $(OBJ_DIR)/t/t_image_primitive_id.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-t_unwritten_store: $(OBJ_DIR)/t/t_unwritten_store.m.o $(MTL_T_OBJ)
+t_unwritten_store: $(OBJ_DIR)/t/t_unwritten_store.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-check_t_unwritten_store: RUN_ENV = MTL_DEBUG_LAYER=1
+check_t_unwritten_store: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1
 t_upgrade_alias: $(OBJ_DIR)/t/t_upgrade_alias.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_upgrade_alias: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -1410,6 +1410,15 @@ check_t_ub_snap: t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=2 DM_NVN_ENC_THREAD=1 ./t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_ub_snap
+
+# Short-bound uniform buffer padding (ub_padded) GPU-write coherence (issue #4510)
+t_ub_padded: $(OBJ_DIR)/t/t_ub_padded.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_ub_padded
+check_t_ub_padded: t_ub_padded
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_PARTIAL=1 ./t_ub_padded
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_PARTIAL=0 DM_NVN_UB_DEFER=0 ./t_ub_padded
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=0 ./t_ub_padded
 
 # Submit-time buffer-to-texture upload snapshots (DM_NVN_B2T_SNAP, issue #3711)
 t_b2t_snap: $(OBJ_DIR)/t/t_b2t_snap.m.o $(MTL_T_NOHLE_OBJ)

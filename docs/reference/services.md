@@ -2487,6 +2487,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** guest reads of the system counter (the `cntpct` gate, `svc GetSystemTick`) now wait while the app is in the background (`hle_os.c` `guest_clock_read_wait`); host work and the keyboard freeze ([The software keyboard blocks only its caller](#the-software-keyboard-blocks-only-its-caller)) keep the frozen clock.
 - **Found on:** [Super Mario Galaxy 2](../../dm/games/0100FD8022DAA000/README.md) (one of two causes; the other is [Focus handling mode decides whether focus changes are notified](#focus-handling-mode-decides-whether-focus-changes-are-notified)).
 
+### A 32-bit game runs on while it is suspended
+
+- **Symptom:** a 32-bit game in the background, behind an applet that suspends it, or in the Mac's focus pause keeps its threads busy, and its frame pacing measures frame times of 0. On its return it may freeze, as a 64-bit game did ([Guest clock reads wait while the app is in the background](#guest-clock-reads-wait-while-the-app-is-in-the-background)).
+- **Cause:** the host suspends a game by freezing its clock and holding its threads at their next counter read or system call. Both waits are in the 64-bit gate (`gate_dispatch`, `hle.c`). Translated 32-bit code enters through `arm32_read_cntpct` and `arm32_svc_dispatch`, which had neither: the clock stopped and the threads ran on. Only `GetSystemTick` as a system call waited, in `svc_dispatch`.
+- **Fix:** general (`hle_arm32.c`): the 32-bit counter read waits (`guest_clock_wait`), and a system call waits before it returns to the game (`guest_applet_wait`), each for the same reasons as in the 64-bit gate. Its counter reads are still not counted in `dm_clock_reads`, so the clock waits' prediction ([Clock waits sleep to their predicted end](threads.md#clock-waits-sleep-to-their-predicted-end)) stays off for a 32-bit game.
+- **Check:** `t_arm32_memory` ("the game suspended"): a counter read, `SleepThread` and an IPC request under each of the five reasons, a thread in host work, and a frame loop that goes to the background for 0.2 s. Before, nothing was held, and about 70 of its 100 frames measured 0.
+- **Found on:** reading the code; no game was run and no report is known.
+
 ### Cryptographically random bytes
 
 - **Symptom:** abort in `sm::Initialize` under `nn::crypto::GenerateCryptographicallyRandomBytes` (Unicorn Overlord: `std::random_device` → the `sdk`'s own `getentropy` → `InitializeCsrng`; Z-A: the first call in `nnMain`, `main+0x1734b4`).

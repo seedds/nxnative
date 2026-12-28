@@ -167,7 +167,9 @@ uint32_t arm32_call(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, u
     return arm32_call6(fn_addr32, r0, r1, r2, r3, 0, 0);
 }
 
-uint64_t arm32_read_cntpct(void) { return guest_ticks(); }
+// The counter read of translated code (MRRC). It waits while the game is suspended, as the cntpct gate of a 64-bit game does (hle.c gate_dispatch), or two frames read the same time.
+// Not counted in dm_clock_reads: that would turn on the clock waits' prediction (hle_thread.c clock_wait), which no 32-bit game has been tried with
+uint64_t arm32_read_cntpct(void) { guest_clock_wait(); return guest_ticks(); }
 
 static const char *arm32_pc_desc(uint32_t pc, uint32_t *out_off) {
     arm32_mod_desc_t *d = g_arm32_mod_dir[pc >> 16];
@@ -213,7 +215,7 @@ static inline uint32_t host_to_g32(uint64_t a) {
     return (uint32_t)a;
 }
 
-void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
+static void svc_adapt(uint32_t num, arm32_ctx_t *ctx) {
     uint64_t r[32] = {0};
     uint32_t *g = ctx->r;
     switch (num) {
@@ -411,6 +413,8 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         return;
     }
 }
+// A system call of translated code. While an applet or the Mac's focus pause suspends the game its thread stays here, as in the SVC gate of a 64-bit game (hle.c gate_dispatch)
+void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) { svc_adapt(num, ctx); guest_applet_wait(); }
 
 // ---- 32-bit <-> 64-bit HLE / OpenGL ABI Bridge ----
 

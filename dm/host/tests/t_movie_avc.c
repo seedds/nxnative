@@ -612,7 +612,11 @@ static void output_notifications(void) {
         movie_test_wait(&output);
         assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left));
         assert(idx == i && pts == i * 33333 && left == 3 - i && flags == (i == 3 ? 4u : 0u));
+        // Deliver Acquire's re-arm before Release (as happens while GetOutputBuffer copies a frame), then fence again:
+        // Release must not fire a second event for the same queued output.
+        if (left) { md_defer_at(&marker, 3, now_ns()); movie_test_wait(&fence); }
         assert(md_rel(&d, idx));
+        if (left) { md_defer_at(&marker, 3, now_ns()); movie_test_wait(&fence); }
     }
     assert(h_movie_AcqOut(self, &idx, &pts, &flags, &left) == MD_NO_OUTPUT && idx == -1 && !left);
     md_defer_at(&marker, 3, now_ns()); movie_test_wait(&fence);
@@ -859,9 +863,23 @@ static void cpu_video_output_port(void) {
     assert(!h_movie_GetOut(self, 0, &buf) && dst[0] == 24);
     for (int p = 1; p < MD_NOUT_VIDEO_CPU; p++) assert(!h_movie_GetOut(self, p, &buf) && dst[0] == 20 + p);
 
+    // Releasing a second index while the port already has room must not fire a duplicate output event after the first release's event was delivered.
+    assert(!h_movie_RelOut(self, 1));
+    md_defer_at(&marker, 3, now_ns()); movie_test_wait(&fence);
+    assert(output.count == MD_NOUT_VIDEO_CPU + 2 && output.signalled);
+    assert(!h_movie_RelOut(self, 2));
+    md_defer_at(&marker, 3, now_ns()); movie_test_wait(&fence);
+    assert(output.count == MD_NOUT_VIDEO_CPU + 2 && output.signalled);
+    movie_test_wait(&output);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 1 && pts == 5000 && !flags && left == 1);
+    assert(!h_movie_GetOut(self, 1, &buf) && dst[0] == 25);
+    movie_test_wait(&output);
+    assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left) && idx == 2 && pts == 6000 && !flags && left == 0);
+    assert(!h_movie_GetOut(self, 2, &buf) && dst[0] == 26);
+
     // Drain remaining pictures and EOS rotating releases across indices 0..3.
-    int next_rel = 1;
-    for (int f = 5; f <= 8; f++) {
+    int next_rel = 3;
+    for (int f = 7; f <= 8; f++) {
         int r = next_rel; next_rel = (next_rel + 1) % MD_NOUT_VIDEO_CPU;
         assert(!h_movie_RelOut(self, r));
         movie_test_wait(&output);
@@ -872,6 +890,8 @@ static void cpu_video_output_port(void) {
     }
     for (int p = 0; p < MD_NOUT_VIDEO_CPU; p++) assert(!h_movie_RelOut(self, p));
     assert(h_movie_AcqOut(self, &idx, &pts, &flags, &left) == MD_NO_OUTPUT && !d.ncli && !d.noutq);
+    md_defer_at(&marker, 3, now_ns()); movie_test_wait(&fence);
+    assert(output.count == 9 && !output.signalled);
 
     // Flush unbinds held indices while preserving the last picture for a post-Flush GetOutputBuffer; Stop clears it.
     assert(!h_movie_Flush(self));

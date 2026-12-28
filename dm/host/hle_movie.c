@@ -1428,11 +1428,15 @@ static int md_rel(mdec_t *d, int i) {
     int s = md_out_slot_locked(d, i, 0);
     int held = s >= 0 && d->out[s].cli;
     if (held && d->out[s].rnd) d->tex_rel = 1;   // this client releases what it rendered: md_rendered leaves its slots to it
+    int was_full = 0;
     if (held) {
+        was_full = d->nout_cli && d->ncli >= d->nout_cli;
         d->out[s].used = 0; d->out[s].pic = 0; d->out[s].cli = 0; d->out[s].rnd = 0;
         if (d->nout_cli) { d->cli_slot[i] = 0; d->cli_last[i] = 0; d->ncli--; }
     }
-    int queued = d->npend, drain = d->avc_drain || d->avc_due, sig_out = held && md_out_can_signal(d);
+    // Only a release that frees a slot on a full client-visible output port unblocks a queued output;
+    // otherwise md_pump or h_movie_AcqOut already signalled for it, and signalling again fires a duplicate event.
+    int queued = d->npend, drain = d->avc_drain || d->avc_due, sig_out = was_full && d->started && md_out_can_signal(d);
     pthread_mutex_unlock(&d->mu);
     MD_TRACE(d, 13, "release output index %d%s (%d packets queued%s)", i, held ? "" : ": not held by the client, nothing to release", queued, drain ? ", H.264 pictures draining" : "");
     if (sig_out) md_pump_ev(d, 1);

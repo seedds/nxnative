@@ -835,7 +835,7 @@ t_pkg_edges_oom: $(OBJ_DIR)/t/t_pkg_edges_oom.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_pso_admission
 check_t_pso_admission: t_pso_admission
-	@for mode in aggregate fragmented empty unknown map-fail exact ample native; do ./t_pso_admission $$mode || exit $$?; done
+	@for mode in aggregate fragmented empty unknown map-fail exact ample native os-rules bundle-os-mismatch device-os-mismatch; do ./t_pso_admission $$mode || exit $$?; done
 t_pso_stall: $(OBJ_DIR)/t/t_pso_stall.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_pso_stall: RUN_ENV = MTL_DEBUG_LAYER=1

@@ -20639,15 +20639,44 @@ static NSArray<id<MTL4Archive>> *g_arch_bundles; static NSString *g_bundle_dir; 
 static int g_pre_tool, g_pre_export; static NSString *g_pre_out; static _Atomic int g_pre_warm_failed;
 static NSUInteger g_prewarm_files; static NSMutableArray<id<MTL4Archive>> *g_prewarm_open;   // g_prewarm_open: the prewarm files, which g_arch_ix names without owning them
 // The ranges of an archive file that Metal reads when it opens it (arch_open) and the pipeline stage kinds present in its __TEXT sections: rd collects them while the container is checked, rd == NULL only checks
-typedef struct { uint64_t off[64], len[64]; int n; uint8_t kinds; } arch_reads;
+typedef struct { uint64_t off[64], len[64]; int n; uint8_t kinds; uint8_t os_bad; uint32_t bad_plat, bad_minos; } arch_reads;
 static void arch_reads_add(arch_reads *rd, uint64_t off, uint64_t len) { if (rd && len && rd->n < 64) { rd->off[rd->n] = off; rd->len[rd->n++] = len; } }
+// Metal opens a pipeline archive only when a GPU slice's LC_BUILD_VERSION matches the running platform and OS major version, with minos <= running OS version (verified on macOS 27.3.1:
+// 27.0/27.2/27.3 open; 26.0, 27.3.2 and 27.4 fail with "deployment target ... is not compatible with current OS"; iPadOS 26.7 refuses 27.0 archives, issue #3561).
+static int arch_os_match(uint32_t platform, uint32_t minos) {
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    if (os.majorVersion <= 0) return 1;
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    if (NSProcessInfo.processInfo.isiOSAppOnMac) return 1;
+    const uint32_t host_plat = PLATFORM_IOS;
+#elif TARGET_OS_SIMULATOR
+    const uint32_t host_plat = PLATFORM_IOSSIMULATOR;
+#else
+    const uint32_t host_plat = PLATFORM_MACOS;
+#endif
+    if (platform && platform != host_plat) return 0;
+    if (!minos) return 1;
+    uint32_t os_maj = (uint32_t)os.majorVersion;
+    uint32_t os_min = os.minorVersion < 0 ? 0 : (uint32_t)MIN(os.minorVersion, 255);
+    uint32_t os_pat = os.patchVersion < 0 ? 0 : (uint32_t)MIN(os.patchVersion, 255);
+    uint32_t os_ver = (os_maj << 16) | (os_min << 8) | os_pat;
+    return (minos >> 16) == os_maj && minos <= os_ver;
+}
+static NSError *arch_os_error(const arch_reads *rd) {
+    const char *pn = rd->bad_plat == PLATFORM_IOS ? "iOS" : rd->bad_plat == PLATFORM_MACOS ? "macOS" : "platform";
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    NSString *msg = [NSString stringWithFormat:@"deployment target %s %u.%u.%u in archive is not compatible with current OS %ld.%ld.%ld",
+                     pn, rd->bad_minos >> 16, (rd->bad_minos >> 8) & 0xff, rd->bad_minos & 0xff,
+                     (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion];
+    return [NSError errorWithDomain:@"dm.nvn.pso" code:1 userInfo:@{NSLocalizedDescriptionKey: msg}];
+}
 // Metal's loader crashes on malformed containers rather than returning an error. Check the GPU image's load commands and referenced file ranges, including every slice of a
-// universal archive, before giving it to Metal. This checks the container, not the compiler's private payload: Metal still decides whether this system can use its binaries.
-static int arch_macho_ok(int fd, uint64_t off, uint64_t size, arch_reads *rd) {
+// universal archive, before giving it to Metal. Also records whether the slice's LC_BUILD_VERSION matches the running OS (slices with no LC_BUILD_VERSION stay compatible).
+static int arch_macho_ok(int fd, uint64_t off, uint64_t size, arch_reads *rd, int *slice_os_ok) {
     struct mach_header_64 h;
     if (size < sizeof h || pread(fd, &h, sizeof h, (off_t)off) != sizeof h || h.magic != MH_MAGIC_64 || h.filetype != MH_GPU_EXECUTE ||
         !h.ncmds || h.sizeofcmds > size - sizeof h || h.ncmds > h.sizeofcmds / sizeof(struct load_command)) return 0;
-    uint64_t pos = sizeof h, end = pos + h.sizeofcmds; int pipeline = 0;
+    uint64_t pos = sizeof h, end = pos + h.sizeofcmds; int pipeline = 0, os_ok = 1;
     for (uint32_t i = 0; i < h.ncmds; i++) {
         struct load_command lc;
         if (end - pos < sizeof lc || pread(fd, &lc, sizeof lc, (off_t)(off + pos)) != sizeof lc || lc.cmdsize < sizeof lc || lc.cmdsize > end - pos) return 0;
@@ -20671,21 +20700,34 @@ static int arch_macho_ok(int fd, uint64_t off, uint64_t size, arch_reads *rd) {
             struct note_command n;
             if (lc.cmdsize < sizeof n || pread(fd, &n, sizeof n, (off_t)(off + pos)) != sizeof n || n.offset > size || n.size > size - n.offset) return 0;
             if (n.size && !memcmp(n.data_owner, "AIR_PIPELINE", sizeof "AIR_PIPELINE")) pipeline = 1;
+        } else if (lc.cmd == LC_BUILD_VERSION) {
+            struct build_version_command bv;
+            if (lc.cmdsize < sizeof bv || pread(fd, &bv, sizeof bv, (off_t)(off + pos)) != sizeof bv) return 0;
+            if (!arch_os_match(bv.platform, bv.minos)) {
+                os_ok = 0;
+                if (rd && !rd->bad_plat && !rd->bad_minos) { rd->bad_plat = bv.platform; rd->bad_minos = bv.minos; }
+            }
         }
         pos += lc.cmdsize;
     }
+    if (slice_os_ok) *slice_os_ok = os_ok;
     return pos == end && pipeline;
 }
 static int arch_container_ok(int fd, uint64_t size, arch_reads *rd) {
     struct fat_header h;
     if (size < sizeof h || pread(fd, &h, sizeof h, 0) != sizeof h) return 0;
-    if (h.magic == MH_MAGIC_64) return arch_macho_ok(fd, 0, size, rd);
+    if (h.magic == MH_MAGIC_64) {
+        int os_ok = 1;
+        if (!arch_macho_ok(fd, 0, size, rd, &os_ok)) return 0;
+        if (!os_ok && rd) rd->os_bad = 1;
+        return 1;
+    }
     // The serializer's 0xcbfebabe wrapper uses fat_arch entries and includes a Metal library slice beside the GPU images.
     int metal = h.magic == OSSwapBigToHostInt32(0xcbfebabe), wide = h.magic == OSSwapBigToHostInt32(FAT_MAGIC_64);
     if (!metal && !wide && h.magic != OSSwapBigToHostInt32(FAT_MAGIC)) return 0;
     uint32_t n = OSSwapBigToHostInt32(h.nfat_arch); uint64_t ent = wide ? sizeof(struct fat_arch_64) : sizeof(struct fat_arch);
     if (!n || n > (size - sizeof h) / ent) return 0;
-    uint64_t table = sizeof h + n * ent; int gpu = 0;
+    uint64_t table = sizeof h + n * ent; int gpu = 0, any_os_ok = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint64_t off, len;
         if (wide) {
@@ -20703,10 +20745,12 @@ static int arch_container_ok(int fd, uint64_t size, arch_reads *rd) {
             if (len < sizeof lib || pread(fd, lib, sizeof lib, (off_t)off) != sizeof lib || lib[2] != len) return 0;
             for (int j = 3; j < 11; j += 2) if (lib[j] > len || lib[j + 1] > len - lib[j]) return 0;
         } else {
-            if (!arch_macho_ok(fd, off, len, rd)) return 0;
-            gpu = 1;
+            int os_ok = 1;
+            if (!arch_macho_ok(fd, off, len, rd, &os_ok)) return 0;
+            gpu = 1; if (os_ok) any_os_ok = 1;
         }
     }
+    if (gpu && !any_os_ok && rd) rd->os_bad = 1;
     return gpu;
 }
 static uint64_t arch_file_size(NSString *path, arch_reads *rd) {   // validated file size, or 0; rd: what the open reads, or NULL
@@ -20728,6 +20772,8 @@ static int arch_file_ok(NSString *path) { return arch_file_check(path, NULL); }
 static id<MTL4Archive> arch_open(NSString *path, NSError **err) {
     arch_reads rd = {0};
     if (!arch_file_check(path, &rd)) return nil;
+    // Match arch_admit's OS check so unbudgeted OS-incompatible archives never reach Metal or waste readahead I/O (and device files are still retired by pso4_init_once).
+    if (rd.os_bad) { if (err) *err = arch_os_error(&rd); return nil; }
     int fd = open(path.fileSystemRepresentation, O_RDONLY);
     if (fd >= 0) {
         enum { CH = 8 << 20 }; size_t first[65] = {0}, *fp = first; const arch_reads *r = &rd;   // first[i]: the first 8 MB piece of range i
@@ -20800,10 +20846,12 @@ static int arch_admit(ArchPlan *plan, NSString *device) {
         NSString *p = [device stringByAppendingPathComponent:n];
         if (!arch_keys_old(arch_keys_path(p))) [paths addObject:p];   // obsolete indexes are retired before any device file is opened
     }
-    uint64_t bytes = 0, pg = (uint64_t)getpagesize(); unsigned files = 0;
+    uint64_t bytes = 0, os_skipped_bytes = 0, pg = (uint64_t)getpagesize(); unsigned files = 0, os_skipped = 0;
     for (NSString *p in paths) {
-        // Malformed or missing files never reach Metal (arch_open), so they need no mapping budget.
-        uint64_t n = arch_file_size(p, NULL); if (!n) continue;
+        // Malformed, missing, or OS-incompatible files never reach Metal (arch_open), so they need no mapping budget (issue #3561: incompatible bundled archives must not crowd out valid device archives or block post-upgrade device retirement).
+        arch_reads rd = {0};
+        uint64_t n = arch_file_size(p, &rd); if (!n) continue;
+        if (rd.os_bad) { os_skipped++; if (n <= UINT64_MAX - os_skipped_bytes) os_skipped_bytes += n; continue; }
         if (n > UINT64_MAX - (pg - 1)) return 0;
         n = (n + pg - 1) / pg * pg;
         if (n > UINT64_MAX - bytes) return 0;
@@ -20816,8 +20864,13 @@ static int arch_admit(ArchPlan *plan, NSString *device) {
     // simultaneous opens without assuming that fragmented free space can fit their mappings. Even an empty cache must leave room for the compiler and its later captures.
     const uint64_t reserve = 2ull << 30;
     int ok = bytes <= largest && reserve <= largest - bytes;
-    MLOG("archive admission: %u files, %.1f MiB; free address space %.1f MiB, largest gap %.1f MiB, runtime reserve %.1f MiB: %s", files, bytes / 1048576.0,
-         free / 1048576.0, largest / 1048576.0, reserve / 1048576.0, ok ? "Metal 4" : "pipelines through the MTLDevice, no archives, prebuild or captures");
+    if (os_skipped)
+        MLOG("archive admission: %u files, %.1f MiB (%u incompatible with this OS, %.1f MiB, skipped); free address space %.1f MiB, largest gap %.1f MiB, runtime reserve %.1f MiB: %s",
+             files, bytes / 1048576.0, os_skipped, os_skipped_bytes / 1048576.0,
+             free / 1048576.0, largest / 1048576.0, reserve / 1048576.0, ok ? "Metal 4" : "pipelines through the MTLDevice, no archives, prebuild or captures");
+    else
+        MLOG("archive admission: %u files, %.1f MiB; free address space %.1f MiB, largest gap %.1f MiB, runtime reserve %.1f MiB: %s", files, bytes / 1048576.0,
+             free / 1048576.0, largest / 1048576.0, reserve / 1048576.0, ok ? "Metal 4" : "pipelines through the MTLDevice, no archives, prebuild or captures");
     return ok;
 }
 // Parses "<gpu>-part-<NN>-of-<MM>.mtl4a" (1 <= NN <= MM, MM >= 2, digits only); returns 1 on match
@@ -24728,8 +24781,9 @@ static void arch_adopt_files(int prebuilt_only) {
     }];
     uint64_t bytes = 0, pg = (uint64_t)getpagesize(); unsigned files = 0;
     for (NSString *n in names) {
-        uint64_t sz = arch_file_size([g_arch_dir stringByAppendingPathComponent:n], NULL);
-        if (!sz) continue;
+        arch_reads rd = {0};
+        uint64_t sz = arch_file_size([g_arch_dir stringByAppendingPathComponent:n], &rd);
+        if (!sz || rd.os_bad) continue;
         if (sz > UINT64_MAX - (pg - 1)) return;
         sz = (sz + pg - 1) / pg * pg;
         if (sz > UINT64_MAX - bytes) return;

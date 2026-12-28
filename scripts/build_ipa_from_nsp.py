@@ -5566,7 +5566,10 @@ def _main(args, cleanup):
     ipa_env['DM_SHOW_FPS'] = '1' if show_fps else '0'
     gpus = ios_gpus(gpu_opt)
     ipa_env['DM_PSO_GPUS'] = gpus
-    if gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; omit --gpu or pass --gpu none to leave it out)"}')
+    if gfx == 'nvn':
+        ios_min = ipa_env.get('DM_PSO_IOS_MIN', '').strip()
+        os_note = f', target iOS {ios_min}' if ios_min else ', target iOS SDK major (set DM_PSO_IOS_MIN=<major>.0 for another iOS/iPadOS major version)'
+        say(f'pipeline archive: {"none, the device builds the bases on its first start (--gpu g18p builds one)" if gpus == "none" else gpus + f" (made on this Mac with metal-tt{os_note}; omit --gpu or pass --gpu none to leave it out)"}')
     if show_fps: say('frame-rate counter: on (DM_SHOW_FPS=0 in the app\'s Documents/env.txt turns it off)')
     if programs:   # one app holding every program of the game (build_ipa.sh PROGRAMS_TSV)
         tsv = work / 'ipa_programs.tsv'; ipa_env['PROGRAMS_TSV'] = str(tsv)

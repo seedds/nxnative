@@ -16,7 +16,7 @@ typedef struct {
     int on, miss;
     uint32_t prims, groups_x, instances;
     uint64_t ind_grid, mdx_cnt, ib_guest, ib_len, ib_pgen, ib_vgen;
-    int mdx_i;
+    int mdx_i, ib_staged;   // ib_staged: tpl.ib is mdx_run_core's compacted copy of a sparse index buffer, not looked up again
     pvm_block tpl;   // draw descriptor template (written to arena in pv_mesh_encode, also reused by pv_mdx_next)
     __unsafe_unretained id<MTLFunction> mfn;
     __unsafe_unretained id<MTLRenderPipelineState> ps;
@@ -267,8 +267,10 @@ static int pv_mdx_next(const p_draw *dw, const p_draw_idx *di) {
         || g_pvm_mdxc.tpl.prim != (uint32_t)prim || g_pvm_mdxc.tpl.itype != isz || g_pvm_mdxc.ibuf != ibuf
         || (ibuf && (g_pvm_mdxc.pgen != pool_gen_cur() || g_pvm_mdxc.vgen != atomic_load_explicit(&g_vbuf_gen, memory_order_acquire)))
         || passdump()) return 0;
-    uint64_t out = 0;
-    if (!mdx_find_ex(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.words, i, &out) || !out) return 0;
+    uint64_t out = 0, sib_ig = 0;
+    int sp = di && di->itype >= 1 && ib_is_sparse(ibuf);
+    if (!mdx_find_sib(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.words, i, sp ? ibuf : 0, sp ? (uint8_t)di->itype : 0, &out, &sib_ig, NULL) || !out) return 0;
+    if (sp && sib_ig != g_pvm_mdxc.tpl.ib) return 0;
     pvm_block blk = g_pvm_mdxc.tpl; blk.ind = out;
     __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
     memcpy(at.cpu, &blk, sizeof blk);
@@ -360,7 +362,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
             // Indirect indexed draw: firstIndex/count live on GPU, so resolve with MTL_LEN_UNKNOWN (matching draw_issue)
             // to build a contiguous sparse REACH_SPAN or promote a chunked big pool instead of clamping to one segment/chunk.
             ib_len = MTL_LEN_UNKNOWN;
-            if (!ib_gpu_addr_why(di->ibuf, MTL_LEN_UNKNOWN, &ib_gpu, NULL, "indirect index buffer")) PVM_NO("indirect index buffer not in GPU memory");
+            if (!ib_gpu_addr_why(di->ibuf, MTL_LEN_UNKNOWN, &ib_gpu, NULL, "indirect index buffer") && !(di->itype >= 1 && ib_is_sparse(di->ibuf))) PVM_NO("indirect index buffer not in GPU memory");
         } else {
             ib_len = (uint64_t)di->count * isz;
             if (!ib_gpu_addr(di->ibuf, ib_len, &ib_gpu, NULL)) PVM_NO("index buffer not in GPU memory");
@@ -380,16 +382,25 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         .restart = (uint32_t)restart,
         .ri = restart ? S.restart.index : 0u,
     };
-    uint64_t ind_grid = 0;
+    uint64_t ind_grid = 0; int ib_staged = 0;
     if (ia) {
         uint64_t key_cnt = mdx_cnt ? mdx_cnt : ia;
         uint32_t words = (dw ? 4u : 5u) | extra;
-        uint64_t out = 0;
-        if (!mdx_find_ex(ia, key_cnt, words, dw ? dw->mdi_i : di->mdi_i, &out))
+        int mi = dw ? dw->mdi_i : di->mdi_i;
+        // A sparse index buffer past its first Metal buffer: draw from the indices mdx_run_core compacts (sib_plan), as native draws do
+        int sp = di && !strip && di->itype >= 1 && ib_is_sparse(di->ibuf);
+        uint64_t kb = sp ? di->ibuf : 0, out = 0, sib_ig = 0; uint8_t kt = sp ? (uint8_t)di->itype : 0;
+        if (!mdx_find_sib(ia, key_cnt, words, mi, kb, kt, &out, &sib_ig, NULL)) {
             out = mdx_run_ex(dw, di, extra);
+            if (out) mdx_find_sib(ia, key_cnt, words, mi, kb, kt, &out, &sib_ig, NULL);
+        }
         if (!out) {
-            if (mdx_cnt && !mdi_live(mdx_cnt, dw ? dw->mdi_i : di->mdi_i)) return 1;
+            if (mdx_cnt && !mdi_live(mdx_cnt, mi)) return 1;
             PVM_NO("indirect draw arguments not in GPU memory");
+        }
+        if (sp) {
+            if (!sib_ig) PVM_NO("sparse index buffer not compacted");
+            blk.ib = sib_ig; ib_staged = 1;
         }
         blk.ind = out;
         ind_grid = out + 32;
@@ -397,7 +408,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     g_pvm = (pvm_state){
         .on = 1, .prims = P, .groups_x = groups_x, .instances = instances,
         .ind_grid = ind_grid, .mdx_cnt = mdx_cnt, .ib_guest = ib_guest, .ib_len = ib_len, .ib_pgen = ib_pgen, .ib_vgen = ib_vgen,
-        .mdx_i = dw ? dw->mdi_i : di->mdi_i, .tpl = blk, .mfn = mfn,
+        .mdx_i = dw ? dw->mdi_i : di->mdi_i, .ib_staged = ib_staged, .tpl = blk, .mfn = mfn,
     };
     draw(dw, di);
     int miss = g_pvm.miss;
@@ -413,7 +424,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
 static void pv_mesh_encode(id<MTLRenderCommandEncoder> en_) {
     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
     uint64_t cur_pgen = pool_gen_cur(), cur_vgen = atomic_load_explicit(&g_vbuf_gen, memory_order_acquire);
-    if (g_pvm.ib_guest && (cur_pgen != g_pvm.ib_pgen || cur_vgen != g_pvm.ib_vgen)) {
+    if (g_pvm.ib_guest && !g_pvm.ib_staged && (cur_pgen != g_pvm.ib_pgen || cur_vgen != g_pvm.ib_vgen)) {
         uint64_t ib_gpu = 0;
         if (ib_gpu_addr_why(g_pvm.ib_guest, g_pvm.ib_len, &ib_gpu, NULL, g_pvm.ib_len == MTL_LEN_UNKNOWN ? "indirect index buffer" : NULL)) {
             g_pvm.tpl.ib = ib_gpu;

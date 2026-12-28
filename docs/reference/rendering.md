@@ -4083,6 +4083,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `t_mdx_prescan` (`run_sparse_ib` for both `MultiDrawElementsIndirectCount` and standalone `DrawElementsIndirect` across an unmapped virtual-pool hole, verifying GPU compaction and exact red-pixel rasterization).
 - **Found on:** [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game) (`v0` / `1.0.3`, Switch 2): restored all opaque character, foliage, and world geometry on both the 3D Main Menu and live Peru 3D gameplay.
 
+### Sparse indirect index buffers in the pre-Apple10 mesh fallback
+
+- **Symptom:** on a GPU before Apple10 (M1-M4), foliage is black or drawn as spiky shards; the same scene is right on Apple10. No `[RED]` line.
+- **Cause:** [the sparse index compaction](#sparse-indirect-index-buffer-compaction-sib_plan--sib_copy) ran only for native draws. `mdx_run_core` left the draws of the [LDTRAM mesh fallback](shaders.md#ldtram-an-attribute-at-each-vertex-of-the-triangle) out of it, and `pv_mesh_draw` bound the first Metal buffer of the index buffer, so a draw whose indices lie past an unmapped hole read other memory as indices.
+- **Fix:** general (`host`): `mdx_run_core` sends these draws through the sparse path too, `sib_plan` / `sib_plan_range` also write the mesh grid (`pvm_grid` in `mdx.metal`), and `pv_mesh_draw` / `pv_mdx_next` draw from the compacted indices.
+- **Check:** `make -C dm/gfx/tests check_t_pv_mesh_sib` (the real kernels and mesh shader over shuffled pages with holes, 16- and 32-bit indices, every triangle compared).
+- **Found on:** [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game) (`1.0.3`, M4 Pro, macOS 27.3.1). Character parts still go missing there; this does not fix that.
+
 ### GPU-encoded indirect command buffers for multi-draw indirect count (`OP_MULTI_DRAW`)
 
 - **Symptom:** GPU-driven engines submitting `nvnCommandBufferMultiDrawElementsIndirectCount` / `MultiDrawArraysIndirectCount` with large `maxDrawCount` (e.g., 256–4,096 per call, totaling ~200,000 max draws/frame where >90% are culled by the GPU count buffer) suffer extreme submit/encode CPU time (~17 ms/frame), high CPU power (~5.7 W), long shadow/culling pass GPU time (~12.6 ms for 67,200 empty masked draws), and massive GPU idle gaps (~42 ms/frame).

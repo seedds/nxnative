@@ -1455,6 +1455,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_front_input` (`dm/host/tests`) covers `front_mac_focus_state` across default mode, `DM_PAD_BACKGROUND=1`, and `DM_PAD_BACKGROUND=1 DM_FOCUS_KEEP=0` for prompt open/close, ResignKey, BecomeKey, minimize/deminiaturize, and in-app modal dialogs.
 - **Found on:** reading the code; no game run.
 
+### The Home quit prompt stays over the game when its controller goes away
+
+- **Symptom:** on the Mac, holding Home (the logo button) opens the quit prompt, and the controller then switches off, runs out of battery or loses its link. The prompt stays over the game: no key or click closes it, the game stays out of focus and reads no controller, also not a raw HID pad that is still connected. The log shows `Home held, quit prompt open`, then `disconnected`, with no `quit prompt closed` after it. Another controller's B, the same controller coming back, or another app in front ended it.
+- **Cause:** the prompt moves on only when a controller reports (`hq_poll`), and a controller that has gone reports nothing. The controller applet's prompt was stepped at a disconnect, this one was not. Holding the logo button is also how some pads are switched off, so the hold that opens the prompt can take its pad away.
+- **Fix:** `hq_buttons` (`front_mac.m`) reports both the buttons and whether any connected controller can answer the prompt (`can`), reading only `GCController`s with a live `valueChangedHandler`, Switch 2 Pro / right Joy-Con 2 pads, HID right Joy-Cons (`g_jc1_pads`), and USB Xbox pads (`g_gippads`). A raw HID pad (`pad_hid_mac.h`) and a lone left Joy-Con cannot answer. `pads_changed` clears a disconnecting `GCController`'s handler first (so `hq_buttons` and `pads_reread` ignore it even if macOS still lists it), and `pads_changed`, `gippad_detach`, `s2pad_detach`, and `jc1pad_detach` run `hq_poll` after slot cleanup (alongside `gippad_attach` and `s2pad_read` on pair teardown). When no answering controller remains, `hq_unanswered` (`home_quit.h`) cancels `HQ_PROMPT` / `HQ_SETTLE`, hides the prompt and restores focus when it was open, and calls `pads_reread`.
+- **Check:** `t_home_quit` (`dm/host/tests`) covers the rules: another controller left, none left, gone with the closing B down, back again.
+- **Found on:** reading the code; no game or controller run.
+
 ### A foreground applet leaves an AlwaysSuspend game running
 
 - **Symptom:** the profile selector is still open when the game crashes with a watchdog timeout. Cyberpunk 2077's watchdog reaches an undefined instruction at `main+0xd22624` after counting 120 seconds of `SleepThread` intervals.

@@ -610,6 +610,7 @@ static int merge_pads_left(GCController *gone) {
 }
 // Called at start and on every connect / disconnect (gone: the controller that was just removed, nil on a connect)
 static void pads_changed(GCController *gone) {
+    if (gone) gone.extendedGamepad.valueChangedHandler = nil;   // still listed or not, it is not read again and answers no prompt
     if (g_merge) {
         int any = 0;
         for (GCController *c in GCController.controllers) if (c != gone && pad_gc_unread(c)) pad_keep_system_buttons(c);   // read from HID (pad_jc1_mac.h / pad_hid_mac.h), a lone Joy-Con's too (no extended gamepad profile)
@@ -632,6 +633,7 @@ static void pads_changed(GCController *gone) {
         if (gone) { if (!pad_gc_unread(gone)) pad_lights(gone, -1); dm_motion_detach(gone, 0); }
         if (!any) { if (!g_hidpads && !g_gippads && !g_jc1_pads && !dm_switch2_pads()) dm_pad_set(0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }   // a raw HID pad still plays player 1 (pad_hid_mac.h)
         pads_motion_changed(gone);
+        if (g_in.pad_on) hq_poll();
         return;
     }
     hidpad_twins_eval(gone); hidpad_twins_release();   // identical pads (pad_hid_mac.h): those GameController lists them all of again go back to it first
@@ -673,6 +675,7 @@ static void pads_changed(GCController *gone) {
     hidpad_twins_take(gone);   // the pads of a model GameController lists fewer of, a player each
     dm_pad_players(pad_slot_mask(&g_slots));
     pads_motion_changed(gone);
+    if (g_in.pad_on) hq_poll();
     cp_poll();   // a controller came or went while the controller applet's prompt is up
 }
 // Display sleep: macOS counts keyboard and mouse input as user activity, not a controller's, so in controller-only play the display dims and locks; the latency
@@ -703,7 +706,7 @@ static void hidpad_motion_clear(void) {   // the gyro of identical Pro Controlle
 }
 // Each controller read as it is now (focus back, deminiaturized, or the Home quit prompt closed)
 static void pads_reread(void) {
-    for (GCController *c in GCController.controllers) if (c.extendedGamepad && !pad_gc_unread(c)) pad_read(c.extendedGamepad);
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad.valueChangedHandler && !pad_gc_unread(c)) pad_read(c.extendedGamepad);
     for (hid_pad *d = g_hidpads; d; d = d->next) hidpad_read(d);
     for (gip_pad *d = g_gippads; d; d = d->next) gippad_read(d);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
@@ -827,23 +830,26 @@ static void gippad_read(gip_pad *d) {
     pad_set(p, d->st.buttons, d->st.s[0], d->st.s[1], d->st.s[2], d->st.s[3]);
 }
 static void gippad_attach(gip_pad *d) {
-    if (g_press_to_join && !g_merge) { LOG("controller '%s' (USB) connected: press a button to play%s", d->name, g_press_to_join_env ? " (DM_PAD_PRESS_TO_JOIN)" : ""); cp_poll(); return; }
+    if (g_press_to_join && !g_merge) { LOG("controller '%s' (USB) connected: press a button to play%s", d->name, g_press_to_join_env ? " (DM_PAD_PRESS_TO_JOIN)" : ""); if (g_in.pad_on) hq_poll(); cp_poll(); return; }
     int p = g_merge ? 0 : pad_slot_take(&g_slots, d, d->name); char nb[16];
-    if (p < 0) { LOG("controller '%s' (USB) connected: all %d players are taken, not used", d->name, DM_PLAYERS); return; }
+    if (p < 0) { LOG("controller '%s' (USB) connected: all %d players are taken, not used", d->name, DM_PLAYERS); if (g_in.pad_on) hq_poll(); return; }
     npad_name(p, nb, sizeof nb); LOG("controller '%s' (USB) connected: player %d (npad %s)", d->name, p + 1, nb);
     if (!g_merge) dm_pad_players(pad_slot_mask(&g_slots));
+    if (g_in.pad_on) hq_poll();
     cp_poll();   // one controller fewer to wait for
 }
 static void gippad_detach(gip_pad *d) {   // d is already off g_gippads
     if (g_merge) {
         LOG("controller '%s' (USB) disconnected", d->name);
         if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
+        if (g_in.pad_on) hq_poll();
         return;
     }
-    int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { cp_poll(); return; }   // one that had not joined: one fewer waiting
+    int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { if (g_in.pad_on) hq_poll(); cp_poll(); return; }   // one that had not joined: one fewer waiting
     npad_name(p, nb, sizeof nb); LOG("controller '%s' (USB) disconnected: player %d (npad %s) is free", d->name, p + 1, nb);
     dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
     dm_pad_players(pad_slot_mask(&g_slots));
+    if (g_in.pad_on) hq_poll();
     cp_poll();   // one player fewer
 }
 // Switch 2 controllers over Bluetooth LE (pad_switch2_apple.h): a pad is a player's controller, as a GameController one or a raw HID pad
@@ -887,13 +893,15 @@ static void s2pad_detach(s2_pad *d) {   // d is already off g_s2pads
         LOG("controller '%s' (Bluetooth) disconnected", d->name);
         if (!dm_switch2_pads() && g_merge_sink == dm_switch2_rumble) merge_rumble_to(NULL);
         if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
+        if (g_in.pad_on) hq_poll();
         return;
     }
-    int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { cp_poll(); return; }   // one that had not joined: one fewer waiting
+    int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { if (g_in.pad_on) hq_poll(); cp_poll(); return; }   // one that had not joined: one fewer waiting
     dm_haptics_apple_set_sink(p, NULL);
     npad_name(p, nb, sizeof nb); LOG("controller '%s' (Bluetooth) disconnected: player %d (npad %s) is free", d->name, p + 1, nb);
     dm_pad_set_player(p, 0, 0, 0, 0, 0);
     dm_pad_players(pad_slot_mask(&g_slots));
+    if (g_in.pad_on) hq_poll();
     cp_poll();   // one player fewer
 }
 // Original Joy-Cons read from their HID reports (pad_jc1_mac.h): a pad is one Joy-Con or a left and a right one, a player from its first button press as a raw HID pad
@@ -924,13 +932,15 @@ static void jc1pad_detach(jc1_pad *d) {   // d is already off g_jc1_pads
         LOG("controller '%s' (HID) disconnected", d->name);
         if (!g_jc1_pads && g_merge_sink == dm_jc1_rumble) merge_rumble_to(NULL);
         if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
+        if (g_in.pad_on) hq_poll();
         return;
     }
-    int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { cp_poll(); return; }   // one that had not joined: one fewer waiting
+    int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { if (g_in.pad_on) hq_poll(); cp_poll(); return; }   // one that had not joined: one fewer waiting
     dm_haptics_apple_set_sink(p, NULL);
     npad_name(p, nb, sizeof nb); LOG("controller '%s' (HID) disconnected: player %d (npad %s) is free", d->name, p + 1, nb);
     dm_pad_set_player(p, 0, 0, 0, 0, 0);
     dm_pad_players(pad_slot_mask(&g_slots));
+    if (g_in.pad_on) hq_poll();
     cp_poll();   // one player fewer
 }
 static void jc1_models_changed(void) { pads_changed(nil); }
@@ -965,16 +975,30 @@ static void hq_log_setting(void) {
     }
 #endif
 }
-static void hq_buttons(int *home, int *a, int *b, GCController **holder) {
-    *home = *a = *b = 0;
+// Home, A, B and whether any connected controller can answer the prompt: the exact controllers polled here. A raw HID pad is not (its Home does not quit either, pad_hid_mac.h),
+// nor is a left Joy-Con alone, nor a GCController without a live handler (unread or disconnecting)
+static void hq_buttons(int *home, int *a, int *b, int *can, GCController **holder) {
+    *home = *a = *b = *can = 0;
     for (GCController *c in GCController.controllers) {
-        GCExtendedGamepad *g = c.extendedGamepad; if (!g) continue;
+        GCExtendedGamepad *g = c.extendedGamepad; if (!g || !g.valueChangedHandler) continue;
+        *can = 1;
         if (g.buttonHome.isPressed) { *home = 1; if (!*holder) *holder = c; }
         *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed;
     }
-    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { if (s2_pad_home(&d->st)) *home = 1; s2_pad_ab(&d->st, a, b); }   // Switch 2 controllers: no GCController, so no holder (the prompt shows the default A / B symbols)
-    for (jc1_pad *d = g_jc1_pads; d; d = d->next) { if (jc1_pad_home(d)) *home = 1; jc1_pad_ab(d, a, b); }   // original Joy-Cons read from HID (pad_jc1_mac.h)
-    for (gip_pad *d = g_gippads; d; d = d->next) { *home |= d->st.guide; *a |= !!(d->st.buttons & DM_BTN_A); *b |= !!(d->st.buttons & DM_BTN_B); }   // Xbox One pads over USB (pad_gip_mac.h)
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) {   // Switch 2 controllers: no GCController, so no holder (the prompt shows the default A / B symbols)
+        if (d->st.pro.have || d->st.right.have) *can = 1;   // Home, A and B are on the Pro Controller 2 or right Joy-Con 2; a left one alone has none
+        if (s2_pad_home(&d->st)) *home = 1;
+        s2_pad_ab(&d->st, a, b);
+    }
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) {   // original Joy-Cons read from HID (pad_jc1_mac.h)
+        if (d->side[1] && d->side[1]->have) *can = 1;
+        if (jc1_pad_home(d)) *home = 1;
+        jc1_pad_ab(d, a, b);
+    }
+    for (gip_pad *d = g_gippads; d; d = d->next) {   // Xbox One / 360 pads over USB (pad_gip_mac.h)
+        *can = 1;
+        *home |= d->st.guide; *a |= !!(d->st.buttons & DM_BTN_A); *b |= !!(d->st.buttons & DM_BTN_B);
+    }
 }
 static void hq_fade(NSView *v, int in) {
     if (!v) return;
@@ -1019,9 +1043,20 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
 static void hq_poll(void) {
     static int busy; if (!g_hq_on || !g_win || busy) return;
     busy = 1;
-    int home, a, b; GCController *holder = nil; hq_buttons(&home, &a, &b, &holder);
+    int home, a, b, can; GCController *holder = nil; hq_buttons(&home, &a, &b, &can, &holder);
+    hq_phase was = g_hq.phase;
+    // Holding Home is also how some pads are switched off, so the hold that opens the prompt can take its pad away: with none left that can answer, close it and give the game back
+    if (hq_unanswered(&g_hq, can)) {
+        if (was == HQ_PROMPT) {
+            hq_hide_prompt(); focus_sync();
+            LOG("front end: quit prompt closed, no controller is left to answer it");
+        }
+        pads_reread();
+        busy = 0;
+        return;
+    }
     double now = CACurrentMediaTime();
-    hq_phase was = g_hq.phase, ph = hq_step(&g_hq, now, home, a, b);
+    hq_phase ph = hq_step(&g_hq, now, home, a, b);
     if (ph != was) hq_changed(was, ph, holder);
     double fill = hq_ring(&g_hq, now);
     if (fill >= 0) {

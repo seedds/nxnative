@@ -753,6 +753,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_hid` (`t_joycon_presses_once`): each press read once, docked, handheld and docked again, then with the Joy-Cons gone; a press between two reads still arrives. No controller was used.
 - **Found on:** reading the code.
 
+### Old presses came out in the first read of a player who had just joined
+
+- **Symptom:** the first read of a player who joins, or whom the game starts to take, reports buttons nobody is pressing: in the join screen or menu that asked for them, player 2 readies up or backs out alone.
+- **Cause:** a press waits in a latch until a read takes it, so that one shorter than a frame is not lost. While no npad delivers a controller, nothing takes them: a player past the game's supported npads or left out by the controller applet, the half of a split Joy-Con pair without an npad, a controller that left before the game had read it. The first read after that had every button pressed since. A game that went from two players to one got player 2's as player 1's.
+- **Fix:** general (`hle_hid.c`): `styles_sync`, which runs at every such change, notes which player's npads deliver each controller and Joy-Con (`g_readers`) and drops the latches where that changed. A button still down is read, a player whose reader stays keeps the presses not read yet, and a front end reports the press that joins after the join, so the game gets that one. Reads do no new work.
+- **Limits:** a player on an npad the game supports all along but does not read (a menu for player 1 only) still brings the presses made meanwhile; the host cannot tell this from a slow frame.
+- **Check:** `t_hid` (`t_unread_presses`): seven ways to become a player, and taps kept across changes around their player. No game or controller was used.
+- **Found on:** reading the code.
+
 ### Joy-Cons kept playing behind an offline web page
 
 - **Symptom:** while one of the game's offline web pages is up (`hle_web.c`), Joy-Cons read one by one still play the game behind it, and a press made for the page can reach the game after it closes. Every other controller is held.

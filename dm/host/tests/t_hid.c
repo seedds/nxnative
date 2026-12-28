@@ -2708,6 +2708,62 @@ static void t_joycon_presses_once(void) {
     CHECK(first == DM_BTN_A && second == 0, "a press between two reads still reaches the game, once");
     dm_joy_attach(0, 0); buttons_of(no1, STYLE_FULLKEY); dm_pad_players(1);
 }
+// Presses made while no npad delivers the controller are not the game's: it reads that player from the moment they join, or from when it supports their npad. What the front end reports
+// is kept until a read takes it (a press shorter than a frame), so without a reader every button since came out in the first one
+static void stale_taps(int p, uint64_t buttons) {   // one after another, each let go before a read
+    for (int i = 0; i < 32; i++) if (buttons >> i & 1) { dm_pad_set_player(p, 1ull << i, 0, 0, 0, 0); dm_pad_set_player(p, 0, 0, 0, 0, 0); }
+}
+static int stale_n, stale_wrong;
+static void stale(const char *what, uint64_t first) {
+    char m[160]; snprintf(m, sizeof m, "%s: the first read has no old press", what); stale_n++;
+    if (first) { stale_wrong++; fprintf(stderr, "%s: the first read has %#llx\n", what, (unsigned long long)first); }
+    CHECK(!first, m);
+}
+static void t_unread_presses(void) {
+    const uint32_t no1 = NPAD_NO1; const uint64_t four = DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y; uint64_t b; int32_t info[2];
+    g_mode = 1; g_prompt_answer = -1; dm_joy_attach(0, 0); dm_joy_attach(1, 0); ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); h_hid_SetStyles(0xffffffffu); dm_hid_opmode_changed();
+    dm_pad_players(1); buttons_of(no1, STYLE_FULLKEY); dm_pad_players(3); buttons_of(1, STYLE_FULLKEY);
+
+    // The game takes two players and has a menu that reads player 1 only
+    stale_taps(1, four); dm_pad_players(1); dm_pad_players(3);
+    stale("player 2 left and another controller took the slot", buttons_of(1, STYLE_FULLKEY));
+    dm_pad_set_player(1, DM_BTN_A, 0, 0, 0, 0); dm_pad_set_player(1, 0, 0, 0, 0, 0);
+    CHECK(buttons_of(1, STYLE_FULLKEY) == DM_BTN_A, "a tap of the new player 2 is read");
+    stale_taps(1, four); dm_pad_players(1); dm_pad_players(3); dm_pad_set_player(1, DM_BTN_B, 0, 0, 0, 0); dm_pad_set_player(1, 0, 0, 0, 0, 0);
+    b = buttons_of(1, STYLE_FULLKEY); stale("player 2 joins with a press (DM_PAD_PRESS_TO_JOIN)", b & ~(uint64_t)DM_BTN_B); CHECK(b & DM_BTN_B, "and that press is the game's too");
+
+    dm_pad_players(7); buttons_of(2, STYLE_FULLKEY); stale_taps(2, DM_BTN_B | DM_BTN_PLUS); CHECK(!npad_of(2, STYLE_FULLKEY).attributes, "a third controller in a game for two is not used");
+    ids((uint32_t[]){0, 1, 2, 3, NPAD_HANDHELD}, 5); stale("the game takes four players now", buttons_of(2, STYLE_FULLKEY));
+    ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); dm_pad_set_player(2, DM_BTN_X, 0, 0, 0, 0); ids((uint32_t[]){0, 1, 2, 3, NPAD_HANDHELD}, 5);
+    CHECK(buttons_of(2, STYLE_FULLKEY) == DM_BTN_X, "a button still down as the game takes the player is read, as on the Switch"); dm_pad_set_player(2, 0, 0, 0, 0, 0); buttons_of(2, STYLE_FULLKEY);
+
+    int8_t arg[64] = {1, 2}; h_hid_ShowCtrl(info, arg); CHECK(!npad_of(2, STYLE_FULLKEY).attributes, "the controller applet leaves player 3 out"); stale_taps(2, four);
+    arg[1] = 4; h_hid_ShowCtrl(info, arg); stale("the controller applet takes player 3 in again", buttons_of(2, STYLE_FULLKEY));
+
+    // The game reads player 1 and 2's npads by turns of its menus: from two players to one, where every controller plays as player 1, and back
+    dm_pad_players(3); buttons_of(1, STYLE_FULLKEY); buttons_of(no1, STYLE_FULLKEY);
+    stale_taps(1, four); ids((uint32_t[]){0, NPAD_HANDHELD}, 2); stale("one player only now: player 2's controller plays as player 1", buttons_of(no1, STYLE_FULLKEY));
+    stale_taps(1, DM_BTN_A); CHECK(buttons_of(no1, STYLE_FULLKEY) == DM_BTN_A, "a tap there is player 1's");
+    ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); buttons_of(1, STYLE_FULLKEY);
+
+    // Joy-Cons: a pair that left, and the half of a split pair that has no npad in a game for one player
+    dm_joy_attach(1, 3); buttons_of(1, STYLE_JOYDUAL); joycon_report(1, 1, DM_BTN_A | DM_BTN_RSL, 0, 0); joycon_report(1, 0, DM_BTN_UP, 0, 0); joycon_report(1, 1, 0, 0, 0); joycon_report(1, 0, 0, 0, 0);
+    dm_joy_attach(1, 0); dm_pad_players(1); dm_pad_players(3); dm_joy_attach(1, 3); stale("a Joy-Con pair left and another took the slot", buttons_of(1, STYLE_JOYDUAL)); dm_joy_attach(1, 0); dm_pad_players(1);
+    dm_joy_attach(0, 3); joycon_report(0, 0, 0, 0, 0); joycon_report(0, 1, 0, 0, 0); h_hid_JoySingle(&no1); buttons_of(no1, STYLE_JOYLEFT); buttons_of(1, STYLE_JOYRIGHT);
+    ids((uint32_t[]){0, NPAD_HANDHELD}, 2); joycon_report(0, 1, DM_BTN_A, 0, 0); joycon_report(0, 1, DM_BTN_RSR, 0, 0); joycon_report(0, 1, 0, 0, 0); buttons_of(no1, STYLE_JOYLEFT);
+    ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); NpadState half = npad_of(1, STYLE_JOYRIGHT); CHECK(half.attributes, "the second half of the split pair has its npad again");
+    stale("the second half of a split Joy-Con pair gets an npad again", half.buttons);
+    h_hid_JoyDual(&no1); dm_joy_attach(0, 0); buttons_of(no1, STYLE_FULLKEY);
+
+    // A player who is read all along loses no press to a change around them
+    dm_pad_players(3); buttons_of(1, STYLE_FULLKEY); buttons_of(no1, STYLE_FULLKEY);
+    stale_taps(0, DM_BTN_X); stale_taps(1, DM_BTN_A); dm_pad_players(7); ids((uint32_t[]){0, 1, 2, 3, NPAD_HANDHELD}, 5); dm_pad_players(3);
+    CHECK(buttons_of(no1, STYLE_FULLKEY) == DM_BTN_X && buttons_of(1, STYLE_FULLKEY) == DM_BTN_A, "taps of players 1 and 2 as player 3 joins, the game takes four and player 3 leaves: both read");
+    stale_taps(0, DM_BTN_B); g_mode = 0; dm_hid_opmode_changed(); CHECK(buttons_of(NPAD_HANDHELD, STYLE_HANDHELD) == DM_BTN_B, "a tap of player 1 as the console leaves the dock: read");
+    g_mode = 1; dm_hid_opmode_changed(); stale_taps(0, DM_BTN_Y); dm_joy_attach(0, 3); dm_joy_attach(0, 0); CHECK(buttons_of(no1, STYLE_FULLKEY) == DM_BTN_Y, "a tap of player 1 as its Joy-Cons come and go: read");
+    dm_pad_players(1); ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3);
+    printf("old presses in the first read: %d of %d ways to become a player\n", stale_wrong, stale_n);
+}
 // An applet in front (dm_input_hold: an offline web page, hle_web.c): Joy-Cons shown as Joy-Cons are held as every other controller is
 static void t_joycon_hold(void) {
     const uint32_t no1 = NPAD_NO1;
@@ -2748,6 +2804,7 @@ int main(void) {
     t_off_rails();
     t_joycons();
     t_joycon_presses_once();
+    t_unread_presses();
     t_joycon_hold();
     t_joycon_vibration_lifetime();
     t_unsupported_style();

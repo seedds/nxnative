@@ -1121,6 +1121,14 @@ int main(void) { @autoreleasepool {
         mtl_drain(); munmap(bigMem, BIG_MIN); munmap(pm0, SEG); munmap(pm1, SEG);
     }
 
+    {   // The sparse index staging buffer grows before a submission fills it (sib_ib_want)
+        const uint64_t MB = 1ull << 20, max = (uint64_t)SIB_IB_MAX_MB * MB;
+        CHECK("up to 3/4 used keeps the size", sib_ib_want(64 * MB, 48 * MB, 0) == 64 * MB);
+        CHECK("past 3/4 used grows", sib_ib_want(64 * MB, 48 * MB + 4, 0) == 128 * MB);
+        CHECK("a demand past the size is met in one step", sib_ib_want(16 * MB, 100 * MB, 1) == 256 * MB);
+        CHECK("a draw larger than the buffer doubles it", sib_ib_want(64 * MB, 0, 1) == 128 * MB);
+        CHECK("growth stops at the limit", sib_ib_want(max, max, 1) == max && sib_ib_want(max / 2, 4 * max, 1) == max);
+    }
     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

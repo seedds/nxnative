@@ -35319,7 +35319,21 @@ static int sib_pages_for(uint64_t addr, uint64_t *pg_gpu, uint32_t *pg_off, uint
 typedef struct { __strong id<MTLBuffer> ib, jobs, curs; uint64_t sub; _Atomic int in_use; } sib_slot;
 static sib_slot g_sib_ring[SIB_SLOTS];
 static sib_slot *g_sib_cur;
-static _Atomic uint64_t g_sib_ib_cap = 16ull << 20;
+// A draw that finds no room in the staging buffer is dropped whole, so the buffer grows before it is full: past 3/4 used, to a power of two holding 1.5 times the demand.
+// used counts the refused draws too, except one larger than the whole buffer (ovf set, used within cap): that doubles it
+#if TARGET_OS_OSX
+enum { SIB_IB_INIT_MB = 64, SIB_IB_MAX_MB = 1024 };
+#else
+enum { SIB_IB_INIT_MB = 16, SIB_IB_MAX_MB = 256 };
+#endif
+static uint64_t sib_ib_want(uint64_t cap, uint64_t used, int ovf) {
+    uint64_t max = (uint64_t)SIB_IB_MAX_MB << 20, need = used + used / 2, want = cap;
+    if (used <= cap / 4 * 3 && !ovf) return cap;
+    if (need <= cap) need = cap + 1;
+    while (want < need && want < max) want <<= 1;
+    return want > max ? MAX(cap, max) : want;
+}
+static _Atomic uint64_t g_sib_ib_cap = (uint64_t)SIB_IB_INIT_MB << 20;
 static _Atomic uint32_t g_sib_jobs_cap = 32768u;
 static uint64_t g_sib_ce_sub;
 static const void *g_sib_ce_last;
@@ -35366,11 +35380,10 @@ static sib_slot *sib_acquire(void) {
     [g_commit_blocks addObject:^{
         const uint32_t *cc = (const uint32_t *)curs_keep.contents;
         uint32_t ob = cc[1], oj = cc[2];
-        if (ob) {
-            uint64_t cur = atomic_load_explicit(&g_sib_ib_cap, memory_order_relaxed);
-            if (cur < (128ull << 20)) atomic_store_explicit(&g_sib_ib_cap, cur * 2, memory_order_relaxed);
-            static int n; if (n++ < 4) MLOG("sparse indirect index staging overflowed %llu MB; growing buffer", (unsigned long long)(cur >> 20));
-        }
+        uint64_t want = sib_ib_want(cc[3], cc[0], ob != 0), cur = atomic_load_explicit(&g_sib_ib_cap, memory_order_relaxed);
+        if (want > cur) atomic_store_explicit(&g_sib_ib_cap, want, memory_order_relaxed);
+        if (ob) { static int n; if (n++ < 16) MLOG("[RED] sparse indirect index staging overflowed: %u of %u MB asked for, draws dropped in this submission; next size %llu MB", cc[0] >> 20, cc[3] >> 20, (unsigned long long)(MAX(want, cur) >> 20)); }
+        else if (want > cur) { static int n; if (n++ < 8) MLOG("sparse indirect index staging: %u of %u MB used; growing to %llu MB before it fills", cc[0] >> 20, cc[3] >> 20, (unsigned long long)(want >> 20)); }
         if (oj) {
             uint32_t cur = atomic_load_explicit(&g_sib_jobs_cap, memory_order_relaxed);
             if (cur < 262144u) atomic_store_explicit(&g_sib_jobs_cap, cur * 2, memory_order_relaxed);

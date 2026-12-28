@@ -3416,6 +3416,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `t_gl_imports` (`test_doom3`): RGB565 red and green stored big-endian convert to the same colours as stored little-endian. `test_packed_uploads` reads both packed 32-bit formats back from Metal across two source rows with padding, with swapping disabled and enabled.
 - **Found on:** [DOOM 3](../../dm/games/010029D00E740000/README.md): its light projection and falloff images are RGB565 stored big-endian, as issue #1180 found.
 
+### GL_UNPACK_SKIP_ROWS and GL_UNPACK_SKIP_PIXELS
+
+- **Symptom:** `[RED] glPixelStorei(0xcf4, …) not implemented` and `[RED] glGetIntegerv(0xcf2/0xcf3/0xcf4) not implemented (0)`, with sub-rectangle texture uploads (such as font glyph atlases) reading from pixel `(0, 0)` and producing garbled glyphs.
+- **Cause:** `glPixelStorei` accepted `GL_UNPACK_SKIP_ROWS` (`0xcf3`) and `GL_UNPACK_SKIP_PIXELS` (`0xcf4`) only when set to `0`, `glGetIntegerv` did not report the unpack row-length or skip parameters, and `unpack_layout` / `pixels_convert` did not advance the source pointer by the skipped rows and pixels.
+- **Fix:** `gl_state` tracks `unpack_skip_rows` and `unpack_skip_pixels`; `glPixelStorei` validates non-negative values (raising `GL_INVALID_VALUE` on negative inputs); `glGetIntegerv` returns `GL_UNPACK_ROW_LENGTH`, `GL_UNPACK_SKIP_ROWS`, and `GL_UNPACK_SKIP_PIXELS`; `unpack_layout` computes `skip = unpack_skip_rows * stride + unpack_skip_pixels * comps * tbytes` (included in the PBO bounds check) and `pixels_convert` starts reading at `(const uint8_t *)src + skip`.
+- **Check:** `t_gl_imports` (`test_unpack_skip`) verifies `glPixelStorei` / `glGetIntegerv` round-trips, `GL_INVALID_VALUE` rejection for negative values, and Metal readback of a 2×2 RGBA8 sub-rectangle unpacked from a 4×4 source atlas with `GL_UNPACK_ROW_LENGTH=4`, `GL_UNPACK_SKIP_ROWS=1`, and `GL_UNPACK_SKIP_PIXELS=2`.
+- **Found on:** [River City Girls Zero](../../dm/games/0100E2D015DEA000/README.md): its menu font renderer uploads glyphs with `GL_UNPACK_SKIP_PIXELS` and queries `0xcf2`–`0xcf4`.
+
 ### Smaller GL calls of an id Tech 4 renderer
 
 - `glIsSync` (a sync the layer made and has not deleted), `glShadeModel` (`GL_SMOOTH`; GLSL programs interpolate by their own qualifiers, `GL_FLAT` is a red line), `glClientActiveTexture` (unit 0; no fixed-pipeline arrays), `glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)` (Metal's triangle fill mode, with `GL_POLYGON_OFFSET_LINE` as its offset enable; a masked clear always fills), `GL_MAX_TEXTURE_COORDS` (8), `GL_MAX_UNIFORM_BLOCK_SIZE` (65,536). `GL_TEXTURE_LOD_BIAS` is the texture's sampler's `lodBias` (Metal 4, macOS and iOS 26, the host's minimum), clamped to ±15 as `GL_MAX_TEXTURE_LOD_BIAS` says: the layer used to drop it with a red line, from before Metal had it; `t_gl_imports` draws a two-level texture 1:1 and reads level 1 with a bias of 1.
@@ -3595,6 +3603,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** After preprocessing, `gl_shaders.py` gives the implicit `gl_FragColor` an explicit output at color location 0. It lowers replicated components of floating literals to vector constructors, preserving the source keys the game uses to load its shaders.
 - **Check:** `test_gl_shaders.py` translates a synthetic ES 3.00 fragment with a macro-expanded write to `gl_FragColor` and literal swizzles of one, two and four components.
 - **Found on:** [LIMBO](../../dm/games/01009C8009026000/README.md) 1.0.3. The development build translates all 27 stages.
+
+### C-style aggregate initializers before desktop GLSL 4.20
+
+- **Symptom:** `gl_shaders.py` reports `does not translate: …: glslang: ERROR: …: '{ } style initializers' : not supported for this version or the enabled extensions`.
+- **Cause:** C-style `{ ... }` aggregate initializers were standardized in desktop GLSL 4.20 (`GL_ARB_shading_language_420pack`), and NVIDIA's desktop OpenGL compiler accepts them in earlier desktop versions (such as `#version 410`) without an explicit `#extension` directive, whereas `glslangValidator` rejects them per spec.
+- **Fix:** when `glslangValidator` rejects a non-ES shader with `'{ } style initializers' : not supported`, `translate()` in `gl_shaders.py` inserts `#extension GL_ARB_shading_language_420pack : enable` right after the `#version` line and retries compilation, keeping the original source hash as the shader key.
+- **Check:** `test_gl_shaders.py` (`test_desktop_420pack_brace_initializer`) translates a `#version 410` fragment shader with a `{ ... }`-initialized struct uniform and verifies its reflected uniform fields.
+- **Found on:** [River City Girls Zero](../../dm/games/0100E2D015DEA000/README.md): `assets/shaders/modelview.fs` (`#version 410`) initializes `uniform Material material = { ... };`.
 
 ### A GLSL ES 1.00 name that later GLSL takes
 

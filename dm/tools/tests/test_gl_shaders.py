@@ -935,6 +935,20 @@ class JobScheduling(unittest.TestCase):
             self.assertIsInstance(res_v, tuple, res_v)
             self.assertIsInstance(res_f, tuple, res_f)
 
+    def test_desktop_420pack_brace_initializer(self):
+        # NVIDIA accepts C-style `{ ... }` aggregate initializers before GLSL 4.20 without an explicit extension directive (River City Girls Zero's modelview.fs).
+        frag = (b'#version 410\n'
+                b'struct Material { vec3 diffuse; float reflectivity; };\n'
+                b'uniform Material material = {vec3(0.75f, 0.25f, 0.0f), 32};\n'
+                b'out vec4 fragColor;\n'
+                b'void main() { fragColor = vec4(material.diffuse, material.reflectivity); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            res = gl_shaders.translate(frag, 'frag', '0000000000000012', td)
+            self.assertIsInstance(res, tuple, res)
+            _, fields = res
+            self.assertIn('u:material.diffuse=0:vec3:0:0', fields)
+            self.assertIn('u:material.reflectivity=12:float:0:0', fields)
+
 
 def gpu_fixture(out):
     """Original GLSL → table and metallib → GL imports and GPU pixels in t_gl_imports.m."""

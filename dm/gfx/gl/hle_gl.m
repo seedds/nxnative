@@ -134,7 +134,7 @@ enum {
     GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA_SATURATE,
     GL_FRONT = 0x404, GL_BACK = 0x405, GL_FRONT_AND_BACK = 0x408,
     GL_CULL_FACE = 0xb44, GL_DEPTH_TEST = 0xb71, GL_STENCIL_TEST = 0xb90, GL_VIEWPORT = 0xba2, GL_BLEND = 0xbe2, GL_SCISSOR_TEST = 0xc11,
-    GL_UNPACK_ROW_LENGTH = 0xcf2, GL_UNPACK_ALIGNMENT = 0xcf5, GL_MAX_TEXTURE_SIZE = 0xd33, GL_INDEX_SHIFT = 0xd12, GL_INDEX_OFFSET = 0xd13,
+    GL_UNPACK_ROW_LENGTH = 0xcf2, GL_UNPACK_SKIP_ROWS = 0xcf3, GL_UNPACK_SKIP_PIXELS = 0xcf4, GL_UNPACK_ALIGNMENT = 0xcf5, GL_MAX_TEXTURE_SIZE = 0xd33, GL_INDEX_SHIFT = 0xd12, GL_INDEX_OFFSET = 0xd13,
     GL_TEXTURE_2D = 0xde1, GL_TEXTURE_BORDER_COLOR = 0x1004,
     GL_BYTE = 0x1400, GL_UNSIGNED_BYTE, GL_SHORT, GL_UNSIGNED_SHORT, GL_INT, GL_UNSIGNED_INT, GL_FLOAT, GL_HALF_FLOAT = 0x140b,
     GL_INVERT = 0x150a, GL_COLOR_INDEX = 0x1900, GL_STENCIL_INDEX = 0x1901, GL_DEPTH_COMPONENT = 0x1902, GL_RED = 0x1903, GL_GREEN, GL_BLUE, GL_ALPHA, GL_RGB, GL_RGBA,
@@ -675,7 +675,7 @@ typedef struct {
     stface_t st[2];   // [0] front faces, [1] back faces
     GLint vp[4], sc[4]; float pfactor, punits, psize, dnear, dfar;
     float va[16][4];
-    int unpack_align, unpack_row, pack_align, unpack_swap;
+    int unpack_align, unpack_row, unpack_skip_rows, unpack_skip_pixels, pack_align, unpack_swap;
     uint32_t palette[256]; int npalette, color_table, index_shift, index_offset;
     int swap_interval;
 } gl_state;
@@ -922,11 +922,12 @@ static int packed_pixel_index(GLenum type) {
 }
 
 // Unpack row geometry for a client pointer or GL_PIXEL_UNPACK_BUFFER upload.
-static size_t unpack_layout(uint32_t w, uint32_t h, GLenum format, GLenum type, int f, int cv, int *comps_out, int *tbytes_out, size_t *sp_out) {
+static size_t unpack_layout(uint32_t w, uint32_t h, GLenum format, GLenum type, int f, int cv, int *comps_out, int *tbytes_out, size_t *sp_out, size_t *skip_out) {
     if (g_fmt[f].kind == K_BLOCK) {
         if (comps_out) *comps_out = 0;
         if (tbytes_out) *tbytes_out = 0;
         if (sp_out) *sp_out = 0;
+        if (skip_out) *skip_out = 0;
         return fmt_pitch(f, w) * fmt_rows(f, h);
     }
     static const int comps_of[] = {[GL_RED - GL_RED] = 1, [GL_GREEN - GL_RED] = 1, [GL_BLUE - GL_RED] = 1, [GL_ALPHA - GL_RED] = 1, [GL_RGB - GL_RED] = 3, [GL_RGBA - GL_RED] = 4,
@@ -946,26 +947,28 @@ static size_t unpack_layout(uint32_t w, uint32_t h, GLenum format, GLenum type, 
     size_t row = (size_t)w * comps * tbytes;
     size_t sp = (size_t)(S.unpack_row ? S.unpack_row : w) * comps * tbytes;
     sp = (sp + S.unpack_align - 1) / S.unpack_align * S.unpack_align;
+    size_t skip = (size_t)S.unpack_skip_rows * sp + (size_t)S.unpack_skip_pixels * comps * tbytes;
     if (comps_out) *comps_out = comps;
     if (tbytes_out) *tbytes_out = tbytes;
     if (sp_out) *sp_out = sp;
-    return w && h ? sp * (h - 1) + row : 0;
+    if (skip_out) *skip_out = skip;
+    return w && h ? skip + sp * (h - 1) + row : 0;
 }
 
-// The given pixels (GL unpack rules: rows of unpack_row or w pixels, each row aligned to unpack_align) → the Metal texture's bytes, rows packed. NULL data → zeros
+// The given pixels (GL unpack rules: rows of unpack_row or w pixels, each row aligned to unpack_align, offset by unpack_skip_rows/pixels) → the Metal texture's bytes, rows packed. NULL data → zeros
 static void *pixels_convert(const void *src, uint32_t w, uint32_t h, GLenum format, GLenum type, int f, int cv, size_t *pitch_out) {
     size_t dp = fmt_pitch(f, w), rows = fmt_rows(f, h);
     uint8_t *dst = zalloc(dp * rows + 1); *pitch_out = dp;
     if (!src) return dst;
     if (g_fmt[f].kind == K_BLOCK) { memcpy(dst, src, dp * rows); return dst; }   // compressed data has no unpack rows
-    int comps, tbytes; size_t sp;
-    unpack_layout(w, h, format, type, f, cv, &comps, &tbytes, &sp);
+    int comps, tbytes; size_t sp, skip;
+    unpack_layout(w, h, format, type, f, cv, &comps, &tbytes, &sp, &skip);
     if (cv == CV_COPY && (format == GL_RED || format == GL_RG) &&
         ((type >= GL_BYTE && type <= GL_FLOAT) || type == GL_HALF_FLOAT) &&
         (f == F_RGBA8 || f == F_SRGBA8 || f == F_RGBA16 || f == F_RGBA16F || f == F_RGBA32F))
         cv = CV_CONVERT;
     if (f == F_RG16 && (format != GL_RG || type != GL_UNSIGNED_SHORT)) cv = CV_CONVERT;
-    const uint8_t *source = src;
+    const uint8_t *source = (const uint8_t *)src + skip;
     // GL_UNPACK_SWAP_BYTES: each 2- or 4-byte element of the source in the other byte order (DOOM 3's light images are RGB565 stored big-endian), swapped into a copy
     // of the rows as given, each row without its alignment padding
     uint8_t *swapped = NULL;
@@ -2199,10 +2202,12 @@ GL(glViewport, void, GLint x, GLint y, GLsizei w, GLsizei h) { S.vp[0] = x; S.vp
 GL(glScissor, void, GLint x, GLint y, GLsizei w, GLsizei h) { S.sc[0] = x; S.sc[1] = y; S.sc[2] = w; S.sc[3] = h; }
 GL(glPixelStorei, void, GLenum p, GLint v) {
     if (p == GL_UNPACK_ALIGNMENT && (v == 1 || v == 2 || v == 4 || v == 8)) S.unpack_align = v;
-    else if (p == GL_UNPACK_ROW_LENGTH) S.unpack_row = v;
+    else if (p == GL_UNPACK_ROW_LENGTH) { if (v < 0) { gl_error(GL_INVALID_VALUE); return; } S.unpack_row = v; }
+    else if (p == GL_UNPACK_SKIP_ROWS) { if (v < 0) { gl_error(GL_INVALID_VALUE); return; } S.unpack_skip_rows = v; }
+    else if (p == GL_UNPACK_SKIP_PIXELS) { if (v < 0) { gl_error(GL_INVALID_VALUE); return; } S.unpack_skip_pixels = v; }
     else if (p == GL_PACK_ALIGNMENT && (v == 1 || v == 2 || v == 4 || v == 8)) S.pack_align = v;
     else if (p == 0xcf0) S.unpack_swap = v != 0;   // UNPACK_SWAP_BYTES (pixels_convert)
-    else if (p >= 0xcf1 && p <= 0xcf4 && !v) {}   // LSB_FIRST, SKIP_ROWS, SKIP_PIXELS at their defaults
+    else if (p == 0xcf1 && !v) {}   // LSB_FIRST at its default
     else RED1("glPixelStorei(%#x, %d) not implemented", p, v);
 }
 // Colour-index images through a palette (GL's compatibility pixel transfer: glColorTable, GL_INDEX_SHIFT / GL_INDEX_OFFSET); the game's texture loader sets a palette for its
@@ -2480,6 +2485,9 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_TEXTURE_BINDING_2D_ARRAY: *v = S.units[S.unit].t2da.name; return;
         case 0x84e0: *v = GL_TEXTURE0 + S.unit; return;   // ACTIVE_TEXTURE
         case GL_MAX_TEXTURE_MAX_ANISOTROPY: *v = 16; return;
+        case GL_UNPACK_ROW_LENGTH: *v = S.unpack_row; return;
+        case GL_UNPACK_SKIP_ROWS: *v = S.unpack_skip_rows; return;
+        case GL_UNPACK_SKIP_PIXELS: *v = S.unpack_skip_pixels; return;
         case GL_UNPACK_ALIGNMENT: *v = S.unpack_align; return;
         case GL_PACK_ALIGNMENT: *v = S.pack_align; return;
     }
@@ -3260,7 +3268,7 @@ static void teximg_impl(const teximg_args *a) {
             } else if (!t || t->fmt < 0 || a->level < 0 || a->w <= 0 || a->h <= 0) return;
             int f = t->fmt, cv = sub_cv(f, a->format, a->type);   // the data is converted to the texture's format
             const void *src = a->pixels;
-            size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL);
+            size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
             if (!unpack_resolve(a->pixels, need, &src)) return;
             size_t pitch; void *conv = pixels_convert(src, a->w, a->h, a->format, a->type, f, cv, &pitch);
             if (!t->made) {   // into a level not made yet: patch the pending copy
@@ -3282,7 +3290,7 @@ static void teximg_impl(const teximg_args *a) {
             if (g_fmt[f].kind != K_BLOCK || (size_t)a->size < need) { RED1("glCompressedTexImage2D: %d bytes for %dx%d %s (%zu expected)", a->size, a->w, a->h, g_fmt[f].name, need); return; }
             if (!unpack_resolve(a->pixels, need, &src)) return;
         } else if (cv != CV_NONE) {
-            size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL);
+            size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
             if (!unpack_resolve(a->pixels, need, &src)) return;
         }
         if (cv == CV_NONE && (src || S.unpack_buf.obj)) { RED1("texture data of format %#x type %#x into %s not converted (zeros)", a->format, a->type, g_fmt[f].name); }
@@ -3490,7 +3498,7 @@ static void tex3d_impl(const tex3d_args *a) {
             if (g_fmt[f].kind == K_BLOCK) { gl_error(GL_INVALID_OPERATION); return; }
             const void *src = a->pixels;
             if (cv != CV_NONE && (a->pixels || S.unpack_buf.obj)) {
-                size_t need = unpack_layout(a->w, a->h * a->d, a->format, a->type, f, cv, NULL, NULL, NULL);
+                size_t need = unpack_layout(a->w, a->h * a->d, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
                 if (!unpack_resolve(a->pixels, need, &src)) return;
             }
             if (cv == CV_NONE && (src || S.unpack_buf.obj)) RED1("texture data of format %#x type %#x into %s not converted (zeros)", a->format, a->type, g_fmt[f].name);
@@ -3505,7 +3513,7 @@ static void tex3d_impl(const tex3d_args *a) {
         if (!t || t->fmt < 0 || a->level < 0 || a->level >= MAXLV || a->x < 0 || a->y < 0 || a->z < 0 || a->w <= 0 || a->h <= 0 || a->d <= 0) return;
         int f = t->fmt, cv = sub_cv(f, a->format, a->type);
         const void *src = a->pixels;
-        size_t need = unpack_layout(a->w, a->h * a->d, a->format, a->type, f, cv, NULL, NULL, NULL);
+        size_t need = unpack_layout(a->w, a->h * a->d, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
         if (!unpack_resolve(a->pixels, need, &src) || !src) return;
         size_t pitch; void *conv = pixels_convert(src, a->w, a->h * a->d, a->format, a->type, f, cv, &pitch);   // the layers one after the other
         size_t layer = pitch * fmt_rows(f, a->h);

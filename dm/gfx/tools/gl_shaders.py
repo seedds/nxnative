@@ -744,6 +744,11 @@ def translate(src, stage, key, tmp):
     fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
     open(g, 'w').write(fixed)
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
+    # NVIDIA's desktop GL compiler accepts C-style `{ ... }` aggregate initializers before GLSL 4.20 without an explicit extension directive (River City Girls Zero's modelview.fs).
+    if r.returncode and "'{ } style initializers' : not supported" in (r.stdout + r.stderr) and not re.match(r'#version[ \t]+\d+[ \t]+es\b', fixed):
+        fixed = re.sub(r'^(#version[^\r\n]*\r?\n)', r'\1#extension GL_ARB_shading_language_420pack : enable\n', fixed, count=1)
+        with open(g, 'w') as out: out.write(fixed)
+        r = subprocess.run(r.args, capture_output=True, text=True)
     if r.returncode and "'mix' : no matching overloaded function" in (r.stdout + r.stderr):
         with open(g, 'w') as out: out.write(scalar_bool_mix(fixed))
         r = subprocess.run(r.args, capture_output=True, text=True)

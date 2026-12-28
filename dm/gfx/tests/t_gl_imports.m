@@ -447,6 +447,45 @@ static void test_packed_uploads(void) {
     puts("GL packed uploads (RGB10_A2, R11F_G11F_B10F): OK");
 }
 
+static void test_unpack_skip(void) {
+    // 4x4 RGBA8 source atlas where pixel (x, y) is (x, y, 0x55, 0xff); upload the 2x2 sub-rect at (2, 1).
+    uint8_t atlas[4 * 4 * 4];
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        uint8_t *p = &atlas[(y * 4 + x) * 4];
+        p[0] = (uint8_t)x; p[1] = (uint8_t)y; p[2] = 0x55; p[3] = 0xff;
+    }
+    GLint row_len = -1, skip_rows = -1, skip_pixels = -1;
+    h_glPixelStorei(GL_UNPACK_ROW_LENGTH, 4);
+    h_glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    h_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 2);
+    h_glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
+    h_glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
+    h_glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+    assert(row_len == 4 && skip_rows == 1 && skip_pixels == 2 && h_glGetError() == GL_NO_ERROR);
+    // Negative unpack parameters raise GL_INVALID_VALUE without changing state.
+    h_glPixelStorei(GL_UNPACK_SKIP_PIXELS, -1);
+    assert(h_glGetError() == GL_INVALID_VALUE);
+    h_glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+    assert(skip_pixels == 2);
+
+    GLuint name;
+    h_glGenTextures(1, &name); h_glBindTexture(GL_TEXTURE_2D, name);
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas);
+    assert(h_glGetError() == GL_NO_ERROR);
+    tex_t *t = tex_of(name);
+    assert(t && tex_make(t, 0));
+    uint8_t got[2 * 2 * 4] = {0};
+    [t->tex getBytes:got bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0];
+    const uint8_t want[16] = {2, 1, 0x55, 0xff,  3, 1, 0x55, 0xff,  2, 2, 0x55, 0xff,  3, 2, 0x55, 0xff};
+    assert(!memcmp(got, want, sizeof want));
+    h_glDeleteTextures(1, &name);
+    h_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    h_glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    h_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    assert(h_glGetError() == GL_NO_ERROR);
+    puts("GL unpack skip rows/pixels and glGetIntegerv queries: OK");
+}
+
 // What DOOM 3's renderer (id Tech 4's BFG Edition) needs of the layer: its ARB names and extension check, named uniform blocks bound by range, two-sided stencil, frame copies into
 // a texture, streamed compressed images, byte-swapped 16-bit images, programs with a vertex shader alone, sync queries and wireframe
 static void test_doom3(void) {
@@ -3793,6 +3832,7 @@ int main(int argc, char **argv) {
     test_dsa();
     test_doom3();
     test_packed_uploads();
+    test_unpack_skip();
     if (!cpu && test_framebuffer_srgb()) return 1;
     if (!cpu) test_lod_bias();
     test_sampler_objects(!cpu);

@@ -43,6 +43,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [HITMAN World of Assassination – Signature Edition](dm/games/04006CC0223D2000/README.md)
 - [Hogwarts Legacy](dm/games/04009570209F8000/README.md)
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md)
+- [HOT WHEELS INFINITE RUSH](dm/games/0400DBB02626E000/README.md) — title, 3D Garage, Hot Wheels City flyover and opening driving tested with the Mac development build
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
 - [Indiana Jones and the Great Circle](dm/games/0400C11023B5A000/README.md) — title, 3D main menu, and opening Peru gameplay tested with the Mac development build
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)

@@ -105,6 +105,82 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
         munmap(m, sz);
     }
+    {   // gsb_temp_dst deduplicates interleaved textures and sub-range swz writes exact bytes at non-zero dst_off
+        const size_t sz = 4u << 20;
+        uint8_t *m0 = pages(sz), *m1 = pages(sz), *m2 = pages(sz), *srcm = pages(LEN);
+        pool_t p0, p1, p2, srcp;
+        pool_init_sz(&p0, m0, sz, CPU_POOL); pool_init_sz(&p1, m1, sz, CPU_POOL); pool_init_sz(&p2, m2, sz, CPU_POOL);
+        pool_init(&srcp, srcm, CPU_POOL);
+        // Simulate an open submission fence and interleave three large non-resident pools
+        uint64_t saved_fence = g_fence;
+        g_fence = 100;
+        atomic_store_explicit(&g_done, 99, memory_order_release);
+        atomic_store_explicit(&g_sub_open, 101, memory_order_release);
+        uint64_t g0a = 0, g0b = 0, g1 = 0, g2 = 0, d0a = 1, d0b = 1, d1 = 1, d2 = 1;
+        for (int round = 0; round < 3; round++) {
+            uint64_t ga = 0, da = 0, gb = 0, db = 0, gc = 0, dc = 0;
+            CHECK("gsb_temp_dst succeeds on pool 0", gsb_temp_dst((uint64_t)(uintptr_t)m0, 0, sz, &ga, &da));
+            CHECK("gsb_temp_dst succeeds on pool 1", gsb_temp_dst((uint64_t)(uintptr_t)m1, 0, sz, &gb, &db));
+            CHECK("gsb_temp_dst succeeds on pool 2", gsb_temp_dst((uint64_t)(uintptr_t)m2, 0, sz, &gc, &dc));
+            if (round == 0) { g0a = ga; d0a = da; g1 = gb; d1 = db; g2 = gc; d2 = dc; }
+            else { g0b = ga; d0b = da; CHECK("interleaved pool 1 reuses same GPU address", gb == g1 && db == d1); CHECK("interleaved pool 2 reuses same GPU address", gc == g2 && dc == d2); }
+        }
+        CHECK("interleaved pool 0 reuses same GPU address", g0a && g0a == g0b && d0a == 0 && d0b == 0);
+        CHECK("9 interleaved calls over 3 pools keep exactly 3 temp buffers", g_gsb_tmp_n == 3);
+        // Pool deletion marks overlapping entry dead so future lookups do not reuse it
+        mtl_pool_del(m1);
+        int dead_count = 0;
+        os_unfair_lock_lock(&g_gsb_tmp_mu);
+        for (int i = 0; i < g_gsb_tmp_n; i++) if (g_gsb_tmp[i].dead) dead_count++;
+        os_unfair_lock_unlock(&g_gsb_tmp_mu);
+        CHECK("mtl_pool_del marks overlapping gsb_tmp entry dead", dead_count == 1);
+        // Advancing g_done and draining releases all 3 temp buffers
+        atomic_store_explicit(&g_sub_open, 0, memory_order_release);
+        atomic_store_explicit(&g_done, 101, memory_order_release);
+        gsb_tmp_drain();
+        CHECK("gsb_tmp_drain retires all completed temp buffers", g_gsb_tmp_n == 0);
+        g_fence = saved_fence;
+        atomic_store_explicit(&g_done, saved_fence, memory_order_release);
+        // End-to-end GPU swz sub-region write into a large (1024x1024 RGBA8 = 4 MB) non-resident 2D block-linear texture at non-zero yoffset (non-zero dst_off)
+        tex_t tex; memset(&tex, 0, sizeof tex);
+        tex.magic = MAGIC('T', 'E', 'X', 0); tex.serial = 99001; tex.pool = &p0; tex.mem = m0;
+        tex.d.target = NVN_TEXTURE_TARGET_2D; tex.d.width = 1024; tex.d.height = 1024; tex.d.depth = 1;
+        tex.d.levels = 1; tex.d.samples = 1; tex.d.format = NVN_FORMAT_RGBA8;
+        nvn_tex_layout(&tex.d, &tex.L);
+        CHECK("1024x1024 RGBA8 texture is > 256 KB", tex.L.size == (4u << 20));
+        NVNcopyRegion reg = {.xoffset = 128, .yoffset = 640, .zoffset = 0, .width = 64, .height = 32, .depth = 1};
+        gsb_geo g;
+        CHECK("gsb_geom succeeds for sub-region", gsb_geom(&tex, 0, 0, 1, &reg, &g) == 0);
+        uint64_t slo = 0, shi = 0;
+        gsb_written_span(&tex, &g, 1, &slo, &shi);
+        CHECK("gsb_written_span starts past 0 and is strictly smaller than full 4 MB texture", slo > 0 && shi <= tex.L.size && (shi - slo) < (256u << 10));
+        // Fill linear source with a distinct pattern and run real GPU swz writeback
+        const size_t row_bytes = 64 * 4;
+        for (size_t y = 0; y < 32; y++) for (size_t x = 0; x < 64; x++) {
+            uint8_t *px = srcm + y * row_bytes + x * 4;
+            px[0] = (uint8_t)(0x40 + x); px[1] = (uint8_t)(0x80 + y); px[2] = 0xA5; px[3] = 0xFF;
+        }
+        uint64_t src_gpu = 0; void *sb = NULL; uint64_t so = 0;
+        CHECK("source buffer resolves to GPU address", mtl_gpu_addr((uint64_t)(uintptr_t)srcm, row_bytes * 32, &sb, &so, &src_gpu));
+        mtl_sub_begin();
+        gsb_store_buf(&tex, 0, 0, 1, &reg, src_gpu, row_bytes, row_bytes * 32);
+        CHECK("sub-region swz created 1 small temp buffer (< 256 KB)", g_gsb_tmp_n == 1 && (g_gsb_tmp[0].b - g_gsb_tmp[0].a) <= (256u << 10));
+        uint64_t fence = mtl_sub_commit();
+        CHECK("GPU submission finished cleanly", mtl_wait(fence, 5000000000ull));
+        defer_drain_wait();
+        CHECK("temp buffer retired after GPU completion", g_gsb_tmp_n == 0);
+        CHECK("destination pool remained non-resident", !pool_resident((uint64_t)(uintptr_t)m0));
+        // Deswizzle the written region back from guest RAM and verify exact pixel bytes, plus untouched region before slo
+        uint8_t out[64 * 32 * 4]; memset(out, 0, sizeof out);
+        read_texels_storage(&tex, 0, 0, &reg, out, row_bytes, row_bytes * 32);
+        int bad = 0, leaked = 0;
+        for (size_t i = 0; i < sizeof out; i++) if (out[i] != srcm[i]) bad++;
+        for (uint64_t i = 0; i < slo; i += 64) if (m0[i] != 0) { leaked++; break; }
+        CHECK("sub-region swz wrote exact pixels at non-zero dst_off", bad == 0);
+        CHECK("bytes before written span stayed zero", leaked == 0);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&srcp);
+        munmap(m0, sz); munmap(m1, sz); munmap(m2, sz); munmap(srcm, LEN);
+    }
     printf("t_gpu_only_addr: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

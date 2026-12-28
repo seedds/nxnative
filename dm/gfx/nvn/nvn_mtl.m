@@ -1217,6 +1217,7 @@ static void defer_obj_unref(id obj) { defer_obj_at(obj, 1, defer_fence_now()); }
 // autorelease the retired object, so whatever that thread drained (instead of the completion handler, which wins the race only when the CPU is idle) stayed alive for good: in Metroid Dread every
 // re-upload of its map mask kept the old texture and its 32 MB upload staging block, and GPU memory grew by several GB within minutes under CPU load.
 // → how many finished entries it handed back to the queue (g_smu busy)
+static void gsb_tmp_drain(void);
 static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
     NSMutableArray<NvDeferredRelease *> *ready = [NSMutableArray array];
     pthread_mutex_lock(&g_deferred_mu);
@@ -1263,7 +1264,7 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
         obj = nil;   // drop the strong local inside the scope so ARC runs -dealloc while t_defer_in is set
         t_defer_in = prev_in; t_defer_fence = prev_f;
     }
-} if (draining) { pthread_mutex_lock(&g_deferred_mu); if (!--g_deferred_draining) pthread_cond_broadcast(&g_deferred_cv); pthread_mutex_unlock(&g_deferred_mu); } return back; }
+} if (draining) { pthread_mutex_lock(&g_deferred_mu); if (!--g_deferred_draining) pthread_cond_broadcast(&g_deferred_cv); pthread_mutex_unlock(&g_deferred_mu); } gsb_tmp_drain(); return back; }
 // Drain every entry ready up to g_done and wait for any concurrent defer_drain() (a feedback handler or defer_kick()) to finish releasing the entries it took. Caller holds no locks.
 static void defer_drain_wait(void) {
     for (;;) {
@@ -2492,6 +2493,7 @@ static int prun_notes_take(uint64_t *seen, uint64_t (*out)[2], const void **bufs
 // and a new pool at the same address wrapped it again. Engage's title demo cycles scenes; GPU allocated grew to 5.4 GB and resident memory to 3.6 GB in 850 s.
 // In an autorelease pool of its caller's: this runs on the guest thread that finalizes the pool, whose implicit pool never drains, and adding to the weak table g_dead_pools left the buffer
 // autoreleased there, so every finalized pool buffer stayed alive for good (Ghost Trick: Phantom Detective, 125 buffers and 6.6 GB of GPU allocations 300 frames into the boot, 0 with the pool)
+static void gsb_tmp_drop_range(uintptr_t lo, uintptr_t hi);
 static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, int record_run) {   // caller holds g_mu
     as_drop_pool(mem);
     int bg = -1, noted = 0, removed_virt = 0, removed_ord = 0; uintptr_t rlo = 0, rhi = 0, olo = 0, ohi = 0;
@@ -2544,7 +2546,9 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
         bbuf_drop_range(g_big[bg].lo, g_big[bg].hi);
         free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
     }
+    if (removed_virt && rhi > rlo) gsb_tmp_drop_range(rlo, rhi);
     if (removed_ord && ohi > olo) {
+        gsb_tmp_drop_range(olo, ohi);
         int still = 0;
         for (int i = 0; i < g_npool && !still; i++) if (g_pools[i].lo < ohi && g_pools[i].hi > olo) still = 1;
         for (int k = 0; k < g_nbig && !still; k++) if (g_big[k].lo < ohi && g_big[k].hi > olo) still = 1;
@@ -2570,6 +2574,7 @@ void mtl_pool_del(const void *mem) {
     @autoreleasepool {
     NSMutableArray<id<MTLBuffer>> *gone = [NSMutableArray array];
     os_unfair_lock_lock(&g_mu); pool_take_out(mem, gone, 0); pool_gone_release(gone); os_unfair_lock_unlock(&g_mu);
+    gsb_tmp_drain();
     }
 }
 // Pools that take the place of others, in one step under g_mu: a lookup finds the old ones or the new ones, never neither. A sparse pool's mapped run is a pool of its own, replaced
@@ -2588,6 +2593,7 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, 
     for (int i = 0; i < nadd; i++) pool_new_put(&n[i]);
     pool_gone_release(gone);
     os_unfair_lock_unlock(&g_mu);
+    gsb_tmp_drain();
     }
     free(n);
     reg_bump(-1, REG_POOL);
@@ -12831,13 +12837,74 @@ static id<MTLComputePipelineState> gsb_swz_pso(void) {
     }
     return ps;
 }
-// One-shot zero-copy write buffer for gsb_swz_one into an unpromoted large pool (BIG_MIN) or a non-resident pool not owned by gmem_map:
+// One-shot zero-copy write buffers for gsb_swz_one into unpromoted large pools (BIG_MIN) or non-resident pools not owned by gmem_map:
 // mirrors up_big_src so GPU-to-storage texture writebacks never permanently wire 32 MB pool chunks or ordinary texture-only pools, nor increment n_other.
-// Caches the last buffer within the current command buffer so multi-mip copies into one texture reuse a single Metal buffer until submission completion.
-static uint64_t g_gsb_tmp_cbgen; static uintptr_t g_gsb_tmp_a, g_gsb_tmp_b; static __weak id<MTLBuffer> g_gsb_tmp_buf;
-static id<MTLBuffer> gsb_temp_dst(uint64_t addr, uint64_t len, uint64_t *gpu_out, int *fresh_out) {
-    *fresh_out = 0;
-    if (!len) return nil;
+// Deduplicates active in-flight ranges across interleaved textures, segmented commits, and consecutive in-flight submissions so updating multiple large textures
+// (HOT WHEELS INFINITE RUSH: three interleaved 175 MB textures previously wrapped 73 times = 12,836 MB in the residency set -> Metal GPU OOM) reuses one Metal
+// buffer per range until the last submission referencing it finishes on the GPU (gsb_tmp_drain from defer_drain).
+typedef struct { uintptr_t a, b; uint64_t fence; int dead; void *buf; } gsb_tmp_ent;
+static os_unfair_lock g_gsb_tmp_mu = OS_UNFAIR_LOCK_INIT;
+static gsb_tmp_ent *g_gsb_tmp;
+static int g_gsb_tmp_n, g_gsb_tmp_cap;
+static void gsb_tmp_drain(void) {
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    for (;;) {
+        void *drop[64]; int ndrop = 0;
+        os_unfair_lock_lock(&g_gsb_tmp_mu);
+        int keep = 0;
+        for (int i = 0; i < g_gsb_tmp_n; i++) {
+            if (g_gsb_tmp[i].fence <= done && ndrop < 64) drop[ndrop++] = g_gsb_tmp[i].buf;
+            else g_gsb_tmp[keep++] = g_gsb_tmp[i];
+        }
+        g_gsb_tmp_n = keep;
+        os_unfair_lock_unlock(&g_gsb_tmp_mu);
+        if (!ndrop) break;
+        @autoreleasepool {
+            for (int i = 0; i < ndrop; i++) {
+                id<MTLBuffer> b = CFBridgingRelease(drop[i]);
+                res_remove(b);
+            }
+        }
+        if (ndrop < 64) break;
+    }
+}
+static void gsb_tmp_drop_range(uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo) return;
+    os_unfair_lock_lock(&g_gsb_tmp_mu);
+    for (int i = 0; i < g_gsb_tmp_n; i++) {
+        if (g_gsb_tmp[i].a < hi && lo < g_gsb_tmp[i].b) g_gsb_tmp[i].dead = 1;
+    }
+    os_unfair_lock_unlock(&g_gsb_tmp_mu);
+}
+// Exact byte span [lo, hi) relative to t->mem that swz() can write for (g, n).
+// For sub-region copies into large textures (e.g. 175 MB Virtual Texture physical pools receiving 64 KB tile updates each frame),
+// mapping only [t->mem + lo, t->mem + hi) avoids wiring, dirty-opening, and residency-committing the whole texture on every update.
+static void gsb_written_span(const tex_t *t, const gsb_geo *g, unsigned n, uint64_t *lo_out, uint64_t *hi_out) {
+    uint64_t lo = 0, hi = t->L.size;
+    if (!n || !g->rows || g->xb1 <= g->xb0 || !t->L.size) { *lo_out = 0; *hi_out = t->L.size; return; }
+    if (g->lin) {
+        lo = g->base + (uint64_t)g->by0 * g->lin + (g->xb0 & ~15u);
+        hi = g->base + (uint64_t)(n - 1) * g->layer_stride + (uint64_t)(g->by0 + g->rows - 1) * g->lin + g->xb1;
+    } else {
+        uint64_t gy0 = g->by0 >> 3, gy1 = (g->by0 + g->rows - 1) >> 3;
+        uint64_t bx0 = (g->xb0 & ~15u) >> 6, bx1 = (g->xb1 - 1) >> 6;
+        uint64_t block = 512ull << (g->th + g->td);
+        if (g->d3) {
+            uint64_t z0 = g->z0, z1 = g->z0 + n - 1;
+            lo = g->base + (z0 >> g->td) * g->gobs_x * g->blocks_y * block + ((gy0 >> g->th) * g->gobs_x + bx0) * block;
+            hi = g->base + (z1 >> g->td) * g->gobs_x * g->blocks_y * block + ((gy1 >> g->th) * g->gobs_x + bx1 + 1) * block;
+        } else {
+            lo = g->base + ((gy0 >> g->th) * g->gobs_x + bx0) * block;
+            hi = g->base + (uint64_t)(n - 1) * g->layer_stride + ((gy1 >> g->th) * g->gobs_x + bx1 + 1) * block;
+        }
+    }
+    if (hi > t->L.size) hi = t->L.size;
+    if (lo >= hi) { lo = 0; hi = t->L.size; }
+    *lo_out = lo; *hi_out = hi;
+}
+static int gsb_temp_dst(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi, uint64_t *gpu_out, uint64_t *dst_off_out) {
+    if (span_hi <= span_lo) return 0;
+    uint64_t addr = tex_va + span_lo, len = span_hi - span_lo;
     os_unfair_lock_lock(&g_mu);
     int k = big_of(addr);
     int use_temp = k >= 0 && !g_big[k].full && len <= UINT64_MAX - addr && addr + len <= g_big[k].hi;
@@ -12846,29 +12913,45 @@ static id<MTLBuffer> gsb_temp_dst(uint64_t addr, uint64_t len, uint64_t *gpu_out
         use_temp = i >= 0 && !g_pools[i].res && !pool_in_gmem(&g_pools[i]);
     }
     os_unfair_lock_unlock(&g_mu);
-    if (!use_temp) return nil;
+    if (!use_temp) return 0;
     uintptr_t pg = (uintptr_t)getpagesize();
     uintptr_t a = (uintptr_t)addr & ~(pg - 1);
     uintptr_t b = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);
-    if (b <= a) return nil;
-    if (g_gsb_tmp_cbgen == g_cbgen + 1 && a >= g_gsb_tmp_a && b <= g_gsb_tmp_b) {
-        id<MTLBuffer> cached = g_gsb_tmp_buf;
-        if (cached) { *gpu_out = cached.gpuAddress + ((uint64_t)addr - g_gsb_tmp_a); return cached; }
+    if (b <= a) return 0;
+    uint64_t f = defer_fence_now();
+    os_unfair_lock_lock(&g_gsb_tmp_mu);
+    for (int i = 0; i < g_gsb_tmp_n; i++) {
+        if (!g_gsb_tmp[i].dead && g_gsb_tmp[i].a <= a && b <= g_gsb_tmp[i].b) {
+            if (f > g_gsb_tmp[i].fence) g_gsb_tmp[i].fence = f;
+            id<MTLBuffer> cached = (__bridge id<MTLBuffer>)g_gsb_tmp[i].buf;
+            if ((uint64_t)g_gsb_tmp[i].a <= tex_va) { *gpu_out = cached.gpuAddress + (tex_va - (uint64_t)g_gsb_tmp[i].a); *dst_off_out = 0; }
+            else { *gpu_out = cached.gpuAddress; *dst_off_out = 0ull - ((uint64_t)g_gsb_tmp[i].a - tex_va); }
+            os_unfair_lock_unlock(&g_gsb_tmp_mu);
+            return 1;
+        }
     }
+    os_unfair_lock_unlock(&g_gsb_tmp_mu);
     id<MTLBuffer> buf = pool_buf(a, b);
-    if (!buf) return nil;
+    if (!buf) return 0;
     res_add(buf);
-    g_gsb_tmp_cbgen = g_cbgen + 1; g_gsb_tmp_a = a; g_gsb_tmp_b = b; g_gsb_tmp_buf = buf;
-    *gpu_out = buf.gpuAddress + ((uint64_t)addr - a);
-    *fresh_out = 1;
-    return buf;
+    uint64_t gpu = (uint64_t)a <= tex_va ? buf.gpuAddress + (tex_va - (uint64_t)a) : buf.gpuAddress;
+    uint64_t dst_off = (uint64_t)a <= tex_va ? 0ull : 0ull - ((uint64_t)a - tex_va);
+    os_unfair_lock_lock(&g_gsb_tmp_mu);
+    if (g_gsb_tmp_n == g_gsb_tmp_cap) {
+        g_gsb_tmp_cap = g_gsb_tmp_cap ? g_gsb_tmp_cap * 2 : 32;
+        g_gsb_tmp = realloc_or_die(g_gsb_tmp, (size_t)g_gsb_tmp_cap * sizeof *g_gsb_tmp, "gsb_tmp");
+    }
+    g_gsb_tmp[g_gsb_tmp_n++] = (gsb_tmp_ent){a, b, f, 0, (void *)CFBridgingRetain(buf)};
+    os_unfair_lock_unlock(&g_gsb_tmp_mu);
+    if (f <= atomic_load_explicit(&g_done, memory_order_acquire)) defer_kick();
+    *gpu_out = gpu; *dst_off_out = dst_off;
+    return 1;
 }
 // Encode one swizzle dispatch into an already-open compute encoder (*ce, opened via dispatch_enc on first use so a batch shares one barrier and one PSO bind).
 static void gsb_swz_one(id<MTL4ComputeCommandEncoder> *ce, id<MTLComputePipelineState> ps, const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img, int already_noted) {
     if (!ps) return;
-    void *pb; uint64_t po, pg, pt = 0, va = (uint64_t)(uintptr_t)t->mem, lo = 0, hi = 0;
+    void *pb; uint64_t po, pg, dst_off = 0, pt = 0, va = (uint64_t)(uintptr_t)t->mem, lo = 0, hi = 0;
     int sparse = t->pool && nvn_sparse_pool(t->pool);
-    id<MTLBuffer> tmp_dst = nil; int tmp_fresh = 0;
     if (sparse) {   // the physical memory mapped behind the pages the store reaches, a table of their GPU addresses in the arena (sp_pages_gpu): the images' spans of the level
         unsigned level = g->level;
         uint64_t span = (level + 1 < (t->d.levels ? t->d.levels : 1u) ? nvn_tex_level_offset(&t->d, level + 1) : t->L.layer_size) - nvn_tex_level_offset(&t->d, level);
@@ -12877,21 +12960,24 @@ static void gsb_swz_one(id<MTL4ComputeCommandEncoder> *ce, id<MTLComputePipeline
         uint64_t np = sp_pages_n(va + lo, hi - lo); id<MTLBuffer> tb; size_t to = arena_alloc((size_t)np * 8, &tb);
         if (!sp_pages_gpu(t->pool, va + lo, hi - lo, (uint64_t *)((uint8_t *)tb.contents + to), 1)) return;
         pt = tb.gpuAddress + to; pg = pt;
-    } else if ((tmp_dst = gsb_temp_dst(va, t->L.size, &pg, &tmp_fresh))) {
-    } else if (!mtl_gpu_addr(va, t->L.size, &pb, &po, &pg)) return;
+    } else {
+        uint64_t slo = 0, shi = t->L.size;
+        if (t->L.size > (256u << 10)) gsb_written_span(t, g, n, &slo, &shi);
+        if (gsb_temp_dst(va, slo, shi, &pg, &dst_off)) {
+        } else if (!mtl_gpu_addr(va, t->L.size, &pb, &po, &pg)) return;
+    }
     id<MTLBuffer> qb; size_t qo = arena_alloc(160, &qb);
     __unsafe_unretained id o = tex_get(t->serial); NvPkg *pk = [o isKindOfClass:[NvPkg class]] ? o : nil;
     uint64_t e0n, e1s, e1n; id<MTLBuffer> eb = pkg_edges_gpu(pk, t, &e0n, &e1s, &e1n);
     struct { uint64_t src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n, pt, va, pt_pg; uint32_t x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin; } *p = (void *)((uint8_t *)qb.contents + qo);
     _Static_assert(sizeof *p <= 160, "the swz parameters fit their arena slot");
-    *p = (typeof(*p)){0, 0, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, pt, va, (va + lo) >> 12, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_order(&t->d), g->td, g->z0, g->blocks_y, g->d3, g->lin};
+    *p = (typeof(*p)){0, dst_off, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, pt, va, (va + lo) >> 12, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_order(&t->d), g->td, g->z0, g->blocks_y, g->d3, g->lin};
     if (!already_noted) { g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU); }
     id<MTL4ComputeCommandEncoder> e = *ce;
     if (!e) { e = dispatch_enc(); enc_c_pso(e, ps); *ce = e; }
     enc_c_args(e, src, 0); enc_c_args(e, pg, 1); enc_c_args(e, qb.gpuAddress + qo, 2); enc_c_args(e, eb ? eb.gpuAddress : pg, 3);
     uint32_t nx = (g->xb1 - (g->xb0 & ~15u) + 15) / 16;
     enc_c_dispatch(e, MTLSizeMake((nx + 31) / 32, g->rows, n), MTLSizeMake(32, 1, 1));
-    if (tmp_fresh) defer_obj_release(tmp_dst);
     if (!already_noted) gsb_hold(t->mem, t->L.size);
     if (pk) pk->stored++;
     g_gsb_bytes += (uint64_t)(g->xb1 - g->xb0) * g->rows * n;

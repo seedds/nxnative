@@ -512,6 +512,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ## Render targets, passes and clears
 
+### Raw texture dump rows are too short for RGBA16Unorm
+
+- **Symptom:** with `DM_NVN_TEXDUMP` and `DM_NVN_SNAPRAW=1`, a 256×3 RGBA16Unorm target gets a 1,024-byte row stride and a 3,072-byte buffer. One row alone needs 2,048 bytes. Narrow targets such as R8Unorm get padding instead.
+- **Cause:** `td_dump` special-cased four formats and assumed four bytes per pixel for the rest. The blit, allocation, header and file size all used that guess.
+- **Fix:** use `mtl_pf_bytes` on the Metal attachment. Skip the raw file for an unknown width and keep the PNG path. The first line remains `width height format bytes-per-row`.
+- **Found on:** the existing `t_rop_round` and `t_missing_src1` replays. With a debugger flush after readback, the 256×3 RGBA16Unorm dump matches all 6,144 bytes of the fixture's buffer. The 4×4 R8Unorm dump has four bytes per row and the RGBA16Float control still has 32.
+
 ### A streamed texture's first read drew its surface dark for one frame
 
 - **Symptom:** a patch of scenery (Ocarina of Time's cliff beside the castle town wall) draws darker for exactly one frame, once, as the game gives it a sharper texture; a few times a minute while walking through Hyrule Field. Single frames, not the pairs of the entry above; no red line.

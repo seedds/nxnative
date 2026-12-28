@@ -137,8 +137,9 @@ static void gesture_sample(uint64_t now) {
         if (!g_glast.n) {   // a new gesture
             g_gctx++; type = GT_TOUCH; g_gdown = g; g_gslop = 0;
             if (ltype != GT_CANCEL) { attr |= 1u << 4; g_gtap_ok = 1; }
-        } else if (g.n != g_glast.n) {   // the finger count changed: cancel and start over at the next sample
-            type = GT_CANCEL; g_gtap_ok = 0; memset(&g, 0, sizeof g);
+        } else if (g.n != g_glast.n) {   // the finger count changed: cancel and start over at the next sample, which writes the Idle entry if no finger is left by then. yuzu does not
+                                         // force that one: it samples every 4 ms, so it sees the last finger alone first; reads a frame apart often do not
+            type = GT_CANCEL; g_gforce = 1; g_gtap_ok = 0; memset(&g, 0, sizeof g);
         } else if (memcmp(g.pt, g_glast.pt, sizeof g.pt)) {
             type = GT_PAN; s.dx = g.mx - (le ? le->x : g.mx); s.dy = g.my - (le ? le->y : g.my);
             if (dt > 0) { s.vx = (float)s.dx / dt; s.vy = (float)s.dy / dt; }

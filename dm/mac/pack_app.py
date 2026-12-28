@@ -332,10 +332,15 @@ def as_packed(row, record, moved):
 def is_chain_library(msl): return shader_lib.name_of(msl).startswith('b-')   # not a Vulkan or GL game's vk / gl, one Metal library with its table
 
 
-def msl_inputs(msl):
+def msl_inputs(msl, name=None):
     """The input files of the shader libraries, which the reuse key follows: the library's one file, or the folder's files that go in. [] when no library is among them"""
     if is_chain_library(msl) and str(shader_lib.view(msl)).endswith('.img'): return [Path(shader_lib.image_of(msl))] if shader_lib.has_app_library(msl) else []
     files = sorted(p for pat in MSL_FILES for p in Path(msl).glob(pat) if p.is_file() and p.name != '_b_build.json' and not detritus(p.name))
+    api = name or shader_lib.name_of(msl)
+    if api in ('gl', 'vk'):
+        for suffix in ('metallib', 'tsv'):
+            required = Path(msl) / f'{api}_shaders.{suffix}'
+            if required not in files: raise SystemExit(f'missing shader input {required}')
     return files if any(p.suffix == '.metallib' for p in files) else []
 
 
@@ -353,7 +358,7 @@ def supplemental_gl(msl, tables):
     return files
 
 
-def selected_inputs(a):
+def selected_inputs(a, msl_name=None):
     """Resolve once: these same lists supply both the reuse key and the copies."""
     for name in ('patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso'):
         p = getattr(a, name)
@@ -380,7 +385,7 @@ def selected_inputs(a):
         missing = [f'{stem}.{ext}' for ext in ARM32_MODULE_EXTS if not (patched / f'{stem}.{ext}').is_file()]
         if missing:
             raise SystemExit(f'incomplete translated module {stem} in {a.patched} (missing {", ".join(missing)})')
-    msls = msl_inputs(a.msl) if a.msl else []
+    msls = msl_inputs(a.msl, msl_name) if a.msl else []
     if a.msl and not msls: raise SystemExit(f'no shader libraries at {a.msl}')
     pso = sorted({p for pat in PSO_FILES for p in Path(a.pso).glob(pat) if not detritus(p.name)}) if a.pso else []
     if a.pso and (not any(p.suffix == '.mtl4a' for p in pso) or not (Path(a.pso) / 'prebuilt.tsv').is_file()):
@@ -521,7 +526,7 @@ def pack(a):
         for d in romfs_overlays:
             if not Path(d).is_dir(): raise SystemExit(f'no such RomFS overlay folder: {d}')
         if romfs_overlays or hasattr(a, 'romfs_overlay'): a.romfs_overlay = romfs_overlays or None
-        mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
+        mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a, a.msl_name)
         gls = supplemental_gl(a.msl, a.tables)
         files += gls
         runtime_python = getattr(a, 'runtime_python', None)

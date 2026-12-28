@@ -128,6 +128,15 @@ static void pacing_case(void) {
         CHECK("reused snapshot completed", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
         int slot = (g_snap_next - 1) % g_snap_n; pixels(g_snap[slot].tex, 73 + idx);
     }
+    // A ready snapshot slot (non-zero completed ticket and ev) must report 0 waited ns and ALREADY_SIGNALED on acquire SyncWait.
+    h_nvnQueueFinish(&fixture_queue);
+    CHECK("ready snapshot slot reports zero wait", mtl_snap_acquire_wait() == 0);
+    NVNsync ready_sync; h_nvnSyncInitialize(&ready_sync, &fixture_device);
+    h_nvnWindowAcquireTexture((NVNwindow *)&win, &ready_sync, &idx);
+    CHECK("ready snapshot acquire zero-timeout nvnSyncWait returns ALREADY_SIGNALED", h_nvnSyncWait(&ready_sync, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
+    h_nvnWindowAcquireTexture((NVNwindow *)&win, &ready_sync, &idx);
+    CHECK("ready snapshot acquire blocking nvnSyncWait returns ALREADY_SIGNALED", h_nvnSyncWait(&ready_sync, UINT64_MAX) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
+    h_nvnSyncFinalize(&ready_sync);
     h_nvnWindowFinalize((NVNwindow *)&win);
 }
 static void pending_copy_case(void) {

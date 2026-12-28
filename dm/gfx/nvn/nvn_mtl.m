@@ -45512,7 +45512,7 @@ int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns) {
     uint64_t start = now_ns();
     uint64_t deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
     pthread_mutex_lock(&g_pq_mu); int blocked = !snap_slot_free(ticket); pthread_mutex_unlock(&g_pq_mu);
-    if (ticket) {
+    if (ticket && blocked) {
         if (!present_wait_timeout(ticket, timeout_ns, fg_on())) {
             if (ws_on()) ws_put(WS_SNAP, w0, blocked);
             if (waited_ns) *waited_ns = ws_t0() - w0;
@@ -45544,7 +45544,7 @@ int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns) {
         }
     }
     if (ws_on()) ws_put(WS_SNAP, w0, blocked);
-    if (waited_ns) *waited_ns = ws_t0() - w0;
+    if (blocked && waited_ns) *waited_ns = ws_t0() - w0;
     return 1;
 }
 uint64_t mtl_snap_acquire_wait(void) {

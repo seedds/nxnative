@@ -584,7 +584,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             continue;
                         }
                     }
-                    if (FindUniqueBaseAddressCb(gtsContext, block, op.GetSource(0), needsOffset: false).Found)
+                    if (FindUniqueBaseAddressCb(gtsContext, block, op.GetSource(0), needsOffset: false, op.GetSource(1)).Found)
                     {
                         continue;
                     }
@@ -736,7 +736,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         AddSite(block);
                         break;
                     }
-                    if (!FindUniqueBaseAddressCb(gtsContext, block, op.GetSource(0), needsOffset: false).Found)
+                    if (!FindUniqueBaseAddressCb(gtsContext, block, op.GetSource(0), needsOffset: false, op.GetSource(1)).Found)
                     {
                         AddSite(block);
                         break;

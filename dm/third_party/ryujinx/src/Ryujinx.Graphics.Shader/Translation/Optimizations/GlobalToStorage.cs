@@ -461,7 +461,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             Operand globalAddress = operation.GetSource(0);
-            SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: true);
+            Operand globalAddressHigh = operation.GetSource(1);
+            SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: true, globalAddressHigh);
 
             if (result.Found)
             {
@@ -1032,7 +1033,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
             else
             {
-                SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false);
+                SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false, operation.GetSource(1));
 
                 if (result.Found)
                 {
@@ -1661,9 +1662,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             static bool IsHandleLoShiftRight28(Operand op, Operand expectedHandleLo)
             {
                 op = PeelCopy(op);
-                return op is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.ShiftRightU32 } shr } &&
-                       shr.GetSource(1) is { Type: OperandType.Constant, Value: 28 } &&
-                       SameOperand(PeelCopy(shr.GetSource(0)), expectedHandleLo);
+                if (op is not { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.ShiftRightU32 } shr } ||
+                    shr.GetSource(1) is not { Type: OperandType.Constant, Value: 28 })
+                {
+                    return false;
+                }
+
+                Operand src = PeelCopy(shr.GetSource(0));
+                return SameOperand(src, expectedHandleLo) ||
+                    (src.Type == OperandType.ConstantBuffer && expectedHandleLo.Type == OperandType.ConstantBuffer && src.Value == expectedHandleLo.Value);
             }
 
             if (IsHandleLoShiftRight28(hiInner, hLo))
@@ -2064,7 +2071,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         private static bool IsPureRawLoad(GtsContext gtsContext, BasicBlock block, Operation operation)
         {
-            if (FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: true).Found)
+            Operand globalAddressHigh = operation.GetSource(1);
+
+            if (FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: true, globalAddressHigh).Found)
             {
                 return false;
             }
@@ -2092,7 +2101,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 phis.Enqueue(phi);
             }
-            else if (FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false).Found)
+            else if (FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false, globalAddressHigh).Found)
             {
                 return false;
             }
@@ -3346,12 +3355,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return oldValue;
         }
 
-        private static SearchResult FindUniqueBaseAddressCb(GtsContext gtsContext, BasicBlock block, Operand globalAddress, bool needsOffset)
+        private static SearchResult FindUniqueBaseAddressCb(GtsContext gtsContext, BasicBlock block, Operand globalAddress, bool needsOffset, Operand globalAddressHigh = null)
         {
             if (gtsContext.RawOnly) return SearchResult.NotFound;
             globalAddress = Utils.FindLastOperation(globalAddress, block);
 
-            if (TryUnwrapHandle(gtsContext, globalAddress, block, out Operand handleCb))
+            if (TryUnwrapHandle(gtsContext, globalAddress, globalAddressHigh, block, out Operand handleCb))
             {
                 return GetBaseAddressCbWithOffset(gtsContext, handleCb, Const(0), 0, handle: true);
             }
@@ -3390,7 +3399,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     offset = src1;
                 }
 
-                SearchResult result = TryUnwrapHandle(gtsContext, baseAddr, block, out Operand baseHandleCb)
+                SearchResult result = TryUnwrapHandle(gtsContext, baseAddr, globalAddressHigh, block, out Operand baseHandleCb)
                     ? GetBaseAddressCbWithOffset(gtsContext, baseHandleCb, offset, 0, handle: true)
                     : GetBaseAddressCbWithOffset(gtsContext, baseAddr, offset, 0);
                 if (result.Found)
@@ -3412,8 +3421,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // nxnative: a source that is a bindless constant buffer handle's address (handle << 4) stands for the handle's words as a base only. As the offset it stays the
             // shifted value: EA SPORTS FC 27's vertex shaders add c3[0].y << 4 to a storage buffer's c0 address, and an offset of c3[0].y read the wrong element
-            bool handle1 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src1, block), block, out Operand handleCb1);
-            bool handle2 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src2, block), block, out Operand handleCb2);
+            bool handle1 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src1, block), globalAddressHigh, block, out Operand handleCb1);
+            bool handle2 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src2, block), globalAddressHigh, block, out Operand handleCb2);
             Operand base1 = handle1 ? handleCb1 : src1;
             Operand base2 = handle2 ? handleCb2 : src2;
 
@@ -3439,15 +3448,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return GetBaseAddressCbWithOffset(gtsContext, base2, src1, constOffset, handle2);
         }
 
-        // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4). When the
-        // handle is a constant buffer's words (c[0]'s uniform entries, a graphics stage's uniform bank mapped there, or a handle the game pushed into c[24]), the access is traced
-        // to them as to an address, with SearchResult.Handle: the host decodes the handle it reads there (nvn_mtl.m NVN_RB_SBUFQ / NVN_RB_SBUFU), and a multi-target helper
-        // compares the decoded address and size. Maxwell (NVN1) code has no bindless constant buffers: there a word << 4 is an offset or plain arithmetic, never a handle
-        private static bool TryUnwrapHandle(GtsContext gtsContext, Operand value, BasicBlock block, out Operand handleCb)
+        // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4, and the high
+        // word: ((hi << 4) | (lo >> 28)) & 0x1ffff, plus optional carry). Requiring the matching high word ensures a 16-byte-strided integer offset in a push constant
+        // (c[24][off] << 4, e.g. Indiana Jones's terrain LOD and hair-strand compute shaders adding it to a UBO 64-bit buffer pointer) is never mistaken for a bindless handle base.
+        private static bool TryUnwrapHandle(GtsContext gtsContext, Operand value, Operand globalAddressHigh, BasicBlock block, out Operand handleCb)
         {
             handleCb = null;
 
             if (gtsContext.Ampere &&
+                globalAddressHigh != null &&
                 value.AsgOp is Operation shift &&
                 shift.Inst == Instruction.ShiftLeft &&
                 shift.GetSource(1).Type == OperandType.Constant &&
@@ -3455,12 +3464,48 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 Operand source = Utils.FindLastOperation(shift.GetSource(0), block);
 
-                if (source.Type == OperandType.ConstantBuffer)
+                if (source.Type == OperandType.ConstantBuffer &&
+                    MatchesBindlessHandleHigh(value, source, globalAddressHigh, block))
                 {
                     handleCb = source;
 
                     return true;
                 }
+            }
+
+            return false;
+        }
+
+        private static bool MatchesBindlessHandleHigh(Operand baseLo, Operand handleLoCb, Operand addrHigh, BasicBlock block)
+        {
+            static bool MatchOne(Operand loOp, Operand loCb, Operand candidate, BasicBlock blk)
+            {
+                if (!TryMatchBindlessHandleBase(loOp, candidate, out Operand hLo, out Operand hHi))
+                {
+                    return false;
+                }
+
+                hLo = Utils.FindLastOperation(hLo, blk);
+                hHi = Utils.FindLastOperation(hHi, blk);
+
+                return hLo.Type == OperandType.ConstantBuffer &&
+                    hLo.Value == loCb.Value &&
+                    hHi.Type == OperandType.ConstantBuffer &&
+                    hHi.GetCbufSlot() == loCb.GetCbufSlot() &&
+                    hHi.GetCbufOffset() == loCb.GetCbufOffset() + 1;
+            }
+
+            Operand hi = Utils.FindLastOperation(addrHigh, block);
+
+            if (MatchOne(baseLo, handleLoCb, hi, block))
+            {
+                return true;
+            }
+
+            if (hi.AsgOp is Operation add && add.Inst == Instruction.Add)
+            {
+                return MatchOne(baseLo, handleLoCb, Utils.FindLastOperation(add.GetSource(0), block), block) ||
+                       MatchOne(baseLo, handleLoCb, Utils.FindLastOperation(add.GetSource(1), block), block);
             }
 
             return false;

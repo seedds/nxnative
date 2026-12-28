@@ -4028,6 +4028,8 @@ class RewriteKey(unittest.TestCase):
         sdk_wide = [REPO / 'dm/tools/sdk_patches.py', REPO / 'dm/tools/engine_patches.py']   # their SDK-wide and engine-wide MATCH_CUTS apply to any build, so they always count
         self.assertEqual(nsp.patch_files(REPO, tmp, ['main', 'sdk']), sdk_wide)   # an unregistered build: no game's patch file counts
         self.assertEqual(nsp.patch_files(REPO, tmp, ['main', 'sdk'], gid), sdk_wide + [REPO / 'dm/games' / gid / 'patches.py'])
+        # Switch 2 TotK shares its ScreenPicker rule via engine_patches.py (always in sdk_wide), so edits invalidate its rewrite cache.
+        self.assertEqual(nsp.patch_files(REPO, tmp, ['main'], '0400F2C0115B6001'), sdk_wide + [REPO / 'dm/games/0400F2C0115B6001/patches.py'])
         g = game.load(gid)
         self.assertNotIn(REPO / 'dm/games' / gid / 'patches.py', nsp.profile_files(g))   # only the rewrite step reads it
 

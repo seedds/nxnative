@@ -577,6 +577,10 @@ class Matching(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('totk_patches', TOOLS.parent / 'games/0100F2C0115B6000/patches.py'); assert spec and spec.loader
         totk = importlib.util.module_from_spec(spec); spec.loader.exec_module(totk)
         rule, = totk.MATCH_STUBS['main']
+        spec2 = importlib.util.spec_from_file_location('totk_sw2_patches', TOOLS.parent / 'games/0400F2C0115B6001/patches.py'); assert spec2 and spec2.loader
+        totk_sw2 = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(totk_sw2)
+        self.assertEqual(totk_sw2.MATCH_STUBS['main'], [rule])
+        self.assertFalse(hasattr(totk_sw2, 'MATCH_FRAME_STEP'))
 
         def build(*, mc_m=9, mc_f=8, mu_m=8, mu_f=9, im_m=8, im_f=9, im_r=21, im_use_got=True,
                   spr_s=21, reg_r=8, reg_c=1, gmc_s=0, gmc_d=8, gmc_mgr=20, gmc_use_got=True,
@@ -933,7 +937,7 @@ class Matching(unittest.TestCase):
             def _put(off, words, why, puts=puts): puts.append((off, words))
             def _here(pos=pos): return pos[0]
             ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, base=start, others=others, found=found)
-            totk.stub_screen_pick_finalization(ctx)
+            rule['stub'](ctx)
             self.assertEqual(len(puts), 7)
             for w in want_words: self.assertIn(w, emitted)
             self.assertIn((0xa80 + want_reg_off, [want_reg_word]), puts)

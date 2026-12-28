@@ -257,10 +257,12 @@ static os_unfair_lock g_res_commit_mu = OS_UNFAIR_LOCK_INIT;   // taken before g
 static _Atomic uint64_t g_res_alloc_bytes;       // last committed g_res.allocatedSize (safe to read outside g_res_commit_mu)
 static _Atomic uint64_t g_tmp_res_alloc_bytes;   // last committed g_tmp_res.allocatedSize (safe to read outside g_res_commit_mu)
 static _Atomic uint64_t g_snap_res_alloc_bytes;  // last committed g_snap_res.allocatedSize (safe to read outside g_res_commit_mu)
-static inline uint64_t res_alloc_bytes_total(void) {
+static inline uint64_t res_alloc_bytes_without_snapshots(void) {
     return atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed)
-         + atomic_load_explicit(&g_tmp_res_alloc_bytes, memory_order_relaxed)
-         + atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
+         + atomic_load_explicit(&g_tmp_res_alloc_bytes, memory_order_relaxed);
+}
+static inline uint64_t res_alloc_bytes_total(void) {
+    return res_alloc_bytes_without_snapshots() + atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
 }
 static void snap_res_note(char *buf, size_t n) {
     uint64_t sb = atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
@@ -1018,7 +1020,7 @@ static void mem_pressure_event(int lv) {   // lv: 0 normal, 1 warn, 2 critical (
     char snap_s[40]; snap_res_note(snap_s, sizeof snap_s);
     int act = lv && mp_act_level() && lv >= mp_act_level();
     MLOG("[mem] memory pressure %s: system free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB; residency set %llu MB%s; headroom %s; %s", lv == 2 ? "critical" : lv ? "warn" : "back to normal",
-         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)m.compressed, (unsigned long long)m.file, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s, room,
+         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)m.compressed, (unsigned long long)m.file, (unsigned long long)(res_alloc_bytes_without_snapshots() >> 20), snap_s, room,
          act ? "trimming at the next submission" : lv ? "no trim at this level here" : "");
     if (act) { int cur = atomic_load(&g_mp_want); while (lv > cur && !atomic_compare_exchange_weak(&g_mp_want, &cur, lv)) {} }
 }
@@ -8207,7 +8209,10 @@ static void up_diag(void) { @autoreleasepool {
     int chg = g_up_swaps != said_swaps, fol = follow && now - last_ns >= 5000000000ull; if ((!chg && !fol) || lines >= 200) return;
     if (chg && last_ns && now - last_ns < 1000000000ull) return; last_ns = now; said_swaps = g_up_swaps; lines++; follow = chg;
     unsigned long alive = 0, inres = 0; uint64_t abytes = 0; NSArray *olds = g_up_old.allObjects;
-    os_unfair_lock_lock(&g_res_mu); unsigned long nres = (unsigned long)g_res_objects.allObjects.count; for (id<MTLBuffer> o in olds) { alive++; abytes += o.length; inres += [g_res_objects containsObject:o]; } os_unfair_lock_unlock(&g_res_mu);
+    os_unfair_lock_lock(&g_res_mu);
+    unsigned long nres = (unsigned long)(g_res_objects.allObjects.count + g_tmp_res_objects.allObjects.count);
+    for (id<MTLBuffer> o in olds) { alive++; abytes += o.length; inres += [g_res_objects containsObject:o]; }
+    os_unfair_lock_unlock(&g_res_mu);
     pthread_mutex_lock(&g_deferred_mu); unsigned long ndef = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     MLOG("upload staging blocks%s: %llu created in total, swapped within a batch %llu times (%llu MB of old blocks swapped out); swapped-out blocks still alive now %lu, %llu MB, still in the residency set %lu; GPU allocated %llu MB, residency set %lu objects, deferred-release queue %lu", fol && !chg ? " (settled)" : "",
          (unsigned long long)g_up_blocks_new, (unsigned long long)g_up_swaps, (unsigned long long)(g_up_swap_bytes >> 20), alive, (unsigned long long)(abytes >> 20), inres, (unsigned long long)(g_dev.currentAllocatedSize >> 20), nres, ndef);
@@ -8364,7 +8369,7 @@ static void mem_trim(void) {
     sys_mem_t m = sys_mem(); char snap_s[40]; snap_res_note(snap_s, sizeof snap_s);
     MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; drawn-over render targets %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, placed / heap %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB%s",
          from_budget ? (lv == 2 ? "residency budget critical" : "residency budget") : (lv == 2 ? "critical" : "warn"), rn, (unsigned long long)(rb >> 20), tu_st.n, (unsigned long long)(tu_st.bytes >> 20), sn, (unsigned long long)(sb >> 20), idle_ds / 10, en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
-         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s);
+         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(res_alloc_bytes_without_snapshots() >> 20), snap_s);
 }
 
 // Deswizzle parameter blocks and sparse page tables: cut sequentially from a 64 KB (or larger) shared-storage block; a full block is replaced by a new one, and the old block is released lazily by fence
@@ -12380,7 +12385,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     if (!sparse) lines++;
     last_rss = rss_mb; last_gpu = gpu; last_frame = frame; last_wired = sm.wired; last_ev = ev;
     pthread_mutex_lock(&g_deferred_mu); unsigned long nd = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
-    os_unfair_lock_lock(&g_res_mu); unsigned long nr = (unsigned long)g_res_objects.count; os_unfair_lock_unlock(&g_res_mu);
+    os_unfair_lock_lock(&g_res_mu); unsigned long nr = (unsigned long)(g_res_objects.count + g_tmp_res_objects.count); os_unfair_lock_unlock(&g_res_mu);
     int live = 0, peak = 0, cap = 0; nvn_dirty_stat(&live, &peak, &cap);
     os_unfair_lock_lock(&g_smu); own_stats os = own_stats_locked(); own_alias_stats as = own_alias_stats_locked(); unsigned ns = os.live, ashared = as.n, nghost = os.ghost, nwait = os.retire_wait; uint64_t ghost_puts = os.ghost_puts;
     own_alias_unheld au = own_alias_unheld_locked();   // shared textures nothing but the sharing table keeps: kept until their storage is taken over or their pool goes
@@ -12410,7 +12415,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     if (sm.ok) { char pl[220], snap_s[40]; mem_pressure_said(pl, sizeof pl); snap_res_note(snap_s, sizeof snap_s);
         MLOG("system memory at frame %llu: free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB, purgeable %llu MB, of %llu MB; residency set %llu MB%s; %s", frame,
              (unsigned long long)sm.free, (unsigned long long)sm.wired, (unsigned long long)sm.compressed, (unsigned long long)sm.file, (unsigned long long)sm.purgeable, (unsigned long long)sm.total,
-             (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s, pl); }
+             (unsigned long long)(res_alloc_bytes_without_snapshots() >> 20), snap_s, pl); }
     { void mtl_vc_stats(unsigned *, uint64_t *, uint64_t *, uint64_t *), mtl_tb2_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t mtl_tex_mis_count(void); unsigned vn; uint64_t vh, vm, vu, tb, tm, tf, tc, tcb;
       mtl_vc_stats(&vn, &vh, &vm, &vu); mtl_tb2_stats(&tb, &tm, &tf, &tc, &tcb);
       MLOG("texture views by Metal texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu could not be cached); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "

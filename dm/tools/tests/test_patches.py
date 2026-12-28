@@ -1439,7 +1439,7 @@ class Registry(unittest.TestCase):
         from nso_asm import ADDI, ADRP, B, BL, CBNZW, LDRX
         from nso_match import locate_stubs, resolve
 
-        def make_img(*, bad_table=False, bad_autowait=False, bad_reader=False, drop_counted=False, drop_utl=False):
+        def make_img(*, bad_table=False, bad_autowait=False, bad_reader=False, drop_counted=False, drop_utl=False, recoil=()):
             img = bytearray(0x14000)
             te = 0xc000
             struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'
@@ -1520,7 +1520,7 @@ class Registry(unittest.TestCase):
             got_cur = 0xc400
             vt_cur = 0xc800
 
-            def add_subclass(upd_target):
+            def add_subclass(upd_target, setup=()):
                 nonlocal got_cur, vt_cur
                 got_va, vt_va = got_cur, vt_cur
                 got_cur += 8; vt_cur += 0x60
@@ -1531,6 +1531,7 @@ class Registry(unittest.TestCase):
                     BL(c_va, tctor),
                     ADRP(8, c_va + 4, got_va),
                     LDRX(8, 8, (got_va & 0xfff) // 8),
+                    *setup,
                     0xd65f03c0,
                 ])
 
@@ -1562,10 +1563,16 @@ class Registry(unittest.TestCase):
             # 5 w1-ignoring frame-counted battle tasks
             counted_w0s = (0xd100c3ff, 0xd10183ff, 0xb9408008, 0x6db82beb, 0x6db82beb)
             counted_fns = []
-            for w0 in (counted_w0s[:4] if drop_counted else counted_w0s):
-                cf = add_fn([w0, 0x11000508, B(cur + 8, kill_fn)])
+            for index, w0 in enumerate(counted_w0s[:4] if drop_counted else counted_w0s):
+                setup, body = [], []
+                if index in recoil:
+                    # Constructor and Update may use different registers for the packed timers.
+                    setup = [0xaa0003f3, 0xb26007e8, 0xf9004a68]
+                    write = [0x910e6009, 0x3d800120]  # add x9, x0, #0x398; str q0, [x9]
+                    body = [0xaa0003f4, *write, 0xd2c0016a, 0xf9004a8a, *write]
+                cf = add_fn([w0, 0x11000508, *body, B(cur + 8 + 4 * len(body), kill_fn)])
                 counted_fns.append(cf)
-                add_subclass(cf)
+                add_subclass(cf, setup)
 
             # ELF dynamic + RELA + .eh_frame_hdr
             rela_va = 0xd800
@@ -1641,6 +1648,29 @@ class Registry(unittest.TestCase):
             ADRP(16, entry, 0x9000000), 0x39400210, CBNZW(16, entry + 8, entry + 16),
             B(entry + 12, info['tick']), 0xd65f03c0,
         ])
+
+        # Match one constructor / Update pair, independently of task order.
+        for broken in (None, 0xb26007e8, 0xd2c0016a, 0xf9004a8a, 0x3d800120, 'ambiguous'):
+            img, te, info = make_img(recoil=(1, 3) if broken == 'ambiguous' else (3,))
+            if isinstance(broken, int):
+                struct.pack_into('<I', img, img.index(struct.pack('<I', broken)), 0xd503201f)
+            (_, ctx.base, ctx.others, ctx.found), = locate_stubs(img, te, [rule], report=lambda *_: None)
+            words.clear()
+            puts.clear()
+            rule['stub'](ctx)
+            sites = {offset: patch for offset, patch, _ in puts[6:]}
+            if broken is not None:
+                self.assertEqual(set(sites), set(info['counted']))
+                continue
+            guards = set(info['counted']) - {info['counted'][3]}
+            self.assertEqual(set(sites) & set(info['counted']), guards)
+            for original, doubled in ((0xb26007e8, 0xd2c000c8), (0xd2c0016a, 0xd2c002ca)):
+                offset = img.index(struct.pack('<I', original))
+                branch, = sites[offset]
+                target = (offset + ((branch & 0x3ffffff) << 2) - entry) // 4
+                self.assertEqual(words[target + 2], CBNZW(original & 31, entry + 4 * (target + 2), entry + 4 * (target + 5)))
+                for slot, instruction in ((target + 3, original), (target + 5, doubled)):
+                    self.assertEqual(words[slot:slot + 2], [instruction, B(entry + 4 * (slot + 1), offset + 4)])
 
         # Fail closed when any required invariant breaks.
         for kwargs in ({'bad_table': True}, {'bad_autowait': True}, {'drop_counted': True}):

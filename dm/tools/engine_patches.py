@@ -547,7 +547,7 @@ def _find_sword_shield_tasks(module):
     tctor, tctor_stur_off = tctor_hits[0]
 
     # Collect every Task subclass's virtual Update(this, step) at vtable slot +0x38 (symbol + 0x48).
-    upd_fns = set()
+    constructors = {}
     for off in range(0, module.text_end, 4):
         if _swsh_branch_target(words, off) != tctor:
             continue
@@ -563,7 +563,7 @@ def _find_sword_shield_tasks(module):
                 if vt >= module.text_end:
                     u = pointers.get(vt + 0x48, 0)
                     if 0 < u < module.text_end and u in module.functions:
-                        upd_fns.add(u)
+                        constructors.setdefault(u, set()).add(fn)
 
     kill_cands = {
         s for s, e in module.functions.items()
@@ -576,7 +576,7 @@ def _find_sword_shield_tasks(module):
     # Curve tasks: clamp elapsed += step (w1) against duration (w8), store, then scvtf s0, w9; scvtf s1, w8.
     curves = []
     kill_counts = {}
-    for u in sorted(upd_fns):
+    for u in sorted(constructors):
         ue = module.functions[u]
         fws = words[u // 4:ue // 4]
         for j in range(min(24, len(fws) - 6)):
@@ -612,7 +612,7 @@ def _find_sword_shield_tasks(module):
 
     # w1-ignoring frame-counted tasks: call KillTask, ignore w1, and increment internal frame counters (+1).
     counted = []
-    for u in sorted(upd_fns - curve_set):
+    for u in sorted(constructors.keys() - curve_set):
         ue = module.functions[u]
         fws = words[u // 4:ue // 4]
         if not any(_swsh_branch_target(words, u + k * 4) == kill_fn for k in range(len(fws))):
@@ -627,7 +627,7 @@ def _find_sword_shield_tasks(module):
         counted.append((u, w0))
     if len(counted) != 5:
         raise MatchError(f'expected 5 w1-ignoring frame-counted Sword/Shield battle tasks, found {len(counted)}')
-    return tctor, tctor_stur_off, curves, counted
+    return tctor, tctor_stur_off, curves, counted, constructors
 
 
 def _locate_sword_shield_ui_and_curves(module):
@@ -698,7 +698,7 @@ def _locate_sword_shield_ui_and_curves(module):
     mr_fn, mr_cuts = mr_hits[0]
 
     # 4. All 22 Task curve evaluators: sample half a tick ahead on zero-step 60 Hz updates (clamped to <= 1.0).
-    _, _, curves, _ = _find_sword_shield_tasks(module)
+    _, _, curves, _, _ = _find_sword_shield_tasks(module)
 
     return [
         (sts_fn, [sts_cut]),
@@ -714,6 +714,42 @@ sword_shield_ui_and_curves = {
     'fps_60': True,
     'locate': _locate_sword_shield_ui_and_curves,
 }
+
+
+def _swsh_recoil(module, base, counted, constructors):
+    """Pair the two packed {elapsed = 0, duration} stores with the model displacement writes."""
+    words = module.text
+
+    def timer(function, move):
+        body = words[function // 4:module.functions[function] // 4]
+        sites = []
+        for slot, instruction in enumerate(body[:-1]):
+            value = instruction & 31
+            owner = (body[slot + 1] >> 5) & 31
+            if (instruction & ~31 == move and value != 31 and value != owner
+                    and body[slot + 1] == nso_asm.STRX(value, owner, 0x90 // 8)
+                    and nso_asm.MOVX(owner, 0) in body[:slot]):
+                sites.append((function + slot * 4 - base, instruction))
+        return sites[0] if len(sites) == 1 else None
+
+    matches = []
+    for index, (update, _) in enumerate(counted):
+        if len(constructors[update]) != 1:
+            continue
+        constructor, = constructors[update]
+        knockback = timer(constructor, 0xb26007e0)  # mov xN, #3 << 32
+        recovery = timer(update, 0xd2c00160)        # mov xN, #11 << 32
+        if not knockback or not recovery:
+            continue
+        # Both phases store a vector at the same model offset, one on each
+        # side of the timer reset. No branch displacement identifies the task.
+        body = words[update // 4:module.functions[update] // 4]
+        writes = [update + slot * 4 - base for slot, add in enumerate(body[:-1])
+                  if add & ~31 == nso_asm.ADDI(0, 0, 0x398)
+                  and body[slot + 1] & ~31 == 0x3d800000 | ((add & 31) << 5)]  # str qN, [xD]
+        if len(writes) == 2 and writes[0] < recovery[0] < writes[1]:
+            matches.append((index, (knockback, recovery)))
+    return matches[0] if len(matches) == 1 else (None, ())
 
 
 def _locate_sword_shield_battle_timing(module):
@@ -777,7 +813,7 @@ def _locate_sword_shield_battle_timing(module):
         raise MatchError(f'expected 3 battle UpdateTaskList dispatches to one target, found {len(utl_sites)} / {len(utl_targets)}')
 
     # 3. Task::Task and the 5 w1-ignoring frame-counted battle tasks.
-    tctor, tctor_stur_off, _, counted = _find_sword_shield_tasks(module)
+    tctor, tctor_stur_off, _, counted, constructors = _find_sword_shield_tasks(module)
 
     found = {
         'toggle_off': toggle_off,
@@ -785,6 +821,7 @@ def _locate_sword_shield_battle_timing(module):
         'reader_bl_off': reader_bl_off,
         'task_ctor_off': tctor_stur_off,
         'counted_words': tuple(w0 for _, w0 in counted),
+        'recoil': _swsh_recoil(module, update, counted, constructors),
     }
     others = {'reader': reader, 'tick': tick, 'task_ctor': tctor}
     for i, (fn, _) in enumerate(counted):
@@ -849,9 +886,28 @@ def _sword_shield_battle_timing_stub(ctx):
         ctx.emit(nso_asm.B(ctx.here(), lsite + 4))
         ctx.put(lsite, [nso_asm.B(lsite, l_entry)], 'pass alternating 0/1 step to battle task list at 60 fps')
 
-    # 5. Guard all 5 w1-ignoring frame-counted battle tasks: always run their first tick immediately on spawn
-    #    (avoiding a 1-frame uninitialized pop), then run only on non-zero steps (30 Hz at 60 fps, every frame at 30 fps).
+    # 5. Recoil computes its own displacement on each call. Run it every
+    # frame only with both durations matched. The MOV overwrites its entire
+    # destination, so the mode check can use that register without a spill.
+    recoil, timers = f['recoil']
+    for (offset, original), duration in zip(timers, (6, 22)):
+        site = ctx.base + offset
+        ctx.site(site, original.to_bytes(4, 'little').hex())
+        entry = ctx.here()
+        register = original & 31
+        ctx.emit(nso_asm.ADRP(register, ctx.here(), fps_mode))
+        ctx.emit(0x39400000 | (fps_lo << 10) | (register << 5) | register)  # ldrb wN, [xN, #fps_lo]
+        ctx.emit(nso_asm.CBNZW(register, ctx.here(), entry + 20))
+        ctx.emit(original)
+        ctx.emit(nso_asm.B(ctx.here(), site + 4))
+        ctx.emit(0xd2c00000 | (duration << 5) | register)  # movz xN, #duration, lsl #32
+        ctx.emit(nso_asm.B(ctx.here(), site + 4))
+        ctx.put(site, [nso_asm.B(site, entry)], f'60 fps hit recoil ({duration} frames)')
+
+    # The other counted tasks run immediately on spawn and then only on non-zero steps.
     for i, w0 in enumerate(f['counted_words']):
+        if i == recoil:
+            continue
         fn = ctx.others[f'counted_{i}']
         ctx.site(fn, w0.to_bytes(4, 'little').hex())
         g_entry = ctx.here()
@@ -883,6 +939,7 @@ sword_shield_battle_timing = {
         'reader_bl_off': 0xb8,
         'task_ctor_off': 0x20,
         'counted_words': (0xd100c3ff, 0xd10183ff, 0xb9408008, 0x6db82beb, 0x6db82beb),
+        'recoil': (1, ((0x46b20, 0xb26007e8), (0x470ac, 0xd2c00168))),
     }],
 }
 
@@ -895,8 +952,8 @@ sword_shield_timing_binding = [
     },
     {
         'what': sword_shield_battle_timing['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-        'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the battle .bseq reader, battle update (all 3 UpdateTaskList sites), Task constructor and all 5 w1-ignoring frame-counted battle tasks structurally',
-        'why': 'The battle .bseq reader calls tick twice per update, all three battle task lists pass a hardcoded step of 1, and 5 battle tasks ignore w1 and count calls directly; gating via TIMING_PAGE keeps 30 fps unchanged.',
+        'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the battle .bseq reader, battle update (all 3 UpdateTaskList sites), Task constructor and all 5 w1-ignoring frame-counted battle tasks structurally. Hit recoil was checked on Sword 1.3.2 for Mac',
+        'why': 'The battle .bseq reader calls tick twice per update, all three battle task lists pass a hardcoded step of 1, and 5 battle tasks ignore w1 and count calls directly. Hit recoil writes the target position on each call and needs twice as many samples at 60 fps.',
     },
 ]
 

@@ -1718,6 +1718,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_regress.py` supplies the process census that blocked the measurement, with active, I/O-blocked and parented controls.
 - **Found on:** no game: Xcode 27.2 toolchain validation on an M4 Pro.
 
+### Missing reflection hashes for Vulkan modules with several entry points
+
+- **Symptom:** `regress.py chain` misses reflection-only changes to [Vulkan shaders with multiple entry points](rendering.md#vulkan-shader-modules-with-multiple-entry-points).
+- **Cause:** `vk_manifest` looked up each row of `vk_shaders.tsv` by its module hash. The MSL files have a separate Metal key per stage and entry name, so no file matched.
+- **Fix:** Match the Metal key in column six to the MSL filename stem. Single-entry rows still use the module hash in column one. On reuse, `regress.py` updates older Vulkan manifests from the saved table without rebuilding the shaders.
+- **Check:** `test_regress.py` checks `vk_manifest` on single-entry and multi-entry rows (including same-name vertex/fragment entries and variants), reflection-only `chain_diff` detection, and one-time `VK_HASHES` refresh of a cached Vulkan manifest.
+- **Found on:** The synthetic module in `test_vk_shaders.py` (`test_same_entry_name_in_vertex_and_fragment`). Its vertex and fragment stages both use `main`. Running `vk_manifest` on those outputs gave neither stage a reflection hash before the fix and each its own hash afterward.
+
 ### SPIRV-Cross parse failures
 
 - **Symptom:** SPIRV-Cross can't parse the SPIR-V (`nullptr` exception).

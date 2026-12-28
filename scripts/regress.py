@@ -748,6 +748,10 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
             gl_entries = {k: x for k, x in m.get('shaders', {}).items() if k.startswith('gl:')}
             m['shaders'] = nvn_manifest(lib, jobs) | gl_entries; m['hashes'] = NVN_HASHES
             mf.write_text(json.dumps({k: x for k, x in m.items() if k != 'secs'}, indent=0))
+        elif g.kind == 'vk' and m.get('hashes') != VK_HASHES and (table := out / 'vk/vk_shaders.tsv').is_file():
+            vk_reflections(m['shaders'], table)
+            m['hashes'] = VK_HASHES
+            mf.write_text(json.dumps({k: x for k, x in m.items() if k != 'secs'}, indent=0))
         # The archive planner and depth mode can change without changing the translation chain.
         if g.kind == 'nvn': m['interface'] = interface_check(tree, g, out); pack_chain(tree, out / f'b-{v}')
         return m, out
@@ -810,7 +814,7 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
     st = collections.Counter(s['st'] for s in shaders.values())
     m = {'key': key, 'kind': g.kind, 'chain': v, 'inputs': inp, 'tree': tree.id, 'game': g.id, 'total': len(shaders), 'ok': st['ok'], 'failed': len(shaders) - st['ok'],
          'failed_by_status': {k: n for k, n in st.items() if k != 'ok'}, 'build_secs': round(time.time() - t0, 1), 'shaders': shaders}
-    if g.kind == 'vk': m['build_failed'] = rc != 0
+    if g.kind == 'vk': m['build_failed'] = rc != 0; m['hashes'] = VK_HASHES
     elif gl_ok is not None: m['build_failed'] = not gl_ok
     if g.kind == 'nvn': m['interface'] = interface_check(tree, g, out); m['hashes'] = NVN_HASHES
     mf.write_text(json.dumps(m, indent=0))
@@ -820,6 +824,7 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
 
 
 NVN_HASHES = 3   # how nvn_manifest hashes; a reused manifest of another number is hashed again from its outputs (2: variant reflections without the chain stamps; 3: each shader's losses)
+VK_HASHES = 2   # 2: match each reflection to its Metal entry point, including modules with several entries
 
 
 def refl_load(p):
@@ -886,15 +891,21 @@ def nvn_manifest(lib, jobs):
     with cf.ThreadPoolExecutor(max(2, jobs)) as ex: return dict(ex.map(one, rows))
 
 
+def vk_reflections(keys, table):
+    for ln in table.read_text().splitlines():
+        c = ln.split('\t')
+        if len(c) < 3 or ln.startswith('#'): continue
+        # Multi-entry rows append the entry name hash and Metal key. Two stages can share both the module and the name.
+        key = c[5] if len(c) >= 6 and c[5] else c[0]
+        if key in keys: keys[key]['refl'] = hashlib.sha256(ln.encode()).hexdigest()[:16]
+
+
 def vk_manifest(msl, table, ok, log):
     keys = {}
     for p in sorted(msl.glob('*.metal')):
         keys[p.stem] = {'st': 'ok' if ok else 'library failed', 'msl': sha256_file(p).hexdigest()[:16]}
         if not ok: keys[p.stem]['err'] = (list(collections.deque(open(log, errors='replace'), maxlen=1)) or [''])[0].strip()[:160]
-    if table.is_file():
-        for ln in table.read_text().splitlines():
-            c = ln.split('\t')
-            if len(c) >= 3 and c[0] in keys: keys[c[0]]['refl'] = hashlib.sha256(ln.encode()).hexdigest()[:16]
+    if table.is_file(): vk_reflections(keys, table)
     return keys
 
 

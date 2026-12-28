@@ -1549,6 +1549,66 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             regress.cmd_check(a)
             self.assertEqual(finish.call_args.args[0]['games']['game']['status'], 'NEW-FAIL')
 
+    def test_vk_manifest_matches_multi_entry_and_single_entry_reflections(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); msl = root / 'msl'; msl.mkdir(); table = root / 'vk_shaders.tsv'; log = root / 'build.log'
+            single = '1111222233334444'
+            mod, name = 'aaaabbbbccccdddd', '9999888877776666'
+            vert_key, frag_key = f'{mod}_0_{name}', f'{mod}_4_{name}'
+            vp_key = f'{vert_key}_vp1'
+            for k, body in ((single, 'vertex void s() {}'), (vert_key, 'vertex void v() {}'),
+                            (vp_key, 'vertex void v_vp() {}'), (frag_key, 'fragment void f() {}')):
+                (msl / f'{k}.metal').write_text(body)
+            row_single = f'{single}\tvert\tu:0.0=0\t/single.spv'
+            row_vert = f'{mod}\tvert\tu:0.0=0\t/multi.spv\t{name}\t{vert_key}'
+            row_frag = f'{mod}\tfrag\tt:0.1=0\t/multi.spv\t{name}\t{frag_key}'
+            table.write_text('\n'.join(['# header\twith\ttabs', row_single, row_vert, row_frag]) + '\n')
+
+            base = regress.vk_manifest(msl, table, True, log)
+            digest = lambda ln: hashlib.sha256(ln.encode()).hexdigest()[:16]
+            self.assertEqual(base[single]['refl'], digest(row_single))
+            self.assertEqual(base[vert_key]['refl'], digest(row_vert))
+            self.assertEqual(base[frag_key]['refl'], digest(row_frag))
+            self.assertNotEqual(base[vert_key]['refl'], base[frag_key]['refl'])
+            self.assertNotIn('refl', base[vp_key])
+
+            row_frag_changed = f'{mod}\tfrag\tt:0.1=1\t/multi.spv\t{name}\t{frag_key}'
+            table.write_text('\n'.join(['# header', row_single, row_vert, row_frag_changed]) + '\n')
+            cand = regress.vk_manifest(msl, table, True, log)
+            diff = regress.chain_diff({'shaders': base}, {'shaders': cand})
+            self.assertEqual(diff['changed'], {'msl': 0, 'reflection': 1, 'variants': 0, 'shaders': 1, 'keys': [frag_key]})
+
+    def test_reused_vk_manifest_of_older_hashes_refreshes_reflections_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); g = NS(id='game', kind='vk', folder=root)
+            out = regress.game_root(g) / 'chain/key'
+            msl = out / 'msl'; vk = out / 'vk'; msl.mkdir(parents=True); vk.mkdir(parents=True)
+            single, mod, name = '1111222233334444', 'aaaabbbbccccdddd', '9999888877776666'
+            vert_key, frag_key = f'{mod}_0_{name}', f'{mod}_4_{name}'
+            for k in (single, vert_key, frag_key):
+                (msl / f'{k}.metal').write_text(f'// {k}\n')
+            table = vk / 'vk_shaders.tsv'
+            table.write_text('\n'.join([
+                f'{single}\tvert\tu:0.0=0\t/single.spv',
+                f'{mod}\tvert\tu:0.0=0\t/multi.spv\t{name}\t{vert_key}',
+                f'{mod}\tfrag\tt:0.1=0\t/multi.spv\t{name}\t{frag_key}',
+            ]) + '\n')
+            fresh = regress.vk_manifest(msl, table, True, out / 'build.log')
+            stale_shaders = {k: {fk: fv for fk, fv in v.items() if k == single or fk != 'refl'} for k, v in fresh.items()}
+            (out / 'manifest.json').write_text(json.dumps({'kind': 'vk', 'shaders': stale_shaders}))
+
+            with patch.object(regress, 'ROOT', root), patch.object(regress, 'chain_key', return_value=('v', 'i', 'key')), \
+                 patch.object(regress, 'vk_reflections', wraps=regress.vk_reflections) as refresh:
+                manifest, _ = regress.chain_build(NS(path=root), g, NS(tools_fp='', jobs=1))
+                self.assertEqual((manifest['shaders'], manifest['hashes']), (fresh, regress.VK_HASHES))
+                saved = json.loads((out / 'manifest.json').read_text())
+                self.assertEqual(saved['hashes'], regress.VK_HASHES)
+                self.assertNotIn('secs', saved)
+                self.assertEqual(saved['shaders'], fresh)
+                regress.chain_build(NS(path=root), g, NS(tools_fp='', jobs=1))
+            refresh.assert_called_once()
+
 
 class InterfaceCheck(unittest.TestCase):
     def test_each_tree_uses_its_own_pso_offline_and_imports(self):   # baseline and candidate trees each run pso_offline in their own process (PR #3190 / #3176: new dmsh_abi constant)

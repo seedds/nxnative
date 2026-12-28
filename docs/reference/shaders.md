@@ -4590,6 +4590,13 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Check:** `t_pso_pending` sends the look-ahead through an unresolved target and then an existing one. On the old code it attempts a texture allocation and queues a pipeline for the wrong attachment set. With the fix it queues only the pipeline for the existing target.
 - **Found on:** [Mario Kart World 1.8.0](../../dm/games/0400C3F00006E000/README.md#metal-startup-crash).
 
+### Pipeline look-ahead after an ICB multi-draw
+
+- **Symptom:** after a pipeline miss for a multi-draw using an indirect command buffer (ICB), the look-ahead predicts `icb=1` for a later draw that requests `icb=0`.
+- **Cause:** `pso_get_` can start the look-ahead while `g_pso_icb` still describes the current `OP_MULTI_DRAW`. Copying that bit into a prediction can make the scan find the just-cached ICB pipeline or queue a variant the later draw cannot reuse.
+- **Fix:** `pso_predict_rest_` fills keys only for `OP_DRAW` and `OP_DRAW_IDX` and stops at the next `OP_MULTI_DRAW`. In `pso_key_fill`, set `icb` to zero for those predictions, including alternate depth and stencil attachments. The current draw keeps its ICB bit.
+- **Found on:** [t_vis_need.m](../../dm/gfx/tests/t_vis_need.m#L102-L111) on an M5 Pro. After the zero-count multi-draw, both predicted keys had `icb=1` before the cache lookup. With the fix both had `icb=0`, matching the next live lookup. Both variants were already cached here. No visible symptom is known.
+
 ### The look-ahead hands every later draw's pipeline to the background
 
 - **Symptom:** on entering a new area or opening a menu for the first time, with no archive or prewarm list covering it, frames of 0.2–2 s whose `[longframe]` line is nearly all pipeline work, and `draws that waited: pulling base not made yet` in the `pipelines up to frame` lines.

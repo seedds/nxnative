@@ -23070,7 +23070,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     memcpy(k->cfmt, cfmt, sizeof k->cfmt); k->dfmt = dfmt; k->sfmt = sfmt; k->samples = samples;
     k->blend_en = S.color.blend_en; k->chmask = S.chmask.mask; k->a2c = S.ms.a2c;
     k->bias_clamp = g_pso_bc;
-    k->icb = g_pso_icb;
+    k->icb = g_pso_pred ? 0 : g_pso_icb;   // Only OP_MULTI_DRAW uses an ICB, and the look-ahead stops there.
     if (k->bias_clamp) {
         k->fs = NULL;
         k->atest = 0; k->logic = 0; k->early_read_only = 0;

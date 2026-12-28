@@ -97,6 +97,8 @@ class PipelineParser:
         lib.prewarm_parsed_size.restype = ctypes.c_size_t
         lib.prewarm_sparse_offset.argtypes = []
         lib.prewarm_sparse_offset.restype = ctypes.c_size_t
+        lib.prewarm_sb_checked_offset.argtypes = []
+        lib.prewarm_sb_checked_offset.restype = ctypes.c_size_t
         lib.prewarm_validate_rows.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t,
                                               ctypes.c_int, ctypes.c_size_t]
         lib.prewarm_validate_rows.restype = ctypes.c_size_t
@@ -128,7 +130,7 @@ class PipelineParser:
             raise RuntimeError(f'prewarm_parsed_t size mismatch ({ctypes.sizeof(ParsedRow)} != {parsed_size})')
         self._lib = lib
         self._row_type = ParsedRow
-        self.sparse_offset = int(lib.prewarm_sparse_offset())
+        self.legacy_offsets = (int(lib.prewarm_sparse_offset()), int(lib.prewarm_sb_checked_offset()))
 
     def validate_rows(self, data: bytes, offset: int = 0, *, allow_comments: bool = False, start_line: int = 2) -> int:
         return int(self._lib.prewarm_validate_rows(data, offset, len(data), 1 if allow_comments else 0, start_line))
@@ -198,15 +200,16 @@ def row_key(row: str, parsed: dict[str, ParsedPipeline | None]) -> RowKey:
     return tuple(row.split('\t'))
 
 
-def stored_row(row: str, parsed: dict[str, ParsedPipeline | None], sparse_offset: int) -> str:
-    """The row as a manifest keeps it: the parser reads pso_key.sparse = 1 as 0, older hosts do not."""
+def stored_row(row: str, parsed: dict[str, ParsedPipeline | None], legacy_offsets: tuple[int, ...]) -> str:
+    """The row as a manifest keeps it: the parser reads 1 in pso_key.sparse and sb_checked as 0, older hosts do not."""
     if parsed.get(row) is None:
         return row
     prefix, sep, hex_key = row.rpartition('\t')
-    hex_off = 2 * sparse_offset
-    if sep and len(hex_key) >= hex_off + 2 and hex_key[hex_off:hex_off + 2] == '01':
-        return f'{prefix}{sep}{hex_key[:hex_off]}00{hex_key[hex_off + 2:]}'
-    return row
+    for offset in legacy_offsets:
+        hex_off = 2 * offset
+        if sep and hex_key[hex_off:hex_off + 2] == '01':
+            hex_key = f'{hex_key[:hex_off]}00{hex_key[hex_off + 2:]}'
+    return f'{prefix}{sep}{hex_key}'
 
 
 def check_stages(row: str, parsed: dict[str, ParsedPipeline | None], shaders: dict[str, str]) -> str:
@@ -521,7 +524,7 @@ def plan_profile(parser: PipelineParser, directory: Path, specs: Sequence[Captur
                 elif not shaders and row.startswith('M\t') and not title.startswith('04'):
                     counts['stage mismatch'] += 1
                 else:
-                    stored = stored_row(row, parsed, parser.sparse_offset)
+                    stored = stored_row(row, parsed, parser.legacy_offsets)
                     seen.add(key)
                     seen_raw.add(row)
                     seen_raw.add(stored)
@@ -617,7 +620,7 @@ def prune_profile(parser: PipelineParser, directory: Path, local_profiles: dict[
         if pending_inbox_header is not None:
             kept_lines.append(pending_inbox_header)
             pending_inbox_header = None
-        stored = stored_row(line, parsed, parser.sparse_offset)
+        stored = stored_row(line, parsed, parser.legacy_offsets)
         if stored != line:
             rewritten += 1
         kept_lines.append(stored)

@@ -117,6 +117,8 @@ int main(void) {
         assert(pso_mesh_skey_parse(hex + 1, &parsed) < 0);
         stable.k.bias_clamp = 1; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
         stable.k.bias_clamp = 0;
+        stable.k.sb_checked = 1; pso_skey_hex(&stable, hex);
+        assert(pso_mesh_skey_parse(hex, &parsed) == 0 && parsed.k.sb_checked == 0);
         stable.k.sb_checked = 2; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
         stable.k.sb_checked = 0;
         stable.k.gmem_wide = 2; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
@@ -148,6 +150,13 @@ int main(void) {
             assert(skb.fs[0] == 0 && skb.fs_stage == 0 && skb.k.bias_clamp == 1);
         }
         bad = base; bad.k.bias_clamp = 4; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.sb_checked = 1; pso_skey_hex(&bad, hex);
+        assert(pso_skey_parse(hex, &parsed) == 0);
+        assert(memcmp(&base, &parsed, sizeof base) == 0);  // NOLINT(bugprone-suspicious-memory-comparison): a pso_skey is its bytes (pso_skey_from zeroes it, pso_skey_hex writes them, the maps key on them)
+        for (int n = 0; n < 256; n++) {   // a live key's count of storage bindings that do not fit is not written
+            pso_key kn = k; kn.sb_checked = (uint8_t)n; pso_skey skn; pso_skey_from(&kn, vs, nil, 0, NULL, &skn);
+            assert(memcmp(&base, &skn, sizeof base) == 0);  // NOLINT(bugprone-suspicious-memory-comparison): a pso_skey is its bytes (pso_skey_from zeroes it, pso_skey_hex writes them, the maps key on them)
+        }
         bad = base; bad.k.sb_checked = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.gmem_wide = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.icb = 1; pso_skey_hex(&bad, hex);

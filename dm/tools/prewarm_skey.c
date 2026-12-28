@@ -65,6 +65,7 @@ static int library_name(const char key[24], int allow_bgv) {
 size_t prewarm_skey_size(void) { return sizeof(pso_skey); }
 size_t prewarm_parsed_size(void) { return sizeof(prewarm_parsed_t); }
 size_t prewarm_sparse_offset(void) { return offsetof(pso_skey, k) + offsetof(pso_key, sparse); }
+size_t prewarm_sb_checked_offset(void) { return offsetof(pso_skey, k) + offsetof(pso_key, sb_checked); }
 
 // Validate rows in buf[offset..len). Returns 0 if every checked row matches ROW, else the failing line number.
 size_t prewarm_validate_rows(const unsigned char *buf, size_t offset, size_t len,

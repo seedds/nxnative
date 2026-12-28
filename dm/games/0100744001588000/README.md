@@ -27,6 +27,7 @@ and compile for Mac with zero failures.
 - [Avalanche Octane indexed ZIP shader archives (`shaders.zip`)](../../../docs/reference/shaders.md#avalanche-octane-indexed-zip-shader-archives-shaderszip): indexed ZIP archives and `{u64 ctl_len, control, code}` shader members in `shader_split.py`.
 - [`nvnCommandBufferFenceSync` and `nvnCommandBufferWaitSync` belong in control memory](../../../docs/reference/nvn-objects.md#nvncommandbufferfencesync-and-nvncommandbufferwaitsync-belong-in-control-memory): the game's `OUT_OF_COMMAND_MEMORY` callback (`main+0x555f8`) calls `nvnCommandBufferFenceSync` on the overflowing command buffer before adding new command memory; recording sync tokens as `CTL_SYNC` control entries prevents infinite recursion and matches real NVN (`subsdk1` `0x7c3ec` / `0x7c668`).
 - [Large `nvnCommandBufferUpdateUniformBuffer` calls split to `MIN_COMMAND_SIZE`](../../../docs/reference/nvn-objects.md#large-nvncommandbufferupdateuniformbuffer-calls-split-to-min_command_size): splitting overflowing uniform updates to at most `512` B per `cmd_alloc` matches Tegra NVN inline pushbuffer semantics so the game's 32 MB ring wraps cleanly instead of leaking host-lent segments.
+- [Short-bound uniform buffer padding reading stale pre-blit memory](../../../docs/reference/rendering.md#short-bound-uniform-buffer-padding-reading-stale-pre-blit-memory): compute skinning shaders `7c68281c982d5bfe_b` and `ee4103d9e19c1bac_b` read bone matrices from a short-bound `cp_c7` updated by non-deferred `OP_UPDATE_UB` (issue #4510).
 
 ## Mac smoke test
 

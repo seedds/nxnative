@@ -189,6 +189,7 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     }
     if(!g_tf_enc){rp_end();ubd_land();}
     vbuf_prepare(vs?&vs->rf:NULL,dw,NULL);   // a copy or a conversion it makes ends the open capture pass (tf_pass_end where the encoders begin)
+    ub_padded_prepare_sh(vs, 0, 1);
     id<MTL4RenderCommandEncoder> en = nil;
     g_sb_flip=0;
     for(int tries=0;;tries++) {
@@ -219,6 +220,7 @@ static void tf_geometry(NvShader *reader,uint64_t indices,uint64_t args,uint32_t
     id<MTLRenderPipelineState> ps=tf_pso(reader);if(!ps)return;
     uint64_t dst[4]={0};uint64_t job=tf_prepare(reader,args,indices,0,primitive,0,0,base_instance,dst);if(!job)return;
     tf_pass_end();
+    ub_padded_prepare_sh(reader, 0, 1);
     id<MTL4RenderCommandEncoder> en;
     g_sb_flip=0;
     for(int tries=0;;tries++){

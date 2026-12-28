@@ -3438,6 +3438,7 @@ static int gwi_covers(const gwi_set *w, uint64_t lo, uint64_t hi) {
     return a < w->n && w->v[a].lo <= lo && w->v[a].hi >= hi;
 }
 static int ubd_dirty(uint64_t lo, uint64_t hi);   // invalidate cached argument blocks whose bound UBOs overlap a GPU write (returns 1 if any overlapped)
+static uint64_t g_ub_short;   // count of short-bound uniform buffers encoded with zero padding (ub_padded)
 static int sbw_record_range(uint64_t lo, uint64_t n, int src) {
     if (!n) { if (src == SBW_GPU) { int ch = !g_sbw_over; g_sbw_over = 1; return ch; } return 0; }
     if (src == SBW_GPU && g_sbw_over) return 0;   // already overflowed: gw_commit raises g_gw_all and all readers check g_sbw_over first
@@ -3474,7 +3475,7 @@ static void sbw_note_inner(uint64_t lo, uint64_t n, int src, int shadow) {
             if (e->pend_gen == g_pend_gen && e->sub == g_sub_serial && e->lo == lo && e->n == n && e->fence == g_fence &&
                 e->rc_gen == g_rc_change_gen && e->drain_gen == g_drain_gen && e->vk_gen == g_vk_made && (!shadow || e->shadow)) {
                 if (e->args_seq != g_args_seq) {
-                    int ubo_hit = mtl_ub_snap_mode() ? ubd_dirty(lo, n > UINT64_MAX - lo ? UINT64_MAX : lo + n) : 1;
+                    int ubo_hit = (mtl_ub_snap_mode() || g_ub_short) ? ubd_dirty(lo, n > UINT64_MAX - lo ? UINT64_MAX : lo + n) : 1;
                     e->args_seq = g_args_seq;
                     if (ubo_hit) { g_ubo_rc_gen++; g_hu_gen++; }
                 }
@@ -3486,7 +3487,7 @@ static void sbw_note_inner(uint64_t lo, uint64_t n, int src, int shadow) {
     if (src == SBW_GPU) {
         rc_gpu_write(lo, n);
         drw_note(lo, n); vk_gpu_write(lo, n); if (n && shadow) post_shadow_wb(lo, n);
-        int ubo_hit = mtl_ub_snap_mode() ? ubd_dirty(n ? lo : 0, n ? (n > UINT64_MAX - lo ? UINT64_MAX : lo + n) : UINT64_MAX) : 1;
+        int ubo_hit = (mtl_ub_snap_mode() || g_ub_short) ? ubd_dirty(n ? lo : 0, n ? (n > UINT64_MAX - lo ? UINT64_MAX : lo + n) : UINT64_MAX) : 1;
         if (added) g_sbw_gen++;
         if (added || ubo_hit) { g_ubo_rc_gen++; g_hu_gen++; }
         if (n && !g_sbw_over) {
@@ -3549,6 +3550,7 @@ static int pend_put(uint64_t dst, uint64_t n, int kind) {   // the entry alone: 
 }
 static int pend_add(uint64_t dst, uint64_t n, int kind) {
     vc_gpu_write(dst, n); drw_note(dst, n ? n : 1); trst_note_write(dst, n, 0);
+    if (n) ubd_dirty(dst, n > UINT64_MAX - dst ? UINT64_MAX : dst + n);
     return pend_put(dst, n, kind);
 }
 // The copy or fill queued last also writes the physical range [lo, lo + n). A write through a virtual mapping is queued under its virtual address, which a lookup by the ordinary address
@@ -6144,7 +6146,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
         ubd_note_phys(dst, dst + n, was_empty, &plo, &phi);
         int k = 0; for (int i = 0; i < g_nubd; i++) if (!(dst <= g_ubd[i].lo && g_ubd[i].hi <= dst + n)) g_ubd[k++] = g_ubd[i];
         g_nubd = k;
-        g_ubd[g_nubd++] = (ubd_ent){dst, dst + n, plo, phi, g_ubs_buf.gpuAddress + g_ubs_off, g_ubs_off, g_ubs_buf}; ubd_pf_add(dst, dst + n); g_ubd_ver++; g_ubd_deferred++; ubd_dirty(dst, dst + n); }   // see ubd_shadow
+        g_ubd[g_nubd++] = (ubd_ent){dst, dst + n, plo, phi, g_ubs_buf.gpuAddress + g_ubs_off, g_ubs_off, g_ubs_buf}; ubd_pf_add(dst, dst + n); g_ubd_ver++; g_ubd_deferred++; }   // see ubd_shadow (pend_add already called ubd_dirty)
     else { g_hu_gen++; enc_b_copy_buffer(blit_buf(0, 0, dst, dst + n), g_ubs_buf, g_ubs_off, (__bridge id<MTLBuffer>)db, dof, n); }
     g_ubs_off += need;
 }
@@ -7008,7 +7010,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static _Atomic int g_red_once[209];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static _Atomic int g_red_once[210];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!atomic_fetch_add_explicit(&g_red_once[k], 1, memory_order_relaxed)) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -14456,6 +14458,7 @@ typedef struct {
     uint32_t tess_out_cp, tess_in_bytes, tess_md, tess_mask;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md / tess_mask: declared mode bits & presence mask (dmsh_tess.mode_bits_mask)
     uint32_t cbs_runs, ab_binst, vs_dev_gen;
     uint32_t ab_mtk_dim[3];
+    uint32_t ub_fix_short[16], ub_fix_need[16];   // fixed-offset CBUF bindings with 4*fixw > 256: max short byte size ((need-1)&~255) and padded byte length
     uint16_t tf_stride[4];
     uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader's workgroup threads and payload bytes (dmsh_meshstage.py)
     uint16_t dsr_ubo_mask, fb_texu_mask, ab_hu_mask, ab_cb_mask;
@@ -14477,7 +14480,8 @@ typedef struct {
     uint8_t ab_sp_ok, ab_sp_tex_n, ab_sp_sampt_n, ab_sp_samp_n, ab_sp_ssbo_n, ab_sbufp_rw_n, ab_sbufp_rw_over;
     uint8_t ab_push_ok, ab_push_n, ab_push_sbufq_n, ab_push_sblen_aid, ab_drv0_samples;
     uint8_t ab_has_cbsize, ab_cb_other, ab_cb_direct, ab_cbs_aid, ab_gmem_aid, ab_drv0_aid, ab_sblen_aid, ab_sblen_ok;
-    uint8_t bd_sampu, vc_tf, vc_any, depth_zero, msl_lib, noop_depth, c1_zero, geo_pso_gwide;
+    uint8_t bd_sampu, vc_tf, vc_any, depth_zero, msl_lib, noop_depth, c1_zero, geo_pso_gwide, ub_fix_init, ub_fix_n;
+    uint8_t ub_fix_reg[16];
     char gs_comp, lay_comp;
 } @end
 @implementation NvShader
@@ -29663,25 +29667,159 @@ static void cbs_feedback(cbs_list *l, NSError *err, const char *where) {   // fr
 // gives the memory there, not 0. Ocarina of Time binds 16, 64, 144, 192, 464, 976, 16,960 and 41,600 bytes (GitHub issue #2218). live: the bytes of the binding that are
 // readable, its rounded size where the pool reaches that far
 static inline uint64_t ub_bound(uint64_t size) { return (size + 255) & ~UINT64_C(255); }
-static uint64_t g_ub_short;
-static uint64_t ub_padded(NvShader *sh, int st, int reg, const p_bind_buf *u, uint64_t live, uint32_t need, const uint8_t *mem, __strong id<MTLBuffer> *buf) {
-    arena_at at = arena_take(need, buf); uint64_t gpu = at.gpu; uint8_t *d = at.cpu; uint64_t lo = u->addr, hi = lo + u->size, g; const uint8_t *c;
-    if (!mem) mem = (const uint8_t *)(uintptr_t)lo;
-    if (g_nubd && ubd_hits(lo, hi) && ubd_covers(lo, hi)) {   // as ubd_shadow_: the updates in order
-        for (int i = 0; i < g_nubd; i++) { const ubd_ent *e = &g_ubd[i]; uint64_t a = e->lo > lo ? e->lo : lo, b = e->hi < hi ? e->hi : hi;
-            if (a < b) memcpy(d + (a - lo), (const uint8_t *)e->buf.contents + e->off + (a - e->lo), (size_t)(b - a)); }
-        if (live > u->size) memcpy(d + u->size, mem + u->size, (size_t)(live - u->size)); }
-    else if (g_nubd && ubd_hits(lo, hi) && ubp_get(lo, hi, &g, &c)) { ubc_wait(g_ubp_ready); memcpy(d, c, (size_t)u->size);
-        if (live > u->size) memcpy(d + u->size, mem + u->size, (size_t)(live - u->size)); }
-    else {
-        ubq_slot *qs = (g_ubq_cur_tab && mtl_ub_snap_mode() >= 2 && live <= UBQ_MAX && !g_sbw_over && !pend_hits(lo, live) && !sbw_hits(lo, lo + live)) ? ubq_find_clean(lo, live) : NULL;
-        if (qs) memcpy(d, qs->cpu, (size_t)live);
-        else { memcpy(d, mem, (size_t)u->size); if (live > u->size) memcpy(d + u->size, mem + u->size, (size_t)(live - u->size)); }
+// Per-stage, per-slot GPU-copied zero-padded uniform buffer prepared before an encoder opens (when a short-bound CBUF has an opaque GPU writer and cannot be copied on the CPU).
+typedef struct {
+    uint64_t addr, live, need, sub, epoch, wr_other, ubd_ver, gpu;
+    uint32_t pend_gen, sbw_gen;
+    int npend;
+    __unsafe_unretained id<MTLBuffer> buf;
+} ub_pad_prep_t;
+static ub_pad_prep_t g_ubpad_prep[NVN_RESOURCE_STAGES][16];
+static uint64_t g_ubpad_blits;
+
+static inline uint64_t ub_pad_live(uint64_t addr, uint64_t size, void *mb) {
+    uint64_t bnd = ub_bound(size);
+    void *rb; uint64_t ro, rg;
+    return size && bnd <= UINT64_MAX - addr && mtl_gpu_addr(addr, bnd, &rb, &ro, &rg) && rb == mb ? bnd : size;
+}
+static inline const ub_pad_prep_t *ub_pad_prep_find(int st, int reg, uint64_t lo, uint64_t live, uint32_t need) {
+    if ((unsigned)st >= NVN_RESOURCE_STAGES || (unsigned)reg >= 16) return NULL;
+    const ub_pad_prep_t *e = &g_ubpad_prep[st][reg];
+    if (e->buf && e->sub == g_sub_serial && e->epoch == g_arena_epoch && e->addr == lo && e->live == live && e->need == need &&
+        e->pend_gen == g_pend_gen && e->npend == g_npend && e->sbw_gen == g_sbw_gen && e->ubd_ver == g_ubd_ver &&
+        e->wr_other == g_wr_epoch - g_ubpad_blits) return e;
+    return NULL;
+}
+// Reconstruct [lo, lo + live) on the CPU when no opaque GPU writer overlaps it (clean memory, deferred OP_UPDATE_UB covering the full live span, or pure OP_UPDATE_UB via ubp_get).
+// When d == NULL, probes eligibility (warming ubp_get's shadow cache when used) without writing.
+static int ub_pad_cpu_fill(uint64_t lo, uint64_t live, const uint8_t *mem, uint8_t *d) {
+    if (!live) return 1;
+    if (live > UINT64_MAX - lo) return 0;
+    uint64_t hi = lo + live;
+    if (nvn_sparse_read_alias(lo, hi)) return 0;
+    if (!g_sbw_over && !sbw_hits(lo, hi) && !hw_sub_hits(lo, hi)) {
+        if (g_nubd && ubd_hits(lo, hi) && ubd_covers(lo, hi)) {
+            if (d) {
+                for (int i = 0; i < g_nubd; i++) {
+                    const ubd_ent *e = &g_ubd[i];
+                    uint64_t a = e->lo > lo ? e->lo : lo, b = e->hi < hi ? e->hi : hi;
+                    if (a < b) memcpy(d + (a - lo), (const uint8_t *)e->buf.contents + e->off + (a - e->lo), (size_t)(b - a));
+                }
+            }
+            return 1;
+        }
+        if (pend_hits(lo, live) || (g_nubd && ubd_hits(lo, hi)) || gw_live(lo, hi)) {
+            uint64_t g; const uint8_t *c;
+            if (ubp_get(lo, hi, &g, &c)) {
+                if (d) { ubc_wait(g_ubp_ready); memcpy(d, c, (size_t)live); }
+                return 1;
+            }
+            return 0;
+        }
+        if (mem && nvn_host_readable(lo, live)) {
+            if (d) {
+                ubq_slot *qs = (g_ubq_cur_tab && mtl_ub_snap_mode() >= 2 && live <= UBQ_MAX) ? ubq_find_clean(lo, live) : NULL;
+                memcpy(d, qs ? qs->cpu : mem, (size_t)live);
+            }
+            return 1;
+        }
     }
-    memset(d + live, 0, need - (size_t)live);
+    return 0;
+}
+static uint64_t ub_pad_gpu_copy(int st, int reg, uint64_t lo, uint64_t live, uint32_t need, id<MTLBuffer> src, uint64_t mo, __strong id<MTLBuffer> *buf) {
+    id<MTLBuffer> ab = nil;
+    arena_at at = arena_take(need, &ab);
+    memset(at.cpu + live, 0, need - (size_t)live);
+    if (live) {
+        enc_b_copy_buffer(blit_buf(lo, lo + live, 0, 0), src, mo, ab, at.off, live);
+        g_ubpad_blits++;
+        if (st == 5) g_dsp_game_bar = 1;   // dispatch_enc_cs shares g_blit: order the compute dispatch after this copy into the arena block
+    }
+    if ((unsigned)st < NVN_RESOURCE_STAGES && (unsigned)reg < 16) {
+        g_ubpad_prep[st][reg] = (ub_pad_prep_t){lo, live, need, g_sub_serial, g_arena_epoch, g_wr_epoch - g_ubpad_blits, g_ubd_ver, at.gpu, g_pend_gen, g_sbw_gen, g_npend, ab};
+    }
+    if (buf) *buf = ab;
+    return at.gpu;
+}
+static void ub_pad_log_once(NvShader *sh, int st, int reg, const p_bind_buf *u, uint64_t live, uint32_t need) {
     uint64_t n = ++g_ub_short;
     if (!(sh->logged & 16)) { sh->logged |= 16; static int nlog; if (nlog++ < 16) MLOG("uniform slot %d of shader %s (stage %d) is bound with %llu bytes (%llu readable, a multiple of 256) and read up to byte %u at fixed offsets: it is encoded with zeros past those (%llu such encodes so far)", reg, sh->key, st, (unsigned long long)u->size, (unsigned long long)live, need, (unsigned long long)n); }
-    return gpu;
+}
+// Prepare any short-bound uniform buffers of sh whose live bytes have an opaque GPU writer (or cannot be copied on the CPU) via a GPU blit before the draw's or dispatch's encoder opens.
+// When prepare == 0, reports whether any GPU blit would be needed without touching encoders.
+static __attribute__((noinline)) void ub_fix_init_sh(__unsafe_unretained NvShader *sh) {
+    uint8_t n = 0;
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        // ub_bound(size) >= 256 for any non-zero binding, so fixw <= 64 (<= 256 bytes) can never be short-bound.
+        if (b->kind == NVN_RB_CBUF && b->fixw > 64 && b->reg < 16 && n < 16) {
+            uint32_t need = 4u * b->fixw;
+            sh->ub_fix_reg[n] = (uint8_t)b->reg;
+            sh->ub_fix_short[n] = (need - 1u) & ~255u;
+            sh->ub_fix_need[n] = need;
+            n++;
+        }
+    }
+    sh->ub_fix_n = n;
+    sh->ub_fix_init = 1;
+}
+static __attribute__((noinline)) int ub_padded_prepare_sh_slow(__unsafe_unretained NvShader *sh, int st, int prepare) {
+    int did = 0;
+    uint8_t n = sh->ub_fix_n;
+    for (uint8_t i = 0; i < n; i++) {
+        int reg = sh->ub_fix_reg[i];
+        uint32_t need = sh->ub_fix_need[i];
+        const p_bind_buf *u = &S.ubo[st][reg];
+        if (!u->addr || (u->size - 1u) >= sh->ub_fix_short[i]) continue;
+        void *mb = NULL; uint64_t mo = 0, gpu = 0;
+        uint64_t ul = cb_len(sh, reg, u->size);
+        if (!mtl_gpu_addr(u->addr, u->size, &mb, &mo, &gpu) &&
+            !(ul < u->size && ul >= need && mtl_gpu_addr(u->addr, ul, &mb, &mo, &gpu))) continue;
+        uint64_t live = ub_pad_live(u->addr, u->size, mb);
+        if (ub_pad_prep_find(st, reg, u->addr, live, need)) continue;
+        id<MTLBuffer> src = (__bridge id<MTLBuffer>)mb;
+        const uint8_t *mem = src.contents ? (const uint8_t *)src.contents + mo : NULL;
+        if (ub_pad_cpu_fill(u->addr, live, mem, NULL)) continue;
+        if (!prepare) return 1;
+        ub_pad_gpu_copy(st, reg, u->addr, live, need, src, mo, NULL);
+        did = 1;
+    }
+    return did;
+}
+static inline __attribute__((always_inline)) int ub_padded_prepare_sh(__unsafe_unretained NvShader *sh, int st, int prepare) {
+    if (__builtin_expect((unsigned)st >= NVN_RESOURCE_STAGES, 0)) return 0;
+    if (__builtin_expect(!sh->ub_fix_init, 0)) ub_fix_init_sh(sh);
+    uint8_t n = sh->ub_fix_n;
+    if (!n) return 0;
+    const p_bind_buf *ubos = S.ubo[st];
+    for (uint8_t i = 0; i < n; i++) {
+        const p_bind_buf *u = &ubos[sh->ub_fix_reg[i]];
+        if (__builtin_expect(u->addr && (u->size - 1u) < sh->ub_fix_short[i], 0))
+            return ub_padded_prepare_sh_slow(sh, st, prepare);
+    }
+    return 0;
+}
+static uint64_t ub_padded(NvShader *sh, int st, int reg, const p_bind_buf *u, uint64_t live, uint32_t need, const uint8_t *mem, __strong id<MTLBuffer> *buf) {
+    uint64_t lo = u->addr;
+    const ub_pad_prep_t *prep = ub_pad_prep_find(st, reg, lo, live, need);
+    if (prep) {
+        *buf = prep->buf;
+        ub_pad_log_once(sh, st, reg, u, live, need);
+        return prep->gpu;
+    }
+    arena_at at = arena_take(need, buf);
+    if (ub_pad_cpu_fill(lo, live, mem, at.cpu)) {
+        memset(at.cpu + live, 0, need - (size_t)live);
+        ub_pad_log_once(sh, st, reg, u, live, need);
+        return at.gpu;
+    }
+    // Safety net: every draw/dispatch/side path prepares opaque GPU-written short UBOs before opening encoders or locking g_rmu.
+    RED_ONCE(209, "short uniform slot %d of shader %s (stage %d, %llu bytes < %u) had an unprepared GPU writer: falling back to current memory", reg, sh->key, st, (unsigned long long)live, need);
+    if (mem && nvn_host_readable(lo, live)) memcpy(at.cpu, mem, (size_t)live);
+    else memset(at.cpu, 0, (size_t)live);
+    memset(at.cpu + live, 0, need - (size_t)live);
+    ub_pad_log_once(sh, st, reg, u, live, need);
+    return at.gpu;
 }
 // A CBUF slot's GPU address, and in *use the buffer it points into: the bound uniform buffer; the shadow of inline updates deferred in this pass; an arena copy padded with zeros
 // when the binding is shorter than the shader reads it at fixed offsets (ub_padded); or the all-zero bank when nothing usable is bound. The full encode and the patch take it from here
@@ -29800,8 +29938,10 @@ static uint64_t cbuf_slot(__unsafe_unretained NvShader *sh, int nvn_stage, const
                  (unsigned long long)atomic_load(&g_cur_frame), note); }
         *use = zero_bank(); return zero_bank_gpu(); }
     if (__builtin_expect(ub_bound(u->size) < 4u * b->fixw, 0)) {   // bound shorter than the shader reads it at fixed offsets: those reads give 0, as on Maxwell
-        void *rb; uint64_t ro, rg, live = u->size && mtl_gpu_addr(u->addr, ub_bound(u->size), &rb, &ro, &rg) && rb == mb ? ub_bound(u->size) : u->size;   // the pool may end before the rounded size
-        id<MTLBuffer> pb; uint64_t pg = ub_padded(sh, nvn_stage, reg, u, live, 4u * b->fixw, (const uint8_t *)[(__bridge id<MTLBuffer>)mb contents] + mo, &pb); *use = pb; return pg; }
+        uint64_t live = ub_pad_live(u->addr, u->size, mb);   // the pool may end before the rounded size
+        id<MTLBuffer> src = (__bridge id<MTLBuffer>)mb;
+        const uint8_t *mem = src.contents ? (const uint8_t *)src.contents + mo : NULL;
+        id<MTLBuffer> pb; uint64_t pg = ub_padded(sh, nvn_stage, reg, u, live, 4u * b->fixw, mem, &pb); *use = pb; return pg; }
     *use = (__bridge id<MTLBuffer>)mb;
     if (g_nubd && ubd_hits(u->addr, u->addr + ul)) {   // inline updates deferred in this pass (see mtl_sub_update); ubd_conflict made sure they cover the binding or the rest can be read from memory
         uint64_t g; const uint8_t *c; if (ubd_covers(u->addr, u->addr + ul)) gpu = ubd_shadow(u->addr, u->addr + ul);
@@ -34680,6 +34820,8 @@ static int fsm_encode(id<MTL4RenderCommandEncoder> en, NvProg *pr, const p_draw 
     if (!(g_ed.ok & ED_CULL) || g_ed.cull != cu) { enc_r_cull(en, (MTLCullMode)cu); g_ed.cull = cu; g_ed.ok |= ED_CULL; }
     if (!(g_ed.ok & ED_WIND) || g_ed.wind != wi) { enc_r_winding(en, (MTLWinding)wi); g_ed.wind = wi; g_ed.ok |= ED_WIND; }
     if (!(g_ed.ok & ED_FILL) || g_ed.fill != fi) { enc_r_fill(en, (MTLTriangleFillMode)fi); g_ed.fill = fi; g_ed.ok |= ED_FILL; }
+    if (ub_padded_prepare_sh(pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0, 0) ||
+        ub_padded_prepare_sh(pr->sh[1], 1, 0)) return 0;
     if (bind_vbufs(en, &pr->sh[0]->rf, dw, di) >= 0) return 0;
     vconv_bind(en, pr->sh[0], S.rast_discard, dw, di);
     encode_args((id<MTLCommandEncoder>)(id)en, pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0, 1);
@@ -37731,6 +37873,17 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (cs_hoist_try(pr, dw, di) && !g_enc && g_exec_next) mdx_prescan();   // see DM_NVN_CS_HOIST; pre-mask multi-draws after hoisted dispatches in the same open compute encoder
     }
     g_split_resume = 0;
+    {
+        int ub_gpu = 0;
+        if (pr->sh[0]) ub_gpu |= ub_padded_prepare_sh(pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0, !g_mdx_icb);
+        if ((!g_mdx_icb || !ub_gpu) && pr->sh[1] && !S.rast_discard) ub_gpu |= ub_padded_prepare_sh(pr->sh[1], 1, !g_mdx_icb);
+        if ((!g_mdx_icb || !ub_gpu) && g_mtk.on) {
+            if (g_mtk.ts) ub_gpu |= ub_padded_prepare_sh(g_mtk.ts, 3, !g_mdx_icb);
+            if ((!g_mdx_icb || !ub_gpu) && g_mtk.ms) ub_gpu |= ub_padded_prepare_sh(g_mtk.ms, 4, !g_mdx_icb);
+        }
+        if ((!g_mdx_icb || !ub_gpu) && g_geo_mesh.on && g_geo_mesh.lean) ub_gpu |= ub_padded_prepare_sh(g_geo_mesh.lean, 2, !g_mdx_icb);
+        if (g_mdx_icb && ub_gpu) { g_mdx_icb_reject = 1; return; }
+    }
     g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out;
     if (g_enc && g_pass.layered != g_rp_layered) rp_end();   // a layered pass only for layer-writing vertex shaders (see rp_begin_ex)
     if (g_enc && g_rp.sm_pass && draw_samples_rt(pr)) { PD("M %llu a draw in the slice-merged pass samples its attachment; split here", g_stat_pass); rp_end(); }
@@ -38533,6 +38686,7 @@ static void dispatch_(const p_dispatch *dp) {
     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_shader(cs, 5);
     if (__builtin_expect(!pr->cs_ro_pub && S.cprog->serial, 0)) cs_ro_publish(S.cprog->serial, pr);
     g_sb_flip = 0;
+    ub_padded_prepare_sh(cs, 5, 1);
     encode_args(nil, cs, 5, 0);
     if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; if (!cs->builtin && !(ps = dispatch_pso(cs))) return; }   // sb_note turned its length-table tests on: refetch the checked pipeline
     id<MTL4ComputeCommandEncoder> ce = dispatch_enc_cs(cs, dp->ind);

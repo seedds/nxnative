@@ -482,6 +482,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
         const tess_job *j = &g_tess_run[i];
         g_draw_binst = j->binst;
         memset(g_vbuf_need, 0, sizeof g_vbuf_need);
+        ub_padded_prepare_sh(j->vs, 0, 1);
         g_sb_flip = 0;
         for (int tries = 0;; tries++) {
             if (!g_side_enc) re = side_render();   // ended by the previous draw's or this one's arguments; the captures already encoded stay in the pass before
@@ -504,6 +505,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
     for (int i = 0; i < n; i++) {
         if (i) { while (op_next(&c2, &p, &h, &a) && p != g_tess_run[i].op) tess_run_passes(h.op, a); }
         const tess_job *j = &g_tess_run[i];
+        ub_padded_prepare_sh(j->hs, 3, 1);
         id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
         g_draw_binst = j->binst;
         args_dirty_all(); g_args_hull = 1; encode_args(ce, j->hs, 3, 0); g_args_hull = 0;
@@ -702,6 +704,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     id<MTLRenderPipelineState> cap = geo_capture_pso(vs); if (!cap) { tess_refuse(pr, dw, di, "vertex capture pipeline"); return; }
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = (int32_t)ni, .base_instance = (int32_t)binst};
     vbuf_prepare(&vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
+    ub_padded_prepare_sh(vs, 0, 1);
     enc_close_blit();
     g_draw_binst = binst;
     id<MTL4RenderCommandEncoder> re;
@@ -722,6 +725,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     uint32_t threads = (uint32_t)(ps > (int)K ? ps : (int)K);
     if (!geo_pso_for(hs, "hull compute", threads, 1)) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
     // the shared compute / copy encoder, as dispatch(): a texture upload or upgrade encode_args needs lands in this same open encoder
+    ub_padded_prepare_sh(hs, 3, 1);
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
     args_dirty_all(); g_args_hull = 1; encode_args(ce, hs, 3, 0); g_args_hull = 0;
     ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
@@ -746,6 +750,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     swrite_note(pr); g_wr_epoch++; g_mdx_epoch++;
     if (tess_stages() < 3) { g_tess_draws++; return; }
     if (ggs) {   // 4. a geometry shader after the domain: the domain's capture of every listed vertex, the geometry kernel and compaction, the geometry path's draw
+        ub_padded_prepare_sh(ds, 4, 1);
         id<MTL4RenderCommandEncoder> ge;
         g_sb_flip = 0;
         for (int tries = 0;; tries++) {

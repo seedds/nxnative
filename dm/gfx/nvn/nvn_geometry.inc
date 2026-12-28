@@ -139,6 +139,7 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     memcpy((uint8_t *)output.contents + offset, &gc, sizeof gc);
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = 1, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
     vbuf_prepare(&vs->rf, &range, NULL);   // the vertices the capture reads: streams it reads past get zeros there (vbuf_need)
+    ub_padded_prepare_sh(vs, 0, 1);
     id<MTL4RenderCommandEncoder> en;
     for (int tries = 0;; tries++) {
         en = side_render(); enc_r_pso(en, ps);
@@ -1349,6 +1350,7 @@ static void geo_gs_gpu(const geo_job *j, id<MTLComputePipelineState> __strong *p
     id<MTL4ComputeCommandEncoder> ce;
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->map;
+    ub_padded_prepare_sh(j->gs, 2, 1);
     for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
     if (!g_side_enc) return;
     id<MTLComputePipelineState> gps = geo_pso_for(j->gs, "geometry compute", 32, 0); if (!gps) return;
@@ -1367,6 +1369,7 @@ static void geo_capture_one(const geo_job *j) {   // in the helper pass (g_side_
     if (!j->capture_words) return;
     g_draw_binst = j->first_instance;
     memset(g_vbuf_need, 0, sizeof g_vbuf_need);   // a later draw's bounds do not apply here (geo_prepare)
+    ub_padded_prepare_sh(j->vs, 0, 1);
     id<MTL4RenderCommandEncoder> re;
     g_sb_flip = 0;
   for (int tries = 0;; tries++) {
@@ -1393,6 +1396,7 @@ static void geo_gs_one(const geo_job *j) {   // in the helper encoder, as geo_gs
     id<MTL4ComputeCommandEncoder> ce;
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->compact_map ? j->compact_map : j->map;
+    ub_padded_prepare_sh(j->gs, 2, 1);
     for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
     if (!g_side_enc) return;
     id<MTLComputePipelineState> gps = geo_pso_for(j->gs, "geometry compute", 32, 0); if (!gps) return;
@@ -1706,6 +1710,7 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
         enc_c_dispatch(ce0, MTLSizeMake(1, 1, 1), MTLSizeMake(tn, 1, 1));
     }
     enc_c_end(ce0);
+    ub_padded_prepare_sh(vs, 0, 1);
 
     id<MTL4RenderCommandEncoder> re;
     g_sb_flip = 0;

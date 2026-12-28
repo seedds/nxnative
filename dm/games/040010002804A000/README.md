@@ -38,6 +38,11 @@ The game runs natively at a locked `30 fps` (`t.MaxFPS=30`) and lifts cleanly to
 | First tactical hex battle (3D) | Native 30 fps (frames 17,100–21,600) | 29.9 | 33.39–33.43 / 33.97–34.42 | 10.47–11.49 / 11.42–12.53 |
 | First tactical hex battle (3D) | `fps_target 60` (`t.MaxFPS=60`, `rhi.SyncInterval=1`, frames 26,700–28,800) | 59.8 | 16.69–16.73 / 16.93–17.02 | 11.60–12.32 / 12.69–13.43 |
 
+## Found on this game
+
+- [Fullscreen stage-in and indexed first-draw attachment load elision (`pos_expr`)](../../../docs/reference/rendering.md#fullscreen-stage-in-and-indexed-first-draw-attachment-load-elision-pos_expr): in the 3D tactical battle (`38` render passes, `949.1 MB` store, `3840 × 2160` 60 fps on Apple M6), elided color loads on all 22 fullscreen post-processing passes (`687.4 → 423.0 MB/frame`, `−38.5%` / `15.9 GB/s` saved; render encoder sum median `23.97 → 23.33 ms`, GPU frame span mean `10.90 → 10.45 ms`, p90 `13.43 → 10.73 ms`).
+- [Unreal host allocator CPU overhead from global zone lookups, cross-core atomics, and quarantine churn](../../../docs/reference/memory.md#unreal-host-allocator-cpu-overhead-from-global-zone-lookups-cross-core-atomics-and-quarantine-churn): in the same 3D tactical battle at 60 fps, cut allocator top-of-stack CPU samples `78 → 29` (`−62.8%`; `malloc_size` + `xzm_malloc_zone_size` `47 → 0`), CPU power `1.19 → 0.85 W` (`−28.6%`), CPU energy `19.9 → 14.3 mJ/f` (`−28.1%`), and total guest CPU time `286 → 259 ms/s` (`−9.4%`).
+
 ## Open
 
 - Final Mac app (`--platform mac-app`) and iOS IPA (`--platform ios`) builds were skipped.

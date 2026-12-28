@@ -477,6 +477,62 @@ class ImagePoolMarks(unittest.TestCase):
             )
             self.assertEqual(dmsh_reflect.fullscreen_tri(vs), 0, expr)
 
+    def test_pos_expr_extracts_ue5_screen_pass_and_rejects_unsafe_cases(self):
+        ue_vs = (
+            'struct main0_in\n{\n'
+            '    float4 m_22 [[attribute(0)]];\n'
+            '    float4 m_24 [[attribute(1)]];\n'
+            '};\n'
+            'vertex main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.x = 0.0;\n'
+            '    out.gl_Position.y = 0.0;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    float _41 = in.m_22.x;\n'
+            '    float _43 = in.m_22.y;\n'
+            '    float _49 = in.m_22.z;\n'
+            '    float _51 = in.m_22.w;\n'
+            '    float _53 = _43 * (*spvDescriptorSet0.vp_c4)._m0[0].y;\n'
+            '    float _55 = _41 * (*spvDescriptorSet0.vp_c4)._m0[0].x;\n'
+            '    float _57 = _53 + (*spvDescriptorSet0.vp_c4)._m0[0].w;\n'
+            '    float _59 = _55 + (*spvDescriptorSet0.vp_c4)._m0[0].z;\n'
+            '    float _65 = _57 * 2.0;\n'
+            '    float _67 = _59 * 2.0;\n'
+            '    float _73 = _65 * (*spvDescriptorSet0.vp_c4)._m0[2].y;\n'
+            '    float _75 = _67 * (*spvDescriptorSet0.vp_c4)._m0[2].x;\n'
+            '    out.gl_Position.z = _49;\n'
+            '    float _77 = _73 + (-1.0);\n'
+            '    float _79 = _75 + (-1.0);\n'
+            '    out.gl_Position.w = _51;\n'
+            '    float _81 = -_77;\n'
+            '    float _83 = (-0.0) + _81;\n'
+            '    float _99 = rsqrt(1.0 + in.m_24.x);\n'
+            '    out.m_27.x = _99;\n'
+            '    out.gl_Position.x = _79;\n'
+            '    out.gl_Position.y = _83;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        pe = dmsh_reflect.pos_expr(ue_vs)
+        self.assertIsNotNone(pe)
+        self.assertEqual(pe['attr'], 0)
+        self.assertEqual(pe['z_remap'], 1)
+        self.assertEqual(pe['ops'][0], [['a', 0], ['u', 1, 0], ['*'], ['u', 1, 8], ['+'], ['c', 2.0], ['*'], ['u', 1, 32], ['*'], ['c', -1.0], ['+']])
+        self.assertEqual(pe['ops'][1], [['a', 1], ['u', 1, 4], ['*'], ['u', 1, 12], ['+'], ['c', 2.0], ['*'], ['u', 1, 36], ['*'], ['c', -1.0], ['+'], ['n']])
+        self.assertEqual(pe['ops'][2], [['a', 2]])
+        self.assertEqual(pe['ops'][3], [['a', 3]])
+        self.assertEqual(dmsh_reflect.raster_facts('vs', ue_vs).get('pos_expr'), pe)
+
+        # Reject multiple attributes contributing to gl_Position, clip distances, branches, or non-float attributes.
+        two_attr = ue_vs.replace('float _43 = in.m_22.y;', 'float _43 = in.m_24.y;')
+        self.assertIsNone(dmsh_reflect.pos_expr(two_attr))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('out.gl_Position.w = 1.0;', 'out.gl_Position.w = 1.0; // clip_distance')))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('out.gl_Position.x = _79;', 'if (_41 > 0.0) { out.gl_Position.x = _79; }')))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('float4 m_22', 'uint4 m_22')))
+
 
 if __name__ == '__main__':
     unittest.main()

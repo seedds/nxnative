@@ -258,6 +258,52 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             o->writes_depth = [ra[@"writes_depth"] intValue] != 0;
             o->pos_far = [ra[@"far"] intValue] != 0;
             o->fs_tri = (uint8_t)[ra[@"fs_tri"] unsignedIntValue];
+            NSDictionary *pej = ra[@"pos_expr"];
+            if ([pej isKindOfClass:[NSDictionary class]]) {
+                id at = pej[@"attr"]; NSArray *ops = pej[@"ops"];
+                int attr = [at isKindOfClass:[NSNumber class]] ? [at intValue] : -1;
+                if (attr >= 0 && attr < 16 && [ops isKindOfClass:[NSArray class]] && ops.count == 4) {
+                    nvn_pos_expr *pe = calloc(1, sizeof *pe);
+                    int ok = pe != NULL;
+                    if (ok) {
+                        pe->attr = (uint8_t)attr;
+                        pe->z_remap = [pej[@"z_remap"] intValue] != 0;
+                        for (int c = 0; c < 4 && ok; c++) {
+                            NSArray *co = ops[c];
+                            if (![co isKindOfClass:[NSArray class]] || co.count < 1 || co.count > NVN_PE_MAX_OPS) { ok = 0; break; }
+                            int sp = 0;
+                            for (NSUInteger k = 0; k < co.count && ok; k++) {
+                                NSArray *ins = co[k];
+                                if (![ins isKindOfClass:[NSArray class]] || ins.count < 1 || ![ins[0] isKindOfClass:[NSString class]]) { ok = 0; break; }
+                                NSString *tag = ins[0];
+                                nvn_pe_op *op = &pe->ops[c][k];
+                                if ([tag isEqualToString:@"c"] && ins.count == 2 && [ins[1] isKindOfClass:[NSNumber class]]) {
+                                    op->op = NVN_PE_CONST; op->val = [ins[1] floatValue]; sp++;
+                                } else if ([tag isEqualToString:@"a"] && ins.count == 2 && [ins[1] isKindOfClass:[NSNumber class]]) {
+                                    int cmp = [ins[1] intValue];
+                                    if (cmp < 0 || cmp > 3) { ok = 0; break; }
+                                    op->op = NVN_PE_ATTR; op->reg = (uint8_t)cmp; sp++;
+                                } else if ([tag isEqualToString:@"u"] && ins.count == 3 && [ins[1] isKindOfClass:[NSNumber class]] && [ins[2] isKindOfClass:[NSNumber class]]) {
+                                    int sl = [ins[1] intValue], off = [ins[2] intValue];
+                                    if (sl < 0 || sl > 15 || off < 0 || off > 65532 || (off & 3)) { ok = 0; break; }
+                                    op->op = NVN_PE_UBO; op->reg = (uint8_t)sl; op->off = (uint16_t)off; sp++;
+                                } else if ([tag isEqualToString:@"n"] && ins.count == 1 && sp >= 1) {
+                                    op->op = NVN_PE_NEG;
+                                } else if (([tag isEqualToString:@"+"] || [tag isEqualToString:@"-"] || [tag isEqualToString:@"*"]) && ins.count == 1 && sp >= 2) {
+                                    op->op = [tag isEqualToString:@"+"] ? NVN_PE_ADD : [tag isEqualToString:@"-"] ? NVN_PE_SUB : NVN_PE_MUL; sp--;
+                                } else if ([tag isEqualToString:@"f"] && ins.count == 1 && sp >= 3) {
+                                    op->op = NVN_PE_FMA; sp -= 2;
+                                } else { ok = 0; break; }
+                                if (sp < 1 || sp > 8) ok = 0;
+                            }
+                            if (sp != 1) ok = 0;
+                            pe->nops[c] = (uint8_t)co.count;
+                        }
+                    }
+                    if (ok) { o->pos_expr = pe; o->pos_expr_owned = 1; }
+                    else free(pe);
+                }
+            }
             for (NSNumber *c in ra[@"colors"]) if (c.intValue >= 0 && c.intValue < 8) o->color_mask |= (uint8_t)(1u << c.intValue);
             o->color_known = [ra[@"colors"] isKindOfClass:[NSArray class]];
             if ([ra[@"float_colors"] isKindOfClass:[NSNumber class]]) { o->fcols = (uint8_t)[ra[@"float_colors"] unsignedIntValue]; o->fcols_known = 1;

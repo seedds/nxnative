@@ -160,6 +160,108 @@ int main(int argc,char **argv) { @autoreleasepool {
                 CHECK(loaded == 256, "blended, scissored, or culled fullscreen-triangle draw keeps color load");
             }
         }
+
+        // Verify stage-in / indexed pos_expr fullscreen load elision (UE5 FScreenPassVS pattern + quad strip + UBO hazard).
+        id<MTLLibrary> pelib = [g_dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            @"struct In { float4 p [[attribute(0)]]; };\n"
+            @"struct U { float4 v[4]; };\n"
+            @"struct Args { constant U* u [[id(0)]]; };\n"
+            @"vertex float4 vs_pe(In in [[stage_in]], constant Args& a [[buffer(0)]]) {\n"
+            @"    float x = in.p.x * a.u->v[0].x + a.u->v[0].z;\n"
+            @"    float y = in.p.y * a.u->v[0].y + a.u->v[0].w;\n"
+            @"    return float4(x, y, in.p.z, in.p.w);\n"
+            @"}\n"
+            @"fragment float4 fs_pe() { return float4(1, 0, 0, 1); }\n"
+            options:nil error:&error];
+        CHECK(pelib != nil, "pos_expr test shaders compile");
+        if (pelib) {
+            void *pool = NULL;
+            if (posix_memalign(&pool, (size_t)getpagesize(), 65536)) abort();
+            memset(pool, 0, 65536);
+            mtl_pool_add(pool, 65536);
+            float *vb = (float *)pool;                        // +0x000: 4 vertices (float4 each)
+            uint16_t *ib = (uint16_t *)((uint8_t *)pool + 256); // +0x100: indices
+            float *ub = (float *)((uint8_t *)pool + 512);     // +0x200: UBO (scale.xy, bias.xy)
+            // Triangle vertices in [0,2]^2 -> with scale=(2,2), bias=(-1,-1): (-1,-1),(3,-1),(-1,3)
+            float tri_v[12] = { 0,0,0.5f,1,  2,0,0.5f,1,  0,2,0.5f,1 };
+            // Strip quad vertices in [0,1]^2 -> with scale=(2,2), bias=(-1,-1): (-1,-1),(1,-1),(-1,1),(1,1)
+            float quad_v[16] = { 0,0,0.5f,1,  1,0,0.5f,1,  0,1,0.5f,1,  1,1,0.5f,1 };
+            uint16_t idx[4] = { 0, 1, 2, 3 };
+            memcpy(ib, idx, sizeof idx);
+
+            // Parse pos_expr through production nvn_refl_from_json as well.
+            NSDictionary *pe_json = @{
+                @"route": @"B",
+                @"bindings": @[@{@"kind": @"cbuf", @"reg": @0, @"arg_id": @0, @"msl_name": @"vp_c3", @"msl_type": @"constant U*", @"fixed": @16}],
+                @"vertex_inputs": @[@{@"location": @0, @"msl_type": @"float4"}],
+                @"raster": @{@"pos_expr": @{
+                    @"attr": @0, @"z_remap": @0,
+                    @"ops": @[
+                        @[@[@"a", @0], @[@"u", @0, @0], @[@"*"], @[@"u", @0, @8], @[@"+"]],
+                        @[@[@"a", @1], @[@"u", @0, @4], @[@"*"], @[@"u", @0, @12], @[@"+"]],
+                        @[@[@"a", @2]],
+                        @[@[@"a", @3]],
+                    ],
+                }},
+            };
+            prog_t pe_prog = {.serial = 99507};
+            NvProg *pp = [NvProg new]; pp->sh[0] = [NvShader new]; pp->sh[1] = [NvShader new];
+            pp->sh[0]->fn = [pelib newFunctionWithName:@"vs_pe"]; pp->sh[0]->stage = 0; pp->sh[0]->depth_zero = 1;
+            char rerr[128] = "";
+            CHECK(nvn_refl_from_json(pe_json, &pp->sh[0]->rf, rerr, sizeof rerr) == 0 && pp->sh[0]->rf.pos_expr != NULL, "nvn_refl_from_json parses pos_expr");
+            pp->sh[0]->ae = [pp->sh[0]->fn newArgumentEncoderWithBufferIndex:0];
+            pp->sh[0]->arg_len = pp->sh[0]->ae.encodedLength;
+            pp->sh[1]->fn = [pelib newFunctionWithName:@"fs_pe"]; pp->sh[1]->stage = 1;
+            pp->sh[1]->rf.color_known = 1; pp->sh[1]->rf.color_mask = 1;
+            serial_put(pe_prog.serial, pp);
+
+            // 0: indexed fullscreen tri -> elides load
+            // 1: UBO scale=0.5 (partial coverage) -> keeps load
+            // 2: UBO pending GPU write hazard -> keeps load
+            // 3: indexed fullscreen quad strip -> elides load
+            for (int variant = 0; variant < 4; variant++) {
+                static uint64_t f3 = 2000; mtl_set_frame(++f3);
+                state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
+                S.ds = (ds_st){0};
+                if (variant == 3) memcpy(vb, quad_v, sizeof quad_v);
+                else memcpy(vb, tri_v, sizeof tri_v);
+                ub[0] = variant == 1 ? 0.5f : 2.0f; ub[1] = 2.0f; ub[2] = -1.0f; ub[3] = -1.0f;
+                S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x2E, .offset = 0, .stream = 0};
+                S.nstream = 1; S.stream[0] = (vs_st){.stride = 16, .divisor = 0};
+                S.vbuf[0] = (NVNbufferRange){.address = (uint64_t)(uintptr_t)vb, .size = 64};
+                S.ubo[0][0] = (p_bind_buf){.stage = 0, .index = 0, .addr = (uint64_t)(uintptr_t)ub, .size = 64};
+                S.ubo_set[0] = 1;
+                if (variant == 2) pend_put((uint64_t)(uintptr_t)ub, 16, 2);
+                struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw_idx draw; op_hdr end; } code = {0};
+                code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+                code.rt = (p_set_rt){.n = 1}; code.rt.color[0] = &color;
+                code.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+                code.pr = (p_bind_program){&pe_prog, 3};
+                code.draw_h = (op_hdr){OP_DRAW_IDX, sizeof(op_hdr) + sizeof(p_draw_idx)};
+                code.draw = (p_draw_idx){
+                    .prim = variant == 3 ? NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP : NVN_DRAW_PRIMITIVE_TRIANGLES,
+                    .itype = 1, .count = variant == 3 ? 4 : 3, .instances = 1,
+                    .ibuf = (uint64_t)(uintptr_t)ib,
+                };
+                code.end = (op_hdr){OP_END, sizeof(op_hdr)};
+                uint64_t lb = g_bw_load;
+                mtl_exec((const uint8_t *)&code);
+                rp_end();
+                uint64_t loaded = g_bw_load - lb;
+                id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+                [blit() copyFromTexture:tex_mtl(&color) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
+                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pos_expr load elision submission completes");
+                const uint8_t *px = rb.contents;
+                if (variant == 0 || variant == 3) {
+                    CHECK(loaded == 0, "opaque indexed pos_expr fullscreen draw elides color attachment load");
+                    int all_red = 1; for (int i = 0; i < 64; i++) all_red &= (px[4*i]==255 && px[4*i+1]==0 && px[4*i+2]==0 && px[4*i+3]==255);
+                    CHECK(all_red, "opaque indexed pos_expr fullscreen draw writes all 64 pixels");
+                } else {
+                    CHECK(loaded == 256, "partial-UBO or GPU-written-UBO pos_expr draw keeps color load");
+                }
+            }
+        }
     }
     printf("UNWRITTEN_STORE %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

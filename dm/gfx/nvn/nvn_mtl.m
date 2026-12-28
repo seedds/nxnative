@@ -41932,22 +41932,233 @@ static uint32_t pf_chan_bits(MTLPixelFormat f) {
             return 0xfu;
     }
 }
-static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_t load_mask) {
-    if (!load_mask || !g_fd_dw || g_fd_di || !g_fd_pr || g_rc_skip || g_fb_n || g_fb_early_seq == g_draw_seq ||
-        g_fb_learn_seq == g_draw_seq || g_geo_program || g_mtk.on || g_geo_mesh.on || g_pvm.on || g_wl.on || S.tf_on)
+static int fd_read_ubo_f32(int reg, uint16_t off, float *out) {
+    if ((unsigned)reg >= 16) return 0;
+    const p_bind_buf *u = &S.ubo[0][reg];
+    if (!u->addr || (uint64_t)off + 4 > u->size || u->addr > UINT64_MAX - (uint64_t)off - 4) return 0;
+    uint64_t a = u->addr + off;
+    if (g_nubd && ubd_hits(a, a + 4)) {
+        if (!ubd_covers(a, a + 4)) return 0;
+        ubd_read(a, 4, out);
+        return 1;
+    }
+    int pe = pend_last(a, 4);
+    if (pe == -2) return 0;
+    if (pe >= 0) {
+        int kind;
+        return pend_read_at(pe, a, 4, out, &kind);
+    }
+    if (g_sbw_over || sbw_hits(a, a + 4) || hw_sub_hits(a, a + 4)) return 0;
+    if (g_ubq_cur_tab && mtl_ub_snap_mode() >= 2 && u->size <= UBQ_MAX) {
+        ubq_slot *qs = ubq_find_clean(u->addr, (uint64_t)off + 4);
+        if (qs) { memcpy(out, qs->cpu + off, 4); return 1; }
+    }
+    if (gw_live(a, a + 4) || nvn_sparse_read_alias(a, a + 4)) return 0;
+    void *mb; uint64_t mo;
+    if (!mtl_addr(a, 4, &mb, &mo) || !nvn_host_readable(a, 4)) return 0;
+    const uint8_t *src = [(__bridge id<MTLBuffer>)mb contents];
+    if (!src) return 0;
+    memcpy(out, src + mo, 4);
+    return 1;
+}
+static int fd_decode_vattr_f4(int fmt, const uint8_t *p, float o[4]) {
+    int ib, is;
+    if (fmt == 0x2E) { memcpy(o, p, 16); return 1; }
+    if (vconv_ncomp(fmt) || vconv_i2f(fmt, &ib, &is)) { vconv_elem(fmt, p, o); return 1; }
+    return 0;
+}
+static int fd_tri_visible(double x0, double y0, double x1, double y1, double x2, double y2, int yflip, double *out_area2) {
+    double area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (!isfinite(area2) || fabs(area2) < 1e-4) return 0;
+    if (S.poly.cull == NVN_FACE_FRONT || S.poly.cull == NVN_FACE_BACK) {
+        int tri_ccw_fb = (area2 > 0.0) ^ yflip;
+        int front_ccw = (S.poly.front == NVN_FRONT_FACE_CCW) != g_queue_origin_ll;
+        int is_front = tri_ccw_fb == front_ccw;
+        if ((S.poly.cull == NVN_FACE_FRONT && is_front) || (S.poly.cull == NVN_FACE_BACK && !is_front)) return 0;
+    }
+    if (out_area2) *out_area2 = area2;
+    return 1;
+}
+static int fd_tri_covers_ndc(double x0, double y0, double x1, double y1, double x2, double y2, double area2) {
+    if (fabs(area2) < 8.0 - 1e-4) return 0;
+    double sgn = area2 > 0.0 ? 1.0 : -1.0;
+    static const double c[4][2] = {{-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}};
+    for (int k = 0; k < 4; k++) {
+        double cx = c[k][0], cy = c[k][1];
+        if (((x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0)) * sgn < -1e-5 ||
+            ((x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1)) * sgn < -1e-5 ||
+            ((x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2)) * sgn < -1e-5)
+            return 0;
+    }
+    return 1;
+}
+static int fd_quad_covers_ndc(const double t0[3][2], const double t1[3][2], int yflip) {
+    if (!fd_tri_visible(t0[0][0], t0[0][1], t0[1][0], t0[1][1], t0[2][0], t0[2][1], yflip, NULL) ||
+        !fd_tri_visible(t1[0][0], t1[0][1], t1[1][0], t1[1][1], t1[2][0], t1[2][1], yflip, NULL))
         return 0;
-    const p_draw *dw = g_fd_dw;
-    if (dw->ind || dw->mdi_cnt || dw->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || dw->first != 0 || dw->count != 3 || dw->instances < 1)
+    int m0[3] = {-1, -1, -1}, m1[3] = {-1, -1, -1}, shared = 0;
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            if (m1[j] >= 0) continue;
+            if (fabs(t0[i][0] - t1[j][0]) < 1e-6 && fabs(t0[i][1] - t1[j][1]) < 1e-6) {
+                m0[i] = j; m1[j] = i; shared++; break;
+            }
+        }
+    }
+    if (shared != 2) return 0;
+    int ia = -1, ib = -1, ic = -1, id = -1;
+    for (int i = 0; i < 3; i++) {
+        if (m0[i] >= 0) { if (ia < 0) ia = i; else ib = i; }
+        else ic = i;
+    }
+    for (int j = 0; j < 3; j++) if (m1[j] < 0) id = j;
+    if (ia < 0 || ib < 0 || ic < 0 || id < 0) return 0;
+    double q[4][2] = {
+        {t0[ia][0], t0[ia][1]}, {t0[ic][0], t0[ic][1]},
+        {t0[ib][0], t0[ib][1]}, {t1[id][0], t1[id][1]},
+    };
+    double e0 = (q[1][0] - q[0][0]) * (q[2][1] - q[1][1]) - (q[1][1] - q[0][1]) * (q[2][0] - q[1][0]);
+    if (!isfinite(e0) || fabs(e0) < 1e-4) return 0;
+    double sgn = e0 > 0.0 ? 1.0 : -1.0;
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3, k = (i + 2) & 3;
+        double cross = (q[j][0] - q[i][0]) * (q[k][1] - q[j][1]) - (q[j][1] - q[i][1]) * (q[k][0] - q[j][0]);
+        if (cross * sgn <= 1e-4) return 0;
+    }
+    static const double c[4][2] = {{-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}};
+    for (int k = 0; k < 4; k++) {
+        double cx = c[k][0], cy = c[k][1];
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            if (((q[j][0] - q[i][0]) * (cy - q[i][1]) - (q[j][1] - q[i][1]) * (cx - q[i][0])) * sgn < -1e-5)
+                return 0;
+        }
+    }
+    return 1;
+}
+static int fd_pos_expr_covers(NvShader *vs, const p_draw *dw, const p_draw_idx *di, int yflip) {
+    const nvn_pos_expr *pe = vs->rf.pos_expr;
+    if (!pe) return 0;
+    int prim = dw ? dw->prim : di->prim;
+    int count = dw ? dw->count : di->count;
+    int is_tri = (prim == NVN_DRAW_PRIMITIVE_TRIANGLES && (count == 3 || count == 6));
+    int is_strip = (prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP && count == 4);
+    if (!is_tri && !is_strip) return 0;
+    uint32_t vidx[6];
+    if (dw) {
+        if (dw->ind || dw->mdi_cnt || dw->instances < 1 || dw->first < 0) return 0;
+        for (int k = 0; k < count; k++) vidx[k] = (uint32_t)dw->first + (uint32_t)k;
+    } else {
+        if (di->ind || di->mdi_cnt || di->instances < 1) return 0;
+        const uint8_t *ib = index_cpu_view(di);
+        if (!ib) return 0;
+        int isz = 1 << di->itype;
+        int chk_rst = S.restart.on && (uint64_t)S.restart.index < (1ull << (8u * (unsigned)isz));
+        for (int k = 0; k < count; k++) {
+            uint32_t raw = isz == 1 ? ib[k] : isz == 2 ? ((const uint16_t *)(const void *)ib)[k] : ((const uint32_t *)(const void *)ib)[k];
+            if (chk_rst && raw == S.restart.index) return 0;
+            int64_t vi = (int64_t)raw + di->base_vertex;
+            if (vi < 0 || vi > UINT32_MAX) return 0;
+            vidx[k] = (uint32_t)vi;
+        }
+    }
+    uint8_t a = pe->attr;
+    if (a >= S.nattr || !S.attr[a].fmt) return 0;
+    int st = S.attr[a].stream, fmt = S.attr[a].fmt;
+    if ((unsigned)st >= 16 || S.stream[st].divisor != 0 || !S.vbuf[st].address) return 0;
+    int eb = vattr_bytes(fmt), ib_ = 0, is_ = 0;
+    if (eb <= 0 || (fmt != 0x2E && !vconv_ncomp(fmt) && !vconv_i2f(fmt, &ib_, &is_))) return 0;
+    uint64_t offs[6], min_off = UINT64_MAX, max_end = 0;
+    uint64_t stride = S.stream[st].stride, aoff = S.attr[a].offset, vsize = S.vbuf[st].size;
+    for (int k = 0; k < count; k++) {
+        uint64_t off = (uint64_t)vidx[k] * stride + aoff;
+        if (off < aoff || off > vsize || (uint64_t)eb > vsize - off) return 0;
+        offs[k] = off;
+        if (off < min_off) min_off = off;
+        if (off + (uint64_t)eb > max_end) max_end = off + (uint64_t)eb;
+    }
+    if (max_end <= min_off || max_end - min_off > 65536 || S.vbuf[st].address > UINT64_MAX - max_end) return 0;
+    uint64_t vlo = S.vbuf[st].address + min_off, vhi = S.vbuf[st].address + max_end, vlen = vhi - vlo;
+    if (nvn_sparse_read_alias(vlo, vhi) || pend_hits(vlo, vlen) || g_sbw_over || sbw_hits(vlo, vhi) || hw_sub_hits(vlo, vhi) || gw_live(vlo, vhi)) return 0;
+    void *mb; uint64_t mo;
+    if (!mtl_addr(vlo, vlen, &mb, &mo) || !nvn_host_readable(vlo, vlen)) return 0;
+    const uint8_t *vsrc = [(__bridge id<MTLBuffer>)mb contents];
+    if (!vsrc) return 0;
+    vsrc += mo;
+    float uvals[4][NVN_PE_MAX_OPS];
+    for (int c = 0; c < 4; c++) {
+        for (int j = 0; j < pe->nops[c]; j++) {
+            const nvn_pe_op *op = &pe->ops[c][j];
+            if (op->op == NVN_PE_UBO && !fd_read_ubo_f32(op->reg, op->off, &uvals[c][j])) return 0;
+        }
+    }
+    double ndc[6][2];
+    for (int k = 0; k < count; k++) {
+        float av[4], pos[4];
+        if (!fd_decode_vattr_f4(fmt, vsrc + (offs[k] - min_off), av)) return 0;
+        for (int c = 0; c < 4; c++) {
+            float stk[8]; int sp = 0;
+            for (int j = 0; j < pe->nops[c]; j++) {
+                const nvn_pe_op *op = &pe->ops[c][j];
+                switch (op->op) {
+                    case NVN_PE_CONST: stk[sp++] = op->val; break;
+                    case NVN_PE_ATTR:  stk[sp++] = av[op->reg]; break;
+                    case NVN_PE_UBO:   stk[sp++] = uvals[c][j]; break;
+                    case NVN_PE_NEG:   stk[sp - 1] = -stk[sp - 1]; break;
+                    case NVN_PE_ADD:   stk[sp - 2] = stk[sp - 2] + stk[sp - 1]; sp--; break;
+                    case NVN_PE_SUB:   stk[sp - 2] = stk[sp - 2] - stk[sp - 1]; sp--; break;
+                    case NVN_PE_MUL:   stk[sp - 2] = stk[sp - 2] * stk[sp - 1]; sp--; break;
+                    case NVN_PE_FMA:   stk[sp - 3] = fmaf(stk[sp - 3], stk[sp - 2], stk[sp - 1]); sp -= 2; break;
+                    default: return 0;
+                }
+            }
+            pos[c] = stk[0];
+        }
+        if (!vs->depth_zero && pe->z_remap) pos[2] = fmaf(pos[2], 0.5f, pos[3] * 0.5f);
+        if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2]) || !isfinite(pos[3]) || pos[3] <= 0.0f) return 0;
+        double w = (double)pos[3];
+        ndc[k][0] = (double)pos[0] / w;
+        ndc[k][1] = (double)pos[1] / w;
+        double nz = (double)pos[2] / w;
+        if (!S.depth_clamp && !(nz >= 0.0 && nz <= 1.0)) return 0;
+    }
+    if (prim == NVN_DRAW_PRIMITIVE_TRIANGLES && count == 3) {
+        double area2 = 0.0;
+        return fd_tri_visible(ndc[0][0], ndc[0][1], ndc[1][0], ndc[1][1], ndc[2][0], ndc[2][1], yflip, &area2) &&
+               fd_tri_covers_ndc(ndc[0][0], ndc[0][1], ndc[1][0], ndc[1][1], ndc[2][0], ndc[2][1], area2);
+    }
+    if (prim == NVN_DRAW_PRIMITIVE_TRIANGLES && count == 6) {
+        double t0[3][2] = {{ndc[0][0], ndc[0][1]}, {ndc[1][0], ndc[1][1]}, {ndc[2][0], ndc[2][1]}};
+        double t1[3][2] = {{ndc[3][0], ndc[3][1]}, {ndc[4][0], ndc[4][1]}, {ndc[5][0], ndc[5][1]}};
+        return fd_quad_covers_ndc(t0, t1, yflip);
+    }
+    double t0[3][2] = {{ndc[0][0], ndc[0][1]}, {ndc[1][0], ndc[1][1]}, {ndc[2][0], ndc[2][1]}};
+    double t1[3][2] = {{ndc[2][0], ndc[2][1]}, {ndc[1][0], ndc[1][1]}, {ndc[3][0], ndc[3][1]}};
+    return fd_quad_covers_ndc(t0, t1, yflip);
+}
+static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_t load_mask) {
+    if (!load_mask || (!g_fd_dw && !g_fd_di) || (g_fd_dw && g_fd_di) || !g_fd_pr || g_rc_skip || g_fb_n || g_fb_early_seq == g_draw_seq ||
+        g_fb_learn_seq == g_draw_seq || g_geo_program || g_mtk.on || g_geo_mesh.on || g_pvm.on || g_wl.on || S.tf_on)
         return 0;
     NvProg *pr = g_fd_pr;
     if (pr->sh[2] || pr->sh[3] || pr->sh[4]) return 0;
     NvShader *vs = pr->sh[0], *fs = pr->sh[1];
-    if (!vs || !fs || !vs->fn || !fs->fn || !(vs->rf.fs_tri & 1u) || vs->rf.nv != 0) return 0;
+    if (!vs || !fs || !vs->fn || !fs->fn) return 0;
     if (!fs->rf.color_known || fs->rf.may_discard || fs->rf.writes_smask || fs->rf.nfc) return 0;
     if (S.rast_discard || S.ms.a2c || S.poly.mode != NVN_POLYGON_MODE_FILL || atest_on() || lop_on()) return 0;
-    if (!S.depth_clamp && !(vs->rf.fs_tri & (vs->depth_zero ? 8u : 4u))) return 0;
     if (R.rt.depth && ((S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS) || S.ds.st || S.dbnd.on)) return 0;
     if (S.poly.cull == NVN_FACE_FRONT_AND_BACK) return 0;
+    int use_fs_tri = (vs->rf.fs_tri & 1u) && vs->rf.nv == 0 && g_fd_dw && !g_fd_dw->ind && !g_fd_dw->mdi_cnt &&
+                     g_fd_dw->prim == NVN_DRAW_PRIMITIVE_TRIANGLES && g_fd_dw->first == 0 && g_fd_dw->count == 3 && g_fd_dw->instances >= 1;
+    int use_pos_expr = !use_fs_tri && vs->rf.pos_expr != NULL;
+    if (!use_fs_tri && !use_pos_expr) return 0;
+    if (use_pos_expr) {
+        int prim = g_fd_dw ? g_fd_dw->prim : g_fd_di->prim;
+        int count = g_fd_dw ? g_fd_dw->count : g_fd_di->count;
+        if (!((prim == NVN_DRAW_PRIMITIVE_TRIANGLES && (count == 3 || count == 6)) ||
+              (prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP && count == 4)))
+            return 0;
+    }
     NSUInteger tw = 0, th = 0;
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         if (!(load_mask >> i & 1)) continue;
@@ -41973,11 +42184,17 @@ static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_
     double vy0 = v.height >= 0 ? v.originY : v.originY + v.height, vy1 = v.height >= 0 ? v.originY + v.height : v.originY;
     if (vx0 > 0.0 || vy0 > 0.0 || vx1 < (double)tw || vy1 < (double)th) return 0;
     if (R.has_sc && (R.sc.x > 0 || R.sc.y > 0 || (long)R.sc.x + R.sc.w < (long)tw || (long)R.sc.y + R.sc.h < (long)th)) return 0;
-    if (S.poly.cull == NVN_FACE_FRONT || S.poly.cull == NVN_FACE_BACK) {
-        int tri_ccw_fb = ((vs->rf.fs_tri >> 1) & 1) ^ ((v.width * v.height) < 0.0);
-        int front_ccw = (S.poly.front == NVN_FRONT_FACE_CCW) != g_queue_origin_ll;
-        int is_front = tri_ccw_fb == front_ccw;
-        if ((S.poly.cull == NVN_FACE_FRONT && is_front) || (S.poly.cull == NVN_FACE_BACK && !is_front)) return 0;
+    int yflip = (v.width * v.height) < 0.0;
+    if (use_fs_tri) {
+        if (!S.depth_clamp && !(vs->rf.fs_tri & (vs->depth_zero ? 8u : 4u))) return 0;
+        if (S.poly.cull == NVN_FACE_FRONT || S.poly.cull == NVN_FACE_BACK) {
+            int tri_ccw_fb = ((vs->rf.fs_tri >> 1) & 1) ^ yflip;
+            int front_ccw = (S.poly.front == NVN_FRONT_FACE_CCW) != g_queue_origin_ll;
+            int is_front = tri_ccw_fb == front_ccw;
+            if ((S.poly.cull == NVN_FACE_FRONT && is_front) || (S.poly.cull == NVN_FACE_BACK && !is_front)) return 0;
+        }
+    } else if (!fd_pos_expr_covers(vs, g_fd_dw, g_fd_di, yflip)) {
+        return 0;
     }
     uint32_t cover = 0;
     for (int i = 0; i < R.rt.n && i < 8; i++) {

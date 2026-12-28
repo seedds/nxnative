@@ -659,7 +659,7 @@ static void hitch_log(const hitch_t *h) {
 }
 // Host threads (queue replay, encode, present, display link, movie, audio, active GCD/UI threads): enumerated with task_threads outside G (so we never hold G across a host
 // thread's suspension) and excluding active guest ports and this thread. Between thread_suspend and thread_resume only Mach calls and vm_read_overwrite run, as in hitch_grab
-typedef struct { char name[MAXTHREADNAMESIZE]; mach_port_t port; int rs, np; uint64_t pc[56]; } hitch_host_t;
+typedef struct { char name[MAXTHREADNAMESIZE]; mach_port_t port; int rs, np; uint64_t tid, pc[56]; } hitch_host_t;
 static int hitch_host_grab(hitch_host_t *hh, int max) {
     mach_port_t gp[256]; int ng = 0;
     g_lock(); for (thr_t *t = g_all; t && ng < 256; t = t->all) if (t->mport && !t->exited) gp[ng++] = t->mport; g_unlock();
@@ -673,6 +673,9 @@ static int hitch_host_grab(hitch_host_t *hh, int max) {
             thread_extended_info_data_t ei; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
             int have_ei = thread_info(p, THREAD_EXTENDED_INFO, (thread_info_t)&ei, &c) == KERN_SUCCESS;
             hitch_host_t *h = &hh[k]; memset(h, 0, sizeof *h); h->port = p; h->rs = have_ei ? ei.pth_run_state : -1;
+            // DM_THRCPU keys its samples by thread ID. The port name can be reused after the thread exits.
+            thread_identifier_info_data_t ii; c = THREAD_IDENTIFIER_INFO_COUNT;
+            if (thread_info(p, THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &c) == KERN_SUCCESS) h->tid = ii.thread_id;
             if (have_ei && ei.pth_name[0]) {
                 size_t nl = strnlen(ei.pth_name, sizeof ei.pth_name);
                 if (nl >= sizeof h->name) nl = sizeof h->name - 1;
@@ -705,8 +708,10 @@ static int hitch_host_grab(hitch_host_t *hh, int max) {
 static int hitch_host_format(const hitch_host_t *h, char *out, size_t out_n) {
     if (!out_n) return 0;
     size_t q = 0;
-    int hdr = h->name[0] ? snprintf(out, out_n, "  host '%s' state %d at:", h->name, h->rs)
-                         : snprintf(out, out_n, "  host %#x state %d at:", h->port, h->rs);
+    char id[32] = "";
+    if (h->tid) snprintf(id, sizeof id, " tid=%llu", (unsigned long long)h->tid);
+    int hdr = h->name[0] ? snprintf(out, out_n, "  host '%s' state %d%s at:", h->name, h->rs, id)
+                         : snprintf(out, out_n, "  host %#x state %d%s at:", h->port, h->rs, id);
     if (hdr > 0) q = (size_t)hdr < out_n ? (size_t)hdr : out_n - 1;
     for (int k = 0; k < h->np && q + 100 < out_n; k++) {
         uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di = {0}; int n = 0;

@@ -459,9 +459,7 @@ int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
 int nvn_dirty_sparse_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
     return dlog_take_from(g_sp_dlog, &g_sp_dlog_head, cursor, pages, max_pages);
 }
-static void stamp_page(range_t *r, uintptr_t p) {
-    uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
-    atomic_store(&r->gen[p], g);
+static void page_stamped(range_t *r, uintptr_t p, uint64_t g) {   // the page's generation became g
     uint64_t mg = atomic_load_explicit(&r->max_gen, memory_order_relaxed);
     while (g > mg && !atomic_compare_exchange_weak_explicit(&r->max_gen, &mg, g, memory_order_release, memory_order_relaxed)) {}
     dlog_record(rb(r) + (p << g_shift));
@@ -469,6 +467,11 @@ static void stamp_page(range_t *r, uintptr_t p) {
     // must invalidate that cached clock, as the page stays writable until the next upload protects it again.
     atomic_fetch_add(&g_now, 1);
     atomic_fetch_add(&r->rgen, 1);
+}
+static void stamp_page(range_t *r, uintptr_t p) {
+    uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+    atomic_store(&r->gen[p], g);
+    page_stamped(r, p, g);
 }
 // Writes by the thread that replays submissions (nvn_dirty_own_thread), by fault or as host writes into a tracked range: they are in order with the commands it replays, where a write by any other thread
 // races it (nvn_mtl.m looks at a texture's pages once a submission unless this moved). Not the pages nvn_dirty_close finds changed: another thread or the GPU wrote those
@@ -817,7 +820,7 @@ static void open_add(range_t *r, uintptr_t p, uint64_t h) {
     }
     g_open[g_nopen++] = (open_pg){r, p, h};
 }
-typedef struct { uintptr_t a, e; } span_ctx_t;
+typedef struct { uintptr_t a, e; uint64_t gen; } span_ctx_t;
 static void open_range_cb(int slot, range_t *r, void *ctx) {
     (void)slot;
     if (r->prot_lo >= r->prot_hi) return;
@@ -1111,6 +1114,15 @@ uint64_t nvn_dirty_shadow_writes(void) { return atomic_load(&g_shadow_writes); }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 uint64_t nvn_dirty_span_gen(const void *span) { return span ? atomic_load(&((const range_t *)span)->rgen) + atomic_load(&g_touches) : 0; }
 // A GPU blit does not fault on CPU page protection. Keep the protection and watch bits in place for later writes.
+static void gpu_written_page(range_t *r, uintptr_t p, uint64_t gen) {   // gen 0: a generation of its own, as a CPU write's; else the caller's, on a page not written since
+    if (!gen) stamp_page(r, p);
+    else {
+        uint64_t old = atomic_load(&r->gen[p]);   // never lowered: a write by another thread may stamp the page meanwhile
+        do { if (old >= gen) return; } while (!atomic_compare_exchange_weak(&r->gen[p], &old, gen));
+        page_stamped(r, p, gen);
+    }
+    watch_signal(r, p, 0);
+}
 static void gpu_written_cb(int slot, range_t *r, void *ctx) {
     (void)slot;
     const span_ctx_t *sc = ctx;
@@ -1124,8 +1136,7 @@ static void gpu_written_cb(int slot, range_t *r, void *ctx) {
         for (;;) {
             uint8_t state = PG_PROT;
             if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
-                stamp_page(r, p);
-                watch_signal(r, p, 0);
+                gpu_written_page(r, p, sc->gen);
                 atomic_store(&r->state[p], PG_PROT);
                 break;
             }
@@ -1133,21 +1144,22 @@ static void gpu_written_cb(int slot, range_t *r, void *ctx) {
                 if (busy_wait(r, p)) continue;
                 break;
             }
-            stamp_page(r, p);
-            watch_signal(r, p, 0);
+            gpu_written_page(r, p, sc->gen);
             break;
         }
     }
 }
-void nvn_dirty_gpu_written(uintptr_t addr, size_t len) {
+void nvn_dirty_written_at(uintptr_t addr, size_t len, uint64_t gen) {
     if (!len) return;
     uintptr_t end_a = len > UINTPTR_MAX - addr ? UINTPTR_MAX : addr + len;
     pthread_mutex_lock(&g_slot_mu);
-    span_ctx_t sc = {addr, end_a};
+    span_ctx_t sc = {addr, end_a, gen};
     va_for_each_overlap_locked(addr, end_a, gpu_written_cb, &sc);
     pthread_mutex_unlock(&g_slot_mu);
     own_note();   // a copy replayed here is ordered with this submission's texture reads, unlike a concurrent CPU writer
 }
+void nvn_dirty_gpu_written(uintptr_t addr, size_t len) { nvn_dirty_written_at(addr, len, 0); }
+uint64_t nvn_dirty_tick(void) { return atomic_fetch_add(&g_now, 1) + 1; }
 void nvn_dirty_touch(void) { atomic_fetch_add(&g_now, 1); atomic_fetch_add(&g_touches, 1); }
 // As nvn_dirty_since, with the caller's last range kept in *span (rechecked, scanned again only if it no longer holds the span; a slot reused by another pool over the same memory
 // holds it too, and a stamp older than that pool's registration then counts as written: born): a packaged texture keeps its handle (the scan over every range ran twice per texture lookup), and a sparse texture's page-table walk (hle_nvn.c vpt_walk) asks once per run of

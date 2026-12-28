@@ -7164,7 +7164,7 @@ int mtl_tex_init_gl(tex_t *t, uint32_t name) {
 typedef struct vc_set vc_set;
 static void vc_set_free(void *p);
 @class NvWtAlias;
-@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t sp_untracked, retired; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
+@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t sp_untracked, retired; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; __weak NvPkg *twin; uint64_t twin_n; int twin_k; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
 // sparse: in a sparse virtual pool, read through its page table (hle_nvn.c nvn_sparse_*), vgen the page table's generation at the upload and vseen at the last look; view: what it is bound as (sparse_view)
 // ps: its placement sparse texture (NvSparse, sparse_make), which tex is: mapped and uploaded tile by tile (sparse_sync)
 // edge: the uploaded bytes of the storage's first and last host pages where other data shares them (pkg_edges_take); in eb from the first GPU store into its storage on (pkg_edges_gpu),
@@ -7227,8 +7227,11 @@ static uint64_t spare_trim(int all, unsigned *n_out) { @autoreleasepool {
 // dirty-page checks and re-uploads are one. Weak: the serials' entries own it, and a table entry never keeps one alive. Partitioned by pool so a pool's Finalize (mtl_alias_drop_pool) drops
 // only that pool's table in O(1) for unrelated pools and frees its memory; dead entries are swept and capacity resized before a pool's table grows (pkg_share_compact), so permanent pools
 // keep dead entries O(live) even when no pool is finalized. Under g_smu
-@interface NvPkgRef : NSObject { @public __weak NvPkg *pkg; } @end
+@interface NvPkgRef : NSObject { @public __weak NvPkg *pkg; uintptr_t lo, hi; } @end   // [lo, hi): its storage
 @implementation NvPkgRef @end
+// The storage of the newest packages, g_pkg_new_n of them so far: whether one came over a package's storage since pkg_twin last looked. Under g_smu
+enum { PKG_NEW = 256 };
+static struct { uintptr_t lo, hi; } g_pkg_new[PKG_NEW]; static uint64_t g_pkg_new_n;
 static void pkg_share_compact(nvn_hmap *pm) {   // caller holds g_smu: drop dead NvPkgRef entries and resize to fit the live ones
     nvn_hmap o = *pm;
     uint32_t live = 0;
@@ -7333,7 +7336,7 @@ static NvPkg *pkg_shared(const tex_t *t) {
     return pk;
 }
 static void pkg_share_put(const tex_t *t, NvPkg *pk) {
-    alias_key k = tex_alias_key(t); NvPkgRef *r = [NvPkgRef new]; r->pkg = pk;
+    alias_key k = tex_alias_key(t); NvPkgRef *r = [NvPkgRef new]; r->pkg = pk; r->lo = pk->mem; r->hi = pk->mem + pk->size;
     uint64_t pkey = (uint64_t)(uintptr_t)t->pool;
     os_unfair_lock_lock(&g_smu);
     nvn_hmap *pm = nvn_hm_get(&g_pkg_share, &pkey);
@@ -7346,6 +7349,7 @@ static void pkg_share_put(const tex_t *t, NvPkg *pk) {
         pkg_share_compact(pm);
     }
     hm_put_id(pm, &k, r);
+    g_pkg_new[g_pkg_new_n % PKG_NEW].lo = r->lo; g_pkg_new[g_pkg_new_n++ % PKG_NEW].hi = r->hi;
     os_unfair_lock_unlock(&g_smu);
 }
 // A sparse texture's CPU-write check walks its page table (nvn_sparse_since). A submission sees the CPU writes and the mappings made before it (as NVN's: a map is a CPU call,
@@ -10030,6 +10034,25 @@ static int gws_owned(uintptr_t lo, uintptr_t hi) {   // the GPU wrote some of [l
     pthread_mutex_unlock(&g_gws_mu);
     return owned;
 }
+// WriteTexels rectangles over [lo, hi) are about to be marked as written at generation gen (wt_tell), later than they were: they are staged only while the GPU's writes do not own the
+// storage, so the GPU's of an owned span were recorded after them, and the marks do not make it the CPU's
+static void gws_hold(uintptr_t lo, uintptr_t hi, uint64_t gen) {
+    pthread_mutex_lock(&g_gws_mu);
+    for (size_t i = gws_find(lo); i < g_ngws && g_gws[i].lo < hi; i++) {
+        gws_span *s = &g_gws[i];
+        uintptr_t a, e;
+        whole_pages(s->lo, s->hi, &a, &e);
+        if (e <= a || !s->rg || s->stamp >= gen) {
+            continue;
+        }
+
+        nvn_dirty_protect((const void *)a, e - a);   // a write under way finishes its stamp first
+        if (!gws_cpu_since(s, s->lo, s->hi)) {
+            s->stamp = gen;
+        }
+    }
+    pthread_mutex_unlock(&g_gws_mu);
+}
 static void gws_take(uintptr_t lo, uintptr_t hi) {   // a texture over [lo, hi) is taken from its storage: the next GPU write there makes it a GPU texture (gws_rewritten, gws_set)
     pthread_mutex_lock(&g_gws_mu);
     for (size_t i = gws_find(lo); i < g_ngws && g_gws[i].lo < hi; i++) {
@@ -10280,7 +10303,9 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
     tex_mtl_resolve(ct, in_storage, 0, &owned);
     return owned;
 }
-static int bcp_up_fill(const tex_t *t, id<MTLTexture> mt); static void bcp_up_follow(const tex_t *t, id<MTLTexture> mt); static int bcp_find(const tex_t *t, tex_t *o);   // compressed-alias pairs: a side made, a side uploaded from storage
+static int bcp_up_fill(const tex_t *t, id<MTLTexture> mt); static int bcp_up_follow(const tex_t *t, id<MTLTexture> mt); static int bcp_find(const tex_t *t, tex_t *o);   // compressed-alias pairs: a side made, a side uploaded from storage
+static int bcp_on(void); static int ua_kind_desc(const nvn_texdesc *d); static int ua_compat_desc(const nvn_texdesc *a, int ba, const nvn_texdesc *b, int bb);
+static void ua_note_staged(const tex_t *t, id<MTLTexture> mt, uint64_t at); static int ua_staged_behind(const tex_t *t, id<MTLTexture> mt, uint64_t stamp);
 static id<MTLTexture> tex_mtl(const tex_t *ct) { AP_B; id<MTLTexture> r = tex_mtl_(ct, NULL); AP_E(4); return r; }
 // An open replay can borrow until its submission fence. A serial or package holds the result, and retirement waits for that fence (nvn_owner.h).
 static void *tex_mtl_replay_ref(const tex_t *ct) { AP_B; void *r = tex_mtl_resolve(ct, NULL, 0, NULL); AP_E(4); return r; }
@@ -10796,6 +10821,7 @@ typedef struct {
     uint32_t x, y, z, w, h, d;
     uint16_t level, slice;
     uint8_t flight; // 1 on the patch that owns the reservation's in_flight increment
+    int32_t chk;    // the flush's record of its package (wt_chk), -1 for none
 } wt_patch_t;
 static pthread_mutex_t g_wt_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *g_wt_slabs[WT_SLAB_MAX]; static int g_nwt_slabs;
@@ -10970,7 +10996,8 @@ static NvWtAlias *wt_alias_get(NvPkg *pk, uint64_t now) {
     return ret;
 }
 // Validate that every slice of region r fits in t's block-linear layout and within storage_size, then optionally swizzle src into dst_mem (when non-NULL).
-static int wt_bl_check_or_write(uint8_t *dst_mem, size_t storage_size, const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img, int bw, int bh, int bpb) {
+// span (when non-NULL): the storage bytes [span[0], span[1]) the region lies in
+static int wt_bl_check_or_write(uint8_t *dst_mem, uint64_t *span, size_t storage_size, const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img, int bw, int bh, int bpb) {
     int nz = r->depth ? r->depth : 1;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     uint32_t x0 = (uint32_t)(r->xoffset / bw) * (uint32_t)bpb, y0 = (uint32_t)(r->yoffset / bh);
@@ -10992,6 +11019,11 @@ static int wt_bl_check_or_write(uint8_t *dst_mem, size_t storage_size, const tex
         uint64_t z_off = (slice / block_d) * gobs_x * blocks_y * block;
         uint64_t max_off = base + z_off + (y1 / (8u * block_h)) * gobs_x * block + (x1 / 64u) * block + ((slice % block_d) * block_h + (y1 % (8u * block_h)) / 8u + 1u) * 512ull;
         if (max_off > storage_size) return -1;
+        if (span) {
+            uint64_t min_off = base + z_off + (y0 / (8u * block_h)) * gobs_x * block + (x0 / 64u) * block + ((slice % block_d) * block_h + (y0 % (8u * block_h)) / 8u) * 512ull;
+            if (!z || min_off < span[0]) span[0] = min_off;
+            if (!z || max_off > span[1]) span[1] = max_off;
+        }
         if (dst_mem) {
             const uint8_t *sz = src + (size_t)z * img;
             for (size_t y = 0; y < hb; y++)
@@ -11033,7 +11065,7 @@ int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, con
         uint64_t st = atomic_load_explicit(&pk->wt_stamp, memory_order_acquire);
         if (!pk->span || (nvn_dirty_now() != st && nvn_dirty_since_span(pk->span, t->mem, t->L.size, st))) return 0;
     }
-    if (wt_bl_check_or_write(NULL, pk->size, t, level, layer0, r, src, row, img, bw, bh, bpb)) return 0;
+    if (wt_bl_check_or_write(NULL, NULL, pk->size, t, level, layer0, r, src, row, img, bw, bh, bpb)) return 0;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     NvWtAlias *al = wt_alias_get(pk, now);
     if (!al) return 0;
@@ -11087,7 +11119,7 @@ int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, con
     }
     // Synchronously update guest storage through the zero-copy RW alias before publishing the patch,
     // so t->mem stays byte-for-byte coherent without faulting PROT_READ or dirtying nvn_dirty pages.
-    wt_bl_check_or_write(al->mem, pk->size, t, level, layer0, r, src, row, img, bw, bh, bpb);
+    wt_bl_check_or_write(al->mem, NULL, pk->size, t, level, layer0, r, src, row, img, bw, bh, bpb);
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     size_t add = is3d ? 1 : (size_t)nz;
     pthread_mutex_lock(&g_wt_mu);
@@ -11133,25 +11165,109 @@ int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, con
     return 1;
     }
 }
-static void wt_flush_list(wt_patch_t *list, size_t n) {
-    if (!n) { free(list); return; }
+// Whether another package lies over pk's storage: another description, so a texture of its own (equal ones share a package), which a rectangle blitted into pk's texture has to be told
+// to. TWIN_PAIR: only uncompressed pairs of it, whose copy on read (ua_*) takes the first level; TWIN_LEVELS: such a pair with more levels than that. Known from the last look until a
+// package comes over the storage or the one found goes. Submit thread
+enum { TWIN_NONE, TWIN_PAIR, TWIN_LEVELS, TWIN_ANY };
+static int pkg_twin(NvPkg *pk, const tex_t *t) {
+    uintptr_t lo = pk->mem, hi = lo + pk->size; uint64_t pkey = (uint64_t)(uintptr_t)pk->pool;
+    os_unfair_lock_lock(&g_smu);
+    NvPkg *known = pk->twin;
+    int look = !pk->twin_n || g_pkg_new_n - pk->twin_n > PKG_NEW || (pk->twin_k && (!known || known->retired));
+    for (uint64_t i = pk->twin_n; !look && i < g_pkg_new_n; i++) look = g_pkg_new[i % PKG_NEW].lo < hi && lo < g_pkg_new[i % PKG_NEW].hi;
+    pk->twin_n = g_pkg_new_n;
+    if (look) {
+        pk->twin = nil; pk->twin_k = TWIN_NONE;
+        nvn_hmap *pm = nvn_hm_get(&g_pkg_share, &pkey);
+        for (uint32_t i = 0; pm && i < pm->cap && pk->twin_k != TWIN_ANY; i++) {
+            NvPkgRef *r = (__bridge NvPkgRef *)pm->vals[i];
+            if (!r || r->lo >= hi || lo >= r->hi) continue;
+            NvPkg *o = r->pkg;
+            if (!o || o == pk || o->retired) continue;
+            alias_key k; memcpy(&k, pm->keys + (size_t)i * pm->klen, sizeof k);
+            int pair = r->lo == lo && bcp_on() && ua_compat_desc(&t->d, ua_kind_desc(&t->d), &k.d, ua_kind_desc(&k.d));
+            int kind = !pair ? TWIN_ANY : t->d.levels > 1 && k.d.levels > 1 ? TWIN_LEVELS : TWIN_PAIR;
+            if (kind > pk->twin_k) { pk->twin_k = kind; pk->twin = o; }
+        }
+    }
+    int kind = pk->twin_k;
+    os_unfair_lock_unlock(&g_smu);
+    return kind;
+}
+// pk's texture holds the storage's bytes as of generation gen, but for writes since its stamp: with none, what is stamped gen or before is no change to it
+static void pkg_restamp(NvPkg *pk, uint64_t gen) {
+    if (!pk->span || pk->stamp >= gen) return;
+    nvn_dirty_protect((const void *)pk->mem, pk->size);   // a write under way finishes its stamp first
+    if (nvn_dirty_since_span(pk->span, (const void *)pk->mem, pk->size, pk->stamp)) return;
+    pk->stamp = gen; atomic_store_explicit(&pk->wt_stamp, gen, memory_order_release);
+}
+// Bytes [lo, hi) of the storage went into pk's texture by a copy: its edge bytes as uploaded (pkg_edges_take) are not the texture's any more when they lie there, and the game writing the
+// uploaded ones back would pass for no change (pkg_edges_clean). Dropped, not taken again: the storage may hold a rectangle written through another texture that this one has not
+static void pkg_edges_wrote(NvPkg *pk, uintptr_t lo, uintptr_t hi) {
+    uintptr_t e = pk->mem + pk->size;
+    if ((pk->edge_n[0] && lo < pk->mem + pk->edge_n[0] && hi > pk->mem) || (pk->edge_n[1] && lo < e && hi > e - pk->edge_n[1])) pkg_edges_drop(pk);
+}
+typedef struct { __unsafe_unretained NvPkg *pk; int twin, reup, blits, old; } wt_chk;   // reup: uploaded whole in this flush; old: it may lack a rectangle written through another texture over its bytes
+static int wt_patch_bytes(const wt_patch_t *p, const NvPkg *pk, uintptr_t *lo, uintptr_t *hi) {   // where in the storage a patch lies
+    const tex_t *t = pk->wt_t; NVNcopyRegion r = {(int)p->x, (int)p->y, (int)p->z, (int)p->w, (int)p->h, (int)p->d};
+    uint64_t at[2]; int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    if (wt_bl_check_or_write(NULL, at, pk->size, t, p->level, p->slice, &r, NULL, 0, 0, bw, bh, bpb)) return 0;
+    *lo = pk->mem + (uintptr_t)at[0]; *hi = pk->mem + (uintptr_t)at[1];
+    return 1;
+}
+// The storage took the flushed rectangles through an alias the page tracking does not see, and each blit reached one texture. Whoever else keeps bytes of that storage is told here, as a
+// write through the tracked pages tells them: the other side of a pair (bcp_*, ua_*), the package's own copy of its edge pages, and, only when another package lies over the storage, the
+// tracker: the rectangles' pages count as written at one generation, and the packages that hold them are stamped with it. The others find those pages at their next look and upload the
+// levels and layers in them; one that is never looked at is not uploaded. Returns whether pages were marked
+static int wt_tell(wt_chk *c, int nc, const wt_patch_t *list, size_t n) {
+    uint64_t gen = 0; int mark = 0; uintptr_t lo, hi;
+    for (int k = 0; k < nc; k++) {
+        NvPkg *pk = c[k].pk; const tex_t *t = pk->wt_t;
+        if ((!c[k].reup && !c[k].blits) || !t || !pk->tex) { c[k].twin = TWIN_NONE; c[k].blits = 0; continue; }
+        if (c[k].twin && !gen) gen = nvn_dirty_tick();
+        int followed = 0;
+        if (!c[k].old) {
+            followed = bcp_up_follow(t, pk->tex);
+            if (c[k].twin) ua_note_staged(t, pk->tex, gen); else ua_note_cpu_write(t, pk->tex);
+        }
+        if (c[k].twin < TWIN_LEVELS) continue;
+        mark = 1;
+        gws_hold(pk->mem, pk->mem + pk->size, gen);
+        if (!c[k].old) pkg_restamp(pk, gen);
+        tex_t o; NvPkg *other = followed && bcp_find(t, &o) ? pkg_shared(&o) : nil;
+        if (!other) continue;
+        pkg_restamp(other, gen);
+        for (size_t i = 0; i < n; i++) if (list[i].chk == k && wt_patch_bytes(&list[i], pk, &lo, &hi)) pkg_edges_wrote(other, lo, hi);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const wt_patch_t *p = &list[i];
+        if (p->chk < 0) continue;
+        const wt_chk *k = &c[p->chk]; NvPkg *pk = k->pk;
+        int edges = k->blits && (pk->edge_n[0] || pk->edge_n[1]), pages = mark && k->twin >= (p->level ? TWIN_LEVELS : TWIN_ANY);
+        if ((!edges && !pages) || !wt_patch_bytes(p, pk, &lo, &hi)) continue;
+        if (edges) pkg_edges_wrote(pk, lo, hi);
+        if (pages) nvn_dirty_written_at(lo, (size_t)(hi - lo), gen);
+    }
+    return mark;
+}
+static int wt_flush_list(wt_patch_t *list, size_t n) {   // returns whether pages were marked as written (wt_tell)
+    if (!n) { free(list); return 0; }
     typedef struct { const void *tex; uint16_t lv, sl, tx0, ty0, tx1, ty1, z0, z1; } wt_box;
-    typedef struct { __unsafe_unretained NvPkg *pk; int reup; } wt_chk;
     wt_box wave[WT_WAVE_MAX]; int nwave = 0;
     const void *leased[32]; int nleased = 0;
     wt_chk checked_s[64]; wt_chk *checked = checked_s; int nchecked = 0, cchecked = 64;
-    NvPkg *flushed[32]; int nflushed = 0;
     int did_up = 0;
     for (size_t i = 0; i < n; i++) {
         wt_patch_t *p = &list[i];
         NvPkg *pk = (__bridge NvPkg *)p->pkg;
         NvWtSlab *slab = (__bridge NvWtSlab *)p->slab;
+        p->chk = -1;
         if (!pk || !slab || !atomic_load_explicit(&pk->wt_ok, memory_order_acquire) || !pk->tex) continue;
         // Check once per package in this batch whether external direct CPU writes or a dropped batch require refreshing pk->tex from guest memory.
         // Because every patch in `list` was already written synchronously into t->mem through pk->wt_alias before being queued, a whole re-upload
         // from t->mem already contains every patch in `list` and any direct CPU stores in exact program order, so queued blits for pk are skipped.
         int already_checked = 0, reup = 0;
-        for (int k = 0; k < nchecked; k++) if (checked[k].pk == pk) { already_checked = 1; reup = checked[k].reup; break; }
+        for (int k = 0; k < nchecked; k++) if (checked[k].pk == pk) { already_checked = 1; reup = checked[k].reup; p->chk = k; break; }
         if (!already_checked) {
             if (nchecked == cchecked) {
                 int nc = cchecked * 2;
@@ -11161,10 +11277,14 @@ static void wt_flush_list(wt_patch_t *list, size_t n) {
                 checked = grown; cchecked = nc;
             }
             int dropped = atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && up_lost_take(pk->tex);
+            // Rectangles written through another texture over these bytes that this one has not taken, by its pair (ua_*) or earlier in the list: with its own blitted on top it would
+            // pass for the newest and theirs would be lost, so it is read from the storage, which has them all
+            int twin = pk->wt_t ? pkg_twin(pk, pk->wt_t) : TWIN_NONE, behind = twin && ua_staged_behind(pk->wt_t, pk->tex, pk->stamp);
+            for (int k = 0; twin && k < nchecked; k++) if (checked[k].pk->mem < pk->mem + pk->size && pk->mem < checked[k].pk->mem + checked[k].pk->size) { behind = 1; checked[k].old = !checked[k].reup; }
             uint64_t now = nvn_dirty_now();
             int ext = !pk->span || (now != pk->seen && nvn_dirty_since_span(pk->span, (const void *)pk->mem, pk->size, pk->stamp));
-            if (ext && !dropped && pk->wt_t && pkg_edges_clean(pk, pk->wt_t)) ext = 0;
-            if ((dropped || ext) && pk->wt_t) {
+            if (ext && !dropped && !behind && pk->wt_t && pkg_edges_clean(pk, pk->wt_t)) ext = 0;
+            if ((dropped || behind || ext) && pk->wt_t) {
                 id<MTLTexture> reuse = nil;
                 if (pk->spare) { uint64_t done = atomic_load(&g_done); if (pk->spare_fence <= done && pk->spare.usage == pk->tex.usage && own_object_free(pk->spare)) reuse = pk->spare; }
                 uint64_t st, lg = atomic_load(&g_up_lost_gen); unsigned taken = 0;
@@ -11174,13 +11294,13 @@ static void wt_flush_list(wt_patch_t *list, size_t n) {
                     if (old.parentTexture) defer_obj_unref(old);
                     else { if (pk->spare && pk->spare != nt) defer_obj_release(pk->spare); pk->spare = old; pk->spare_fence = g_fence + 1; spare_note(pk); }
                     own_note(pk->wt_t->serial); pk->stamp = st; atomic_store_explicit(&pk->wt_stamp, st, memory_order_release); pk->span = nvn_dirty_span((const void *)pk->mem, pk->size); pk->seen = st; g_pkg_reuploads++; pkg_edges_take(pk, pk->wt_t);
-                    bcp_up_follow(pk->wt_t, pk->tex); ua_note_cpu_write(pk->wt_t, pk->tex);
                     did_up = 1; reup = 1;
                 }
             } else if (!ext) {
                 pk->seen = now;
             }
-            checked[nchecked++] = (wt_chk){pk, reup};
+            p->chk = nchecked;
+            checked[nchecked++] = (wt_chk){.pk = pk, .twin = twin, .reup = reup, .old = behind && !reup};
         }
         if (reup) {
             pk->wt_flushed = p->gen;
@@ -11222,18 +11342,14 @@ static void wt_flush_list(wt_patch_t *list, size_t n) {
         pk->wt_flushed = p->gen;
         if (p->own_gen > pk->wt_own_flushed) pk->wt_own_flushed = p->own_gen;
         pk->used_tu = g_tu_now;
-        int fseen = 0;
-        for (int k = 0; k < nflushed; k++) if (flushed[k] == pk) { fseen = 1; break; }
-        if (!fseen && nflushed < 32) flushed[nflushed++] = pk;
+        checked[p->chk].blits = 1;
     }
-    for (int k = 0; k < nflushed; k++) {
-        NvPkg *pk = flushed[k];
-        if (pk->wt_t && pk->tex) { bcp_up_follow(pk->wt_t, pk->tex); ua_note_cpu_write(pk->wt_t, pk->tex); }
-    }
+    int told = wt_tell(checked, nchecked, list, n);
     if (did_up && !g_cb) up_flush();
     for (size_t i = 0; i < n; i++) wt_patch_release(&list[i]);
     if (checked != checked_s) free(checked);
     free(list);
+    return told;
 }
 static void wt_flush_pending(void) {
     wt_patch_t *list = NULL; size_t n = 0;
@@ -11243,7 +11359,7 @@ static void wt_flush_pending(void) {
     g_wt_cur = NULL;   // rotate away from the slab just handed to the GPU
     atomic_store_explicit(&g_wt_pending, 0, memory_order_release);
     pthread_mutex_unlock(&g_wt_mu);
-    wt_flush_list(list, n);
+    if (wt_flush_list(list, n)) treg_sampled_pkg_notes(0);   // the pages it marked, for the IDs shaders read from the texture pool in this submission
 }
 static void wt_flush_one_pkg(NvPkg *target) {
     wt_patch_t *list = NULL; size_t n = 0, cap = 0;
@@ -26836,6 +26952,7 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
     for (NvPkg *pk in pkgs) { uintptr_t k = (uintptr_t)(__bridge void *)pk, u = (uintptr_t)nvn_hm_get(&last, &k);
         uint32_t last_use = u ? (uint32_t)(u - 1) : 0;
         if (!u || now < last_use || now - last_use < idle_ds) { g_evict_why[1]++; continue; }
+        if (atomic_load_explicit(&pk->wt_gen, memory_order_acquire) != pk->wt_flushed) { g_evict_why[1]++; continue; }   // written since (WriteTexels), its rectangles not flushed yet
         if (pk->ps || !pk->tex || pk->tex.heap || !pk->mem || !pk->size) { g_evict_why[2]++; continue; }
         if (pk->stored || pk->movie_gen || gws_owned(pk->mem, pk->mem + pk->size)) { g_evict_why[3]++; continue; }
         [victims addObject:pk]; }
@@ -39297,12 +39414,13 @@ static int bcp_up_fill(const tex_t *t, id<MTLTexture> mt) {
 // A side the CPU's bytes were uploaded into from its storage (a packaged texture, at its first use or after the CPU wrote its pages): the other side's texture, when it has one,
 // takes them too, in the same upload batch. On the console the CPU's write is a write of both; an uncompressed side the shaders write is a GPU texture, never taken from its
 // storage (tex_storage_ok), and kept its old bytes
-static void bcp_up_follow(const tex_t *t, id<MTLTexture> mt) {
-    tex_t o; if (!mt || !bcp_find(t, &o)) return;
+static int bcp_up_follow(const tex_t *t, id<MTLTexture> mt) {   // 1 when the other side took them
+    tex_t o; if (!mt || !bcp_find(t, &o)) return 0;
     id<MTLTexture> om = bcp_have(&o), m = mt; while (m.parentTexture) m = m.parentTexture;
-    if (!om || om == m || !bcp_up_blocks(m, om)) return;
+    if (!om || om == m || !bcp_up_blocks(m, om)) return 0;
     static int nl; if (nl++ < 4) MLOG("compressed alias: the CPU's bytes uploaded into ser=%llu (%ux%u format %#x) go into ser=%llu (%ux%u format %#x) in the upload batch", (unsigned long long)t->serial,
                                     t->d.width, t->d.height, t->d.format, (unsigned long long)o.serial, o.d.width, o.d.height, o.d.format);
+    return 1;
 }
 // Writes that land later in command order: image stores of a dispatch or a draw, render targets. Each side is filled before (bcp_before), and copied into the other side when the
 // dispatch or the render pass has ended (bcp_flush from dispatch and rp_end_at), once however often the pass wrote it
@@ -39396,6 +39514,8 @@ typedef struct {
     uint64_t gen;
     uint64_t bar, sub;   // g_fb_bar and g_sub_serial at write time (~0ull bar for CPU uploads, visible immediately)
     uint8_t is_clear, zero_clear, bdirty, bsynced;
+    void *wt_root;       // the last WriteTexels blit into a texture of the pair (ua_note_staged): the texture, the write's gen, and the generation of the page tracking then
+    uint64_t wt_gen, wt_at;
 } ua_entry;
 typedef struct { int id; int bpp; nvn_texdesc d; } ua_reg_ent;
 typedef struct { uint32_t n, cap; ua_reg_ent e[]; } ua_reg_cell;
@@ -39604,6 +39724,7 @@ static void ua_upgrade(id<MTLTexture> old_base, id<MTLTexture> new_base) {
     for (uint32_t i = 0; i < g_ua_wr.cap; i++) {
         ua_entry *e = g_ua_wr.vals[i];
         if (e && e->root == ob) e->root = nb;
+        if (e && e->wt_root == ob) e->wt_root = nb;
     }
 }
 static void ua_stamp_set(id<MTLTexture> rm, const void *mem, uint64_t gen) {
@@ -39724,6 +39845,22 @@ static void ua_note_write_ex(const tex_t *t, id<MTLTexture> mt0, int is_clear, i
 }
 static void ua_note_write(const tex_t *t, id<MTLTexture> mt0, int is_clear, int zero_clear) { ua_note_write_ex(t, mt0, is_clear, zero_clear, g_fb_bar); }
 static void ua_note_cpu_write(const tex_t *t, id<MTLTexture> mt0) { ua_note_write_ex(t, mt0, 0, 0, ~0ull); }
+// A write the page tracking did not see: WriteTexels blitted into mt, at its generation `at` (wt_tell)
+static void ua_note_staged(const tex_t *t, id<MTLTexture> mt, uint64_t at) {
+    ua_note_cpu_write(t, mt);
+    ua_entry *w = ua_kind(t) ? nvn_hm_get(&g_ua_wr, &t->mem) : NULL;
+    if (w) { w->wt_root = w->root; w->wt_gen = w->gen; w->wt_at = at; }
+}
+// mt, uploaded from t's storage at generation stamp, lacks such a write into another texture over it: neither uploaded nor copied from the pair (ua_sync_tex) since. The last one
+// decides, as the texture it went into had those before it
+static int ua_staged_behind(const tex_t *t, id<MTLTexture> mt, uint64_t stamp) {
+    ua_drain_drops();
+    const ua_entry *w = g_ua_wr.n && ua_kind(t) ? nvn_hm_get(&g_ua_wr, &t->mem) : NULL;
+    if (!w || w->wt_at <= stamp) return 0;
+    id<MTLTexture> m = mt; while (m.parentTexture) m = m.parentTexture;
+    NvUaStamp *st = objc_getAssociatedObject(m, &g_ua_stamp_key);
+    return (__bridge void *)m != w->wt_root && !(st && st->mem == w->mem && st->gen >= w->wt_gen);
+}
 static void ua_pend_add(const tex_t *t, id<MTLTexture> mt, int from_rt, int cleared, int zero_clear, uint64_t bar) {
     if (!bcp_on() || !t || !t->mem || !mt || !ua_kind(t)) return;
     for (int i = 0; i < g_nua_pend; i++) {

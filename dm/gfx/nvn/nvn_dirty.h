@@ -26,6 +26,10 @@ int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_rang
 void nvn_dirty_own_thread(void);                                   // The calling thread is the one that replays submissions
 uint64_t nvn_dirty_own_writes(void);                               // CPU and GPU writes noted by the replay thread: the ones in order with what it replays
 void nvn_dirty_gpu_written(uintptr_t addr, size_t len);             // Replayed or completed buffer writes bypass CPU page protection
+uint64_t nvn_dirty_tick(void);                                     // A new generation, above every stamp taken so far: for nvn_dirty_written_at
+// Bytes written past the page protection count as written at gen (nvn_dirty_tick's; pages written since keep their newer one): a reader stamped before it finds them written, one that
+// holds them already is stamped gen (after nvn_dirty_protect found nothing else written) and does not
+void nvn_dirty_written_at(uintptr_t addr, size_t len, uint64_t gen);
 void nvn_dirty_touch(void);                                        // Moves the generation as a write does, with no page written: whoever remembers "nothing written since" by it asks its pages again
 uint64_t nvn_dirty_now(void);                                      // Current generation: take the content's stamp before nvn_dirty_protect and before reading it
 uint64_t nvn_dirty_span_gen(const void *span);                     // Per-range generation for one kept handle (nvn_dirty_span): moves on stamps/retirement/reuse of that range and on nvn_dirty_touch; 0 when span is NULL

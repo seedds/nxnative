@@ -4,7 +4,7 @@ using namespace metal;
 struct V { float4 p [[position]]; };
 vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }
 // p[0] = source origin (texels) + source texels per destination texel, p[1] = destination origin + source level size, p[2] = the lowest and highest source coordinates
-// sampled (COPY_T2T_EDGE: the source region's first and last texel centres, so a band of the destination past the region repeats its last column and row; else unbounded)
+// sampled. COPY_T2T_EDGE and COPY_T2T_CLAMP use the source region's first and last texel centres. Other copies leave these bounds open.
 fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
   float2 st = clamp(p[0].xy + (in.p.xy - p[1].xy) * p[0].zw, p[2].xy, p[2].zw); return t.sample(s, st / p[1].zw, level(0)); }
 // DLSS's alpha-only pass: p[2] bounds the input content's texel centers. Clamp before sampling so padding around a dynamic or offset input never contributes alpha.

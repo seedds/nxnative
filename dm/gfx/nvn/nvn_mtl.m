@@ -39291,17 +39291,19 @@ static int fmt_int_or_ds(MTLPixelFormat f) {
         default: return 0;
     }
 }
-// flags: the copy's NVN_COPY_FLAGS_MIRROR_X_BIT / _Y_BIT, and the host's own COPY_T2T_SQUARE and COPY_T2T_EDGE (no NVN copy flags: the guest's copies pass only the bits they check).
+// flags: the copy's NVN_COPY_FLAGS_MIRROR_X_BIT / _Y_BIT, and the host's own COPY_T2T_SQUARE, COPY_T2T_EDGE and COPY_T2T_CLAMP (no NVN copy flags: the guest's copies pass only the bits they check).
 // COPY_T2T_SQUARE draws each colour channel squared keeping its sign, c * |c| (copy.metal fsq: an upscaler's square-rooted input into linear colour, up_mfx_encode).
 // COPY_T2T_EDGE (colour, unmirrored) copies the source region 1:1 to the destination's origin, and the rest of the destination region, a band right of and below it, repeats the
 // region's last column and row (the source coordinates clamped to the region's texel centres): the input of a MetalFX scaler made for a box larger than the content (up_mfx_encode).
 // Only the destination region's pixels are rendered (the pass's render area), and their old content is not loaded: every one of them is drawn
-enum { COPY_T2T_SQUARE = 1 << 30, COPY_T2T_EDGE = 1 << 29 };
+// COPY_T2T_CLAMP keeps bilinear samples inside the source region while scaling it to the destination (DLSS fallback).
+enum { COPY_T2T_SQUARE = 1 << 30, COPY_T2T_EDGE = 1 << 29, COPY_T2T_CLAMP = 1 << 28 };
 static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int flags) {
     static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff, fq, fd, fds; static id<MTLSamplerState> samp[2]; static id<MTL4ArgumentTable> at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
     if (failed || sr->width <= 0 || sr->height <= 0 || dr->width <= 0 || dr->height <= 0) return 0;
     int depth = (s.pixelFormat == MTLPixelFormatDepth32Float || s.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 || s.pixelFormat == MTLPixelFormatDepth16Unorm) && d.pixelFormat == s.pixelFormat, stencil = depth && d.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
     int edge = !!(flags & COPY_T2T_EDGE);
+    int bounded = edge || (flags & COPY_T2T_CLAMP);
     if (edge && (depth || dr->xoffset || dr->yoffset || dr->width < sr->width || dr->height < sr->height || (flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT)))) return 0;
     if (!depth && (fmt_int_or_ds(s.pixelFormat) || fmt_int_or_ds(d.pixelFormat))) return 0;
     if (mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget) || s.sampleCount > 1 || d.sampleCount > 1) return 0;
@@ -39346,8 +39348,8 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
         if (flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { p[0] += sr->width; p[2] = -p[2]; }   // mirrored: walk the source region from its far edge
         if (flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) { p[1] += sr->height; p[3] = -p[3]; }
         p[4] = dr->xoffset; p[5] = dr->yoffset; p[6] = sw; p[7] = sh;
-        p[8] = edge ? sr->xoffset + 0.5f : -FLT_MAX; p[9] = edge ? sr->yoffset + 0.5f : -FLT_MAX;   // the coordinates sampled: unbounded, or (COPY_T2T_EDGE) the region's texel centres
-        p[10] = edge ? sr->xoffset + sr->width - 0.5f : FLT_MAX; p[11] = edge ? sr->yoffset + sr->height - 0.5f : FLT_MAX;
+        p[8] = bounded ? sr->xoffset + 0.5f : -FLT_MAX; p[9] = bounded ? sr->yoffset + 0.5f : -FLT_MAX;
+        p[10] = bounded ? sr->xoffset + sr->width - 0.5f : FLT_MAX; p[11] = bounded ? sr->yoffset + sr->height - 0.5f : FLT_MAX;
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
         int whole = edge || (!dr->xoffset && !dr->yoffset && (unsigned)dr->width == dw && (unsigned)dr->height == dh);   // the copy draws every pixel of the level (no blending, no discard): its old content is not loaded (Link's Awakening copies its scene this way every frame)
@@ -41140,7 +41142,7 @@ static void dlss_eval(const p_dlss *c) {
         if (!full) ua_before_read(c->tex[DLSS_OUTPUT], out);
         NVNcopyRegion sr = {c->base[DLSS_COLOR][0], c->base[DLSS_COLOR][1], 0, (int)iw, (int)ih, 1}, dr = {c->base[DLSS_OUTPUT][0], c->base[DLSS_OUTPUT][1], 0, (int)ow, (int)oh, 1};
         if (!(out.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(out.pixelFormat) && !fmt_int_or_ds(out.pixelFormat)) out = tex_upgrade(c->tex[DLSS_OUTPUT], out, MTLTextureUsageRenderTarget, out.pixelFormat);
-        if (!copy_t2t_draw(col, out, 0, 0, 0, 0, &sr, &dr, 1, 0)) { static int once; if (!once++) MLOG("[RED] DLSS: the bilinear stand-in could not draw format %lu into format %lu", (unsigned long)col.pixelFormat, (unsigned long)out.pixelFormat); }
+        if (!copy_t2t_draw(col, out, 0, 0, 0, 0, &sr, &dr, 1, COPY_T2T_CLAMP)) { static int once; if (!once++) MLOG("[RED] DLSS: the bilinear stand-in could not draw format %lu into format %lu", (unsigned long)col.pixelFormat, (unsigned long)out.pixelFormat); }
         else ua_note_write(c->tex[DLSS_OUTPUT], out, 0, 0);
         return;
     }

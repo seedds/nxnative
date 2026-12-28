@@ -1055,6 +1055,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the host's six-axis handles use the console's numbering too (`six_style_index`, `six_style_bit` in `hle_hid.c`; devices 0 to 2 for every style, as SDKs differ in the device they give; a style set of several styles gets the one the npad is shown in; the stored calibration of device 2 is device 0's), so the SDK's handles and the host's read the same everywhere; `t_hid.c` checks both kinds, player 2's npad and a split pair's left and right Joy-Cons.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536).
 
+### A moving Joy-Con reports that it is at rest
+
+- **Symptom:** `IsSixAxisSensorAtRest` returns true for a turning Joy-Con on the second npad of a split pair. A paused sensor on an intact pair can report motion while its own samples are flat.
+- **Cause:** the query looked up the player and read the merged motion stream. The second npad of a split pair has no separate player, and the merged stream can still move when one half stops reporting.
+- **Fix:** use `six_stream` for the handle, as the six-axis state and IMU sample getters do. Check the latest fresh gyro reading without advancing sample playback. Only apply player one's shake to the handles that receive it.
+- **Found on:** the split pair and paused half in [the host HID tests](../../dm/host/tests/t_hid.c), using the debugger to query the same handles.
+
 ### The Npad IMU sample holds the acceleration first
 
 - **Symptom:** a Switch 2 game's motion calibration never completes and, with a real controller, what it moves turns by itself in circles while the controller lies still: Nintendo Switch Sports Resort's "place the Joy-Con on a flat surface" ends after 30 s with "No se ha podido completar la calibración" every time, and its paddle spins. A probe on the fusion's output sample (`DM_PROBE=sdk:6d7118@x22+0x40`: `GetUnbiasedAcceleration` z, then `GetUnbiasedAngularVelocity` in deg/s) reads an acceleration of 0 G and an angular velocity of about +560 deg/s about z with a flat sensor and no controller.

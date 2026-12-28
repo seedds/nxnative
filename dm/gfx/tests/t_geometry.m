@@ -520,7 +520,8 @@ static void replay(int mode) {
 // Optional real-game fixtures stay outside the repository. The supplied directory
 // is a dmsh_build result for the current chain, containing these three GS keys.
 static void replay_local(int mode) {
-    id<MTLLibrary> l=library(@"#include <metal_stdlib>\nusing namespace metal;\n"
+    int flip=mode==18;   // two draws in one run as mode 16, the second one's storage buffer larger than its pool
+    NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct C {device float *dst;uint4 info;};\n"
         "vertex void capture(uint v[[vertex_id]],uint i[[instance_id]],constant C&c[[buffer(13)]]) {uint n=v-c.info.x,inst=i-c.info.z;device float*p=c.dst+(inst*c.info.y+n)*144; p[0]=float(n);p[1]=float(inst);p[2]=0;p[3]=1;}\n"
         "vertex float4 unused(uint v[[vertex_id]]) {return float4(0,0,0,1);}\n"
@@ -528,15 +529,22 @@ static void replay_local(int mode) {
         "kernel void geometry(constant G&g[[buffer(0)]],uint3 t[[thread_position_in_grid]]) {if(t.x>=g.info[1].x||t.y>=g.info[0].y)return;if(!t.x&&!t.y&&!t.z)g.ssbo[0]=uint(g.in[0]*4+1);uint k=(t.y*g.info[1].x+t.x)*2+t.z;uint v=g.map[t.x];float2 q=float2(g.in[(t.y*g.info[0].x+v)*144],g.in[(t.y*g.info[0].x+v)*144+1]);float2 a=q*0.5-0.9;float2 d[4]={float2(0),float2(.4,0),float2(0,.4),float2(.4)};for(uint n=0;n<4;n++){g.out[k*4+n]=float4(a+d[n],0,1);g.ix[k*5+n]=k*4+n;}g.ix[k*5+4]=0xffffffffu;}\n"
         "struct V{device const float4*p[[id(0)]];};vertex float4 reader(uint v[[vertex_id]],constant V&a[[buffer(0)]]){return a.p[v];}\n"
         "vertex float4 cover(uint v[[vertex_id]]){float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return float4(p[v],.5,1);}\n"
-        "fragment float4 red(){return float4(1,0,0,1);}\n");
+        "fragment float4 red(){return float4(1,0,0,1);}\n";
+    if(flip)for(NSArray<NSString *> *e in @[   // the kernel's storage write behind the length test the shader build adds (dmsh_rewrite.py sb_fits)
+        @[@"struct G{",[NSString stringWithFormat:@"constant uint dm_sb_fits[[function_constant(%u)]];struct L{uint4 row[1];};struct G{",(unsigned)DMSH_SB_FITS_FC]],
+        @[@"device uint*ssbo[[id(5)]];",@"device uint*ssbo[[id(5)]];constant L*len[[id(6)]];"],
+        @[@"&&!t.z)",@"&&!t.z&&((dm_sb_fits&1u)||g.len->row[0].x<g.len->row[0].y))"]]) source=[source stringByReplacingOccurrencesOfString:e[0] withString:e[1]];
+    id<MTLLibrary> l=library(source);
     int helpers[]={0,1,2,3,4}, rh[]={1};
     NvProg *pr=[NvProg new];pr->sh[0]=shader(l,@"unused",0,NULL,0);pr->sh[0]->geo_fn=[l newFunctionWithName:@"capture"];
     pr->sh[1]=shader(l,@"red",1,NULL,0);pr->sh[2]=shader(l,@"geometry",2,helpers,5);
-    NvShader *gs=pr->sh[2];gs->rf.b[gs->rf.nb++]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=5,.rw=1};gs->ae=[gs->fn newArgumentEncoderWithBufferIndex:0];gs->arg_len=gs->ae.encodedLength;
+    NvShader *gs=pr->sh[2];gs->rf.b[gs->rf.nb++]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=5,.rw=1,.sbx=(uint8_t)flip};
+    if(flip){NSError *fe=nil;gs->rf.b[gs->rf.nb++]=(nvn_rbind){.kind=NVN_RB_SBLEN,.reg=DMSH_SBLEN_BANK,.aid=6};gs->rf.sblen=gs->rf.sblen_fits=1;gs->fn=fn_load(l,@"geometry",&fe);}
+    gs->ae=[gs->fn newArgumentEncoderWithBufferIndex:0];gs->arg_len=gs->ae.encodedLength;
     strcpy(gs->key,"123456789abcdef0_b");gs->geo_vertices=4;gs->geo_invocations=2;gs->geo_output=7;gs->geo_stride=4;gs->geo_index_stride=5;
     g_shcache=[NSMutableDictionary dictionary];g_shcache[@"123456789abcdef0_bg0"]=gs;g_shcache[@"123456789abcdef0_bgv"]=shader(l,@"reader",0,rh,1);
     static NSMutableArray *keep;if(!keep)keep=[NSMutableArray array];[keep addObject:pr];[keep addObject:g_shcache[@"123456789abcdef0_bgv"]];
-    static prog_t cp[18];cp[mode].serial=18700+mode;serial_put(cp[mode].serial,pr);
+    static prog_t cp[19];cp[mode].serial=18700+mode;serial_put(cp[mode].serial,pr);
     tex_t target={.magic=MAGIC('T','E','X',0),.serial=18800+mode};target.d.width=target.d.height=32;target.d.depth=target.d.samples=target.d.levels=1;target.d.target=NVN_TEXTURE_TARGET_2D;target.d.format=NVN_FORMAT_RGBA8;
     tex_t depth=target;depth.serial=18900+mode;depth.d.format=NVN_FORMAT_DEPTH32F;
     if(mode==14)depth.d.width=64;
@@ -565,8 +573,8 @@ static void replay_local(int mode) {
         p_prim_restart restart={1,UINT32_MAX};EMIT(OP_PRIM_RESTART,restart);
         p_draw_idx di={.prim=0,.itype=type,.count=index_count,.instances=2,.base_vertex=-3,.base_instance=5,.ibuf=(uint64_t)(commands+8192)};
         if(mode==5){uint32_t args[]={4,2,0,(uint32_t)-3,5};memcpy(commands+16384,args,sizeof args);di.ind=(uint64_t)(commands+16384);}
-        if(mode==16||mode==17){
-            p_bind_buf sb0={.stage=2,.index=0,.addr=(uint64_t)(commands+24576),.size=4},sb1={.stage=2,.index=0,.addr=(uint64_t)(commands+24580),.size=4};
+        if(mode>=16){
+            p_bind_buf sb0={.stage=2,.index=0,.addr=(uint64_t)(commands+24576),.size=4},sb1={.stage=2,.index=0,.addr=(uint64_t)(commands+24580),.size=flip?131072:4};
             uint64_t query=NVN_COUNTER_TYPE_SAMPLES_PASSED;
             if(mode==17)EMIT(OP_RESET_COUNTER,query);
             EMIT(OP_BIND_SSBO,sb0);di.count=mode==17?6:2;EMIT(OP_DRAW_IDX,di);
@@ -575,7 +583,7 @@ static void replay_local(int mode) {
                 struct{uint64_t addr;uint32_t mode,value;} event={(uint64_t)(commands+30100),0,77};EMIT(OP_SIGNAL_EVENT,event);
                 EMIT(OP_RESET_COUNTER,query);
             }
-            EMIT(OP_BIND_SSBO,sb1);if(mode==16)di.ibuf=(uint64_t)(commands+8192+(1<<type));di.count=mode==17?6:3;EMIT(OP_DRAW_IDX,di);
+            EMIT(OP_BIND_SSBO,sb1);if(mode!=17)di.ibuf=(uint64_t)(commands+8192+(1<<type));di.count=mode==17?6:3;EMIT(OP_DRAW_IDX,di);
             if(mode==17){struct{uint64_t type,addr;} report={query,(uint64_t)(commands+30016)};EMIT(OP_REPORT_COUNTER,report);}
         }
         else EMIT(OP_DRAW_IDX,di);
@@ -583,7 +591,7 @@ static void replay_local(int mode) {
         if(mode==4){uint32_t args[]={3,2,7,5};memcpy(commands+16384,args,sizeof args);d.ind=(uint64_t)(commands+16384);}
         EMIT(OP_DRAW,d);
     }
-    if(mode==12||mode==16||mode==17) {
+    if(mode==12||mode>=16) {
         NvProg *plain=[NvProg new];plain->sh[0]=shader(l,@"cover",0,NULL,0);plain->sh[1]=pr->sh[1];[keep addObject:plain];
         static prog_t pc={.serial=19000};serial_put(pc.serial,plain);p_bind_program bp2={&pc,7};EMIT(OP_BIND_PROGRAM,bp2);
         chmask_st mask={.mask=15};p_bind_state st={.kind=2};memcpy(st.bytes,&mask,sizeof mask);EMIT(OP_BIND_STATE,st);
@@ -595,6 +603,12 @@ static void replay_local(int mode) {
     if(mode==8) { mtl_sub_begin();mtl_sub_copy((uint64_t)(commands+32768),(uint64_t)(commands+8192),8);mtl_sub_commit(); }
     uint64_t waits=g_mdi_waits,omits=g_geo_color_omits,passes=g_stat_pass;
     uint64_t small_before=g_geo_pack_small,large_before=g_geo_pack_large;
+    __weak id<MTLComputePipelineState> first=nil;id<MTLSharedEvent> gate=nil;
+    if(flip) {   // the pipeline the first draw dispatches; the GPU waits before this submission until the test has looked at it
+        @autoreleasepool{first=geo_pso_for(gs,"geometry compute",32,0);}
+        EXPECT("the first draw's pipeline is kept for it",1,first!=nil);
+        gate=[g_dev newSharedEvent];rec_drain();[g_q4 waitForEvent:gate value:1];
+    }
     mtl_sub_begin();mtl_exec(commands);
     if(mode==0||mode==6){int use_small=mode==0;EXPECT("production draw selects bounded fused path",use_small,g_geo_pack_small-small_before);EXPECT("production large draw retains multi-stage path",!use_small,g_geo_pack_large-large_before);}
     if(mode>=11)EXPECT("only bounded masked geometry omits color",mode>=16?2:mode==11||mode==12?1:0,g_geo_color_omits-omits);
@@ -606,13 +620,19 @@ static void replay_local(int mode) {
     for(NvArena *a in g_sub_arenas)if(g_geo_args>=a->gpu&&g_geo_args+20<=a->gpu+a->buf.length){argsBuffer=a->buf;args=(uint32_t*)((char*)argsBuffer.contents+g_geo_args-a->gpu);}
     [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:b destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:4096];
     id<MTLBuffer> db;
-    if(mode>=11){db=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];res_add(db);[blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:db destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:4096];}finish();
-    EXPECT("two GS invocations per input primitive",mode==6?216000:mode==16?48:mode>=9?120:72,args?args[0]:0);
+    if(mode>=11){db=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];res_add(db);[blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:db destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:4096];}
+    if(flip) {
+        uint64_t fence=mtl_sub_commit();rec_drain();
+        EXPECT("the second draw's storage buffer did not fit",1,atomic_load(&gs->sb_live));
+        EXPECT("the first draw's pipeline is alive while the GPU has not run its dispatch",1,first!=nil);
+        gate.signaledValue=1;EXPECT("submission completed",1,mtl_wait(fence,5000000000ull));EXPECT("GPU error",0,mtl_last_commit_error());
+    } else finish();
+    EXPECT("two GS invocations per input primitive",mode==6?216000:mode==16||mode==18?48:mode>=9?120:72,args?args[0]:0);
     int red=0;uint8_t *px=b.contents;for(int i=0;i<1024;i++)if(px[i*4]>200)red++;
     EXPECT("expanded quads rasterized",mode==6?288:mode==10?144:mode==12||mode>=16?808:mode>=11&&mode!=15?0:216,red);
     EXPECT("each instance has independent capture and output",mode>=11&&mode!=15?0:1,px[(24*32+4)*4]>200);
     if(mode>=11){int near=0;float *z=db.contents;for(int i=0;i<1024;i++)near+=z[i]<.25f;EXPECT("masked geometry retains exact depth coverage",216,near);}
-    if(mode==16){EXPECT("first draw in geometry run writes its own stage-2 SSBO",1,*(uint32_t*)(commands+24576));EXPECT("second draw in geometry run writes its own stage-2 SSBO",1,*(uint32_t*)(commands+24580));}
+    if(mode==16||mode==18){EXPECT("first draw in geometry run writes its own stage-2 SSBO",1,*(uint32_t*)(commands+24576));EXPECT("second draw in geometry run writes its own stage-2 SSBO",1,*(uint32_t*)(commands+24580));}
     if(mode==17){EXPECT("first geometry query counts only visible raster samples",216,*(uint64_t*)(commands+30000));EXPECT("reset query excludes preceding draw and rejects hidden geometry",0,*(uint64_t*)(commands+30016));EXPECT("query event retains completion value",77,*(uint32_t*)(commands+30100));}
     if(mode==9)for(int step=0;step<3;step++){
         // Same recorded draw: unchanged, then CPU-edited, then restored through
@@ -631,6 +651,19 @@ static void replay_local(int mode) {
     res_remove(b);if(db)res_remove(db);
     mtl_tex_release(&target);if(mode>=11)mtl_tex_release(&depth);
     mtl_pool_del(commands);mtl_drain();free(commands);
+    if(flip) {
+        mtl_sub_begin();finish();EXPECT("and released once the GPU is done with it",1,first==nil);
+        // The same with a replacement that cannot be used: a hull or lean kernel then keeps no pipeline.
+        gate=[g_dev newSharedEvent];rec_drain();[g_q4 waitForEvent:gate value:1];
+        mtl_sub_begin();id<MTL4ComputeCommandEncoder> en=enc_c_begin();
+        @autoreleasepool{id<MTLComputePipelineState> ps=geo_pso_for(gs,"geometry compute",32,1);first=ps;enc_c_pso(en,ps);}
+        atomic_store(&gs->sb_live,3);
+        EXPECT("a pipeline that cannot run the threadgroup is refused",1,geo_pso_for(gs,"geometry compute",UINT32_MAX,1)==nil&&!gs->geo_pso);
+        enc_c_end(en);uint64_t fence=mtl_sub_commit();rec_drain();
+        EXPECT("the pipeline it would have replaced is alive until the submission is done",1,first!=nil);
+        gate.signaledValue=1;EXPECT("submission completed",1,mtl_wait(fence,5000000000ull));
+        mtl_sub_begin();finish();EXPECT("and released after it",1,first==nil);
+    }
 }
 // Optional real-game fixtures stay outside the repository. The supplied directory
 // is a dmsh_build result for the current chain, containing these three GS keys.
@@ -700,7 +733,7 @@ static void translated(const char *directory) {
 int main(int argc,char **argv) {@autoreleasepool {
 
     setvbuf(stdout,NULL,_IONBF,0);assembly();capture_indices();index_cache_contract();mtl_init();storage_buffers();cpu_read_proofs();pack_test();fast_pack_test();
-    scan_edges();pack_dependency_test(3);pack_dependency_test(257);pack_dependency_test(129032);for(int mode=0;mode<18;mode++)replay(mode);for(int mode=0;mode<18;mode++)if(mode!=13)replay_local(mode);
+    scan_edges();pack_dependency_test(3);pack_dependency_test(257);pack_dependency_test(129032);for(int mode=0;mode<18;mode++)replay(mode);for(int mode=0;mode<19;mode++)if(mode!=13)replay_local(mode);
     if(argc>2&&!strcmp(argv[1],"--passthrough-layouts")) {
         NSData *data=[NSData dataWithContentsOfFile:@(argv[2])];NSArray *layouts=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
         passthrough_bounds(layouts);

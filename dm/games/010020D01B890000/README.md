@@ -23,3 +23,7 @@ In the Apollo Justice selection menu on an Apple M6, median frame time went from
 ## Open
 
 Only 1.0.1 was tested. Dual Destinies and Spirit of Justice were checked at their menus. Later gameplay, other Museum screens and iPhone gameplay remain unverified.
+
+## Found on this game
+
+- [A bit-cast float constant with bit 31 set stops the shader build](../../../docs/reference/shaders.md#a-bit-cast-float-constant-with-bit-31-set-stops-the-shader-build): the full-screen triangle proof reads `as_type<float>` of a constant with bit 31 set, which raised `struct.error` and stopped the build at 8,585 of 9,717 shaders on chain `266fe5e2ddd4`.

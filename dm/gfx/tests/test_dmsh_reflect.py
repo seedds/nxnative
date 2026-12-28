@@ -431,6 +431,29 @@ class ImagePoolMarks(unittest.TestCase):
         small_vs = ccw_vs.replace('float _4 = float(_2) * 2.0;', 'float _4 = float(_2) * 0.5;')
         self.assertEqual(dmsh_reflect.fullscreen_tri(small_vs), 0)
 
+    def test_fullscreen_tri_bitcasts_constants_with_bit_31_set(self):
+        # as_type<float> of an int/uint whose bit 31 is set (-1.0f is 0xBF800000): _i2f packs the masked pattern as an unsigned 32-bit
+        # integer. struct.pack('<i', 0xBF800000) raised struct.error and stopped the shader build (Apollo Justice: Ace Attorney Trilogy).
+        bitcast_vs = (
+            'vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    int _1 = int(gl_VertexIndex) << 1;\n'
+            '    int _2 = _1 & 2;\n'
+            '    int _3 = int(gl_VertexIndex) & 2;\n'
+            '    float _4 = float(_2) * 2.0;\n'
+            '    float _5 = float(_3) * 2.0;\n'
+            '    float _6 = as_type<float>(3212836864u);\n'
+            '    float _7 = as_type<float>(-1082130432);\n'
+            '    out.gl_Position.x = _4 + _6;\n'
+            '    out.gl_Position.y = _5 + _7;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(bitcast_vs), 1 | 2 | 4 | 8)
+
 
 if __name__ == '__main__':
     unittest.main()

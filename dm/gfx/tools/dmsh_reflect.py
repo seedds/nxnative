@@ -59,7 +59,7 @@ _U32_MASK = (1 << 32) - 1
 _I32_SIGN = 1 << 31
 def _f32(x): return struct.unpack('<f', struct.pack('<f', float(x)))[0]
 def _f2i(x): return struct.unpack('<i', struct.pack('<f', _f32(x)))[0]
-def _i2f(x): return struct.unpack('<f', struct.pack('<i', int(x) & _U32_MASK))[0]
+def _i2f(x): return struct.unpack('<f', struct.pack('<I', int(x) & _U32_MASK))[0]
 def _i32(x):
     x = int(x) & _U32_MASK
     return x - (1 << 32) if x & _I32_SIGN else x

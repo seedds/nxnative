@@ -2730,6 +2730,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_args_gen` (185 checks: `NVN_RB_SAMPI` patchability, `args_uses_push`, `OP_PUSH_CONST` sparing `g_args_other_gen`, and cross-pass `ab_block_live` with/without `drv_read[0]`).
 - **Found on:** [STREET FIGHTER 6](../../dm/games/040078001CCF6000/README.md#found-on-this-game) (Fighting Ground 1080p: `[cpuprof] arguments` `74.03 → 47.74 ms` per 5 s, −35.5%; `@args_enc` `308 → 244`, −20.8%; `@args_reuse` `0 → 14`; `@args_patch` `156 → 206`), [Fast Fusion](../../dm/games/040041E0212AE000/README.md) (`@args_enc` `81 → 53`, −34.6%), and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (`@args_enc` `802 → 757`, −5.6%).
 
+### A draw keeps the old uniform after an update or copy between passes
+
+- **Symptom:** the second draw uses the first colour even though the uniform buffer holds the new one.
+- **Cause:** [argument blocks can live across passes](#nvn2-argument-block-reuse-and-slot-patching). A block can point at a snapshot of a uniform. An immediate update or a copy went on the pending write list, but the next draw could reuse the block without reaching the pending write check in `ub_snap`.
+- **Fix:** `pend_add` marks the bound uniform slots that overlap the write, including sparse aliases, before indexing it. This covers deferred updates too. Unrelated slots keep their generation. The backing-range callback already holds the sparse pool lock, so it only indexes the range.
+- **Found on:** `t_ub_snap` (immediate update after a readback) and `t_draw_upload` (copy from a GPU-written buffer), both on Metal. No game pinned down.
+
 ## Conditional rendering and queries
 
 ### Conditional rendering evaluated at replay

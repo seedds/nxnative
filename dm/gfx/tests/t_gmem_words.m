@@ -55,6 +55,19 @@ int main(void) { @autoreleasepool {
     CHECK("one word counted as older, one as behind", older - older0 == 1 && behind - behind0 == 3);
     gmem_commit_patch();                             // nothing noted since
     CHECK("a commit with no words changes nothing", g_gmem_buf.gpuAddress == t3);
+    // A pool the guest never addressed must not invalidate the map. Check both
+    // directions and ensure the latest generation is acknowledged on each hit.
+    {
+        id<MTLBuffer> prior = g_gmem_buf;
+        uint8_t *unused = mmap(NULL, 4 * MB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (unused == MAP_FAILED) abort();
+        mtl_pool_add(unused, 4 * MB);
+        CHECK("unaddressed pool add advances the generation", g_gmem_gen != atomic_load(&g_pool_gen));
+        CHECK("unaddressed pool add reuses map", gmem_map() == prior && g_gmem_gen == atomic_load(&g_pool_gen));
+        mtl_pool_del(unused);
+        CHECK("unaddressed pool removal reuses map", gmem_map() == prior && g_gmem_gen == atomic_load(&g_pool_gen));
+        munmap(unused, 4 * MB);
+    }
     // a write log is read against the table the shader searched: when its block's word is repointed at a newer table, the log follows it
     id<MTLBuffer> t3buf = g_gmem_buf;
     uint64_t w4 = t3; (void)gml_take(t3buf); NvGmlLog *lg = g_gml_last;

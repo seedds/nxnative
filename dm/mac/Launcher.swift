@@ -11,6 +11,115 @@ import MetalFX
 import GameController
 import CoreAudio
 
+private struct DesktopControls: View {
+    // Physical ANSI positions. Command, Option, Fn and Caps Lock stay with macOS.
+    static let actions = ["A","B","X","Y","Left stick click","Right stick click","L","R","ZL","ZR",
+                          "Plus","Minus","D-pad left","D-pad up","D-pad right","D-pad down",
+                          "Move up","Move down","Move left","Move right","Camera up","Camera down",
+                          "Camera left","Camera right","SL","SR","Shake"]
+    static let defaults: [Int:Int] = [
+        13:16,1:17,0:18,2:19,38:0,40:1,32:2,34:3,3:4,5:5,12:6,14:7,6:8,8:9,36:10,48:11,
+        123:12,126:13,124:14,125:15,33:24,30:25,49:0,53:10,56:8,60:8,18:2,19:3,20:6,21:9,
+        128:1,129:7,130:8,131:14,132:12
+    ]
+    static let names: [Int:String] = {
+        var names = [Int:String]()
+        let labels = "A S D F H G Z X C V § B Q W E R Y T 1 2 3 4 6 5 = 9 7 - 8 0 ] O U [ I P Return L J ' K ; \\ , / N M . Tab Space ` Delete".split(separator:" ")
+        for (code, label) in labels.enumerated() { names[code] = String(label) }
+        names.merge([53:"Escape",56:"Left Shift",60:"Right Shift",59:"Left Control",62:"Right Control",
+                     123:"←",124:"→",125:"↓",126:"↑",128:"Left click",129:"Right click",130:"Middle click",
+                     131:"Scroll up",132:"Scroll down"]) { _, b in b }
+        return names
+    }()
+    @AppStorage("AscDesktopEnabled") private var enabled = true
+    @AppStorage("AscPointerGain") private var gain = 100.0
+    @AppStorage("AscPointerX") private var flipX = false
+    @AppStorage("AscPointerY") private var flipY = false
+    @AppStorage("AscDesktopBindings") private var saved = ""
+    private static func bindings(_ text: String) -> [Int:Int] {
+        guard let map = try? JSONDecoder().decode([Int:Int].self, from: Data(text.utf8)) else { return defaults }
+        guard map.allSatisfy({ names[$0.key] != nil && (-1..<actions.count).contains($0.value) }) else { return defaults }
+        return defaults.merging(map) { _, newValue in newValue }
+    }
+    @AppStorage("AscGamepadBindings") private var pad = ""
+    static let padNames = ["A","B","X","Y","LS","RS","L","R","ZL","ZR","Plus","Minus","Left","Up","Right","Down"]
+    static let dualShock = ["Circle","Cross","Triangle","Square","L3","R3","L1","R1","L2","R2","Options","Share","←","↑","→","↓"]
+    static func padBindings(_ raw: String) -> [Int] {
+        if let values = try? JSONDecoder().decode([Int].self, from:Data(raw.utf8)),
+           values.count == 16, values.allSatisfy({ (-1...15).contains($0) }) { return values }
+        return Array(0..<16)
+    }
+    static func apply() {
+        let p = UserDefaults.standard
+        let buttons = padBindings(p.string(forKey:"AscGamepadBindings") ?? "")
+        let overrides = buttons.enumerated().compactMap { index, target -> String? in
+            if index == target { return nil }
+            return padNames[index] + "=" + (target < 0 ? "none" : padNames[target])
+        }
+        if !overrides.isEmpty { setenv("DM_PAD_MAP", overrides.joined(separator:","), 0) }
+        guard (p.object(forKey:"AscDesktopEnabled") as? Bool ?? true) else { return }
+        let map = bindings(p.string(forKey:"AscDesktopBindings") ?? "")
+        let savedGain = p.object(forKey:"AscPointerGain") as? Double ?? 100
+        let gain = savedGain.isFinite ? min(400, max(10, savedGain)) : 100
+        let options = [Int(gain), p.bool(forKey:"AscPointerX") ? 1 : 0, p.bool(forKey:"AscPointerY") ? 1 : 0]
+        let codes = (0..<133).map { map[$0] ?? -1 }
+        setenv("DM_ASC_DESKTOP", (options + codes).map(String.init).joined(separator:","), 0)
+    }
+    private func row(_ code: Int) -> some View {
+        Picker(Self.names[code] ?? "Key", selection: Binding<Int>(get: {
+            Self.bindings(saved)[code] ?? -1
+        }, set: { value in
+            var map = Self.bindings(saved)
+            map[code] = value
+            if let data = try? JSONEncoder().encode(map) { saved = String(decoding:data, as:UTF8.self) }
+        })) {
+            Text("Unbound").tag(-1)
+            ForEach(Self.actions.indices, id: \.self) { index in Text(Self.actions[index]).tag(index) }
+        }
+    }
+    private func padRow(_ index: Int) -> some View {
+        Picker(Self.dualShock[index], selection: Binding<Int>(get: {
+            Self.padBindings(pad)[index]
+        }, set: { value in
+            var map = Self.padBindings(pad)
+            map[index] = value
+            if let data = try? JSONEncoder().encode(map) { pad = String(decoding:data, as:UTF8.self) }
+        })) {
+            Text("Unbound").tag(-1)
+            ForEach(0..<16, id: \.self) { i in Text(Self.actions[i]).tag(i) }
+        }
+    }
+    var body: some View {
+        Section("Mouse and keyboard") {
+            Toggle("Automatic switching with controller", isOn: $enabled)
+            if enabled {
+                Text("Set Keyboard mode to Shared for automatic switching. Click or use WASD to capture the pointer. Option releases it. Press a controller button or move a stick to switch back.").foregroundStyle(.secondary)
+                Slider(value: $gain, in: 10...400, step: 5) { Text("Camera \(Int(gain))%") }
+                Toggle("Invert horizontal camera", isOn: $flipX)
+                Toggle("Invert vertical camera", isOn: $flipY)
+                DisclosureGroup("Mouse and trackpad") {
+                    ForEach(128...132, id: \.self) { row($0) }
+                    Text("Scrolling or a two-finger swipe sends button taps. The game decides which items or menus respond.").foregroundStyle(.secondary)
+                }
+                DisclosureGroup("Keyboard bindings") {
+                    Text("Bindings use physical key positions. Option always releases the pointer. The game receives Nintendo button names.").foregroundStyle(.secondary)
+                    ForEach(Self.names.keys.filter { $0 < 128 }.sorted { Self.names[$0]! < Self.names[$1]! }, id: \.self) { row($0) }
+                }
+                Button("Reset desktop bindings and camera") { saved = ""; gain = 100; flipX = false; flipY = false }
+            } else {
+                Text("Classic keyboard and touch emulation. Your gamepad remains available.").foregroundStyle(.secondary)
+            }
+        }
+        Section("Controller buttons") {
+            DisclosureGroup("Remap gamepad") {
+                Text("Labels assume a DualShock 4 using position mapping. Changes apply to all gamepads.").foregroundStyle(.secondary)
+                ForEach(0..<16, id: \.self) { padRow($0) }
+                Button("Restore controller buttons") { pad = "" }
+            }
+        }
+    }
+}
+
 private enum TVProfile {
     static var interpolation: Bool {
         guard let gpu = MTLCreateSystemDefaultDevice() else { return false }
@@ -19,11 +128,16 @@ private enum TVProfile {
     static let autoKey = "AscensionAutomaticDisplay161"
     static var automatic: Bool { UserDefaults.standard.object(forKey: autoKey) as? Bool ?? true }
     static var quality: String { UserDefaults.standard.string(forKey: "AscensionQuality20") ?? "balanced" }
+    static let floorKey = "AscensionFullScene27"
+    static let fullScene = ["DM_OPMODE":"1", "DM_GFX_SCALE":"0", "DM_RENDER_SCALE":"1.00", "DM_DYNAMIC_RESOLUTION":"0"]
+    static var lockScene: Bool { UserDefaults.standard.bool(forKey: floorKey) }
     static let fullScaleKey = "AscensionFullScaleOnMacBook"
     static var fullScale: Bool { UserDefaults.standard.object(forKey: fullScaleKey) as? Bool ?? true }
     static func applyFilters() {
         guard info("DMAscensionProfile") == "ascension" else { return }
         let prefs = UserDefaults.standard
+        DesktopControls.apply()
+        setenv("DM_ASC_RETINA", (prefs.object(forKey: "AscensionRetina27") as? Bool ?? true) ? "1" : "0", 0)
         setenv("DM_ASC_AA", prefs.string(forKey: "AscensionEdges20") ?? "temporal", 0)
         if let root = Bundle.main.resourceURL?.appendingPathComponent("AscensionScene") {
             func enabled(_ key: String) -> Bool { prefs.object(forKey: key) as? Bool ?? true }
@@ -54,16 +168,18 @@ private enum TVProfile {
                 "DM_UPSCALER":"metalfx", "DM_PRESENT_UPSCALE":"off",
                 "DM_SCREEN_ASPECT":builtIn ? "auto" : "0",
                 "DM_NVN_ANISO":preset == "light" ? "8" : "16", "DM_RENDER_SCALE":scale,
-                "DM_UPSCALER_SHARPNESS":preset == "ultra" ? "0.60" : "0.50", "DM_DYNAMIC_RESOLUTION":"0", "DM_FPS_HOLD":"on"]
+                "DM_UPSCALER_SHARPNESS":preset == "ultra" ? "0.80" : "0.70", "DM_DYNAMIC_RESOLUTION":"0", "DM_FPS_HOLD":"on"]
     }
     static func plan(_ screen: NSScreen?) -> [String:String] {
         let id = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 ?? CGMainDisplayID()
         let fixed = CGDisplayCopyDisplayMode(id)?.refreshRate ?? 0
         let hz = fixed > 0 ? Int(fixed.rounded()) : screen?.maximumFramesPerSecond ?? 60
-        return settings(builtIn: CGDisplayIsBuiltin(id) != 0, hz: hz)
+        var values = automatic ? settings(builtIn: CGDisplayIsBuiltin(id) != 0, hz: hz) : [:]
+        if lockScene { values.merge(fullScene) { _, pinned in pinned } }
+        return values
     }
     static func configure(_ model: LauncherModel, _ screen: NSScreen?) {
-        guard automatic, info("DMAscensionProfile") == "ascension" else { return }
+        guard automatic || lockScene, info("DMAscensionProfile") == "ascension" else { return }
         let values = plan(screen)
         for s in model.settings where !model.fixed.contains(s.env) {
             if let value = values[s.env], s.accepts(value) { model.values[s.env] = value }
@@ -350,6 +466,8 @@ struct LauncherView: View {
     private var cloudEnabled: Bool { info("DMAscensionProfile") == "ascension" &&
         (Bundle.main.object(forInfoDictionaryKey: "DMSaveSyncChoice") as? Bool) == true }
 
+    @AppStorage(TVProfile.floorKey) private var lockScene = false
+    @AppStorage("AscensionRetina27") private var retinaDetail = true
     @AppStorage(TVProfile.fullScaleKey) private var fullScaleOnMacBook = true
     @AppStorage("AscensionQuality20") private var sceneQuality = "balanced"
     @AppStorage("AscensionEdges20") private var edges = "temporal"
@@ -429,7 +547,8 @@ struct LauncherView: View {
                             }
                             ForEach(m.settings.filter { AscensionPage.page(for: $0) == page && m.visible($0) && $0.env != "DM_GFX_SCALE" }) {
                                 SettingRow(s: $0, m: m)
-                                    .disabled(cloudEnabled && automaticDisplay && TVProfile.settings(builtIn: false, hz: 60)[$0.env] != nil)
+                                    .disabled((lockScene && TVProfile.fullScene[$0.env] != nil) ||
+                                              (cloudEnabled && automaticDisplay && TVProfile.settings(builtIn: false, hz: 60)[$0.env] != nil))
                             }
                         } header: { Text(page.rawValue).accessibilityAddTraits(.isHeader) }
                         availability
@@ -478,10 +597,10 @@ struct LauncherView: View {
                     }
                     .buttonStyle(.bordered)
                     .accessibilityAddTraits(selected ? .isSelected : [])
-                    .disabled(m.fixed.contains(setting.env))
+                    .disabled(lockScene || m.fixed.contains(setting.env))
                 }
             }
-            Text(m.fixed.contains(setting.env) ? "Graphics quality is set by a launch override." : "Applied at launch, independently of console mode.")
+            Text(m.fixed.contains(setting.env) ? "Graphics quality is set by a launch override." : lockScene ? "Full resolution locks the docked Quality tier." : "Base sizes shown before render scale and dynamic resolution.")
                 .font(.footnote).foregroundStyle(.secondary)
             if m.values["DM_SCREEN_ASPECT"] == "auto" {
                 Text("Matching a taller window keeps the scene width and increases its height. At 16:10, docked Performance is 1536 × 960 and Quality is 1920 × 1200. More pixels may increase GPU time.")
@@ -532,6 +651,15 @@ struct LauncherView: View {
         case .graphics:
             if info("DMAscensionProfile") == "ascension" {
                 Section("Scene detail") {
+                    Toggle("Keep 3D at full resolution", isOn: $lockScene)
+                        .onChange(of: lockScene) { _, _ in
+                            TVProfile.configure(m, NSApp.keyWindow?.screen ?? NSScreen.main)
+                        }
+                        .disabled(TVProfile.fullScene.keys.contains { m.fixed.contains($0) })
+                    if lockScene {
+                        Text("Targets 1920 × 1080 at 16:9 or 1920 × 1200 at 16:10 before upscaling. Uses docked Quality at 100% with dynamic resolution off. Frame rate may drop in demanding areas.").foregroundStyle(.secondary)
+                    }
+                    Toggle("Preserve detail on Retina displays", isOn: $retinaDetail)
                     if automaticDisplay {
                         Picker("Rendering budget", selection: $sceneQuality) {
                             Text("Performance").tag("light")
@@ -541,7 +669,7 @@ struct LauncherView: View {
                         }.onChange(of: sceneQuality) { _, _ in
                             TVProfile.configure(m, NSApp.keyWindow?.screen ?? NSScreen.main)
                         }
-                        if sceneQuality == "balanced" || sceneQuality == "quality" {
+                        if !lockScene && (sceneQuality == "balanced" || sceneQuality == "quality") {
                             Toggle("100% render scale on MacBook", isOn: $fullScaleOnMacBook)
                                 .onChange(of: fullScaleOnMacBook) { _, _ in
                                     TVProfile.configure(m, NSApp.keyWindow?.screen ?? NSScreen.main)
@@ -559,15 +687,17 @@ struct LauncherView: View {
                         Text("Stabilized").tag("stable")
                         Text("Temporal AA").tag("temporal")
                     }
-                    if m.values["DM_UPSCALER"] != "metalfx" || m.values["DM_FRAMEGEN"] == "1" || Double(m.values["DM_UPSCALER_SHARPNESS"] ?? "1") == 1 {
-                        Text("Edge smoothing needs MetalFX Spatial, sharpness below 100% and frame generation off.").foregroundStyle(.secondary)
+                    if m.values["DM_UPSCALER"] != "metalfx" {
+                        Text("Choose MetalFX for scene edge smoothing.").foregroundStyle(.secondary)
+                    } else if edges != "off" && (m.values["DM_FRAMEGEN"] == "1" || Double(m.values["DM_UPSCALER_SHARPNESS"] ?? "1") == 1) {
+                        Text("Spatial smoothing is active before MetalFX. Temporal modes use spatial smoothing with frame generation or maximum sharpness.").foregroundStyle(.secondary)
                     } else {
                         Text("Temporal AA tracks moving edges with motion vectors and depth. It keeps the same edge filter when camera or depth data is missing. Choose Spatial if moving edges leave trails.").foregroundStyle(.secondary)
                     }
                 }
             }
         case .controls:
-            EmptyView()
+            DesktopControls()
         case .audio:
             Section("Game audio") {
                 Picker("Requested output", selection: Binding(get: { audioMode }, set: { mode in
@@ -617,20 +747,22 @@ struct LauncherView: View {
                     }
                 if automaticDisplay {
                     LabeledContent("Target", value: (m.values["DM_FPS_TARGET"] ?? "30") + " FPS")
-                    Text("TV 30 FPS • Built-in ProMotion 40 FPS. Edge smoothing runs before the interface. Turn off Automatic to customize.").foregroundStyle(.secondary)
+                    Text("TV 30 FPS • Built-in ProMotion 40 FPS. Turn off Automatic to customize frame pacing.").foregroundStyle(.secondary)
                 }
             }
             Section("Frame pacing") {
                 let match = ["DM_FULLSCREEN":"1", "DM_FPS_TARGET":"30", "DM_FRAMEGEN":"1",
-                             "DM_UPSCALER":"metalfx", "DM_SCREEN_ASPECT":"auto"]
+                             "DM_UPSCALER":"metalfx", "DM_SCREEN_ASPECT":"auto",
+                             "DM_UPSCALER_SHARPNESS":"0.80"].merging(TVProfile.fullScene) { _, pinned in pinned }
                 if match.allSatisfy({ key, value in
                     !m.fixed.contains(key) && m.settings.contains { $0.env == key && $0.accepts(value) }
                 }) {
                     Button("Match Display + Frame Generation") {
                         automaticDisplay = false
+                        lockScene = true
                         for (key, value) in match { m.values[key] = value }
                     }.disabled(!TVProfile.interpolation)
-                    Text("Switches to manual settings, fullscreen, MetalFX and a 30 FPS base. Matching frames can interpolate up to 60 FPS.").foregroundStyle(.secondary)
+                    Text("Uses full docked resolution, fullscreen, MetalFX and a 30 FPS base. Interpolation depends on GPU headroom.").foregroundStyle(.secondary)
                 }
                 Text("The frame-rate target is a request. Enable the Performance HUD in Diagnostics to check actual pacing.").foregroundStyle(.secondary)
             }
@@ -904,7 +1036,7 @@ public func dmMacLauncher() -> Int32 {
 @_cdecl("dm_ascension_display_defaults")
 public func dmAscensionDisplayDefaults() {
     TVProfile.applyFilters()
-    guard TVProfile.automatic else { return }
+    guard TVProfile.automatic || TVProfile.lockScene else { return }
     var fixed = Set<String>()
     for key in ["DM_ENV_LAUNCH_KEYS", "DM_ENV_FILE_KEYS"] {
         if let raw = getenv(key) {

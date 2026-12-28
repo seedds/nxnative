@@ -10,7 +10,7 @@ using namespace metal;
 struct V { float4 p [[position]]; float2 uv; };
 vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
 // 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); x: the paper white W in nits, which both HDR routes divide by, then spare
+// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); x: the paper white W in nits, which both HDR routes divide by, y/z: EDR headroom and knee, w: enlargement detail
 struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
 // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
 // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
@@ -59,7 +59,29 @@ static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) 
     float2 uv = in.uv * c.rect.zw + c.rect.xy;
     float2 size = float2(t.get_width(), t.get_height());
     float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;   // texels per pixel: uv is linear over the triangle, so the derivatives are exact
-    if (step.x < 1.001 && step.y < 1.001) return float4(t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)).rgb, 1.0);
+    if (step.x < 1.001 && step.y < 1.001) {
+        float2 pos = clamp(uv, c.edge.xy, c.edge.zw);
+        float3 base = t.sample(s, pos).rgb;
+        // Fractional enlargement only. Recover detail lost to bilinear
+        // interpolation, with zero correction at aligned texel centres.
+        // Keep PQ codes within the local range before applying the EOTF.
+        if (c.pq.w > 0 && min(step.x,step.y) < .999f) {
+            float2 dx = float2(1.f/size.x,0), dy = float2(0,1.f/size.y);
+            float3 l = t.sample(s, max(pos-dx,c.edge.xy)).rgb;
+            float3 r = t.sample(s, min(pos+dx,c.edge.zw)).rgb;
+            float3 u = t.sample(s, max(pos-dy,c.edge.xy)).rgb;
+            float3 d = t.sample(s, min(pos+dy,c.edge.zw)).rgb;
+            float2 phase = fract(pos*size-.5f);
+            float2 amount = 4.f*phase*(1.f-phase);
+            float3 detail = .25f*((2.f*base-l-r)*amount.x+(2.f*base-u-d)*amount.y);
+            float3 low = min(base,min(min(l,r),min(u,d)));
+            float3 high = max(base,max(max(l,r),max(u,d)));
+            float limit = .018f;
+            float3 adjust = clamp(detail * c.pq.w,-limit,limit);
+            base = clamp(base+adjust,low,high);
+        }
+        return float4(base,1.f);
+    }
     float2 inv_size = 1.0 / size, p = uv * size;
     float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;   // first and last texel centres of the crop, texel units
     float3 px, wx, py, wy;

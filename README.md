@@ -2,7 +2,28 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 2.0 · build 18
+## Ascension 2.0 · build 27
+
+Choose Match Display + Frame Generation to use the display aspect ratio
+with a 30 FPS base target and optional intermediate frames. Keep 3D at
+full resolution selects the docked scene at 100% and disables dynamic
+scaling. Expect 1920 × 1080 at 16:9 or 1920 × 1200 at 16:10 in supported
+scenes. Check the log for actual dimensions before MetalFX. Higher
+resolution can reduce frame rate. Movies and effects may use other sizes.
+
+The scene filter smooths diagonal edges before upscaling when frame
+generation is requested. The final display filter limits contrast changes
+during enlargement. Frame generation can skip frames under GPU load.
+This build adapts NXNative changes 26a805041 and b5c4430d6 to reduce
+redundant memory mapping and keep display and upload work independent
+of the main graphics encoder.
+
+Use WASD to move, the mouse to look, Space for A, left click for B,
+right click for R and Shift for ZL. Press Option to release the pointer.
+Use a controller button or move a stick to switch back to the gamepad.
+Bindings and camera sensitivity can be changed in the launcher.
+
+### Build 18
 
 Temporal AA defaults on for new profiles. With MetalFX Spatial, frame generation
 off and sharpness below 100%, it reprojects the previous resolved scene using
@@ -58,7 +79,7 @@ Choose Performance → Smooth 60 for a 16:9 TV. This targets 30 rendered
 frames plus up to 30 MetalFX intermediate frames. The scene uses 80%
 linear render scale, 8× surface filtering and MetalFX reconstruction.
 Direct 60 targets 60 native frames at 70% scale. Neither guarantees 60 FPS.
-Keep Match Display for taller screens without interpolation.
+Build 27 also supports Match Display with interpolation.
 
 Sound → Center Head Tracking uses an optional local Core Motion stream
 on supported headphones. Face forward before choosing it. The first

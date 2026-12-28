@@ -108,29 +108,29 @@ static void test_cbsize_and_arg_patch(uint8_t *pool) {
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
     args_dirty_all();
     uint64_t enc0 = g_stat_args_enc, reuse0 = g_stat_args_reuse, patch0 = g_stat_args_patch;
-    CHECK(encode_args((id<MTLCommandEncoder>)ce, sh, 2, 0), "initial full encode");
+    CHECK(encode_args((id<MTL4CommandEncoder>)ce, sh, 2, 0), "initial full encode");
     CHECK(g_stat_args_enc == enc0 + 1, "first call did full encode");
     uint64_t ab_gpu0 = sh->ab_gpu;
     // Same-size address change on unused UBO slot 5 triggers patch check but zero-alloc reuses sh->ab_buf (dirty_cb == 0 && !cbs_dirty).
     bind_ubo(2, 5, (uint64_t)(uintptr_t)(pool + 0x4100), 256, 1);
     size_t arena_before_reuse = g_cur_arena->used;
-    CHECK(encode_args((id<MTLCommandEncoder>)ce, sh, 2, 0), "unused UBO slot same-size encode");
+    CHECK(encode_args((id<MTL4CommandEncoder>)ce, sh, 2, 0), "unused UBO slot same-size encode");
     CHECK(g_stat_args_reuse == reuse0 + 1 && g_stat_args_patch == patch0, "unused UBO slot hit zero-alloc reuse in encode_args_patch_cb");
     CHECK(sh->ab_gpu == ab_gpu0 && g_cur_arena->used == arena_before_reuse, "zero-alloc reuse kept ab_gpu and arena cursor");
     // Size change on unused UBO slot 5 bumps g_cbsize_gen -> MUST patch cbsize slot even though dirty_cb == 0.
     bind_ubo(2, 5, (uint64_t)(uintptr_t)(pool + 0x4100), 512, 0);
-    CHECK(encode_args((id<MTLCommandEncoder>)ce, sh, 2, 0), "unused UBO slot size change patched cbsize");
+    CHECK(encode_args((id<MTL4CommandEncoder>)ce, sh, 2, 0), "unused UBO slot size change patched cbsize");
     CHECK(g_stat_args_patch == patch0 + 1, "unused UBO slot size change refreshed cbsize via patch path");
     uint64_t ab_gpu1 = sh->ab_gpu;
     // Changing slot 0 (same size) patches only slot 0 and keeps cbsize cached.
     uint64_t cbs_gpu_before = g_cbsc[2].gpu;
     bind_ubo(2, 0, (uint64_t)(uintptr_t)u0b, 256, 1);
-    CHECK(encode_args((id<MTLCommandEncoder>)ce, sh, 2, 0), "dirty UBO slot 0 patched");
+    CHECK(encode_args((id<MTL4CommandEncoder>)ce, sh, 2, 0), "dirty UBO slot 0 patched");
     CHECK(g_stat_args_patch == patch0 + 2 && sh->ab_gpu != ab_gpu1, "dirty bound UBO slot took patch path");
     CHECK(g_cbsc[2].gpu == cbs_gpu_before, "same-size patch reused cached cbsize table");
     // Changing slot 1's size updates cbsize in the patched block.
     bind_ubo(2, 1, (uint64_t)(uintptr_t)u1a, 768, 0);
-    CHECK(encode_args((id<MTLCommandEncoder>)ce, sh, 2, 0), "dirty UBO slot 1 size patched");
+    CHECK(encode_args((id<MTL4CommandEncoder>)ce, sh, 2, 0), "dirty UBO slot 1 size patched");
     CHECK(g_stat_args_patch == patch0 + 3 && g_cbsc[2].gpu != cbs_gpu_before, "size change refreshed cbsize slot during patch");
     enc_c_pso(ce, pso);
     enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
@@ -151,7 +151,7 @@ static void test_cbsize_and_arg_patch(uint8_t *pool) {
     g_geo_bind[3] = g_cur_arena ? g_cur_arena->gpu : (uint64_t)(uintptr_t)u0a;
     id<MTL4ComputeCommandEncoder> ce2 = enc_c_begin();
     args_dirty_all();
-    CHECK(encode_args((id<MTLCommandEncoder>)ce2, gsh, 2, 0), "geo shader full encode");
+    CHECK(encode_args((id<MTL4CommandEncoder>)ce2, gsh, 2, 0), "geo shader full encode");
     // Simulate a new submission clearing sbw state; a subsequent g_args_geo_only patch MUST still note the writable SSBO.
     g_pend_gen++; g_nsbw = 0; g_nsbw_w = 0; g_sbw_over = 0;
     CHECK(!sbw_hits((uint64_t)(uintptr_t)out, (uint64_t)(uintptr_t)out + 64), "sbw cleared before geo patch");
@@ -159,7 +159,7 @@ static void test_cbsize_and_arg_patch(uint8_t *pool) {
     g_geo_bind[3] = g_cur_arena->gpu + 256;
     args_dirty(2);   // as geo_mesh_encode does before g_args_geo_only = 1
     g_args_geo_only = 1;
-    CHECK(encode_args((id<MTLCommandEncoder>)ce2, gsh, 2, 0), "geo shader patched encode");
+    CHECK(encode_args((id<MTL4CommandEncoder>)ce2, gsh, 2, 0), "geo shader patched encode");
     g_args_geo_only = 0;
     CHECK(g_stat_args_patch == patch_g0 + 1, "g_args_geo_only took patch path");
     CHECK(sbw_hits((uint64_t)(uintptr_t)out, (uint64_t)(uintptr_t)out + 64), "g_args_geo_only still recorded writable SSBO in sbw_note");
@@ -639,6 +639,60 @@ static void test_probe_split_depth(void) {
     atomic_store(&g_cur_frame, saved_frame);
 }
 
+static void test_m4_end_local_preserves_cb_state(void) {
+    // Ending encoders on non-g_cb command buffers (g_up_cb, present, GPU ReadTexels) must not clear g_cb's barrier/relaxed state.
+    g_last_end_relaxed = 1;
+    g_prim_pend = 1;
+    g_rp_wrote_buf = 1;
+    up_begin();
+    up_flush();
+    CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
+          "up_flush (m4_end_local) preserves g_cb relaxed/prim/wrote state");
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:8 height:8 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:td];
+    CHECK(dt != nil, "created depth texture for tex_zero_fill check");
+    if (dt) {
+        tex_zero_fill(dt);
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
+              "tex_zero_fill render clear on g_up_cb preserves g_cb relaxed/prim/wrote state");
+    }
+    // present_encode_m4 on a separate command buffer (display/present thread) must preserve g_cb state.
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+    cd.storageMode = MTLStorageModePrivate;
+    cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> psrc = [g_dev newTextureWithDescriptor:cd];
+    id<MTLTexture> pdst = [g_dev newTextureWithDescriptor:cd];
+    id<MTL4CommandAllocator> pal = [g_dev newCommandAllocator];
+    id<MTL4CommandBuffer> pcb = [g_dev newCommandBuffer];
+    id<MTLBuffer> uvb = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
+    CHECK(psrc && pdst && pal && pcb && uvb, "created present_encode_m4 resources");
+    if (psrc && pdst && pal && pcb && uvb) {
+        res_add(psrc); res_add(pdst); res_add(uvb); res_commit();
+        [pcb beginCommandBufferWithAllocator:pal];
+        int kind = present_encode_m4(pcb, psrc, pdst, NULL, uvb, NULL);
+        [pcb endCommandBuffer];
+        CHECK(kind == PRESENT_STANDARD && g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
+              "present_encode_m4 (m4_end_local) preserves g_cb relaxed/prim/wrote state");
+        res_remove(psrc); res_remove(pdst); res_remove(uvb);
+    }
+    // mtl_read_texels on a guest thread's q_cb() command buffer must preserve g_cb state.
+    tex_t rtex;
+    id<MTLTexture> rmt = make_tex(&rtex, 95010, NVN_FORMAT_RGBA8);
+    if (rmt) {
+        uint8_t rbuf[4 * 4 * 4] = {0};
+        NVNcopyRegion rreg = {0, 0, 0, 4, 4, 1};
+        mtl_read_texels(&rtex, 0, 0, &rreg, rbuf, 16, 64);
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
+              "mtl_read_texels (q_cb blit) preserves g_cb relaxed/prim/wrote state");
+        res_remove(rmt);
+    }
+    g_last_end_relaxed = 0;
+    g_prim_pend = 0;
+    g_rp_wrote_buf = 0;
+}
+
 int main(void) {
     @autoreleasepool {
         char pso_user_tmp[] = "/tmp/t_draw_cache_pso_user.XXXXXX";
@@ -659,6 +713,7 @@ int main(void) {
             test_cbsize_and_arg_patch(pool);
             test_pso_dyn_vbuf_border_udc(pool);
             test_probe_split_depth();
+            test_m4_end_local_preserves_cb_state();
             mtl_drain();
             mtl_pool_del(pool);
             munmap(pool, plen);

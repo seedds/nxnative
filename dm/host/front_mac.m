@@ -32,6 +32,7 @@
 #include "hle.h"
 #include "pad_slots.h"
 #include "input_map.h"
+#include "asc_pointer.h"
 #include "haptics_apple.h"
 #include "motion_apple.h"
 #include "fps_activity.h"
@@ -579,10 +580,16 @@ static void cursor_hide_for_input(void) {
 static int g_merge, g_kbd_own, g_kbd_sep, g_kbd_slot = -1;
 static const char g_kbd_owner;
 static int kbd_slot_join(const void *owner, const char *name);
+static asc_layout asc_map;
+static int asc_enabled, asc_rx, asc_ry;
+static unsigned asc_held;
 static void push(void) {
     int32_t lx, ly, rx, ry;
-    key_state_sticks(g_key_state.held, &lx, &ly, &rx, &ry);
-    uint64_t btn = key_state_buttons(g_key_state.held);
+    uint32_t held = g_key_state.held | asc_mouse_mask(&asc_map, asc_held);
+    key_state_sticks(held, &lx, &ly, &rx, &ry);
+    if (!rx) rx = asc_rx;
+    if (!ry) ry = asc_ry;
+    uint64_t btn = key_state_buttons(held);
     if (g_kbd_sep) {
         if (g_kbd_slot >= 0) dm_pad_set_player(g_kbd_slot, btn, lx, ly, rx, ry);
     } else {
@@ -595,6 +602,8 @@ static int fn_shortcut(NSEvent *e) {
     return (e.modifierFlags & NSEventModifierFlagFunction) && s.length == 1 && [[NSCharacterSet letterCharacterSet] characterIsMember:[s characterAtIndex:0]];
 }
 static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
+static home_quit g_hq;   // the Home button's hold and quit prompt (home_quit.h): while the prompt is open the controllers' input goes to it, not to the game
+#include "asc_pointer_mac.inc"
 static int cp_poll(void);
 static void on_key(NSEvent *e, int down) {
     if (!g_in.kbd_on || kbd_hid_active()) return;
@@ -610,7 +619,16 @@ static void on_key(NSEvent *e, int down) {
         }
         return;
     }
-    if (!key_state_event(&g_key_state, &g_keys, c, down, (e.modifierFlags & NSEventModifierFlagShift) != 0)) return;
+    if (asc_enabled && (c == 58 || c == 61)) {
+        if (down) asc_yield_pointer();
+        return;
+    }
+    int shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
+    if (!key_state_event(&g_key_state, &g_keys, c, down, asc_enabled ? asc_shift_camera(&g_keys, shift) : shift)) return;
+    if (asc_enabled && down) {
+        if (asc_owner == ASC_GAMEPAD || (g_key_state.held & (0xfu << IM_LUP))) asc_capture();
+        asc_desktop();
+    }
     if (g_kbd_sep && g_kbd_slot < 0 && (!kbd_hid_should_join(down, g_key_state.held) || (g_kbd_slot = kbd_slot_join(&g_kbd_owner, "keyboard")) < 0)) return;
     if (down) {
         static int seen;
@@ -631,6 +649,7 @@ static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): what each button sends, 
 // A controller's state for player p (GameController, raw HID, USB GIP/XUSB, Switch 2 BLE, or HID Joy-Con merged path):
 // a pressed button or a stick past 15% hides the pointer (cursor_hide_for_input), a resting stick's drift does not
 static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    if (p == 0 && !asc_controller(m, lx, ly, rx, ry)) return;
     m = pad_map_apply(&g_padmap, m);
     static _Atomic int seen;
     if (!p && m && !atomic_load(&seen) && !atomic_exchange(&seen, 1))
@@ -642,7 +661,7 @@ static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32
 static void hq_poll(void);
 static void shot_take(void);   // clean async screenshot of the next frame (Capture button, Window → Take Screenshot)
 static int s2pad_blocked(void);
-static home_quit g_hq;   // the Home button's hold and quit prompt (home_quit.h): while the prompt is open the controllers' input goes to it, not to the game
+
 static int g_press_to_join, g_press_to_join_env;   // DM_PAD_PRESS_TO_JOIN=1 or after Controls > Reassign Players, below pad_read
 static int pad_join(const void *owner, const char *name);
 static const char *pad_name(GCController *c);
@@ -800,6 +819,7 @@ static void pads_changed(GCController *gone) {
         dm_motion_detach(g_held[p], p);
         dm_haptics_apple_controller(p, nil);
         pad_slot_free(&g_slots, (__bridge const void *)g_held[p]); g_held[p] = nil;
+        if (!p) asc_pad = (asc_pad_watch){0};
         dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
     }
     if (gone) pad_slot_free(&g_slots, (__bridge const void *)gone);   // clear any held-until-release entry for an unassigned controller too
@@ -868,7 +888,10 @@ static void pads_reread(void) {
 }
 static void hq_close(void);
 static void kbd_release(void) {
-    key_state_clear(&g_key_state); push();
+    key_state_clear(&g_key_state);
+    asc_owner = ASC_UNCLAIMED;
+    if (asc_enabled) { asc_pad = (asc_pad_watch){0}; asc_release(); }
+    else push();
     kbd_hid_release();
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
 }
@@ -1149,6 +1172,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
         g_hq_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { (void)t; hq_poll(); }];
         break;
     case HQ_PROMPT: {
+        if (asc_enabled) kbd_release();
         pads_release();   // nothing the game held stays pressed while the prompt has the controllers
         if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
         dm_focus_set(2);
@@ -1250,9 +1274,7 @@ int front_ctrl_support(int min, int max) {
     if (!g_layer) return -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
-        key_state_clear(&g_key_state); push();   // nothing the game held stays pressed while the prompt has the input
-        kbd_hid_release();
-        if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+        kbd_release();   // nothing the game held stays pressed while the prompt has the input
         pads_release();
         int a, b; cp_buttons(&a, &b);
         g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
@@ -1281,7 +1303,9 @@ static void kbd_prompt_key(int confirm, int cancel) { if (cancel) g_cp_cancel = 
 static void kbd_publish(int p, uint64_t btn, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(p, btn, lx, ly, rx, ry); }
 static void pads_reassign(void) {
     if (g_merge) return;
-    key_state_clear(&g_key_state); push();
+    key_state_clear(&g_key_state);
+    if (asc_enabled) { asc_pad = (asc_pad_watch){0}; asc_release(); }
+    else push();
     kbd_hid_release_keys(0);   // keep live Command/Shift state so ⌘⇧P (or a follow-up shortcut) cannot leak or rejoin
     g_kbd_slot = -1;
     for (int p = 0; p < DM_PLAYERS; p++) {
@@ -1318,6 +1342,14 @@ static void pads_reassign(void) {
 static void pads_start(void) {
     key_map_default(&g_keys); key_state_clear(&g_key_state); pad_map_default(&g_padmap);
     const char *km = getenv("DM_KEYMAP"), *pm = getenv("DM_PAD_MAP");
+    const char *player = getenv("DM_KBD_PLAYER");
+    asc_enabled = !strcmp(DM_GAME_ID, "0400486024DEC000") &&
+        (!player || !*player || !strcmp(player, "default")) &&
+        asc_layout_read(&asc_map, getenv("DM_ASC_DESKTOP"));
+    if (asc_enabled) {
+        g_keys = asc_map.keys;
+        LOG("input: automatic desktop and controller switching, Option releases the pointer");
+    }
     if (km && *km) { int bad = key_map_parse(&g_keys, km); LOG("front end: keyboard map from DM_KEYMAP (%s)%s", km, bad ? ", malformed entries left out" : ""); }
     if (pm && *pm) { int bad = pad_map_parse(&g_padmap, pm); LOG("front end: controller buttons from DM_PAD_MAP (%s)%s", pm, bad ? ", malformed entries left out" : ""); }
     const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
@@ -1459,7 +1491,7 @@ static void set_performance_hud(BOOL visible) {
 }
 - (void)mouseDown:(NSEvent *)e { [self mouseDragged:e]; }
 - (void)mouseDragged:(NSEvent *)e {
-    if (!g_in.kbd_on) return;
+    if (asc_enabled || !g_in.kbd_on) return;
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
     double w = b.width, h = b.height;
     if (w <= 0 || h <= 0) return;
@@ -3594,7 +3626,13 @@ void front_run(void (*guest)(void)) {
                 if (conn) hq_log_setting(); }];
         dm_haptics_apple_init();
         pads_start();
+        asc_install_pointer(win);
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
+            if (asc_enabled && e.type == NSEventTypeFlagsChanged && (e.keyCode == 58 || e.keyCode == 61) &&
+                (e.modifierFlags & NSEventModifierFlagOption) && asc_captured) {
+                asc_yield_pointer();
+                return e;
+            }
             if (e.window != win) return e;   // Only swallow keys for the game window; other windows such as the software keyboard input box receive typing as usual
             if (e.type == NSEventTypeFlagsChanged) {   // Shift, Control and Option come only as flagsChanged: as keys of DM_KEYMAP (input_map.h), not pressed with ⌘ held (⌘⇧K)
                 int down = key_modifier_down(e.keyCode, e.modifierFlags);

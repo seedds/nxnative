@@ -20,7 +20,7 @@ resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources"
 
 version=2.0
-app_build=26
+app_build=27
 printf '{"version":"%s","build":"%s","revision":"%s"}\n' "$version" "$app_build" "$revision" > "$resources/Release.json"
 /bin/cp "$here/install.py" "$resources/"
 

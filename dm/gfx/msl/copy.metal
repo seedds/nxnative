@@ -13,6 +13,35 @@ fragment float4 fsa(V in [[stage_in]], texture2d<float> t [[texture(0)]], sample
 // fs with each colour channel squared, keeping its sign: c * |c| (COPY_T2T_SQUARE: an upscaler's square-rooted input into linear colour, up_mfx_encode)
 fragment float4 fsq(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
   float2 st = clamp(p[0].xy + (in.p.xy - p[1].xy) * p[0].zw, p[2].xy, p[2].zw); float4 c = t.sample(s, st / p[1].zw, level(0)); return float4(c.rgb * abs(c.rgb), c.a); }
+// Ascension: filter only mixed-direction stair steps while converting
+// the scene to linear RGB. This runs at scene resolution, before MetalFX,
+// and feeds the same pixels to reconstruction and motion interpolation.
+// Weights are measured in the game's perceptual space, colours in linear.
+static inline float3 ascLinear(float3 c) { return c * abs(c); }
+fragment float4 fsq_asc(V in [[stage_in]], texture2d<float> t [[texture(0)]],
+                        sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
+    float2 lo = p[2].xy, hi = p[2].zw, inv = 1.f / p[1].zw;
+    float2 st = clamp(p[0].xy + (in.p.xy - p[1].xy) * p[0].zw, lo, hi);
+    float4 c = t.sample(s, st * inv, level(0));
+    float3 rgb = ascLinear(c.rgb);
+    float2 dx = float2(1,0), dy = float2(0,1);
+    float3 a = t.sample(s, max(st-dx,lo)*inv, level(0)).rgb;
+    float3 b = t.sample(s, min(st+dx,hi)*inv, level(0)).rgb;
+    float3 d = t.sample(s, max(st-dy,lo)*inv, level(0)).rgb;
+    float3 e = t.sample(s, min(st+dy,hi)*inv, level(0)).rgb;
+    float3 w = float3(.2126f,.7152f,.0722f);
+    float2 g = abs(float2(dot(a-b,w),dot(d-e,w)));
+    float major = max(g.x,g.y), minor = min(g.x,g.y);
+    float threshold = .025f + .08f * abs(dot(c.rgb,w));
+    float mask = smoothstep(threshold, 2.f*threshold, major) *
+                 smoothstep(.10f, .65f, minor/max(major,.0001f));
+    // A linear ramp has almost no curvature. Keep it and fine continuous
+    // contours intact. The blend is convex, including at bright HDR edges.
+    float bend = abs(dot(c.rgb - .25f*(a+b+d+e),w));
+    float weight = .38f * mask * smoothstep(.035f,.38f,bend/max(major,.0001f));
+    float3 mean = .25f * (ascLinear(a)+ascLinear(b)+ascLinear(d)+ascLinear(e));
+    return float4(mix(rgb,mean,weight), c.a);
+}
 // Use the same fixed spatial footprint with and without valid history. Filter
 // along a contour, preserving contrast across it and limiting isolated peaks.
 struct AscEdge { float4 color; float3 low, high; float edge; };

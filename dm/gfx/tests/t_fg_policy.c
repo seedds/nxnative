@@ -20,6 +20,9 @@ static dm_fg_admission good(void) {
 }
 
 static void admission(void) {
+    CHECK(dm_fg_base_eligible(30), "30 fps cap survives fine pacing");
+    CHECK(!dm_fg_base_eligible(0) && !dm_fg_base_eligible(40) && !dm_fg_base_eligible(60)
+           && !dm_fg_base_eligible(120), "uncapped, movie and higher base rates are ineligible");
     dm_fg_admission a = good();
     CHECK(dm_fg_admit(&a) == DM_FG_ADMIT, "fixed 60 Hz with measured headroom and a reserved slot");
     a.display_interval_ns = 8333333;

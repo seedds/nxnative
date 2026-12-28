@@ -138,6 +138,10 @@ typedef struct {
     int sample_has_generation, sample_generation_measured, sample_is_same_generated_path;
 } dm_fg_admission;
 
+// Only a genuine 30 Hz simulation cap is supported. Presentation can
+// independently use a faster display clock to recover from missed vsyncs.
+static inline int dm_fg_base_eligible(int cap) { return cap == 30; }
+
 static inline dm_fg_admission_reason dm_fg_admit(const dm_fg_admission *a) {
     if (!a || !a->capable) return DM_FG_NO_CAPABILITY;
     if (!a->cadence_valid || !a->display_interval_ns || !a->target_period_ns ||

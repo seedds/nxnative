@@ -345,7 +345,9 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         .predicted_ready_ns=now + (uint64_t)(fmax(gpu, 0) * 1e6 + extra_ms * 1e6),
         .deadline_ns=deadline > 0 ? (uint64_t)(deadline * 1e9) : 0,
         .queued_real_frames=(unsigned)atomic_load(&g_fg_queue_depth), .max_queued_real_frames=1,
-        .capable=mtl_fps_target() == 30, .cadence_valid=cadence, .deadline_valid=cadence,
+        // nvn_game_fps() may return 60 for recovery vsyncs at a real 30
+        // FPS cap. Use the host cap published by present_period instead.
+        .capable=dm_fg_base_eligible(mtl_present_cap_fps()), .cadence_valid=cadence, .deadline_valid=cadence,
         .sample_has_generation=generated, .sample_is_same_generated_path=generated,
     };
     dm_fg_admission_reason reason = dm_fg_admit(&admission);
@@ -360,8 +362,9 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         FG.prev_ok = FG.gen_ready = FG.warm = 0;
         uint64_t skipped = atomic_fetch_add(&g_fg_budget_skips, 1) + 1;
         if (skipped == 1 || skipped % 300 == 0)
-            MLOG("frame generation: %llu early skips, reason %d, observed refresh %.3f ms, GPU sample %.2f ms (%s), extra estimate %.2f ms",
-                 (unsigned long long)skipped, atomic_load(&g_fg_fallback), refresh * 1000, gpu,
+            MLOG("frame generation: %llu early skips, reason %d, %s, cap %d, pacing %d, observed refresh %.3f ms, GPU sample %.2f ms (%s), extra estimate %.2f ms",
+                 (unsigned long long)skipped, atomic_load(&g_fg_fallback), mtl_framegen_status(),
+                 mtl_present_cap_fps(), mtl_fps_target(), refresh * 1000, gpu,
                  generated ? "includes generation" : "baseline", extra_ms);
         return;
     }

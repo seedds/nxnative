@@ -312,7 +312,7 @@ struct LauncherView: View {
                 ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
                 if m.values["DM_MIC"] == "1" { MicrophoneDeviceRow(m: m) }
                 AccountUserRow(checking: checking)
-                CloudSavesRow()
+                CloudSavesRow(checking: checking)
             }
             if PrewarmManifestUpdate.available || PrewarmUpload.available {
                 Box {
@@ -479,7 +479,9 @@ private enum MicrophoneInputDevices {
 
 /// Cloud saves: a folder the save is synced through (dm/host/save_sync.h), the one the iPhone app picks in its launcher's Cloud saves row. It is kept in this app's
 /// preferences as cloudSaves.folder, which launcher.c puts into DM_SAVE_SYNC before the host starts; a DM_SAVE_SYNC an env file or the launch environment set wins, and is shown here.
+/// The folder stays as it is while Play checks it (`checking`): the check and its question are about the folder the game then starts with.
 struct CloudSavesRow: View {
+    let checking: Bool
     @AppStorage("cloudSaves.folder") private var folder = ""
     private let fixed: String? = {
         let env = ProcessInfo.processInfo.environment
@@ -506,7 +508,7 @@ struct CloudSavesRow: View {
             Spacer(minLength: 8)
             if fixed == nil {
                 if folder.isEmpty {
-                    Button("Choose Folder…", action: choose)
+                    Button("Choose Folder…", action: choose).disabled(checking)
                 } else {
                     Menu("Change…") {
                         Button("Choose Another Folder…", action: choose)
@@ -515,6 +517,7 @@ struct CloudSavesRow: View {
                         Button("Turn Off Cloud Saves") { folder = "" }
                     }
                     .fixedSize()
+                    .disabled(checking)
                 }
             }
         }

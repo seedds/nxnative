@@ -42239,7 +42239,13 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
     const uint8_t *q; op_hdr hq; const void *aq;
     for (int guard = 0; guard < 128; guard++) {
         int prev_rest = op.rest_i;
-        if (!op_next(&op, &q, &hq, &aq)) { g_rt_diff = saved_diff; return load_mask & ~used; }
+        if (!op_next(&op, &q, &hq, &aq)) {
+            g_rt_diff = saved_diff;
+            // Reaching the end of the current lookahead leaves g_enc open across OP_END so nq_worker can
+            // coalesce another NQ_COMMANDS node into this pass; only a clean end with a pending deferred
+            // unbind (which exec_drain_pending(OP_END) flushes before mtl_exec returns) proves the pass ends.
+            return (!op.bad && unb) ? (load_mask & ~used) : 0;
+        }
         if (unb && (op.rest_i != prev_rest || !unb_keeps(hq.op))) { g_rt_diff = saved_diff; return load_mask & ~used; }
         switch (hq.op) {
             case OP_BIND_PROGRAM:
@@ -42280,14 +42286,30 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
                 g_rt_diff = saved_diff;
                 return load_mask & ~used;
             }
-            case OP_DISPATCH:
-                if (!csh_has(q)) { g_rt_diff = saved_diff; return load_mask & ~used; }
-                break;
-            case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_DRAW_TEX:
-            case OP_CLEAR_TEX: case OP_DLSS: case OP_AS_BUILD: case OP_AS_COPY:
-            case OP_RT_DISPATCH: case OP_CLEAR_BUF:
+            case OP_DISPATCH: {
+                const p_dispatch *dp = aq;
+                if (csh_has(q) || (!dp->ind && (!dp->x || !dp->y || !dp->z))) break;
                 g_rt_diff = saved_diff;
                 return load_mask & ~used;
+            }
+            case OP_COPY_B2T:
+                if (!((const p_copy_b2t *)aq)->tex) break;
+                g_rt_diff = saved_diff;
+                return load_mask & ~used;
+            case OP_COPY_T2T: {
+                const p_copy_t2t *c = aq;
+                if (!c->src || !c->dst) break;
+                g_rt_diff = saved_diff;
+                return load_mask & ~used;
+            }
+            case OP_CLEAR_BUF:
+                if (!((const p_clear_buf *)aq)->size) break;
+                g_rt_diff = saved_diff;
+                return load_mask & ~used;
+            case OP_COPY_T2B: case OP_CLEAR_TEX: case OP_DLSS:
+                g_rt_diff = saved_diff;
+                return load_mask & ~used;
+            case OP_DRAW_TEX: case OP_AS_BUILD: case OP_AS_COPY: case OP_RT_DISPATCH:
             case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_TF_STATE:
                 goto bail;
             case OP_UPDATE_UB: case OP_COPY_B2B: case OP_BARRIER: case OP_SCISSOR:

@@ -116,11 +116,139 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(bench) printf("BENCH trial %d on_gpu_ms %.6f on_wall_ms %.6f saved_mb %.3f\n",case_id,on.gpu_ms,on.wall_ms,on.saved/1e6);
     }
     if (!bench) {
-        // Verify load elision (g_bw_load): unused attachments and opaque fullscreen-triangle first draws skip DRAM tile loads while preserving pixels.
+        // Verify load elision (g_bw_load): bare OP_END has an uncertain pass boundary (nq_worker can coalesce another
+        // list into g_enc), so unused loads are preserved; an explicit pass boundary still elides unused loads.
         uint64_t l0 = g_bw_load;
         result r_nc = run(NO_COLOR_OUTPUT);
-        CHECK(g_bw_load - l0 == 256, "unused color and stencil attachments skip DRAM tile loads (only read depth loads)");
-        CHECK(r_nc.color[0] == 0 && r_nc.color[3] == 255 && r_nc.stencil[0] == 0x2d, "unused DontCare load+store preserves DRAM color and stencil");
+        CHECK(g_bw_load - l0 == 576, "bare OP_END preserves attachment loads when pass boundary is uncertain");
+        CHECK(r_nc.color[0] == 0 && r_nc.color[3] == 255 && r_nc.stencil[0] == 0x2d, "bare OP_END preserves DRAM color and stencil");
+
+        // Explicit pass boundary (deferred unbind drained at OP_END): unused color and stencil loads are elided.
+        {
+            static uint64_t f_ub = 900; mtl_set_frame(++f_ub);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
+            S.ds = (ds_st){.dt = 1, .df = NVN_DEPTH_FUNC_LESS};
+            struct {
+                op_hdr rt_h; p_set_rt rt;
+                op_hdr pr_h; p_bind_program pr;
+                op_hdr draw_h; p_draw draw;
+                op_hdr unb_h; p_set_rt unb;
+                op_hdr end;
+            } code = {0};
+            code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+            code.rt = (p_set_rt){.n = 1, .depth = &depth}; code.rt.color[0] = &color;
+            code.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+            code.pr = (p_bind_program){&no_color_program, 3};
+            code.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+            code.draw = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+            code.unb_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+            code.end = (op_hdr){OP_END, sizeof(op_hdr)};
+            uint64_t lb = g_bw_load;
+            mtl_exec_rest(NULL, 0);
+            mtl_exec((const uint8_t *)&code);
+            rp_end();
+            uint64_t loaded = g_bw_load - lb;
+            id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> sb = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            [blit() copyFromTexture:tex_mtl(&color) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
+            [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:sb destinationOffset:0 destinationBytesPerRow:8 destinationBytesPerImage:64 options:MTLBlitOptionStencilFromDepthStencil];
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "explicit-unbind load elision submission completes");
+            const uint8_t *px = rb.contents, *st = sb.contents;
+            CHECK(loaded == 256, "unused color and stencil attachments skip DRAM tile loads when unbind closes pass");
+            CHECK(px[0] == 0 && px[3] == 255 && st[0] == 0x2d, "unused DontCare load+store preserves DRAM color and stencil");
+        }
+
+        // Coalesced second command list and zero-sized mid-pass dispatch: an 8x8 green image receiving a no-color draw
+        // followed by a half-width red draw in the same open render pass must preserve all 32 untouched green pixels.
+        for (int scenario = 0; scenario < 2; scenario++) {
+            static uint64_t f_coal = 950; mtl_set_frame(++f_coal);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            MTL4RenderPassDescriptor *gp = [MTL4RenderPassDescriptor new];
+            gp.colorAttachments[0].texture = tex_mtl(&color);
+            gp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            gp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            gp.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+            gp.depthAttachment.texture = gp.stencilAttachment.texture = tex_mtl(&depth);
+            gp.depthAttachment.loadAction = gp.stencilAttachment.loadAction = MTLLoadActionClear;
+            gp.depthAttachment.storeAction = gp.stencilAttachment.storeAction = MTLStoreActionStore;
+            gp.depthAttachment.clearDepth = .75; gp.stencilAttachment.clearStencil = 0x2d;
+            enc_r_end(enc_r_begin(gp));
+
+            S.ds = (ds_st){.dt = 1, .df = NVN_DEPTH_FUNC_LESS};
+            uint64_t p0 = g_stat_pass;
+            mtl_exec_rest(NULL, 0);
+            if (scenario == 0) {
+                // Two separate NQ_COMMANDS-style lists coalesced into one open render pass (normal queue lookahead).
+                struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr end; } list1 = {0};
+                list1.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+                list1.rt = (p_set_rt){.n = 1, .depth = &depth}; list1.rt.color[0] = &color;
+                list1.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+                list1.pr = (p_bind_program){&no_color_program, 3};
+                list1.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+                list1.draw = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+                list1.end = (op_hdr){OP_END, sizeof(op_hdr)};
+
+                struct { op_hdr sc_h; p_scissor sc; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr end; } list2 = {0};
+                list2.sc_h = (op_hdr){OP_SCISSOR, sizeof(op_hdr) + sizeof(p_scissor)};
+                list2.sc = (p_scissor){0, 0, 4, 8};
+                list2.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+                list2.pr = (p_bind_program){&program, 3};
+                list2.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+                list2.draw = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+                list2.end = (op_hdr){OP_END, sizeof(op_hdr)};
+
+                mtl_exec((const uint8_t *)&list1);
+                CHECK(g_enc != nil && mtl_sub_can_coalesce(0), "list1 leaves pass open and coalescable");
+                mtl_sub_coalesce_step();
+                mtl_exec((const uint8_t *)&list2);
+            } else {
+                // Single list with a zero-sized direct OP_DISPATCH mid-pass (no-op that leaves g_enc open).
+                struct {
+                    op_hdr rt_h; p_set_rt rt;
+                    op_hdr pr1_h; p_bind_program pr1;
+                    op_hdr draw1_h; p_draw draw1;
+                    op_hdr disp_h; p_dispatch disp;
+                    op_hdr sc_h; p_scissor sc;
+                    op_hdr pr2_h; p_bind_program pr2;
+                    op_hdr draw2_h; p_draw draw2;
+                    op_hdr unb_h; p_set_rt unb;
+                    op_hdr end;
+                } list = {0};
+                list.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+                list.rt = (p_set_rt){.n = 1, .depth = &depth}; list.rt.color[0] = &color;
+                list.pr1_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+                list.pr1 = (p_bind_program){&no_color_program, 3};
+                list.draw1_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+                list.draw1 = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+                list.disp_h = (op_hdr){OP_DISPATCH, sizeof(op_hdr) + sizeof(p_dispatch)};
+                list.disp = (p_dispatch){0, 1, 1, 0, 0};
+                list.sc_h = (op_hdr){OP_SCISSOR, sizeof(op_hdr) + sizeof(p_scissor)};
+                list.sc = (p_scissor){0, 0, 4, 8};
+                list.pr2_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+                list.pr2 = (p_bind_program){&program, 3};
+                list.draw2_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+                list.draw2 = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+                list.unb_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+                list.end = (op_hdr){OP_END, sizeof(op_hdr)};
+                mtl_exec((const uint8_t *)&list);
+            }
+            rp_end();
+            CHECK(g_stat_pass == p0 + 1, scenario == 0 ? "coalesced lists stay in one render pass" : "zero-sized dispatch stays in one render pass");
+            id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            [blit() copyFromTexture:tex_mtl(&color) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pixel-preservation submission completes");
+            CHECK(!mtl_last_commit_error(), "pixel-preservation submission has no GPU error");
+            const uint8_t *px = rb.contents;
+            int red_px = 0, green_px = 0;
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+                const uint8_t *c = px + (y * 8 + x) * 4;
+                if (x < 4 && c[0] == 255 && c[1] == 0 && c[2] == 0 && c[3] == 255) red_px++;
+                if (x >= 4 && c[0] == 0 && c[1] == 255 && c[2] == 0 && c[3] == 255) green_px++;
+            }
+            CHECK(red_px == 32 && green_px == 32, scenario == 0
+                ? "coalesced half-width red draw preserves all 32 untouched green pixels"
+                : "zero-sized mid-pass dispatch preserves all 32 untouched green pixels");
+        }
 
         prog_t fs_prog = {.serial = 99506};
         NvProg *fp = [NvProg new]; fp->sh[0] = [NvShader new]; fp->sh[1] = pr->sh[1];

@@ -59,7 +59,12 @@ static uint64_t g_raw_hits[OP_COUNT_][OP_COUNT_];
 static int raw_addr(void *ctx, uint64_t *field, uint64_t len, int writable) {
     (void)ctx; uint64_t v = *field; if (!cap_is_addr(v)) return 1;
     uint64_t r = cap_addr_region(v), lo = cap_addr_off(v), hi = lo + (len ? len : 1);
-    if (writable && g_raw_write) { if (g_nrw == g_rwcap) { g_rwcap = g_rwcap ? 2 * g_rwcap : 256; g_rw = realloc(g_rw, g_rwcap * sizeof *g_rw); } g_rw[g_nrw++] = (raw_w){r, lo, hi, g_raw_op}; return 1; }
+    if (g_raw_write) {
+        if (!writable) return 1;   // The read walk already counted this field against earlier writes.
+        if (g_nrw == g_rwcap) { g_rwcap = g_rwcap ? 2 * g_rwcap : 256; g_rw = realloc(g_rw, g_rwcap * sizeof *g_rw); }
+        g_rw[g_nrw++] = (raw_w){r, lo, hi, g_raw_op};
+        return 1;
+    }
     for (size_t i = 0; i < g_nrw; i++) if (g_rw[i].r == r && lo < g_rw[i].hi && g_rw[i].lo < hi) { g_raw_hits[g_rw[i].op][g_raw_op]++; break; }
     return 1;
 }

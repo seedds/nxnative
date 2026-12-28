@@ -347,6 +347,26 @@ int main(void) {
       if (!p) { unsetenv("DM_NVN_COUNT"); setenv("DM_NVN_TSV", "", 1); _exit(nvn_counting() == 0 ? 0 : 1); }
       int st = -1; if (p > 0) waitpid(p, &st, 0);
       EXPECT("empty DM_NVN_TSV: call counts off", 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1); }
+    { const char *vals[] = { NULL, "", "0", "off", "1" };
+      const int want_on[] = { 0, 0, 0, 0, 1 };
+      const char *want_s[] = {
+          "missed not checked (DM_NVN_DIRTYCHECK off)",
+          "missed not checked (DM_NVN_DIRTYCHECK off)",
+          "missed not checked (DM_NVN_DIRTYCHECK off)",
+          "missed not checked (DM_NVN_DIRTYCHECK off)",
+          "missed 0 (cumulative)",
+      };
+      for (size_t i = 0; i < sizeof vals / sizeof *vals; i++) {
+          pid_t p = fork();
+          if (!p) {
+              if (vals[i]) setenv("DM_NVN_DIRTYCHECK", vals[i], 1); else unsetenv("DM_NVN_DIRTYCHECK");
+              uint64_t mi = 99; int on = mtl_pkg_miss(&mi);
+              char buf[64]; pkg_miss_fmt(buf, sizeof buf);
+              _exit(on == want_on[i] && mi == 0 && !strcmp(buf, want_s[i]) ? 0 : 1);
+          }
+          int st = -1; if (p > 0) waitpid(p, &st, 0);
+          EXPECT("DM_NVN_DIRTYCHECK census status", 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+      } }
     setenv("DM_NVN_COUNT", "1", 1);   // the call-count checks below need the counting trampolines (off by default)
     {   // A missing control section must not publish uninitialized bytes or poison a serial's key cache.
         uint8_t control[0x880] = {0}, key[8];

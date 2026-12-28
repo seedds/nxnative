@@ -21,18 +21,18 @@ UPDATE_COMPUTE = '0000000000000007_b'
 UPDATE_BUILD = 'a' * 32
 
 
-def key(shader, stage=0, fragment='', fs_stage=1, cfmt0=0, dfmt=0, sfmt=0, *, cfmt=None, merged=0, fz=0, fz_kind=0, fbmask=0, sparse=0):
+def key(shader, stage=0, fragment='', fs_stage=1, cfmt0=0, dfmt=0, sfmt=0, *, cfmt=None, merged=0, fz=0, fz_kind=0, fbmask=0, sparse=0, sb_checked=0):
     # Shader names in the vertex and optional fragment slots of pso_skey, with optional attachment formats and tile-read metadata.
     body = bytearray(462)
     # pso_skey layout: header (50 bytes before body): body[0]=merged, body[1]=fz, body[2]=fz_desc.kind, body[3]=fz_desc.fbmask,
-    # then 54 bytes to k.cfmt[0] (offset 104), 86 to dfmt (136), 90 to sfmt (140), 460 to k.sparse (510).
+    # then 54 bytes to k.cfmt[0] (offset 104), 86 to dfmt (136), 90 to sfmt (140), 455 to k.sb_checked (505), 460 to k.sparse (510).
     body[0], body[1], body[2], body[3] = merged, fz, fz_kind, fbmask
     formats = list(cfmt) if cfmt is not None else [cfmt0]
     for index, fmt in enumerate(formats):
         body[54 + index * 4:58 + index * 4] = fmt.to_bytes(4, 'little')
     body[86:90] = dfmt.to_bytes(4, 'little')
     body[90:94] = sfmt.to_bytes(4, 'little')
-    body[460] = sparse
+    body[455], body[460] = sb_checked, sparse
     return (shader.encode().ljust(24, b'\0') + fragment.encode().ljust(24, b'\0')
             + bytes([stage, fs_stage if fragment else 0]) + bytes(body)).hex()
 
@@ -847,3 +847,24 @@ class ImportSeeds(unittest.TestCase):
         ).stdout
         self.assertIn('kept 2, removed 0, normalized 1', pruned)
         self.assertEqual(self.read_manifest(), f'# Original header\n{new_r_norm}\n{new_m_sparse2}\n')
+
+    def test_storage_check_count_deduplicates_and_is_rewritten(self):
+        # sb_checked=1 says that a storage binding did not fit, not which: the row is the one with 0. Hosts before that reading get 0, too.
+        norm_r, norm_m = f'R\t{key(SECOND_VERTEX)}', f'M\t{TASK}\t{key(MESH, 4)}'
+        old_r, old_m = f'R\t{key(SECOND_VERTEX, sb_checked=1)}', f'M\t{TASK}\t{key(MESH, 4, sb_checked=1)}'
+        both = f'R\t{key(SECOND_VERTEX, sparse=1, sb_checked=1)}'
+        self.upload(f'R\t{key(VERTEX, sb_checked=1)}', old_r, norm_r, both, old_m, f'R\t{key(SECOND_VERTEX, sb_checked=2)}')
+        self.assertIn('2 added, 3 duplicate, 1 invalid pipeline', self.run_import('--apply').stdout)
+        text = self.read_manifest()
+        self.assertIn(norm_r, text)
+        self.assertIn(norm_m, text)
+        self.assertNotIn(old_r, text)
+        self.assertNotIn(old_m, text)
+
+        self.manifest.write_bytes(gzip.compress(f'{both}\n{old_m}\n'.encode(), compresslevel=6, mtime=0))
+        pruned = subprocess.run(
+            [sys.executable, self.repo / SCRIPT, '--prune', '--apply'],
+            env=self.env, text=True, capture_output=True, check=True,
+        ).stdout
+        self.assertIn('kept 2, removed 0, normalized 2', pruned)
+        self.assertEqual(self.read_manifest(), f'{norm_r}\n{norm_m}\n')

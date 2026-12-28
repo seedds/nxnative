@@ -12,7 +12,7 @@ typedef struct {
     uint32_t atest, logic;   // atest: 1 = drawn with the alpha test, the fragment from the shader's side library <key>_bx (nvn_mtl.m atest_key); last, so a prewarm row written before it reads as 0
                              // logic: 1 = drawn with a logic operation, the fragment from the side library <key>_bx (lop_key); in what was padding (0 in older rows)
     va_st attr_hi[16];       // NVN2's attributes 16 to 31 (pso_key_attr); last, so a prewarm row written before them reads as 0
-    uint8_t border, sb_checked, gmem_wide, icb; // border: a sampler has a twin (border_need). sb_checked: keep bounded c[0] storage-buffer length-table tests (omits FN_OFF_SB; 0 = common fast path where eligible c[0] bindings fit). gmem_wide: enable >1 TiB 4-level radix gmem_map fallback (FN_OFF_GMEM_WIDE; 0 = common <=1 TiB L1/L2 fast path). icb: pipeline supports execution via MTLIndirectCommandBuffer (OP_MULTI_DRAW GPU ICB path). Occupies the former uint32_t border slot (little-endian: byte 0 = border, bytes 1..3 were 0), keeping sizeof(pso_key) unchanged so older prewarm rows deserialize identically.
+    uint8_t border, sb_checked, gmem_wide, icb; // border: a sampler has a twin (border_need). sb_checked: how many bounded storage bindings of the pair do not fit and keep their length-table tests (omits FN_OFF_SB; 0 = common fast path, 255 = every test kept). Only live keys count: a row says 0, because which bindings they are is not in the key. gmem_wide: enable >1 TiB 4-level radix gmem_map fallback (FN_OFF_GMEM_WIDE; 0 = common <=1 TiB L1/L2 fast path). icb: pipeline supports execution via MTLIndirectCommandBuffer (OP_MULTI_DRAW GPU ICB path). Occupies the former uint32_t border slot (little-endian: byte 0 = border, bytes 1..3 were 0), keeping sizeof(pso_key) unchanged so older prewarm rows deserialize identically.
     uint8_t early_read_only, pool_mark_off, sparse, bias_clamp; // early_read_only: a fragment with discard can test read-only depth early. pool_mark_off: bindless pool read marks compiled out (FN_OFF_POOL_MARK).
                                                                // sparse: a bounded storage/uniform binding needs the sparse page-table fallback (omits FN_OFF_SPARSE; 0 = common non-sparse fast path, else 2). Never 1: the byte's first version wrote 1 for the fast path, and prewarm rows from it are still in the lists, so pso_skey_parse reads 1 as 0.
                                                                // bias_clamp: software polygon-offset-before-clamp mode (0=off, 1=greater, 2=less, 3=any; DM_NVN_BIAS_CLAMP). Occupies former zero padding, keeping sizeof(pso_key) unchanged.
@@ -41,7 +41,7 @@ static inline void pso_key_norm(pso_key *k, int merged) {
 static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, int merged, const pso_fz_desc *fz, pso_skey *out) {
     memset(out, 0, sizeof *out);
     memcpy(&out->k, k, sizeof out->k);
-    if (out->k.sb_checked > 1) out->k.sb_checked = (k->sb_checked == 255) ? 1 : 0;   // partial runtime per-binding masks depend on live bindings; serialize canonical 0/1
+    out->k.sb_checked = 0;   // a count of this run's bindings (sb_live), or 255 by a switch that warm_task reads itself
     out->k.vs = out->k.fs = out->k.fsfn = NULL;
     if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)vs->stage; }
     if (fs && !k->bias_clamp) { memcpy(out->fs, fs->key, sizeof out->fs); out->fs_stage = (uint8_t)fs->stage; }
@@ -75,6 +75,7 @@ static inline int pso_skey_parse(const char *hex, pso_skey *out) {
         out->k.sb_checked > 1 || out->k.gmem_wide > 1 || out->k.icb > 1 ||
         out->k.early_read_only > 1 || out->k.pool_mark_off > 1 || out->k.sparse > 2 || out->k.bias_clamp > 3) return -1;
     if (out->k.sparse == 1) out->k.sparse = 0;
+    out->k.sb_checked = 0;   // 1 in older rows: all tests kept, or one binding that did not fit, unknown which
     pso_key_norm(&out->k, out->merged);
     return 0;
 }

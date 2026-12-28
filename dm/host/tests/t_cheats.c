@@ -9,7 +9,8 @@
 // ignored and counted, never turning the cheat off; and the host's own layer over the format: labels and EdiZon
 // sections, a header glued to a code line, duplicate names in <build>.enabled, on / off pairs as one switch, the meta
 // file of scripts/cheat_anchor.py (typed "ask" values kept in <build>.values, "set" cheats that run once, never-decrease,
-// the compiler's left-outs, the display version), the dry run, the master switch, safe mode after an unclean exit, toggles
+// the compiler's left-outs, the display version), the dry run, a code cheat refused half way (no word of the game's code
+// changes), the master switch, safe mode after an unclean exit, toggles
 // carried over to a new build, DM_CHEATS_ANY_BUILD's count of build-named files, and the load report. A synthetic main
 // image (text, data, key page), a second module, a heap and a guest block (one mapped page, one PROT_NONE page) live in
 // host memory; writes go through the engine's real paths (the writable alias of main, vm_write for a guest page).
@@ -349,6 +350,55 @@ int main(int argc, char **argv) {
     load_all(); on_and_pass(at("Code", 0)); on_and_pass(at("Data", 0));
     CHECK(rd32(0x308) == 0 && strstr(dm_cheat_why_at(at("Code", 0)), "main.changed.tsv") && rd32(0x4300) == 5, "without the rewriter's list code writes are refused, data writes are not");
     g_changed_state = 1;
+
+    // ---- a cheat refused half way leaves the game's code alone: the words before the refused one, and those after it ----
+    static const uint32_t own[4] = {0x11111111, 0x22222222, 0x33333333, 0x44444444};   // the game's instructions at main+0x200 and at main+0x2F0; main+0x300 is the rewriter's
+    #define OWN() do { memcpy(img + 0x200, own, sizeof own); memcpy(img + 0x2F0, own, sizeof own); } while (0)
+    #define HOOK "04000000 00000200 14000040\n04000000 00000300 D503201F\n04000000 00000208 14000041\n"
+    static const struct { const char *how, *code, *why; } half[] = {
+        {"a refused word between two good ones", HOOK, "rewriter changed"},
+        {"behind a button", "80000001\n" HOOK "20000000\n", "rewriter changed"},
+        {"behind a flag the cheat sets itself", "80000001\n04000000 00004804 00000001\n20000000\n14050000 00004804 00000001\n" HOOK "20000000\n", "rewriter changed"},
+        {"the fifth word of a loop", "40010000 00000000 000002F0\n40020000 00000000 D503201F\n30030000 00000005\nA4211300\n31030000\n", "rewriter changed"},
+        {"after a heap write, no heap yet", "04000000 00000200 14000040\n04100000 00000020 00000001\n04000000 00000300 D503201F\n", "rewriter changed"},
+        {"a write past the image", "04000000 00000200 14000040\n04000000 0000C000 00000001\n", "past the game's image"},
+        {"an else without its if", "04000000 00000200 14000040\n21000000\n", "mismatched else"},
+        {"a loop that never ends", "04000000 00000200 14000040\n30010000 00000000\n31010000\n", "runaway loop"},
+    };
+    for (size_t k = 0; k < sizeof half / sizeof *half; k++) for (int from = 0; from < 3; from++) {
+        static const char *who[] = {"clicked", "on at the start", "a master"};
+        char file[600], what[200]; snprintf(file, sizeof file, "%s\n%s", from == 2 ? "{Half}" : "[Half]", half[k].code);
+        fresh("half", file); put("1111111111111111.enabled", from == 1 ? "Half\n" : ""); OWN();
+        load_all(); if (!from) dm_cheat_toggle(0);
+        heap_open = 0; cheats_pass(); heap_open = 0x10000; cheats_pass(); held = DM_BTN_A; cheats_pass(); held = 0;
+        int left = 0; for (int i = 0; i < 4; i++) left += (rd32(0x200 + 4u * (unsigned)i) != own[i]) + (rd32(0x2F0 + 4u * (unsigned)i) != own[i]);
+        snprintf(what, sizeof what, "refused, %s (%s): shown off, %d words of the game's code changed", half[k].how, who[from], left);
+        CHECK(dm_cheat_kind_at(0) == 2 && strstr(dm_cheat_why_at(0), half[k].why) && !left, what);
+    }
+    fresh("half2", "[Half]\n" HOOK); put("1111111111111111.enabled", "Half\n"); OWN(); load_all();
+    int nh = dm_cheat_preview(0, spv, sizeof spv);
+    CHECK(nh == 0 && !strncmp(spv, "stops: ", 7) && !strstr(spv, "->"), "the dry run of such a cheat lists no write, only the reason");
+    cheats_pass(); dm_cheat_toggle(0);
+    CHECK(!strcmp(get("1111111111111111.enabled"), "Half\n") && dm_cheat_kind_at(0) == 2, "its saved toggle stays, for a file or a host that can run it");
+    for (int none = 0; none < 2; none++) {   // no code can be written at all: the first code word ends the cheat
+        fresh("half3", "[Mix]\n04000000 00000200 14000040\n04000000 00004810 00000001\n"); OWN(); load_all();
+        uint8_t *al = g_alias; if (none) g_changed_state = -1; else g_alias = NULL;
+        on_and_pass(0); g_alias = al; g_changed_state = 1;
+        CHECK(dm_cheat_kind_at(0) == 2 && rd32(0x200) == own[0] && rd32(0x4810) == 0, none ? "no list of changed words: nothing after the refused word is written" : "no alias of main: nothing after the refused word is written");
+    }
+    fresh("half4", "[W]\n04000000 00000200 14000040\n04100000 00000020 00000007\n04000000 00000208 14000041\n"); OWN(); load_all();
+    heap_open = 0; on_and_pass(0);
+    CHECK(rd32(0x200) == 0x14000040 && rd32(0x208) == own[2] && dm_cheat_kind_at(0) == 0, "a patch nothing refuses is written up to the heap it waits for, as before");
+    heap_open = 0x10000; cheats_pass();
+    CHECK(heap[0x20] == 7 && rd32(0x208) == 0x14000041, "and whole once the heap is open");
+    // the off half of a pair puts back every word it may, each time, although one of its words is refused
+    fresh("half5", "[N - on]\n04000000 00000200 14000040\n04000000 00000208 14000041\n[N - off]\n04000000 00000200 11111111\n04000000 00000300 D503201F\n04000000 00000208 33333333\n");
+    OWN(); load_all();
+    for (int n = 0; n < 2; n++) {
+        dm_cheat_toggle(0); cheats_pass(); int on = rd32(0x200) == 0x14000040 && rd32(0x208) == 0x14000041;
+        dm_cheat_toggle(0); cheats_pass();
+        CHECK(on && !memcmp(img + 0x200, own, sizeof own) && !dm_cheat_on_at(0) && !dm_cheat_on_at(1), n ? "a pair whose off half has a refused word: the second turn off restores the code too" : "a pair whose off half has a refused word: turned off, the code is restored");
+    }
 
     // ---- the meta file: values, "set", never-decrease, left-outs, the version, the dry run ----
     fresh("meta", "[Gold]\n04000000 00004090 000001F4\n[HP keeps]\n[Patch]\n14050000 00000200 00000000\n04000000 00000200 52800040\n20000000\n");

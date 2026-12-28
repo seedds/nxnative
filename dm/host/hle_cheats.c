@@ -185,6 +185,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int g_dry;              // a dry run is in progress (under g_lock): writes are described, nothing is turned off
 static char *g_dry_out; static size_t g_dry_cap, g_dry_len; static int g_dry_writes;
+static int g_ahead;            // vm_ahead looks through the rest of a pass (under g_lock): nothing is written, described or counted, but a refusal counts
 
 // One line of the dry run's description (truncated silently at the caller's buffer size)
 static void dry_line(const char *fmt, ...) {
@@ -221,6 +222,7 @@ static void cheat_kill(cheat_t *c, const char *fmt, ...) {
 // (cheats_pass clears it on the first pass without one, so a cheat that works now shows no stale note). A dry run only
 // describes it
 static void cheat_fail(cheat_t *c, const char *what, uint64_t addr, const char *why) {
+    if (g_ahead) return;   // the pass itself meets it again
     if (g_dry) { dry_line("%s at guest address 0x%llx fails (%s): ignored, retried next pass", what, (unsigned long long)addr, why); return; }
     c->pass_fail = 1;
     if (c->fails < UINT32_MAX) c->fails++;
@@ -558,6 +560,7 @@ static int main_write_check(cheat_t *c, uint64_t addr, uint64_t len) {
 }
 static void main_write_pages(uint64_t addr, uint64_t len, const void *src) {
     uint64_t off = addr - (uint64_t)(uintptr_t)g_main_mod->base; int code = off < main_rx_end();
+    if (code && !memcmp((void *)(uintptr_t)addr, src, len)) return;   // in place since an earlier pass: nothing to write, no fetch to refresh
     dm_guest_write_prepare((void *)(uintptr_t)addr, len);   // the write-protect dirty tracking must see this write coming
     memcpy(g_alias ? g_alias + (size_t)off : (uint8_t *)(uintptr_t)addr, src, len);
     if (code) sys_icache_invalidate((void *)(uintptr_t)addr, len);   // the game's own fetches must see the new instructions
@@ -600,10 +603,11 @@ static void value_text(const cheat_t *c, unsigned width, uint64_t v, char *out, 
 // is a failed access: nothing is written and the cheat goes on (cheat_fail; the reference discards a failed write the
 // same way), except a write into the host's key page, which main_write_pages refuses for good. The guest address is
 // logged as the cheat VM computes it (region base + rel + offset register), which is what the player reads in the cheat
-// file's own terms. In a dry run the write is described (where, the value there now, the new value) instead
-static void cheat_write(cheat_t *c, uint64_t addr, uint64_t len, uint64_t val) {
+// file's own terms. In a dry run the write is described (where, the value there now, the new value) instead. Returns 0, or
+// -1 when main_write_check refused it: the cheat is off
+static int cheat_write(cheat_t *c, uint64_t addr, uint64_t len, uint64_t val) {
     where_t w;
-    if (where_get(addr, len, &w)) { cheat_fail(c, "write", addr, "not mapped"); return; }
+    if (where_get(addr, len, &w)) { cheat_fail(c, "write", addr, "not mapped"); return 0; }
     if (w.kind == WH_MODULE) {   // another module: only what the loader mapped writable (loader.c map_image). Refused: the
                                  // code and read-only data before data_off (read + execute), the key page (read-only), and the
                                  // patch area, which with patch_off >= 0 lies after the key page up to the image's end, page
@@ -614,10 +618,11 @@ static void cheat_write(cheat_t *c, uint64_t addr, uint64_t len, uint64_t val) {
         if (off < m_data || (off < kp1 && off + len > kp0) || off + len > po) {
             char why[80]; snprintf(why, sizeof why, "code, read-only data, key page or patch area of module %s", w.mod->name);
             cheat_fail(c, "write", addr, why);
-            return;
+            return 0;
         }
     }
-    if (w.kind == WH_MAIN && main_write_check(c, addr, len)) return;
+    if (w.kind == WH_MAIN && main_write_check(c, addr, len)) return -1;
+    if (g_ahead) return 0;
     if (g_dry) {
         char where[48], now[48], new_[48]; uint64_t cur = 0;
         addr_name(addr, where, sizeof where);
@@ -625,7 +630,7 @@ static void cheat_write(cheat_t *c, uint64_t addr, uint64_t len, uint64_t val) {
         value_text(c, (unsigned)len, val, new_, sizeof new_);
         dry_line("%s (%llu bytes): %s -> %s%s", where, (unsigned long long)len, now, new_, cur == val ? " (already)" : "");
         g_dry_writes++;
-        return;
+        return 0;
     }
     if (atomic_load(&g_dbg)) LOG("cheat \"%s\": write %llu bytes of 0x%llx at guest address 0x%llx (%s)", c->name, (unsigned long long)len, (unsigned long long)val, (unsigned long long)addr,
                                  w.kind == WH_MAIN ? "main NSO" : w.kind == WH_HEAP ? "heap" : w.kind == WH_MODULE ? w.mod->name : "guest page");
@@ -639,6 +644,7 @@ static void cheat_write(cheat_t *c, uint64_t addr, uint64_t len, uint64_t val) {
         default: bad = guest_page_write(addr, &val, len) != 0; break;
     }
     if (bad) cheat_fail(c, "write", addr, "page not mapped writable");
+    return 0;
 }
 
 // dmnt's ReadCheatProcessMemoryUnsafe for this host: the value is assembled zero-extended little-endian from any page
@@ -685,8 +691,10 @@ static uint64_t region_base(int m) {
 // SetHeapSize would compute its addresses from base 0, so its pass stops here and it waits (logged once): a cheat turned
 // on from <build>.enabled at launch runs as soon as the game opens its heap instead of failing its accesses before that.
 // The alias region (2) is ready as soon as the block is reserved, which is before any cheat runs; its base must lie in
-// the block, else region 2 stays refused, logged once
+// the block, else region 2 stays refused, logged once. vm_ahead looks past a wait (the accesses there fail, ignored): at
+// the start the words before the heap's are written while the game has none yet, and one refused behind it must count then
 static int region_ready(cheat_t *c, int m) {
+    if (g_ahead) return 1;
     if (m == 1) {
         uint64_t hb; size_t hopen; dm_guest_heap_range(&hb, &hopen);
         if (hb && hopen) return 1;
@@ -758,13 +766,44 @@ static int cond_met(unsigned cond, uint64_t got, uint64_t want) {
            cond == 4 ? got <= want : cond == 5 ? got == want : got != want;
 }
 
+// Would this store change an instruction of main? Not when the word already holds the value, as in every pass after a
+// code cheat's first
+static int code_changes(uint64_t addr, uint64_t len, uint64_t val) {
+    return g_main_mod && addr - (uint64_t)(uintptr_t)g_main_mod->base < main_rx_end() && memcmp((void *)(uintptr_t)addr, &val, len);
+}
+
+// Look through the rest of cheat c's pass, from the store at word idx, without writing anything: -1 when the cheat was
+// turned off on the way (a store main_write_check refuses, a runaway loop, a stray else). A patch works as a whole or
+// not at all: its first words left in the game without the refused one are a hook without its code, under a cheat the
+// menu shows off (scripts/cheat_anchor.py refuses such a patch whole for the same reason)
+static int vm_steps(cheat_t *c, int idx, int depth);
+static int vm_ahead(cheat_t *c, int idx, int depth) {
+    static uint64_t reg[16], saved[16], top[16], st[256];
+    memcpy(reg, g_reg, sizeof reg); memcpy(saved, g_saved, sizeof saved); memcpy(top, g_looptop, sizeof top); memcpy(st, g_static, sizeof st);
+    g_ahead = 1; int r = vm_steps(c, idx, depth); g_ahead = 0;
+    memcpy(g_reg, reg, sizeof reg); memcpy(g_saved, saved, sizeof saved); memcpy(g_looptop, top, sizeof top); memcpy(g_static, st, sizeof st);
+    return r;
+}
+
 // One pass of cheat c; the VM state is whatever the caller reset. Returns -1 when the cheat killed itself (its
 // word-boundary verdicts already marked it broken at load; a skip over a shuffled word could still fail here)
 static int vm_run(cheat_t *c) {
-    const uint32_t *ins = c->ins; int nins = c->nins;
-    int idx = 0, depth = 0;   // like the reference Execute: one instruction pointer, one conditional depth
-    long steps = 0;
     memset(g_looptop, 0, sizeof g_looptop);   // loop tops index this cheat's own words (see their declaration); the registers stay
+    return vm_steps(c, 0, 0);
+}
+
+// The pass from word idx on, at conditional depth depth. A store (STORE) that would change the game's code is made only
+// once the rest of the pass was looked through (vm_ahead, once per pass that changes code), and a refused one ends the
+// pass. The off half of a pair does neither: it puts the game's own words back, every one it may
+static int vm_steps(cheat_t *c, int idx, int depth) {
+    const uint32_t *ins = c->ins; int nins = c->nins;   // like the reference Execute: one instruction pointer, one conditional depth
+    int sure = g_ahead || c->pair_off;
+    long steps = 0;
+    #define STORE(at, v) do { \
+        uint64_t at_ = (at), v_ = (v); \
+        if (!sure && code_changes(at_, in.t, v_)) { if (vm_ahead(c, idx, depth)) return -1; sure = 1; } \
+        if (cheat_write(c, at_, in.t, v_) && !c->pair_off) return -1; \
+    } while (0)
     while (idx < nins) {
         if (++steps > VM_STEP_CAP) { cheat_kill(c, "over %d instructions in one pass: runaway loop", VM_STEP_CAP); return -1; }
         ins_t in;
@@ -773,7 +812,7 @@ static int vm_run(cheat_t *c) {
         switch (in.op) {
             case 0: {   // static store: base + rel + reg[r] (the bounds check is the span check inside cheat_write)
                 if (!region_ready(c, in.m)) return -1;
-                cheat_write(c, region_base(in.m) + in.rel + g_reg[in.r], in.t, in.val & width_mask(in.t));
+                STORE(region_base(in.m) + in.rel + g_reg[in.r], in.val & width_mask(in.t));
             } break;
             case 8: case 0xC4: case 1: {   // key-press conditionals (8, C4) / memory conditional (1): depth counted like the reference, before the verdict
                 depth++;
@@ -844,7 +883,7 @@ static int vm_run(cheat_t *c) {
                 if (cheat_read(c, addr, in.t, &v0) == 0) g_reg[in.r] = (g_reg[in.r] & ~width_mask(in.t)) | (v0 & width_mask(in.t));
             } break;
             case 6: {   // store the value at reg[r] (+ reg[x] for o=1); reg[r] gains the width for I=1, like the reference
-                cheat_write(c, g_reg[in.r] + (in.flags & 2 ? g_reg[in.x] : 0), in.t, in.val & width_mask(in.t));
+                STORE(g_reg[in.r] + (in.flags & 2 ? g_reg[in.x] : 0), in.val & width_mask(in.t));
                 if (in.flags & 1) g_reg[in.r] += in.t;
             } break;
             case 7: {   // register arithmetic the reference's order: the full dword (its u64 zero-extension) goes into
@@ -908,7 +947,7 @@ static int vm_run(cheat_t *c) {
                     case 4: if (!region_ready(c, in.m)) return -1; addr = region_base(in.m) + in.rel; break;
                     default: if (!region_ready(c, in.m)) return -1; addr = region_base(in.m) + g_reg[in.r] + in.rel; break;
                 }
-                cheat_write(c, addr, in.t, g_reg[in.s] & width_mask(in.t));
+                STORE(addr, g_reg[in.s] & width_mask(in.t));
                 if (in.flags) g_reg[in.r] += in.t;
             } break;
             case 0xC3:   // static registers: 0x00..0x7F are read into a register, 0x80..0xFF written from one
@@ -920,6 +959,7 @@ static int vm_run(cheat_t *c) {
         }
         idx += len;
     }
+    #undef STORE
     return 0;
 }
 
@@ -1980,7 +2020,7 @@ static void toggle_locked(int i, int save) {
         if (c->noted) { c->noted = 0; c->why[0] = 0; }   // the failed-access note describes passes before this choice; its next pass renews it if it must
         if (c->pair >= 0) {
             cheat_t *p = &g_cheat[c->pair];
-            if (!c->pair_off) { if (!p->broken && !p->dead) { p->on = (uint8_t)!now; p->restore_once = (uint8_t)!now; } }
+            if (!c->pair_off) { if (!p->broken) { p->dead = 0; p->on = (uint8_t)!now; p->restore_once = (uint8_t)!now; } }   // the restore runs each time: one of its words refused last time, the others are to be put back again
             else if (now) p->on = 0;
         }
         if (save) states_save(); else running_update();

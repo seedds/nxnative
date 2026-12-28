@@ -2436,6 +2436,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Cheats on a Switch
 
+- the Cheats menu shows a code cheat off (` (off: writes main+0x…, which the rewriter changed or moved …)`, `… is past the game's image`, `mismatched else`, `runaway loop`), but a part of it is in the game's code: the words before the refused one, and those after it. A click changes nothing, and with the cheat saved in `<build ID>.enabled` every start patches it half again. → [A refused code cheat left half in the game](../reference/cheats.md#a-refused-code-cheat-left-half-in-the-game)
 - `scripts/cheat_anchor.py import` keeps every pointer cheat bound to its own build (`kept for build … only: address 0xC284D8 is outside the main NSO image or crosses a segment`), and `compile` / `check` refuse `.bss` targets (`address … is outside the main NSO image`), for addresses the NSO header places in `.bss`. → [Pointer bases in .bss refused as outside the image](../reference/cheats.md#pointer-bases-in-bss-refused-as-outside-the-image)
 
 ## Game state

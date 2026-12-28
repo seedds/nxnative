@@ -604,7 +604,7 @@ int main(void) { @autoreleasepool {
             CHECK("size=0 SBUFP write recorded in sbw", sbw_hits_exact(sb_addr, sb_addr + 4096));
             uint64_t patch0 = g_stat_args_patch;
             S.ssbo[5][0] = (p_bind_buf){.addr = sb_addr + 16, .size = 0};
-            g_args_gen[5]++; g_ssbo_sgen[5][0]++;
+            args_dirty_ssbo_reg(5, 0);
             g_args_geo_only = 1;
             dispatch(&one);
             g_args_geo_only = 0;

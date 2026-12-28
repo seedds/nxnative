@@ -547,7 +547,7 @@ def _find_sword_shield_tasks(module):
     tctor, tctor_stur_off = tctor_hits[0]
 
     # Collect every Task subclass's virtual Update(this, step) at vtable slot +0x38 (symbol + 0x48).
-    upd_fns = set()
+    constructors = {}
     for off in range(0, module.text_end, 4):
         if _swsh_branch_target(words, off) != tctor:
             continue
@@ -563,7 +563,7 @@ def _find_sword_shield_tasks(module):
                 if vt >= module.text_end:
                     u = pointers.get(vt + 0x48, 0)
                     if 0 < u < module.text_end and u in module.functions:
-                        upd_fns.add(u)
+                        constructors.setdefault(u, set()).add(fn)
 
     kill_cands = {
         s for s, e in module.functions.items()
@@ -576,7 +576,7 @@ def _find_sword_shield_tasks(module):
     # Curve tasks: clamp elapsed += step (w1) against duration (w8), store, then scvtf s0, w9; scvtf s1, w8.
     curves = []
     kill_counts = {}
-    for u in sorted(upd_fns):
+    for u in sorted(constructors):
         ue = module.functions[u]
         fws = words[u // 4:ue // 4]
         for j in range(min(24, len(fws) - 6)):
@@ -612,7 +612,7 @@ def _find_sword_shield_tasks(module):
 
     # w1-ignoring frame-counted tasks: call KillTask, ignore w1, and increment internal frame counters (+1).
     counted = []
-    for u in sorted(upd_fns - curve_set):
+    for u in sorted(constructors.keys() - curve_set):
         ue = module.functions[u]
         fws = words[u // 4:ue // 4]
         if not any(_swsh_branch_target(words, u + k * 4) == kill_fn for k in range(len(fws))):
@@ -627,7 +627,7 @@ def _find_sword_shield_tasks(module):
         counted.append((u, w0))
     if len(counted) != 5:
         raise MatchError(f'expected 5 w1-ignoring frame-counted Sword/Shield battle tasks, found {len(counted)}')
-    return tctor, tctor_stur_off, curves, counted
+    return tctor, tctor_stur_off, curves, counted, constructors
 
 
 def _locate_sword_shield_ui_and_curves(module):
@@ -698,7 +698,7 @@ def _locate_sword_shield_ui_and_curves(module):
     mr_fn, mr_cuts = mr_hits[0]
 
     # 4. All 22 Task curve evaluators: sample half a tick ahead on zero-step 60 Hz updates (clamped to <= 1.0).
-    _, _, curves, _ = _find_sword_shield_tasks(module)
+    _, _, curves, _, _ = _find_sword_shield_tasks(module)
 
     return [
         (sts_fn, [sts_cut]),
@@ -714,6 +714,39 @@ sword_shield_ui_and_curves = {
     'fps_60': True,
     'locate': _locate_sword_shield_ui_and_curves,
 }
+
+
+# Unlike the other counted tasks, send-out also writes the model's scale and
+# position. Match each constant with its stores in the constructor or Update.
+# The delay jumps to 100 on completion, so only the 180 ticks after it double.
+_swsh_send_out_timing = (
+    ([0xd2c02308, 0xf80c8f5f, 0xf81e035f, 0xbc1e8348, 0xf81f0348], 0xd2c03988, 'timeout (100 + 360)'),
+    ([0x32000be8, 0xb900b2df, 0xf80b42c8], 0x528001c8, 'position (14 frames)'),
+    ([0xb2600be8, 0xf9005ae8, 0xad0486e0, 0xb900baff], 0xd2c001c8, 'scale (14 frames)'),
+    ([0xd2c000a8, 0xf9005aa8, 0x3d8026a0, 0x3dc007e0, 0xb900babf], 0xd2c00148, 'landing (10 frames)'),
+    ([0x7100111f, 0x54000d0b, 0x52800c88, 0xb900ba68], 0x7100251f, 'initial delay (10 frames)'),
+    ([0x7100791f, 0xb900c269, 0x5400010b], 0x7100f11f, 'effect lifetime (60 frames)'),
+)
+
+
+def _swsh_send_out(module, base, counted, constructors):
+    # Leave the normal 30 Hz guard in place unless exactly one task matches in full.
+    matches = []
+    for index, (update, _) in enumerate(counted):
+        if len(constructors[update]) != 1:
+            continue
+        constructor, = constructors[update]
+        offsets = []
+        for slot, (pattern, _, _) in enumerate(_swsh_send_out_timing):
+            start = constructor if slot < 3 else update
+            words = module.text[start // 4:module.functions[start] // 4]
+            hits = [pos for pos, word in enumerate(words) if word == pattern[0] and list(words[pos:pos + len(pattern)]) == pattern]
+            if len(hits) != 1:
+                break
+            offsets.append(start + hits[0] * 4 - base)
+        else:
+            matches.append((index, tuple(offsets)))
+    return matches[0] if len(matches) == 1 else (None, ())
 
 
 def _locate_sword_shield_battle_timing(module):
@@ -777,7 +810,7 @@ def _locate_sword_shield_battle_timing(module):
         raise MatchError(f'expected 3 battle UpdateTaskList dispatches to one target, found {len(utl_sites)} / {len(utl_targets)}')
 
     # 3. Task::Task and the 5 w1-ignoring frame-counted battle tasks.
-    tctor, tctor_stur_off, _, counted = _find_sword_shield_tasks(module)
+    tctor, tctor_stur_off, _, counted, constructors = _find_sword_shield_tasks(module)
 
     found = {
         'toggle_off': toggle_off,
@@ -785,6 +818,7 @@ def _locate_sword_shield_battle_timing(module):
         'reader_bl_off': reader_bl_off,
         'task_ctor_off': tctor_stur_off,
         'counted_words': tuple(w0 for _, w0 in counted),
+        'send_out': _swsh_send_out(module, update, counted, constructors),
     }
     others = {'reader': reader, 'tick': tick, 'task_ctor': tctor}
     for i, (fn, _) in enumerate(counted):
@@ -849,9 +883,27 @@ def _sword_shield_battle_timing_stub(ctx):
         ctx.emit(nso_asm.B(ctx.here(), lsite + 4))
         ctx.put(lsite, [nso_asm.B(lsite, l_entry)], 'pass alternating 0/1 step to battle task list at 60 fps')
 
-    # 5. Guard all 5 w1-ignoring frame-counted battle tasks: always run their first tick immediately on spawn
-    #    (avoiding a 1-frame uninitialized pop), then run only on non-zero steps (30 Hz at 60 fps, every frame at 30 fps).
+    # 5. Run send-out every frame. Select all its durations in this same stub
+    # group so the guard cannot be removed independently of the timer changes.
+    send_out, offsets = f['send_out']
+    for offset, (pattern, replacement, reason) in zip(offsets, _swsh_send_out_timing):
+        site = ctx.base + offset
+        ctx.site(site, pattern[0].to_bytes(4, 'little').hex())
+        entry = ctx.here()
+        ctx.emit(0xf81f0ff0)                                # str x16, [sp, #-16]!
+        ctx.emit(nso_asm.ADRP(16, ctx.here(), fps_mode))
+        ctx.emit(0x39400210 | (fps_lo << 10))               # ldrb w16, [x16, #fps_lo]
+        ctx.emit(nso_asm.CBNZW(16, ctx.here(), entry + 28))
+        for instruction in (pattern[0], replacement):
+            ctx.emit(0xf84107f0)                            # ldr x16, [sp], #16
+            ctx.emit(instruction)
+            ctx.emit(nso_asm.B(ctx.here(), site + 4))
+        ctx.put(site, [nso_asm.B(site, entry)], '60 fps send-out ' + reason)
+
+    # The other counted tasks run immediately on spawn and then only on non-zero steps.
     for i, w0 in enumerate(f['counted_words']):
+        if i == send_out:
+            continue
         fn = ctx.others[f'counted_{i}']
         ctx.site(fn, w0.to_bytes(4, 'little').hex())
         g_entry = ctx.here()
@@ -883,6 +935,7 @@ sword_shield_battle_timing = {
         'reader_bl_off': 0xb8,
         'task_ctor_off': 0x20,
         'counted_words': (0xd100c3ff, 0xd10183ff, 0xb9408008, 0x6db82beb, 0x6db82beb),
+        'send_out': (3, (0x47960, 0x47d20, 0x47f80, 0x49a20, 0x49c54, 0x4a060)),
     }],
 }
 
@@ -895,8 +948,8 @@ sword_shield_timing_binding = [
     },
     {
         'what': sword_shield_battle_timing['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-        'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the battle .bseq reader, battle update (all 3 UpdateTaskList sites), Task constructor and all 5 w1-ignoring frame-counted battle tasks structurally',
-        'why': 'The battle .bseq reader calls tick twice per update, all three battle task lists pass a hardcoded step of 1, and 5 battle tasks ignore w1 and count calls directly; gating via TIMING_PAGE keeps 30 fps unchanged.',
+        'checked': 'Sword and Shield 1.0.0 and 1.3.2 match the battle reader, task lists and five counted tasks. The six send-out timers were verified in Sword 1.3.2 single and double battles on Mac',
+        'why': 'The battle .bseq reader ticks twice per update and the three task lists always step by 1. Five tasks count calls directly. Send-out needs a call every frame for smooth motion and longer timer counts at 60 fps.',
     },
 ]
 

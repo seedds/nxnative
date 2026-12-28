@@ -1439,7 +1439,7 @@ class Registry(unittest.TestCase):
         from nso_asm import ADDI, ADRP, B, BL, CBNZW, LDRX
         from nso_match import locate_stubs, resolve
 
-        def make_img(*, bad_table=False, bad_autowait=False, bad_reader=False, drop_counted=False, drop_utl=False):
+        def make_img(*, bad_table=False, bad_autowait=False, bad_reader=False, drop_counted=False, drop_utl=False, send_out=False):
             img = bytearray(0x14000)
             te = 0xc000
             struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'
@@ -1520,7 +1520,7 @@ class Registry(unittest.TestCase):
             got_cur = 0xc400
             vt_cur = 0xc800
 
-            def add_subclass(upd_target):
+            def add_subclass(upd_target, setup=()):
                 nonlocal got_cur, vt_cur
                 got_va, vt_va = got_cur, vt_cur
                 got_cur += 8; vt_cur += 0x60
@@ -1531,6 +1531,7 @@ class Registry(unittest.TestCase):
                     BL(c_va, tctor),
                     ADRP(8, c_va + 4, got_va),
                     LDRX(8, 8, (got_va & 0xfff) // 8),
+                    *setup,
                     0xd65f03c0,
                 ])
 
@@ -1562,10 +1563,22 @@ class Registry(unittest.TestCase):
             # 5 w1-ignoring frame-counted battle tasks
             counted_w0s = (0xd100c3ff, 0xd10183ff, 0xb9408008, 0x6db82beb, 0x6db82beb)
             counted_fns = []
-            for w0 in (counted_w0s[:4] if drop_counted else counted_w0s):
-                cf = add_fn([w0, 0x11000508, B(cur + 8, kill_fn)])
+            for index, w0 in enumerate(counted_w0s[:4] if drop_counted else counted_w0s):
+                setup, timing = [], []
+                if send_out and index == 3:
+                    setup = [
+                        0xd2c02308, 0xf80c8f5f, 0xf81e035f, 0xbc1e8348, 0xf81f0348,  # timeout
+                        0x32000be8, 0xb900b2df, 0xf80b42c8,                        # position
+                        0xb2600be8, 0xf9005ae8, 0xad0486e0, 0xb900baff,            # scale
+                    ]
+                    timing = [
+                        0xd2c000a8, 0xf9005aa8, 0x3d8026a0, 0x3dc007e0, 0xb900babf,  # landing
+                        0x7100111f, 0x54000d0b, 0x52800c88, 0xb900ba68,              # delay
+                        0x7100791f, 0xb900c269, 0x5400010b,                          # effect
+                    ]
+                cf = add_fn([w0, 0x11000508, *timing, B(cur + 8 + 4 * len(timing), kill_fn)])
                 counted_fns.append(cf)
-                add_subclass(cf)
+                add_subclass(cf, setup)
 
             # ELF dynamic + RELA + .eh_frame_hdr
             rela_va = 0xd800
@@ -1641,6 +1654,37 @@ class Registry(unittest.TestCase):
             ADRP(16, entry, 0x9000000), 0x39400210, CBNZW(16, entry + 8, entry + 16),
             B(entry + 12, info['tick']), 0xd65f03c0,
         ])
+
+        # Send-out owns its curves. Only remove the entry guard when all six timers
+        # match the same constructor / virtual Update pair, even with a shared prologue.
+        img, te, info = make_img(send_out=True)
+        send_out = info['counted'][3]
+        timing = [
+            (0xd2c02308, 0xd2c03988), (0x32000be8, 0x528001c8), (0xb2600be8, 0xd2c001c8),
+            (0xd2c000a8, 0xd2c00148), (0x7100111f, 0x7100251f), (0x7100791f, 0x7100f11f),
+        ]
+        for broken in [None, *[original for original, _ in timing]]:
+            variant = bytearray(img)
+            if broken is not None:
+                struct.pack_into('<I', variant, img.index(struct.pack('<I', broken)), 0xd503201f)
+            (_, ctx.base, ctx.others, ctx.found), = locate_stubs(variant, te, [rule], report=lambda *_: None)
+            words.clear()
+            puts.clear()
+            rule['stub'](ctx)
+            sites = {offset: patch for offset, patch, _ in puts[6:]}
+            if broken is not None:
+                self.assertEqual(set(sites), set(info['counted']))
+                continue
+            self.assertNotIn(send_out, sites)
+            self.assertEqual(set(info['counted']) & sites.keys(), set(info['counted']) - {send_out})
+            for original, doubled in timing:
+                offset = img.index(struct.pack('<I', original))
+                branch, = sites[offset]
+                target = (offset + ((branch & 0x3ffffff) << 2) - entry) // 4
+                self.assertEqual(words[target + 1:target + 3], [ADRP(16, entry + 4 * (target + 1), ctx.fps_mode), 0x39400210])
+                self.assertEqual(words[target + 3], CBNZW(16, entry + 4 * (target + 3), entry + 4 * (target + 7)))
+                for index, instruction in ((target + 5, original), (target + 8, doubled)):
+                    self.assertEqual(words[index:index + 2], [instruction, B(entry + (index + 1) * 4, offset + 4)])
 
         # Fail closed when any required invariant breaks.
         for kwargs in ({'bad_table': True}, {'bad_autowait': True}, {'drop_counted': True}):

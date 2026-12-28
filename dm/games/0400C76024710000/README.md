@@ -94,6 +94,7 @@ Measured on the M4 Pro, in a 1920x1080 window: 60 fps at the title, 44 to 52 fps
 - [Storage bounds in shaders whose bindings fit](../../../docs/reference/shaders.md#storage-bounds-in-shaders-whose-bindings-fit): fully-backed virtual-pool `NVNbuffer` recognition and per-binding `dm_sb_fits` bitmask (`FC 223`) cut Apple M4 Pro station-lobby GPU p50 14.03 → 13.01 ms (−7.3%, frame p50 13.04 → 12.35 ms / 76.7 → 81.0 fps, uncapped in-run A/B `DM_NVN_SB_FITS=ab`) while keeping partially-mapped sparse buffers checked.
 - [IPA at an offset, and the barycentric coordinates](../../../docs/reference/shaders.md#ipa-at-an-offset-and-the-barycentric-coordinates): pixel shader `4a9d4507eea6c837` did not translate; NVN2's sample position table is signed from the pixel centre.
 - [Multi-slice texture clears opened one render pass per slice](../../../docs/reference/rendering.md#multi-slice-texture-clears-opened-one-render-pass-per-slice): its 128×192×128 `R32Uint` 3D volume texture clears (`nz = 128`).
+- [Pipeline archives are mostly shader bitcode](../../../docs/reference/shaders.md#pipeline-archives-are-mostly-shader-bitcode): resolved. Every file of its Mac app holds a vertex shader that writes the layer, and stayed whole until the trimmer knew the tag of one: 23.24 → 7.75 GB.
 
 ## Open
 

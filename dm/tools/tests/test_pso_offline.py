@@ -2478,7 +2478,8 @@ class ArchiveTrim(unittest.TestCase):
     def test_arch_trim_strips_air_and_wrapper(self):
         lib = self._lib()
         l1 = self._mtlb29(b'BC\xc0\xde' + b'X' * 508, b'REFLECTION_ONE!!')
-        l2 = self._mtlb29(b'BC\xc0\xde' + b'Y' * 1020, b'REFLECTION_TWO!!')
+        layr = tag(b'LAYR', b'\x21')   # the Metal compiler's tag of a vertex function that writes render_target_array_index
+        l2 = self._mtlb29(b'BC\xc0\xde' + b'Y' * 1020, b'REFLECTION_TWO!!', fn_extra=layr)
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             for wrapped in (False, True):
@@ -2497,6 +2498,7 @@ class ArchiveTrim(unittest.TestCase):
                 self.assertIn(b'REFLECTION_TWO!!', out)
                 self.assertNotIn(b'XXXX', out)
                 self.assertNotIn(b'YYYY', out)
+                self.assertEqual(out.count(layr + b'ENDT'), 1)
                 # Verify AIR_METALLIB table entries point at valid 16-byte-aligned MTLB headers with air_size == 16.
                 ncmds = struct.unpack_from('<I', out, 16)[0]
                 pos = 32

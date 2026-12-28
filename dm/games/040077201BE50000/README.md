@@ -53,6 +53,7 @@ Moving objects get their ambient light from eight values per object in a storage
 - [`nfp`'s extended application area](../../../docs/reference/services.md#nfps-extended-application-area).
 - [Save data size queries](../../../docs/reference/services.md#save-data-size-queries): NUP lacks `control.nacp`, and `Delivery/data.bin` commits `0x1e00040` bytes against `journal_size - 0x8000` (needs the `512 MB` / `256 MB` no-NACP fallback; [issue #3837](https://github.com/seedds/nxnative/issues/3837)).
 - [`nvnTextureBuilderGetViewOffset`, `nvnTextureViewCompare`, `nvnBlendStateSetAdvancedNormalizedDst`](../../../docs/reference/nvn-objects.md#nvntexturebuildergetviewoffset-nvntextureviewcompare-nvnblendstatesetadvancednormalizeddst).
+- [Pipeline archives are mostly shader bitcode](../../../docs/reference/shaders.md#pipeline-archives-are-mostly-shader-bitcode): resolved. 2 of the 16 files of its Mac app hold a vertex shader that writes the layer, and stayed whole until the trimmer knew the tag of one: 11.07 → 3.67 GB.
 
 ## Open
 

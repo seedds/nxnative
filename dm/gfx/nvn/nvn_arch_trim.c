@@ -91,7 +91,8 @@ static const char *image_walk(const uint8_t *b, image_t *g) {
     return NULL;
 }
 // The tags of a function record (lists NULL) or of a header's extension from at up to end, ENDT last: four letters, a 16-bit length, that many bytes. They are made to fit the
-// stub: a record's module is the stub, a list lies nearer by what the bitcode lost. *lists: where the next list starts, as they follow each other (bounded by limit)
+// stub: a record's module is the stub, a list lies nearer by what the bitcode lost. LAYR (one byte) is in the record of a vertex function that writes render_target_array_index.
+// *lists: where the next list starts, as they follow each other (bounded by limit)
 static int tags_fit(uint8_t *b, uint64_t at, uint64_t end, uint64_t air_size, uint64_t *lists, uint64_t limit) {
     uint64_t v[3], module = 0, off = 0, stub = STUB, zero = 0; int nmod = 0, noff = 0;
     while (end - at >= 6) {
@@ -102,7 +103,7 @@ static int tags_fit(uint8_t *b, uint64_t at, uint64_t end, uint64_t air_size, ui
             *lists += v[1]; v[0] -= air_size - STUB; memcpy(body, v, 8);
         } else if (!lists && n == 24 && one_of(tag, "OFFT")) { memcpy(v, body, 24); off = v[2]; noff++; memcpy(body + 16, &zero, 8); }
         else if (!lists && n == 8 && one_of(tag, "MDSZ")) { memcpy(&module, body, 8); nmod++; memcpy(body, &stub, 8); }
-        else if (!one_of(tag, lists ? "UUID" : "NAMEALISTYPEHASHVERSRFLTSPCI")) return 0;
+        else if (!one_of(tag, lists ? "UUID" : "NAMEALISTYPEHASHVERSRFLTSPCILAYR")) return 0;
         at += 6 + n;
     }
     return end - at == 4 && one_of(b + at, "ENDT") && (lists || (noff == 1 && nmod == 1 && in(off, module, air_size)));

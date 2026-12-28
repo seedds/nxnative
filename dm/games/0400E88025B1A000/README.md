@@ -87,6 +87,7 @@ DLSS alpha control (2026-11-17, M6, macOS 27.2, Xcode 27.2): a fresh save, `DM_K
 - [A frame throttle steered by the layer's flips](../../../docs/reference/frame-rate.md#a-frame-throttle-steered-by-the-layers-flips): the throttle sleeping out its own frame headless: 34.3 → 33.4 ms frames, 27.7 → 28.7 fps in the prologue cinematic.
 - [A covered window's presents follow the host's clock](../../../docs/reference/frame-rate.md#a-covered-windows-presents-follow-the-hosts-clock): 333 ms frames while the player typed in another app.
 - [An upscaler's colour read from its code](../../../docs/reference/rendering.md#an-upscalers-colour-read-from-its-code): `ddc729bcdb4c8df9` (no-curve NDSR variant, sRGB-encoded `RGBA16F` → `RGBA8_SRGB` image) drawn by MetalFX as `UP_COLOR_SAME`.
+- [Pipeline archives are mostly shader bitcode](../../../docs/reference/shaders.md#pipeline-archives-are-mostly-shader-bitcode): resolved. 4 of the 6 files of its Mac app hold a vertex shader that writes the layer, and stayed whole until the trimmer knew the tag of one: 254 → 96 MB. The same 1,239 of 1,239 lookups found with the whole and the trimmed files.
 
 ## Open
 

@@ -2650,6 +2650,13 @@ int main(int argc, char **argv) { @autoreleasepool {
             d_mis.vertexDescriptor.layouts[16].stride = 8;
             d_mis.alphaToCoverageEnabled = YES;
             MTL4RenderPipelineDescriptor *b4_mis = pso_desc4(d_mis, 1, 0);
+            // A vertex function that writes the layer: its record in the library has one tag more (LAYR), and the file it is in is trimmed like any other.
+            id<MTLLibrary> ll = lib_tag([g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct I { float4 a [[attribute(0)]]; };\n"
+                "struct L { float4 p [[position]]; uint l [[render_target_array_index]]; };\n"
+                "vertex L vl(I in [[stage_in]], uint id [[vertex_id]]) { L o; o.p = float4(id & 1, id >> 1, 0, in.a.w); o.l = id / 3; return o; }\n" options:nil error:&err], @"trim_layer_lib");
+            MTLRenderPipelineDescriptor *d_lay = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll, 1);
+            d_lay.vertexFunction = test_fn(ll, @"vl", 1); d_lay.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+            MTL4RenderPipelineDescriptor *b4_lay = pso_desc4(d_lay, 1, 0);
 
             int saved_trim = g_arch_trim;
             const char *saved_trim_env = getenv("DM_PSO_ARCH_TRIM");
@@ -2661,6 +2668,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             g_arch_trim = -1;
             NSSet<NSString *> *before_t = [NSSet setWithArray:archive_files(g_arch_dir)];
             int cap_t = 0; id ps_t = b4_trim ? arch_capture(b4_trim, &err, 1, &cap_t) : nil;
+            int cap_lt = 0; id pl_t = b4_lay ? arch_capture(b4_lay, &err, 1, &cap_lt) : nil;
             arch_flush_wait();
             NSMutableSet<NSString *> *new_t = [NSMutableSet setWithArray:archive_files(g_arch_dir)];
             [new_t minusSet:before_t];
@@ -2669,36 +2677,41 @@ int main(int argc, char **argv) { @autoreleasepool {
             uint32_t trimmed_magic = 0;
             if (trimmed_data.length >= 4) memcpy(&trimmed_magic, trimmed_data.bytes, 4);
             EXPECT("arch trim: trimmed flush wrote bare MH_MAGIC_64 archive", 1,
-                   ps_t != nil && cap_t == 1 && trimmed_data.length > 0 && trimmed_magic == MH_MAGIC_64);
+                   ps_t != nil && cap_t == 1 && pl_t != nil && cap_lt == 1 && new_t.count == 1 && trimmed_data.length > 0 && trimmed_magic == MH_MAGIC_64);
             EXPECT("arch trim: trimming marker cleaned up after success", 0,
                    access(arch_trim_marker().fileSystemRepresentation, F_OK) == 0);
 
-            // Untrimmed (DM_PSO_ARCH_TRIM=0) flush of the same pipeline: larger container with bitcode intact.
+            // Untrimmed (DM_PSO_ARCH_TRIM=0) flush of the same pipelines: larger container with bitcode intact.
             setenv("DM_PSO_ARCH_TRIM", "0", 1);
             g_arch_trim = -1;
             NSSet<NSString *> *before_u = [NSSet setWithArray:archive_files(g_arch_dir)];
             int cap_u = 0; id ps_u = b4_trim ? arch_capture(b4_trim, &err, 1, &cap_u) : nil;
+            int cap_lu = 0; id pl_u = b4_lay ? arch_capture(b4_lay, &err, 1, &cap_lu) : nil;
             arch_flush_wait();
             NSMutableSet<NSString *> *new_u = [NSMutableSet setWithArray:archive_files(g_arch_dir)];
             [new_u minusSet:before_u];
             NSString *whole_path = new_u.anyObject ? [g_arch_dir stringByAppendingPathComponent:new_u.anyObject] : nil;
             NSData *whole_data = whole_path ? [NSData dataWithContentsOfFile:whole_path] : nil;
             EXPECT("arch trim: trimmed file is strictly smaller than untrimmed", 1,
-                   ps_u != nil && cap_u == 1 && whole_data.length > trimmed_data.length);
+                   ps_u != nil && cap_u == 1 && pl_u != nil && cap_lu == 1 && whole_data.length > trimmed_data.length);
 
             // Reopen the trimmed file: direct lookup and lookupArchives hit succeed; fixed-state mismatch through
             // lookupArchives returns a clean error without crashing MTLCompilerService, and plain compile recovers.
             id<MTL4Archive> ta = trimmed_path ? arch_open(trimmed_path, &err) : nil;
             id<MTLFunction> tkeep[3] = {nil, nil, nil};
             id ps_dir = (ta && arch_prep_desc(b4_trim, tkeep)) ? [ta newRenderPipelineStateWithDescriptor:b4_trim error:nil] : nil;
+            id<MTLFunction> lkeep[3] = {nil, nil, nil};
+            id pl_dir = (ta && arch_prep_desc(b4_lay, lkeep)) ? [ta newRenderPipelineStateWithDescriptor:b4_lay error:nil] : nil;
             MTL4CompilerTaskOptions *topts = [MTL4CompilerTaskOptions new];
             topts.lookupArchives = ta ? @[ta] : @[];
             NSError *hit_err = nil, *mis_err = nil, *rec_err = nil;
             uint64_t deaths_before = atomic_load(&g_arch_deaths);
             id ps_lk = ta ? [saved_comp4 newRenderPipelineStateWithDescriptor:b4_trim compilerTaskOptions:topts error:&hit_err] : nil;
+            id pl_lk = ta ? [saved_comp4 newRenderPipelineStateWithDescriptor:b4_lay compilerTaskOptions:topts error:&hit_err] : nil;
             id ps_mis = ta ? [saved_comp4 newRenderPipelineStateWithDescriptor:b4_mis compilerTaskOptions:topts error:&mis_err] : nil;
             id ps_rec = ps_mis ?: [saved_comp4 newRenderPipelineStateWithDescriptor:b4_mis compilerTaskOptions:nil error:&rec_err];
             EXPECT("arch trim: direct and lookupArchives hit on trimmed file", 1, ta != nil && ps_dir != nil && ps_lk != nil);
+            EXPECT("arch trim: the same for a vertex function that writes the layer", 1, pl_dir != nil && pl_lk != nil);
             EXPECT("arch trim: fixed-state mismatch through lookupArchives does not crash compiler service", 1,
                    (ps_mis != nil || (mis_err != nil && !err_compiler_died(mis_err))) && atomic_load(&g_arch_deaths) == deaths_before);
             id<MTLRenderPipelineState> ps_spec = ps_rec ? [saved_comp4 newRenderPipelineStateBySpecializationWithDescriptor:pso_desc4(d_mis, 0, 0) pipeline:ps_rec error:&rec_err] : nil;

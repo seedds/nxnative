@@ -952,10 +952,15 @@ static void rh_trim(void) { rh_trim_n(0, NULL); }
 typedef struct { uint64_t total, free, wired, compressed, file, purgeable; int ok; } sys_mem_t;
 static sys_mem_t sys_mem(void) {
     sys_mem_t m = {0}; vm_statistics64_data_t v; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT; uint64_t total = 0; size_t tl = sizeof total;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n) != KERN_SUCCESS) return m;
+    mach_port_t host = mach_host_self();
+    if (!MACH_PORT_VALID(host)) return m;
+    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) return m;
     sysctlbyname("hw.memsize", &total, &tl, NULL, 0);
     uint64_t pg = vm_kernel_page_size;
-    m.total = total >> 20; m.free = ((uint64_t)v.free_count + v.speculative_count) * pg >> 20; m.wired = (uint64_t)v.wire_count * pg >> 20;
+    // HOST_VM_INFO64 already includes speculative pages in free_count.
+    m.total = total >> 20; m.free = (uint64_t)v.free_count * pg >> 20; m.wired = (uint64_t)v.wire_count * pg >> 20;
     m.compressed = (uint64_t)v.compressor_page_count * pg >> 20; m.file = (uint64_t)v.external_page_count * pg >> 20; m.purgeable = (uint64_t)v.purgeable_count * pg >> 20; m.ok = 1;
     return m;
 }

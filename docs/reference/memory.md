@@ -950,6 +950,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Result on Ocarina of Time:** 16 GB M4 (Hyrule Field route, [PR #2270](https://github.com/seedds/nxnative/pull/2270)): two trims freed 481 textures (119 MB) and 577 textures (215 MB), residency set 3,487 → 3,163 MB; 8 GB iPhone 17 (Hyrule Field → Kakariko Village, [PR #2566](https://github.com/seedds/nxnative/pull/2566)): freed 206 MB of old-area uploaded textures on transition with frame time unchanged.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (v131072, 2026-11-11).
 
+### System memory reports count speculative pages twice
+
+- **Symptom:** the NVN system memory and pressure logs overstate free memory. Each sample also leaves one more send right reference to the host port, even when the log line is suppressed.
+- **Cause:** `sys_mem` added `speculative_count` to `free_count`, which already includes those pages in Mach's `HOST_VM_INFO64`. It passed the result of `mach_host_self()` directly to `host_statistics64` and never released it.
+- **Fix:** use `free_count` alone and drop the port reference after the query, including on failure. Only the reported figure changes. The residency budget, pressure thresholds and memory watchdog use other inputs.
+- **Found on:** while checking the [Resident Evil Requiem](../../dm/games/0400A58024718000/README.md#found-on-this-game) pressure log from [issue #4099](https://github.com/seedds/nxnative/issues/4099) for [issue #2975](https://github.com/seedds/nxnative/issues/2975). Reproduced in `t_pkg_evict` on a Mac.
+
 ### Memory pools nothing gave an address to stay out of the raw pool table
 
 - **Symptom:** a Switch 2 game goes past Metal's recommended working set while its first 3D scene loads: `Insufficient Memory` command buffer errors, then a hung Mac. Ocarina of Time on a 16 GB Mac: 12 GB and more wired, once a kernel panic in `IOGPUGroupMemory.cpp` at 14.7 GB wired.

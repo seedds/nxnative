@@ -131,14 +131,10 @@ static inline uint64_t dm_fg_phase_credit(uint64_t sample_prefix, uint64_t live_
 
 // Timing markers use a GPU counter clock. Keep durations separate from
 // absolute presentation times. Reject invalidated and unwritten counters.
-static inline int dm_fg_phase_ns(uint64_t a, uint64_t b, uint64_t c, uint64_t hz,
-                                 uint64_t *interp, uint64_t *scale) {
-    if (!interp || !scale || !hz || !a || !(a < b && b < c) ||
-        c == UINT64_MAX || c-a >= hz) return 0;
-    uint64_t i = (uint64_t)((b-a)*(1e9/(double)hz));
-    uint64_t j = (uint64_t)((c-b)*(1e9/(double)hz));
-    if (!i || !j) return 0;
-    *interp=i; *scale=j; return 1;
+static inline int dm_fg_phase_ns(uint64_t a, uint64_t b, uint64_t hz, uint64_t *duration) {
+    if (!duration || !hz || !a || b <= a || b == UINT64_MAX || b-a >= hz) return 0;
+    *duration = (uint64_t)((b-a)*(1e9/(double)hz));
+    return *duration != 0;
 }
 
 typedef enum {

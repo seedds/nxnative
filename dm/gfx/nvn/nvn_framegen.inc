@@ -34,7 +34,7 @@ static _Atomic uint64_t g_fg_prefix_used, g_fg_overlap_capped;
 static _Atomic int g_fg_fallback;
 static uint64_t g_fg_reserved_epoch, g_fg_reserved_real_ns; // g_pq_mu; protects pair order before presented callbacks
 enum { FG_COST_COMPOSITION, FG_COST_PRESENTATION, FG_COST_COUNT };
-static struct { uint64_t end, interp, scale, samples; } g_fg_mfx; // g_pq_mu
+static struct { uint64_t end, combined, samples; NSUInteger iw, ih, ow, oh; } g_fg_mfx; // g_pq_mu
 static dm_fg_cost g_fg_cost[FG_COST_COUNT]; // g_pq_mu; unmeasured scopes remain zero
 static void fg_cost_note(unsigned scope, uint64_t attempt, double start, double end) {
     if (scope>=FG_COST_COUNT || !isfinite(start) || !isfinite(end) || !(start>0 && end>start) || end>(double)UINT64_MAX/1e9) return;
@@ -296,17 +296,19 @@ static void fg_barrier(void) {   // as up_mfx_encode: MetalFX opens encoders of 
 // lifetime. Never resolve or reuse it until the tagged frame has retired.
 static id<MTL4CounterHeap> g_fg_phase_heap;
 static uint64_t g_fg_phase_pending, g_fg_phase_next;
+static NSUInteger g_fg_phase_iw, g_fg_phase_ih, g_fg_phase_ow, g_fg_phase_oh;
 static id<MTL4CounterHeap> fg_phase_begin(uint64_t frame, uint64_t attempt) {
     if (!frame || g_fg_phase_pending || attempt < g_fg_phase_next || rec_on()) return nil;
     if (!g_fg_phase_heap) {
         MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
-        hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 3;
+        hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 2;
         NSError *err = nil;
         g_fg_phase_heap = [g_dev newCounterHeapWithDescriptor:hd error:&err];
         if (!g_fg_phase_heap) { g_fg_phase_next = UINT64_MAX; return nil; }
     }
-    [g_fg_phase_heap invalidateCounterRange:NSMakeRange(0,3)];
+    [g_fg_phase_heap invalidateCounterRange:NSMakeRange(0,2)];
     g_fg_phase_pending = frame;
+    g_fg_phase_iw=FG.iw; g_fg_phase_ih=FG.ih; g_fg_phase_ow=FG.ow; g_fg_phase_oh=FG.oh;
     g_fg_phase_next = attempt + 16;
     return g_fg_phase_heap;
 }
@@ -315,14 +317,15 @@ static void fg_phase_poll(uint64_t frame) {
     if (!g_fg_phase_pending || frame <= g_fg_phase_pending ||
         mtl_gpu_done(g_fg_phase_pending, &end) != 1) return;
     g_fg_phase_pending = 0;
-    NSData *d = [g_fg_phase_heap resolveCounterRange:NSMakeRange(0,3)];
+    NSData *d = [g_fg_phase_heap resolveCounterRange:NSMakeRange(0,2)];
     const MTL4TimestampHeapEntry *t = d.bytes;
-    uint64_t interp, scale;
-    if (!end || !t || d.length < 3*sizeof *t ||
-        !dm_fg_phase_ns(t[0].timestamp,t[1].timestamp,t[2].timestamp,
-                        [g_dev queryTimestampFrequency],&interp,&scale)) return;
+    uint64_t combined;
+    if (!end || !t || d.length < 2*sizeof *t ||
+        !dm_fg_phase_ns(t[0].timestamp,t[1].timestamp,
+                        [g_dev queryTimestampFrequency],&combined)) return;
     pthread_mutex_lock(&g_pq_mu);
-    g_fg_mfx.end=end; g_fg_mfx.interp=interp; g_fg_mfx.scale=scale; g_fg_mfx.samples++;
+    g_fg_mfx.end=end; g_fg_mfx.combined=combined; g_fg_mfx.samples++;
+    g_fg_mfx.iw=g_fg_phase_iw; g_fg_mfx.ih=g_fg_phase_ih; g_fg_mfx.ow=g_fg_phase_ow; g_fg_mfx.oh=g_fg_phase_oh;
     pthread_mutex_unlock(&g_pq_mu);
 }
 
@@ -395,9 +398,12 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
     for (int n=0;n<FG_COST_COUNT;n++)
         tail += dm_fg_cost_fresh(&g_fg_cost[n],now,max_age) ? g_fg_cost[n].duration_ns : 750000;
     int recent = g_fg_mfx.end && g_fg_mfx.end <= now && now-g_fg_mfx.end <= max_age &&
-                 FG.iw == cw && FG.ih == ch && FG.ow == ow && FG.oh == oh;
-    uint64_t scale = recent ? g_fg_mfx.scale : 1250000;
-    uint64_t reserve = recent ? g_fg_mfx.interp + scale + 500000 :
+                 g_fg_mfx.iw == cw && g_fg_mfx.ih == ch && g_fg_mfx.ow == ow && g_fg_mfx.oh == oh;
+    // A timestamp waits for earlier work but later work can overlap it.
+    // Only use the combined interval. A sample from an unscaled warmup
+    // still needs a separate budget for the missing spatial upscale.
+    uint64_t scale = 1250000;
+    uint64_t reserve = recent ? g_fg_mfx.combined + 500000 :
                        cw*ch >= 1920*1080 ? 11500000 : 8000000;
     pthread_mutex_unlock(&g_pq_mu);
     // Warmup encodes deliberately skip the unused secondary upscale.
@@ -528,7 +534,6 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
             fi.nearPlane = nearp; fi.farPlane = farp; fi.fieldOfView = fov; fi.aspectRatio = aspect; fi.depthReversed = NO; fi.shouldResetHistory = reset;
             if (marks) [cb writeTimestampIntoHeap:marks atIndex:0];
             [fi encodeToCommandBuffer:cb];
-            if (marks) [cb writeTimestampIntoHeap:marks atIndex:1];
         });
         FG.last_encoded_frame=f;
         }
@@ -539,7 +544,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the generated scene through the game's own upscale, a second time
             sc.colorTexture = gen; sc.outputTexture = gup; sc.inputContentWidth = cw; sc.inputContentHeight = ch;
             [sc encodeToCommandBuffer:cb];
-            if (marks) [cb writeTimestampIntoHeap:marks atIndex:2];
+            if (marks) [cb writeTimestampIntoHeap:marks atIndex:1];
         });
         }
         g_last_end_relaxed = 0; args_dirty_all(); g_pso_dirty = g_dss_dirty = 1;
@@ -701,12 +706,12 @@ static void fg_shown(int gen, double tt, double tin) {
         dm_fg_cost cost[FG_COST_COUNT];
         pthread_mutex_lock(&g_pq_mu);
         memcpy(cost,g_fg_cost,sizeof cost);
-        uint64_t sampled=g_fg_mfx.end, interp=g_fg_mfx.interp, scale=g_fg_mfx.scale, count=g_fg_mfx.samples;
+        uint64_t sampled=g_fg_mfx.end, combined=g_fg_mfx.combined, count=g_fg_mfx.samples;
         pthread_mutex_unlock(&g_pq_mu);
         uint64_t now=(uint64_t)(CACurrentMediaTime()*1e9);
         int fresh = sampled && sampled<=now && now-sampled<=1000000000;
-        MLOG("frame generation GPU scopes (latest completed, -1 unknown/stale): interpolation %.3f ms, reconstruction %.3f ms, composition %.3f ms, presentation %.3f ms; %llu MetalFX timestamp samples",
-             fresh?interp/1e6:-1.0, fresh?scale/1e6:-1.0,
+        MLOG("frame generation GPU scopes (latest completed, -1 unknown/stale): interpolation + reconstruction %.3f ms, composition %.3f ms, presentation %.3f ms; %llu MetalFX timestamp samples",
+             fresh?combined/1e6:-1.0,
              dm_fg_cost_fresh(&cost[0],now,1000000000)?cost[0].duration_ns/1e6:-1.0,
              dm_fg_cost_fresh(&cost[1],now,1000000000)?cost[1].duration_ns/1e6:-1.0,
              (unsigned long long)count);

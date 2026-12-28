@@ -240,10 +240,10 @@ static void phase_timing(void) {
     CHECK(dm_fg_phase_credit(5,15,30,8)==5,"larger current prefix cannot consume the estimated tail");
     CHECK(dm_fg_phase_credit(27,25,30,8)==22,"protect the full downstream reserve");
     CHECK(!dm_fg_phase_credit(27,25,8,10) && !dm_fg_phase_credit(0,25,30,8),"unknown phase or insufficient sample has zero credit");
-    uint64_t a=0,b=0;
-    CHECK(dm_fg_phase_ns(500,192500,216500,24000000,&a,&b) && a==8000000 && b==1000000,"MetalFX counter ticks convert independently");
-    CHECK(!dm_fg_phase_ns(0,200,300,24000000,&a,&b) && !dm_fg_phase_ns(100,200,UINT64_MAX,24000000,&a,&b),"invalidated counters");
-    CHECK(!dm_fg_phase_ns(100,300,200,24000000,&a,&b) && !dm_fg_phase_ns(100,200,300,0,&a,&b),"invalid order or frequency");
+    uint64_t duration=0;
+    CHECK(dm_fg_phase_ns(500,216500,24000000,&duration) && duration==9000000,"combined MetalFX counter window");
+    CHECK(!dm_fg_phase_ns(0,200,24000000,&duration) && !dm_fg_phase_ns(100,UINT64_MAX,24000000,&duration),"invalidated counters");
+    CHECK(!dm_fg_phase_ns(300,200,24000000,&duration) && !dm_fg_phase_ns(100,200,0,&duration),"invalid order or frequency");
     CHECK(dm_fg_work_deadline(125,100,33,0)==133 && dm_fg_work_deadline(125,100,33,1)==133,"non-presenting history fits the real period");
     CHECK(dm_fg_work_deadline(125,100,33,2)==125 && dm_fg_work_deadline(125,100,33,4)==125,"all visible candidates must meet their immutable tick");
     CHECK(!dm_fg_work_deadline(90,100,33,0) && !dm_fg_work_deadline(0,100,33,0) && !dm_fg_work_deadline(UINT64_MAX,UINT64_MAX-5,33,0),"warmup never revives invalid timing");

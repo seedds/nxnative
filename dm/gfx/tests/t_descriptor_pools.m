@@ -607,7 +607,11 @@ static void full_size_pools(void) {
     CHECK(h_nvnTexturePoolGetSize(&tp[other]) == 0 && nvn_dpool_base(&tp[other], 1) == 0 && !g_treg[base[other] + 3].ok && g_treg[base[last] + 3].ok && g_treg[base[last] + 30000].ok && g_treg[base[third] + 3].ok, "finalizing one clears its own registrations only and resets its base");
     CHECK(h_nvnTexturePoolInitialize(&tp[other], NULL, 0, 1 << 20) && !g_treg[nvn_dpool_base(&tp[other], 1) + 3].ok, "its next lifetime starts empty");
     for (int i = 0; i < 3; i++) h_nvnTexturePoolFinalize(&tp[i]);
-    CHECK(h_nvnTexturePoolInitialize(&tp[0], NULL, 0, 256) && nvn_dpool_base(&tp[0], 1) == 0, "with every pool finalized the table is free again"); h_nvnTexturePoolFinalize(&tp[0]);
+    CHECK(h_nvnTexturePoolInitialize(&tp[0], NULL, 0, moved + 32) && nvn_dpool_base(&tp[0], 1) == 0, "with every pool finalized the table is free again");
+    REG(0, moved + 11, 0);
+    CHECK(!pool_seen(moved + 11) && !pool_seen_t(moved + 11, d3), "a new pool registering an old pool's marked empty slot does not inherit its read marks");
+    h_nvnTexturePoolFinalize(&tp[0]);
+    CHECK(h_nvnTexturePoolInitialize(&tp[0], NULL, 0, 256) && nvn_dpool_base(&tp[0], 1) == 0, "a smaller pool reuses the freed range at base 0"); h_nvnTexturePoolFinalize(&tp[0]);
     #undef REG
     for (int i = 0; i < N; i++) mtl_tex_release(&t[i]);
     mtl_pool_del(mem); mtl_drain(); munmap(mem, N * STEP);

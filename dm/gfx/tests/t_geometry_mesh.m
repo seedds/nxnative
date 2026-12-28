@@ -224,6 +224,15 @@ int main(int argc, char **argv) { @autoreleasepool {
         p_draw d = {.prim = 4, .first = 0, .count = 3, .instances = 1};
         EXPECT("a lean pair with no mesh library takes the compute path", 1, geo_mesh_fn(mr_nolib, &d, NULL) == nil && g_geo_why == GCP_NOLIB);
         EXPECT("for every draw", 1, geo_mesh_fn(mr_nolib, &d, NULL) == nil);
+        // Indirect draws record count == 0; topology is checked before indirectness and direct count
+        p_draw d_ind = {.prim = 4, .count = 0, .instances = 1, .ind = 0x1000};
+        p_draw_idx di_ind = {.prim = 4, .itype = 2, .count = 0, .instances = 1, .ind = 0x1000};
+        p_draw d_short = {.prim = 4, .count = 2, .instances = 1};
+        p_draw d_pt_ind = {.prim = 0, .count = 0, .instances = 1, .ind = 0x1000};
+        EXPECT("indirect triangle list is classified as indirect", 1, geo_mesh_fn(mr_nolib, &d_ind, NULL) == nil && g_geo_why == GCP_IND);
+        EXPECT("indirect indexed triangle list is classified as indirect", 1, geo_mesh_fn(mr_nolib, NULL, &di_ind) == nil && g_geo_why == GCP_IND);
+        EXPECT("short direct triangle list is classified as short", 1, geo_mesh_fn(mr_nolib, &d_short, NULL) == nil && g_geo_why == GCP_SHORT);
+        EXPECT("indirect point list is classified as not a triangle list", 1, geo_mesh_fn(mr_nolib, &d_pt_ind, NULL) == nil && g_geo_why == GCP_PRIM);
         NSString *t = [NSString stringWithContentsOfFile:@(record) encoding:NSUTF8StringEncoding error:nil] ?: @"";
         EXPECT("the pipeline record holds its G row once", 1, (int)[t componentsSeparatedByString:@"G\t7e57000000000d00\t7e57000000000b00\n"].count - 1);
         EXPECT("and none for the pair with a mesh library", 0, (int)[t rangeOfString:@"G\t7e57000000000a00"].length);

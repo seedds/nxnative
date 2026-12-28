@@ -1303,6 +1303,13 @@ Games read this count as a position in their own command memory and size their h
 - **Check:** `t_nvn` verifies both the unchanged mip geometry and the newly tracked span. An ordered buffer copy between reads of an untracked texture forces a fresh upload. Repeated reads on either side of the copy reuse their upload, and the next submission sees the CPU write. `t_initial_uncached` reads untracked storage through a texture ID.
 - **Found on:** [STORY OF SEASONS: Grand Bazaar](../../dm/games/0100DAE01E4C8000/README.md#found-on-this-game), [issue #3459](https://github.com/seedds/nxnative/issues/3459).
 
+### A zero count with dirty-page checking off
+
+- **Symptom:** the `packaged textures` summary says `missed 0 (cumulative)` even on a run that never checked for missed CPU writes.
+- **Cause:** only `DM_NVN_DIRTYCHECK` compares the bytes on a clean hit with the uploaded content. The summary always printed the counter, which starts at zero.
+- **Fix:** print `missed (not checked)` when the diagnostic is off. Set `DM_NVN_DIRTYCHECK=1` to get the cumulative count. The check skips retained content, sparse pools and textures with GPU stores. It also disables sub-region staging, so compare the same route with care.
+- **Found on:** the log in [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game) [issue #4597](https://github.com/seedds/nxnative/issues/4597) prompted the check. The flicker remains open.
+
 ### Writes beside a packaged texture in a shared host page
 
 - **Symptom:** packaged textures re-uploaded at every use with unchanged content; upload staging and frame times rising.

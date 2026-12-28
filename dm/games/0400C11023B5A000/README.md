@@ -21,6 +21,7 @@ A Switch 2 game: base `v0` (`1.0.3`), SDK `21.4.2` built for the Switch 2 (`Ounc
 
 ## Found on this game
 
+- [A zero count with dirty-page checking off](../../../docs/reference/nvn-objects.md#a-zero-count-with-dirty-page-checking-off) — how to read the packaged texture summary in [#4597](https://github.com/seedds/nxnative/issues/4597). The jungle flicker is still open.
 - [id Tech IDCL v13 shader archives](../../../docs/reference/shaders.md#id-tech-idcl-v13-shader-archives) — IDCL v13 `.resources` / `.pack` parsing in `dm/gfx/tools/idcl.py` and `shader_split.py`.
 - [NVN2 ray-tracing sharded VFT dispatch, null SBT records, and lazy active-membership compilation](../../../docs/reference/shaders.md#nvn2-ray-tracing-sharded-vft-dispatch-null-sbt-records-and-lazy-active-membership-compilation) — O(1) indirect VFT dispatch, pure-SSA null Miss/Hit SBT record handling (`DMSH_CHAIN = b28212b162f0`), lazy active-membership RT VFT compilation, `callableDepth <= 31` when unused, and sparse virtual SBT ranges.
 - [NVN2 acceleration-structure relocation, extended API stubs, and pooled RT fault buffers](../../../docs/reference/nvn-objects.md#nvn2-acceleration-structure-relocation-extended-api-stubs-and-pooled-rt-fault-buffers) — 2-arg `nvnCommandBufferRelocateAccelerationStructure`, 7 NVN2 APIs, `as_note_b2b` in `OP_COPY_B2B`, and dedicated 16-byte RT fault buffer ring preventing `arena_alloc` reuse races before `g_commit_blocks`.

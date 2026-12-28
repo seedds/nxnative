@@ -18,7 +18,7 @@
 #   without keyboard input a missing value is not asked for but reported as an error; exit code 0 on success, 1 on error, 130 when interrupted, 143 when stopped by SIGTERM, 129 when the terminal closed (SIGHUP)). Command-line options entered in Spyder's run configuration work the same way.
 # Uses only three things: this repository, a folder holding one game's NSPs (the base game, with or without an update; DLC NSPs, when present, are packed too and unlock the add-on content already in the game), and prod.keys.
 #   Instead of NSPs, the folder may hold the game's files as a dump (base/, updates/<version>/, dlc/; scripts/pack_dump.py lists the layout): that needs no prod.keys. A game with no profile is surveyed from those files. A dump may include extracted Control metadata (control/ or control/Acd_1/); otherwise the name comes from the profile (a provisional one takes the folder's name), and the app has no icon unless --icon / ICON gives it one (--fallback-icon / FALLBACK_ICON: only when the game has none); a Mac app rebuilt in place keeps the icon it had.
-#   Or the folder may hold the game in NUP containers (.nup files: base game, updates and DLC, together or in files of their own; scripts/pack_nup.py), or one .nup file may be given in its place: it needs no prod.keys, like a dump; a game with no profile is surveyed from the container's files (its newest version's code modules and RomFS file headers),
+#   Or the folder may hold the game in NUP containers (.nup files: base game, updates and DLC, together or in files of their own; scripts/pack_nup.py), or one .nup file may be given in its place: it needs no prod.keys, like a dump; a game with no profile is surveyed from the container's files (the selected version's code modules and RomFS file headers),
 #   and its RomFS images are written straight from it; the name, display version and icon come from the NACP and icon it carries, else as for a dump (its name record is a packer's label, not the game's), and --icon / ICON gives the app an icon when it carries none.
 #   An existing build folder (holding extract/v*/ExeFS and RomFS.img, with no package, NUP or dump beside them) is an input too: it needs no prod.keys, is also the work folder (--work-dir must be omitted or match it), keeps extract/ untouched in place, and reuses existing aoc/*.img files. The repository's profile is still preferred when one exists; a build-local provisional profile is reused only when the repository has none.
 #   The newest version in the folder is packed. A version the profile registers (when its shader tables cover it and every version in shader_versions is in the folder) is built from the profile as it is; any other
@@ -864,6 +864,13 @@ def nsp_versions(fam):
     return out
 
 
+def input_version(have, requested):
+    version = requested or max(have, key=vnum)
+    if version not in have:
+        raise BuildError(f"requested version {version} is not in the input folder; available: {', '.join(sorted(have, key=vnum))}")
+    return version
+
+
 def pick_nsps(fam, have, versions):
     """For each version to extract, (base game, update or None): the base game's own version (v0 for most) = the base game alone, v<N> = the base game + the update with version
     number N (nsp_versions). A NUP may have no base game: (None, update)"""
@@ -939,6 +946,7 @@ def code_modules(fam, k, dst):   # the ExeFS of a NUP package or a dump's versio
     if fam.get('dump'):
         if pack_dump.has_code(k): pack_dump.exefs(k / 'exefs', dst)
         return
+    if k.exefs == pack_nup.NO_DIR: return
     try: pack_nup.exefs(k, dst)
     except pack_nup.Error as e: raise BuildError(str(e)) from e
 
@@ -1027,8 +1035,10 @@ def survey_nup(n, k, base, out):
     """A NUP package's files as nx_extract --manifest leaves an NSP's for the survey, without writing the RomFS: out/ExeFS, out/romfs_manifest.tsv (path, size and first 32 bytes of every
     RomFS file, then the other programs' files it lacks, tagged program:<index> in an optional fourth column so romfs_marker stays in the packed program's own RomFS), out/romfs_nro (the NRO
     modules, whole: their imports decide the graphics API and the modules) and the package's control data, else its base game's. Returns the files listed"""
-    out.mkdir(parents=True)
-    try: pack_nup.exefs(k, out / 'ExeFS')
+    try:
+        pack_nup.require_code(k)
+        out.mkdir(parents=True)
+        pack_nup.exefs(k, out / 'ExeFS')
     except pack_nup.Error as e: raise BuildError(str(e)) from e
     rows, seen = [], set()
     def walk(ks, scope=''):
@@ -1064,15 +1074,16 @@ def check_versions_aarch64(dirs, logs, g, name):   # every extracted version of 
                       f'; game profile {g.id} registers {", ".join(other)}: pack {"that version" if len(other) == 1 else "one of those versions"} (-p / PACKAGE) with its update in the folder' if other else '')
 
 
-def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
+def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None, requested=None):
+    have = nsp_versions(fam)
+    version = input_version(have, requested)
+    upd = have[version]
     nup, dump, existing = fam.get('nup'), fam.get('dump'), fam.get('extracted')
     work = (nsp_dir.parent if existing else (home or nsp_dir)) / f'{app:016X}_survey'; logs, ex = work / 'logs', work / 'extract'
     say(f'no game profile for {app:016X}: surveying first')
-    files = nup or dump or existing   # a NUP's, dump's or existing build's newest version: its files are read as they are, with no nx_extract
+    files = nup or dump or existing   # read the selected version's files directly, without nx_extract
     PROG.plan(3)   # the manifest, the code modules (reading them, then the rewrite-site census), the imports
     if not files: nx = find_nx_extract(repo, env)
-    ups = sorted(fam['updates'], key=lambda u: u[0] or 0)
-    upd = ups[-1][1] if ups else None
     tmp = work / 'extract.partial'; rmtree(tmp)
     def listed():   # files in the manifest so far
         try: return {'done': (tmp / 'romfs_manifest.tsv').read_bytes().count(b'\n'), 'unit': 'files'}
@@ -1099,14 +1110,15 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
     check_aarch64(ex / 'ExeFS', f'{title or "?"} ({app:016X})')
     F = pg.facts_of(ex / 'ExeFS', ex / 'romfs_manifest.tsv'); mods, rom = F['mods'], F['romfs']   # dm/games/profile_guess.py: what the code modules and the RomFS show
     R = [f'# Survey: {title or "?"} ({app:016X})', '', f'- display version: {dv or "?"}']
+    used = ' (used for this survey)'
     if fam['base'] is not None:
         name, b = package_size(fam, fam['base'])
-        R.append(f'- base: `{name}` ({b / 2**30:.2f} GB)')
+        R.append(f'- base: `{name}` ({b / 2**30:.2f} GB){used if upd is None else ""}')
     else:
         R.append('- base: none (the update is the whole game)')
-    for v, p in ups:
+    for v, p in sorted(fam['updates'], key=lambda u: u[0] or 0):
         name, b = package_size(fam, p)
-        R.append(f'- update: `{name}` (v{v}, {b / 2**30:.2f} GB){" (used for this survey)" if p is upd else ""}')
+        R.append(f'- update: `{name}` (v{v}, {b / 2**30:.2f} GB){used if p is upd and v == vnum(version) else ""}')
     for _, _, p in fam['dlc']:
         name, b = package_size(fam, p)
         gb = b / 2**30
@@ -1201,8 +1213,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
     (work / 'survey.md').write_text('\n'.join(R) + '\n')
     for n in notes: say(n)
     say(f'survey report: {work / "survey.md"}')
-    upv = ups[-1][0] if ups else None
-    return {'F': F, 'name': title, 'display': dv or '?', 'version': f'v{fam.get("base_version", 0)}' if upd is None else f'v{upv}'}   # the names nsp_versions gives
+    return {'F': F, 'name': title, 'display': dv or '?', 'version': version}
 
 
 # ---- Provisional profile (a game with no profile in dm/games) ----
@@ -4988,9 +4999,7 @@ def report_profile_status(g, reg, pkg_ver, derived, provisional, artifact='IPA',
 
 def provisional_version(have, builds, requested, profile_root):
     """Select from actual inputs; a stale survey fails without deleting user data."""
-    version = requested or max(have, key=vnum)
-    if version not in have:
-        raise BuildError(f"requested version {version} is not in the input folder; available: {', '.join(sorted(have, key=vnum))}")
+    version = input_version(have, requested)
     if version not in builds:
         raise BuildError(f"cached provisional profile describes {', '.join(builds)}, but inputs select {version}. "
                          f"Preserving the existing profile at {profile_root}. Use --profile-out with a new empty folder "
@@ -5127,6 +5136,7 @@ def _main(args, cleanup):
     overlay_spec = resolve_romfs_overlays(romfs_overlay)
     if overlay_spec: say(f'RomFS overlay folders: {overlay_spec}' if mac and not mac_pack else f'mod folders packed into the app: {overlay_spec}')
     want = args.title_id or TITLE_ID
+    requested = args.package or PACKAGE
     if want and not re.fullmatch(r'[0-9A-Fa-f]{16}', want): raise BuildError(f'--title-id / TITLE_ID takes a title ID, 16 hex digits: {want}')
     expect_raw = (getattr(args, 'expect_title_id', None) or '').strip()
     if expect_raw and not re.fullmatch(r'[0-9A-Fa-f]{16}', expect_raw): raise BuildError(f'--expect-title-id takes a title ID, 16 hex digits: {expect_raw}')
@@ -5157,7 +5167,7 @@ def _main(args, cleanup):
                     + (f'; its program(s) {listed(True)} go into the app as programs of their own, with their own RomFS' if apart else '') + ', --program picks another')
         if fam['base'] is None: say(pack_nup.NO_BASE)
     elif dump:
-        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE, explicit_program, packed_with)
+        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, requested, explicit_program, packed_with)
         if expect_tid is not None and app != expect_tid:
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
         if aoc_dir is not None and fam['dlc']:
@@ -5198,7 +5208,11 @@ def _main(args, cleanup):
         if (pdir / f'{app:016X}' / 'game.tsv').exists() and not (args.survey_only or SURVEY_ONLY):
             say(f'no game profile for {app:016X}: reusing the provisional profile from the last run (delete it to survey again)')
         else:
-            facts = survey(nsp_dir, app, fam, keys, repo, py, env, **({'home': root} if root else {}), **({'nsz': nsz} if nsz is not None else {}))
+            survey_options = {}
+            if root: survey_options['home'] = root
+            if nsz is not None: survey_options['nsz'] = nsz
+            if requested: survey_options['requested'] = requested
+            facts = survey(nsp_dir, app, fam, keys, repo, py, env, **survey_options)
             if args.survey_only or SURVEY_ONLY: return
             facts['survey'] = str((nsp_dir.parent if existing else home) / f'{app:016X}_survey' / 'survey.md')
             write_profile(pdir / f'{app:016X}', app, facts, program_of=(getattr(args, 'in_programs', None) or {}).get('program_of'))
@@ -5217,10 +5231,10 @@ def _main(args, cleanup):
     builds, need = g.builds(), g.words('shader_versions')
     have, derived = nsp_versions(fam), False
     if provisional:   # Do not silently pin a cached survey to an older input version.
-        pkg_ver = provisional_version(have, builds, args.package or PACKAGE, g.dir.parent)
+        pkg_ver = provisional_version(have, builds, requested, g.dir.parent)
     else:   # the newest version in the folder, or the one asked for. The profile is used as it is for a version it registers when its shader tables cover it and every version they were made from is there;
         # any other version (no update, another update, a registered update with its own shaders) is packed from a profile derived from it (derive_profile), with its own shaders
-        pkg_ver = args.package or PACKAGE or max(have, key=vnum)
+        pkg_ver = requested or max(have, key=vnum)
         if pkg_ver not in have: raise BuildError(f'the version to pack (-p / PACKAGE) is not in the folder, which holds {", ".join(sorted(have, key=vnum))}')
         derived = profile_derivation_reason(g, pkg_ver, have, alias=alias, app=app)
         if derived: say(f'{derived}: packing {pkg_ver} from a profile derived from it')
@@ -5525,7 +5539,7 @@ def _main(args, cleanup):
                 build_folder=disposable_work,
                 aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=None if kept else spare_icon,
                 app_name=args.app_name or APP_NAME, bundle_id=args.bundle_id or BUNDLE_ID,
-                package_version=args.package or PACKAGE, title_id=want, language=lang_in,
+                package_version=requested, title_id=want, language=lang_in,
                 exefs_patches=exefs_spec, romfs_overlay=overlay_spec, seen_shaders=seen_shaders, prebake=prebake, motion=motion,
                 keep_extracted=KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted,
                 allow_damaged=ALLOW_DAMAGED, allow_other_metal=ALLOW_OTHER_METAL,

@@ -48,6 +48,14 @@ class ProvisionalVersionSelection(unittest.TestCase):
     def test_current_profile_uses_numeric_newest_input(self):
         self.assertEqual(nsp.provisional_version({"v0": None, "v9": None, "v10": None}, {"v0": {}, "v9": {}, "v10": {}}, "", Path("cached-profile")), "v10")
 
+    def test_input_version_uses_numeric_max_and_rejects_missing(self):
+        have = {"v0": None, "v9": None, "v10": None}
+        self.assertEqual(nsp.input_version(have, ""), "v10")
+        self.assertEqual(nsp.input_version(have, None), "v10")
+        self.assertEqual(nsp.input_version(have, "v0"), "v0")
+        with self.assertRaisesRegex(nsp.BuildError, "not in the input folder"):
+            nsp.input_version(have, "v99")
+
 
 class Base(unittest.TestCase):
     def setUp(self):

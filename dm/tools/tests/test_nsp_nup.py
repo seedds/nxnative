@@ -1,5 +1,6 @@
 """NSP script with a NUP container (scripts/pack_nup.py): the container is read and checked, its versions and DLC packed into what the script's later steps read, its control data saved,
 and the script asks for no keys. The NUPs are written here (SPEC v1, https://github.com/a55uka/nup). The run stops at the prerequisite check; no game files, keys or Xcode needed."""
+import collections
 import contextlib
 import errno
 import hashlib
@@ -537,6 +538,99 @@ class Survey(Base):
              mock.patch.object(nsp, 'find_nx_extract', side_effect=AssertionError('built nx_extract')):
             self.assertEqual(nsp.same_build(self.dir, app, fam, None, REPO, {}), (prof, 'v0', 'ab' * 16))
         self.assertEqual(seen, ['cd' * 16, 'ab' * 16])
+
+    @staticmethod
+    def fake_facts(app, bid='00' * 16):
+        return {
+            'mods': {'main': {'kind': 'main', 'bid': bid, 'sizes': (0, 0, 0), 'bss': 0, 'imports': {'nvnBootstrapLoader'}, 'exports': set()}},
+            'romfs': {'n': 1, 'bytes': 4, 'tops': collections.Counter(), 'topb': collections.Counter(), 'dirs': collections.Counter(),
+                      'mags': collections.Counter(), 'magb': collections.Counter(), 'exts': collections.Counter(),
+                      'extb': collections.Counter(), 'extc': collections.Counter(), 'biggest': (4, 'dir/marker')},
+            'program': app, 'sdk': '16_2_0', 'sysres': 0, 'sdkver': {'16_2_0'}, 'comps': set(), 'unity': set(), 'markers': {}, 'glsl_src': 0, 'glslc': 0,
+        }
+
+    def test_survey_selects_requested_version_and_marks_report(self):
+        write_nup(self.path, [
+            (0, NEW, 0, version(main=b'c0', marker='base.bin', tid=NEW), tlv([(pack_nup.T_DISPLAY, b'1.0.0')])),
+            (1, NEW, VER, version(main=b'c1', marker='u1.bin', tid=NEW), tlv([(pack_nup.T_DISPLAY, b'1.1.0')])),
+            (1, NEW, 2 * VER, version(main=b'c2', marker='u2.bin', tid=NEW), tlv([(pack_nup.T_DISPLAY, b'1.2.0')])),
+        ])
+        app, fam = nsp.scan_nup([self.path]); self.addCleanup(fam['nup'].close)
+        def fake_run(cmd, log, **kw): log.parent.mkdir(parents=True, exist_ok=True); log.write_text('ok\n')
+        fake_pg = mock.Mock(facts_of=mock.Mock(return_value=self.fake_facts(app)), guess=mock.Mock(return_value={'modules': ('main', '')}),
+                            MAGICS=profile_guess.MAGICS, GL_FILES=profile_guess.GL_FILES, UNITY_READ=profile_guess.UNITY_READ,
+                            romfs_files=profile_guess.romfs_files, shader_sources=profile_guess.shader_sources,
+                            romfs_nro_imports=profile_guess.romfs_nro_imports, load_order=profile_guess.load_order)
+        with mock.patch.object(nsp, 'pg', fake_pg, create=True), mock.patch.object(nsp, 'nacp', nacp, create=True), \
+             mock.patch.object(nsp, 'check_aarch64'), mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'PROG', mock.Mock()), \
+             mock.patch.object(nsp, 'run', side_effect=fake_run):
+            facts = nsp.survey(self.dir, app, fam, None, REPO, Path(sys.executable), {}, requested=f'v{VER}')
+            self.assertEqual((facts['version'], facts['display']), (f'v{VER}', '1.1.0'))
+            self.assertEqual((self.dir / f'{app:016X}_survey/extract/ExeFS/main').read_bytes(), b'c1')
+            manifest = (self.dir / f'{app:016X}_survey/extract/romfs_manifest.tsv').read_text()
+            self.assertIn('/dir/u1.bin\t', manifest)
+            self.assertNotIn('/dir/u2.bin\t', manifest)
+            report = (self.dir / f'{app:016X}_survey/survey.md').read_text()
+            self.assertIn(f'(v{VER}, 0.00 GB) (used for this survey)', report)
+            self.assertNotIn(f'(v{2 * VER}, 0.00 GB) (used for this survey)', report)
+            self.assertNotIn('game.nup (base)` (0.00 GB) (used for this survey)', report)
+
+            facts_base = nsp.survey(self.dir, app, fam, None, REPO, Path(sys.executable), {}, requested='v0')
+            self.assertEqual((facts_base['version'], facts_base['display']), ('v0', '1.0.0'))
+            self.assertEqual((self.dir / f'{app:016X}_survey/extract/ExeFS/main').read_bytes(), b'c0')
+            report_base = (self.dir / f'{app:016X}_survey/survey.md').read_text()
+            self.assertIn('game.nup (base)` (0.00 GB) (used for this survey)', report_base)
+            self.assertNotIn(f'(v{VER}, 0.00 GB) (used for this survey)', report_base)
+
+            with self.assertRaisesRegex(nsp.BuildError, 'not in the input folder'):
+                nsp.survey(self.dir, app, fam, None, REPO, Path(sys.executable), {}, requested='v999999')
+
+    def test_first_provisional_build_with_older_package_passes_version_check(self):
+        write_nup(self.path, [
+            (0, NEW, 0, version(main=b'c0', marker='base.bin', tid=NEW), tlv([(pack_nup.T_DISPLAY, b'1.0.0')])),
+            (1, NEW, VER, version(main=b'c1', marker='u1.bin', tid=NEW), tlv([(pack_nup.T_DISPLAY, b'1.1.0')])),
+            (1, NEW, 2 * VER, version(main=b'c2', marker='u2.bin', tid=NEW), tlv([(pack_nup.T_DISPLAY, b'1.2.0')])),
+        ])
+        work = self.dir / 'work'
+        picked = []
+        def fake_run(cmd, log, **kw): log.parent.mkdir(parents=True, exist_ok=True); log.write_text('ok\n')
+        def stop_at_pick(fam, have, versions): picked.append(list(versions)); raise Stop()
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(nsp, 'find_repo', return_value=REPO), \
+             mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'PACKAGE', ''), \
+             mock.patch.object(nsp, 'same_build', return_value=None), mock.patch.object(nsp, 'check_capstone'), \
+             mock.patch.object(nsp, 'check_aarch64'), mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'say'), \
+             mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'run', side_effect=fake_run), \
+             mock.patch.object(nsp, 'pick_nsps', side_effect=stop_at_pick), \
+             mock.patch.object(profile_guess, 'facts_of', return_value=self.fake_facts(NEW, 'ab' * 16)), \
+             mock.patch.object(profile_guess, 'guess', return_value={'modules': ('main', '')}):
+            with self.assertRaises(Stop):
+                nsp.main(nsp.parse_args([str(self.path), '-p', f'v{VER}', '--work-dir', str(work)]))
+            self.assertEqual(picked, [[f'v{VER}']])
+            tsv = (work / f'profile/{NEW:016X}/game.tsv').read_text()
+            self.assertIn(f'build\tv{VER}\t1.1.0\tmain={"ab" * 16}', tsv)
+            self.assertIn(f'package\tv{VER}', tsv)
+            with self.assertRaisesRegex(nsp.BuildError, rf'cached provisional profile describes v{VER}, but inputs select v{2 * VER}'):
+                nsp.main(nsp.parse_args([str(self.path), '--work-dir', str(work)]))
+
+    def test_romfs_only_base_skipped_by_same_build_and_rejected_by_survey(self):
+        def nso(bid): return b'NSO0' + bytes(0x3c) + bytes.fromhex(bid) + bytes(0x50)
+        write_nup(self.path, [
+            (0, NEW, 0, {'romfs': {'shared': b'data'}}, META),
+            (1, NEW, VER, version(main=nso('cd' * 16), tid=NEW), b''),
+        ])
+        app, fam = nsp.scan_nup([self.path]); self.addCleanup(fam['nup'].close)
+        seen = []
+        games = mock.Mock(by_build=lambda bid, skip=(): seen.append(bid) and None)
+        with mock.patch.dict(sys.modules, {'game': games}), mock.patch.object(nsp, 'PROG', mock.Mock()):
+            self.assertIsNone(nsp.same_build(self.dir, app, fam, None, REPO, {}))
+        self.assertEqual(seen, ['cd' * 16])
+        out = self.dir / 'romfs_only_survey'
+        with self.assertRaisesRegex(nsp.BuildError, 'no exefs/main and exefs/main.npdm'):
+            nsp.survey_nup(fam['nup'], fam['base'], fam['base'], out)
+        self.assertFalse(out.exists())
+        with mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'PROG', mock.Mock()):
+            with self.assertRaisesRegex(nsp.BuildError, 'no exefs/main and exefs/main.npdm'):
+                nsp.survey(self.dir, app, fam, None, REPO, Path(sys.executable), {}, requested='v0')
 
 
 class SplitContainers(Base):

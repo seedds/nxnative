@@ -260,7 +260,7 @@ private enum AscensionPage: String, CaseIterable {
         case "DM_NVN_ANISO": return .graphics
         case "DM_OPMODE", "DM_FULLSCREEN", "DM_EXPERIMENTAL_HDR", "DM_SCREEN_ASPECT": return .display
         case "DM_RENDER_SCALE", "DM_GFX_SCALE", "DM_PRESENT_UPSCALE", "DM_PRESENT_SHARPEN", "DM_DYNAMIC_RESOLUTION", "DM_UPSCALER", "DM_UPSCALER_SHARPNESS": return .graphics
-        case "DM_FRAMEGEN", "DM_FPS_TARGET", "DM_PRESENT_SNAP", "DM_PSO_MTL4", "DM_PSO_PREBUILD", "DM_NVN_ENC_THREAD", "DM_FPS_HOLD": return .performance
+        case "DM_FG_METHOD", "DM_FRAMEGEN", "DM_FPS_TARGET", "DM_PRESENT_SNAP", "DM_PSO_MTL4", "DM_PSO_PREBUILD", "DM_NVN_ENC_THREAD", "DM_FPS_HOLD": return .performance
         default: return .diagnostics
         }
     }

@@ -226,6 +226,8 @@ static NSString *const FG_MSL = @"#include <metal_stdlib>\nusing namespace metal
     "  if (p->encode == 0) return float4(c, w.a);\n"
     "  if (p->view == 1) return float4(oetf(c), w.a);\n"
     "  return float4(saturate(w.rgb + oetf(c) - oetf(b)), w.a); }\n";
+static id<MTLRenderPipelineState> asc_mid_pso;
+static id<MTL4ArgumentTable> asc_mid_args;
 static int fg_pipes(void) {
     static int st; if (st) return st > 0;
     st = -1; NSError *e = nil; uint64_t t0 = now_ns();
@@ -238,6 +240,17 @@ static int fg_pipes(void) {
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 5; ad.maxBufferBindCount = 1;
     FG.margs = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]); FG.wargs = [g_dev newArgumentTableWithDescriptor:ad error:&e];
     if (!FG.mv_pso || !FG.f_comp || !FG.margs || !FG.wargs) { MLOG("[RED] frame generation: no pipeline or argument table: %s", e.localizedDescription.UTF8String); return 0; }
+    const char *method = getenv("DM_FG_METHOD");
+    if (method && (!strcmp(method,"project") || (!strcmp(method,"auto") && !front_hdr_active()))) {
+        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 asc_mid(float4 xy [[position]], texture2d<float> now [[texture(0)]],\n texture2d<float> old [[texture(1)]], texture2d<float> motion [[texture(2)]]) {\n constexpr sampler linearEdge(coord::pixel, filter::linear, address::clamp_to_edge);\n float2 x=xy.xy, end=float2(now.get_width(),now.get_height())-0.5f;\n float4 real=now.read(uint2(x));\n float2 v=motion.read(uint2(x)).xy;\n if (!all(isfinite(v)) || dot(v,v)<0.04f || dot(v,v)>9216.f) return real;\n // Backward motion points from this frame to the previous one. Refine\n // the inverse midpoint once, rejecting inconsistent silhouettes.\n float2 q=x-v*0.5f;\n if (any(q<0.5f)||any(q>end)) return real;\n float2 u=motion.sample(linearEdge,q).xy;\n if (!all(isfinite(u))) return real;\n float residual=length(u-v);\n float2 a=x-u*0.5f,b=x+u*0.5f;\n if (residual>=2.0f||any(min(a,b)<0.5f)||any(max(a,b)>end)) return real;\n float4 ca=now.sample(linearEdge,a),cb=old.sample(linearEdge,b);\n float3 delta=abs(ca.rgb-cb.rgb)/(0.15f+abs(ca.rgb)+abs(cb.rgb));\n float trust=(1.f-smoothstep(0.04f,0.24f,max(delta.r,max(delta.g,delta.b))))*\n             (1.f-smoothstep(0.3f,2.f,residual));\n if (!isfinite(trust)||trust<=0.f) return real;\n return float4(mix(real.rgb,0.5f*(ca.rgb+cb.rgb),trust),real.a);\n}\n";
+        id<MTLLibrary> mid = [g_dev newLibraryWithSource:src options:options error:&e];
+        pd.fragmentFunction = [mid newFunctionWithName:@"asc_mid"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        asc_mid_args = [g_dev newArgumentTableWithDescriptor:ad error:&e];
+        if (asc_mid_args && pd.fragmentFunction)
+            asc_mid_pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&e];
+        MLOG("Ascension midpoint: %s", asc_mid_pso ? "motion projection" : "MetalFX fallback");
+    }
     MLOG("frame generation: shaders compiled in %.1f ms", (now_ns() - t0) / 1e6);
     st = 1; return 1;
 }
@@ -262,7 +275,7 @@ static int fg_setup(NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh, 
     MTLTextureUsage rd = MTLTextureUsageShaderRead;
     for (int i = 0; i < 2; i++) { FG.c[i] = fg_tex(MTLPixelFormatRGBA16Float, iw, ih, fi.colorTextureUsage | rd, @"framegen colour"); FG.d[i] = fg_tex(MTLPixelFormatDepth32Float, iw, ih, fi.depthTextureUsage | rd, @"framegen depth"); }
     FG.mv = fg_tex(MTLPixelFormatRG16Float, iw, ih, fi.motionTextureUsage | MTLTextureUsageRenderTarget | rd, @"framegen motion");
-    FG.gen = fg_tex(MTLPixelFormatRGBA16Float, iw, ih, fi.outputTextureUsage | sc.colorTextureUsage | rd, @"framegen generated scene");
+    FG.gen = fg_tex(MTLPixelFormatRGBA16Float, iw, ih, fi.outputTextureUsage | sc.colorTextureUsage | rd | (asc_mid_pso ? MTLTextureUsageRenderTarget : 0), @"framegen generated scene");
     FG.gen_up = fg_tex(MTLPixelFormatRGBA16Float, ow, oh, sc.outputTextureUsage | rd, @"framegen generated scene, upscaled");
     FG.cv0 = fg_tex(cvf, ow, oh, rd, @"framegen canvas before the HUD");
     res_commit();
@@ -401,7 +414,22 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         float nearp = FG.cam[56], farp = FG.cam[57], fov = FG.cam[70] * 57.29578f, aspect = FG.cam[62];
         if (g_fg_upto >= 3) {
         fg_barrier();
-        rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
+        if (asc_mid_pso) {
+            MTL4RenderPassDescriptor *mid = [MTL4RenderPassDescriptor new];
+            mid.colorAttachments[0].texture = gen;
+            mid.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            mid.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTL4RenderCommandEncoder> pass = enc_r_begin(mid);
+            [asc_mid_args setTexture:c1.gpuResourceID atIndex:0];
+            [asc_mid_args setTexture:(reset ? c1 : c0).gpuResourceID atIndex:1];
+            [asc_mid_args setTexture:mv.gpuResourceID atIndex:2];
+            [pass setArgumentTable:asc_mid_args atStages:MTLRenderStageFragment];
+            [pass setViewport:(MTLViewport){0,0,cw,ch,0,1}];
+            [pass setScissorRect:(MTLScissorRect){0,0,cw,ch}];
+            [pass setRenderPipelineState:asc_mid_pso];
+            [pass drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            enc_r_end(pass);
+        } else rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
             fi.colorTexture = c1; fi.prevColorTexture = c0; fi.depthTexture = d1; fi.motionTexture = mv; fi.outputTexture = gen;
             fi.motionVectorScaleX = 1; fi.motionVectorScaleY = 1; fi.jitterOffsetX = 0; fi.jitterOffsetY = 0; fi.deltaTime = 1.0f / 30;
             fi.nearPlane = nearp; fi.farPlane = farp; fi.fieldOfView = fov; fi.aspectRatio = aspect; fi.depthReversed = NO; fi.shouldResetHistory = reset;

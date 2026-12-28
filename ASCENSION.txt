@@ -46,3 +46,14 @@ thread scheduling through 319ec4bdd and clock-wait isolation (650aeb8f4).
 The game data is unchanged. This is a runtime update for the existing game.
 Movie playback uses the NXNative e3e0bac65 Winograd kernels by default.
 Set DM_NDVE_WINO=0 to select the previous kernels for comparison.
+
+BUILD 24
+--------
+Frame Generation remains off by default. For an experimental comparison
+select 30 FPS, Original aspect and MetalFX upscaling, then enable Frame
+Generation. Under Performance, Interpolation method offers MetalFX,
+Automatic (projection for SDR, MetalFX for HDR at startup), or Motion
+Projection. The independent midpoint shader uses camera motion and
+local colour agreement. It retains current pixels in uncertain regions.
+The existing HUD composite and frame budget checks still apply. This
+does not add game simulation frames. Gameplay evaluation is pending.

@@ -215,6 +215,8 @@ def launcher_settings(a):
             'section': 'Performance', 'label': 'Frame Generation (Experimental)',
             'default': '0', 'level': 'basic', 'options': [['0', 'Off'], ['1', 'On']],
             'note': 'Applied at launch. Requires MetalFX scene reconstruction, a validated colour path and measured display/GPU headroom. HDR uses the game’s own colour transform. Experimental; skips infeasible frames.'})
+        data['settings'] = [s for s in data['settings'] if s['env'] != 'DM_FG_METHOD']
+        data['settings'].append({'env': 'DM_FG_METHOD', 'kind': 'choice', 'section': 'Performance', 'label': 'Interpolation method', 'default': 'metalfx', 'level': 'basic', 'needs': 'DM_FRAMEGEN=1', 'options': [['metalfx', 'MetalFX'], ['auto', 'Automatic'], ['project', 'Motion Projection']], 'note': 'Experimental. Automatic uses projection in SDR and MetalFX in HDR at startup. Requires 30 FPS, Original aspect and MetalFX upscaling. Insufficient headroom skips generation.'})
     if a.bundle_id in (ASCENSION_ASPECT_BUNDLE, ASCENSION_LATEST_BUNDLE):
         data['settings'] = [s for s in data['settings'] if s['env'] != 'DM_SCREEN_ASPECT']
         data['settings'].append({'env': 'DM_SCREEN_ASPECT', 'kind': 'choice',

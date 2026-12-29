@@ -39,6 +39,16 @@ SDK 7 calls, one boot each; the import list against the hooks and every other ga
 - `err::ShowNetworkServiceError` is logged.
 - `nvnDeviceGetWindowOriginMode` and `nvnDeviceGetDepthMode` were red stubs: the game sets neither mode and reads both.
 
+## Interned path lifetime
+
+**Resolved on Sword 1.3.2 for Mac.** During a Route 5 capture, `FileManager` jumped into heap data from `main+0x5becec` while releasing the directory of `ee104_ball_anim.gfbanmcfg`. A traced throw exposed the race. The final release decrements the path's count to zero before locking the table to remove it. A concurrent lookup under that lock could still increment the count from zero. The pending destructor then freed a path in use. In one replay the directory changed to a particle path and the missing animation led to a null read at `main+0x5a98a4`.
+
+The shared Sword and Shield patch retains a cached path only if its count is still positive, in the same exclusive loop as the increment. An expired hit takes the existing allocation path. Removal checks identity as before and tolerates a replacement that has already left the table.
+
+The matcher follows the path constructor's two vtables to retain, release and final destruction. It checks that initialization and both atomic operations use the same count field, then follows the destructor to the two removal paths and verifies the manager lock and node value offset against lookup. Missing or ambiguous matches leave all three sites untouched.
+
+On Sword 1.3.2 the structural matcher produced the same patch as the tested build. A traced 60 fps replay took the expired branch and loaded the correct animation. Route 5 replays of the installed Mac app captured Wobbuffet at both 30 and 60 fps, including three breakouts at 60 fps. Sword 1.0.0, Shield and iPhone gameplay remain unchecked.
+
 ## Files and shaders
 
 - 7,699 GFPAK archives under `bin/archive` (7.9 GB of the 12.1 GB RomFS) hold the models, textures, effects and maps, beside loose message tables, battle data, Wwise banks (`bin/sound/NX64/wwise/bank/Stream.pck` is the profile's `romfs_marker`) and BNSH files. A GFPAK is `GFLXPACK`, u32 version 0x1000, u32 0, u32 file count, u32 folder count, u64 offset of the file table, u64 offset of the file hashes (FNV-1a 64 of each path; no names are stored), u64 offset of the folder table pointers; the file table holds 0x18 bytes per file {u16 level, u16 compression, u32 length, u32 stored length, u32 0, u64 data offset}, compression 0 stored, 1 zlib, 2 LZ4 (one block), 3 Oodle Kraken (pkNX). All 201,635 entries of Sword's are LZ4, so the split needs no Oodle. Inside: BNTX textures, BNSH shader archives, models (`.gfbmdl`) and animations ([01, Compressed RomFS content](../../../docs/agents/01-extract.md#compressed-romfs-content)).

@@ -37,6 +37,7 @@ On the Mac: the boot, the title, a new game, the intro and the descent into the 
 
 ## Mac routes
 
+- [`smoke.tsv`](smoke.tsv), for `scripts/regress.py`: from an empty save, one press of A on New Game, then the unskipped intro and the descent to the first dive, where the tutorial's first box ("to move your character") holds the game until a button is pressed. The title is up by frame 600 and the box about 3,100 frames after the press. The enemies behind the box stand in different columns from run to run; four full runs on an Apple M4 (macOS 27.2) stayed within the screenshot tolerance, at 59.6–59.7 fps (frame time p50 16.67–16.68 ms, p99 17.4–17.7 ms) and a peak footprint of 2.2–2.3 GB, with no red line. It covers no play after the box.
 - The work folder's `run/ctlrun.sh <run>` starts a run with `DM_CTL`; `run/see.sh <shot> <wait> <presses…>` presses and takes a screenshot; `run/route.sh <prefix>` plays the route above from a fresh save (start the run with `SV=` set to an empty save folder).
 
 ## Found on this game

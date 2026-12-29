@@ -1,0 +1,11 @@
+# From a fresh save, enter the demo, jump the gate and attack the slimes.
+# Compare the title and the starting position before combat moves the camera.
+save	new
+keys	f180:A,f420:A,f1020:Down,f1065:A,f1320:A*16/25,f1740:LRight+B~f78,f1830:LRight~f150,f1990:A*7/22,f2160:LRight+Y*15/16
+secs	55
+quick	50
+reach	2500@48
+window	32	15
+shots	15,28
+hang	20
+capture	1670

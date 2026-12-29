@@ -272,6 +272,34 @@ class GlslSources(unittest.TestCase):
     def test_language_preamble_is_not_a_shader(self):
         self.assertEqual(pg.glsl_sources(b'#version 450 core\n#define float4 vec4\n\0void main() {}\0'), 0)
 
+    def test_dxlib_packed_source(self):
+        # A four-byte copy of the preceding newline. The two zero bytes are operands, not terminators.
+        header = b'DxLib\0#version 450\n'
+        entry = b'void main() {}\0'
+        for token in (b'\xff\0\0', b'\xde\x01\0\0', b'\xfd\x06\0\0\0\0'):
+            with self.subTest(token=token):
+                self.assertEqual(pg.glsl_sources(header + token + entry), 1)
+        self.assertEqual(pg.glsl_sources(header + b'\xff\0\0' + entry + header + b'\xde\0\0' + entry), 2)
+        self.assertEqual(pg.glsl_sources(header + b'\xff\0\0' + entry[4:]), 0)
+
+    def test_dxlib_capture_still_needs_the_compiler(self):
+        # The second copy reaches text produced by the first. Only a loaded compiler can capture it.
+        image = b'DxLib\0#version 450\n\xff\0\0\xff\0\x10\nvoid main() {}\0'
+        count = pg.glsl_sources(image)
+        self.assertEqual(count, 1)
+        imports = {'nvnBootstrapLoader', 'glslcCompile'}
+        self.assertTrue(pg.shader_sources(imports, count, ['subsdk0'], 0, 0)['glslc_capture'][0])
+        self.assertFalse(pg.shader_sources(imports, count, [], 0, 0)['glslc_capture'][0])
+        self.assertFalse(pg.shader_sources({'nvnBootstrapLoader'}, count, ['subsdk0'], 0, 0)['glslc_capture'][0])
+
+    def test_dxlib_rejects_unrelated_strings_and_invalid_references(self):
+        header, entry = b'DxLib\0#version 450\n', b'void main() {}\0'
+        for gap in (b'\0', b'\xff\0\0\0', b'\xff\x03\0', b'\xff\x01\0\x04', b'\xff\0\0\x01',
+                    b'\xff\0\0\xff', b'\xff\0\0\xff\x04', b'\xff\0\0\xff\x06', b'\xff\0\0\xfe\0\0', b'\xff\0\0\xff\xff'):
+            with self.subTest(gap=gap):
+                self.assertEqual(pg.glsl_sources(header + gap + entry), 0)
+        self.assertEqual(pg.glsl_sources(b'#version 450\n\xff\0\0' + entry), 0)
+
     def test_gl_prefixes_are_not_sources(self):   # DOOM 3's main: the prefix its renderer puts before the GLSL it makes at run time, so the game gets a run-time capture
         image = b'\0#version 150\n#define PC\nfloat saturate( float v ) { return clamp( v, 0.0, 1.0 ); }\n\0#version 330\nvoid main() {}\0'
         self.assertEqual(pg.gl_sources(image), 1)

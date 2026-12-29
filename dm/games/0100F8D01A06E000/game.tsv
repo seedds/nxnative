@@ -1,0 +1,41 @@
+# ASTLIBRA Revision 1.1.0 (v393216), DxLib, SDK 16.2.0, NVN.
+
+# ---- Identity ----
+title_id	0100F8D01A06E000
+program_id	0100F8D01A06E000
+
+# ---- App ----
+name	ASTLIBRA Revision
+ipa	AstlibraRevision.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.1.0	main=41d74a97c43ac72ca58f1173a618081a	subsdk0=e0d8adcc446cf14d6af1a51193f72e30	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 supplies the GLSLC compiler used by DxLib.
+modules	main subsdk0 sdk
+romfs_marker	DAT/GROW_TREE.DAT
+zip_store	.ogg:.ogv:.opus:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.14 GiB heap at startup.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shaders ----
+# The title and menus compile 29 stages. Jump and fight in the demo for the other two used in the prologue.
+# Wait for a cold boot to finish the logos before moving the title cursor.
+glslc_capture_route	55	f180:A,f420:A,f1020:Down,f1065:A,f1320:A*16/25,f1740:LRight+B~f78,f1830:LRight~f150,f1990:A*7/22,f2160:LRight+Y*15/16
+glslc_capture_min	31
+shader_groups	/glslc_capture/=other
+shader_note	ASTLIBRA Revision shaders
+
+# ---- Frame rate ----
+fps_target	60
+fps_max	60

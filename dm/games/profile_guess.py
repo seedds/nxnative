@@ -30,7 +30,7 @@ PACKED = {'UnityFS', 'UnityWeb', 'Yaz0', 'zstd', 'BWAV', 'CRI CPK', 'CRI USM', '
 # IL2CPP by the metadata file every IL2CPP player opens: Unity 2022's main (Ace Attorney Investigations Collection) has no il2cpp_ API names, Engage's 2020.3 has both
 MARKERS = [(b'nvnBootstrapLoader', 'NVN'), (b'vkCreateInstance', 'Vulkan'), (b'eglGetProcAddress', 'EGL / OpenGL'), (b'global-metadata.dat', 'Unity IL2CPP'), (b'UnityEngine', 'Unity'),
            (b'sead::', 'Nintendo sead'), (b'agl::', 'Nintendo agl'), (b'gsys::', 'Nintendo gsys'), (b'Unreal', 'Unreal'), (b'via.render.', 'RE Engine'), (b'Havok', 'Havok'), (b'CRIWARE', 'CRIWARE'), (b'Wwise', 'Wwise'),
-           (b'MonoGame.Framework', 'MonoGame'), (b'FMOD mixer', 'FMOD')]
+           (b'MonoGame.Framework', 'MonoGame'), (b'FMOD mixer', 'FMOD'), (b'DxLib', 'DxLib')]
 GLSLC_MAGIC = b'\x91\x68\x86\x19'   # GLSLC compiler outputs (shader_split.py glslc_shaders)
 GL_SRC = rb'\0#version [0-9]'      # a GLSL source string as dm/gfx/tools/gl_shaders.py takes it from main (Balatro's main has none, only glslang's messages that start with '#version:')
 GL_ENTRY = rb'\bvoid\s+main\s*\('  # a whole shader has its entry point (gl_shaders.py GL_ENTRY): DOOM 3's main holds two prefixes its renderer puts before the GLSL it generates at run time
@@ -91,10 +91,37 @@ UNITY_READ = ('5.5', '5.6', '2017.1', '2017.2', '2017.4', '2018.1', '2018.2', '2
               '2021.2', '2021.3', '2022.3', '2023.2', '6000.0', '6000.1', '6000.3', '6000.4')
 
 
+def dxlib_glsl_entry(src):
+    """DxLib packs its GLSL with DXArchive LZ. Check the literal #version through the first literal entry point without expanding the archive.
+    Only accept text and copies of that same text. A NUL in a copy operand is harmless, a literal NUL still ends the string."""
+    entry = re.search(GL_ENTRY, src)
+    if not entry: return False
+    end, marker, i, size = entry.start(), None, 0, 0
+    while i < end:
+        c = src[i]; i += 1
+        if 32 <= c < 127 or c in (9, 10, 13):
+            size += 1
+            continue
+        if c < 128: return False
+        if marker is None: marker = c   # the first non-ASCII byte in this run of GLSL is the block's escape
+        if c != marker or i == end or src[i] == marker: return False
+        code = src[i] - int(src[i] > marker); i += 1   # the code skips the escape value
+        width = (code & 3) + 1
+        length = (code >> 3) + 4
+        if code & 4:
+            if i == end: return False
+            length += src[i] << 5; i += 1
+        if width > 3 or i + width > end or int.from_bytes(src[i:i + width], 'little') >= size: return False   # distance minus one
+        size += length; i += width
+    return marker is not None
+
+
 def glsl_sources(img):
     """Complete embedded GLSL strings, rather than a compiler's language preamble. Snowdrop ships a #version header with typedefs but no entry point, even when it uses only archived shaders.
     Three Houses embeds nine complete boot shaders. NRO callers that assemble shaders dynamically are detected separately by their glslcCompile import (build_sources)."""
-    return sum(bool(re.search(GL_ENTRY, s)) for s in re.findall(rb'#version [^\0]*', img))
+    count = sum(bool(re.search(GL_ENTRY, s)) for s in re.findall(rb'#version [^\0]*', img))
+    if count or b'DxLib' not in img: return count
+    return sum(dxlib_glsl_entry(img[m.start():m.start() + 0x10000]) for m in re.finditer(rb'#version [0-9]{3}\b', img))
 
 
 def glsl_text(head):

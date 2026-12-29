@@ -3990,6 +3990,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `profile_guess.py` counts embedded source strings containing both `#version` and `void main(...)` before their terminating NUL. The survey, build and split share that detector. Three Houses still has its nine complete boot sources; NRO imports retain their separate capture rule.
 - **Found on:** [Mario + Rabbids Kingdom Battle](../../dm/games/010067300059A000/README.md), whose only `#version` string is the 646-byte language preamble also carried by Sparks of Hope.
 
+### Packed GLSL in DxLib
+
+- **Symptom:** the build stops with `the shader split found no shaders in main or the RomFS`. The game imports `glslcCompile`, but the survey finds no complete GLSL strings. After adding a gameplay capture route, an incremental build can still report missing shaders when jumping or fighting.
+- **Cause:** DxLib stores GLSL in DXArchive LZ blocks. A zero byte in a copy instruction separates the literal `#version` and `void main` in the packed bytes. The old detector treated it as a string terminator. A previous boot's outputs also satisfied the old map before the new route reached those effects.
+- **Fix:** for a DxLib executable without plain sources, `profile_guess.py` checks the packed prefix up to a literal entry point. Only text and valid references back into that prefix count. A literal NUL still ends the string. The game compiles the shaders itself during Mac capture. Use [`glslc_capture_min`](../../dm/games/README.md#keys) when a verified route produces more outputs than boot alone. The packer checks that minimum before reusing a capture, stopping the host early or accepting a new capture. It still requires every mapped file.
+- **Found on:** [ASTLIBRA Revision](../../dm/games/0100F8D01A06E000/README.md#profile-and-shaders).
+
 ### Built-in shaders compiled with the game's own GLSLC
 
 - **Symptom:** shaders missing from the map that no game file holds.

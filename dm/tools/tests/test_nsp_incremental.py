@@ -2305,6 +2305,43 @@ class MacApp(Base):
 
 
 class GlslcCapture(Base):
+    def test_capture_minimum_rejects_short_boot_and_truncated_cache(self):
+        logs = self.tmp / 'logs'; logs.mkdir()
+        cap = self.ex / 'glslc_capture'; cap.mkdir()
+        first, later = '0123456789abcdef.glslc', 'abcdef0123456789.glslc'
+        blob = b'\x91\x68\x86\x19' + bytes(0x40) + (0x48).to_bytes(4, 'little')
+        (cap / first).write_bytes(blob)
+        (self.src / 'shader_map.tsv').write_text(f'pkg.bin\t0\tvertex\tkey\t/glslc_capture/{first}#GLSLC@0\n')
+        with (self.src / 'game.tsv').open('a') as f:
+            f.write('glslc_capture_route\t55\tf900:B\nglslc_capture_min\t2\n')
+        calls = []
+        def boot(host, patched, env, rd, log, secs, done):
+            calls.append(env['DM_KEYS'])
+            folder = Path(env['DM_GLSLC_CAPTURE']); folder.mkdir()
+            (folder / first).write_bytes(blob)
+            self.assertFalse(done())   # the old map is already covered, the new route has more to see
+            log.write_text('booted\n')
+            if len(calls) > 1: (folder / later).write_bytes(blob)
+        def capture():
+            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+                nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src))
+        with self.assertRaisesRegex(nsp.BuildError, 'captured only 1 run-time shaders.*at least 2'): capture()
+        self.assertEqual(nsp.glslc_done(cap), {first})
+        capture()
+        capture()
+        self.assertEqual(len(calls), 2)
+        (cap / later).write_bytes(b'truncated')
+        capture()
+        self.assertEqual(calls, ['f900:B'] * 3)
+        self.assertEqual(nsp.glslc_done(cap), {first, later})
+
+    def test_capture_minimum_must_be_positive(self):
+        base = (self.src / 'game.tsv').read_text()
+        for value in ('0', '-1', 'two'):
+            (self.src / 'game.tsv').write_text(base + f'glslc_capture_min\t{value}\n')
+            with self.subTest(value=value), self.assertRaisesRegex(nsp.BuildError, 'glslc_capture_min'):
+                nsp.capture_glslc(REPO, {}, 'v65536', None, self.tmp, {}, self.tmp, game.Game(self.src))
+
     def test_the_capture_boot_presses_a(self):   # Crash Team Racing Nitro-Fueled compiles its run-time programs only after its title screen has had a button press
         g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
         out = bytearray(0x48); out[:4] = b'\x91\x68\x86\x19'; out[0x44:0x48] = (0x48).to_bytes(4, 'little')   # a whole GLSLC output: its magic and its own length

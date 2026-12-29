@@ -12799,7 +12799,7 @@ static int g_nbcrt; static void bcrt_flush(void);   // shadows of block-compress
 // that command buffer holds a store into the texture's storage, the texture keeps its host texture, and is uploaded at its next use if the CPU wrote it (gsb_held). The hold is on the
 // bytes, not on the texture object: serials over the same storage and description share one NvPkg, and other descriptions over the same bytes (an sRGB twin, a view of an array) have
 // packages of their own; an upload through any of them in the batch would read the storage before the store and keep that, as the page tracking does not see the store come in after.
-static struct { tex_t t; void *tex; unsigned level, slice, n; int att; } g_rtm[8]; static int g_nrtm;   // n: the layers the pass draws from slice on; att: the colour slot
+static struct { tex_t t; void *tex; unsigned level, slice, n; int att; } g_rtm[8]; static int g_nrtm;   // n: layers to store from slice on; att: the colour slot
 static int tex_storage_dst(const tex_t *t);
 static int mtl_fmt_depth(MTLPixelFormat f); static size_t mtl_pf_block_bytes(MTLPixelFormat pf); static int mtl_fmt_block(MTLPixelFormat f);
 static id<MTL4ComputeCommandEncoder> dispatch_enc(void); static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt);
@@ -13131,12 +13131,14 @@ static void rt_mirror_add(const tex_t *t, id<MTLTexture> mt, NSUInteger level, N
     if (g_nrtm == (int)(sizeof g_rtm / sizeof g_rtm[0])) { RED_ONCE(131, "more than %d render targets in storage the CPU can read in one pass: the rest are not stored into it", g_nrtm); return; }
     g_rtm[g_nrtm++] = (typeof(g_rtm[0])){*t, (void *)CFBridgingRetain(mt), (unsigned)level, (unsigned)slice, 1, att};
 }
-// Once the pass's layers are known: a layered or slice-merged pass (renderTargetArrayLength) draws into that many layers of each attachment from its attached slice on, all stored
+// Once the pass's layers are known: a layered or slice-merged pass (renderTargetArrayLength) draws into that many layers of each attachment from its attached slice on, while a standalone clear on the same slot can cover more layers; store the wider count
 static int bcrt_is(id<MTLTexture> t);
 static void rt_mirror_layers(MTL4RenderPassDescriptor *pd) {
     for (int i = 0; i < g_nrtm; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[g_rtm[i].att];
         if (bcrt_is(c.texture)) continue;   // a bcrt shadow is always 1 slice/plane; keep the real target's slice/depthPlane from rp_begin_ex_
-        g_rtm[i].slice = (unsigned)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_rtm[i].n = pd.renderTargetArrayLength > 1 ? (unsigned)pd.renderTargetArrayLength : 1; }
+        g_rtm[i].slice = (unsigned)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice);
+        g_rtm[i].n = MAX(g_rtm[i].n, (unsigned)pd.renderTargetArrayLength);
+    }
 }
 // Deferred render-target storage mirrors within the current command buffer: consecutive passes into CPU-visible render targets coalesce repeated writes to the same subresource and
 // share a single compute/copy encoder when drained (at segment/submission end or before any reader/alias of their backing memory), instead of opening and closing a compute encoder after
@@ -13802,14 +13804,19 @@ static void *rp_begin_ex_(int clear_only) {
             PD("C %llu %s%lu cleared in a pass of its own (%lux%lu, %lu layers; the pass covers %lux%lu)", g_stat_pass + 1, ds ? "d" : "c", (unsigned long)i, (unsigned long)mip_extent(a.texture.width, a.level),
                (unsigned long)mip_extent(a.texture.height, a.level), (unsigned long)nl, (unsigned long)pw, (unsigned long)ph);
             enc_close_blit();
-            enc_r_end(enc_r_begin(cp));
+            id<MTL4RenderCommandEncoder> clear_enc = enc_r_begin(cp);
+            enc_r_end(clear_enc);
             fam_mark_valid(a.texture);
             if (ds) fb_pool_note_depth_write(a.texture);
+            else if (clear_enc && g_nrtm && nl > 1) {
+                for (int k = 0; k < g_nrtm; k++)
+                    if (g_rtm[k].att == (int)i) { g_rtm[k].n = MAX(g_rtm[k].n, (unsigned)nl); break; }
+            }
         }
     }
     // When a clear-only pass (lc_land / rp_flush) cleared every attachment in standalone oversized/multi-layer
     // passes above, skip opening a redundant empty Load+Store pass over those already-cleared attachments.
-    if (clear_only == 1 && !g_nrtm) {
+    if (clear_only == 1) {
         int left = ((att_mask & AD_MASK_DEPTH) && pd.depthAttachment.loadAction == MTLLoadActionClear)
                 || ((att_mask & AD_MASK_STENCIL) && pd.stencilAttachment.loadAction == MTLLoadActionClear);
         for (int i = 0; i < R.rt.n && i < 8 && !left; i++)
@@ -13817,7 +13824,8 @@ static void *rp_begin_ex_(int clear_only) {
         if (!left) {
             if (pre_depth) R.rt = orig_rt;
             memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
-            if (g_nbcrt) bcrt_flush();
+            if (g_nbcrt) { bcrt_flush(); if (g_blit && !g_nbcp) { enc_b_end(g_blit); g_blit = nil; } }
+            if (g_nrtm) rt_mirror_defer();
             if (g_nbcp) { bcp_flush(); enc_close_blit(); }
             if (g_nua_pend) { g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar; ua_flush(1); }
             rp_state_reset();

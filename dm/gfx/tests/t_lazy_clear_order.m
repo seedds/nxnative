@@ -341,6 +341,19 @@ static void selective_cubemap_subresources(void) {
               "sub_haz_span(SUB_HAZ_BUF_READ) resolves LC, resulting RTMD mirror, and UBD in canonical order");
     }
     CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "overlap and SSBO hazard submission completes cleanly");
+    {
+        uint8_t *lin = malloc(SIZE * SIZE * 4);
+        int ok = 1;
+        // Face 1 mip 0 was cleared blue; face 2 mip 0 was cleared red by the 3-face standalone clear;
+        // face 3 mip 0 and face 2 mip 1 must retain their first-submission colours in guest storage.
+        const uint8_t blue[4] = {0, 0, 255, 255}, red[4] = {255, 0, 0, 255};
+        ok &= !nvn_deswizzle(&cube.d, 0, 1, cube.mem, lin, SIZE * 4) && !memcmp(lin, blue, 4);
+        ok &= !nvn_deswizzle(&cube.d, 0, 2, cube.mem, lin, SIZE * 4) && !memcmp(lin, red, 4);
+        ok &= !nvn_deswizzle(&cube.d, 0, 3, cube.mem, lin, SIZE * 4) && abs(lin[0] - 128) <= 1 && abs(lin[1] - 32) <= 1 && abs(lin[2] - 64) <= 1 && lin[3] == 255;
+        ok &= !nvn_deswizzle(&cube.d, 1, 2, cube.mem, lin, (SIZE >> 1) * 4) && abs(lin[0] - 96) <= 1 && abs(lin[1] - 64) <= 1 && abs(lin[2] - 64) <= 1 && lin[3] == 255;
+        free(lin);
+        CHECK(ok, "standalone 3-face cubemap clear mirrors face 2 to guest storage without disturbing untouched faces or mips");
+    }
     mtl_tex_release(&cube);
     mtl_pool_del(mem); mtl_pool_del(other_mem);
     munmap(mem, 0x100000); munmap(other_mem, 0x10000);

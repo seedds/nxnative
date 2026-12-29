@@ -265,6 +265,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Enter the Gungeon](01009D60076F6000/README.md) | `01009D60076F6000` | 2.1.92 (Mac Breach verified) | 4.5.0 | Unity 2017.4.3f1 IL2CPP, Wwise | NVN | — |
 | [ESP Ra.De. Ψ](0100F9600E746000/README.md) | `0100F9600E746000` | 1.4.1 | 7.4.0 | M2's engine (`m2engage`), emulating Cave's 1998 arcade board in NROs | NVN | — |
 | [Eternal Palace Sakura](0100BC402704C000/README.md) | `0100BC402704C000` | 1.0.1 (Mac tutorial verified) | 21.4.7 | Unity 6000.0.75f1 IL2CPP, Wwise | NVN | — |
+| [Everybody 1-2-Switch!](01006F900BF8E000/README.md) | `01006F900BF8E000` | 1.0.1 (Mac opening verified) | 11.4.2 | NintendoWare Bezel Engine 1.55.0, NintendoSDK_movie | NVN | — |
 | [Exit the Gungeon](0100DD30110CC000/README.md) | `0100DD30110CC000` | 2.1.3 (Mac opening verified) | 9.4.1 | Unity 2018.4.16f1 IL2CPP, Wwise | NVN | — |
 | [Factorio](01004200189F4000/README.md) | `01004200189F4000` | 2.0.76 | 21.4.2 | Wube Software's engine, SDL | OpenGL | — |
 | [Fallout 4 Anniversary Edition](0400B7A02454A000/README.md) | `0400B7A02454A000` | 1.11.290.0 (Switch 2, Mac opening verified) | 20.5.17 (Ounce) | Bethesda's Creation Engine, Havok, Bink 2 | NVN2 | — |

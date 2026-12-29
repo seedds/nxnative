@@ -247,7 +247,7 @@ def shader_rules():   # (file, line, comment) of translator rules keyed by a sha
 
 
 def switches(gs):   # [(key, value, [games])] of every profile key set away from its default in game.py
-    src = inspect.getsource(game.header) + '\n' + inspect.getsource(game.header_one)
+    src = inspect.getsource(game.header) + '\n' + inspect.getsource(game.resolve_profile)
     defaults = {}
     for k, d in re.findall(r'g\.(?:get|words)\(\s*[\'"](\w+)[\'"]\s*,\s*[\'"]([^\'"]*)[\'"]\s*\)', src): defaults.setdefault(k, d)
     out = {}

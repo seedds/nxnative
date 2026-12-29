@@ -1244,10 +1244,10 @@ HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3
     LOG("[RED] fs read-only mount of another program's save data %s: program %016llx, the host has none", name, (unsigned long long)app); return 0x7d402u;   // fs ResultTargetNotFound
 }
 // Stable application identity for cloud saves: all programs of a multi-program application share one local DM_SAVE and one cloud
-// destination under program 0's title ID (matching Info.plist DMTitleID on Mac and iOS), rather than the running child program's DM_GAME_ID.
+// destination under program 0's application title ID (matching Info.plist DMTitleID on Mac and iOS), rather than the shared profile ID
+// or a child program's ID.
 const char *dm_save_title(void) {
-    const dm_game_t *app = dm_game_by_program(0);
-    return (app && app->id && *app->id) ? app->id : DM_GAME_ID;
+    return dm_game_app_title_id();
 }
 HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each registered account has its own host save transaction", Result, h_fs_MountSave, const char *name, const void *uid) { dm_thread_service_request();
     // NULL is the host's internal primary/device-save route, not a guest UID.

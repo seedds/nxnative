@@ -17,9 +17,10 @@ typedef struct {
 
 typedef struct {
     int program;
-    const char *id;
+    const char *id;        // profile ID (shared patches & shader profile)
+    const char *title_id;  // application title ID (16 uppercase hex digits)
     const char *name;
-    uint64_t program_id;
+    uint64_t program_id;   // running guest program ID
     const char *modules[DM_GAME_MAX_MODS];
     int nmod;
     dm_game_pair_t build_modules[DM_GAME_MAX_BUILDS];
@@ -65,9 +66,11 @@ typedef struct {
 
 const dm_game_t *dm_game_cur(void);
 const dm_game_t *dm_game_by_program(int index);
+const char *dm_game_app_title_id(void);
 int dm_game_program_count(void);
 int dm_game_load_file(const char *path);
-void dm_game_init(const char *mod_dir);
+int dm_game_init(const char *mod_dir);
+int dm_game_is_loaded_from_file(void);
 void dm_game_set_override(const dm_game_t *g);
 void dm_game_default_fill(dm_game_t *g);
 
@@ -76,6 +79,7 @@ void dm_game_default_fill(dm_game_t *g);
 __attribute__((weak)) void dm_game_default_fill(dm_game_t *g) {
     *g = (dm_game_t){
         .id = "0000000000002000",
+        .title_id = "0000000000002000",
         .name = "default",
         .program_id = 0x0000000000002000ull,
         .modules = {"main", "sdk"},
@@ -111,13 +115,23 @@ __attribute__((weak)) const dm_game_t *dm_game_by_program(int index) {
     const dm_game_t *g = dm_game_cur();
     return index == g->program ? g : NULL;
 }
+__attribute__((weak)) const char *dm_game_app_title_id(void) {
+    const dm_game_t *app = dm_game_by_program(0);
+    if (app && app->title_id && *app->title_id) return app->title_id;
+    const dm_game_t *cur = dm_game_cur();
+    if (cur && cur->title_id && *cur->title_id) return cur->title_id;
+    return (cur && cur->id) ? cur->id : "";
+}
 __attribute__((weak)) int dm_game_program_count(void) { return 1; }
 __attribute__((weak)) int dm_game_load_file(const char *path) { (void)path; return 0; }
-__attribute__((weak)) void dm_game_init(const char *mod_dir) { (void)mod_dir; }
+__attribute__((weak)) int dm_game_init(const char *mod_dir) { (void)mod_dir; return 0; }
+__attribute__((weak)) int dm_game_is_loaded_from_file(void) { return 0; }
 __attribute__((weak)) void dm_game_set_override(const dm_game_t *g) { (void)g; }
 #endif
 
 #define DM_GAME_ID                  (dm_game_cur()->id)
+#define DM_GAME_TITLE_ID            (dm_game_cur()->title_id)
+#define DM_GAME_APP_TITLE_ID        (dm_game_app_title_id())
 #define DM_GAME_NAME                (dm_game_cur()->name)
 #define DM_GAME_PROGRAM_ID          (dm_game_cur()->program_id)
 #define DM_GAME_NMOD                (dm_game_cur()->nmod)

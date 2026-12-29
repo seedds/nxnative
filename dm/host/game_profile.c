@@ -2,6 +2,9 @@
 // Keeps all host/gfx objects and the dmhost binary independent of GAME=.
 #define DM_GAME_PROFILE_IMPL
 #include <game_profile.h>
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -10,6 +13,12 @@
 #include <string.h>
 #include <unistd.h>
 
+typedef struct {
+    char **items;
+    size_t n;
+    size_t cap;
+} prof_pool_t;
+
 static dm_game_t g_progs[DM_GAME_MAX_PROGS];
 static int g_nprogs;
 static int g_loaded;
@@ -17,37 +26,47 @@ static int g_loaded_from_file;
 static const dm_game_t *g_override;
 static _Atomic(const dm_game_t *) g_cur_fast;
 static pthread_mutex_t g_prof_mu = PTHREAD_MUTEX_INITIALIZER;
+static prof_pool_t g_pool;
 
-// Owned strings copied from parsed game_profile.tsv; freed on reload (tests).
-static char **g_strs;
-static size_t g_nstrs, g_str_cap;
+enum {
+    REQ_ID = 1u << 0,
+    REQ_TITLE_ID = 1u << 1,
+    REQ_NAME = 1u << 2,
+    REQ_PROGRAM_ID = 1u << 3,
+    REQ_MODULES = 1u << 4,
+    REQ_ALL = REQ_ID | REQ_TITLE_ID | REQ_NAME | REQ_PROGRAM_ID | REQ_MODULES,
+};
 
-static const char *prof_dup(const char *s) {
+static const char *pool_dup(prof_pool_t *pool, const char *s) {
     if (!s) return "";
     size_t n = strlen(s) + 1;
     char *p = malloc(n);
     if (!p) abort();
     memcpy(p, s, n);
-    if (g_nstrs == g_str_cap) {
-        size_t nc = g_str_cap ? g_str_cap * 2 : 64;
-        char **nv = realloc(g_strs, nc * sizeof *nv);
+    if (pool->n == pool->cap) {
+        size_t nc = pool->cap ? pool->cap * 2 : 64;
+        char **nv = realloc(pool->items, nc * sizeof *nv);
         if (!nv) abort();
-        g_strs = nv;
-        g_str_cap = nc;
+        pool->items = nv;
+        pool->cap = nc;
     }
-    g_strs[g_nstrs++] = p;
+    pool->items[pool->n++] = p;
     return p;
 }
 
-static void prof_free_strs(void) {
-    for (size_t i = 0; i < g_nstrs; i++) free(g_strs[i]);
-    g_nstrs = 0;
+static void pool_free(prof_pool_t *pool) {
+    for (size_t i = 0; i < pool->n; i++) free(pool->items[i]);
+    free(pool->items);
+    pool->items = NULL;
+    pool->n = 0;
+    pool->cap = 0;
 }
 
 void dm_game_default_fill(dm_game_t *g) {
     *g = (dm_game_t){
         .program = 0,
         .id = "0000000000002000",
+        .title_id = "0000000000002000",
         .name = "default",
         .program_id = 0x0000000000002000ull,
         .modules = {"main", "sdk"},
@@ -74,77 +93,137 @@ void dm_game_default_fill(dm_game_t *g) {
     };
 }
 
+static int is_hex16(const char *s) {
+    if (!s || strlen(s) != 16) return 0;
+    for (int i = 0; i < 16; i++) {
+        if (!isxdigit((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+static const char *pool_dup_upper_hex16(prof_pool_t *pool, const char *s) {
+    if (!is_hex16(s)) return NULL;
+    char up[17];
+    for (int i = 0; i < 16; i++) up[i] = (char)toupper((unsigned char)s[i]);
+    up[16] = 0;
+    return pool_dup(pool, up);
+}
+
 static int parse_u64(const char *v, uint64_t *out) {
-    if (!v || !*v) return 0;
+    if (!v || !*v || v[0] == '-' || isspace((unsigned char)v[0])) return 0;
+    errno = 0;
     char *end = NULL;
     unsigned long long x = strtoull(v, &end, 0);
-    if (!end || *end) return 0;
+    if (errno == ERANGE || !end || *end) return 0;
     *out = (uint64_t)x;
     return 1;
 }
 
 static int parse_int(const char *v, int *out) {
-    if (!v || !*v) return 0;
+    if (!v || !*v || isspace((unsigned char)v[0])) return 0;
+    errno = 0;
     char *end = NULL;
     long x = strtol(v, &end, 0);
-    if (!end || *end) return 0;
+    if (errno == ERANGE || !end || *end || x < INT_MIN || x > INT_MAX) return 0;
     *out = (int)x;
     return 1;
 }
 
-static void apply_kv(dm_game_t *g, const char *k, const char *v, const char *v2) {
+static int parse_program_header(const char *line, int *out_idx) {
+    if (strncmp(line, "[program ", 9) != 0) return 0;
+    const char *p = line + 9;
+    if (!isdigit((unsigned char)*p)) return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (errno == ERANGE || !end || strcmp(end, "]") != 0 || v < 0 || v > INT_MAX) return 0;
+    *out_idx = (int)v;
+    return 1;
+}
+
+static int apply_kv(prof_pool_t *pool, dm_game_t *g, unsigned *req, const char *k, const char *v, const char *v2) {
     uint64_t u = 0;
     int iv = 0;
-    if (!strcmp(k, "id")) g->id = prof_dup(v);
-    else if (!strcmp(k, "name")) g->name = prof_dup(v);
-    else if (!strcmp(k, "program_id") && parse_u64(v, &u)) g->program_id = u;
-    else if (!strcmp(k, "modules")) {
+    if (!strcmp(k, "build_module")) {
+        if (!v || !*v || !v2 || !*v2 || g->nbuild_modules >= DM_GAME_MAX_BUILDS) return 0;
+        g->build_modules[g->nbuild_modules++] = (dm_game_pair_t){pool_dup(pool, v), pool_dup(pool, v2)};
+        return 1;
+    }
+    if (!strcmp(k, "display_version")) {
+        if (!v || !*v || !v2 || !*v2 || g->ndisplay_versions >= DM_GAME_MAX_BUILDS) return 0;
+        g->display_versions[g->ndisplay_versions++] = (dm_game_pair_t){pool_dup(pool, v), pool_dup(pool, v2)};
+        return 1;
+    }
+    if (v2) return 0;
+
+    if (!strcmp(k, "id")) {
+        const char *up = pool_dup_upper_hex16(pool, v);
+        if (!up) return 0;
+        g->id = up;
+        *req |= REQ_ID;
+    } else if (!strcmp(k, "title_id")) {
+        const char *up = pool_dup_upper_hex16(pool, v);
+        if (!up) return 0;
+        g->title_id = up;
+        *req |= REQ_TITLE_ID;
+    } else if (!strcmp(k, "name")) {
+        if (!v || !*v) return 0;
+        g->name = pool_dup(pool, v);
+        *req |= REQ_NAME;
+    } else if (!strcmp(k, "program_id")) {
+        if (!parse_u64(v, &u) || u == 0) return 0;
+        g->program_id = u;
+        *req |= REQ_PROGRAM_ID;
+    } else if (!strcmp(k, "modules")) {
         g->nmod = 0;
         char *copy = strdup(v);
         if (!copy) abort();
         char *save = NULL;
-        for (char *tok = strtok_r(copy, " ", &save); tok && g->nmod < DM_GAME_MAX_MODS; tok = strtok_r(NULL, " ", &save))
-            g->modules[g->nmod++] = prof_dup(tok);
+        int overflow = 0;
+        for (char *tok = strtok_r(copy, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+            if (g->nmod >= DM_GAME_MAX_MODS) { overflow = 1; break; }
+            g->modules[g->nmod++] = pool_dup(pool, tok);
+        }
         free(copy);
-    } else if (!strcmp(k, "build_module") && v2 && g->nbuild_modules < DM_GAME_MAX_BUILDS) {
-        g->build_modules[g->nbuild_modules++] = (dm_game_pair_t){prof_dup(v), prof_dup(v2)};
-    } else if (!strcmp(k, "display_version") && v2 && g->ndisplay_versions < DM_GAME_MAX_BUILDS) {
-        g->display_versions[g->ndisplay_versions++] = (dm_game_pair_t){prof_dup(v), prof_dup(v2)};
-    } else if (!strcmp(k, "romfs_marker")) g->romfs_marker = prof_dup(v);
-    else if (!strcmp(k, "mem_reserve") && parse_u64(v, &u)) g->mem_reserve = u;
-    else if (!strcmp(k, "mem_alias") && parse_u64(v, &u)) g->mem_alias = u;
-    else if (!strcmp(k, "mem_alias_align") && parse_u64(v, &u)) g->mem_alias_align = u;
-    else if (!strcmp(k, "mem_stack") && parse_u64(v, &u)) g->mem_stack = u;
-    else if (!strcmp(k, "app_pool") && parse_u64(v, &u)) g->app_pool = u;
-    else if (!strcmp(k, "mem_used") && parse_u64(v, &u)) g->mem_used = u;
-    else if (!strcmp(k, "sys_resource") && parse_u64(v, &u)) g->sys_resource = u;
-    else if (!strcmp(k, "args")) g->args = prof_dup(v);
-    else if (!strcmp(k, "env")) g->env = prof_dup(v);
-    else if (!strcmp(k, "launch_param")) g->launch_param = prof_dup(v);
-    else if (!strcmp(k, "mem_39bit") && parse_int(v, &iv)) g->mem_39bit = iv;
-    else if (!strcmp(k, "stdalloc_cap") && parse_u64(v, &u)) g->stdalloc_cap = u;
-    else if (!strcmp(k, "snowdrop_large") && parse_u64(v, &u)) g->snowdrop_large = u;
-    else if (!strcmp(k, "snowdrop_512k") && parse_u64(v, &u)) g->snowdrop_512k = u;
-    else if (!strcmp(k, "snowdrop_64k") && parse_u64(v, &u)) g->snowdrop_64k = u;
-    else if (!strcmp(k, "present_display") && parse_int(v, &iv)) g->present_display = iv;
-    else if (!strcmp(k, "core_preempt") && parse_int(v, &iv)) g->core_preempt = iv;
-    else if (!strcmp(k, "fps_target") && parse_int(v, &iv)) g->fps_target = iv;
-    else if (!strcmp(k, "fps_max") && parse_int(v, &iv)) g->fps_max = iv;
-    else if (!strcmp(k, "fps_hold") && parse_int(v, &iv)) g->fps_hold = iv;
-    else if (!strcmp(k, "ue_texture_pool") && parse_int(v, &iv)) g->ue_texture_pool = iv;
-    else if (!strcmp(k, "ue_fps_cvar")) g->ue_fps_cvar = prof_dup(v);
-    else if (!strcmp(k, "present_snap") && parse_int(v, &iv)) g->present_snap = iv;
-    else if (!strcmp(k, "shared_font_ttf") && parse_int(v, &iv)) g->shared_font_ttf = iv;
-    else if (!strcmp(k, "pad_layout") && parse_int(v, &iv)) g->pad_layout = iv;
-    else if (!strcmp(k, "opmode") && parse_int(v, &iv)) g->opmode = iv;
-    else if (!strcmp(k, "perf_boost") && parse_int(v, &iv)) g->perf_boost = iv;
-    else if (!strcmp(k, "shader_key_skip_off") && parse_u64(v, &u)) g->shader_key_skip_off = (uint32_t)u;
-    else if (!strcmp(k, "shader_key_skip_len") && parse_u64(v, &u)) g->shader_key_skip_len = (uint32_t)u;
-    else if (!strcmp(k, "invalidate_wait") && parse_int(v, &iv)) g->invalidate_wait = iv;
-    else if (!strcmp(k, "upscaler_keys")) g->upscaler_keys = prof_dup(v);
-    else if (!strcmp(k, "upscaler_n") && parse_int(v, &iv)) g->upscaler_n = iv;
-    else if (!strcmp(k, "nvn_api_major") && parse_int(v, &iv)) g->nvn_api_major = iv;
-    else if (!strcmp(k, "nvn_api_minor") && parse_int(v, &iv)) g->nvn_api_minor = iv;
+        if (overflow || g->nmod == 0) return 0;
+        *req |= REQ_MODULES;
+    } else if (!strcmp(k, "romfs_marker")) g->romfs_marker = pool_dup(pool, v);
+    else if (!strcmp(k, "mem_reserve")) { if (!parse_u64(v, &u)) return 0; g->mem_reserve = u; }
+    else if (!strcmp(k, "mem_alias")) { if (!parse_u64(v, &u)) return 0; g->mem_alias = u; }
+    else if (!strcmp(k, "mem_alias_align")) { if (!parse_u64(v, &u)) return 0; g->mem_alias_align = u; }
+    else if (!strcmp(k, "mem_stack")) { if (!parse_u64(v, &u)) return 0; g->mem_stack = u; }
+    else if (!strcmp(k, "app_pool")) { if (!parse_u64(v, &u)) return 0; g->app_pool = u; }
+    else if (!strcmp(k, "mem_used")) { if (!parse_u64(v, &u)) return 0; g->mem_used = u; }
+    else if (!strcmp(k, "sys_resource")) { if (!parse_u64(v, &u)) return 0; g->sys_resource = u; }
+    else if (!strcmp(k, "args")) g->args = pool_dup(pool, v);
+    else if (!strcmp(k, "env")) g->env = pool_dup(pool, v);
+    else if (!strcmp(k, "launch_param")) g->launch_param = pool_dup(pool, v);
+    else if (!strcmp(k, "mem_39bit")) { if (!parse_int(v, &iv)) return 0; g->mem_39bit = iv; }
+    else if (!strcmp(k, "stdalloc_cap")) { if (!parse_u64(v, &u)) return 0; g->stdalloc_cap = u; }
+    else if (!strcmp(k, "snowdrop_large")) { if (!parse_u64(v, &u)) return 0; g->snowdrop_large = u; }
+    else if (!strcmp(k, "snowdrop_512k")) { if (!parse_u64(v, &u)) return 0; g->snowdrop_512k = u; }
+    else if (!strcmp(k, "snowdrop_64k")) { if (!parse_u64(v, &u)) return 0; g->snowdrop_64k = u; }
+    else if (!strcmp(k, "present_display")) { if (!parse_int(v, &iv)) return 0; g->present_display = iv; }
+    else if (!strcmp(k, "core_preempt")) { if (!parse_int(v, &iv)) return 0; g->core_preempt = iv; }
+    else if (!strcmp(k, "fps_target")) { if (!parse_int(v, &iv)) return 0; g->fps_target = iv; }
+    else if (!strcmp(k, "fps_max")) { if (!parse_int(v, &iv)) return 0; g->fps_max = iv; }
+    else if (!strcmp(k, "fps_hold")) { if (!parse_int(v, &iv)) return 0; g->fps_hold = iv; }
+    else if (!strcmp(k, "ue_texture_pool")) { if (!parse_int(v, &iv)) return 0; g->ue_texture_pool = iv; }
+    else if (!strcmp(k, "ue_fps_cvar")) g->ue_fps_cvar = pool_dup(pool, v);
+    else if (!strcmp(k, "present_snap")) { if (!parse_int(v, &iv)) return 0; g->present_snap = iv; }
+    else if (!strcmp(k, "shared_font_ttf")) { if (!parse_int(v, &iv)) return 0; g->shared_font_ttf = iv; }
+    else if (!strcmp(k, "pad_layout")) { if (!parse_int(v, &iv)) return 0; g->pad_layout = iv; }
+    else if (!strcmp(k, "opmode")) { if (!parse_int(v, &iv)) return 0; g->opmode = iv; }
+    else if (!strcmp(k, "perf_boost")) { if (!parse_int(v, &iv)) return 0; g->perf_boost = iv; }
+    else if (!strcmp(k, "shader_key_skip_off")) { if (!parse_u64(v, &u) || u > UINT32_MAX) return 0; g->shader_key_skip_off = (uint32_t)u; }
+    else if (!strcmp(k, "shader_key_skip_len")) { if (!parse_u64(v, &u) || u > UINT32_MAX) return 0; g->shader_key_skip_len = (uint32_t)u; }
+    else if (!strcmp(k, "invalidate_wait")) { if (!parse_int(v, &iv)) return 0; g->invalidate_wait = iv; }
+    else if (!strcmp(k, "upscaler_keys")) g->upscaler_keys = pool_dup(pool, v);
+    else if (!strcmp(k, "upscaler_n")) { if (!parse_int(v, &iv) || iv < 0) return 0; g->upscaler_n = iv; }
+    else if (!strcmp(k, "nvn_api_major")) { if (!parse_int(v, &iv)) return 0; g->nvn_api_major = iv; }
+    else if (!strcmp(k, "nvn_api_minor")) { if (!parse_int(v, &iv)) return 0; g->nvn_api_minor = iv; }
+    else return 0;
+    return 1;
 }
 
 static char *read_file_text(const char *path) {
@@ -162,19 +241,27 @@ static char *read_file_text(const char *path) {
     return buf;
 }
 
-static char *read_dir_file_text(const char *dir, const char *rel) {
+static char *read_dir_file_text(const char *dir, const char *rel, char *path_out, size_t path_cap) {
     if (!dir || !*dir) return NULL;
     char buf[2048];
     int n = snprintf(buf, sizeof buf, "%s/%s", dir, rel);
     if (n <= 0 || (size_t)n >= sizeof buf) return NULL;
-    return access(buf, R_OK) == 0 ? read_file_text(buf) : NULL;
+    if (access(buf, R_OK) != 0) return NULL;
+    char *txt = read_file_text(buf);
+    if (txt && path_out && path_cap) snprintf(path_out, path_cap, "%s", buf);
+    return txt;
 }
 
-static char *discover_profile_text(const char *mod_dir) {
+static char *discover_profile_text(const char *mod_dir, char *path_out, size_t path_cap) {
+    if (path_out && path_cap) path_out[0] = 0;
     const char *env_path = getenv("DM_GAME_PROFILE");
-    char *txt = env_path && *env_path ? read_file_text(env_path) : NULL;
-    if (txt) return txt;
-    txt = read_dir_file_text(mod_dir, "game_profile.tsv");
+    if (env_path && *env_path) {
+        if (path_out && path_cap) snprintf(path_out, path_cap, "%s", env_path);
+        char *txt = read_file_text(env_path);
+        if (!txt) fprintf(stderr, "[RED] game_profile: cannot read DM_GAME_PROFILE=%s\n", env_path);
+        return txt;
+    }
+    char *txt = read_dir_file_text(mod_dir, "game_profile.tsv", path_out, path_cap);
     if (txt) return txt;
     char exe[2048];
     uint32_t sz = sizeof exe;
@@ -182,21 +269,26 @@ static char *discover_profile_text(const char *mod_dir) {
         char *slash = strrchr(exe, '/');
         if (slash) {
             *slash = 0;
-            if ((txt = read_dir_file_text(exe, "game_profile.tsv")) != NULL) return txt;
-            if ((txt = read_dir_file_text(exe, "dm/game_profile.tsv")) != NULL) return txt;
-            if ((txt = read_dir_file_text(exe, "../Resources/game_profile.tsv")) != NULL) return txt;
+            if ((txt = read_dir_file_text(exe, "game_profile.tsv", path_out, path_cap)) != NULL) return txt;
+            if ((txt = read_dir_file_text(exe, "dm/game_profile.tsv", path_out, path_cap)) != NULL) return txt;
+            if ((txt = read_dir_file_text(exe, "../Resources/game_profile.tsv", path_out, path_cap)) != NULL) return txt;
         }
     }
     return NULL;
 }
 
-static int parse_text_locked(char *text) {
+static int parse_text_locked(char *text, const char *source) {
     if (!text) return 0;
-    prof_free_strs();
-    g_nprogs = 0;
+    const char *src = (source && *source) ? source : "<profile>";
+    prof_pool_t tmp_pool = {0};
+    dm_game_t tmp_progs[DM_GAME_MAX_PROGS];
+    unsigned req[DM_GAME_MAX_PROGS];
+    int nprogs = 0;
     dm_game_t *cur = NULL;
+    int lineno = 0;
     char *p = text;
     while (*p) {
+        lineno++;
         char *line = p;
         char *nl = strchr(p, '\n');
         if (nl) { *nl = 0; p = nl + 1; }
@@ -204,34 +296,92 @@ static int parse_text_locked(char *text) {
         size_t n = strlen(line);
         while (n && line[n - 1] == '\r') line[--n] = 0;
         if (!n || line[0] == '#') continue;
-        int pidx = 0;
-        if (sscanf(line, "[program %d]", &pidx) == 1) {
-            if (g_nprogs >= DM_GAME_MAX_PROGS) break;
-            cur = &g_progs[g_nprogs++];
+        if (line[0] == '[') {
+            int pidx = 0;
+            if (!parse_program_header(line, &pidx)) {
+                fprintf(stderr, "[RED] game_profile: %s:%d: invalid section header '%s'\n", src, lineno, line);
+                pool_free(&tmp_pool);
+                return 0;
+            }
+            for (int i = 0; i < nprogs; i++) {
+                if (tmp_progs[i].program == pidx) {
+                    fprintf(stderr, "[RED] game_profile: %s:%d: duplicate [program %d]\n", src, lineno, pidx);
+                    pool_free(&tmp_pool);
+                    return 0;
+                }
+            }
+            if (nprogs >= DM_GAME_MAX_PROGS) {
+                fprintf(stderr, "[RED] game_profile: %s:%d: too many program sections (max %d)\n", src, lineno, DM_GAME_MAX_PROGS);
+                pool_free(&tmp_pool);
+                return 0;
+            }
+            cur = &tmp_progs[nprogs];
             dm_game_default_fill(cur);
             cur->program = pidx;
             cur->nmod = 0;
+            req[nprogs] = 0;
+            nprogs++;
             continue;
         }
         if (!cur) {
-            cur = &g_progs[g_nprogs++];
-            dm_game_default_fill(cur);
-            cur->nmod = 0;
+            fprintf(stderr, "[RED] game_profile: %s:%d: entry outside [program N] section\n", src, lineno);
+            pool_free(&tmp_pool);
+            return 0;
         }
         char *t1 = strchr(line, '\t');
-        if (!t1) continue;
+        if (!t1) {
+            fprintf(stderr, "[RED] game_profile: %s:%d: missing tab separator\n", src, lineno);
+            pool_free(&tmp_pool);
+            return 0;
+        }
         *t1 = 0;
         char *v1 = t1 + 1;
         char *t2 = strchr(v1, '\t');
         char *v2 = NULL;
-        if (t2) { *t2 = 0; v2 = t2 + 1; }
-        apply_kv(cur, line, v1, v2);
+        if (t2) {
+            *t2 = 0;
+            v2 = t2 + 1;
+            if (strchr(v2, '\t')) {
+                fprintf(stderr, "[RED] game_profile: %s:%d: too many columns for key '%s'\n", src, lineno, line);
+                pool_free(&tmp_pool);
+                return 0;
+            }
+        }
+        if (!apply_kv(&tmp_pool, cur, &req[nprogs - 1], line, v1, v2)) {
+            fprintf(stderr, "[RED] game_profile: %s:%d: invalid key or value '%s'\n", src, lineno, line);
+            pool_free(&tmp_pool);
+            return 0;
+        }
     }
-    if (!g_nprogs) {
-        dm_game_default_fill(&g_progs[0]);
-        g_nprogs = 1;
+    if (!nprogs) {
+        fprintf(stderr, "[RED] game_profile: %s: no [program N] sections\n", src);
+        pool_free(&tmp_pool);
         return 0;
     }
+    int has_prog0 = 0;
+    for (int i = 0; i < nprogs; i++) {
+        if (tmp_progs[i].program == 0) has_prog0 = 1;
+        if ((req[i] & REQ_ALL) != REQ_ALL || tmp_progs[i].nmod <= 0) {
+            fprintf(stderr, "[RED] game_profile: %s: [program %d] missing required field(s):%s%s%s%s%s\n",
+                    src, tmp_progs[i].program,
+                    (req[i] & REQ_ID) ? "" : " id",
+                    (req[i] & REQ_TITLE_ID) ? "" : " title_id",
+                    (req[i] & REQ_NAME) ? "" : " name",
+                    (req[i] & REQ_PROGRAM_ID) ? "" : " program_id",
+                    (req[i] & REQ_MODULES) ? "" : " modules");
+            pool_free(&tmp_pool);
+            return 0;
+        }
+    }
+    if (!has_prog0) {
+        fprintf(stderr, "[RED] game_profile: %s: missing [program 0] section\n", src);
+        pool_free(&tmp_pool);
+        return 0;
+    }
+    pool_free(&g_pool);
+    g_pool = tmp_pool;
+    memcpy(g_progs, tmp_progs, (size_t)nprogs * sizeof g_progs[0]);
+    g_nprogs = nprogs;
     g_loaded = 1;
     g_loaded_from_file = 1;
     return 1;
@@ -256,34 +406,46 @@ int dm_game_load_file(const char *path) {
     char *text = read_file_text(path);
     if (!text) return 0;
     pthread_mutex_lock(&g_prof_mu);
-    int ok = parse_text_locked(text);
+    int ok = parse_text_locked(text, path);
     if (ok) publish_cur_locked();
     pthread_mutex_unlock(&g_prof_mu);
     free(text);
     return ok;
 }
 
-static void ensure_loaded(const char *mod_dir, int retry_defaults) {
+static int ensure_loaded(const char *mod_dir, int retry_defaults) {
     pthread_mutex_lock(&g_prof_mu);
     int need = !g_loaded || (retry_defaults && !g_loaded_from_file);
     pthread_mutex_unlock(&g_prof_mu);
-    char *text = need ? discover_profile_text(mod_dir) : NULL;
+    char path[2048] = "";
+    char *text = need ? discover_profile_text(mod_dir, path, sizeof path) : NULL;
     pthread_mutex_lock(&g_prof_mu);
     if (!g_loaded || (retry_defaults && !g_loaded_from_file)) {
-        if (!parse_text_locked(text)) {
-            dm_game_default_fill(&g_progs[0]);
-            g_nprogs = 1;
-            g_loaded = 1;
-            g_loaded_from_file = 0;
+        if (!parse_text_locked(text, path)) {
+            if (!g_loaded) {
+                dm_game_default_fill(&g_progs[0]);
+                g_nprogs = 1;
+                g_loaded = 1;
+                g_loaded_from_file = 0;
+            }
         }
     }
     publish_cur_locked();
+    int ok = g_loaded_from_file || g_override != NULL;
     pthread_mutex_unlock(&g_prof_mu);
     free(text);
+    return ok;
 }
 
-void dm_game_init(const char *mod_dir) {
-    ensure_loaded(mod_dir, 1);
+int dm_game_init(const char *mod_dir) {
+    return ensure_loaded(mod_dir, 1);
+}
+
+int dm_game_is_loaded_from_file(void) {
+    pthread_mutex_lock(&g_prof_mu);
+    int ok = g_loaded_from_file;
+    pthread_mutex_unlock(&g_prof_mu);
+    return ok;
 }
 
 void dm_game_set_override(const dm_game_t *g) {
@@ -308,6 +470,14 @@ const dm_game_t *dm_game_by_program(int index) {
     }
     pthread_mutex_unlock(&g_prof_mu);
     return found;
+}
+
+const char *dm_game_app_title_id(void) {
+    const dm_game_t *app = dm_game_by_program(0);
+    if (app && app->title_id && *app->title_id) return app->title_id;
+    const dm_game_t *cur = dm_game_cur();
+    if (cur && cur->title_id && *cur->title_id) return cur->title_id;
+    return (cur && cur->id) ? cur->id : "";
 }
 
 int dm_game_program_count(void) {

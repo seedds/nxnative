@@ -1871,16 +1871,19 @@ int main(int argc, char **argv) {
             put(prof,
                 "[program 0]\n"
                 "id\t010049900F546000\n"
+                "title_id\t010049900F546000\n"
                 "name\tSuper Mario 3D All-Stars\n"
                 "program_id\t0x010049900F546000\n"
                 "modules\tmain sdk\n"
                 "[program 1]\n"
                 "id\t010049900F546001\n"
+                "title_id\t010049900F546001\n"
                 "name\tSuper Mario 64\n"
                 "program_id\t0x010049900F546001\n"
                 "modules\tmain sdk\n"
                 "[program 2]\n"
                 "id\t010049900F546002\n"
+                "title_id\t010049900F546002\n"
                 "name\tSuper Mario Sunshine\n"
                 "program_id\t0x010049900F546002\n"
                 "modules\tmain sdk\n");
@@ -1949,11 +1952,13 @@ int main(int argc, char **argv) {
             put(prof2,
                 "[program 0]\n"
                 "id\t0100965017338000\n"
+                "title_id\t0100965017338000\n"
                 "name\tSuper Mario Party Jamboree\n"
                 "program_id\t0x0100965017338000\n"
                 "modules\tmain sdk\n"
                 "[program 1]\n"
                 "id\t0400965017338001\n"
+                "title_id\t0400965017338001\n"
                 "name\tJamboree TV\n"
                 "program_id\t0x0400965017338001\n"
                 "modules\tmain sdk\n");
@@ -1965,6 +1970,92 @@ int main(int argc, char **argv) {
                 _exit(strcmp(DM_GAME_ID, "0400965017338001") != 0 || strcmp(dm_save_title(), "0100965017338000") != 0);
             }
             CHECK(child_status(mp) == 0, "multi-prog: Switch 2 child program 0400965017338001 resolves dm_save_title() to 0100965017338000");
+
+            // Repro 3: derived-alias editions (profile ID != application title ID) sync only under application title ID,
+            // matching the Mac/iOS launcher's DMTitleID, leaving any pre-existing base-edition archive untouched.
+            struct { const char *label, *profile_id, *title_id, *program_id; int seed_base; } cases[] = {
+                {"p5r-asia", "01005CA01580E000", "010066E01650A000", "0x010066E01650A000", 1},
+                {"valiant-standalone", "01006C70146A2002", "0100A1400B11A000", "0x0100A1400B11A000", 0},
+            };
+            for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+                char droot[1200], dprof[1400], dsave[1200], dcloud[1200], df[1400];
+                char cf_app[1400], cf_prof[1400], base_seed[1200], p_prof_dir[1400];
+                snprintf(droot, sizeof droot, "%s/derived-%s", root, cases[ci].label);
+                snprintf(dprof, sizeof dprof, "%s/game_profile.tsv", droot);
+                snprintf(dsave, sizeof dsave, "%s/save", droot);
+                snprintf(dcloud, sizeof dcloud, "%s/cloud", droot);
+                snprintf(df, sizeof df, "%s/slot.dat", dsave);
+                snprintf(cf_app, sizeof cf_app, "%s/%s/save.dmsync", dcloud, cases[ci].title_id);
+                snprintf(cf_prof, sizeof cf_prof, "%s/%s/save.dmsync", dcloud, cases[ci].profile_id);
+                mkd(dsave); mkd(dcloud);
+                if (cases[ci].seed_base) {
+                    snprintf(base_seed, sizeof base_seed, "%s/base-seed", droot);
+                    snprintf(p_prof_dir, sizeof p_prof_dir, "%s/%s", dcloud, cases[ci].profile_id);
+                    mkd(base_seed); mkd(p_prof_dir);
+                    char bf[1400]; snprintf(bf, sizeof bf, "%s/slot.dat", base_seed);
+                    put(bf, "us-eu-edition-save");
+                    ss_meta bm;
+                    CHECK(!ss_pack(base_seed, cases[ci].profile_id, cf_prof, &bm), "derived-alias: seed base edition archive");
+                }
+                char ptxt[1024];
+                snprintf(ptxt, sizeof ptxt,
+                    "[program 0]\n"
+                    "id\t%s\n"
+                    "title_id\t%s\n"
+                    "name\tDerived Edition\n"
+                    "program_id\t%s\n"
+                    "modules\tmain sdk\n",
+                    cases[ci].profile_id, cases[ci].title_id, cases[ci].program_id);
+                put(dprof, ptxt);
+
+                // Host mount + commit + flush, followed by Mac launcher post-exit sync using packed DMTitleID (title_id).
+                fflush(stdout); fflush(stderr);
+                mp = fork();
+                if (!mp) {
+                    unsetenv("DM_PROGRAM");
+                    if (!dm_game_load_file(dprof)) _exit(90);
+                    setenv("DM_SAVE", dsave, 1); setenv("DM_SAVE_SYNC", dcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+                    int bad = strcmp(DM_GAME_ID, cases[ci].profile_id) != 0
+                           || strcmp(DM_GAME_TITLE_ID, cases[ci].title_id) != 0
+                           || strcmp(dm_save_title(), cases[ci].title_id) != 0;
+                    bad += h_fs_MountSave("save", NULL) != RES_OK;
+                    bad += write_save("save:/slot.dat", "derived-v1") != RES_OK || h_fs_Commit("save") != RES_OK;
+                    if (save_sync_flush(10000) != 1) bad += NOT_SENT;
+                    _exit(bad);
+                }
+                CHECK(child_status(mp) == 0 && same(df, "derived-v1") && cloud_has(cf_app, droot, "slot.dat", "derived-v1"),
+                      "derived-alias: host syncs under application title_id");
+                // Post-exit launcher sync (uses DMTitleID == title_id) succeeds cleanly and creates no second archive.
+                fflush(stdout); fflush(stderr);
+                mp = fork();
+                if (!mp) {
+                    setenv("DM_SAVE_SYNC", dcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+                    _exit(save_sync_after_exit_user(dsave, cases[ci].title_id, 0) != 1);
+                }
+                CHECK(child_status(mp) == 0, "derived-alias: post-exit sync matches host archive");
+                if (cases[ci].seed_base) {
+                    CHECK(cloud_has(cf_prof, droot, "slot.dat", "us-eu-edition-save"),
+                          "derived-alias: pre-existing base edition archive is preserved untouched");
+                } else {
+                    CHECK(!exists(cf_prof), "derived-alias: no archive created under shared profile ID");
+                }
+                // Next launch: launcher report and host mount agree with conflict=0.
+                fflush(stdout); fflush(stderr);
+                mp = fork();
+                if (!mp) {
+                    unsetenv("DM_PROGRAM");
+                    if (!dm_game_load_file(dprof)) _exit(90);
+                    char rep[1024] = "";
+                    int r = save_sync_report_user(dsave, dm_save_title(), dcloud, 0, 2000, rep, sizeof rep);
+                    if (r != 0 || !strstr(rep, "conflict=0") || !strstr(rep, "cloud=1 ")) _exit(91);
+                    setenv("DM_SAVE", dsave, 1); setenv("DM_SAVE_SYNC", dcloud, 1); setenv("DM_SAVE_SYNC_CHOICE", "ask", 1);
+                    int bad = h_fs_MountSave("save", NULL) != RES_OK;
+                    if (save_sync_flush(10000) != 1) bad += NOT_SENT;
+                    _exit(bad);
+                }
+                CHECK(child_status(mp) == 0 && same(df, "derived-v1") && cloud_has(cf_app, droot, "slot.dat", "derived-v1"),
+                      "derived-alias: next launch stays in step with no false conflict");
+            }
         }
     }
     }

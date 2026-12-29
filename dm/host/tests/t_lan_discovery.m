@@ -53,7 +53,7 @@ static void check_control_data(void) {
     g_instance[0] = 0;
     ensure_instance();
     char want[24] = "";
-    snprintf(want, sizeof want, "%s", DM_GAME_ID);
+    snprintf(want, sizeof want, "%s", DM_GAME_APP_TITLE_ID);
     for (char *p = want; *p; p++) if (*p >= 'a' && *p <= 'f') *p -= 'a' - 'A';
     CHECK(!strcmp(g_title, want));
     // unused (0) and AutoLocalCommunicationId (-1) entries are no network; each ID once, in order

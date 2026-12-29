@@ -314,10 +314,12 @@ class RuntimeProfileTsv(unittest.TestCase):
             text = out.read_text()
             self.assertIn('[program 0]\n', text)
             self.assertIn(f'id\t{p0}\n', text)
+            self.assertIn(f'title_id\t{ID}\n', text)
             self.assertIn('shared_font_ttf\t1\n', text)
             self.assertIn(f'display_version\t{"a" * 32}\t1.0.0\n', text)
             self.assertIn('[program 1]\n', text)
             self.assertIn(f'id\t{p1}\n', text)
+            self.assertIn(f'title_id\t{p1}\n', text)
             self.assertIn('nvn_api_major\t53\n', text)
             self.assertIn('nvn_api_minor\t313\n', text)
             # Re-running keeps the file mtime untouched when unchanged.
@@ -326,6 +328,58 @@ class RuntimeProfileTsv(unittest.TestCase):
                                 env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertEqual(out.stat().st_mtime_ns, mtime)
+
+    def test_derived_alias_carries_three_distinct_identities_to_tsv_and_launcher_json(self):
+        sys.path.insert(0, str(REPO / 'dm/games'))
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            prof_id = '01005CA01580E000'
+            app_tid = '010066E01650A000'
+            prog_id = '010066E01650A001'
+            (Path(d) / prof_id).mkdir()
+            (Path(d) / prof_id / 'game.tsv').write_text(
+                f'title_id\t{app_tid.lower()}\n'
+                f'program_id\t{prog_id.lower()}\n'
+                'name\tPersona 5 Royal (Asia)\n'
+                'modules\tmain sdk\n'
+                'romfs_marker\tALL_ASIA.CPK\n'
+                'mem_reserve\t0x100000\nmem_alias\t0x100000\nmem_stack\t0x100000\napp_pool\t0x100000\n'
+                'fps_target\t60\nop_mode\thandheld\n')
+            out = Path(d) / 'game_profile.tsv'
+            r = subprocess.run([sys.executable, str(GAME), 'profile', prof_id, str(out)],
+                               env={**os.environ, 'DM_GAMES_DIR': d, 'DM_GAMES_FIRST': '1'}, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = out.read_text()
+            self.assertIn(f'id\t{prof_id}\n', text)
+            self.assertIn(f'title_id\t{app_tid}\n', text)
+            self.assertIn(f'program_id\t0x{prog_id}\n', text)
+            # settings.py reads directly from game.resolve_profile and emits title_id as launcher.json's "game".
+            old_dir, old_first = os.environ.get('DM_GAMES_DIR'), os.environ.get('DM_GAMES_FIRST')
+            try:
+                os.environ['DM_GAMES_DIR'] = d
+                os.environ['DM_GAMES_FIRST'] = '1'
+                built = settings.build(prof_id, d, Path(d) / 'control.nacp')
+            finally:
+                if old_dir is None: os.environ.pop('DM_GAMES_DIR', None)
+                else: os.environ['DM_GAMES_DIR'] = old_dir
+                if old_first is None: os.environ.pop('DM_GAMES_FIRST', None)
+                else: os.environ['DM_GAMES_FIRST'] = old_first
+            self.assertEqual(built['game'], app_tid)
+            rows = {s['env']: s for s in built['settings']}
+            self.assertEqual(rows['DM_FPS_TARGET']['default'], '60')
+            self.assertEqual(rows['DM_OPMODE']['default'], '0')
+
+    def test_invalid_identity_fields_rejected(self):
+        for bad_row, field in (('title_id\tNOT_HEX\n', 'title_id'),
+                               ('program_id\t1234\n', 'program_id')):
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, ID).mkdir()
+                base = '\n'.join(ln for ln in TSV.splitlines() if not ln.startswith(field + '\t')) + '\n'
+                (Path(d, ID) / 'game.tsv').write_text(base + bad_row)
+                r = subprocess.run([sys.executable, str(GAME), 'profile', ID, str(Path(d) / 'out.tsv')],
+                                   env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0, bad_row)
+                self.assertIn(field, r.stderr + r.stdout)
 
 
 if __name__ == '__main__':

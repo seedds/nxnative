@@ -314,7 +314,10 @@ static NSString *program_env(void) {
             fprintf(stderr, "[RED] boot: cannot consume restart parameter (errno %d)\n", errno);
         }
     }
-    dm_game_init(NULL);   // load <App>/dm/game_profile.tsv and select DM_PROGRAM before romfs_locate() reads DM_GAME_ROMFS_MARKER
+    if (!dm_game_init(NULL)) {   // load <App>/dm/game_profile.tsv and select DM_PROGRAM before romfs_locate() reads DM_GAME_ROMFS_MARKER
+        fprintf(stderr, "[RED] boot: missing or invalid game_profile.tsv\n");
+        return nil;
+    }
     NSString *romfs = romfs_locate(prog);
     if (!romfs) return nil;
     fprintf(stderr, "boot: game files %s\n", romfs.fileSystemRepresentation);

@@ -77,7 +77,7 @@ void save_store_release_all(void);
 // hle_oe.c replaces DM_SAVE_SYNC_CHOICE with "ask" across execve so a restarted program never replays a consumed choice (while keeping "offline" and unused choices intact).
 int save_sync_choice_used(void);
 
-const char *dm_save_title(void);          // the application title ID the cloud file is named after (hle_fs.c: program 0's ID for multi-program apps, else DM_GAME_ID): shared by the host and iPhone launcher
+const char *dm_save_title(void);          // the application title ID the cloud file is named after (hle_fs.c: program 0's title_id, matching DMTitleID): shared by the host and iPhone launcher
 // The game's first save mount, or its ExtendSaveData before that (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),
 // cleans leftover backup staging, brings the cloud's save in when it is the one to keep, keeps the start copy, and starts the sender.
 // 0 (SS_LOCK_OK): the save may be mounted (whether or not the cloud's came in);

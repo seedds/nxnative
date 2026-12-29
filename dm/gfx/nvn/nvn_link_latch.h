@@ -31,6 +31,14 @@ static inline double nvn_link_tick_period(int rate, double vperiod, int screen_h
     return 1.0 / (double)rate;
 }
 
+// The generated picture and its source need equal, whole numbers of display ticks.
+// The queue passes the guest period truncated to nanoseconds.
+static inline int nvn_link_can_split(double period, double tick) {
+    if (!(tick > 0 && period > 0)) return 0;
+    double pairs = (period + 1e-9) / (2 * tick);
+    return pairs >= 1 && __builtin_floor(pairs) * (2 * tick) >= period - 1e-9;
+}
+
 // Whether a screen running at `screen_hz` (0 = unknown) is too slow to pace or FIFO-present frames targeting `target_hz`
 // (at most half the target rate, e.g. a 30 Hz AirPlay receiver or 30 Hz HDMI display for a 60 fps game).
 // Displays at 47.95 / 48 / 50 Hz keep 1:1 display-link pacing without frame-drop judder, and 30 fps games on a 30 Hz

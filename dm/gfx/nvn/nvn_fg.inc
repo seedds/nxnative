@@ -1,5 +1,5 @@
 // ---------- Frame generation (DM_FRAMEGEN) ----------
-// A game held at 30 fps on a 60 Hz display link shows each frame for two ticks. With DM_FRAMEGEN=1 (the launcher's Frame generation, offered with the 30 fps frame rate) the
+// A 30 fps game on a 60 Hz display link or a 60 fps game on a 120 Hz link holds each frame for two ticks. With DM_FRAMEGEN=1 the
 // second tick shows a frame of its own: between each present snapshot and the previous one, the host synthesizes the halfway picture into the snapshot slot's gen texture on
 // g_q4 (in the same command buffer as the snapshot copy) via fgwarp.metal (5-level quarter-res luma pyramid, coarse-to-fine block matching with still-HUD pinning, 2x2 motion
 // selection, 3-frame pixel-still HUD preservation, and Catmull-Rom bidirectional warp with newer-frame fine-detail transfer). The display link shows the generated frame on the
@@ -18,7 +18,7 @@ static int fg_on(void) {
         MLOG("[RED] frame generation (DM_FRAMEGEN): this GPU lacks Metal 4; frames are shown as the game draws them");
         v = 0;
     } else if (v) {
-        MLOG("frame generation (DM_FRAMEGEN=1): synthesizes a halfway frame between each two 30 fps presents on the display link");
+        MLOG("frame generation (DM_FRAMEGEN=1): synthesizes a halfway frame between presents spanning an even number of display ticks on the display link");
     }
     return g_fg_mode = v;
 }
@@ -350,7 +350,9 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
 // Synthesis entry point called by snap_take right after copying slot k.
 static void fg_snap_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
     g_snap[k].gen_ok = 0;
-    int gen_period = period > 0.025;
+    int hz = front_screen_max_fps(), rate = mtl_link_rate();
+    double tick = nvn_link_tick_period(rate, g_link_vperiod, hz, front_screen_variable_refresh());
+    int gen_period = nvn_link_can_split(period, tick);
     int timed = gen_period && g_fg_heap != nil;
     if (!fgw_pyramid(cb, k, timed)) { g_fg_warm = 0; return; }
     if (gen_period) fgw_encode(cb, k, pk, timed); else g_fg_warm = 0;

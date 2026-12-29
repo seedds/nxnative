@@ -571,7 +571,7 @@ t_gpu_lost: $(OBJ_DIR)/t/t_gpu_lost.m.o $(OBJ_DIR)/t/t_gpu_lost_front.c.o $(MTL_
 check_t_gpu_lost: RUN_ENV = MTL_DEBUG_LAYER=1
 t_present_snap: $(OBJ_DIR)/t/t_present_snap.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-t_framegen: $(OBJ_DIR)/t/t_framegen.m.o $(MTL_T_NOHLE_OBJ)
+t_framegen: $(OBJ_DIR)/t/t_framegen.m.o $(OBJ_DIR)/t/t_link_ticks_screen.c.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_framegen
 check_t_framegen: t_framegen

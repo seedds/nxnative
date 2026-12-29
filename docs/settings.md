@@ -31,7 +31,9 @@ Ocarina of Time also offers **40 fps**, on the iPhone and the Mac. Each frame st
 
 ### Frame generation
 
-Offered with **30 fps**, for games drawn with NVN. The game draws 30 frames a second and the screen shows 60: between each two of the game's frames, the host synthesizes the halfway picture and shows it on the first 60 Hz tick, followed by the game's own picture on the next tick. Motion looks like 60 fps for roughly the CPU/GPU work and heat of 30.
+For NVN games, frame generation needs an even number of display ticks per game frame. On Mac, a game drawing 60 fps can show 120 pictures per second on a 120 Hz display with automatic pacing. A 60 Hz display keeps the original 60 fps. On iOS the setting is offered with **30 fps**.
+
+For example, when the game draws 30 frames a second and the screen shows 60, between each two of the game's frames, the host synthesizes the halfway picture and shows it on the first 60 Hz tick, followed by the game's own picture on the next tick. Motion looks like 60 fps for roughly the CPU/GPU work and heat of 30.
 
 - **Cost:** a few milliseconds of GPU time per generated frame, and half a frame (about 16.7 ms) more display delay than real 60 fps. Fast motion or parallax can smear or show edge artifacts.
 - **When frames drop**, generation pauses and shows the game's own frames until three consecutive presents arrive on time, avoiding flicker between generated and held pictures.

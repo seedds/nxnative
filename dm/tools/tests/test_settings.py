@@ -50,7 +50,7 @@ class FrameRateOption(unittest.TestCase):
                         rows = {s['env']: s for s in settings.build(gid, tmp, 'unused')['settings']}
                     self.assertEqual(rows['DM_FPS_TARGET']['default'], '60', (gid, platform))
                     self.assertEqual(rows['DM_FPS_TARGET']['options'], [['30', '30 fps'], ['60', '60 fps']], (gid, platform))
-                    self.assertEqual(rows['DM_FRAMEGEN']['needs'], 'DM_FPS_TARGET=30', (gid, platform))
+                    self.assertEqual(rows['DM_FRAMEGEN'].get('needs'), 'DM_FPS_TARGET=30' if platform == 'ios' else None, (gid, platform))
 
 class UpscalerSetting(unittest.TestCase):
     def test_only_for_games_naming_their_upscaler(self):

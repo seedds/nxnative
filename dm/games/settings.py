@@ -159,6 +159,9 @@ def build(gid, patched, control, other_programs=()):
             can = table[need]
             if can is not None and want not in can: sys.exit(f'settings.tsv:{n}: needs a value {need} never takes: {want} (it takes {", ".join(sorted(can))})')
         if not shown(cond, n): continue
+        if platform == 'mac' and var == 'DM_FRAMEGEN':
+            m.pop('needs', None)
+            note = 'Insert a halfway picture when the display rate allows it, including 60 fps on a 120 Hz display. Fast motion can smear.'
         s = {'env': var, 'kind': kind, 'section': section, 'label': label, 'note': note, 'default': value(default, n), **m}
         if var == 'DM_RENDER_SCALE' and base: s['base'] = base   # the render scale in pixels, for the console mode chosen
         if kind == 'choice':

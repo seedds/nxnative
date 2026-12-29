@@ -45089,7 +45089,8 @@ static struct timespec link_deadline(uint64_t ns);
     int submitted; uint64_t s0 = now_ns();
     ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v);
     uint64_t p0 = now_ns(), a0 = g_present_alloc_wait_ns;
-    int gen = it.gen && it.gen_src && hold_ticks >= 2;
+    // The display mode may have changed since the snapshot was encoded.
+    int gen = it.gen && it.gen_src && nvn_link_can_split(it.period, tick_period);
     @autoreleasepool {
         id<MTLTexture> show_src = nil;
         if (gen) {
@@ -45253,6 +45254,11 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     int tgt = mtl_fps_target();
     int vrr120 = link_vrr_120();
     if (!g_present_link_env && want && tgt == 30 && !vrr120 && link_30hz() && !fg_on()) want = 3;   // 30 Hz power-saving mode when the link rate is automatic (not with frame generation, which shows a frame on every 60 Hz tick)
+    // Leave the game at its own rate. On a fast Mac display use the existing
+    // 120 Hz mode so that a 60 Hz present has a midpoint, even in a window.
+#if TARGET_OS_OSX
+    if (!g_present_link_env && want == 1 && tgt == 60 && front_screen_max_fps() >= 120 && fg_on()) want = 2;
+#endif
     if (!g_present_link_env && want && (tgt == 40 || tgt == 120)) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps
     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
     int vrr_keep_link = want == 1 && vrr120 && (fg_on() || mtl_vrr_fps() > 0);

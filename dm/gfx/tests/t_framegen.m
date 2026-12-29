@@ -13,6 +13,7 @@ module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
+int test_screen_hz, test_capable_hz, test_low_power;
 static int checks, failed;
 #define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
 enum { W = 256, H = 128, SQ = 32, Y0 = 48, STILL = 200 };
@@ -104,7 +105,7 @@ static int last_slot(void) { return (int)((g_snap_next + (uint64_t)g_snap_n - 1)
 @end
 static double g_t = 100, g_tick_ms;
 static uint64_t tick(void) {
-    TUpdate *u = [TUpdate new]; u.drawable = [g_test_layer nextDrawable]; u.targetPresentationTimestamp = g_t; g_t += 1 / 60.0;
+    TUpdate *u = [TUpdate new]; u.drawable = [g_test_layer nextDrawable]; u.targetPresentationTimestamp = g_t; g_t += 1.0 / mtl_link_rate();
     uint64_t n = g_present_n; g_present_ser = 0;
     uint64_t t0 = now_ns();
     [[NvMetalDisplayLinkDelegate new] metalDisplayLink:g_test_link needsUpdate:(CAMetalDisplayLinkUpdate *)u];
@@ -310,6 +311,22 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK("after wait, own pictures until three come in time", paused);
     CHECK("each present in time: generated frame then own picture", order);
     CHECK("then held", !tick());
+
+    // Keep the game at 60 fps and drive a simulated 120 Hz display with real GPU work.
+    test_screen_hz = 120; g_present_link_env = 0;
+    for (int i = 16; i < 24; i++) {
+        tex_t t = frame(i);
+        present_enqueue(&t, 0.016666666, NULL, 0, 0, NULL); copied();
+        int k = last_slot();
+        uint64_t a = tick(), b = tick();
+        if (i >= 21) CHECK("60 to 120: synthesized first, then the real snapshot",
+            mtl_link_rate() == 120 && g_snap[k].gen_ok && a == g_snap[k].gen_serial && b == g_snap[k].serial);
+    }
+    test_screen_hz = 60;
+    { tex_t t = frame(24); present_enqueue(&t, 0.016666666, NULL, 0, 0, NULL); copied();
+      CHECK("60 Hz display: keeps native 60 without synthesis", mtl_link_rate() == 60 && !g_snap[last_slot()].gen_ok); tick(); }
+    test_screen_hz = 0; g_present_link_env = 1;
+    for (int i = 0; i < 4; i++) tick();
 
     steady(40, 3);
     tex_t t1 = frame(14); present_enqueue(&t1, 1 / 30.0, NULL, 0, 0, NULL); copied();

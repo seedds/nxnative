@@ -46,6 +46,11 @@ int main(void) {
     h.prev = 0;
     CHECK(!nvn_link_latch_check(&h, T60, T60, 0, 0) && h.skips == 0 && h.clean == 0, "leaving the latch clears prior skip state");
 
+    CHECK(nvn_link_can_split(0.016666666, T120) && nvn_link_can_split(0.033333333, T60) &&
+          nvn_link_can_split(0.033333333, T120), "two or four ticks fit despite nanosecond truncation");
+    CHECK(!nvn_link_can_split(0.025, T120) && !nvn_link_can_split(T60, T60) &&
+          !nvn_link_can_split(T60, nvn_link_tick_period(120, 0, 60, 0)) &&
+          !nvn_link_can_split(1.0 / 45, T120), "odd, single and fractional holds cannot split");
     // Actual display-link tick period across screen rates (nvn_link_tick_period)
     CHECK(NEAR(nvn_link_tick_period(60, 0, 0, 0), T60), "unknown screen rate uses 1/rate");
     CHECK(NEAR(nvn_link_tick_period(60, 0, 60, 0), T60) && NEAR(nvn_link_tick_period(60, 0, 120, 1), T60), "60 Hz and 120 Hz ProMotion at 60 Hz link use 1/60 s");

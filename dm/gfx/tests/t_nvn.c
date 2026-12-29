@@ -367,6 +367,35 @@ int main(void) {
           int st = -1; if (p > 0) waitpid(p, &st, 0);
           EXPECT("DM_NVN_DIRTYCHECK census status", 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
       } }
+    {   // First non-offscreen present starts the timing baseline: startup SyncWait and submit costs must not leak into
+        // frame 1 while cumulative totals stay intact and subsequent frames keep their own measurements.
+        pid_t p = fork();
+        if (!p) {
+            unsetenv("DM_NVN_COUNT"); unsetenv("DM_NVN_TSV"); setenv("DM_SLOWFRAME", "1", 1);
+            win_t w = {0}; w.interval = 1;
+            atomic_store(&g_nvn_ns, 1000000); atomic_store(&g_sync_ns, 2000000);
+            atomic_store(&g_acq_wait_ns, 3000000); atomic_store(&g_pq_wait_ns, 4000000);
+            atomic_store(&g_sub_wall_ns, 5000000); atomic_store(&g_sub_cpu_ns, 6000000); atomic_store(&g_sub_instr, 7000);
+            atomic_store(&g_cum_sub_cpu_ns, 1111); atomic_store(&g_cum_sub_instr, 2222);
+            h_nvnQueuePresentTexture(NULL, (NVNwindow *)&w, -1);
+            int ok = atomic_load(&g_nvn_ns) == 0 && atomic_load(&g_sync_ns) == 0 &&
+                     atomic_load(&g_acq_wait_ns) == 0 && atomic_load(&g_pq_wait_ns) == 0 &&
+                     atomic_load(&g_sub_wall_ns) == 0 && atomic_load(&g_sub_cpu_ns) == 0 && atomic_load(&g_sub_instr) == 0 &&
+                     dm_nvn_sub_cpu_ns() == 1111 && atomic_load(&g_cum_sub_instr) == 2222;
+            h_nvnQueuePresentTexture(NULL, (NVNwindow *)&w, -1);
+            ok = ok && srow(1, "@sync_ms", -1.0) == 0.0 && srow(1, "@wait_ms", -1.0) == 0.0 && srow(1, "@pq_wait_ms", -1.0) == 0.0 &&
+                 srow(1, "@sub_wall_ms", -1.0) == 0.0 && srow(1, "@sub_cpu_ms", -1.0) == 0.0 && srow(1, "@sub_instr", -1.0) == 0.0 &&
+                 srow(1, "@upload_ms", -1.0) == 0.0 && srow(1, "@upload_gpu_ms", -1.0) == 0.0 && srow(1, "@drawable_ms", -1.0) == 0.0;
+            atomic_store(&g_sync_ns, 2500000); atomic_store(&g_sub_wall_ns, 1500000);
+            atomic_store(&g_sub_cpu_ns, 500000); atomic_store(&g_sub_instr, 1234);
+            h_nvnQueuePresentTexture(NULL, (NVNwindow *)&w, -1);
+            ok = ok && srow(2, "@sync_ms", -1.0) == 2.5 && srow(2, "@sub_wall_ms", -1.0) == 1.5 &&
+                 srow(2, "@sub_cpu_ms", -1.0) == 0.5 && srow(2, "@sub_instr", -1.0) == 1234.0;
+            _exit(ok ? 0 : 1);
+        }
+        int st = -1; if (p > 0) waitpid(p, &st, 0);
+        EXPECT("first present clears startup wait/submit counters", 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    }
     setenv("DM_NVN_COUNT", "1", 1);   // the call-count checks below need the counting trampolines (off by default)
     {   // A missing control section must not publish uninitialized bytes or poison a serial's key cache.
         uint8_t control[0x880] = {0}, key[8];

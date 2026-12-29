@@ -159,6 +159,41 @@ class NativeDefaults(unittest.TestCase):
             self.assertEqual(nsp.packed_romfs(REPO, existing, title), source)
             self.assertEqual((source / path).read_bytes(), b'<Application/>')
 
+    def test_optional_defaults_follow_a_matching_regional_build(self):
+        title = 0x01004B10157F2000
+        path = 'app_config/boot_config.xml'
+        profile = nsp.gamemod.load('01005CA01580E000')
+        bid = profile.builds()['v65536']['main']
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, 'app_config/region_asia.txt', b'ASIA')
+            main = root / 'ExeFS/main'
+            main.parent.mkdir()
+            main.write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(bid))
+            alias = nsp.same_build(root, title, {'extracted': True, 'updates': [(65536, root)]}, None, REPO, {})
+            self.assertEqual(alias[0].id, profile.id)
+            source = nsp.rfs.source(root)
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), source)
+            packed = nsp.packed_romfs(REPO, root, title, alias=alias)
+            self.assertEqual((packed / path).read_bytes(), profile.table('romfs_defaults/' + path).read_bytes())
+            self.assertEqual((packed / 'app_config/region_asia.txt').read_bytes(), b'ASIA')
+            self.assertFalse((source / path).exists())
+
+            own = root / 'dm/games' / f'{title:016X}' / 'romfs_defaults' / path
+            own.parent.mkdir(parents=True)
+            own.write_bytes(b'<Application/>')
+            self.assertEqual((nsp.packed_romfs(root, root, title, alias=alias) / path).read_bytes(), own.read_bytes())
+
+            existing = root / 'custom'
+            make_image(existing, path, b'<Application custom="1"/>')
+            (existing / 'ExeFS').mkdir()
+            (existing / 'ExeFS/main').write_bytes(main.read_bytes())
+            self.assertEqual(nsp.packed_romfs(REPO, existing, title, alias=alias), nsp.rfs.source(existing))
+
+            # same_build can have matched the base while the selected update has different code.
+            main.write_bytes(b'NSO0' + bytes(0x4c))
+            self.assertEqual(nsp.packed_romfs(REPO, root, title, alias=alias), source)
+
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

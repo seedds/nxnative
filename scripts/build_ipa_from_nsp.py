@@ -2114,10 +2114,16 @@ def stage_upgrade_split(game, app, dlc_roms):
     return rfs.Path(stub), keep_base_shaders
 
 
-def packed_romfs(repo, game, app, *, trinity_overlay=None, source=None):
+def packed_romfs(repo, game, app, *, alias=None, trinity_overlay=None, source=None):
     source = rfs.source(game) if source is None else source
     profile = repo / 'dm/games' / f'{app:016X}'
     defaults = profile / 'romfs_defaults'
+    if alias and not defaults.is_dir():
+        # same_build can match the base even when the selected update has a different main.
+        registered, _, bid = alias
+        main = game / 'ExeFS/main'
+        if main.is_file() and build_id(main) == bid:
+            defaults = registered.dir / 'romfs_defaults'
     files = sorted(p for p in defaults.rglob('*') if p.is_file())
     # REDengine 3 Switch 2 startup reads bin/commandline.txt. Some dumps have the original options at the root instead.
     commandline = Path('bin/commandline.txt')
@@ -5447,7 +5453,7 @@ def _main(args, cleanup):
         if run([py, repo / 'dm/gfx/tools/trinity_steps.py', source, overlay], log, env=dict(env, **oodle()), fatal=False):
             raise ValueError(f'could not prepare the Trinity movement script (see {log})')
     trinity_overlay = make_trinity_overlay if gfx == 'nvn' and oodle and trinity_refresh_matched(patched) else None
-    romfs = packed_romfs(repo, game, app, trinity_overlay=trinity_overlay, source=game_romfs)
+    romfs = packed_romfs(repo, game, app, alias=alias, trinity_overlay=trinity_overlay, source=game_romfs)
     if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
     discovered = {}
     if provisional and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):

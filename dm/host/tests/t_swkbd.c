@@ -190,10 +190,10 @@ int main(void) {
     CHECK(!strcmp(g_init, "Hero"), "SDK 19 initial text decoded as '%s', expected Hero", g_init);
     CHECK(r == 0 && bytes_eq(w10, sizeof w10), "SDK 19 UTF-8 write-back bytes differ");
 
-    printf("11 unknown SDK (0) and unverified boundaries (2, 17) fail closed without reading past an older struct\n");
+    printf("11 unknown SDK (-1) and unverified boundaries (0, 2, 17) fail closed without reading past an older struct\n");
     uint8_t *small_arg = calloc(1, 0x3e0);   // exact minimal size up to SDK 1's workBuf: ASan catches any read at +0x3e0/+0x400/+0x4d0/+0x518
     if (!small_arg) return 1;
-    int unk_sdks[] = {0, 2, 17};
+    int unk_sdks[] = {-1, 0, 2, 17};
     for (size_t i = 0; i < sizeof unk_sdks / sizeof *unk_sdks; i++) {
         sdk_major = unk_sdks[i];
         mkarg(1, 10, hero, 4);
@@ -207,7 +207,7 @@ int main(void) {
     free(small_arg);
 
     printf("12 SDK-decoded offset takes precedence even when SDK version is unknown or layout grows\n");
-    sdk_major = 0;
+    sdk_major = -1;
     sdk_workbuf_offset = 0x560;
     mkarg(1, 10, hero, 4);
     memcpy(arg + 0x560, arg + 0x4d0, sizeof(uint8_t *));

@@ -111,8 +111,9 @@ static void check_language_bindings(void) {
 }
 
 static void check_sdk_modules(void) {
-    uint8_t ro[64] = {0};
+    uint8_t ro[64] = {0}, ro_zero[64] = {0}, ro_empty[64] = {0};
     strcpy((char *)ro + 16, "NintendoSDK_nnSdk-13_3_5");
+    strcpy((char *)ro_zero + 16, "NintendoSDK_nnSdk-0_12_17-Release");
     module_t mods[] = {
         {.name = "main"},
         {.name = "subsdk10"},
@@ -120,18 +121,27 @@ static void check_sdk_modules(void) {
         {.name = "subsdk"},
         {.name = "subsdk2"},
         {.name = "subsdk0", .base = ro, .size = sizeof ro, .ro_off = 16, .key_page_off = sizeof ro},
-        {.name = "sdk"},
+        {.name = "sdk", .base = ro_zero, .size = sizeof ro_zero, .ro_off = 16, .key_page_off = sizeof ro_zero},
     };
     g_mod = mods; g_nmod = (int)(sizeof mods / sizeof *mods);
     module_t *out[8];
     int n = dm_sdk_modules(out, 8);
     assert(n == 4 && !strcmp(out[0]->name, "sdk") && !strcmp(out[1]->name, "subsdk0") &&
            !strcmp(out[2]->name, "subsdk2") && !strcmp(out[3]->name, "subsdk10"));
+    // SDK 0.x (e.g. ARMS 1.0.0 nnSdk-0_12_17) must return 0, stop before subsdk0, and match DM_SDK_OLD.
+    pid_t pid = fork(); assert(pid >= 0);
+    if (!pid) _exit(dm_sdk_major() == 0 && DM_SDK_OLD(0) ? 0 : 1);
+    int st = 0; assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    // Missing version string must return -1 (not 0) and take the newer SDKs' side.
+    module_t empty_sdk = {.name = "sdk", .base = ro_empty, .size = sizeof ro_empty, .ro_off = 16, .key_page_off = sizeof ro_empty};
+    pid = fork(); assert(pid >= 0);
+    if (!pid) { g_mod = &empty_sdk; g_nmod = 1; _exit(dm_sdk_major() == -1 && !DM_SDK_OLD(-1) ? 0 : 1); }
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     // Without an sdk module, dm_sdk_major falls back to subsdk0 in numerical order.
     g_nmod = (int)(sizeof mods / sizeof *mods) - 1;
     n = dm_sdk_modules(out, 8);
     assert(n == 3 && !strcmp(out[0]->name, "subsdk0") && !strcmp(out[1]->name, "subsdk2") && !strcmp(out[2]->name, "subsdk10"));
-    assert(dm_sdk_major() == 13);
+    assert(dm_sdk_major() == 13 && !DM_SDK_OLD(13));
     g_mod = NULL; g_nmod = 0;
 }
 

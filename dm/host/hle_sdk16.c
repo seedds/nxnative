@@ -708,7 +708,7 @@ HLE_FORCE("_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", "language enum â†
 // 15 entries. SDK 4+ uses the extensible commands 5/6 instead.
 static int settings_language_count(void) {
     int major = dm_sdk_major();
-    return major > 0 && major < 4 ? 15 : LANG_FALLBACK_COUNT;
+    return major >= 0 && major < 4 ? 15 : LANG_FALLBACK_COUNT;
 }
 // The legacy settings-service list in nn::settings::Language order. The loader leaves verified self-contained SDK implementations bound to their guest exports.
 // Returns how many were written (Paper Mario: The Thousand-Year Door, SDK 15:

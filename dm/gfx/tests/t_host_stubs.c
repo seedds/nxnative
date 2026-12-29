@@ -2,7 +2,9 @@
 #include <stdint.h>
 #ifdef DM_TEST_NVN_SDK
 int dm_test_sdk_ounce;
+int dm_test_sdk_major = -1;
 int dm_sdk_ounce(void) { return dm_test_sdk_ounce; }   // t_nvn switches SDK targets through the real TextureInitialize boundary
+int dm_sdk_major(void) { return dm_test_sdk_major; }   // t_nvn checks nvn_api across unknown (-1), SDK 0.x, SDK 10 and SDK 11+
 #endif
 __attribute__((weak)) uint64_t g_t0_ns;   // process start time (host main.c), read by hle_nvn's per-frame timing
 __attribute__((weak)) _Atomic uint64_t dm_present_ns;   // when the last present was made, for DM_HITCH_DUMP (hle_thread.c)

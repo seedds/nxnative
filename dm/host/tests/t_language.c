@@ -70,9 +70,9 @@ int main(void) {
           && (unsigned char)available[24] == 0xa5, "a short buffer takes the first codes");
     CHECK(!h_set_AvailLang(NULL, 0), "an empty buffer writes nothing");
 
-    // SDK 1-3 use settings commands 1/3: a fixed 15-code list. SDK 4+
+    // SDK 0-3 use settings commands 1/3: a fixed 15-code list. SDK 4+
     // use the extended commands 5/6 and retain the existing fallback list.
-    const int legacy_sdks[] = {1, 2, 3};
+    const int legacy_sdks[] = {0, 1, 2, 3};
     for (unsigned i = 0; i < sizeof legacy_sdks / sizeof *legacy_sdks; i++) {
         sdk_major = legacy_sdks[i]; memset(available, 0xa5, sizeof available);
         CHECK(h_set_AvailLangN() == 15, "legacy settings count is 15");
@@ -86,7 +86,7 @@ int main(void) {
         CHECK(h_set_AvailLang(available, 3) == 3, "legacy list respects a smaller buffer");
         CHECK(!h_set_AvailLang(NULL, 0), "legacy empty list writes nothing");
     }
-    const int modern_sdks[] = {0, 4, 10, 20};
+    const int modern_sdks[] = {-1, 4, 10, 20};
     for (unsigned i = 0; i < sizeof modern_sdks / sizeof *modern_sdks; i++) {
         sdk_major = modern_sdks[i];
         CHECK(h_set_AvailLangN() == 18, "modern or unknown SDK retains the fallback count");

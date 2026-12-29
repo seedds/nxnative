@@ -457,6 +457,20 @@ class Switch2(unittest.TestCase):
             self.assertTrue(facts['ounce'])
             self.assertEqual(pg.guess(facts, hooks=set())['app_pool'][0], '0x240000000')
 
+    def test_sdk_major_zero_and_unknown(self):   # ARMS 1.0.0 ships nnSdk-0_12_17; 0 must not collide with unknown (None)
+        for sdk_img, want in ((b'NintendoSDK_nnSdk-0_12_17-Release\0', 0), (b'', None)):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / 'main').write_bytes(b'NSO0')
+                (root / 'sdk').write_bytes(b'NSO0')
+                manifest = root / 'romfs_manifest.tsv'
+                manifest.write_text('# Empty RomFS\n')
+                imgs = {'main': b'', 'sdk': sdk_img}
+                with (mock.patch.object(pg, 'nso', side_effect=lambda p, imgs=imgs: (imgs[Path(p).name], '', [0, 0, 0], 0)),
+                      mock.patch.object(pg.nso_syms, 'dynsyms', return_value=[])):
+                    facts = pg.facts_of(root, manifest)
+                self.assertEqual(facts['sdk'], want)
+
 
 
 class AddressRegions(unittest.TestCase):

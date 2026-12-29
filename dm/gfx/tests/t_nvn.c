@@ -33,7 +33,7 @@ static int g_fail, g_n;
 #define P(name) ((NVNT_##name)proc(#name))
 static PFNNVNDEVICEGETPROCADDRESSPROC gpa; static NVNdevice dev;
 static void *proc(const char *n) { void *p = (void *)gpa(&dev, n); if (!p) { printf("address lookup failed %s\n", n); exit(1); } return p; }
-extern int dm_test_sdk_ounce;   // the strong SDK-target test hook in t_host_stubs.c
+extern int dm_test_sdk_ounce, dm_test_sdk_major;   // strong SDK-target test hooks in t_host_stubs.c
 static void texture_gob_orders(void) {
     static uint8_t storage[4 * 65536] __attribute__((aligned(16384)));
     uint8_t linear[16 * 8 * 4], back[sizeof linear];
@@ -674,6 +674,19 @@ int main(void) {
     P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x62, &v); EXPECT("X1 item 0x62 (32: the driver's table, the device's value read at init)", 32, v);
     v = -1; P(nvnDeviceGetInteger)(&dev, (NVNdeviceInfo)0x69, &v); EXPECT("X1 items past 0x68 answer 0", 0, v);
     native_defaults(); builder_queries(); pool_access();
+    // Device API version selection: SDK 0.x..10 report NVN 53.x; SDK 11+ and unknown (-1) report 55.15
+    {
+        int api[2];
+        dm_test_sdk_ounce = 0;
+        dm_test_sdk_major = 0; nvn_api(api); EXPECT("NVN API for SDK 0.x (53.313)", 53 * 1000 + 313, api[0] * 1000 + api[1]);
+        dm_test_sdk_major = 10; nvn_api(api); EXPECT("NVN API for SDK 10 (53.313)", 53 * 1000 + 313, api[0] * 1000 + api[1]);
+        dm_test_sdk_major = 11; nvn_api(api); EXPECT("NVN API for SDK 11 (55.15)", 55 * 1000 + 15, api[0] * 1000 + api[1]);
+        dm_test_sdk_major = -1; nvn_api(api); EXPECT("NVN API for unknown SDK (55.15)", 55 * 1000 + 15, api[0] * 1000 + api[1]);
+        int maj = 0, min = 0;
+        P(nvnDeviceGetInteger)(&dev, NVN_DEVICE_INFO_API_MAJOR_VERSION, &maj);
+        P(nvnDeviceGetInteger)(&dev, NVN_DEVICE_INFO_API_MINOR_VERSION, &min);
+        EXPECT("DeviceGetInteger unknown SDK API (55.15)", 55 * 1000 + 15, maj * 1000 + min);
+    }
     // The Switch 2 table (NVN2's own constants: the newest seen, SDK 21.4.4's, as an older sdk's own switch answers its older versions through dm_sdk_nvn2_item): its GPU code range and Ampere's limits, the host's 16 vertex slots, and the run-time items
     EXPECT("NVN2: API 231.39", 231 * 100 + 39, g_devinfo2[0] * 100 + g_devinfo2[1]);
     EXPECT("NVN2: GPU code 201.0 to 201.20", 1, g_devinfo2[0x2E] == 201 && g_devinfo2[0x30] == 20 && g_devinfo2[0x2F] == 201 && g_devinfo2[0x31] == 0);

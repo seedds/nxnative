@@ -78,7 +78,7 @@ static size_t swkbd_workbuf_offset(void) {
     if (sdk >= 3 && sdk <= 5) return ARG_WORKBUF_SDK3_5;
     if (sdk >= 6 && sdk <= 16) return ARG_WORKBUF;
     if (sdk >= 18) return ARG_WORKBUF_SDK18;
-    return 0;   // fail closed: unknown SDK (0) or unverified boundary (2, 17) must not read past an older layout
+    return 0;   // fail closed: unknown SDK (-1) or unverified boundary (0, 2, 17) must not read past an older layout
 }
 
 Result swkbd_show(void *out, const void *arg_, swkbd_input_fn input) {

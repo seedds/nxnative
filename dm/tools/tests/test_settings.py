@@ -42,12 +42,19 @@ class FrameRateOption(unittest.TestCase):
                 self.assertEqual(fps['options'],[['30','30 fps']]+([['40','40 fps']] if has else [])+[['60','60 fps']],(header,platform))
 
     def test_sword_and_shield_offer_30_and_60_fps(self):
+        self.check_runtime_fps_options('0100ABF008968000', '01008DB008C2C000')
+
+    def test_three_houses_offers_30_and_60_fps(self):
+        self.check_runtime_fps_options('010055D009F78000')
+
+    def check_runtime_fps_options(self, *gids):
         with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
             (Path(tmp) / 'main.fixups.tsv').write_text('# FPS_CUT_MODE\t0xc000\n')
-            for gid in ('0100ABF008968000', '01008DB008C2C000'):
+            for gid in gids:
                 for platform in ('ios', 'mac'):
                     with patch.dict(settings.os.environ, {'SETTINGS_PLATFORM': platform, 'GFXAPI': 'nvn'}):
                         rows = {s['env']: s for s in settings.build(gid, tmp, 'unused')['settings']}
+                    self.assertIn('DM_FPS_TARGET', rows, (gid, platform))
                     self.assertEqual(rows['DM_FPS_TARGET']['default'], '60', (gid, platform))
                     self.assertEqual(rows['DM_FPS_TARGET']['options'], [['30', '30 fps'], ['60', '60 fps']], (gid, platform))
                     self.assertEqual(rows['DM_FRAMEGEN']['needs'], 'DM_FPS_TARGET=30', (gid, platform))

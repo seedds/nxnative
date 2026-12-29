@@ -430,73 +430,96 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Dictionary<FlushKey, Operand> activeFlushes = new();
 
-            void VisitBlock(BasicBlock block)
+            // Iterative dominator-tree traversal avoids stack overflow on deep shader CFGs.
+            void VisitBlockIterative(BasicBlock root)
             {
-                List<FlushKey> added = null;
+                Stack<(BasicBlock Block, bool Exit, List<FlushKey> Added)> stack = new();
+                stack.Push((root, false, null));
 
-                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                while (stack.Count > 0)
                 {
-                    if (node.Value is Operation op &&
-                        op.Inst == Instruction.ConditionalSelect &&
-                        op.Dest != null &&
-                        InstEmitAluHelper.TryUnwrapFlushDenormal(op.Dest, out Operand inner))
+                    var frame = stack.Pop();
+                    BasicBlock block = frame.Block;
+
+                    if (frame.Exit)
                     {
-                        FlushKey key = new(inner);
-                        if (activeFlushes.TryGetValue(key, out Operand existing))
+                        if (frame.Added != null)
                         {
-                            op.TurnIntoCopy(existing);
-                            modified = true;
+                            foreach (FlushKey key in frame.Added)
+                            {
+                                activeFlushes.Remove(key);
+                            }
                         }
-                        else
+
+                        continue;
+                    }
+
+                    if (!visited.Add(block))
+                    {
+                        continue;
+                    }
+
+                    List<FlushKey> added = null;
+
+                    for (LinkedListNode<INode> node = block.Operations.First;
+                         node != null;
+                         node = node.Next)
+                    {
+                        if (node.Value is Operation op &&
+                            op.Inst == Instruction.ConditionalSelect &&
+                            op.Dest != null &&
+                            InstEmitAluHelper.TryUnwrapFlushDenormal(op.Dest, out Operand inner))
                         {
-                            activeFlushes[key] = op.Dest;
-                            added ??= [];
-                            added.Add(key);
+                            FlushKey key = new(inner);
+
+                            if (activeFlushes.TryGetValue(key, out Operand existing))
+                            {
+                                op.TurnIntoCopy(existing);
+                                modified = true;
+                            }
+                            else
+                            {
+                                activeFlushes[key] = op.Dest;
+                                added ??= [];
+                                added.Add(key);
+                            }
                         }
                     }
-                }
 
-                if (domChildren != null && domChildren.TryGetValue(block, out List<BasicBlock> children))
-                {
-                    for (int i = 0; i < children.Count; i++)
+                    stack.Push((block, true, added));
+
+                    if (domChildren != null &&
+                        domChildren.TryGetValue(block, out List<BasicBlock> children))
                     {
-                        BasicBlock child = children[i];
-                        if (visited.Add(child))
+                        for (int i = children.Count - 1; i >= 0; i--)
                         {
-                            VisitBlock(child);
+                            stack.Push((children[i], false, null));
                         }
-                    }
-                }
-
-                if (added != null)
-                {
-                    for (int i = 0; i < added.Count; i++)
-                    {
-                        activeFlushes.Remove(added[i]);
                     }
                 }
             }
 
             if (hasDom)
             {
-                visited.Add(blocks[0]);
-                VisitBlock(blocks[0]);
-                // Any block not reached from entry via ImmediateDominator still gets local per-block CSE.
+                VisitBlockIterative(blocks[0]);
+
                 for (int i = 1; i < blocks.Length; i++)
                 {
                     if (!visited.Contains(blocks[i]))
                     {
                         activeFlushes.Clear();
-                        VisitBlock(blocks[i]);
+                        VisitBlockIterative(blocks[i]);
                     }
                 }
             }
             else
             {
+                visited = new HashSet<BasicBlock>();
+
                 for (int i = 0; i < blocks.Length; i++)
                 {
                     activeFlushes.Clear();
-                    VisitBlock(blocks[i]);
+                    VisitBlockIterative(blocks[i]);
                 }
             }
 

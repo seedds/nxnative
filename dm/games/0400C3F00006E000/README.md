@@ -157,9 +157,18 @@ Mac regression on the M4 Pro with macOS 27.2.1 and Xcode 27.2, 2026-11-19. Both 
 - **Character and kart shadows.** A dark, stair-stepped box appeared under the characters and karts on the title screen. The fix restored generated levels 1 and 2 of the mask array in every tested layer, and the boxes disappeared. [Image views of the type a shader declares](../../../docs/reference/rendering.md#image-views-of-the-type-a-shader-declares)
 - **Night glows.** Headlight and lamp glows shone through buildings when depth pyramid `3738806f0474308c` used the wrong fragment depth register. The reporter verified the corrected occlusion in a night race on Mac with chain `cce725ceabda`. [A pixel shader's depth after a partly written target](../../../docs/reference/shaders.md#a-pixel-shaders-depth-after-a-partly-written-target)
 
+### First kart unlock and repeated races
+
+To reach the 100-coin reward from a fresh save, choose Single Player → VS Race, Mario and the Standard Kart. Turn on Smart Steering, Auto-Accelerate and Auto-Use Item. Choose 150cc, No Teams, No COM, Open course selection and six races. In Custom Items choose All Off, then enable only the coin. Pick Mario Bros. Circuit each time. All six finishes showed 20 coins. After the series, quit normally at the 100-coin message and keep a copy of that save to repeat the reveal.
+
+On a 48 GB M5 Pro with the headless Mac host at `d46647a1b` (chain `c961160a56c1`), each launch used a copy of the same prepared pipeline archive.
+
+- **Kart selection ([#1671](https://github.com/seedds/nxnative/issues/1671), open).** The grey icon revealed the Biddybuggy without another button press. In all four launches from separate copies of the save, sending A through `DM_CTL` advanced to the next menu. One run used VS Race in English and three used Grand Prix in Latin American Spanish, including one with `DM_PSO_PREPARE=1` and `DM_NVN_ENC_THREAD=0`. The kart stayed unlocked on relaunch after confirmation in VS Race. The windowed app and physical input remain untested here.
+- **Memory ([#1449](https://github.com/seedds/nxnative/issues/1449), open).** On the Next Race menu after race five, `GPU allocated` fell from 5,909 to 3,676 MiB between frames 94,500 and 94,800. A manual `memtrim` followed on the course map before race six. Near the finish of race six the same counter fell from 6,088 to 3,676 MiB between frames 109,500 and 109,800. This run leaves growth across different courses in Survival and Grand Prix untested.
+
 ## Open
 
-- **Long frames:** first-use pipeline compiles (no `pso_manifest.tsv` yet).
+- **Long frames:** the profile includes a [prewarm list](pso_manifest.tsv.gz). Even with the prepared archive, frame 111 of the six-race run took 187.3 ms, with 34.6 ms spent on 123 new pipelines and no new shader libraries.
 - **Shading rate:** the calls are accepted and ignored ([Variable rate shading ignored](../../../docs/reference/rendering.md#variable-rate-shading-ignored)), so every pixel is shaded where the game meant to save GPU time.
 - **Mesh draws:** `DrawMeshTasks3D` and the indirect forms are not implemented; no run reached them.
 - `649e36162cad9e79`, a foliage shader with an 8x8 local size, keeps a first-invocation race: its setup loops over a uniform's count, so [the host cannot make it as stores](../../../docs/reference/shaders.md#a-store-only-a-dispatchs-first-invocation-makes). Its list's count read 0 in every one of 7,350 traced title frames, so the race had nothing to act on there; whether that list should be empty is not known.

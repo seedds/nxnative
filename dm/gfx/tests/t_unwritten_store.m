@@ -540,6 +540,54 @@ int main(int argc,char **argv) { @autoreleasepool {
             }
         }
     }
-    if (!bench) open_pass_checks(lib);
+    if (!bench) {
+        // Verify invariant stencil store elision (stencil_face_may_write): EQUAL + KEEP/KEEP/REPLACE with wmask subset of rmask
+        // (Unity URP SMAA BlendingWeightCalculation), NEVER + KEEP, and ALWAYS + dt=0 + zpass=KEEP cannot alter stencil bits.
+        CHECK(!stencil_face_may_write(0x40, 0x40, NVN_STENCIL_FUNC_EQUAL, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_REPLACE, 0),
+              "EQUAL + KEEP/KEEP/REPLACE with wmask subset of rmask is stencil-invariant");
+        CHECK(stencil_face_may_write(0xff, 0x40, NVN_STENCIL_FUNC_EQUAL, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_REPLACE, 0),
+              "EQUAL + REPLACE with wmask outside rmask may modify stencil");
+        CHECK(!stencil_face_may_write(0xff, 0xff, NVN_STENCIL_FUNC_NEVER, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_REPLACE, NVN_STENCIL_OP_REPLACE, 1),
+              "NEVER + fail=KEEP is stencil-invariant");
+        CHECK(!stencil_face_may_write(0xff, 0xff, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_REPLACE, NVN_STENCIL_OP_REPLACE, NVN_STENCIL_OP_KEEP, 0),
+              "ALWAYS + dt=0 + zpass=KEEP is stencil-invariant (zfail unreachable)");
+        CHECK(stencil_face_may_write(0xff, 0xff, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_REPLACE, NVN_STENCIL_OP_KEEP, 1),
+              "ALWAYS + dt=1 + zfail=REPLACE may modify stencil");
+        for (int sv = 0; sv < 2; sv++) {
+            static uint64_t fs_id = 3000; mtl_set_frame(++fs_id);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
+            // sv=0: SMAA-like EQUAL + KEEP/KEEP/REPLACE with rmask=wmask=0x40 -> stencil store elided (64 bytes saved)
+            // sv=1: wmask=0xff > rmask=0x40 -> stencil store kept (0 bytes saved for stencil, depth 256 bytes saved)
+            S.ds = (ds_st){.dt = 0, .dw = 0, .df = NVN_DEPTH_FUNC_ALWAYS, .st = 1,
+                           .sf_f = NVN_STENCIL_FUNC_EQUAL, .sf_b = NVN_STENCIL_FUNC_EQUAL,
+                           .fail_f = NVN_STENCIL_OP_KEEP, .zfail_f = NVN_STENCIL_OP_KEEP, .zpass_f = NVN_STENCIL_OP_REPLACE,
+                           .fail_b = NVN_STENCIL_OP_KEEP, .zfail_b = NVN_STENCIL_OP_KEEP, .zpass_b = NVN_STENCIL_OP_REPLACE};
+            S.st_vmask[0] = S.st_vmask[1] = 0x40;
+            S.st_wmask[0] = S.st_wmask[1] = sv == 0 ? 0x40 : 0xff;
+            S.st_ref[0] = S.st_ref[1] = 0x00;   // matches 0x2d & 0x40 == 0
+            uint64_t s0 = g_udc_saved_bytes;
+            struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr end; } code = {0};
+            code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+            code.rt = (p_set_rt){.n = 1, .depth = &depth}; code.rt.color[0] = &color;
+            code.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+            code.pr = (p_bind_program){&program, 3};
+            code.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+            code.draw = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+            code.end = (op_hdr){OP_END, sizeof(op_hdr)};
+            mtl_exec((const uint8_t *)&code);
+            rp_end();
+            uint64_t saved = g_udc_saved_bytes - s0;
+            id<MTLBuffer> sb = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:sb destinationOffset:0 destinationBytesPerRow:8 destinationBytesPerImage:64 options:MTLBlitOptionStencilFromDepthStencil];
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "invariant stencil submission completes");
+            uint8_t st0 = ((const uint8_t *)sb.contents)[0];
+            if (sv == 0) {
+                CHECK(saved == 320 && st0 == 0x2d, "SMAA EQUAL/REPLACE (wmask<=rmask) elides depth+stencil stores (320 B) and preserves stencil");
+            } else {
+                CHECK(saved == 256 && st0 == 0x00, "EQUAL/REPLACE with wmask outside rmask keeps stencil store (256 B depth saved) and writes ref");
+            }
+        }
+        open_pass_checks(lib);
+    }
     printf("UNWRITTEN_STORE %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

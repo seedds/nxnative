@@ -43,6 +43,10 @@ The game sets present interval `1` and paces natively at `60.0 fps` without a fr
 
 Build the Mac development host and shaders with `scripts/build_ipa_from_nsp.py "<game folder>" --platform mac`, then run its printed `dmhost` command (`DM_WINDOW=1 DM_AUDIO=1`). On a fresh save, press `A` to confirm language and the autosave notice; during the opening tutorial, press `+`, then `Right` and `A` (**Yes**) to skip to the title screen, and press `A` on **HEART STARTER** to launch Stage 1. Move with the Left Stick / D-pad and hold `B` or `ZR` for auto-fire.
 
+## Found on this game
+
+- [Deferred uniform tracking and invariant stencil store elision](../../../docs/reference/rendering.md#deferred-uniform-tracking-g_ubd_cov-dynamic-bitmap-window-um_ent-16-bit-fence-offsets-ubp_get-reuse-and-invariant-stencil-store-elision): profiling Stage 1 combat on Apple M6 (`DMSH_CHAIN = 25c2cb1d85c4`) cut submit instructions per frame by `14.7%` (`6.10M → 5.20M` across `F2100–F5700`), partial UBO shadow rebuilds by `20.2%`, and TBDR attachment stores by `4.0 MB/frame` (`280 → 276 MB/frame`, `272 → 268 MB/frame` in wave 2 across the two `1920×1080` SMAA passes).
+
 ## Open
 
 - Extended gameplay past Stage 1 (Story Mode, Team Mode, bosses, later stages), save reload, final Mac `.app` and iOS `.ipa` builds, and iOS device validation (including `6 GiB` alias headroom in later stages) remain untested.

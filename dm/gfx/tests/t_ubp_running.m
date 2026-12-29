@@ -193,6 +193,54 @@ int main(void) { @autoreleasepool {
     CHECK(made_shadow(0x16800, 8) != NULL, "nor do landed reports past the ring");
     commit_as_running();
 
+    // um_ent 16-bit fence offsets: odd byte offsets/lengths and rebase past 65,535 fences preserving live bytes and dropping expired bytes
+    {
+        uint64_t a = (uint64_t)mem + 0x17000;
+        uint8_t b1[7] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+        uint8_t b2[3] = {0xaa, 0xbb, 0xcc};
+        uint64_t f0 = g_done + 100;
+        um_put(a + 1, a + 8, b1, f0, g_done);   // odd offset + odd length (7 bytes)
+        CHECK(!um_range_live(a, a + 1, g_done) && um_range_live(a + 1, a + 2, g_done) && um_range_live(a + 7, a + 8, g_done) && !um_range_live(a + 8, a + 9, g_done),
+              "um_put odd offset/length marks exact byte range");
+        uint8_t out[12]; memset(out, 0x99, sizeof out);
+        um_overlay(a, a + 12, out, g_done);
+        CHECK(out[0] == 0x99 && memcmp(out + 1, b1, 7) == 0 && out[8] == 0x99, "um_overlay copies exact odd-length bytes");
+        // Advance done past f0, write a live byte at f1 near the 65535 window edge, then write at f2 > f_base + 65535 to force rebase
+        uint64_t f1 = f0 + 65400;
+        uint64_t done1 = f0 + 500;   // f0 is expired, f1 is live
+        um_put(a + 9, a + 12, b2, f1, done1);
+        uint64_t f2 = f1 + 300;      // exceeds 65535 above original f_base -> triggers live-byte rebase
+        uint8_t b3[1] = {0xee};
+        um_put(a + 0, a + 1, b3, f2, done1);
+        CHECK(!um_range_live(a + 1, a + 8, done1), "um_put rebase expires bytes <= done");
+        CHECK(um_range_live(a + 9, a + 12, done1) && um_range_live(a + 0, a + 1, done1), "um_put rebase preserves live bytes > done");
+        memset(out, 0x99, sizeof out);
+        um_overlay(a, a + 12, out, done1);
+        CHECK(out[0] == 0xee && out[1] == 0x99 && out[7] == 0x99 && memcmp(out + 9, b2, 3) == 0,
+              "um_overlay after rebase lays live pre-rebase and post-rebase bytes accurately");
+        g_done = f2; running = g_done + 1000; g_fence = running;
+    }
+
+    // ubp_get unchanged-shadow reuse: updating an unrelated UBO advances g_npend without invalidating a cached shadow
+    {
+        ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
+        update(0x19000, 0x12345678u, 4);
+        uint64_t g1 = 0, g2 = 0; const uint8_t *c1 = NULL, *c2 = NULL;
+        uint64_t m0 = g_ubp_made, r0 = g_ubp_reused;
+        CHECK(ubp_get((uint64_t)mem + 0x19000, (uint64_t)mem + 0x19040, &g1, &c1), "initial partial shadow created");
+        CHECK(g_ubp_made == m0 + 1, "initial partial shadow increments g_ubp_made");
+        update(0x1a000, 0x87654321u, 4);   // unrelated UBO advances g_npend
+        CHECK(ubp_get((uint64_t)mem + 0x19000, (uint64_t)mem + 0x19040, &g2, &c2), "partial shadow reused after unrelated UBO update");
+        CHECK(g_ubp_made == m0 + 1 && g_ubp_reused == r0 + 1 && g2 == g1 && c2 == c1,
+              "unchanged partial shadow returns identical gpu/cpu without reallocating");
+        update(0x19004, 0xdeadbeefu, 4);   // overlapping update must rebuild shadow
+        uint64_t g3 = 0; const uint8_t *c3 = NULL;
+        CHECK(ubp_get((uint64_t)mem + 0x19000, (uint64_t)mem + 0x19040, &g3, &c3), "overlapping UBO update rebuilds shadow");
+        ubc_wait(g_ubp_ready);
+        CHECK(g_ubp_made == m0 + 2 && ((const uint32_t *)c3)[0] == 0x12345678u && ((const uint32_t *)c3)[1] == 0xdeadbeefu,
+              "rebuilt shadow contains both old and new overlapping writes");
+    }
+
     pend_reset(); g_nubd = 0;
     printf("t_ubp_running: %d checks, %d failed\n", checks, failed); fflush(stdout);
     _exit(failed != 0);

@@ -39,6 +39,8 @@ static void cpu_add(uint64_t lo, uint64_t hi) {
 
 static void test_out_of_window_saturation(void) {
     cpu_reset();
+    // Anchor the 8 GiB bitmap window at UBD_BM_BASE so 0x180000000ull exercises out-of-window g_ubd_pf saturation.
+    g_ubd_bm_anchored = 1; g_ubd_bm_base = UBD_BM_BASE;
     const uint64_t base = 0x180000000ull;
     // Fill g_ubd_pf to exact UBD_PF_MAX (512 distinct pages): 64 updates * 8 pages (32 KiB) spaced 64 KiB apart
     for (int i = 0; i < 64; i++) {
@@ -107,6 +109,7 @@ static void test_in_window_decoupled_bitmap(void) {
 
 static void test_window_boundaries(void) {
     cpu_reset();
+    g_ubd_bm_anchored = 1; g_ubd_bm_base = UBD_BM_BASE;
     // Lower edge: straddles UBD_BM_BASE
     cpu_add(UBD_BM_BASE - 4096ull, UBD_BM_BASE + 4096ull);
     CHECK(ubd_pf_hit(UBD_BM_BASE - 4096ull, UBD_BM_BASE) && ubd_hits(UBD_BM_BASE - 4096ull, UBD_BM_BASE),
@@ -177,11 +180,12 @@ static uint64_t rng_next(uint64_t *s) {
 static void test_randomized_equivalence(void) {
     uint64_t seed = 0x9e3779b97f4a7c15ull;
     struct { uint64_t lo, hi; } ref[512];
-    int ok_hits = 1, ok_no_fn = 1;
+    int ok_hits = 1, ok_covers = 1, ok_no_fn = 1;
     for (int round = 0; round < 40; round++) {
         cpu_reset();
         int nref = 0;
         int mode = round % 4;   // 0: out-of-window, 1: in-window, 2: mixed + straddling, 3: includes wide updates
+        if (mode == 2) { g_ubd_bm_anchored = 1; g_ubd_bm_base = UBD_BM_BASE; }
         int nupd = 60 + (int)(rng_next(&seed) % 140);
         for (int i = 0; i < nupd && g_nubd < UBD_MAX - 1; i++) {
             uint64_t r = rng_next(&seed);
@@ -220,16 +224,53 @@ static void test_randomized_equivalence(void) {
             uint64_t hi = lo + 4ull + (r % 20480ull);
             int want = 0;
             for (int i = 0; i < nref; i++) if (lo < ref[i].hi && ref[i].lo < hi) { want = 1; break; }
+            int want_cov = 1;
+            for (uint64_t at = lo; at < hi;) {
+                uint64_t next = at;
+                for (int i = 0; i < nref; i++) if (ref[i].lo <= at && ref[i].hi > next) next = ref[i].hi;
+                if (next == at) { want_cov = 0; break; }
+                at = next;
+            }
             int pf = ubd_pf_hit(lo, hi);
             int got = ubd_hits(lo, hi);
+            int got_cov = ubd_covers(lo, hi);
             if (want && !pf) ok_no_fn = 0;
             if (got != want) ok_hits = 0;
+            if (got_cov != want_cov) ok_covers = 0;
         }
     }
     cpu_reset();
     CHECK(ok_no_fn, "randomized union: zero false negatives in ubd_pf_hit");
     CHECK(ok_hits, "randomized union: ubd_hits matches reference 100%");
+    CHECK(ok_covers, "randomized union: ubd_covers matches reference 100%");
     CHECK(bm_all_zero() && pf_all_zero(), "randomized union: clean after reset");
+}
+
+static void test_dynamic_switch2_window_and_cov(void) {
+    cpu_reset();
+    // Switch 2 128 GiB alias region address (e.g., 0x7e_0a00_0000): bitmap must anchor dynamically to 0x7e_0000_0000.
+    const uint64_t s2_base = 0x7e0a000000ull;
+    for (int i = 0; i < 128; i++) {
+        uint64_t lo = s2_base + (uint64_t)i * 65536ull;
+        cpu_add(lo, lo + 32768ull);
+    }
+    CHECK(g_ubd_bm_anchored && g_ubd_bm_base == 0x7e00000000ull, "Switch 2 address anchors bitmap window to 8 GiB block");
+    CHECK(g_ubd_pf_n == 0 && !g_ubd_pf_full && pf_all_zero(), "1024 Switch 2 pages stay in O(1) bitmap without touching hash table");
+    CHECK(ubd_pf_hit(s2_base, s2_base + 4) && ubd_hits(s2_base, s2_base + 4), "Switch 2 bitmap hits updated page");
+    CHECK(!ubd_pf_hit(s2_base + 32768ull, s2_base + 32772ull), "Switch 2 bitmap rejects gap page in O(1)");
+    CHECK(ubd_covers(s2_base, s2_base + 32768ull) && !ubd_covers(s2_base, s2_base + 32772ull), "g_ubd_cov exact boundary cover");
+
+    // Adjacent & overlapping out-of-order interval merging in g_ubd_cov
+    cpu_reset();
+    cpu_add(s2_base + 256, s2_base + 512);
+    cpu_add(s2_base + 0, s2_base + 128);
+    CHECK(g_nubd_cov == 2 && !ubd_covers(s2_base, s2_base + 512), "disjoint intervals stay separate");
+    cpu_add(s2_base + 128, s2_base + 256);   // bridges both adjacent endpoints
+    CHECK(g_nubd_cov == 1 && ubd_covers(s2_base, s2_base + 512), "adjacent bridge merges into one covering interval");
+    cpu_add(s2_base + 64, s2_base + 192);    // strictly interior update
+    CHECK(g_nubd_cov == 1 && ubd_covers(s2_base, s2_base + 512), "interior update preserves merged interval");
+    cpu_reset();
+    CHECK(g_nubd_cov == 0 && !g_ubd_bm_anchored && bm_all_zero() && pf_all_zero(), "reset clears dynamic anchor and g_ubd_cov");
 }
 
 static void test_metal_saturation_flush_and_reuse(void) {
@@ -261,10 +302,15 @@ static void test_metal_saturation_flush_and_reuse(void) {
     CHECK(ubd_hits(base + 127ull * STRIDE, base + 127ull * STRIDE + 4), "Metal pass 1 last word hits");
     CHECK(!ubd_hits(base + SIZE, base + SIZE + 4), "Metal pass 1 gap misses before insert");
 
-    // Insert into the gap and overwrite 64 bytes inside update 0 (last-write-wins check)
+    // Insert into the gap, overwrite exact-range in place, and overwrite 64 bytes inside update 0 (last-write-wins check)
     uint8_t gap_val[4] = {0xDE, 0xAD, 0xBE, 0xEF};
     mtl_sub_update(gap_val, base + SIZE, 4);
     CHECK(ubd_hits(base + SIZE, base + SIZE + 4), "Metal pass 1 gap hits after insert");
+    int nubd_before = g_nubd;
+    uint8_t gap_val2[4] = {0xCA, 0xFE, 0xBA, 0xBE};
+    mtl_sub_update(gap_val2, base + SIZE, 4);
+    CHECK(g_nubd == nubd_before, "exact-range repeat update overwrites in place without shifting/growing g_nubd");
+    memcpy(gap_val, gap_val2, 4);
 
     uint8_t patch_val[64];
     memset(patch_val, 0x5C, sizeof patch_val);
@@ -332,6 +378,7 @@ int main(void) { @autoreleasepool {
     test_in_window_decoupled_bitmap();
     test_window_boundaries();
     test_wide_and_bm_clear_leak();
+    test_dynamic_switch2_window_and_cov();
     test_randomized_equivalence();
     test_metal_saturation_flush_and_reuse();
     printf("t_ubd_pf: %d checks, %d failed\n", checks, failed); fflush(stdout);

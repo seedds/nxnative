@@ -509,6 +509,69 @@ class Regress(unittest.TestCase):
         md_refl_only = regress.report_md(make_rep('aaaaaaaaaaaa', 'bbbbbbbbbbbb', 0, 2))
         self.assertNotIn('unexercised', md_refl_only)
 
+    def test_read_log_and_report_md_prebuild_prewarm(self):
+        both_log = (
+            '[dm] [nvn-mtl] pipeline prebuild: 1000 of 9591 pairs, 900 built, 100 already archived, 0 left to the draws, 0 failed, 12 s\n'
+            '[dm] [nvn-mtl] pipeline prebuild done: 9591 pairs, 9591 bases built, 0 already archived, 0 left to the draws, 0 failed, 104.4 s; 0 times\n'
+            '[dm] [nvn-mtl] pipeline prebuild: 2000 of 14164 prewarm lines, 1800 bases compiled, 50 already archived, 1 failed, 10 s\n'
+            "[dm] [nvn-mtl] pipeline prebuild: the prewarm lists' 14164 lines in 95.4 s: 13739 render pipelines "
+            '(bases 13469 compiled, 270 already archived), 236 compute, 15 mesh, 2 failed\n'
+        )
+        _, _, _, pb = regress.read_log(both_log)
+        self.assertEqual(pb['pairs'], 9591.0)
+        self.assertEqual(pb['built'], 9591.0)
+        self.assertEqual(pb['secs'], 104.4)
+        self.assertTrue(pb['done'])
+        self.assertEqual(pb['prewarm'], {
+            'lines': 14164.0, 'secs': 95.4, 'render': 13739.0, 'compiled': 13469.0, 'archived': 270.0,
+            'compute': 236.0, 'mesh': 15.0, 'creation_failures': 2.0, 'done': True,
+        })
+        pb_full = pb | {'wall_s': 200.0, 'exit': 0, 'hang': False, 'hang_sample': None}
+        # Creation failures before host recovery do not fail the run.
+        self.assertEqual(regress.run_failures({'exit': None, 'max_frame': 500, 'reached': True, 'prebuild': pb_full}, {'reach': None}), [])
+
+        # Prewarm-only progress sample (including legacy "from the archives" wording): no bogus pair counters.
+        prog_log = '[dm] [nvn-mtl] pipeline prebuild: 2000 of 4000 prewarm lines, 1800 bases compiled, 12 from the archives, 1 failed, 10 s\n'
+        _, _, _, pb_prog = regress.read_log(prog_log)
+        self.assertNotIn('built', pb_prog)
+        self.assertEqual(pb_prog['prewarm'], {
+            'at': 2000.0, 'lines': 4000.0, 'compiled': 1800.0, 'archived': 12.0, 'creation_failures': 1.0, 'secs': 10.0, 'done': False,
+        })
+        legacy_summary = (
+            "[dm] [nvn-mtl] pipeline prebuild: the prewarm lists' 50 lines in 3.5 s: 40 render pipelines "
+            '(bases 30 compiled, 10 from the archives), 5 compute, 2 mesh, 0 failed\n'
+        )
+        _, _, _, pb_legacy = regress.read_log(legacy_summary)
+        self.assertEqual(pb_legacy['prewarm']['archived'], 10.0)
+        self.assertTrue(pb_legacy['prewarm']['done'])
+
+        rep = {
+            'baseline': None, 'candidate': None, 'command': 'check', 'mode': 'full', 'status': 'PASS',
+            'machine': {'chip': 'x', 'macos': 'x', 'xcode': 'x'}, 'secs': 1,
+            'games': {'0400C3F00006E000': {
+                'name': 'Mario Kart World', 'status': 'PASS', 'reasons': [], 'known': [], 'secs': {},
+                'smoke': {
+                    'route': {'reach': None},
+                    'baseline': [
+                        {'exit': None, 'max_frame': 500, 'reached': True, 'prebuild': {'wall_s': 104.4, 'exit': 0, 'built': 9591.0, 'failed': 0.0, 'secs': 104.4}},
+                        {'exit': None, 'max_frame': 500, 'reached': True, 'prebuild': {'wall_s': 1.2, 'exit': 0}},
+                    ],
+                    'candidate': [
+                        {'exit': None, 'max_frame': 500, 'reached': True, 'prebuild': pb_full},
+                        {'exit': None, 'max_frame': 500, 'reached': True, 'prebuild': pb_prog | {'wall_s': 10.0, 'exit': None}},
+                    ],
+                },
+            }},
+        }
+        md = regress.report_md(rep)
+        self.assertIn('prebuild 200.0 s (9591 bases built from pairs in 104.4 s, 0 pairs failed), '
+                      '14164 prewarm lines in 95.4 s (13469 render bases compiled, 270 archive hits, 2 creation failures before recovery)', md)
+        self.assertIn('prebuild 10.0 s, last sample 2000/4000 prewarm lines in 10 s '
+                      '(1800 render bases compiled, 12 archive hits, 1 creation failures before recovery)', md)
+        self.assertIn('prebuild 104.4 s (9591 bases built from pairs in 104.4 s, 0 pairs failed), fps', md)
+        self.assertIn('prebuild 1.2 s, fps', md)
+        self.assertNotIn('0 built, 0 failed', md)
+
     def test_smoke_diff(self):
         route = {'reach': (100, 30.0)}
         shot = {'dhash': '0f0f0f0f0f0f0f0f', 'rgb16': '10' * 768}

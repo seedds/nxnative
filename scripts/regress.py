@@ -64,9 +64,11 @@
 #   BUILD = {"key", "chain", "inputs", "total", "ok", "failed", "secs" (the build's time, 0 when reused), "failed_by_status": {status: n}}
 #   PAIR = {"vs", "entry", "ps", "missing": [locnN], "type": ["locnN vs-type/ps-type"]}
 #   RUN = {"exit": code or -signal or null (stopped by the harness), "crash": {"line", "type", "signal"} or null, "hang_at_s", "hang_sample" (file name or null), "hang_dump" (the log holds the host's state dump), "first_frame_s", "max_frame", "reached",
-#          "prepare_s", "prebuild": {"secs", "pairs", "built", "archived", "failed", "done", "hang"}, "fps", "frame_p50", "frame_p99", "frame_max", "dropped", "over_budget",
+#          "prepare_s", "prebuild": PREBUILD, "fps", "frame_p50", "frame_p99", "frame_max", "dropped", "over_budget",
 #          "peak_footprint_mb", "red": {normalized text: count}, "shots": {<s>: {"dhash"}}, "secs", "modules", "host",
 #          "pipeline": {"depth_profile": "gl"|"zero", "depth_runtime": ["gl"|"zero"], "stamp_mismatch": bool} (NVN only; no depth observation = [])}
+#   PREBUILD = {"wall_s", "exit", "hang", "hang_sample", if observed for pairs: "secs", "pairs", "built", "archived", "failed", "done", "at" (progress) or "left" (final),
+#               "prewarm" if observed: {"lines", "secs", "compiled", "archived", "creation_failures", "done", "at" (progress) or "render", "compute", "mesh" (final)}}
 #   status per game, worst first: ERROR (the harness could not check it), NEW-FAIL (something that worked in the baseline fails: a shader, a shader that builds but lost more than in the
 #   baseline (a deleted bindless access, extra entry points: shader_regressions.losses), the interface check, a crash, a hang, the frame not reached), REGRESSION (new [RED] lines, a screenshot beyond the tolerance, frame time, memory or prepare time worse beyond it), CHANGED (MSL or numbers differ, nothing worse),
 #   PASS. "known" lists failures the baseline has too (they do not fail the check).
@@ -1372,6 +1374,16 @@ def read_log(text):
     else:
         p = re.findall(r'pipeline prebuild: (\d+) of (\d+) pairs, (\d+) built, (\d+) already archived, (\d+) left to the draws, (\d+) failed, ([\d.]+) s', text)
         if p: pb = {'pairs': float(p[-1][1]), 'built': float(p[-1][2]), 'archived': float(p[-1][3]), 'failed': float(p[-1][5]), 'secs': float(p[-1][6]), 'done': False, 'at': float(p[-1][0])}
+    # The tool can skip either phase. The list summary supersedes its cumulative progress samples.
+    # The host can retry missing captures after printing these counters, so they do not grade the run.
+    d = re.findall(r"pipeline prebuild: the prewarm lists' (\d+) lines in (\d+(?:\.\d+)?) s: (\d+) render pipelines "
+                   r"\(bases (\d+) compiled, (\d+) (?:already archived|from the archives)\), (\d+) compute, (\d+) mesh, (\d+) failed", text)
+    if d:
+        warm = dict(zip(('lines', 'secs', 'render', 'compiled', 'archived', 'compute', 'mesh', 'creation_failures'), map(float, d[-1]))) | {'done': True}
+    else:
+        p = re.findall(r'pipeline prebuild: (\d+) of (\d+) prewarm lines, (\d+) bases compiled, (\d+) (?:already archived|from the archives), (\d+) failed, (\d+(?:\.\d+)?) s', text)
+        warm = dict(zip(('at', 'lines', 'compiled', 'archived', 'creation_failures', 'secs'), map(float, p[-1]))) | {'done': False} if p else None
+    if warm: pb = (pb or {}) | {'prewarm': warm}
     return red, crash, float(m[-1]) if m else None, pb
 
 
@@ -2229,6 +2241,21 @@ def finish(rep, a):
     return rep['exit']
 
 
+def prebuild_md(pb):
+    if not pb: return ''
+    s = f", prebuild {pb.get('wall_s', '?')} s"
+    if 'built' in pb or 'failed' in pb:
+        built, failed = (f'{pb[k]:g}' if k in pb else '?' for k in ('built', 'failed'))
+        secs = f" in {pb['secs']:g} s" if 'secs' in pb else ''
+        s += f" ({built} bases built from pairs{secs}, {failed} pairs failed)"
+    warm = pb.get('prewarm')
+    if warm:
+        at = '' if warm['done'] else f"last sample {warm['at']:g}/"
+        s += (f", {at}{warm['lines']:g} prewarm lines in {warm['secs']:g} s "
+              f"({warm['compiled']:g} render bases compiled, {warm['archived']:g} archive hits, {warm['creation_failures']:g} creation failures before recovery)")
+    return s
+
+
 def report_md(rep):
     b, c = rep.get('baseline'), rep.get('candidate')
     rev = lambda t: f"`{t['rev']}` {t['sha'][:12]}" + (' (+ uncommitted changes)' if t.get('dirty') else '') if t else '–'
@@ -2279,9 +2306,8 @@ def report_md(rep):
         sm = g.get('smoke') or {}
         for label in ('baseline', 'candidate'):
             for r in sm.get(label, []):
-                pb = r.get('prebuild') or {}
                 L.append(f"  - {label}: exit {r.get('exit')}, first frame {r.get('first_frame_s')} s, max frame {r.get('max_frame')}, reached {r.get('reached')}, prepare {r.get('prepare_s')} s"
-                         + (f", prebuild {pb.get('wall_s')} s ({pb.get('built', 0):g} built, {pb.get('failed', 0):g} failed)" if pb else '')
+                         + prebuild_md(r.get('prebuild'))
                          + f", fps {r.get('fps')}, p50/p99 {r.get('frame_p50')}/{r.get('frame_p99')} ms, peak {r.get('peak_footprint_mb')} MB" + (', busy Mac' if r.get('busy') else '') + (', window covered' if r.get('covered') else '')
                          + (f", missing shader libraries {red_counts(r)[MISSING_LIB]}" if red_counts(r)[MISSING_LIB] else '')
                          + (', hang: state dump in log.txt' if r.get('hang_dump') else '') + (f", thread stacks {r['hang_sample']}" if r.get('hang_sample') else ''))

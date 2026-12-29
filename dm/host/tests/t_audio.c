@@ -1,5 +1,6 @@
 // hle_audio.c unit test (silent sink): release events wake the reader, which drains the buffers in order.
 // Expected values are computed directly from the sample rate and block length: 4800 frames / 48 kHz = 100 ms.
+#include <assert.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <pthread.h>
@@ -74,7 +75,7 @@ static int test_surround_output(void) {
             in[f * 6 + ch] = test < 6 ? (test == ch ? 10000 : 0) : test == 6 ? 32767 : -32768;
         memset(out, 0xa5, sizeof out);
         aout_buf b[2] = {{.ptr = in, .cap = SPLIT * 12, .size = SPLIT * 12}, {.ptr = in + SPLIT * 6, .cap = (FRAMES - SPLIT) * 12, .size = (FRAMES - SPLIT) * 12}};
-        aout a = {.ch = 6};
+        aout a = {.ch = 6, .volume_percent = 100};
         atomic_init(&a.state, STATE_STARTED); atomic_init(&a.vol, 0x3f800000u);
         a.q[0] = b; a.q[1] = b + 1; atomic_init(&a.q_tail, 2);
         AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof out, out}}};
@@ -104,7 +105,7 @@ static int test_buffer_layout(void) {
     struct { void *next; void *data; uint64_t buffer_size, data_size, data_offset; } sdk = {other, pcm, sizeof pcm, FRAMES * 4, 0};
     _Static_assert(sizeof sdk == sizeof(aout_buf), "nn::audio::AudioOutBuffer size");
     int16_t out[(FRAMES + 1) * 2]; memset(out, 0x5a, sizeof out);
-    aout a = {.ch = 2};
+    aout a = {.ch = 2, .volume_percent = 100};
     atomic_init(&a.state, STATE_STARTED); atomic_init(&a.vol, 0x3f800000u);
     a.q[0] = (aout_buf *)&sdk; atomic_init(&a.q_tail, 1);
     AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof out, out}}};
@@ -445,8 +446,53 @@ static int test_live_mute(void) {
     puts("live mute: DM_AUDIO_MUTE latch, live mute/unmute zeroing, buffer releases and DM_AUDIO_DUMP verified");
     return 0;
 }
+// Use the real callback and guest queue. The player level affects all channels
+// together, after the guest gain, without modifying the source or its release.
+static void test_player_volume(void) {
+    const char *invalid[] = {"", "nan", "0.5x", "-1", "1.5"};
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; i++) {
+        setenv("DM_AUDIO_VOLUME", invalid[i], 1);
+        atomic_store(&g_volume_percent, -1);
+        assert(dm_audio_volume_percent() == 100);
+    }
+    setenv("DM_AUDIO_VOLUME", "0.37", 1);
+    atomic_store(&g_volume_percent, -1);
+    setenv("DM_AUDIO", "0", 1);
+    char out[64] = {0}, ev[64] = {0}; uint8_t prm[16] = {0};
+    h_au_InitParam(prm);
+    assert(h_au_Open(out, ev, NULL, prm) == RES_OK);
+    aout *a = ao(out);
+    assert(a->volume_percent == 37);
+    atomic_store(&a->state, STATE_STARTED);
+    h_au_SetVol(out, 0.5f);
+    int16_t pcm[8] = {20000,-20000,20000,-20000,20000,-20000,20000,-20000}, played[8];
+    AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof played, played}}};
+    const int level[] = {37, 0, 0, 100, 19, 19, 100};
+    const int want[][4] = {
+        {3700,3700,3700,3700}, {2775,1850,925,0}, {0,0,0,0}, {2500,5000,7500,10000},
+        {0,0,0,0}, {1900,1900,1900,1900}, {3925,5950,7975,10000}
+    };
+    for (unsigned i = 0; i < sizeof level / sizeof *level; i++) {
+        aout_buf b = {0};
+        set_buf(&b, pcm, sizeof pcm, sizeof pcm);
+        assert(h_au_Append(out, &b));
+        dm_audio_mute_set(i == 4);
+        dm_audio_set_volume_percent(level[i]);
+        au_render(a, NULL, NULL, 0, 4, &bl);
+        for (int j = 0; j < 4; j++) {
+            assert(played[2*j] == want[i][j] && played[2*j+1] == -want[i][j]);
+            assert(pcm[2*j] == 20000 && pcm[2*j+1] == -20000);
+        }
+        assert(h_au_Released(out) == &b && dm_audio_volume_percent() == level[i]);
+    }
+    h_au_Close(out);
+    unsetenv("DM_AUDIO_VOLUME");
+    puts("player volume: launch value, live ramps, mute, guest gain and buffer releases verified");
+}
+
 int main(void) {
     if (test_dump_per_output()) return 1;
+    test_player_volume();
     if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute()) return 1;
     uint32_t out[16]; char ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);

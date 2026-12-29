@@ -238,6 +238,53 @@ static int hdr_listed(const char *list) { return env_key_listed(list, "DM_HDR");
 static NSURL *launcher_json_url(void) {
     return [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"dm/launcher.json"];
 }
+// The Window menu and the launcher share one per-game range. AppKit tracks
+// the slider continuously, so update audio now and save once tracking ends.
+@interface DmVolumeItem : NSMenuItem
+@end
+@implementation DmVolumeItem {
+    NSTextField *_percent;
+}
+- (instancetype)init {
+    if (!(self = [super initWithTitle:@"Volume" action:@selector(performClick:) keyEquivalent:@""])) return nil;
+    NSRect frame = NSMakeRect(0, 0, 300, 32);
+    self.view = [[NSView alloc] initWithFrame:frame];
+    int level = dm_audio_volume_percent();
+    NSTextField *title = [NSTextField labelWithString:@"Volume"];
+    title.font = [NSFont menuFontOfSize:0];
+    title.frame = NSMakeRect(20, 7, 58, 18);
+    [self.view addSubview:title];
+    _percent = [NSTextField labelWithString:[NSString stringWithFormat:@"%d%%", level]];
+    _percent.font = [NSFont monospacedDigitSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
+    _percent.alignment = NSTextAlignmentRight;
+    _percent.frame = NSMakeRect(frame.size.width - 60, 8, 40, 16);
+    _percent.autoresizingMask = NSViewMinXMargin;
+    [self.view addSubview:_percent];
+    NSSlider *slider = [NSSlider sliderWithValue:level minValue:0 maxValue:100 target:self action:@selector(changeVolume:)];
+    slider.frame = NSMakeRect(82, 5, frame.size.width - 144, 22);
+    slider.autoresizingMask = NSViewWidthSizable;
+    slider.continuous = YES;
+    slider.accessibilityLabel = @"Volume";
+    [self.view addSubview:slider];
+    self.target = slider;
+    return self;
+}
+- (void)changeVolume:(NSSlider *)slider {
+    int level = (int)lround(slider.doubleValue);
+    if (level == dm_audio_volume_percent()) return;
+    dm_audio_set_volume_percent(level);
+    _percent.stringValue = [NSString stringWithFormat:@"%d%%", level];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(saveVolume) object:nil];
+    [self performSelector:@selector(saveVolume) withObject:nil afterDelay:0];
+}
+- (void)saveVolume {
+    int level = dm_audio_volume_percent();
+    NSString *value = level == 100 ? nil : [NSString stringWithFormat:@"0.%02d", level];
+    CFStringRef dom = CFBundleGetIdentifier(CFBundleGetMainBundle());
+    front_mac_save_choice(launcher_json_url(), dom, "DM_AUDIO_VOLUME", nil, value);
+}
+@end
+
 // Persist the Window › Mute Sound toggle as launcher.DM_AUDIO_MUTE (docs/frontends.md, Saved choices; 0, the tested default, removes it).
 static void mute_save_choice(int muted) {
     const char *state = muted ? "muted" : "unmuted";
@@ -2671,6 +2718,7 @@ void front_run(void (*guest)(void)) {
                                                action:g_focus_keep ? nil : @selector(togglePauseOnFocusLoss:) keyEquivalent:@""];
         pause_item.target = v;
         pause_item.state = v.pauseOnFocusLoss ? NSControlStateValueOn : NSControlStateValueOff;
+        [wm addItem:[DmVolumeItem new]];
         NSMenuItem *mute_item = [wm addItemWithTitle:@"Mute Sound" action:@selector(toggleMuteSound:) keyEquivalent:@"m"];
         mute_item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         mute_item.target = v;

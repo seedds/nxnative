@@ -221,9 +221,12 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_KBD_PLAYER', 'DM_PAUSE_ON_FOCUS_LOSS', 'DM_WINDOW_TOP'})   # Mac-only Display mode, NVN texture filtering, controllers in the background, keyboard mode, focus pause and keep on top
+        self.assertEqual(set(mac) - set(ios), {'DM_AUDIO_VOLUME', 'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_KBD_PLAYER', 'DM_PAUSE_ON_FOCUS_LOSS', 'DM_WINDOW_TOP'})   # Mac-only Display mode, NVN texture filtering, controllers in the background, keyboard mode, focus pause and keep on top
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
+        volume = mac['DM_AUDIO_VOLUME']
+        self.assertEqual((volume['kind'], volume['section'], volume['level']), ('range', 'Game', 'basic'))
+        self.assertEqual((volume['min'], volume['max'], volume['step'], volume['default']), (0, 1, 0.01, '1'))
         s = mac['DM_FULLSCREEN']
         self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
 

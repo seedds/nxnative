@@ -155,6 +155,8 @@ void dm_audio_suspend(int on);
 void dm_audio_pause(int on);
 void dm_audio_mute_set(int on);
 int dm_audio_muted(void);
+int dm_audio_volume_percent(void);
+void dm_audio_set_volume_percent(int percent);
 void dm_audren_pause(int on);
 uint64_t dm_audio_render_calls(void);   // Cumulative sound card callback count (the silent sink is not counted)
 void dm_audio_reset(void);   // iOS media services reset: recreate the AudioUnits (hle_audio.c)

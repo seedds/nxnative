@@ -190,12 +190,20 @@ private func gzipTest(_ text: String) -> Data {
         setenv("DM_ENV_FILE_KEYS", "", 1); unsetenv("DM_FULLSCREEN"); unsetenv("DM_OPMODE")
         let mm = LauncherModel(mac.settings, defaults: d)
         expect(mm.sections(basic: true) == ["Game", "Controls"] && mm.sections(basic: false) == ["Game", "Controls", "Performance"], "Basic and Advanced keep the list's sections")
-        expect(mm.rows(in: "Game", basic: true).map(\.env) == ["DM_FPS_TARGET", "DM_RENDER_SCALE", "DM_OPMODE", "DM_LANG", "DM_FULLSCREEN"], "Basic rows in the list's order")
+        expect(mm.rows(in: "Game", basic: true).map(\.env) == ["DM_FPS_TARGET", "DM_RENDER_SCALE", "DM_OPMODE", "DM_LANG", "DM_AUDIO_VOLUME", "DM_FULLSCREEN"], "Basic rows in the list's order")
         expect(!file.settings.contains { $0.env == "DM_FULLSCREEN" } && mm.values["DM_FULLSCREEN"] == "0", "Display mode is the Mac's, Window by default")
         mm.values["DM_FULLSCREEN"] = "1"; mm.apply()
         expect(String(cString: getenv("DM_FULLSCREEN")) == "1" && d.string(forKey: "launcher.DM_FULLSCREEN") == "1", "Fullscreen goes into the environment and is saved")
         mm.values["DM_FULLSCREEN"] = "0"; mm.apply()
         expect(String(cString: getenv("DM_FULLSCREEN")) == "0" && d.string(forKey: "launcher.DM_FULLSCREEN") == nil, "Window is the default: set to 0, not saved")
+        let volume = mac.settings.first { $0.env == "DM_AUDIO_VOLUME" }!
+        expect(mm.values[volume.env] == "1" && !volume.accepts("1.01"), "Volume starts at full output and cannot amplify")
+        mm.values[volume.env] = "0.37"; mm.apply()
+        unsetenv("DM_AUDIO_VOLUME")
+        let volumeModel = LauncherModel(mac.settings, defaults: d)
+        expect(volumeModel.values[volume.env] == "0.37" && volumeModel.rangeLabel(volume, 0.37) == "37 %", "An arbitrary volume survives relaunch")
+        volumeModel.reset(); volumeModel.apply()
+        expect(d.string(forKey: "launcher.DM_AUDIO_VOLUME") == nil && volumeModel.values[volume.env] == "1", "Reset restores full volume")
         let macScale = mac.settings.first { $0.env == "DM_RENDER_SCALE" }!
         mm.values["DM_OPMODE"] = "1"
         expect(mm.rangeLabel(macScale, 1) == "1600 × 900 (100 %)" && mm.rangeLabel(macScale, 0.5) == "800 × 450 (50 %)", "docked size in pixels at 1.0 and 0.5")

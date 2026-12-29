@@ -7,6 +7,7 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
+#include <math.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -31,6 +32,7 @@ typedef struct {
     int sink_pcm;                      // host DeviceSink blocks contain six channels plus their pre-clamped stereo fold
     int dev_ch;                        // channels the AudioUnit takes; six-channel guest/DeviceSink outputs follow the route, other outputs keep their count
     _Atomic int state;
+    int volume_percent;                // last player level rendered on this output, owned by the device callback
     _Atomic uint32_t vol;              // SetAudioOutVolume gain as float bits (1.0 at open), applied to the samples as they are pulled
     aout_buf *q[QMAX]; _Atomic uint32_t q_head, q_tail;       // Pending: written by the game side, read by the output side
     _Atomic uint32_t q_played;         // Playback head; trails q_head by one while a guest block's tail is staged
@@ -90,6 +92,26 @@ void dm_audio_mute_set(int on) {
     int prev = atomic_exchange_explicit(&g_muted, want, memory_order_acq_rel);
     if (prev >= 0 ? prev != want : want) LOG("audio: %s", want ? "muted" : "unmuted");
 }
+// The launcher writes a fraction. Keep whole percentage points for the live slider.
+// Both menu creation and opening the first output can initialize it, never the device callback.
+static _Atomic int g_volume_percent = -1;
+int dm_audio_volume_percent(void) {
+    int level = atomic_load(&g_volume_percent);
+    if (level >= 0) return level;
+    const char *value = getenv("DM_AUDIO_VOLUME");
+    int initial = 100;
+    if (value && *value) {
+        char *end;
+        double v = strtod(value, &end);
+        if (end != value && !*end && isfinite(v) && v >= 0 && v <= 1)
+            initial = (int)lround(v * 100);
+    }
+    return atomic_compare_exchange_strong(&g_volume_percent, &level, initial) ? initial : level;
+}
+void dm_audio_set_volume_percent(int percent) {
+    atomic_store(&g_volume_percent, percent < 0 ? 0 : percent > 100 ? 100 : percent);
+}
+
 static aout *ao(const void *g) { aout *a = objmap_get(g); if (!a) die("AudioOut %p was not created by the host", g); return a; }
 // the call site as "module+offset"; "host" when the host itself calls (in-process audio renderer)
 static const char *site(void *lr, char *buf, size_t n) {
@@ -255,6 +277,33 @@ static unsigned queued_pcm_blocks(const aout *a) {
     uint32_t played = atomic_load_explicit(&a->q_played, memory_order_acquire);
     return atomic_load_explicit(&a->q_tail, memory_order_acquire) - played;
 }
+// Scale only the final interleaved PCM16, after guest gain and any downmix. A live
+// change ramps over one callback with the same gain on every channel of a frame.
+static void apply_player_volume(aout *a, AudioBuffer *buffer) {
+    int target = atomic_load_explicit(&g_volume_percent, memory_order_relaxed);
+    int from = a->volume_percent;
+    if (atomic_load_explicit(&g_muted, memory_order_relaxed) > 0) {
+        a->volume_percent = target;
+        memset(buffer->mData, 0, buffer->mDataByteSize);
+        return;
+    }
+    if (target < 0 || (from == 100 && target == 100)) return;
+    unsigned channels = buffer->mNumberChannels;
+    unsigned frames = channels ? buffer->mDataByteSize / sizeof(int16_t) / channels : 0;
+    if (!frames) return;
+    a->volume_percent = target;
+    int16_t *out = buffer->mData;
+    if (from == target) {
+        if (!target) { memset(out, 0, buffer->mDataByteSize); return; }
+        for (unsigned i = 0; i < frames * channels; i++) out[i] = (int16_t)(out[i] * target / 100);
+        return;
+    }
+    for (unsigned i = 0; i < frames; i++) {
+        float gain = (from + (target - from) * ((float)(i + 1) / frames)) / 100;
+        for (unsigned ch = 0; ch < channels; ch++, out++) *out = (int16_t)(*out * gain);
+    }
+}
+
 static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *bl) {
     (void)f; (void)ts; (void)bus; (void)frames;
     aout *a = ctx;
@@ -279,8 +328,8 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     } else {
         pull_device(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
+        apply_player_volume(a, &bl->mBuffers[0]);
         atomic_store_explicit(&a->device_pulling, 0, memory_order_release);
-        if (atomic_load_explicit(&g_muted, memory_order_relaxed) > 0) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     }
     return noErr;
 }
@@ -768,6 +817,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     }
     aout *a = calloc(1, sizeof *a);
     if (!a) return RES_FAIL;
+    a->volume_percent = dm_audio_volume_percent();
     (void)dm_audio_muted();   // latch DM_AUDIO_MUTE off the real-time callback thread before starting any AudioUnit
     pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch; a->rate = rate ? rate : RATE; a->dev_ch = ch;
     a->sink_pcm = source == AU_DEVICE_SINK;

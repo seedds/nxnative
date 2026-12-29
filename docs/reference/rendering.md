@@ -3439,6 +3439,15 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `t_gl_imports` (`test_doom3`): the faces apart and together, `ATI`'s front and back functions, a depth / stencil state that differs only in its back face, an unknown face.
 - **Found on:** [DOOM 3](../../dm/games/010029D00E740000/README.md): its stencil shadow volumes count front and back faces in one draw, as issue #1180 found; Mars City Hangar's shadows (the stairs, the crates, the marines) draw with this.
 
+### An upper-left clip origin (`glClipControl`)
+
+- **Symptom:** the whole picture is upside down, a mirror of the right one from top to bottom with nothing else wrong, and with `DM_GL_STUBS=1` the log has `[RED] glClipControl called: not implemented, returns 0 (x0=0x8ca2 …)`. Without the stubs the game jumps to address 0 when it calls it (`CRASH sig=11 addr=0 pc=0`).
+- **Cause:** the layer had no `glClipControl` (GL 4.5, [ARB_clip_control](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_clip_control.txt)). A renderer written for Direct3D's clip space asks for `GL_UPPER_LEFT`, which negates y between clip space and the window; a pass drawn without it is turned over on its image.
+- **Fix:** the context keeps the origin and the depth mode. The layer draws a lower-left origin with a flipped Metal viewport, so an upper-left one is Metal's own viewport over the same rows (`enc_state`, `hle_gl.m`). The winding goes with it: GL also changes the sign of a polygon's area with the origin, so a triangle keeps its face. The viewport and scissor rectangles and `gl_FragCoord` are window coordinates, which the origin does not change.
+- **Limitation:** `GL_ZERO_TO_ONE` is recorded, with a red line, and not applied: the shaders always take clip z from `-w..w` to `0..w` (`--fixup-clipspace`), so its depths land in the far half of the depth range. Draws keep their order; a depth texture read in a shader does not hold GL's values, and nothing is clipped at z = 0.
+- **Check:** `t_gl_imports` (`test_clip_control`): the state, its queries and errors (also in its `--cpu` run); both origins in one pass, a scissored draw and culled faces, read back from Metal.
+- **Found on:** an original Switch game with no profile, started with `DM_GL_STUBS=1`.
+
 ### GL programs with a vertex shader alone
 
 - **Symptom:** `program N: a shader is missing from the library, its draws are skipped` with no `shader … is not in the library` line before it; no shadows.
@@ -3909,7 +3918,7 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 
 ### GL orientation through the lower-left origin
 
-- The layer renders as GL does, bottom row first, through the NVN layer's lower-left origin (`mtl_set_origin_lower_left`): flipped viewports, reversed winding, a flipped present. Scissor rectangles and `gl_FragCoord` need no change, and render targets read back with GL's texture coordinates.
+- The layer renders as GL does, bottom row first, through the NVN layer's lower-left origin (`mtl_set_origin_lower_left`): flipped viewports, reversed winding, a flipped present. Scissor rectangles and `gl_FragCoord` need no change, and render targets read back with GL's texture coordinates. A context that asks for the other origin draws with the viewport and winding unreversed ([An upper-left clip origin](#an-upper-left-clip-origin-glclipcontrol)).
 - **Found on:** [Digimon Story Cyber Sleuth: Complete Edition](../../dm/games/010014E00DB56000/README.md).
 
 ### GL present paced by the swap interval

@@ -8,7 +8,7 @@
 //   · one context, used from the thread that made it current; GL calls are encoded into Metal as they come: one MTLCommandBuffer per frame on this layer's own queue,
 //     committed at eglSwapBuffers (signalling g_ev with its serial for the present path), a render encoder per stretch of draws into one framebuffer;
 //   · rendering keeps GL's orientation: images are stored bottom row first, viewports are flipped (negative height), the winding is reversed, and the present flips the
-//     window image (lower-left origin passed to mtl_present_ext); scissor rectangles and gl_FragCoord then need no change;
+//     window image (lower-left origin passed to mtl_present_ext); scissor rectangles and gl_FragCoord then need no change. glClipControl's upper-left origin leaves the viewport and winding unreversed;
 //   · the window surface is three textures registered with the NVN layer's present path (mtl_ext_tex), as the Vulkan layer's swapchain, plus a depth / stencil texture;
 //   · buffers are shared MTLBuffers; glBufferData on a buffer the GPU may still read gets a new one (orphaning, as GL drivers do);
 //   · textures are created on first use from the levels given so far (the game defines a texture level by level, and Metal needs the level count up front); an upload into a
@@ -141,6 +141,7 @@ enum {
     GL_LUMINANCE, GL_LUMINANCE_ALPHA,
     GL_KEEP = 0x1e00, GL_REPLACE, GL_INCR, GL_DECR, GL_VENDOR = 0x1f00, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_CLIP_DISTANCE0 = 0x3000, GL_MAX_CLIP_DISTANCES = 0xd32,
+    GL_LOWER_LEFT = 0x8ca1, GL_UPPER_LEFT, GL_CLIP_ORIGIN = 0x935c, GL_CLIP_DEPTH_MODE, GL_NEGATIVE_ONE_TO_ONE, GL_ZERO_TO_ONE,
     GL_NEAREST = 0x2600, GL_LINEAR, GL_NEAREST_MIPMAP_NEAREST = 0x2700, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR,
     GL_TEXTURE_MAG_FILTER = 0x2800, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_CLAMP = 0x2900, GL_REPEAT,
     GL_FUNC_ADD = 0x8006, GL_MIN, GL_MAX, GL_FUNC_SUBTRACT = 0x800a, GL_FUNC_REVERSE_SUBTRACT,
@@ -669,6 +670,7 @@ typedef struct {
     GLenum default_draw;
     uint8_t dmask, depth, blend, cull, scissor, stencil, poffset, poffset_line, lines, srgb;   // lines: glPolygonMode GL_LINE
     uint8_t clip[NCLIP];   // shader-written clipping distances enabled in this context
+    GLenum clip_origin, clip_depth;   // glClipControl
     GLenum dfunc, cull_face, front, bsrc, bdst, bsa, bda, eqc, eqa;
     uint8_t sample_mask_on; GLbitfield sample_mask;
     uint8_t restart, restart_fixed; GLuint restart_index;
@@ -680,6 +682,7 @@ typedef struct {
     int swap_interval;
 } gl_state;
 #define GL_STATE_DEFAULT { .cmask = {0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf}, .default_draw = GL_BACK, .default_read = 1, \
+       .clip_origin = GL_LOWER_LEFT, .clip_depth = GL_NEGATIVE_ONE_TO_ONE, \
        .dmask = 1, .dfunc = 0x201, .cull_face = GL_BACK, .front = GL_CCW, .bsrc = 1, .bdst = 0, .bsa = 1, .bda = 0, .eqc = GL_FUNC_ADD, .eqa = GL_FUNC_ADD, \
        .st = {STFACE0, STFACE0}, .clear_d = 1, .unpack_align = 4, .pack_align = 4, \
        .swap_interval = 1, .psize = 1, .dfar = 1, .sample_mask = UINT32_MAX, \
@@ -1239,7 +1242,7 @@ static void tex_image(tex_t *t, GLenum target, GLint level, GLint ifmt, int f, u
 // The pass being encoded: framebuffer name, its attachments' generation (a changed attachment ends the pass), clears waiting for the pass to begin
 static struct { GLuint fb; uint64_t gen; int open, visibility; uint32_t w, h; MTLPixelFormat cpf[NGL_COLORS], dpf, spf; } P;
 static struct { int bits; uint8_t colors; float c[NGL_COLORS][4]; double d; int s; GLuint fb; } g_pend_clear;
-static struct { void *pso; void *dss; int cull, wind, fill, vp[4], sc[4], sref[2]; float pf, pu, dn, df, blend_c[4]; } E;   // encoder state set so far (NULL / -1 = unset)
+static struct { void *pso; void *dss; int cull, wind, fill, up, vp[4], sc[4], sref[2]; float pf, pu, dn, df, blend_c[4]; } E;   // encoder state set so far (NULL / -1 = unset)
 
 // One visibility result per render pass. Queries sharing the pass retain the same sample count and combine their passes after completion.
 typedef struct {
@@ -1305,7 +1308,7 @@ static void pass_end(void) {
     if (g_enc) { [g_enc endEncoding]; g_enc = nil; }
     P.open = P.visibility = 0;
 }
-static void enc_reset(void) { memset(&E, 0, sizeof E); E.cull = E.wind = E.fill = E.sref[0] = E.sref[1] = -1; E.vp[2] = E.sc[2] = -1; E.pf = E.pu = E.dn = E.df = E.blend_c[0] = NAN; }
+static void enc_reset(void) { memset(&E, 0, sizeof E); E.cull = E.wind = E.fill = E.up = E.sref[0] = E.sref[1] = -1; E.vp[2] = E.sc[2] = -1; E.pf = E.pu = E.dn = E.df = E.blend_c[0] = NAN; }
 // A partial clear can bind one draw buffer at output 0 for the clear shader.
 // Ordinary draws use the framebuffer's full draw table (only == -1).
 static void pass_begin(int only) {
@@ -1667,13 +1670,15 @@ static prog_t *ff_prog(void) {
 // ---------- Drawing ----------
 static void enc_state(void) {
     id<MTLRenderCommandEncoder> e = g_enc;
-    // GL viewport (lower-left origin) → flipped Metal viewport (see the file header); the scissor rectangle is the same rows
+    // GL viewport (lower-left origin) → flipped Metal viewport (see the file header); the scissor rectangle is the same rows. An upper-left clip origin (glClipControl)
+    // negates y within the viewport, which leaves Metal's own
     int vp[4] = {S.vp[0], S.vp[1], S.vp[2], S.vp[3]};
     if (!vp[2] && !vp[3]) { vp[2] = P.w; vp[3] = P.h; }
     // The depth range maps clip-space z (0..w from --fixup-clipspace) onto [S.dnear, S.dfar], matching GL's [-w, w] -> [n, f].
-    if (memcmp(vp, E.vp, sizeof vp) || E.dn != S.dnear || E.df != S.dfar) {
-        memcpy(E.vp, vp, sizeof vp); E.dn = S.dnear; E.df = S.dfar;
-        [e setViewport:(MTLViewport){vp[0], vp[1] + vp[3], vp[2], -vp[3], S.dnear, S.dfar}];
+    int up = S.clip_origin == GL_UPPER_LEFT;
+    if (memcmp(vp, E.vp, sizeof vp) || E.up != up || E.dn != S.dnear || E.df != S.dfar) {
+        memcpy(E.vp, vp, sizeof vp); E.up = up; E.dn = S.dnear; E.df = S.dfar;
+        [e setViewport:(MTLViewport){vp[0], up ? vp[1] : vp[1] + vp[3], vp[2], up ? vp[3] : -vp[3], S.dnear, S.dfar}];
     }
     int sc[4] = {0, 0, (int)P.w, (int)P.h};
     if (S.scissor) {
@@ -1685,7 +1690,8 @@ static void enc_state(void) {
     int cull = !S.cull ? MTLCullModeNone : S.cull_face == GL_FRONT ? MTLCullModeFront : S.cull_face == GL_BACK ? MTLCullModeBack : MTLCullModeNone;
     if (S.cull && S.cull_face == GL_FRONT_AND_BACK) RED1("culling front and back faces not implemented");
     if (cull != E.cull) { E.cull = cull; [e setCullMode:(MTLCullMode)cull]; }
-    int wind = S.front == GL_CW ? MTLWindingCounterClockwise : MTLWindingClockwise;   // GL's winding, reversed by the y flip
+    // GL's winding, reversed by the y flip. An upper-left origin has no flip, and GL changes the sign of a polygon's area with it: a triangle keeps its face
+    int wind = (S.front == GL_CW) != up ? MTLWindingCounterClockwise : MTLWindingClockwise;
     if (E.wind != wind) { E.wind = wind; [e setFrontFacingWinding:(MTLWinding)wind]; }
     if (E.fill != S.lines) { E.fill = S.lines; [e setTriangleFillMode:S.lines ? MTLTriangleFillModeLines : MTLTriangleFillModeFill]; }
     int off = S.lines ? S.poffset_line : S.poffset;   // GL offsets a polygon by the offset enable of the mode it is drawn in
@@ -2177,6 +2183,13 @@ GL(glSampleMaski, void, GLuint index, GLbitfield mask) {
 }
 GL(glCullFace, void, GLenum m) { S.cull_face = m; }
 GL(glFrontFace, void, GLenum m) { if (m == GL_CW || m == GL_CCW) S.front = m; }
+// Which way clip-space y points and which clip z is inside (GL 4.5, ARB / EXT_clip_control): (UPPER_LEFT, ZERO_TO_ONE) is Direct3D's clip space. The origin is in enc_state. The shaders
+// always take clip z from -w..w to 0..w (--fixup-clipspace), so a ZERO_TO_ONE depth lands in the far half of the depth range: draws keep their order, a depth read back is not GL's
+GL(glClipControl, void, GLenum origin, GLenum depth) {
+    if ((origin != GL_LOWER_LEFT && origin != GL_UPPER_LEFT) || (depth != GL_NEGATIVE_ONE_TO_ONE && depth != GL_ZERO_TO_ONE)) { gl_error(GL_INVALID_ENUM); return; }
+    if (depth == GL_ZERO_TO_ONE) RED1("glClipControl(%#x, GL_ZERO_TO_ONE): the depth mode is not implemented, depths take the far half of the range", origin);
+    S.clip_origin = origin; S.clip_depth = depth;
+}
 // Points are as big as the vertex shader's point size output says (Metal has no fixed size). Wireframe is Metal's triangle fill mode, for both faces (DOOM 3 sets it once while it
 // puts its state in order); points for polygons and a mode for one face only are not implemented
 GL(glPointSize, void, GLfloat s) { S.psize = s; }
@@ -2462,6 +2475,8 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_SCISSOR_BOX: memcpy(v, S.sc, sizeof S.sc); return;
         case GL_CULL_FACE_MODE: *v = S.cull_face; return;
         case GL_FRONT_FACE: *v = S.front; return;
+        case GL_CLIP_ORIGIN: *v = (GLint)S.clip_origin; return;
+        case GL_CLIP_DEPTH_MODE: *v = (GLint)S.clip_depth; return;
         // The blend, depth and stencil state the draws are built with; the BACK queries read the back faces' stencil state (S.st[1])
         case 0x80c9: case 0x0be1: *v = (GLint)S.bsrc; return;   // BLEND_SRC_RGB, and the compatibility profile's BLEND_SRC
         case 0x80c8: case 0x0be0: *v = (GLint)S.bdst; return;   // BLEND_DST_RGB, BLEND_DST

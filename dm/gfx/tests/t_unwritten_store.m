@@ -392,16 +392,20 @@ int main(int argc,char **argv) { @autoreleasepool {
         serial_put(fs_prog.serial, fp);
 
         // Opaque fullscreen-triangle first draw (no depth test, full viewport/scissor) elides color load.
-        for (int variant = 0; variant < 4; variant++) {
+        // Variant 4: dt=1, df=ALWAYS, dw=0 with depth bound still elides BOTH color and depth loads while preserving DRAM depth.
+        // Variant 5: fs->rf.nfc > 0 (redirectable sites present in _bf variant) still elides color load when g_fb_n == 0.
+        for (int variant = 0; variant < 6; variant++) {
             static uint64_t f2 = 1000; mtl_set_frame(++f2);
             state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
             S.ds = (ds_st){0};
             if (variant == 1) S.color.blend_en = 1;            // blended -> must load
             if (variant == 2) { R.has_sc = 1; R.sc = (p_scissor){0, 0, 4, 8}; } // partial scissor -> must load
             if (variant == 3) { S.poly.cull = NVN_FACE_FRONT; S.poly.front = NVN_FRONT_FACE_CCW; } // culled -> must load
+            if (variant == 4) S.ds = (ds_st){.dt = 1, .dw = 0, .df = NVN_DEPTH_FUNC_ALWAYS};
+            fp->sh[1]->rf.nfc = variant == 5 ? 2 : 0;
             struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr end; } code = {0};
             code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
-            code.rt = (p_set_rt){.n = 1}; code.rt.color[0] = &color;
+            code.rt = (p_set_rt){.n = 1, .depth = variant == 4 ? &depth : NULL}; code.rt.color[0] = &color;
             code.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
             code.pr = (p_bind_program){&fs_prog, 3};
             code.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
@@ -410,15 +414,25 @@ int main(int argc,char **argv) { @autoreleasepool {
             uint64_t lb = g_bw_load;
             mtl_exec((const uint8_t *)&code);
             rp_end();
+            fp->sh[1]->rf.nfc = 0;
             uint64_t loaded = g_bw_load - lb;
             id<MTLBuffer> rb = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> db = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
             [blit() copyFromTexture:tex_mtl(&color) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
+            if (variant == 4) [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:db destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256 options:MTLBlitOptionDepthFromDepthStencil];
             CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "fullscreen-tri load elision submission completes");
             const uint8_t *px = rb.contents;
-            if (variant == 0) {
-                CHECK(loaded == 0, "opaque fullscreen-triangle first draw elides color attachment load");
+            if (variant == 0 || variant == 4 || variant == 5) {
+                CHECK(loaded == 0, variant == 4 ? "dt=1 df=ALWAYS dw=0 elides both depth and color loads"
+                                 : variant == 5 ? "fs->rf.nfc > 0 without active feedback still elides color load"
+                                                : "opaque fullscreen-triangle first draw elides color attachment load");
                 int all_red = 1; for (int i = 0; i < 64; i++) all_red &= (px[4*i]==255 && px[4*i+1]==0 && px[4*i+2]==0 && px[4*i+3]==255);
                 CHECK(all_red, "opaque fullscreen-triangle first draw writes all 64 pixels");
+                if (variant == 4) {
+                    const float *dp = db.contents;
+                    int all_d = 1; for (int i = 0; i < 64; i++) all_d &= (dp[i] == .75f);
+                    CHECK(all_d, "dt=1 df=ALWAYS dw=0 preserves DRAM depth");
+                }
             } else {
                 CHECK(loaded == 256, "blended, scissored, or culled fullscreen-triangle draw keeps color load");
             }

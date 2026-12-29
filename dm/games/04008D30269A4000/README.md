@@ -45,6 +45,10 @@ The game sets present interval `1` and paces natively at `60.0 fps` without a fr
 
 Build the Mac development host and shaders with `scripts/build_ipa_from_nsp.py "<game folder>" --platform mac`, then run its printed `dmhost` command (`DM_WINDOW=1 DM_AUDIO=1`). Press `A` at the title screen, then choose **Play**, **New Game 1**, **Normal Mode**, and **Start Game**. Press `A` at the **Oboro Village** briefing to start the opening movie (or hold `B` to skip the Naoko dialogue into playable Oboro Village gameplay).
 
+## Found on this game
+
+- [Sub-viewport render-pass area shrinking, clean-clear depth/stencil tracking, and unused-load elision](../../../docs/reference/rendering.md#sub-viewport-render-pass-area-shrinking-clean-clear-depthstencil-tracking-and-unused-load-elision): cut Oboro Village gameplay TBDR attachment traffic from `101–102 MB load / 137 MB store` (`5` load-all store-all passes) to `16 MB load / 52 MB store` (`0` load-all store-all passes; `−71.5%`), eliminated steady-state residency-set commit churn (`22–24 commits / 1.1–16.9 ms` per 300 frames → `0 / 0.0 ms`), and cut World Map GPU frame span from `1.77–2.22 ms` to `0.88–1.14 ms` (`DM_NVN_GPUPROF=every:150`).
+
 ## Open
 
 - Extended gameplay past the opening of Oboro Village (combat encounters, bosses, later stages, and DLC content), save reload, final Mac `.app` and iOS `.ipa` builds, and iOS device validation (including `5.375 GiB` alias headroom in later levels) remain untested.

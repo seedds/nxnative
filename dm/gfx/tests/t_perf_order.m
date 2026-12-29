@@ -446,6 +446,73 @@ static void merges(id<MTLLibrary> lib) {
     CHECK("no moved draw is left for a later submission",g_fsm_ntaken==0);
 }
 
+// Face-split pipelines (fsp_plan, FSP_MARK) keep bounded storage length-table tests (k.sb_checked = 255 -> dm_sb_fits = 0u),
+// so draw_body and fsm_encode must set g_args_sblen_keep = 1 and populate sblen instead of skipping it (even when a prior
+// normal draw cached an sblen-skipped argument block for the same shader in the same submission).
+static void faces_sb_fits(id<MTLLibrary> lib) {
+    size_t pool_sz = 64u << 10;
+    uint32_t *pm = NULL;
+    if (posix_memalign((void **)&pm, (size_t)getpagesize(), pool_sz)) abort();
+    memset(pm, 0, pool_sz);
+    pm[0] = 0xff0000ffu;   // RGBA8 red
+    pm[64] = 0xff00ff00u;  // RGBA8 green
+    mtl_pool_add(pm, pool_sz);
+
+    tex_t plain = texture(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 1);
+    tex_t a = texture(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 6);
+    tex_t b = texture(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 6);
+    prog_t pg = {0};
+    NvProg *p = make_program(lib, &pg, "six_sb");
+    NvShader *fs = p->sh[1];
+    p->sh[0]->fn = fn4_note(p->sh[0]->fn, lib, @"v", nil);
+    NSError *fe = nil;
+    fs->fn = fn_load(lib, @"six_sb", &fe);
+    CHECK("six_sb loads with DMSH_SB_FITS_FC", fs->fn != nil && (fn_host_mask(fs->fn) & FC_HOST_SB_FITS) != 0);
+    fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;
+    fs->rf.color_mask = 0x3f; fs->rf.sblen = 1; fs->rf.sblen_fits = 1; fs->rf.nb = 2;
+    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_UBOP, .reg = 0, .aid = 0, .sbx = 1};
+    fs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBLEN, .aid = 1};
+
+    p_bind_buf u_red = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)&pm[0], .size = 16};
+    p_bind_buf u_grn = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)&pm[64], .size = 16};
+    // Warm the 6 FSP_MARK pipelines in the background.
+    {
+        chain c = {0};
+        bind(&c, &pg, 3);
+        emit(&c, OP_BIND_UBO, &u_red, sizeof u_red);
+        faces_target(&c, &a, 0, 0);
+        triangle(&c);
+        execute(&c);
+        for (int i = 0; i < g_sm_amp_n; i++) for (int k = 0; k < 2000; k++) {
+            os_unfair_lock_lock(&g_sm_amp_lock); int done = g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock);
+            if (done) break;
+            usleep(1000);
+        }
+    }
+    const char *fsw = getenv("DM_NVN_FACE_SPLIT"), *fmw = getenv("DM_NVN_FACE_MERGE");
+    int split = !(fsw && !strcmp(fsw, "0")), merge = split && !(fmw && !strcmp(fmw, "0"));
+    layers_zero(&a, 1, 6); layers_zero(&b, 1, 6);
+
+    // Same submission: normal draw first (caches an sblen-skipped block on fs), then two face-split draws (draw_body + fsm_encode).
+    chain c = {0};
+    bind(&c, &pg, 3);
+    emit(&c, OP_BIND_UBO, &u_red, sizeof u_red);
+    rt(&c, &plain, -1, NULL); triangle(&c);
+    faces_target(&c, &a, 0, 0); triangle(&c);
+    emit(&c, OP_BIND_UBO, &u_grn, sizeof u_grn);
+    faces_target(&c, &b, 0, 0); triangle(&c);
+    uint64_t p0 = g_fsp_npass, m0 = g_fsm_moved;
+    execute(&c);
+
+    const uint8_t red[] = {255, 0, 0, 255}, green[] = {0, 255, 0, 255};
+    CHECK("face-split pass runs for dm_sb_fits shader", g_fsp_npass - p0 == (uint64_t)(split ? (merge ? 1 : 2) : 0));
+    CHECK("second face-split draw joins via fsm_encode", g_fsm_moved - m0 == (uint64_t)(merge ? 1 : 0));
+    CHECK("face-split draw reads bounded storage with live sblen (red)", !layers_read(&a, 0, 0, red));
+    CHECK("merged face-split draw reads bounded storage with live sblen (green)", !layers_read(&b, 0, 0, green));
+    mtl_pool_del(pm);
+    free(pm);
+}
+
 static void merge_read_order(id<MTLLibrary> lib) {
     tex_t x=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
     tex_t a=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
@@ -889,7 +956,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     alarm(30); setbuf(stdout,NULL); mtl_init();
     NSError *error=nil;
-    id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+    id<MTLLibrary> lib=[g_dev newLibraryWithSource:[NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "constant uint dm_sb_fits [[function_constant(%u)]];\n"
+        "constant uint dm_sb_fits_mask = is_function_constant_defined(dm_sb_fits) ? dm_sb_fits : 0u;\n"
         "vertex float4 v(uint i [[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[i],0,1); }\n"
         "fragment float4 red() { return float4(1,0,0,1); }\n"
         "struct Two { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };\n"
@@ -900,13 +969,16 @@ int main(int argc, char **argv) { @autoreleasepool {
         "fragment Six six_read(constant ReadArgs &a [[buffer(0)]]) { float4 c=a.t.read(uint2(0)); return {c,c,c,c,c,c}; }\n"
         "struct UboArgs { constant uint *u [[id(0)]]; };\n"
         "fragment Six six_ubo(constant UboArgs &a [[buffer(0)]]) { uint v=*a.u; float4 c=float4(v&255u,(v>>8)&255u,(v>>16)&255u,(v>>24)&255u)/255.0; return {c,c,c,c,c,c}; }\n"
+        "struct SbLen { uint4 _m0[1]; };\n"
+        "struct SbUboArgs { constant uint *u [[id(0)]]; constant SbLen *c27 [[id(1)]]; };\n"
+        "fragment Six six_sb(constant SbUboArgs &a [[buffer(0)]]) { uint v = (((dm_sb_fits_mask & 1u) != 0u) || (0u + (*a.c27)._m0[0].x) < (*a.c27)._m0[0].y) ? *a.u : 0u; float4 c=float4(v&255u,(v>>8)&255u,(v>>16)&255u,(v>>24)&255u)/255.0; return {c,c,c,c,c,c}; }\n"
         "struct Args { device uint *p [[id(0)]]; };\n"
         "kernel void compute_one(constant Args &a [[buffer(0)]]) { *a.p=73; }\n"
         "struct TfCap { uint4 offset, args; device const uint *order; uint first, count, base_instance, pad; ulong reserved; };\n"
         "vertex void v_tf(uint i [[vertex_id]], constant TfCap &c [[buffer(14)]], device uint *dst [[buffer(8)]]) { uint l=i-c.first; if(l<c.args.x) dst[c.offset.x/4+l]=73; }\n"
         "struct CopyArgs { device const uint *src [[id(0)]]; device uint *dst [[id(1)]]; };\n"
-        "kernel void compute_copy(constant CopyArgs &a [[buffer(0)]]) { *a.dst=*a.src; }\n" options:nil error:&error];
+        "kernel void compute_copy(constant CopyArgs &a [[buffer(0)]]) { *a.dst=*a.src; }\n", (unsigned)DMSH_SB_FITS_FC] options:nil error:&error];
     if(!lib) { fprintf(stderr,"%s\n",error.localizedDescription.UTF8String); return 2; }
-    slices(lib); slices_mrt(lib); level_group(lib); faces(lib); merges(lib); merge_read_order(lib); merges_cpu_visible(lib); hoists(lib); posts();
+    slices(lib); slices_mrt(lib); level_group(lib); faces(lib); faces_sb_fits(lib); merges(lib); merge_read_order(lib); merges_cpu_visible(lib); hoists(lib); posts();
     printf("performance ordering: %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

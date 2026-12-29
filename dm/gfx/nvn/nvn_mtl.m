@@ -29042,7 +29042,7 @@ static inline __attribute__((always_inline)) void args_sync_dirty(void) {
 }
 static int g_args_hull;   // nonzero: stage 3 is a hull shader run as a kernel (nvn_tess.inc), not a task shader: its arguments go to the compute table
 static int g_args_geo_only;   // geo_mesh_encode: only g_geo_bind / UBO / SSBO changed since the shader's last block (encode_args_full patches it)
-static int g_args_sblen_keep;   // force live sblen allocation when a merged stage shares dm_sb_fits with a partner whose sb_live != 0
+static int g_args_sblen_keep;   // force live sblen allocation when a pipeline keeps length-table tests (merged geo-mesh partner with sb_live != 0, or face-split FSP_MARK with sb_checked = 255)
 static NSUInteger g_args_mesh;   // nonzero: geometry-stage arguments go to this slot of the vertex table, which the mesh stage shares (geo_mesh_draw)
 static inline __attribute__((always_inline)) void bind_args(__unsafe_unretained id<MTLCommandEncoder> en, int nvn_stage, int metal_vertex, __unsafe_unretained id<MTLBuffer> ab, uint64_t gpu, size_t off, NSUInteger ai) {
     if (g_args_mesh && nvn_stage == 2) { enc_r_vbuf((id<MTL4RenderCommandEncoder>)en, g_args_mesh, gpu); return; }
@@ -30786,7 +30786,7 @@ static inline __attribute__((always_inline)) int args_slot_patchable(__unsafe_un
 }
 static inline __attribute__((always_inline)) int ab_block_live(__unsafe_unretained NvShader *sh, int nvn_stage) {
     if (!sh->ab_buf || sh->ab_sbufp_rw_over) return 0;
-    if ((g_args_sblen_keep || nvn_stage == NVN_RT_RESOURCE_STAGE) && sh->ab_sblen_skipped) return 0;
+    if (sh->ab_sblen_skipped && (g_args_sblen_keep || nvn_stage == NVN_RT_RESOURCE_STAGE || atomic_load_explicit(&sh->sb_live, memory_order_relaxed) != 0)) return 0;
     if (nvn_stage == 5) return sh->ab_epoch == g_arena_epoch && sh->ab_ubs_gen == g_ubs_gen && !sh->rf.drv_read[0] && (!sh->ab_used_sbq || sh->ab_hu_dgen == g_hu_gen);
     if (sh->ab_pass == g_pass.serial) return 1;
     if (sh->ab_epoch != g_arena_epoch || sh->ab_ubs_gen != g_ubs_gen) return 0;
@@ -35346,8 +35346,11 @@ static int fsm_encode(id<MTL4RenderCommandEncoder> en, NvProg *pr, const p_draw 
         ub_padded_prepare_sh(pr->sh[1], 1, 0)) return 0;
     if (bind_vbufs(en, &pr->sh[0]->rf, dw, di) >= 0) return 0;
     vconv_bind(en, pr->sh[0], S.rast_discard, dw, di);
+    int fsp_sb_keep = sb_fits_elig3(NULL, pr->sh[0], pr->sh[1]);
+    if (fsp_sb_keep) g_args_sblen_keep = 1;
     encode_args((id<MTLCommandEncoder>)(id)en, pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0, 1);
     if ((id)g_enc == (id)en) encode_args((id<MTLCommandEncoder>)(id)en, pr->sh[1], 1, 0);
+    if (fsp_sb_keep) g_args_sblen_keep = 0;
     if ((id)g_enc != (id)en) return -1;   // binding upgraded a texture, which ended the pass (draw_)
     ad_draw(pr);
     if (pr->sh[1]->has_bz) bz_bind((id<MTLCommandEncoder>)(id)en, NULL);
@@ -38629,14 +38632,17 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     }
     g_kd_force = kd_draw(pr, dw, di);
     g_sb_flip = 0;
+    int fsp_sb_keep = g_rp.fsp_pass && sb_fits_elig3(NULL, pr->sh[0], pr->sh[1]);
     int geo_sb_keep = g_geo_mesh.on && ((pr->sh[0] && atomic_load_explicit(&pr->sh[0]->sb_live, memory_order_relaxed) != 0) ||
                                         (g_geo_mesh.lean && atomic_load_explicit(&g_geo_mesh.lean->sb_live, memory_order_relaxed) != 0));
-    if (geo_sb_keep) g_args_sblen_keep = 1;
+    if (geo_sb_keep || fsp_sb_keep) g_args_sblen_keep = 1;
     if (pr->sh[0]) encode_args(en, pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0, 1);
-    if (geo_sb_keep) g_args_sblen_keep = 0;
+    if (geo_sb_keep || fsp_sb_keep) g_args_sblen_keep = 0;
     if (g_enc == en && g_tess_buf) { enc_r_vbuf(en, 14, g_tess_buf); enc_r_vbuf(en, 15, g_tess_info); }   // the hull's outputs for the domain (nvn_tess.inc)
     int ks_w = (__builtin_expect(g_ks_left != 0, 0) && g_enc == en && pr->sh[1] && !S.rast_discard && !bc) ? ks_begin_draw(pr->sh[1]) : 0;
+    if (fsp_sb_keep) g_args_sblen_keep = 1;
     if (g_enc == en && pr->sh[1] && !S.rast_discard && !bc) encode_args(en, pr->sh[1], 1, 0);
+    if (fsp_sb_keep) g_args_sblen_keep = 0;
     g_ks_watch = 0;
     if (g_enc == en && g_mtk.on) {
         if (g_mtk.ts) encode_args(en, g_mtk.ts, 3, 0);

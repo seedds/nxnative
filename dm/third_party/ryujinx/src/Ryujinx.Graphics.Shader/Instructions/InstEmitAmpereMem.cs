@@ -418,6 +418,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return (lo, hi);
         }
 
+        // SM80+ memory scope/order (bits 77..80, Mesa NAK sm70_encode.rs set_mem_order): 0x7 = .STRONG.GPU, 0xa = .STRONG.SYS.
+        // Cross-threadgroup queues (e.g. UE5 Nanite PersistentNodeAndClusterCull) rely on device-wide cache coherence for these accesses.
+        private static bool AGlobalCoherent(AmpereOp x) => x.Bits(77, 81) is 0x7 or 0xa;
+
         // LDG Rd, [Ra + UR + offset]: size 73..76; the uniform form (0x981) loads only where its predicate (64..67, stored as 7 - P; 67 inverts) holds,
         // and is zero elsewhere
         public static void ALdg(EmitterContext context)
@@ -426,6 +430,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             LsSize size = (LsSize)x.Bits(73, 76);
             int count = GetVectorCount(size);
             StorageKind storageKind = GetStorageKind(size);
+            bool coherent = AGlobalCoherent(x);
 
             Operand pred = null;
 
@@ -477,11 +482,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 Operand value = context.Load(storageKind, los[index], his[index]);
 
-                if (vector && value.AsgOp is Operation load)
+                if (value.AsgOp is Operation load)
                 {
-                    load.GlobalVectorCount = count;
-                    load.GlobalVectorWord = index;
-                    load.GlobalVectorGroup = group;
+                    if (vector)
+                    {
+                        load.GlobalVectorCount = count;
+                        load.GlobalVectorWord = index;
+                        load.GlobalVectorGroup = group;
+                    }
+
+                    if (coherent)
+                    {
+                        load.GlobalCoherent = true;
+                    }
                 }
 
                 context.Copy(Register(x.Rd + index, RegisterType.Gpr), value);
@@ -602,6 +615,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             int count = GetVectorCount(size);
             StorageKind storageKind = GetStorageKind(size);
+            bool coherent = AGlobalCoherent(x);
 
             // The words of one STG.64 / STG.128 are marked as one access (Operation.GlobalVectorCount): an address traced to no storage buffer then resolves the host pointer
             // and logs the pool bit once instead of repeating the lookup for every 32-bit word.
@@ -622,6 +636,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     store.GlobalVectorCount = count;
                     store.GlobalVectorWord = index;
                     store.GlobalVectorGroup = group;
+                }
+
+                if (coherent)
+                {
+                    store.GlobalCoherent = true;
                 }
 
                 context.Add(store);

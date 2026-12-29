@@ -34,7 +34,7 @@ FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
     'IGpuAccessor.cs', 'ShaderProgram.cs', 'Decoders/DecoderAmpere.cs', 'Instructions/InstEmitAmpere.cs',
     'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereMem.cs',
     'Instructions/InstEmitAmpereTensor.cs', 'Instructions/InstEmitFloatArithmetic.cs', 'Instructions/InstEmitMove.cs',
-    'IntermediateRepresentation/Instruction.cs', 'StructuredIr/InstructionInfo.cs',
+    'IntermediateRepresentation/Instruction.cs', 'IntermediateRepresentation/Operation.cs', 'StructuredIr/InstructionInfo.cs',
     'StructuredIr/GotoElimination.cs', 'CodeGen/Spirv/CodeGenContext.cs', 'CodeGen/Spirv/Declarations.cs',
     'CodeGen/Spirv/RayQuery.cs', 'Translation/NativeFunctionState.cs',
     'Translation/RayTracingControlFlow.cs', 'Translation/RayTracingDriver.cs',

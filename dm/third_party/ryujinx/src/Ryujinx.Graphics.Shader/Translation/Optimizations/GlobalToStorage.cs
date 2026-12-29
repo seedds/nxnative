@@ -789,6 +789,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return null;
             }
 
+            if (operation.GlobalCoherent)
+            {
+                resourceManager.Properties.CoherentStorageBuffers.Add(binding);
+            }
+
             Operand wordOffset = Local();
 
             Operand[] sources;
@@ -904,6 +909,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (gtsContext.TryGetFunctionId(operation, isMultiTarget: false, targetCbs, out functionId))
             {
+                if (operation.GlobalCoherent)
+                {
+                    bool isStore = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
+                    if (resourceManager.TryGetStorageBufferBinding(result.SbCbSlot, result.SbCbOffset, isStore, out int coherentBinding))
+                    {
+                        resourceManager.Properties.CoherentStorageBuffers.Add(coherentBinding);
+                    }
+                }
+
                 return true;
             }
 
@@ -944,7 +958,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 compare,
                 value,
                 result,
-                out Operand resultValue))
+                out Operand resultValue,
+                operation.GlobalCoherent))
             {
                 functionId = 0;
                 return false;
@@ -1116,6 +1131,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, targetCbs, out functionId))
             {
+                if (operation.GlobalCoherent)
+                {
+                    bool isStore = operation.Inst == Instruction.Store || operation.Inst.IsAtomic();
+                    foreach (uint targetCb in targetCbs)
+                    {
+                        if (targetCb == RawFallbackTag)
+                        {
+                            continue;
+                        }
+
+                        (int sbCbSlot, int sbCbOffset) = UnpackCbSlotAndOffset(targetCb);
+                        if (resourceManager.TryGetStorageBufferBinding(sbCbSlot, sbCbOffset, isStore, out int coherentBinding))
+                        {
+                            resourceManager.Properties.CoherentStorageBuffers.Add(coherentBinding);
+                        }
+                    }
+                }
+
                 return true;
             }
 
@@ -1202,7 +1235,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     compare,
                     value,
                     result,
-                    out Operand resultValue))
+                    out Operand resultValue,
+                    operation.GlobalCoherent))
                 {
                     functionId = 0;
                     return false;
@@ -3196,7 +3230,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand compare,
             Operand value,
             SearchResult result,
-            out Operand resultValue)
+            out Operand resultValue,
+            bool coherent = false)
         {
             resultValue = null;
             bool isStore = inst.IsAtomic() || inst == Instruction.Store;
@@ -3204,6 +3239,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             if (!resourceManager.TryGetStorageBufferBinding(result.SbCbSlot, result.SbCbOffset, isStore, out int binding))
             {
                 return false;
+            }
+
+            if (coherent)
+            {
+                resourceManager.Properties.CoherentStorageBuffers.Add(binding);
             }
 
             Operand wordOffset = context.ShiftRightU32(offset, Const(2));

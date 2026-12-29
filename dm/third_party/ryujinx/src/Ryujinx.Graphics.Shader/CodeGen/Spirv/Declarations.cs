@@ -187,6 +187,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 context.Name(variable, buffer.Name);
                 context.Decorate(variable, Decoration.DescriptorSet, (LiteralInteger)setIndex);
                 context.Decorate(variable, Decoration.Binding, (LiteralInteger)buffer.Binding);
+                if (isBuffer && context.Properties.CoherentStorageBuffers.Contains(buffer.Binding))
+                {
+                    context.Decorate(variable, Decoration.Coherent);
+                }
                 context.AddGlobalVariable(variable);
 
                 if (isBuffer)

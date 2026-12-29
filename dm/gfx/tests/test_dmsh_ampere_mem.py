@@ -1058,5 +1058,40 @@ class Uldg(Translated):
         self.assertRegex(msl, r'_m0\[[^\]]*\b4\b')
 
 
+class StrongGlobalCoherence(Translated):
+    """Ampere LDG/STG with SM80+ .STRONG.GPU (0x7) / .STRONG.SYS (0xa) emit SPIR-V Decoration.Coherent -> MSL 3.2 `coherent device` on the storage buffer."""
+    UR4 = (0x000fe20000000a00, 0x00c0040000047ab9)      # ULDC.64 UR4, c[3][0x10] (storage buffer 0 base)
+    UR6 = (0x000fe20000000a00, 0x00c0080000067ab9)      # ULDC.64 UR6, c[3][0x20] (storage buffer 1 base)
+    LDG_BASE = (0x000ea200081e8900, 0x00000004ff057981) # LDG.E R5, [RZ + UR4] (bits 77..80 = 0x4 .CONSTANT)
+    STG_S0 = (0x0001e2000810a904, 0x00000005ff007986)   # STG.E [RZ + UR4], R5 (bits 77..80 = 0x5 .STRONG.CTA)
+    STG_S1 = (0x0041e2000810a906, 0x00000005ff007986)   # STG.E [RZ + UR6], R5 (waits on LDG's barrier, regular non-coherent sink)
+
+    @staticmethod
+    def with_scope(op, scope):
+        hi, lo = op
+        return ((hi & ~(0xf << 13)) | (scope << 13), lo)
+
+    def test_strong_ldg_marks_only_its_storage_buffer_coherent(self):
+        for scope in (0x7, 0xa):
+            with self.subTest(scope=hex(scope)):
+                msl = self.translate(inst(*self.UR4) + inst(*self.UR6) + inst(*self.with_scope(self.LDG_BASE, scope)) + inst(*self.STG_S1) + inst(*EXIT))
+                self.assertRegex(msl, r'\bcoherent device _\d+\* cp_s0\b')
+                self.assertRegex(msl, r'(?<!coherent )device _\d+\* cp_s1\b')
+
+    def test_strong_stg_marks_storage_buffer_coherent(self):
+        for scope in (0x7, 0xa):
+            with self.subTest(scope=hex(scope)):
+                msl = self.translate(inst(*self.UR4) + inst(*self.with_scope(self.STG_S0, scope)) + inst(*EXIT))
+                self.assertRegex(msl, r'\bcoherent device _\d+\* cp_s0\b')
+
+    def test_regular_ldg_and_stg_stay_non_coherent(self):
+        for scope in (0x4, 0x5):
+            with self.subTest(kind='ldg', scope=hex(scope)):
+                msl = self.translate(inst(*self.UR4) + inst(*self.UR6) + inst(*self.with_scope(self.LDG_BASE, scope)) + inst(*self.STG_S1) + inst(*EXIT))
+                self.assertNotIn('coherent', msl)
+        msl = self.translate(inst(*self.UR4) + inst(*self.with_scope(self.STG_S0, 0x5)) + inst(*EXIT))
+        self.assertNotIn('coherent', msl)
+
+
 if __name__ == '__main__':
     unittest.main()

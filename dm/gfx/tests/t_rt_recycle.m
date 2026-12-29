@@ -43,9 +43,9 @@ static int census_run(const char *why, unsigned long long *named, unsigned long 
 static int is_ghost(uint64_t k) { __block int r = 0; os_unfair_lock_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); os_unfair_lock_unlock(&g_smu); return r; }
 static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
 static unsigned waiting(void) { os_unfair_lock_lock(&g_rh_lk); unsigned n = g_rh_n; os_unfair_lock_unlock(&g_rh_lk); return n; }
-static void settle(void) {   // the released textures' fences pass and the deferred releases run (as in t_image_alias)
+static void settle(void) {   // The residency queue holds each retired texture until its removal is committed. Only then can its heap return to the list.
     mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); mtl_sub_commit(); mtl_drain();
-    dispatch_sync(g_feedback_q, ^{}); defer_drain(); mtl_sub_begin();
+    dispatch_sync(g_feedback_q, ^{}); defer_drain_wait(); res_commit(); mtl_sub_begin();
 }
 static void fill(id<MTLTexture> t, uint8_t v) {
     NSUInteger row = t.width * 8, bytes = row * t.height;
@@ -143,6 +143,7 @@ int main(void) { @autoreleasepool {
         mem_pressure_event(1); mtl_sub_begin();
         CHECK(TARGET_OS_IPHONE || waiting() == w0, "a warn leaves the Mac's waiting heaps alone");
         mtl_sub_commit(); mtl_drain(); mem_pressure_event(2); mtl_sub_begin();
+        mp_census_drain();   // The asynchronous census retains textures while it reads them.
         slot_blocks = 0; for (int i = 0; i < 3; i++) slot_blocks += g_up_slot_blk[i] != nil;
         CHECK(waiting() == 0 && g_rh_trimmed == t0 + w0 && g_rh_bytes == 0, "a critical frees every waiting heap at the next submission's start");
         CHECK(!gh || !resident(gh), "the fresh heap leaves the residency set too");

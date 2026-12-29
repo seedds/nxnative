@@ -499,7 +499,7 @@ $(B)/t_input_map: t_input_map.c ../input_map.h ../dm_input.h | $(B)
 # Mac presentation layer opacity policy (mirrored fullscreen workaround, issue #1821).
 run: $(B)/t_front_present
 $(B)/t_front_present: t_front_present.c ../front_mac_present.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_present.c
+	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ -x objective-c t_front_present.c -framework AppKit
 # Apple CAMetalLayer SDR <-> HDR color-space round trip (front_hdr_apple.h).
 run: $(B)/t_front_hdr
 $(B)/t_front_hdr: t_front_hdr.m ../front_hdr_apple.h ../front_mac_prefs.h | $(B)

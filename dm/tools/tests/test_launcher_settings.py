@@ -225,7 +225,8 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
         s = mac['DM_FULLSCREEN']
-        self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
+        self.assertEqual((s['kind'], s['default'], s['level']), ('choice', '0', 'basic'))
+        self.assertEqual(s['options'], [['0', 'Window'], ['1', 'Fullscreen'], ['2', 'Immersive fullscreen']])
 
     def test_custom_viewport_is_an_ios_only_toggle_with_dependent_ranges(self):
         ios = build(BOTW, 'nvn', 'ios')

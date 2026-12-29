@@ -29,7 +29,7 @@ DM_HDR	choice	0=Off,1=BT.2446,2=Game's HDR?vi-hdr	0	always	Game	HDR	Brighter pic
 DM_NVN_ANISO	choice	0=Game default,2=2x,4=4x,8=8x,16=16x	0	platform:mac&gfxapi:nvn	Game	Texture filtering	Sharper ground and walls seen at an angle. 16x costs little on a Mac.
 DM_LANG	choice	languages	build:DM_LANG	languages>1	Game	Game language		level=basic
 DM_AUDIO_MUTE	toggle	-	0	always	Game	Mute sound
-DM_FULLSCREEN	choice	0=Window,1=Fullscreen	0	platform:mac	Game	Display mode		level=basic
+DM_FULLSCREEN	choice	0=Window,1=Fullscreen,2=Immersive fullscreen	0	platform:mac	Game	Display mode	Immersive fullscreen hides the title bar, menu bar and Dock even at screen edges. Press ⌃⌘F to return to a window and use the menus.	level=basic
 DM_PAUSE_ON_FOCUS_LOSS	toggle	-	0	platform:mac	Game	Pause when the game window loses focus	Suspends the game, graphics, and audio until its window is active again.
 DM_WINDOW_TOP	toggle	-	0	platform:mac	Game	Keep the game window on top	Stays above other apps' windows. Fullscreen still works.
 DM_VIEWPORT_CUSTOM	toggle	-	0	platform:ios	Game	Custom viewport	Sizes and moves the landscape picture while keeping its shape and the touch controls in place.

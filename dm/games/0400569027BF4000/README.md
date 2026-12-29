@@ -21,6 +21,7 @@ There is no game-specific patch and no rewriter cut. The profile is the NSP scri
 
 - Resolved: 7,225 pixel shaders read an attribute at each vertex of the triangle ([LDTRAM](../../../docs/reference/shaders.md#ldtram-an-attribute-at-each-vertex-of-the-triangle)); before, 7,246 shaders did not build and the draws with them were skipped. In the first minutes of play 112 of them were used, and the forest path draws whole.
 - Resolved: 21 compute shaders with [YIELD](../../../docs/reference/shaders.md#yield).
+- Resolved: the SR M1903 scope magnified the scene but lost its crosshairs and red center mark at 1× and 2×. Pixel shader `7e387a93193f687d` at instruction offset `0x270` reads the scene and reticle texture IDs with [`ULDC.64 UR4, cx[UR4][0x20]`](../../../docs/reference/shaders.md#bindless-uldc64-overwrites-its-own-handle).
 
 ## Driving it on the Mac
 
@@ -34,6 +35,7 @@ Raw-pointer discovery validation (2026-11-18, Apple M6 16 GB, macOS 27.2, Xcode 
 
 ## Found on this game
 
+- [Bindless ULDC.64 overwrites its own handle](../../../docs/reference/shaders.md#bindless-uldc64-overwrites-its-own-handle) in the rifle scope shader.
 - On an M4 running macOS 27.2.1, a Bluetooth Pro Controller still sent left stick movement in report `0x30` while GameController read zero. Reconnecting restored movement. See [Switch Pro Controller stick stays zero in GameController](../../../docs/reference/services.md#switch-pro-controller-stick-stays-zero-in-gamecontroller) for the recovery test.
 - Turning the camera on the Chapter 1 forest path could stretch dark triangles across the screen ([sparse index buffer lookup](../../../docs/reference/memory.md#stretched-triangles-after-a-sparse-index-buffer-lookup)). On an M4 Mac with macOS 27.2.1 and update `v131072`, the corrected host drew the path and character through repeated turns with the original shader libraries. A separate trace of eight vertex shaders found no non-finite world positions over 2,442 consecutive gameplay frames.
 - The rewriter could not place patch areas for `main`, 185 MB of text with 90 MB of data after it ([Hops for sites neither patch area reaches](../../../docs/reference/rewriter.md#hops-for-sites-neither-patch-area-reaches)).

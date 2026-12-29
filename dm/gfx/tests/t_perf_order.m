@@ -8,6 +8,7 @@
 // Redirect only this translation unit, and only while the CPU budget cases run.
 static int test_budget_active;
 static void (*test_event_completion)(void);
+static void (*test_cond_completion)(void);
 static struct {
     uint64_t now, event_elapsed, event_ms, event_fence;
     int event_calls, event_success, cond_calls;
@@ -28,6 +29,7 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
     test_budget.cond_remaining = (int64_t)deadline->tv_sec * 1000000000ll + deadline->tv_nsec
         - (int64_t)(test_budget.now + 1000000000000ull);
     if (test_budget.cond_calls == 1) test_budget.cond_first = test_budget.cond_remaining;
+    if (test_cond_completion) { test_cond_completion(); return 0; }
     return ETIMEDOUT;
 }
 @interface WaitBudgetEvent : NSObject { uint64_t _signaledValue; }
@@ -711,6 +713,7 @@ static void hoists(id<MTLLibrary> lib) {
     mtl_pool_del(mem); free(mem);
 }
 static void feedback_without_signal(void) { post_complete(1, 0, 0); }
+static void cond_complete_fence1(void) { atomic_store_explicit(&g_done, 1, memory_order_release); }
 static void wait_budgets(void) {
     id<MTLSharedEvent> saved_event = g_ev;
     uint64_t saved_done = g_done, saved_fence = g_fence;
@@ -719,6 +722,7 @@ static void wait_budgets(void) {
     for (int i = 0; i < WS_N; i++) { saved_n[i] = g_ws_n[i]; saved_blk[i] = g_ws_blk[i]; saved_ns[i] = g_ws_ns[i]; }
     unsigned char saved_fend[sizeof g_fend]; memcpy(saved_fend, g_fend, sizeof g_fend);
     uint64_t saved_wake_n = g_ws_wake_n, saved_wake_ns = g_ws_wake_ns, saved_fb_ns = g_ws_fb_ns;
+    memset(&g_fend[1], 0, sizeof g_fend[1]); g_ws_wake_n = 0;
     int fast = fast_wake();
     g_ev = (id<MTLSharedEvent>)[WaitBudgetEvent new]; g_done = 0; g_fence = 1;
     test_budget_active = 1;
@@ -769,6 +773,7 @@ static void wait_budgets(void) {
     CHECK("public zero-time poll returns false", !mtl_wait(1, 0));
     CHECK("public zero-time poll skips event and has zero deadline", !test_budget.event_calls
         && test_budget.cond_calls == 1 && test_budget.cond_remaining == 0);
+    CHECK("timed-out and polled waits leave wake stamp clear", atomic_load(&g_fend[1].wfence) == 0);
     if (fast) {
         volatile uint32_t event = 0;
         g_postr[1] = (post_rec){.fence = 1, .n = 1, .ops = calloc(1, sizeof(post_op))};
@@ -789,7 +794,39 @@ static void wait_budgets(void) {
             event == 53 && g_done == 1 && g_ev.signaledValue == 1 && g_postr[1].claimed && !g_postr[1].ops
             && test_budget.event_calls == 1 && !test_budget.cond_calls && test_budget.now == 1999750000);
         test_event_completion = NULL;
+        CHECK("acquire waits leave wake stamp clear", atomic_load(&g_fend[1].wfence) == 0);
+        // Fast-wake accounting: sub-ms poll and non-newest sites stay clear; positive-budget newest-fence stamps.
+        const struct { uint64_t timeout; int site; } skip_fast[] = {
+            {999999, WS_SYNC_NEWEST}, {20000000, WS_SYNC}, {20000000, WS_READTEX},
+        };
+        for (unsigned i = 0; i < sizeof skip_fast / sizeof *skip_fast; i++) {
+            g_ev = (id<MTLSharedEvent>)[WaitBudgetEvent new]; g_done = 0;
+            test_budget = (typeof(test_budget)){.now = 1999750000, .event_success = 1};
+            CHECK("fast non-counted wait succeeds", mtl_wait_at(1, skip_fast[i].timeout, skip_fast[i].site));
+        }
+        CHECK("sub-ms poll and non-newest fast waits leave wake stamp clear", atomic_load(&g_fend[1].wfence) == 0);
+        g_ev = (id<MTLSharedEvent>)[WaitBudgetEvent new]; g_done = 0;
+        test_budget = (typeof(test_budget)){.now = 1999750000, .event_success = 1};
+        CHECK("newest-fence fast wait succeeds", mtl_wait_at(1, 20000000, WS_SYNC_NEWEST));
+    } else {
+        // Fallback-path accounting: zero timeout and non-newest sites stay clear; positive-budget newest-fence stamps.
+        test_cond_completion = cond_complete_fence1;
+        const struct { uint64_t timeout; int site; } skip_fb[] = {
+            {0, WS_SYNC_NEWEST}, {20000000, WS_SYNC}, {20000000, WS_ACQ},
+        };
+        for (unsigned i = 0; i < sizeof skip_fb / sizeof *skip_fb; i++) {
+            g_done = 0; test_budget = (typeof(test_budget)){.now = 1999750000};
+            CHECK("fallback non-counted wait succeeds", mtl_wait_at(1, skip_fb[i].timeout, skip_fb[i].site));
+        }
+        CHECK("zero-timeout and non-newest fallback waits leave wake stamp clear", atomic_load(&g_fend[1].wfence) == 0);
+        g_done = 0; test_budget = (typeof(test_budget)){.now = 1999750000};
+        CHECK("newest-fence fallback wait with sub-ms budget succeeds", mtl_wait_at(1, 999999, WS_SYNC_NEWEST));
+        test_cond_completion = NULL;
     }
+    CHECK("successful newest-fence wait stamps wake only when ledger is on",
+        atomic_load(&g_fend[1].wfence) == (uint64_t)ws_on());
+    if (ws_on()) ws_fb(1, CACurrentMediaTime() - 0.001);
+    CHECK("paired feedback records one wake sample", g_ws_wake_n == (uint64_t)ws_on());
     test_budget_active = 0; memset(&test_budget, 0, sizeof test_budget);
     g_ev = saved_event; g_done = saved_done; g_fence = saved_fence; g_postr[1] = saved_post;
     for (int i = 0; i < WS_N; i++) { g_ws_n[i] = saved_n[i]; g_ws_blk[i] = saved_blk[i]; g_ws_ns[i] = saved_ns[i]; }

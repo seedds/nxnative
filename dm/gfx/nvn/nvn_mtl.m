@@ -6913,14 +6913,14 @@ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
         if ([g_ev waitUntilSignaledValue:fence timeoutMS:ms]) post_early(fence);
         int ok = wait_done(fence, site);
         if (ok || timeout_ns < 1000000ull) {
-            if (ws_on()) { ws_put(site, w0, 1); ws_wake(fence); }
+            if (ws_on()) { ws_put(site, w0, 1); if (ok && site == WS_SYNC_NEWEST && ms != 0) ws_wake(fence); }
             return ok;
         }
         // The event and feedback waits share a finite budget; a timeout must not buy another full wait.
         if (timeout_ns != UINT64_MAX) {
             uint64_t used = ws_t0() - w0;
             if (used >= timeout_ns) {
-                if (ws_on()) { ws_put(site, w0, 1); ws_wake(fence); }
+                if (ws_on()) ws_put(site, w0, 1);
                 return 0;
             }
             timeout_ns -= used;
@@ -6947,7 +6947,7 @@ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
     }
     int ok = wait_done(fence, site);
     pthread_mutex_unlock(&g_done_mu);
-    if (ws_on()) { ws_put(site, w0, 1); if (site == WS_SYNC_NEWEST || site == WS_SYNC || site == WS_ACQ) ws_wake(fence); }
+    if (ws_on()) { ws_put(site, w0, 1); if (ok && site == WS_SYNC_NEWEST && timeout_ns != 0) ws_wake(fence); }
     return ok;
 }
 // The game's SyncWait (hle_nvn.c), with what it waits for in the wait ledger

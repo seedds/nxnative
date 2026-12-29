@@ -4564,6 +4564,13 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Found on:** [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#found-on-this-game), through source review of the shared prewarm lookup/load/publish path and a normal-start Mac probe; [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#found-on-this-game), the same probe.
 - **Regression seam:** `t_pso_warm` parses actual `S` and `R` manifest tasks sharing a vertex key and gates the first real `MTLDevice` library load. A test-owned dictionary proxy observes the second same-key lookup under the production dictionary lock before the owner is released; a third key must finish independently while the owner is held. Actual device library-load counts check that the shared key is prepared once and cached hits do not reload it; both callers retain one shader identity. It also checks warm negative caching and a later successful demand retry after reflection appears. The existing `check_t_pso_warm` target runs both MTLDevice and Metal 4 paths.
 
+### Repeated pipeline captures under different shader names
+
+- **Symptom:** the Mac prebuild tool compiles more shader pairs than the number of distinct bases in the resulting pair archives.
+- **Cause:** the pair lists use shader names. Two names can select byte-identical compiled libraries and the same entry points. `pre_pair` checked the archives opened at startup, so a second name could capture a base again after the first compile finished.
+- **Fix:** after an archive miss, the tool also checks the current package by the descriptor key used by `arch_pkg_note_entered`. Written and pending captures count as covered. A pending capture keeps its descriptor for recovery if the write fails. An unkeyed, lost or rejected capture leaves the normal compile path open.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game).
+
 ### A prebuild pool sized from the Super cores
 
 - **Symptom:** the Mac's pipeline prebuild (`DM_PSO_PREBUILD=tool`, the NSP script's `pso_prebuild.log`) runs on far fewer workers than the Mac has: `1 workers` on an M6, where Metroid Prime Remastered's 20,233 pairs took 1,725 s and Link's Awakening's 17,742 took 667 s, and 4 on an M5 Pro, where Donkey Kong Bananza's 21,225 took 6.5 to 7.5 minutes.

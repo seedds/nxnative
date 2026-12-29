@@ -22068,6 +22068,17 @@ static void arch_pkg_reset(void) {
     atomic_store(&g_pkg_unkeyed_lost, 0);
     g_pkg_last_requested = g_pkg_last_published = g_pkg_last_recovered = g_pkg_last_missing_lost = g_pkg_last_missing_died = g_pkg_last_rejected = g_pkg_last_rounds = 0;
 }
+// Two differently named pairs can use the same compiled functions. A pending capture is covered too:
+// the package retains its descriptor and recovers the base if the writer loses that period.
+static int arch_pkg_captured(MTL4PipelineDescriptor *d) {
+    uint64_t k = arch_key(d);
+    if (!k) return 0;
+    os_unfair_lock_lock(&g_pkg_lock);
+    ArchPkgItem *it = g_pkg_items[@(k)];
+    int found = it && (it->state == ARCH_PKG_PENDING || it->state == ARCH_PKG_WRITTEN);
+    os_unfair_lock_unlock(&g_pkg_lock);
+    return found;
+}
 static void arch_pkg_note_entered(MTL4PipelineDescriptor *d, int vd, int compute) {
     uint64_t k = arch_key(d);
     if (!k) return;
@@ -23964,7 +23975,7 @@ static int pre_pair(NSString *vk, NSString *fk, int zero, PreLater *l) {
         if (g_pre_known.count && g_pre_known[[NSString stringWithFormat:@"%@\t%@", vk, fk]]) { g_pre_skipped++; g_pre_known_n++; return 0; }
         MTL4RenderPipelineDescriptor *m = pre_desc(vk, fk, zero);
         if (!m) { g_pre_skipped++; return 0; }
-        if (arch_index_has_sparse(m, 0, NULL, NULL, NULL)) { g_pre_archived++; return 0; }
+        if (arch_index_has_sparse(m, 0, NULL, NULL, NULL) || (g_pre_tool && arch_pkg_captured(m))) { g_pre_archived++; return 0; }
         NSError *e = nil; int busy = 0; id ps = arch_capture_sparse_try(m, &e, 0, NULL, 0, &busy, NULL);
         if (busy) { l->n = fn_ids(m, l->k); return 1; }
         if (ps) g_pre_built++;

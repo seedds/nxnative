@@ -1,5 +1,5 @@
 // Check the Mac presentation policies (../front_mac_present.h): the layer's opacity (GitHub issue #1821) and the screen's mode in fullscreen.
-#import <AppKit/NSApplication.h>
+#import "../front_mac_fullscreen.h"
 #include "../front_mac_present.h"
 #include <stdio.h>
 #include <string.h>

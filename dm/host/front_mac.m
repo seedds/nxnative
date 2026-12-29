@@ -21,6 +21,7 @@
 #include "dm.h"
 #include "front_role.h"
 #include "front_mac_present.h"
+#import "front_mac_fullscreen.h"
 #include "front_mac_input.h"
 #import "front_hdr_apple.h"
 #import "front_text_apple.h"

@@ -297,6 +297,7 @@ class Game:
         self.derived = own_game.is_file() and (not (REPO / 'dm/games' / self.id / 'game.tsv').is_file()
                                                or ((build / 'profile' / f'{self.id}.derived.key').is_file() and not shader_only))
         self._pkg = {}
+        self._split = {}
 
     def romfs(self):
         r = bench.rfs.source(self.build / 'extract' / self.ver)
@@ -312,11 +313,12 @@ class Game:
         prof = self.profile_dir(tree)
         env.update(DM_GAMES_DIR=gamemod.join_games_dir([prof.parent]), DM_GAMES_FIRST='1')
         if self.kind == 'nvn' and not (prof / 'pso_pairs.tsv').is_file():
-            pairs = self.build / 'shader/pso_pairs.tsv'
+            pairs = self.pkg_dir(tree).with_name('pso_pairs.tsv')
+            if not pairs.is_file(): pairs = self.build / 'shader/pso_pairs.tsv'
             if pairs.is_file(): env['DM_PSO_PAIRS'] = str(pairs)
         return env
 
-    def profile_dir(self, tree):
+    def _profile_source(self, tree):
         src = (self.build / 'profile' if self.derived else tree.path / 'dm/games') / self.id
         if not self.derived and not (src / 'game.tsv').is_file() and (REPO / 'dm/games' / self.id / 'game.tsv').is_file():
             # a game the revision does not know (its profile is new in the candidate: a bring-up PR): the baseline's chain translates its shaders with the candidate's profile,
@@ -328,74 +330,154 @@ class Game:
         # already loads tree.path/dm/games/<id>/patches.py directly and rewriter_key(tree) tracks it, while provisional profiles keep their own regular-file patches.py.
         skip = {VALIDATED}
         if self.derived and (src / 'patches.py').is_symlink(): skip.add('patches.py')
-        extra = []
-        if getattr(self, 'kind', None) == 'nvn' and not (src / 'shader_map.tsv').is_file():
-            own = self.build / 'profile' / self.id
-            if (own / 'shader_map.tsv').is_file():
-                extra = [own / n for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv') if (own / n).is_file()]
+        return src, skip
+
+    def _resolve_split(self, tree, src, src_skip):
+        tid = getattr(tree, 'id', str(tree.path))
+        if not self.derived and (src / 'shader_map.tsv').is_file():
+            state = {'status': 'committed', 'rev_key': None}
+            pkg_dir = self.build / 'shader/pkg'
+            self._split[tid] = state
+            self._pkg[tid] = pkg_dir
+            return state, pkg_dir, src
+        prof_obj = gamemod.Game(src)
+        plan = tool_inputs.discover_build_split(self.build, prof_obj, ver=self.ver, patched=self.patched, derived=self.derived)
+        rev_key = tool_inputs.split_revision_key(tree.path, prof_obj, oodle=plan.oodle, write_tables=True)
+        own = self.build / 'profile' / self.id
+        build_pkg = self.build / 'shader/pkg'
+        reason = plan.unreproducible
+        oodle_host = None
+        if reason is None and plan.oodle:
+            dec_path = tree.path / tool_inputs.DECODER
+            dec_sha = hashlib.sha256(dec_path.read_bytes()).hexdigest()[:16] if dec_path.is_file() else None
+            meta_dec = plan.meta.get('decoder_sha') if plan.meta is not None else None
+            if (self.build / 'tools/dmhost').is_file() and (meta_dec is None or meta_dec == dec_sha):
+                oodle_host = self.build / 'tools/dmhost'
+            elif (tree.path / 'dm/host/Makefile').is_file():
+                oodle_host = 'build'
             else:
-                # An older build needs this revision's reader to generate the tables in dst.
-                extra = tool_inputs.shader_split_files(tree.path)
-        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in skip) + extra)[:16]   # validated.tsv records a result about the profile, it is not an input of it
+                reason = 'build requires Oodle decoding but no matching dmhost binary or host build is available'
+        if reason is None:
+            inputs, sib_roms, _ = tool_inputs.split_base_inputs(
+                tree.path, plan.roms, plan.mains, prof_obj,
+                env=plan.env, provisional=plan.provisional, write_tables=plan.write_tables,
+                allow_damaged=plan.allow_damaged, dlc_roms=plan.dlc_roms,
+                oodle=plan.oodle, modules=plan.modules,
+            )
+            skey = tool_inputs.split_input_key(inputs, prof_obj, write_tables=plan.write_tables)
+            note, _ = tool_inputs.split_cache_valid(
+                build_pkg, prof_obj, skey, write_tables=plan.write_tables, tables_dir=own,
+            )
+            if note is not None:
+                state = {'status': 'reused', 'key': skey, 'rev_key': rev_key}
+                self._split[tid] = state
+                self._pkg[tid] = build_pkg
+                return state, build_pkg, own
+            sdir = game_root(self) / 'split' / skey[:16]
+            sdir.parent.mkdir(parents=True, exist_ok=True)
+            with open(sdir.with_name(sdir.name + '.lock'), 'a') as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                cached_note, _ = tool_inputs.split_cache_valid(
+                    sdir / 'pkg', prof_obj, skey, write_tables=True, tables_dir=sdir / 'tables',
+                    key_file=sdir / 'pkg.key', output_key_file=sdir / 'pkg.outputs.key', require_all_tables=False,
+                )
+                if cached_note is not None:
+                    state = {'status': 'regenerated', 'cached': True, 'key': skey, 'rev_key': rev_key}
+                else:
+                    part = sdir.with_name(f'{sdir.name}.partial.{os.getpid()}')
+                    shutil.rmtree(part, ignore_errors=True)
+                    (part / 'tables').mkdir(parents=True)
+                    tmp_prof = part / '_profile' / self.id
+                    shutil.copytree(src, tmp_prof, ignore=shutil.ignore_patterns(*sorted(src_skip)))
+                    senv = dict(os.environ, DM_GAME=self.id, DM_GAMES_DIR=gamemod.join_games_dir([tmp_prof.parent]), DM_GAMES_FIRST='1', DM_SPLIT_REGISTERED_MAP='')
+                    senv.update(plan.env)
+                    if oodle_host == 'build':
+                        host_bin, _, _ = host_for(tree, self, os.cpu_count() or 8, env=dict(os.environ, DM_GAME=self.id, DM_GAMES_DIR=gamemod.join_games_dir([tmp_prof.parent]), DM_GAMES_FIRST='1'))
+                        senv.update(DM_OODLE_HOST=str(host_bin), DM_OODLE_MODULES=str(plan.modules))
+                    elif oodle_host is not None:
+                        senv.update(DM_OODLE_HOST=str(oodle_host), DM_OODLE_MODULES=str(plan.modules))
+                    elif (self.build / 'tools/dmhost').is_file() and self.patched:
+                        senv.update(DM_OODLE_HOST=str(self.build / 'tools/dmhost'), DM_OODLE_MODULES=str(self.patched))
+                    flags = ['--json-paths'] + (['--sibling-roms', json.dumps([str(p) for p in sib_roms])] if sib_roms else [])
+                    cmd = [sys.executable, str(tree.path / 'dm/gfx/tools/shader_split.py'), *flags,
+                           json.dumps([str(p) for p in plan.roms]), json.dumps([str(p) for p in plan.mains]),
+                           str(part / 'pkg'),
+                           str(part / 'tables/shader_map.tsv'), str(part / 'tables/shader_facts.tsv'),
+                           str(part / 'tables/shader_pairs.tsv'), str(part / 'tables/pso_pairs.tsv')]
+                    if plan.dlc_roms: cmd.append(json.dumps([str(p) for p in plan.dlc_roms]))
+                    say(f'  {self.id}: splitting shaders with {tid} into {sdir}')
+                    r = sh(cmd, cwd=tree.path, env=senv)
+                    out_text = (r.stdout or '') + (r.stderr or '')
+                    if r.returncode:
+                        shutil.rmtree(part, ignore_errors=True)
+                        raise HarnessError(f'{self.id}: shader_split.py failed (exit {r.returncode}): {out_text.strip()[-400:]}')
+                    bad = re.search(r'^\[RED\] (\d+) file\(s\) could not be read.*$', out_text, re.M)
+                    if bad and not plan.provisional and not plan.allow_damaged:
+                        shutil.rmtree(part, ignore_errors=True)
+                        raise HarnessError(f'{self.id}: shader_split.py could not read game files: {bad.group(0).removeprefix("[RED] ")}')
+                    if not (part / 'pkg').is_dir() or not (part / 'tables/shader_map.tsv').is_file():
+                        shutil.rmtree(part, ignore_errors=True)
+                        raise HarnessError(f'{self.id}: shader_split.py of {tid} did not produce pkg and shader_map.tsv')
+                    shutil.rmtree(part / '_profile', ignore_errors=True)
+                    out_key = tool_inputs.split_output_key(part / 'pkg', prof_obj, write_tables=True, tables_dir=part / 'tables')
+                    (part / 'pkg.outputs.key').write_text(f'{out_key}\n')
+                    (part / 'pkg.key').write_text(f'{skey}\nregenerated\n')
+                    shutil.rmtree(sdir, ignore_errors=True)
+                    part.rename(sdir)
+                    state = {'status': 'regenerated', 'cached': False, 'key': skey, 'rev_key': rev_key}
+            self._split[tid] = state
+            self._pkg[tid] = sdir / 'pkg'
+            return state, sdir / 'pkg', sdir / 'tables'
+
+        outputs_ok = build_pkg.is_dir() and (own / 'shader_map.tsv').is_file()
+        outputkf = build_pkg.with_name(build_pkg.name + '.outputs.key')
+        if outputs_ok and outputkf.is_file():
+            if plan.meta is not None:
+                got = tool_inputs.split_output_key(build_pkg, prof_obj, write_tables=plan.write_tables, tables_dir=own)
+            else:
+                own_prof = gamemod.Game(own) if (own / 'game.tsv').is_file() else prof_obj
+                got = tool_inputs.split_output_key(build_pkg, own_prof, write_tables=False, tables_dir=own)
+            if tool_inputs.reused_key(outputkf, got) is None:
+                outputs_ok = False
+                reason = f'{reason}; existing build shader outputs failed validation'
+        state = {'status': 'untested', 'reason': reason, 'rev_key': rev_key, 'can_fallback': outputs_ok}
+        self._split[tid] = state
+        if not outputs_ok:
+            raise HarnessError(f'{self.id}: shader extraction cannot be reproduced ({reason}) and existing build shader outputs are missing or invalid')
+        self._pkg[tid] = build_pkg
+        return state, build_pkg, own
+
+    def extraction_state(self, tree):
+        if getattr(self, 'kind', None) != 'nvn': return None
+        return self._split.get(getattr(tree, 'id', str(tree.path)))
+
+    def profile_dir(self, tree):
+        src, skip = Game._profile_source(self, tree)
+        if getattr(self, 'kind', None) == 'nvn' and (self.derived or not (src / 'shader_map.tsv').is_file()):
+            src_skip = skip | set(tool_inputs.SPLIT_GENERATED_TABLES)
+            _, pkg_dir, tables_dir = self._resolve_split(tree, src, src_skip)
+            src_files = sorted(p for p in src.glob('*') if p.is_file() and p.name not in src_skip)
+            table_files = []
+            for n in tool_inputs.SPLIT_GENERATED_TABLES:
+                p = tables_dir / n
+                if not p.is_file() and n in tool_inputs.SPLIT_SIDE_TABLES:
+                    p = pkg_dir.with_name(n)
+                if p.is_file(): table_files.append(p)
+            key = digest(src_files + table_files)[:16]
+            dst = game_root(self) / 'profiles' / key / self.id
+            if not (dst / 'game.tsv').is_file() or any(not (dst / p.name).is_file() for p in table_files):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                part = dst.with_name(f'{self.id}.partial.{os.getpid()}.{threading.get_ident()}')
+                shutil.rmtree(part, ignore_errors=True); part.mkdir(parents=True)
+                for p in src_files + table_files: shutil.copyfile(p, part / p.name)
+                shutil.rmtree(dst, ignore_errors=True)
+                try: part.rename(dst)
+                except OSError: shutil.rmtree(part, ignore_errors=True)
+            return dst
+        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in skip))[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
         if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*sorted(skip)))
-        if hasattr(self, '_ensure_split'): self._ensure_split(tree, dst, extra)
         return dst
-
-    def _ensure_split(self, tree, dst, table_inputs):
-        if getattr(self, 'kind', None) != 'nvn': return
-        tid = getattr(tree, 'id', str(tree.path))
-        if (dst / 'shader_map.tsv').is_file():
-            ptr = dst.with_name(self.id + '.pkg')
-            if ptr.is_file() and tid not in self._pkg:
-                p = Path(ptr.read_text().strip())
-                if p.is_dir(): self._pkg[tid] = p
-            return
-        own = self.build / 'profile' / self.id
-        if (own / 'shader_map.tsv').is_file():
-            for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv'):
-                if (own / n).is_file(): shutil.copyfile(own / n, dst / n)
-            return
-        # Build folder from before Option 2A (no build/profile/<id>/shader_map.tsv): run shader_split.py once into a cached split folder.
-        vers = [self.ver] if self.ver else []
-        for ln in (dst / 'game.tsv').read_text(encoding='utf-8').splitlines():
-            if ln.startswith('shader_versions\t'):
-                want = ln.split('\t', 1)[1].split()
-                if want and all((self.build / 'extract' / v / 'ExeFS/main').is_file() for v in want): vers = want
-                break
-        roms = [str(bench.rfs.source(self.build / 'extract' / v)) for v in vers]
-        mains = [str(self.build / 'extract' / v / 'ExeFS/main') for v in vers]
-        aoc = self.build / 'aoc'
-        dlc = [str(p) for p in sorted(aoc.iterdir()) if p.is_dir() or p.suffix == '.img'] if aoc.is_dir() else []
-        split_py = tree.path / 'dm/gfx/tools/shader_split.py'
-        manual = dst / 'shader_facts_manual.tsv'
-        key_parts = [digest(table_inputs + [dst / 'game.tsv'] + ([manual] if manual.is_file() else []))]
-        for r, m in zip(roms, mains):
-            rp, mp = Path(r), Path(m)
-            key_parts.append(f'{rp}:{rp.stat().st_size if rp.is_file() else "dir"}:{mp}:{mp.stat().st_size}')
-        if dlc: key_parts.append('dlc:' + ','.join(Path(p).name for p in dlc))
-        skey = hashlib.sha256('\0'.join(key_parts).encode()).hexdigest()[:16]
-        sdir = game_root(self) / 'split' / skey
-        if not (sdir / 'done.ok').is_file():
-            part = sdir.with_name(skey + '.partial')
-            shutil.rmtree(part, ignore_errors=True); (part / 'tables').mkdir(parents=True)
-            senv = dict(os.environ, DM_GAME=self.id, DM_GAMES_DIR=gamemod.join_games_dir([dst.parent]), DM_GAMES_FIRST='1', DM_SPLIT_REGISTERED_MAP='')
-            if (self.build / 'tools/dmhost').is_file() and self.patched:
-                senv.update(DM_OODLE_HOST=str(self.build / 'tools/dmhost'), DM_OODLE_MODULES=str(self.patched))
-            if self.patched and (self.patched / 'nro').is_dir():
-                senv['DM_NRO_DIR'] = str(self.patched / 'nro')
-            cmd = [sys.executable, str(split_py), '--json-paths', json.dumps(roms), json.dumps(mains), str(part / 'pkg'),
-                   str(part / 'tables/shader_map.tsv'), str(part / 'tables/shader_facts.tsv'), str(part / 'tables/shader_pairs.tsv'), str(part / 'tables/pso_pairs.tsv')]
-            if dlc: cmd.append(json.dumps(dlc))
-            say(f'  {self.id}: splitting shaders into {sdir}')
-            r = sh(cmd, cwd=tree.path, env=senv)
-            if r.returncode: raise HarnessError(f'{self.id}: shader_split.py failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[-400:]}')
-            (part / 'done.ok').write_text(f'{skey}\n')
-            shutil.rmtree(sdir, ignore_errors=True); part.rename(sdir)
-        for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv'):
-            if (sdir / 'tables' / n).is_file(): shutil.copyfile(sdir / 'tables' / n, dst / n)
-        self._pkg[tid] = sdir / 'pkg'
-        dst.with_name(self.id + '.pkg').write_text(str(sdir / 'pkg') + '\n')
 
     def pkg_dir(self, tree):
         self.profile_dir(tree)
@@ -1051,8 +1133,8 @@ def build_summary(m):
 
 # ---------------------------------------------------------------- host and rewritten modules of a revision
 
-def host_for(tree, g, jobs):
-    t0 = time.time(); env = g.env(tree); hd = tree.path / 'dm/host'
+def host_for(tree, g, jobs, env=None):
+    t0 = time.time(); env = g.env(tree) if env is None else env; hd = tree.path / 'dm/host'
     per_title = f'gen/{g.id}/dmhost'
     log = game_root(g) / 'tmp' / f'host-{tree.id}-{g.id}.log'; log.parent.mkdir(parents=True, exist_ok=True)
     with open(hd / '.regress-host.lock', 'w') as lk:
@@ -1860,12 +1942,51 @@ def public_run(r):   # what a run contributes to the report: no thumbnails, no p
     return x
 
 
+def prepare_extraction(g, gr, base, cand=None):
+    """Validate/regenerate NVN shader extraction for base (and cand) before chain/smoke work, recording extraction status in gr."""
+    if getattr(g, 'kind', None) != 'nvn' or not callable(getattr(g, 'extraction_state', None)):
+        return
+    try:
+        g.profile_dir(base)
+        if cand is not None: g.profile_dir(cand)
+    except HarnessError:
+        bst = g.extraction_state(base)
+        cst = g.extraction_state(cand) if cand is not None else None
+        st = cst if (cst and cst.get('status') == 'untested') else bst
+        if st and st.get('status') == 'untested':
+            gr['extraction'] = {'status': 'untested', 'reason': st.get('reason', '')}
+            if cand is not None and bst and cst:
+                gr['extraction']['changed'] = bst.get('rev_key') != cst.get('rev_key')
+        raise
+    bst = g.extraction_state(base)
+    if cand is None:
+        if bst:
+            gr['extraction'] = {'status': bst['status'], **({'reason': bst['reason']} if bst.get('reason') else {})}
+            if bst['status'] == 'untested':
+                say(f"  {g.id}: [RED] shader extraction untested ({bst['reason']}): reusing existing build tables")
+        return
+    cst = g.extraction_state(cand)
+    if not bst or not cst:
+        return
+    changed = bst.get('rev_key') != cst.get('rev_key')
+    if bst['status'] == 'untested' or cst['status'] == 'untested':
+        reason = cst.get('reason') or bst.get('reason') or 'extraction cannot be reproduced'
+        gr['extraction'] = {'status': 'untested', 'changed': changed, 'reason': reason, 'baseline': bst['status'], 'candidate': cst['status']}
+        if changed:
+            raise HarnessError(f'shader extraction inputs changed between revisions but extraction cannot be reproduced (untested: {reason})')
+        say(f'  {g.id}: [RED] shader extraction untested ({reason}): reusing existing build tables (extraction inputs unchanged between revisions)')
+        return
+    status = 'regenerated' if 'regenerated' in (bst['status'], cst['status']) else bst['status']
+    gr['extraction'] = {'status': status, 'changed': changed, 'baseline': bst['status'], 'candidate': cst['status']}
+
+
 def cmd_baseline(a):
     tree = Tree(a.rev); games = select(a, smoke=not a.no_smoke)
     rep = new_report(a, 'baseline', baseline=tree, candidate=None)
     for g in games:
         t0 = time.time(); gr = rep['games'][g.id] = {'name': g.name, 'status': 'PASS', 'reasons': [], 'known': [], 'secs': {}}
         try:
+            prepare_extraction(g, gr, tree)
             route = g.route() if not a.no_smoke else None
             art = artifacts(tree, g, a, rewrite=a.rewrite) if route else None
             m = art['manifest'] if art else chain_build(tree, g, a)[0]
@@ -1909,6 +2030,7 @@ def cmd_check(a, smoke=True):
         t0 = time.time(); gr = rep['games'][g.id] = {'name': g.name, 'status': 'PASS', 'reasons': [], 'known': [], 'secs': {}}
         levels = collections.defaultdict(list)
         try:
+            prepare_extraction(g, gr, base, cand)
             route = g.route() if smoke else None
             bart = artifacts(base, g, a, rewrite) if route else None
             bm = bart['manifest'] if bart else chain_build(base, g, a)[0]
@@ -2070,6 +2192,7 @@ def cmd_capture(a):
             route = g.route()
             if g.kind != 'nvn' or not route or not route.get('capture'):
                 gr['known'].append('nothing to capture: an NVN game whose route (dm/games/<id>/smoke.tsv) has a capture frame'); continue
+            prepare_extraction(g, gr, tree)
             art = artifacts(tree, g, a, rewrite=a.rewrite)
             frame = route['capture']; cd = capture_dir(g); cd.mkdir(parents=True, exist_ok=True)
             name = f'{tree.id}-f{frame}'; cap = cd / f'{name}.nvncap'; cap.unlink(missing_ok=True)
@@ -2112,6 +2235,7 @@ def cmd_replay(a):
         try:
             meta = capture_meta(g)
             if not meta: raise HarnessError('no capture: regress.py capture records one (its route needs a capture frame)')
+            prepare_extraction(g, gr, base, cand)
             out = {}
             for label, tree in (('baseline', base), ('candidate', cand)):
                 m, lib = chain_build(tree, g, a)
@@ -2135,6 +2259,8 @@ def cmd_usage(a):
     """The usage manifest of each game (dm/tools/usage.py): shader features of the revision's chain build, and what one run of the route's quick part calls"""
     tree = Tree(a.rev); games = select(a, smoke=True)
     for g in games:
+        ex_gr = {}
+        prepare_extraction(g, ex_gr, tree)
         art = artifacts(tree, g, a, rewrite=a.rewrite)
         rows = collections.Counter()
         if g.kind == 'nvn':
@@ -2289,6 +2415,12 @@ def report_md(rep):
     for gid, g in rep['games'].items():
         L += ['', f"### {g['name']} `{gid}`: {g['status']}"]
         L += [f'- {x}' for x in g['reasons']] + [f'- known (baseline too): {x}' for x in g['known']]
+        ex = g.get('extraction') or {}
+        if ex.get('status') == 'untested':
+            detail = ('extraction inputs changed between revisions' if ex.get('changed')
+                      else 'reused existing build tables (extraction inputs unchanged between revisions)' if 'changed' in ex
+                      else 'reused existing build tables')
+            L.append(f"- note: shader extraction untested ({ex.get('reason') or 'cannot be reproduced'}) — {detail}")
         ch = g.get('chain', {})
         if chain_unexercised(ch):
             L.append(f"- note: chain changed (`{ch['baseline']['chain']}` → `{ch['candidate']['chain']}`) with 0 changed shaders (0 changed MSL) — this game did not exercise the chain change")

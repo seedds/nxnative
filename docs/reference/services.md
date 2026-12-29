@@ -1640,6 +1640,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the host takes it over like the sized overload (`hle_vi.c`): the static layer, and the size recorded for an EGL surface.
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (SDK 22.2.0): 1920x1080.
 
+### `vi::CreateRecordingLayer` and recording-layer toggles
+
+- **Symptom:** SIGSEGV reading address 0 at `sdk+0x3cbbc4` (`CreateLayerImpl`, right after `am::GetSelfController()`), called from `nn::vi::CreateRecordingLayer` (`sdk+0x3cc024` ← `main+0x656694`) with `&g_display` and `{1280, 720, 2}`.
+- **Cause:** a game that creates a separate recording layer for Horizon's video capture calls `nn::vi::CreateRecordingLayer(Layer**, Display*, const LayerCreationSettings*)` (and `SetRecordingLayerEnabled` / SDK 17+ `SetRecordingLayerCompositionEnabled`), all of which call `nn::am::GetSelfController()` and dereference the null pointer because the host never initializes the applet self controller.
+- **Fix:** `hle_vi.c` takes over all three calls and returns a distinct static recording layer (`&g_rec_layer`). `vi::GetNativeWindow` maps `&g_rec_layer` to the shared off-screen native window handle (`dm_native_window_offscreen_handle` in `hle_misc.c`), so NVN windows created on it take `hle_nvn.c`'s off-screen path (dropping presents without pacing or interfering with the main display), while main-layer size, crop and extended swap-interval mutators ignore `&g_rec_layer`.
+- **Found on:** Everybody 1-2-Switch! (01006F900BF8E000, SDK 11.4.2, version 1.0.1; no profile in this repository; [issue #4646](https://github.com/seedds/nxnative/issues/4646)).
+
 ### vi layer and display calls without vi service objects
 
 - **Symptom:** SIGSEGV in `vi::SetLayerCrop` or `vi::OpenDisplay` when opening a display by name.

@@ -26998,6 +26998,17 @@ static void pool_entry_probe(const tex_t *t, int sparse, int need_shared, int wa
     os_unfair_lock_unlock(&g_smu);
     *has_ser = ser; *has_shared = sh; *has_overlap = ov;
 }
+// A live NVN_TEXTURE_TARGET_BUFFER with no materialized Metal texture yet (evicted until first shader read, or all sparse pages unmapped)
+// still belongs to the buffer pool, not the 2D table: returning dummy_tbuf with lead = 0 keeps dm_pool_read_1d on the buffer path
+// (reads 0 and marks MTLTextureTypeTextureBuffer so pool_seen_scan wakes an evicted buffer without polluting the 2D seen bitmap).
+static uint64_t pool_tbuf_deferred(const treg_t *r, int dtt, int dpf, uint32_t *lead) {
+    if (dtt != MTLTextureTypeTextureBuffer || r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) return 0;
+    uint32_t fmt = r->has_v && r->v.set_format ? r->v.format : r->t.d.format;
+    uint32_t mpf = 0;
+    if (!nvn_fmt_to_mtl(fmt, &mpf, NULL) || !mpf || mtl_pf_dpf((MTLPixelFormat)mpf) != dpf || !dummy_tbuf(dpf)) return 0;
+    if (lead) *lead = 0;
+    return g_dummy_tbuf_rid[dpf & 3];
+}
 static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, int *gone, int *left, int *left_req, int *transient, int *dead, uint32_t *lead) {
     if (id_ < 0 || (samp && !id_)) return 0;
     if (samp) return id_ < g_nsreg && g_sreg_ok[id_] && samp_fast(id_) ? g_srid[id_] : 0;
@@ -27019,7 +27030,7 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, 
             tex_t pair;
             if (!bcp_find(&r->t, &pair)) return 0;   // retired descriptor over storage taken by another description: dummy, without spending walk budget
         }
-        if (r->evicted && !pool_seen(id_) && !has_ser && ((r->retired && !is_buf) || !has_shared)) return tex_from_storage(&r->t) ? pool_stand(id_, dtt) : 0;   // freed idle or at memory pressure: made again when a shader reads it (or a pass writes it for GPU-only targets), not up front; non-buffer retired IDs stay deferred even while their backing still lives in g_pkg_share (in-flight deferred release or another view) or g_alias, otherwise pool_walk immediately resurrects ghost-trimmed serials into g_ghost (retired buffer textures stay in g_alias without g_ghost)
+        if (r->evicted && !pool_seen(id_) && !has_ser && ((r->retired && !is_buf) || !has_shared)) return is_buf ? pool_tbuf_deferred(r, dtt, dpf, lead) : (tex_from_storage(&r->t) ? pool_stand(id_, dtt) : 0);   // freed idle or at memory pressure: made again when a shader reads it (or a pass writes it for GPU-only targets), not up front; non-buffer retired IDs stay deferred even while their backing still lives in g_pkg_share (in-flight deferred release or another view) or g_alias, otherwise pool_walk immediately resurrects ghost-trimmed serials into g_ghost (retired buffer textures stay in g_alias without g_ghost)
         if (!is_buf) {
             if (pool_tex_size(&r->t) > limit && !has_ser && !has_shared) {
                 int eager = pool_seen(id_) || pool_single_level_eager(r, dtt);
@@ -27031,7 +27042,11 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, 
         }
     }
     void *tv = NULL; uint8_t vtt = 0; uint64_t tr = tex_fast_rid_meta(id_, &tv, &vtt, NULL);
-    if (!tv) return 0;
+    if (!tv) {
+        if (r->t.pool && nvn_sparse_pool(r->t.pool) && nvn_vpool_unmapped((uint64_t)r->t.mem))
+            return pool_tbuf_deferred(r, dtt, dpf, lead);
+        return 0;
+    }
     if (g_treg[id_].evicted) g_treg[id_].evicted = 0;
     if (!treg_fam_pool_ok(id_, (__bridge id<MTLTexture>)tv, r->t.serial)) return 0;
     MTLTextureType got = (MTLTextureType)vtt; g_treg[id_].tt1 = vtt + 1;
@@ -27468,7 +27483,7 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
         if (d) ids_add(0, &nd, base + i);
         if (t == 1) ids_add(1, &nt, base + i);
         if (t) has_ret_trans = 1;
-        e[i] = r ? r : dummy; real += r != 0;
+        e[i] = r ? r : dummy; real += r != 0 && r != dummy;
     }
     e[n] = dummy;
     pool_table_give(p->buf, -1, 0); free(p->dead.v); free(p->trans.v); plog_build(p, n, metadata != 0);   // the spares of the table's earlier build, or of another table in this slot, are of no live table now

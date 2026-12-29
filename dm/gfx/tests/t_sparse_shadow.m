@@ -246,6 +246,220 @@ int main(void) {
               tex_buffer(&t_oob) == nil && atomic_load(&g_red_once[37]) != 0);
     }
 
+    // 4c. Unmapped sparse buffer textures in a bindless pool (dm_pool_read_1d): pool_entry claims each unmapped
+    //     sparse TARGET_BUFFER in its natural-class buffer table with dummy_tbuf and lead = 0, so a GPU read via
+    //     dm_pool_read_1d returns 0 and marks MTLTextureTypeTextureBuffer rather than falling through to 2D and
+    //     causing false-positive [pool-type] diagnostics once MapVirtual later maps pages.
+    {
+        const int tid_f = 40, tid_u = 41;
+        NVNtexture t_uf, t_uu;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetDevice(&tb, &dev);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32F);
+        h_nvnTextureBuilderSetSize1D(&tb, (int)(pg / 4));
+        h_nvnTextureBuilderSetStorage(&tb, &virt, (ptrdiff_t)(8 * pg));
+        CHECK("unmapped sparse float buffer texture init", h_nvnTextureInitialize(&t_uf, &tb));
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32UI);
+        h_nvnTextureBuilderSetStorage(&tb, &virt, (ptrdiff_t)(9 * pg));
+        CHECK("unmapped sparse uint buffer texture init", h_nvnTextureInitialize(&t_uu, &tb));
+        mtl_reg_tex(tid_f, (const tex_t *)&t_uf, NULL);
+        mtl_reg_tex(tid_u, (const tex_t *)&t_uu, NULL);
+
+        unsigned tlog0 = g_pool_tlog_n;
+        id<MTLBuffer> rows2d = nil, fbufs = nil, ubufs = nil, sbufs = nil;
+        __unsafe_unretained id<MTLBuffer> br = nil, bf = nil, bu = nil, bs = nil;
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &br); rows2d = br;
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &bf); fbufs = bf;
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu); ubufs = bu;
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_SINT, 0, &bs); sbufs = bs;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK("unmapped sparse pool tables commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        const uint32_t *fl = (const uint32_t *)((const uint8_t *)fbufs.contents + ((const uint32_t *)fbufs.contents)[DMSH_POOL_BIAS / 4]);
+        const uint32_t *ul = (const uint32_t *)((const uint8_t *)ubufs.contents + ((const uint32_t *)ubufs.contents)[DMSH_POOL_BIAS / 4]);
+        const uint32_t *sl = (const uint32_t *)((const uint8_t *)sbufs.contents + ((const uint32_t *)sbufs.contents)[DMSH_POOL_BIAS / 4]);
+        const uint64_t *fe = (const uint64_t *)((const uint8_t *)fbufs.contents + DMSH_POOL_HEAD);
+        const uint64_t *ue = (const uint64_t *)((const uint8_t *)ubufs.contents + DMSH_POOL_HEAD);
+        CHECK("unmapped float sparse buffer claimed in float buffer table with lead 0",
+              fl[tid_f] == 0 && fe[tid_f] == g_dummy_tbuf_rid[NVN_DPF_FLOAT] && ul[tid_f] == DMSH_POOL_BUFFER_ABSENT && sl[tid_f] == DMSH_POOL_BUFFER_ABSENT);
+        CHECK("unmapped uint sparse buffer claimed in uint buffer table with lead 0",
+              ul[tid_u] == 0 && ue[tid_u] == g_dummy_tbuf_rid[NVN_DPF_UINT] && fl[tid_u] == DMSH_POOL_BUFFER_ABSENT && sl[tid_u] == DMSH_POOL_BUFFER_ABSENT);
+
+        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "template<typename P> static inline uint dm_pool_mark(constant P* p, uint i) { if (p->seen) { device atomic_uint* w = reinterpret_cast<device atomic_uint*>(p->seen) + (i >> 5); uint b = 1u << (i & 31); if (!(*reinterpret_cast<device uint*>(w) & b)) atomic_fetch_or_explicit(w, b, memory_order_relaxed); } return i; }\n"
+            "struct Rows { uint n; ulong seen; array<texture2d<float>, 1> e; };\n"
+            "struct FBuf { uint n; uint bias; ulong seen; array<texture_buffer<float>, 1> e; };\n"
+            "struct UBuf { uint n; uint bias; ulong seen; array<texture_buffer<uint>, 1> e; };\n"
+            "struct SBuf { uint n; uint bias; ulong seen; array<texture_buffer<int>, 1> e; };\n"
+            "struct Pool { uint n; constant Rows* rows; constant FBuf* buffers; constant UBuf* ubuffers; constant SBuf* sbuffers; };\n"
+            "template<typename P> static inline auto dm_pool_read_1d(constant P* p, uint i, uint2 xy, uint lod) {\n"
+            "    constant auto* r = p->rows; using R = decltype((&r->e[0])[0].read(xy, lod));\n"
+            "    constant auto* b = p->buffers; uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(b) + b->bias)[i];\n"
+            "    if (lead != uint(-1)) { uint c = xy.x | (xy.y << 14); return as_type<R>((&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1))); }\n"
+            "    constant auto* ub = p->ubuffers; lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(ub) + ub->bias)[i];\n"
+            "    if (lead != uint(-1)) { uint c = xy.x | (xy.y << 14); return as_type<R>((&ub->e[0])[dm_pool_mark(ub, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1))); }\n"
+            "    constant auto* sb = p->sbuffers; lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(sb) + sb->bias)[i];\n"
+            "    if (lead != uint(-1)) { uint c = xy.x | (xy.y << 14); return as_type<R>((&sb->e[0])[dm_pool_mark(sb, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1))); }\n"
+            "    return (&r->e[0])[dm_pool_mark(r, i)].read(xy, lod);\n"
+            "}\n"
+            "kernel void k(constant Pool* p [[buffer(0)]], constant uint2* ids [[buffer(1)]], device uint4* out [[buffer(2)]]) {\n"
+            "    out[0] = as_type<uint4>(dm_pool_read_1d(p, min(ids[0].x, p->n), uint2(0u, 0u), 0u));\n"
+            "    out[1] = as_type<uint4>(dm_pool_read_1d(p, min(ids[0].y, p->n), uint2(0u, 0u), 0u));\n"
+            "}\n";
+        NSError *err = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
+        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"k"] : nil;
+        id<MTLComputePipelineState> cps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+        CHECK("sparse dm_pool_read_1d pipeline created", cps != nil);
+        if (cps) {
+            uint32_t ids_val[2] = {(uint32_t)tid_f, (uint32_t)tid_u};
+            id<MTLBuffer> ib = [g_dev newBufferWithBytes:ids_val length:sizeof ids_val options:MTLResourceStorageModeShared];
+            id<MTLBuffer> ob = [g_dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+            // 1. Read while unmapped -> both return 0 and mark TextureBuffer (not 2D)
+            {
+                uint32_t rn = *(const uint32_t *)rows2d.contents, bn = *(const uint32_t *)fbufs.contents, un = *(const uint32_t *)ubufs.contents, sn = *(const uint32_t *)sbufs.contents;
+                uint64_t hdr[DMSH_POOL_ROW_WORDS] = {MIN(MIN(rn, bn), MIN(un, sn)), rows2d.gpuAddress, fbufs.gpuAddress, ubufs.gpuAddress, sbufs.gpuAddress};
+                id<MTLBuffer> hb = [g_dev newBufferWithBytes:hdr length:sizeof hdr options:MTLResourceStorageModeShared];
+                memset(ob.contents, 0xff, 32);
+                id<MTLCommandBuffer> cb = q_cb(); id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+                [en setComputePipelineState:cps]; [en setBuffer:hb offset:0 atIndex:0]; [en setBuffer:ib offset:0 atIndex:1]; [en setBuffer:ob offset:0 atIndex:2];
+                [en useResource:rows2d usage:MTLResourceUsageRead]; [en useResource:fbufs usage:MTLResourceUsageRead];
+                [en useResource:ubufs usage:MTLResourceUsageRead]; [en useResource:sbufs usage:MTLResourceUsageRead];
+                [en useResource:dummy_tbuf(NVN_DPF_FLOAT) usage:MTLResourceUsageRead]; [en useResource:dummy_tbuf(NVN_DPF_UINT) usage:MTLResourceUsageRead];
+                if (g_seen_buf) [en useResource:g_seen_buf usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                [en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                const uint32_t *out = ob.contents;
+                CHECK("unmapped sparse buffer textures read zero via dm_pool_read_1d", cb.status == MTLCommandBufferStatusCompleted && out[0] == 0 && out[4] == 0);
+            }
+            // 2. Map physical pages with distinct float/uint values -> tables upgrade with zero [pool-type] logs and GPU reads real data
+            float fval = 3.25f; uint32_t fbits = 0, uval = 0x13572468u; memcpy(&fbits, &fval, 4);
+            dm_guest_write_prepare(p1_mem, 2 * pg);
+            memcpy(p1_mem, &fbits, 4);
+            memcpy(p1_mem + pg, &uval, 4);
+            map_req m_both = { &phys1, 0, (int64_t)(8 * pg), 2 * pg, 0, 0 };
+            CHECK("map pages under sparse buffer textures", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_both));
+            mtl_sub_begin();
+            os_unfair_lock_lock(&g_rmu);
+            pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &br); rows2d = br;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &bf); fbufs = bf;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu); ubufs = bu;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_SINT, 0, &bs); sbufs = bs;
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK("mapped sparse pool tables commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+            CHECK("unmapped sparse buffer reads did not mark 2D seen bitmap", !pool_seen_t(tid_f, MTLTextureType2D) && !pool_seen_t(tid_u, MTLTextureType2D));
+            CHECK("unmapped sparse buffer reads marked TextureBuffer seen bitmap", pool_seen_t(tid_f, MTLTextureTypeTextureBuffer) && pool_seen_t(tid_u, MTLTextureTypeTextureBuffer));
+            CHECK("mapping sparse buffer textures after probe-frame read fires zero [pool-type] logs", g_pool_tlog_n == tlog0);
+            fe = (const uint64_t *)((const uint8_t *)fbufs.contents + DMSH_POOL_HEAD);
+            ue = (const uint64_t *)((const uint8_t *)ubufs.contents + DMSH_POOL_HEAD);
+            CHECK("mapped sparse buffer textures upgraded from dummy to real views",
+                  fe[tid_f] != g_dummy_tbuf_rid[NVN_DPF_FLOAT] && ue[tid_u] != g_dummy_tbuf_rid[NVN_DPF_UINT]);
+            {
+                uint32_t rn = *(const uint32_t *)rows2d.contents, bn = *(const uint32_t *)fbufs.contents, un = *(const uint32_t *)ubufs.contents, sn = *(const uint32_t *)sbufs.contents;
+                uint64_t hdr[DMSH_POOL_ROW_WORDS] = {MIN(MIN(rn, bn), MIN(un, sn)), rows2d.gpuAddress, fbufs.gpuAddress, ubufs.gpuAddress, sbufs.gpuAddress};
+                id<MTLBuffer> hb = [g_dev newBufferWithBytes:hdr length:sizeof hdr options:MTLResourceStorageModeShared];
+                memset(ob.contents, 0, 32);
+                id<MTLCommandBuffer> cb = q_cb(); id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+                [en setComputePipelineState:cps]; [en setBuffer:hb offset:0 atIndex:0]; [en setBuffer:ib offset:0 atIndex:1]; [en setBuffer:ob offset:0 atIndex:2];
+                [en useResource:rows2d usage:MTLResourceUsageRead]; [en useResource:fbufs usage:MTLResourceUsageRead];
+                [en useResource:ubufs usage:MTLResourceUsageRead]; [en useResource:sbufs usage:MTLResourceUsageRead];
+                if (g_treg[tid_f].view) [en useResource:(__bridge id<MTLTexture>)g_treg[tid_f].view usage:MTLResourceUsageRead];
+                if (g_treg[tid_u].view) [en useResource:(__bridge id<MTLTexture>)g_treg[tid_u].view usage:MTLResourceUsageRead];
+                if (g_treg[tid_u].palt[4]) [en useResource:(__bridge id<MTLTexture>)g_treg[tid_u].palt[4] usage:MTLResourceUsageRead];
+                if (g_seen_buf) [en useResource:g_seen_buf usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                [en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                const uint32_t *out = ob.contents;
+                CHECK("mapped sparse buffer textures read live float and uint data via dm_pool_read_1d",
+                      cb.status == MTLCommandBufferStatusCompleted && out[0] == fbits && out[4] == uval);
+            }
+            // 3. Unmap pages again -> reverts to dummy with lead 0 and still zero [pool-type] logs
+            map_req u_both = { NULL, 0, (int64_t)(8 * pg), 2 * pg, 0, 0 };
+            CHECK("unmap pages under sparse buffer textures", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&u_both));
+            mtl_sub_begin();
+            os_unfair_lock_lock(&g_rmu);
+            pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &br); rows2d = br;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &bf); fbufs = bf;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu); ubufs = bu;
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK("re-unmapped sparse pool tables commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+            fl = (const uint32_t *)((const uint8_t *)fbufs.contents + ((const uint32_t *)fbufs.contents)[DMSH_POOL_BIAS / 4]);
+            ul = (const uint32_t *)((const uint8_t *)ubufs.contents + ((const uint32_t *)ubufs.contents)[DMSH_POOL_BIAS / 4]);
+            fe = (const uint64_t *)((const uint8_t *)fbufs.contents + DMSH_POOL_HEAD);
+            ue = (const uint64_t *)((const uint8_t *)ubufs.contents + DMSH_POOL_HEAD);
+            CHECK("re-unmapped sparse buffer textures revert to dummy with lead 0 and no [pool-type] logs",
+                  fl[tid_f] == 0 && fe[tid_f] == g_dummy_tbuf_rid[NVN_DPF_FLOAT] && ul[tid_u] == 0 && ue[tid_u] == g_dummy_tbuf_rid[NVN_DPF_UINT] && g_pool_tlog_n == tlog0);
+            // 4. Evicted mapped sparse buffer texture (r->evicted=1, !pool_seen): pool_entry claims it in its natural
+            //    buffer table with dummy_tbuf and lead = 0; dm_pool_read_1d marks TextureBuffer (not 2D) and wakes it
+            //    on the next pool_seen_scan with zero [pool-type] logs.
+            CHECK("remap pages for evicted sparse buffer check", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_both));
+            os_unfair_lock_lock(&g_rmu);
+            treg_drop_views(&g_treg[tid_f]); treg_drop_views(&g_treg[tid_u]);
+            g_treg[tid_f].evicted = 1; g_treg[tid_u].evicted = 1;
+            pool_seen_clear(tid_f); pool_seen_clear(tid_u);
+            reg_bump(tid_f, 0); reg_bump(tid_u, 0);
+            os_unfair_lock_unlock(&g_rmu);
+            mtl_sub_begin();
+            os_unfair_lock_lock(&g_rmu);
+            pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &br); rows2d = br;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &bf); fbufs = bf;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu); ubufs = bu;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_SINT, 0, &bs); sbufs = bs;
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK("evicted sparse pool tables commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+            fl = (const uint32_t *)((const uint8_t *)fbufs.contents + ((const uint32_t *)fbufs.contents)[DMSH_POOL_BIAS / 4]);
+            ul = (const uint32_t *)((const uint8_t *)ubufs.contents + ((const uint32_t *)ubufs.contents)[DMSH_POOL_BIAS / 4]);
+            fe = (const uint64_t *)((const uint8_t *)fbufs.contents + DMSH_POOL_HEAD);
+            ue = (const uint64_t *)((const uint8_t *)ubufs.contents + DMSH_POOL_HEAD);
+            CHECK("evicted sparse buffers stay deferred with dummy_tbuf and lead 0",
+                  g_treg[tid_f].evicted && g_treg[tid_u].evicted && !g_treg[tid_f].view && !g_treg[tid_u].view &&
+                  fl[tid_f] == 0 && fe[tid_f] == g_dummy_tbuf_rid[NVN_DPF_FLOAT] &&
+                  ul[tid_u] == 0 && ue[tid_u] == g_dummy_tbuf_rid[NVN_DPF_UINT]);
+            {
+                uint32_t rn = *(const uint32_t *)rows2d.contents, bn = *(const uint32_t *)fbufs.contents, un = *(const uint32_t *)ubufs.contents, sn = *(const uint32_t *)sbufs.contents;
+                uint64_t hdr[DMSH_POOL_ROW_WORDS] = {MIN(MIN(rn, bn), MIN(un, sn)), rows2d.gpuAddress, fbufs.gpuAddress, ubufs.gpuAddress, sbufs.gpuAddress};
+                id<MTLBuffer> hb = [g_dev newBufferWithBytes:hdr length:sizeof hdr options:MTLResourceStorageModeShared];
+                memset(ob.contents, 0xff, 32);
+                id<MTLCommandBuffer> cb = q_cb(); id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+                [en setComputePipelineState:cps]; [en setBuffer:hb offset:0 atIndex:0]; [en setBuffer:ib offset:0 atIndex:1]; [en setBuffer:ob offset:0 atIndex:2];
+                [en useResource:rows2d usage:MTLResourceUsageRead]; [en useResource:fbufs usage:MTLResourceUsageRead];
+                [en useResource:ubufs usage:MTLResourceUsageRead]; [en useResource:sbufs usage:MTLResourceUsageRead];
+                [en useResource:dummy_tbuf(NVN_DPF_FLOAT) usage:MTLResourceUsageRead]; [en useResource:dummy_tbuf(NVN_DPF_UINT) usage:MTLResourceUsageRead];
+                if (g_seen_buf) [en useResource:g_seen_buf usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                [en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                CHECK("evicted sparse buffer first dm_pool_read_1d completed", cb.status == MTLCommandBufferStatusCompleted);
+            }
+            mtl_sub_begin();
+            os_unfair_lock_lock(&g_rmu);
+            pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &br); rows2d = br;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &bf); fbufs = bf;
+            pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu); ubufs = bu;
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK("evicted sparse wake-up tables commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+            fe = (const uint64_t *)((const uint8_t *)fbufs.contents + DMSH_POOL_HEAD);
+            ue = (const uint64_t *)((const uint8_t *)ubufs.contents + DMSH_POOL_HEAD);
+            CHECK("evicted sparse buffers woke via TextureBuffer mark with zero [pool-type] logs",
+                  !g_treg[tid_f].evicted && !g_treg[tid_u].evicted &&
+                  fe[tid_f] != g_dummy_tbuf_rid[NVN_DPF_FLOAT] && ue[tid_u] != g_dummy_tbuf_rid[NVN_DPF_UINT] &&
+                  !pool_seen_t(tid_f, MTLTextureType2D) && !pool_seen_t(tid_u, MTLTextureType2D) &&
+                  pool_seen_t(tid_f, MTLTextureTypeTextureBuffer) && pool_seen_t(tid_u, MTLTextureTypeTextureBuffer) &&
+                  g_pool_tlog_n == tlog0);
+            // 5. Genuine 2D read mark on a mapped buffer texture still triggers [pool-type]
+            pool_seen_gpu();
+            atomic_fetch_or((_Atomic uint32_t *)g_seen_buf.contents + seen_sec(MTLTextureType2D) * POOL_SEEN_WORDS + tid_f / 32, 1u << (tid_f % 32));
+            mtl_sub_begin();
+            os_unfair_lock_lock(&g_rmu);
+            pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &br); rows2d = br;
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK("genuine [pool-type] table walk commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+            CHECK("genuine 2D read of mapped buffer texture still fires [pool-type]", g_pool_tlog_n == tlog0 + 1);
+            CHECK("unmap pages after genuine [pool-type] check", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&u_both));
+        }
+        mtl_reg_tex(tid_f, NULL, NULL);
+        mtl_reg_tex(tid_u, NULL, NULL);
+        h_nvnTextureFinalize(&t_uf);
+        h_nvnTextureFinalize(&t_uu);
+    }
+
     // 5. tex_from_storage allows NVN_TEXTURE_FLAGS_IMAGE on compressed formats (BC1) in sparse pool, rejects uncompressed
     h_nvnTextureBuilderSetDefaults(&tb);
     h_nvnTextureBuilderSetDevice(&tb, &dev);

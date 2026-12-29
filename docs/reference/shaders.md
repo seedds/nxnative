@@ -880,9 +880,9 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 ### LZMA-compressed shaders in Alchemy IGA archives
 
 - **Symptom:** the shader split finds only the executable's shaders and the boot captures. The game reports `[RED] shader … is not in the shader map`, and the RomFS contains `IGA\x1a` archives.
-- **Cause:** Alchemy's v13 name table pairs physical and virtual paths. Its shader IGZ members contain standard GLSLC outputs inside LZMA-compressed 32 KiB blocks. Block offsets are sector counts, with a high bit indicating compression. [IGA block layout](https://github.com/FrankHUN88453/CTR-NitroFueled-PC/blob/main/tools/iga.py)
-- **Fix:** `iga.py` indexes the v13 archive, reads the virtual `shaders/` IGZ members by their block tables, and passes the decoded bytes to the existing GLSLC reader. It reads the indexes of other Alchemy archives without inflating their assets.
-- **Found on:** [Crash Team Racing Nitro-Fueled 1.0.15](../../dm/games/0100F9F00C696000/README.md#shaders).
+- **Cause:** Alchemy's name table (IGA versions 12 and 13, one layout) pairs physical and virtual paths. Its shader IGZ members contain standard GLSLC outputs inside LZMA-compressed 32 KiB blocks. Block offsets are sector counts, with a high bit indicating compression. [IGA block layout](https://github.com/FrankHUN88453/CTR-NitroFueled-PC/blob/main/tools/iga.py)
+- **Fix:** `iga.py` indexes the archive, reads the virtual `shaders/` IGZ members by their block tables, and passes the decoded bytes to the existing GLSLC reader. It reads the indexes of other Alchemy archives without inflating their assets.
+- **Found on:** [Crash Team Racing Nitro-Fueled 1.0.15](../../dm/games/0100F9F00C696000/README.md#shaders) (version 13), [Crash Bandicoot N. Sane Trilogy 1.0.0](../../dm/games/0100D1B006744000/README.md#shaders) (version 12).
 
 ### CRI CPK archives with the table of contents at the end
 

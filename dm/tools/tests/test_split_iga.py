@@ -32,6 +32,15 @@ class IgaShaders(unittest.TestCase):
         data, shader = archive(b'Shaders\\Example.IGZ')
         self.assertEqual(list(iga.shader_members(io.BytesIO(data), '/bundle.pak')), [('Shaders/Example.IGZ', shader)])
 
+    def test_both_versions_share_one_layout(self):
+        data, shader = archive(b'shaders/example.igz')
+        for magic in iga.MAGICS:
+            with self.subTest(magic=magic):
+                members = list(iga.shader_members(io.BytesIO(magic + data[8:]), '/bundle.pak'))
+                self.assertEqual(members, [('shaders/example.igz', shader)])
+        with self.assertRaisesRegex(ValueError, 'invalid IGA table layout'):
+            list(iga.shader_members(io.BytesIO(b'IGA\x1a\x0b\0\0\0' + data[8:]), '/bundle.pak'))
+
     def test_other_members_are_not_decoded(self):
         data, _ = archive(b'models/example.igz')
         data = bytearray(data)

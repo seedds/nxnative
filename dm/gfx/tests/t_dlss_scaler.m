@@ -30,6 +30,13 @@ static id<MTLTexture> tex(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
 }
 static int held(id o) { int r = 0; pthread_mutex_lock(&g_deferred_mu); for (NvDeferredRelease *d in g_deferred) r |= d->object == o; pthread_mutex_unlock(&g_deferred_mu); return r; }
 
+// Advance the simulated commit too, or the next retirement is already eligible for an asynchronous drain.
+static void complete_submission(void) {
+    g_fence++;
+    pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu);
+    defer_drain_wait();
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev]) { printf("t_dlss_scaler: no Metal 4 MetalFX on this GPU, skipped\n"); return 0; }
@@ -74,7 +81,7 @@ int main(void) { @autoreleasepool {
     // Once the fences complete, the held scalers are released
     __weak id<MTL4FXTemporalScaler> w2 = sc[2];
     sc[2] = nil;
-    g_done = g_fence + 1; defer_drain();
+    complete_submission();
     check(!held(w2), "a completed fence releases them");
     @autoreleasepool {} check(w2 == nil, "and nothing else keeps them alive");
 
@@ -114,7 +121,7 @@ int main(void) { @autoreleasepool {
     check(left == 0 && held(sb1) && held(sb2), "finalizing a network frees its slots and holds its scalers until completion");
     __weak id<MTL4FXTemporalScaler> wb1 = sb1, wb2 = sb2;
     sb1 = sb2 = nil;
-    g_done = g_fence + 1; defer_drain();
+    complete_submission();
     @autoreleasepool {} check(wb1 == nil && wb2 == nil, "completed fence releases the finalized network's scalers");
 
     // A network can return to a supported input size while keeping the same textures.

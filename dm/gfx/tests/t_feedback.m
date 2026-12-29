@@ -2108,6 +2108,147 @@ static void vertex_read_draw_case(void) {
     }
     mtl_tex_release(&t);
 }
+// Aliased NVNtexture serials over the same {pool, off} and root MTLTexture (own_alias, sRGB/linear twins, mip-prefix views):
+// depth/stencil slot and TEXU feedback, color snapshot + cross-alias invalidation, pre-fragment vertex split, and non-matching separate backing at the same {pool, off}.
+static void aliased_feedback_case(id<MTLLibrary> lib) {
+    int before = failed;
+    static pool_t pool;
+    tex_t colour; target(&colour, 99820);
+    tex_t depth_att = {.magic=MAGIC('T','E','X',0), .serial=99821, .pool=&pool, .off=0x1000};
+    depth_att.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F_STENCIL8, .width=16, .height=16, .depth=1, .levels=1, .samples=1};
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:tex_desc(&depth_att, 0)];
+    CHECK(dt != nil, "aliased depth/stencil attachment allocates"); if (!dt) return;
+    res_add(dt); mtl_tex_init(&depth_att); serial_put(depth_att.serial, dt);
+    tex_t depth_alias = depth_att; depth_alias.serial = 99822;
+    mtl_tex_init(&depth_alias); serial_put(depth_alias.serial, dt);
+    tex_t depth_other = depth_att; depth_other.serial = 99823;
+    id<MTLTexture> dt_other = [g_dev newTextureWithDescriptor:tex_desc(&depth_other, 0)];
+    CHECK(dt_other != nil, "separate depth allocation at same pool+off allocates"); if (!dt_other) return;
+    res_add(dt_other); mtl_tex_init(&depth_other); serial_put(depth_other.serial, dt_other);
+
+    const view_t stencil_v = {.set_dsmode=1, .dsmode=NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL};
+    mtl_reg_tex(720, &depth_alias, NULL);
+    mtl_reg_tex(721, &depth_alias, &stencil_v);
+    mtl_reg_tex(722, &depth_other, NULL);
+
+    NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
+    fs->stage = 1; strcpy(fs->key, "a11a5ed000000001");
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
+
+    id<MTLBuffer> readback = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    CHECK(readback != nil, "aliased feedback readback buffer allocates"); if (!readback) return;
+    res_add(readback);
+
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    for (int i = 0; i < 8; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour; R.rt.depth = &depth_att;
+    S.ds.dt = 1; S.ds.dw = 1;
+
+    // 1. Same {pool, off} but separate Metal allocation: must NOT trigger a depth snapshot.
+    S.tex[1][0] = 722; args_dirty(1);
+    clear(MTLClearColorMake(0, 0, 0, 1));
+    fb_prepare(pr);
+    CHECK(g_fb_n == 0 && g_enc != nil, "separate allocation at same pool+off takes no depth snapshot");
+    rp_end();
+
+    // 2. Dual-serial depth attachment (ser=99821) + depth view alias (ser=99822) with dw=1: must land clear and snapshot.
+    R.clear_d = 1; R.cd = 0.25;
+    S.tex[1][0] = 720; args_dirty(1);
+    uint64_t dsnaps0 = g_fb_dsnaps;
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_use[0] && g_fb_use[0] != dt && g_fb_dsnaps == dsnaps0 + 1,
+          "aliased depth view snapshots attachment when writing depth");
+    if (g_fb_n == 1 && g_fb_use[0]) {
+        blit_barrier();
+        enc_b_copy_texture_buffer_opt(blit(), g_fb_use[0], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(16, 16, 1),
+            readback, 0, 256, 4096, MTLBlitOptionDepthFromDepthStencil);
+    }
+
+    // 3. Stencil-only view on aliased serial (tid=721): depth-only write must not snapshot stencil, stencil write must.
+    S.tex[1][0] = 721; args_dirty(1);
+    S.ds.dt = 1; S.ds.dw = 1; S.ds.st = 0;
+    clear(MTLClearColorMake(0, 0, 0, 1));
+    fb_prepare(pr);
+    CHECK(g_fb_n == 0 && g_enc != nil, "aliased stencil-only view ignores depth-only write");
+    S.ds.dw = 0; S.ds.st = 1; S.st_wmask[0] = 0xff; S.ds.zpass_f = NVN_STENCIL_OP_REPLACE;
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_use[0] && g_fb_use[0].pixelFormat == MTLPixelFormatX32_Stencil8,
+          "aliased stencil-only view snapshots as X32_Stencil8 when writing stencil");
+    S.ds.st = 0; S.st_wmask[0] = 0; S.ds.zpass_f = NVN_STENCIL_OP_KEEP;
+
+    // 4. Cross-alias invalidation: invalidating via alias serial (99822) forces a fresh copy for attachment (99821).
+    S.tex[1][0] = 720; args_dirty(1); S.ds.dt = 1; S.ds.dw = 1;
+    uint64_t dsnaps1 = g_fb_dsnaps;
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_dsnaps == dsnaps1, "subsequent aliased depth draw reuses live snapshot");
+    fbd_written(dt);   // simulate depth write before invalidation (real draws call fbd_draw_note)
+    fb_snap_invalidate(depth_alias.serial);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_dsnaps == dsnaps1 + 1, "invalidating by alias serial invalidates live depth snapshot");
+
+    // 5. Uniform-buffer handle (TEXU) pointing to aliased depth serial marks direct depth read and splits on write.
+    NvProg *upr = [NvProg new]; NvShader *ufs = [NvShader new]; upr->sh[1] = ufs;
+    ufs->stage = 1; strcpy(ufs->key, "a11a5ed000000002");
+    ufs->rf.bindless = 1; ufs->rf.nb = 1;
+    ufs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEXU, .reg=0, .off=0, .dtt=MTLTextureType2D};
+    g_ubo_words[0] = 720; g_ubo_words[1] = 0;
+    S.ubo[1][0] = (p_bind_buf){.addr=(uint64_t)g_ubo_words, .size=64};
+    args_dirty(1); S.ds.dt = 1; S.ds.dw = 0;
+    clear(MTLClearColorMake(0, 0, 0, 1));
+    fb_prepare(upr);
+    CHECK((g_fb_dread & FB_DS_DEPTH) != 0 && !(g_fb_dread & FB_DS_STENCIL), "aliased TEXU depth handle marks depth read only");
+    S.ds.dw = 1;
+    fb_prepare(upr);
+    CHECK(g_enc == nil, "later depth write splits pass after aliased TEXU depth read");
+
+    // 6. Dual-serial color feedback with sRGB twin view + cross-alias invalidation.
+    tex_t col_att = {.magic=MAGIC('T','E','X',0), .serial=99824, .pool=&pool, .off=0x4000};
+    col_att.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    id<MTLTexture> ct = [g_dev newTextureWithDescriptor:tex_desc(&col_att, 0)];
+    CHECK(ct != nil, "aliased color attachment allocates"); if (!ct) return;
+    res_add(ct); mtl_tex_init(&col_att); serial_put(col_att.serial, ct);
+    id<MTLTexture> ct_srgb = [ct newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+    CHECK(ct_srgb != nil, "sRGB twin view allocates"); if (!ct_srgb) return;
+    res_add(ct_srgb);
+    tex_t col_alias = col_att; col_alias.serial = 99825; col_alias.d.format = NVN_FORMAT_RGBA8_SRGB;
+    mtl_tex_init(&col_alias); serial_put(col_alias.serial, ct_srgb);
+    mtl_reg_tex(723, &col_alias, NULL);
+
+    R.rt.color[0] = &col_att; R.rt.depth = NULL; g_setrt_n++;
+    S.tex[1][0] = 723; args_dirty(1); S.chmask.mask = 0xf;
+    uint64_t csnaps0 = g_fb_count;
+    clear(MTLClearColorMake(1, 0, 0, 1));
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_use[0] && g_fb_use[0].pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB && g_fb_count == csnaps0 + 1,
+          "sRGB twin alias snapshots color attachment with sRGB view");
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_count == csnaps0 + 1, "subsequent draw reuses sRGB twin snapshot");
+    fb_snap_invalidate(col_alias.serial);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_fb_count == csnaps0 + 2, "invalidating by sRGB twin alias serial forces fresh color snapshot");
+
+    // 7. Dual-serial pre-fragment (vertex) feedback split.
+    NvProg *vp = [NvProg new]; vp->sh[0] = [NvShader new];
+    vp->sh[0]->rf.nb = 1; vp->sh[0]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .dtt=MTLTextureType2D};
+    R.rt.color[0] = &colour; R.rt.depth = &depth_att; g_setrt_n++;
+    S.tex[0][0] = 722; args_dirty(0);
+    clear(MTLClearColorMake(0, 0, 0, 1)); g_rp.att_wrote |= FB_DS_DEPTH;
+    uint64_t vs0 = g_vtx_split;
+    vtx_feedback_split(vp);
+    CHECK(g_enc != nil && g_vtx_split == vs0, "vertex read of separate allocation at same pool+off keeps pass open");
+    S.tex[0][0] = 720; args_dirty(0);
+    vtx_feedback_split(vp);
+    CHECK(g_enc == nil && g_vtx_split == vs0 + 1, "vertex read of aliased depth serial ends open pass");
+
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "aliased feedback submission completed");
+    CHECK(!mtl_last_commit_error(), "aliased feedback submission has no error");
+    float d0 = *(const float *)readback.contents;
+    CHECK(fabsf(d0 - 0.25f) < 1e-4f, "aliased depth snapshot holds cleared depth 0.25");
+    printf("aliased-backing feedback: %s\n", before == failed ? "PASS" : "FAIL");
+    mtl_tex_release(&colour); mtl_tex_release(&depth_att); mtl_tex_release(&depth_alias);
+    mtl_tex_release(&depth_other); mtl_tex_release(&col_att); mtl_tex_release(&col_alias);
+    (void)lib;
+}
 int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_NVN_GPU_TS", "segment", 1);
     mtl_init(); NSError *error = nil;
@@ -2184,6 +2325,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     vertex_read_case();
     vertex_read_view_case();
     vertex_read_draw_case();
+    aliased_feedback_case(lib);
     printf("feedback snapshot: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

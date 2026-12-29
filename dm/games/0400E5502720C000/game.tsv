@@ -1,0 +1,40 @@
+# TRUXTON EXTREME (Switch 2, base v0, display version 1.0.3). Plays on the Mac: see README.md
+# Unity 6000.3.7f1 IL2CPP with FMOD and statically linked NintendoSDK_movie, Nintendo SDK 20.5.28 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	0400E5502720C000
+program_id	0400E5502720C000
+
+# ---- App ----
+name	TRUXTON EXTREME
+ipa	TruxtonExtreme.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v0	1.0.3	main=a67c631ad8aba80f8d8b0f643f975c71	sdk=3ff960858cee62133f20c996f0b89f37
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/StreamingAssets/Switch2/Comic/35d9df9e42f9a673bfb0fc37606565ce.bundle
+zip_store	.assets:.bundle:.dat:.mp4:.png:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Opening movies, tutorial, title screen, and Stage 1 combat
+# reached alias +4.51 GiB (3.02 GiB mapped simultaneously, settling at 2.75 GiB), so size the
+# alias region to 6 GiB (with the standard 640 MiB reserve alongside it) for headroom.
+mem_reserve	0x1a8000000
+mem_alias	0x180000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Unity calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	TRUXTON EXTREME shaders

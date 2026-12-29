@@ -20,6 +20,8 @@ static uint8_t *test_section(const struct mach_header_64 *mh, const char *seg, c
 }
 #define getsectiondata test_section
 #include "../hle.c"
+int front_display_pixels(int *w, int *h) { (void)w; (void)h; return 0; }
+void dm_vi_present_aspect(uint32_t w, uint32_t h, const char *build) { (void)w; (void)h; (void)build; }
 #include "../loader.c"
 #undef getsectiondata
 

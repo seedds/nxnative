@@ -463,9 +463,36 @@ static void cap_test_cb(void *cgimage, void *ctx) {
     if (b->sem) dispatch_semaphore_signal(b->sem);
 }
 
+#ifndef CROP_LEGACY_HEADER
+static void check_ultrawide_ui(void) {
+    const char *build = "beb533cc1045e1ef3f33080b52df2324";
+    const char *sprite = "11d0d33479653e9e_b", *fs = "df3b0df4579298e7_b";
+    EXPECT("unverified build", 1, wide_ui_lookup("other", 3840, 1600) == NULL);
+    EXPECT("original display", 1, wide_ui_lookup(build, 1920, 1080) == NULL);
+    mtl_present_ultrawide(3840, 1600, build);
+    double scale = g_wide_ui_scale;
+    EXPECT("verified layout", 1, g_wide_ui == &re4_ui);
+    mtl_present_ultrawide(1920, 1080, "other");
+    EXPECTF("wide camera", 20.0 / 27, scale, 1e-6);
+    EXPECT("HUD", WIDE_CENTER, re4_ui_pass("dfad1ea812dab455_b", fs, 1920, 1080));
+    EXPECT("scene blur", WIDE_SCENE, re4_ui_pass(sprite, "72fbdba6c66ac0a3_b", 1920, 1080));
+    EXPECT("secondary view", WIDE_SCENE, re4_ui_pass(sprite, fs, 960, 540));
+    EXPECT("interaction sprite", WIDE_SPRITE, re4_ui_pass(sprite, fs, 1920, 1080));
+    float marker[4] = {1440, 800, 0.99f, 1}, strip[4] = {300, 0, 0, 1};
+    EXPECTF("prompt follows camera", 0.75, re4_ui_anchor(marker, 0, &scale), 0);
+    marker[2] = 0;
+    EXPECTF("ordinary sprite is centered", 0.5, re4_ui_anchor(marker, 0, &scale), 0);
+    re4_ui_anchor(strip, 0, &scale);
+    EXPECTF("other texture keeps scale", 20.0 / 27, scale, 1e-6);
+    re4_ui_anchor(strip, 1, &scale);
+    EXPECTF("pause shading covers the display", 1, scale, 0);
+}
+#endif
+
 int main(int argc, char **argv) { @autoreleasepool {
     mtl_init();
 #ifndef CROP_LEGACY_HEADER
+    check_ultrawide_ui();
     if (argc == 2 && !strcmp(argv[1], "--external-screenshots")) {
         check_external_screenshots();
         return failed != 0;

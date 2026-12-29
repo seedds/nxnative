@@ -419,6 +419,7 @@ def _run_stub_mock(fn, base, others, found):
     at = {label: OTHER_BASE + i * OTHER_STEP for i, label in enumerate(others)}
     ctx = types.SimpleNamespace(
         here=lambda: pos[0],
+        use_area=lambda site: None,
         emit=emit,
         site=lambda off, orig: None,
         put=lambda off, words, why: puts.append((off, why)),

@@ -13,7 +13,15 @@ A Switch 2 game: update v131072, SDK 21.4.3 built for the Switch 2 (`Ounce`), NV
 | `shader_groups re_chunk=sdf` | `game.tsv` | the shaders are [SDF definitions inside the PAKs](../../../docs/reference/shaders.md#sdf-definitions-in-re-engine-paks), in a third layout |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 (`depth mode: near=0` in the log) |
 
-There is no game-specific patch and no rewriter cut. The profile is the NSP script's guess from the survey, with its comments rewritten; only v131072's build row exists.
+## Ultrawide on Mac
+
+**Current for v131072.** [Match Display](../../../docs/settings.md#aspect-ratio) preserves vertical framing and widens the scene on a display wider than 16:9. Original (16:9) remains the default. The game's render targets keep their original dimensions.
+
+Four perspective paths in [patches.py](patches.py) scale the horizontal projection coefficient by the original aspect divided by the display aspect. Only the 16:9 camera paths change. The view-projection join checks the camera type so orthographic and identity matrices pass through. Square scope views retain their own projection. Each site branches to the back patch area because the front one is out of range.
+
+The [HUD rules](ultrawide.h) apply to this main build's final blended 1920×1080 RG11B10Float passes on Metal. Text and sprites stay centered. Interaction prompts use the projected X in vertex constant buffer 0, row 11. Applying a second position adjustment moves the button away from the object. The scene blur and the pause menu's shading cover the whole picture. The offscreen masks and depth-tested scope geometry keep their original viewport.
+
+**Checked on Apple M4, macOS 27.2.1.** With the camera and HUD changes on the installed shader-compatible host, Chapter 4 expanded from 2844 to 3840 columns on a 3840×1600 display. Three static landmarks stayed within two pixels of the original positions. Checked the typewriter prompt, rifle reticle, map, treasure screen, inventory and pause menu. A faint boundary remains in the pause artwork. Some fixed images keep their 16:9 framing. Later scenes, cutscenes, edge culling and iOS gameplay remain unchecked.
 
 ## Shaders
 
@@ -35,6 +43,7 @@ Raw-pointer discovery validation (2026-11-18, Apple M6 16 GB, macOS 27.2, Xcode 
 
 ## Found on this game
 
+- [Ultrawide camera and layout on Mac](../../../docs/reference/rendering.md#ultrawide-camera-and-layout-on-mac) covers the shared display path. See [Ultrawide on Mac](#ultrawide-on-mac) for the projection and HUD checks.
 - [Bindless ULDC.64 overwrites its own handle](../../../docs/reference/shaders.md#bindless-uldc64-overwrites-its-own-handle) in the rifle scope shader.
 - On an M4 running macOS 27.2.1, a Bluetooth Pro Controller still sent left stick movement in report `0x30` while GameController read zero. Reconnecting restored movement. See [Switch Pro Controller stick stays zero in GameController](../../../docs/reference/services.md#switch-pro-controller-stick-stays-zero-in-gamecontroller) for the recovery test.
 - Turning the camera on the Chapter 1 forest path could stretch dark triangles across the screen ([sparse index buffer lookup](../../../docs/reference/memory.md#stretched-triangles-after-a-sparse-index-buffer-lookup)). On an M4 Mac with macOS 27.2.1 and update `v131072`, the corrected host drew the path and character through repeated turns with the original shader libraries. A separate trace of eight vertex shaders found no non-finite world positions over 2,442 consecutive gameplay frames.

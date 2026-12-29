@@ -30,6 +30,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_aniso.h"
 #include "nvn_gmem_map.h"
 #include "nvn_mtl.h"
+#include "../../games/ultrawide.h"
 #import "nvn_gpuarchiver.h"
 #include "nvn_arch_trim.h"
 #include "nvn_queue.h"
@@ -37800,6 +37801,34 @@ static int draw_needs_dual_c0(NvProg *pr) {
     MTLPixelFormat f0 = g_enc ? (MTLPixelFormat)g_pass.cfmt[0] : rt_view_fmt_predict(R.rt.color[0], tex_mtl_replay(R.rt.color[0]), &R.rt.cview[0], R.rt.has_cview[0]);
     return f0 != MTLPixelFormatInvalid && !pf_int_kind(f0);
 }
+// Set once before guest startup. Unpatched builds and games that correct their own layout
+// leave the viewport alone. Only a verified UI pass can change its scale or pivot.
+static const wide_ui_t *g_wide_ui;
+static double g_wide_ui_scale = 1;
+void mtl_present_ultrawide(uint32_t w, uint32_t h, const char *build) {
+    g_wide_ui = wide_ui_lookup(build, w, h);
+    g_wide_ui_scale = g_wide_ui ? (16.0 / 9.0) * h / w : 1;
+    mtl_present_layer(w, h);
+}
+
+static double wide_ui_transform(__unsafe_unretained NvProg *pr, const p_draw_idx *di, double *left) {
+    if (!(S.color.blend_en & 1) || S.rast_discard || !pr->sh[0]) return 1;
+    enum wide_ui_kind kind = g_wide_ui->pass(pr->sh[0]->key, pr->sh[1] ? pr->sh[1]->key : NULL, g_pass.tw, g_pass.th);
+    if (kind == WIDE_SCENE) return 1;
+    double scale = g_wide_ui_scale, anchor = 0.5;
+    if (kind == WIDE_SPRITE && di && di->count == 5 && di->instances == 1 && S.ubo[0][0].size == g_wide_ui->cb_size) {
+        float p[4];   // vertex CB0, translation row of the sprite transform
+        if (ubo_read(0, 0, g_wide_ui->translation_offset, sizeof p, p)) {
+            int tid = p[1] == 0 && p[2] == 0 ? bound_tex_id(bound_tex(1, g_wide_ui->texture_slot)) : -1;
+            int small = tid >= 0 && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone &&
+                        g_treg[tid].t.d.width == 8 && g_treg[tid].t.d.height == 8;
+            anchor = g_wide_ui->anchor(p, small, &scale);
+        }
+    }
+    *left = anchor * g_pass.tw * (1 - scale);
+    return scale;
+}
+
 static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (!dw && !di) return;
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);   // c0 + 0x644 of the stages that read the driver segment (encode_args)
@@ -38120,6 +38149,12 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         int pos_far = pr->sh[0] && pr->sh[0]->rf.pos_far && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];
         int vp_oll = vp_origin_ll();
         unsigned ed_need = g_ed_dirty | (~g_ed.ok & ED_ALL_DYN);
+        double ui_scale = 1, ui_left = 0;
+        if (__builtin_expect(g_wide_ui != NULL, 0) && !g_pass.hd && g_pass.cfmt[0] == MTLPixelFormatRG11B10Float) {
+            // Program and sprite changes can change the effective viewport without a viewport command.
+            ed_need |= ED_VP | ED_SC;
+            ui_scale = wide_ui_transform(pr, di, &ui_left);
+        }
         if (pos_far != g_ed.pos_far || bc != g_ed.bc) ed_need |= ED_BIAS | ED_CLIP;
         if (vp_oll != g_ed.vp_oll) ed_need |= ED_VP;
         if (g_queue_origin_ll != g_ed.q_oll) ed_need |= ED_WIND;
@@ -38140,6 +38175,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                 { uint32_t sw; memcpy(&sw, S.vp_sw[0], 4);
                   if (sw == 0x100) { v.originY += v.height; v.height = -v.height; }
                   else if (sw) RED_ONCE(108, "viewport swizzle %d,%d,%d,%d not implemented (drawn unswizzled)", S.vp_sw[0][0], S.vp_sw[0][1] ^ 2, S.vp_sw[0][2] ^ 4, S.vp_sw[0][3] ^ 6); }
+                if (ui_scale != 1) { v.originX = ui_left + v.originX * ui_scale; v.width *= ui_scale; }
                 if (!(g_ed.ok & ED_VP) || g_ed.vp.originX != v.originX || g_ed.vp.originY != v.originY || g_ed.vp.width != v.width || g_ed.vp.height != v.height || g_ed.vp.znear != v.znear || g_ed.vp.zfar != v.zfar) { enc_r_viewport(en, v); g_ed.vp = v; g_ed.ok |= ED_VP; }
                 g_ed.vp_oll = vp_oll;
             }
@@ -38150,6 +38186,11 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                     if (x1 > (long)tw) x1 = tw; if (y1 > (long)th) y1 = th;
                     if (x1 <= x0 || y1 <= y0) { PD("Z %llu draw skipped: empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw, (unsigned long)th); return; }
                     sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
+                }
+                if (ui_scale != 1) {
+                    NSUInteger x0 = (NSUInteger)floor(ui_left + sc.x * ui_scale);
+                    NSUInteger x1 = (NSUInteger)ceil(ui_left + (sc.x + sc.width) * ui_scale);
+                    sc.x = x0; sc.width = x1 - x0;
                 }
                 if (!(g_ed.ok & ED_SC) || memcmp(&g_ed.sc, &sc, sizeof sc)) { enc_r_scissor(en, sc); g_ed.sc = sc; g_ed.ok |= ED_SC; }
             }

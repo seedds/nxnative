@@ -6222,11 +6222,11 @@ static uint8_t rc_source(uint64_t a, unsigned n, uint8_t *out, int *unreliable) 
 // from it and lays over only the writes queued since (the game rewrites one block hundreds of times a submission). A range read whole from memory once is not read from memory again in the submission
 enum { UBP_CACHE = 16, UBP_MAX_BYTES = 65536 };
 typedef struct { uint64_t lo, hi, gpu; uint8_t *cpu; int npend; uint32_t gen, sbw; uint64_t ready; } ubp_ent;   // sbw: g_sbw_gen when the other writes were last checked; ready: copy ops that fill it (ubc_push)
-static uint64_t g_ubp_ready;   // ready of the shadow ubp_get returned last (a CPU read of it waits for that: ubc_wait)
+static uint64_t g_ubp_ready;   // ready of the last uniform shadow (a CPU read of it waits for that: ubc_wait)
 static ubp_ent g_ubpc[UBP_CACHE]; static unsigned g_ubpc_i;
-// The bytes [lo, hi) as the GPU will read them at this point of the submission (see above): 1 with the shadow's GPU and CPU addresses, 0 when they cannot be known (the pass ends instead)
-static int ubp_get(uint64_t lo, uint64_t hi, uint64_t *gpu, const uint8_t **cpu) {
-    if (!ub_partial_on() || hi <= lo || hi - lo > UBP_MAX_BYTES) { g_ubp_why[0]++; return 0; }
+// The bytes [lo, hi) as the GPU will read them at this point of the submission, or 0 when they cannot be known.
+static int ubp_shadow(uint64_t lo, uint64_t hi, uint64_t *gpu, const uint8_t **cpu) {
+    if (hi <= lo || hi - lo > UBP_MAX_BYTES) { g_ubp_why[0]++; return 0; }
     ubp_ent *c = NULL;
     for (int i = 0; i < UBP_CACHE; i++) if (g_ubpc[i].lo == lo && g_ubpc[i].hi == hi && g_ubpc[i].gen == g_pend_gen) { c = &g_ubpc[i]; break; }
     if (!c || c->sbw != g_sbw_gen) { if (g_sbw_over || sbw_hits(lo, hi)) { g_ubp_why[1]++; return 0; } if (c) c->sbw = g_sbw_gen;
@@ -6272,6 +6272,11 @@ static int ubp_get(uint64_t lo, uint64_t hi, uint64_t *gpu, const uint8_t **cpu)
     if (!c) c = &g_ubpc[g_ubpc_i++ % UBP_CACHE];
     *c = (ubp_ent){lo, hi, at.gpu, d, g_npend, g_pend_gen, g_sbw_gen, ready};
     *gpu = c->gpu; *cpu = d; g_ubp_ready = ready; return 1;
+}
+// DM_NVN_UB_PARTIAL controls keeping a pass open. CPU handle reads still need the queued updates even after a pass ends.
+static int ubp_get(uint64_t lo, uint64_t hi, uint64_t *gpu, const uint8_t **cpu) {
+    if (!ub_partial_on()) { g_ubp_why[0]++; return 0; }
+    return ubp_shadow(lo, hi, gpu, cpu);
 }
 void mtl_ubp_stats(uint64_t *made, uint64_t *reused, uint64_t *refused) { *made = g_ubp_made; *reused = g_ubp_reused; *refused = g_ubp_refused; }
 void mtl_ubp_why(uint64_t w[6]) { memcpy(w, g_ubp_why, sizeof g_ubp_why); }
@@ -29593,7 +29598,7 @@ slow:;
     int pe = pend_last(a, n);
     if (pe != -1) {
         uint64_t g; const uint8_t *p;
-        if (ubp_get(a, a + n, &g, &p)) { ubc_wait(g_ubp_ready); memcpy(out, p, n); return 1; }   // memory and the inline updates queued over it
+        if (ubp_shadow(a, a + n, &g, &p)) { ubc_wait(g_ubp_ready); memcpy(out, p, n); return 1; }   // memory and the inline updates queued over it
         int kind;
         if (pend_read_at(pe, a, n, out, &kind)) return 1;   // written by an inline update queued in this submission: its data
         RED_ONCE(47, "the uniform buffer holding bindless handles (stage %d slot %d +%#x) has GPU-side writes in this submission (%s): the current value is read", stage, reg, off,

@@ -14,7 +14,8 @@
 //     vertex buffers sit at slot 30 - binding;
 //     Compute shaders are kernels dispatched at their table row's local size on the same command buffer's compute encoder;
 //   · swapchain images are registered with the NVN layer's present path (mtl_ext_tex), which shows a frame once g_ev reaches the value of the frame's last submit.
-// Environment: DM_VK_LOG=1 logs object creation; DM_VK_CAPTURE=<dir> writes every SPIR-V module the game creates (sh_capture).
+// Environment: DM_VK_LOG=1 logs object creation; DM_VK_CAPTURE=<dir> writes every SPIR-V module the game creates (sh_capture); DM_VK_PASS_JOIN=0 gives every render pass
+// an encoder of its own (join_rp).
 #define VK_NO_PROTOTYPES
 #include "../../host/hle.h"
 #include "../nvn/nvn_mtl.h"
@@ -184,6 +185,7 @@ static pthread_mutex_t g_qmu = PTHREAD_MUTEX_INITIALIZER, g_done_mu = PTHREAD_MU
 static pthread_cond_t g_done_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t g_n_draw, g_n_pass, g_n_submit, g_n_copy, g_n_pso, g_n_disp, g_n_skip, g_n_skip_disp, g_n_comp_enc, g_mem_bytes;   // skipped draws / dispatches, and compute encoders created
 static _Atomic uint64_t g_n_resume;   // render encoders that resumed a split pass (t_vk_fan)
+static _Atomic uint64_t g_n_join;     // render passes drawn in the encoder of the pass before (join_rp)
 static _Atomic uint32_t g_fan_pipes;   // triangle-fan pipelines created: until there is one, no command buffer is scanned for fans (fan_prepare)
 static pthread_mutex_t g_ab_sampler_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSUInteger g_ab_sampler_count;
@@ -677,6 +679,7 @@ struct VkPipeline_T {
     int fan, restart;   // a triangle fan, drawn as a list (fan_arrays, fan_indexed), and its primitive restart
     int bias, dyn_bias, dyn_blend; float bias_c, bias_s, bias_cl; float blend[4]; uint32_t sref_f, sref_b;
     int db_ok, db_en, dyn_db, dbk; float db[2];   // depth bounds test (nvn_dbnd.h): format/rasterizer eligibility, pipeline enable, dynamic flag, and static resolved state
+    int stores;   // whether a graphics shader of it can write a buffer or an image: 0 not looked up yet, 1 no, 2 yes (pipe_stores)
     char keys[64]; int told;   // its shaders' keys, for the report of draws skipped (told: reported)
     uint32_t nviewport, eds;
     MTLViewport vp0, *vp; VkRect2D sc0, *sc;   // static state, with heap storage only for multiple viewports
@@ -2564,6 +2567,9 @@ typedef struct {
     // for a copy or dispatch in the middle of the pass and is resumed (loading the attachments) at the next draw
     MTLRenderPassDescriptor *rpd; const fmt_t *rt_color[8]; MTLStoreAction st_col[8], st_d, st_s; int cut;
     VkRect2D rp_area; id<MTLTexture> rp_res[8];   // deferred partial resolves until final end_rp
+    // Consecutive passes on the same attachments share an encoder (join_rp). held: the pass has ended and its encoder waits for the next command; joined: the encoder holds
+    // more than one pass, whose targets are rt_root, and join_chk: its next draw is checked against them whatever is bound; stored: a draw in it could write a buffer or image
+    int held, joined, join_chk, stored; __unsafe_unretained id<MTLTexture> rt_root[10]; uint32_t nroot;
     VkQueryPool aq; uint32_t aq_first;   // the occlusion query running (occ_start)
     uint32_t sdyn[3][2]; int sdyn_set[3], s_dirty;   // dynamic stencil compare mask / write mask / reference, front and back (C_STENCIL)
     float blend[4], bias[3], db[2], db_cur[2]; int have_blend, have_bias, have_db, db_live, d_dirty;   // dynamic blend constants, depth bias and depth bounds (C_DYN); db_live/db_cur: encoder's active bounds
@@ -2580,6 +2586,7 @@ static inline void re_state_reset(rs_t *s) {
     s->applied = NULL; s->cur_dss = nil; s->vp_dirty = s->sc_dirty = 1; s->db_live = 0;
     s->vb_dirty = 0x3fffu; s->res_dirty = ~0u; s->pc_dirty = ~0u;
     s->enc_cull = s->enc_wind = s->enc_fill = s->enc_clip = -1;
+    s->joined = s->join_chk = s->stored = 0;
 }
 // Reusable ring of shared staging slabs for transient push-descriptor argument buffers and small buffer updates (under g_qmu).
 enum { VK_ARENA_N = 64, VK_ARENA_SLAB = 256u << 10 };
@@ -2718,7 +2725,102 @@ static void resume_rp(rs_t *s) { load_rp(s); reopen_rp(s); }
 // DontCare load stores whatever the tiles held (t_vk_dontcare; docs/reference/rendering.md, "Attachments opened with LOAD_OP_DONT_CARE")
 static void clear_attachment_rects(rs_t *s, const VkClearAttachment *a, const VkClearRect *rects, uint32_t n);
 static MTLStoreAction store_a(VkAttachmentStoreOp o) { return o == VK_ATTACHMENT_STORE_OP_DONT_CARE ? MTLStoreActionDontCare : MTLStoreActionStore; }
+// Consecutive render passes on the same attachments, each loading what the one before stored, are drawn in one encoder. Kingdom Hearts II draws each effect as a pass of its own,
+// one draw on the full-screen multisampled colour and depth, 100 to 300 times a frame: with an encoder each, a tile GPU loads and stores both targets every time (issue 1026).
+// At its end a pass that could go on this way is held: its encoder stays open over the commands that only set state (sets_state). Any other command ends it with the pass's own
+// store actions, and so does a pass that does not match. What a later pass could read of an earlier one ends the encoder first: resolves and copies are such commands, a
+// draw that samples one of the targets splits it (samples_target), and a pass whose shaders can write buffers or images is not held, because Metal orders those writes between
+// encoders only. A running occlusion query keeps an encoder per pass
+static id<MTLTexture> tex_root(id<MTLTexture> t) { for (id<MTLTexture> p; (p = t.parentTexture);) t = p; return t; }
+static int same_target(id<MTLTexture> a, id<MTLTexture> b) {   // two views of the same level and layer in the same format are one target
+    if (a == b) return 1;
+    id<MTLTexture> p = a.parentTexture;
+    return p && p == b.parentTexture && a.pixelFormat == b.pixelFormat && a.textureType == b.textureType &&
+           a.parentRelativeLevel == b.parentRelativeLevel && a.parentRelativeSlice == b.parentRelativeSlice;
+}
+static int pipe_stores(VkPipeline p) {
+    if (p->stores) return p->stores == 2;
+    const shinfo *st[] = {p->vs, p->tc, p->te, p->gs, p->fs}; int yes = 0;
+    for (size_t k = 0; k < sizeof st / sizeof *st && !yes; k++)
+        for (int i = 0; st[k] && i < st[k]->nres && !yes; i++) {
+            const shres *r = &st[k]->res[i];
+            if (!r->kind || !strchr("btcBT", r->kind)) continue;
+            VkDescriptorSetLayout L = r->set < p->nset ? p->set[r->set] : NULL; int bi = L && r->binding < 128 ? L->idx[r->binding] : -1;
+            VkDescriptorType t = bi < 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : L->b[bi].type;   // not in the layout: taken as one it can write
+            yes = t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC || t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                  t == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        }
+    p->stores = yes ? 2 : 1; return yes;
+}
+static int sets_state(uint32_t op) {   // commands that only change what the next draw uses
+    switch (op) {
+        case C_PIPE: case C_SETS: case C_VB: case C_IB: case C_VP: case C_SC: case C_VPC: case C_SCC: case C_PUSH: case C_STENCIL: case C_DYN: case C_EDS: return 1;
+    }
+    return 0;
+}
+static int hold_rp(rs_t *s) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_PASS_JOIN"); on = !e || atoi(e) != 0; }
+    MTLRenderPassDescriptor *d = s->rpd;
+    if (!on || !s->re || s->stored || s->aq || s->rt_layers != 1 || d.depthAttachment.resolveTexture) return 0;
+    for (int i = 0; i < 8; i++) if (s->rp_res[i] || d.colorAttachments[i].resolveTexture) return 0;
+    return 1;
+}
+static void finish_rp(rs_t *s) { end_rp(s, 1); s->cut = 0; s->rpd = nil; s->held = 0; }
+static int join_rp(rs_t *s, const c_brp *c) {
+    VkRenderPass rp = c->rp; VkFramebuffer fb = c->fb; MTLRenderPassDescriptor *d = s->rpd;
+    uint32_t w = fb->w, h = fb->h, n = 0; id<MTLTexture> root[10];
+    MTLStoreAction col[8], sd = s->st_d, ss = s->st_s;
+    if (fb->layers != 1) return 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        int a = i < rp->ncol ? rp->col[i] : -1; id<MTLTexture> t = a >= 0 && (uint32_t)a < fb->n ? fb->v[a]->tex : nil, o = d.colorAttachments[i].texture;
+        col[i] = s->st_col[i];
+        if (!t && !o) continue;
+        if (!t || !o || !same_target(t, o)) return 0;
+        const ratt *at = &rp->att[a];
+        if (at->load == VK_ATTACHMENT_LOAD_OP_CLEAR || rp->res[i] >= 0 || fmt_of(at->fmt) != s->rt_color[i]) return 0;
+        w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
+        col[i] = rect_covers_tex(c->area, t, 0) ? store_a(at->store) : MTLStoreActionStore;
+        root[n++] = tex_root(t);
+    }
+    int a = rp->depth; const ratt *at = a >= 0 && (uint32_t)a < fb->n ? &rp->att[a] : NULL; const fmt_t *f = at ? fmt_of(at->fmt) : NULL;
+    id<MTLTexture> t = at ? fb->v[a]->tex : nil, od = d.depthAttachment.texture, os = d.stencilAttachment.texture;
+    int has_d = f && fmt_has_depth(f), has_s = f && fmt_has_stencil(f);
+    if (has_d != (od != nil) || has_s != (os != nil)) return 0;
+    if ((has_d && (at->load == VK_ATTACHMENT_LOAD_OP_CLEAR || !same_target(t, od))) || (has_s && (at->sload == VK_ATTACHMENT_LOAD_OP_CLEAR || !same_target(t, os)))) return 0;
+    if (t) {
+        w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
+        int full = rect_covers_tex(c->area, t, 0);
+        sd = full ? store_a(at->store) : MTLStoreActionStore; ss = full ? store_a(at->sstore) : MTLStoreActionStore;
+        root[n++] = tex_root(t);
+    }
+    if (!n || w != s->rt_w || h != s->rt_h) return 0;
+    for (uint32_t i = 0; i < n; i++) if (root[i].buffer) return 0;   // a linear image: shaders can also read its memory as a buffer
+    for (uint32_t i = 0; i < n; i++) s->rt_root[i] = root[i];
+    memcpy(s->st_col, col, sizeof col); s->st_d = sd; s->st_s = ss;
+    s->nroot = n; s->rp_area = c->area; s->joined = s->join_chk = 1; g_n_join++;
+    return 1;
+}
+// Whether the next draw samples a target of the joined encoder: it must read what the earlier passes stored, which is still in the encoder's tiles
+static int samples_target(rs_t *s, VkPipeline p) {
+    const shinfo *st[] = {p->vs, p->tc, p->te, p->gs, p->fs}; uint32_t looked = 0;
+    for (size_t k = 0; k < sizeof st / sizeof *st; k++)
+        for (int i = 0; st[k] && i < st[k]->nres; i++) {
+            const shres *r = &st[k]->res[i];
+            if (!r->kind || !strchr("tcT", r->kind)) continue;
+            VkDescriptorSet ds = r->set < 8 ? s->set[r->set].s : NULL; int bi = ds && r->binding < 128 ? ds->L->idx[r->binding] : -1;
+            if (bi < 0) continue;
+            const lbind *lb = &ds->L->b[bi]; uint32_t n = umin(r->count, lb->count);
+            if ((looked += n) > 256) return 1;   // a large array: not worth looking through for each draw
+            for (uint32_t j = 0; j < n; j++) {
+                id<MTLTexture> t = ds->d[lb->base + j].tex; if (!t) continue;
+                t = tex_root(t);
+                for (uint32_t m = 0; m < s->nroot; m++) if (s->rt_root[m] == t) return 1;
+            }
+        }
+    return 0;
+}
 static void begin_rp(rs_t *s, const c_brp *c) {
+    if (s->held) { s->held = 0; if (join_rp(s, c)) return; }
     end_blit(s); end_comp(s);
     end_rp(s, 1); s->cut = 0;
     for (int i = 0; i < 8; i++) s->rp_res[i] = nil;
@@ -3153,7 +3255,12 @@ static void apply_viewports(rs_t *s, VkPipeline p) {
         s->sc_dirty = 0;
     }
 }
+static int vert_stage_of(VkPipeline p) { return p->geom ? ST_GEOM : p->input_points ? ST_TESS_EVAL : ST_VERT; }   // the stage its render pipeline takes vertices from
 static int pre_draw(rs_t *s) {
+    if (s->joined && s->re && s->pipe && (s->join_chk || s->applied != s->pipe || (s->res_dirty & (1u << vert_stage_of(s->pipe) | 1u << ST_FRAG)))) {
+        s->join_chk = 0;
+        if (samples_target(s, s->pipe)) { end_rp(s, 0); s->cut = 1; }
+    }
     if (!s->re && s->cut) resume_rp(s);
     VkPipeline p = s->pipe; id<MTLRenderCommandEncoder> re = s->re;
     if (!re) { RED1("draw outside a render pass"); return 0; }
@@ -3193,7 +3300,7 @@ static int pre_draw(rs_t *s) {
             if (old->vp != p->vp && (!old->vp || !p->vp || memcmp(old->vp, p->vp, p->nviewport * sizeof *p->vp))) s->vp_dirty = 1;
             if (old->sc || p->sc) s->sc_dirty = 1;
         }
-        s->res_dirty = ~0u; s->pc_dirty = ~0u;
+        s->res_dirty = ~0u; s->pc_dirty = ~0u; s->stored |= pipe_stores(p);
         if (!old || old->vb_mask != p->vb_mask || ((old->eds ^ p->eds) & EDS_STRIDE) ||
             memcmp(old->vb_slot, p->vb_slot, sizeof p->vb_slot) ||
             ((p->eds & EDS_STRIDE) && memcmp(old->vb_stride, p->vb_stride, sizeof p->vb_stride)))
@@ -3247,7 +3354,7 @@ static int pre_draw(rs_t *s) {
     }
     if (s->vp_dirty || s->sc_dirty) apply_viewports(s, p);
     const shinfo *vert = p->geom ? p->gs : p->input_points ? p->te : p->vs;
-    int vert_stage = p->geom ? ST_GEOM : p->input_points ? ST_TESS_EVAL : ST_VERT;
+    int vert_stage = vert_stage_of(p);
     if (s->res_dirty & (1u << vert_stage)) {
         bind_res(s, p, vert, vert_stage);
         if (!bind_args(s, p, vert, vert_stage)) return 0;
@@ -4124,10 +4231,11 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
     s->cmd_end = cb->buf + cb->n;
     for (size_t o = 0; o < cb->n;) {
         const chdr *h = (const chdr *)(cb->buf + o); const void *c = h + 1; o += h->size; s->cmd = h;
+        if (s->held && h->op != C_BRP && !sets_state(h->op)) finish_rp(s);
         switch (h->op) {
             case C_BRP: begin_rp(s, c); break;
             case C_BREND: begin_rend(s, c); break;
-            case C_ERP: end_rp(s, 1); s->cut = 0; s->rpd = nil; break;
+            case C_ERP: if (hold_rp(s)) s->held = 1; else finish_rp(s); break;
             case C_PIPE: { const c_pipe *x = c; if (x->compute) s->cpipe = x->p; else s->pipe = x->p; break; }
             case C_SETS: {
                 const c_sets *x = c; uint32_t k = 0; replay_set *sets = x->compute ? s->cset : s->set;
@@ -4468,6 +4576,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
 }
 static void replay(rs_t *s, VkCommandBuffer cb) {
     replay_ops(s, cb);
+    if (s->held) finish_rp(s);
     if (s->re || s->cut) { RED1("render pass not ended when the command buffer ended"); end_rp(s, 1); s->cut = 0; }
     end_blit(s); end_comp(s);
     free(s->fj); s->fj = NULL; s->nfj = s->fjcap = 0; s->fan_out = nil;
@@ -4952,13 +5061,13 @@ VKB(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR sc, uint64_t tim
 }
 static uint64_t g_frames;
 static void frame_end(void) {
-    static uint64_t pd, pp, ps, pc, pdisp, pq, psdisp;
-    uint64_t f = ++g_frames, dr = g_n_draw, pa = g_n_pass, su = g_n_submit, co = g_n_copy, di = g_n_disp, sk = g_n_skip, sd = g_n_skip_disp;
+    static uint64_t pd, pp, pj, ps, pc, pdisp, pq, psdisp;
+    uint64_t f = ++g_frames, dr = g_n_draw, pa = g_n_pass, jo = g_n_join, su = g_n_submit, co = g_n_copy, di = g_n_disp, sk = g_n_skip, sd = g_n_skip_disp;
     if (f <= 3 || f % 300 == 0)
-        VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu, submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu, buffer memory %.1f MB",
+        VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu (and %llu joined to the one before), submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu, buffer memory %.1f MB",
              (unsigned long long)f, (unsigned long long)(dr - pd), (unsigned long long)(sk - pq), (unsigned long long)(di - pdisp), (unsigned long long)(sd - psdisp),
-             (unsigned long long)(pa - pp), (unsigned long long)(su - ps), (unsigned long long)(co - pc), (unsigned long long)(f <= 3 ? 1 : 300), (unsigned long long)g_n_pso, g_mem_bytes / 1048576.0);
-    if (f <= 3 || f % 300 == 0) { pd = dr; pp = pa; ps = su; pc = co; pdisp = di; pq = sk; psdisp = sd; }
+             (unsigned long long)(pa - pp), (unsigned long long)(jo - pj), (unsigned long long)(su - ps), (unsigned long long)(co - pc), (unsigned long long)(f <= 3 ? 1 : 300), (unsigned long long)g_n_pso, g_mem_bytes / 1048576.0);
+    if (f <= 3 || f % 300 == 0) { pd = dr; pp = pa; pj = jo; ps = su; pc = co; pdisp = di; pq = sk; psdisp = sd; }
     dm_guest_frame_tick();
 }
 VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {

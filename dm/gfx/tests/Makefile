@@ -1165,6 +1165,13 @@ t_vk_dontcare: $(OBJ_DIR)/vk/t/t_vk_dontcare.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 # The validation layer fills every DontCare load with a pattern, so a DontCare load fails the check whatever the tile memory happens to hold
 check_t_vk_dontcare: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1
+# Consecutive passes on the same attachments share a render encoder (Kingdom Hearts II's effects), and draw the same with DM_VK_PASS_JOIN=0
+t_vk_pass_join: $(OBJ_DIR)/vk/t/t_vk_pass_join.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_vk_pass_join
+check_t_vk_pass_join: t_vk_pass_join
+	MTL_DEBUG_LAYER=1 ./t_vk_pass_join
+	MTL_DEBUG_LAYER=1 ./t_vk_pass_join --off
 # A Vulkan 1D image is a one-row 2D texture: drawn into, mipmapped, layered and depth, under the validation layer that aborts on each with a Metal 1D texture
 # Swap chain images are released once the presents that showed them are done, over more recreations than the window-texture list holds
 t_vk_swapchain_life: $(OBJ_DIR)/vk/t/t_vk_swapchain_life.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)

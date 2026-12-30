@@ -1862,14 +1862,26 @@ def scan_nup(paths, want=None, program=None, packed_with=None):
     return app, {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n}
 
 
-def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP (k: its base or an update package) into the layout extract makes; the code modules and the image are kept while unchanged
-    dst = ex / name; part = dst / 'RomFS.img.part'
+def romfs_progress(dst, siblings):
+    # Both packers write the main image, then siblings by program index. Later images can still be from a previous build.
+    parts = [dst / 'RomFS.img.part'] + [dst / pack_nup.PROGRAMS / f'{i}.img.part' for i in sorted(siblings)]
     def poll():
-        try: return {'done': part.stat().st_size}
-        except OSError: return None
+        for i, part in enumerate(parts):
+            try: size = part.stat().st_size
+            except OSError: continue
+            return {'done': size + sum(p.with_suffix('').stat().st_size for p in parts[:i])}
+    return poll
+
+
+def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP (k: its base or an update package) into the layout extract makes; the code modules and the image are kept while unchanged
+    dst = ex / name
     try:
-        PROG.stage(f'unpack {name}', poll=poll, unit='B', total=pack_nup.romfs_bytes(n, k, base) if total is None else total, est=True)
-        how = pack_nup.pack_version(n, k, base, app, dst, say=lambda s: None, step=lambda s: PROG.set(step=s), note=say)
+        if total is None: total = pack_nup.romfs_bytes(n, k, base)
+        PROG.stage(f'unpack {name}', poll=romfs_progress(dst, pack_nup.sibling_romfs(n, k)), unit='B', total=total, est=True)
+        def step(s):
+            if s == 'unpacking': PROG.set(step=s, unit='B', total=total, est=True)
+            else: PROG.set(step=s)
+        how = pack_nup.pack_version(n, k, base, app, dst, say=lambda s: None, step=step, note=say)
     except pack_nup.Error as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B') + {'kept': ', reused (inputs unchanged)', 'verified': ', reused (image checked)'}.get(how, ''))
     return dst
@@ -2010,13 +2022,10 @@ def scan_dump(dump, want=None, package='', program=None, packed_with=None):
 
 
 def extract_dump(ex, name, src, app, total=None, under=None, siblings=None):   # one version of a dump folder (src: base/, updates/<version>/, or game_switch*/) into the layout extract makes; the code modules and the image are kept while unchanged
-    dst = ex / name; part = dst / 'RomFS.img.part'
-    def poll():
-        try: return {'done': part.stat().st_size}
-        except OSError: return None
+    dst = ex / name
     if total is None:
         total = (pack_dump.layered_size(under, src / 'romfs') if under is not None else tree_size(src / 'romfs')[1]) + sum(tree_size(d)[1] for d in (siblings or {}).values())
-    PROG.stage(f'pack {name}', poll=poll, unit='B', total=total, est=True)
+    PROG.stage(f'pack {name}', poll=romfs_progress(dst, siblings or {}), unit='B', total=total, est=True)
     try: pack_dump.pack_version(src, app, dst, say=lambda s: None, under=under, siblings=siblings)
     except pack_dump.Error as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B'))

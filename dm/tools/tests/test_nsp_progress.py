@@ -270,6 +270,87 @@ class Json(unittest.TestCase):
         self.prog.mode = 'lines'; nsp.say_game(1, 'Zelda', '1.0', 'b', Path('/b/z.ipa'), None)   # the human modes get only the message
         self.assertNotIn('"ev"', self.out.getvalue().splitlines()[-1])
 
+    def test_extract_nup_keeps_byte_total_on_unpacking_and_counts_siblings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = Path(tmp) / 'extract'
+            watched = []
+            real_watch = self.prog.watch
+            def capture_watch(poll):
+                watched.append(poll); real_watch(poll)
+            def apply_poll():
+                r = watched[-1]()
+                if r: self.now += 1; self.prog.set(**r)
+                return r
+            counts = []
+            def fake_pack(n, k, base, app, dst, say=None, step=lambda s: None, note=None):
+                progs = dst / nsp.pack_nup.PROGRAMS
+                progs.mkdir(parents=True)
+                (progs / '2.img').write_bytes(b'x' * 9999)   # stale later image from an earlier build
+                step('checking the image')
+                self.assertIsNone(apply_poll())
+                step('unpacking')
+                (dst / 'RomFS.img.part').write_bytes(b'a' * 1000)
+                apply_poll()
+                counts.append(self.prog._count(self.prog.cur))
+                (dst / 'RomFS.img.part').unlink()
+                (dst / 'RomFS.img').write_bytes(b'a' * 1500)
+                self.assertIsNone(apply_poll())
+                step('unpacking')
+                (progs / '0.img.part').write_bytes(b'b' * 500)
+                apply_poll()
+                (progs / '0.img.part').unlink()
+                (progs / '0.img').write_bytes(b'b' * 1000)
+                (progs / '2.img.part').write_bytes(b'c' * 300)
+                apply_poll()
+                (progs / '2.img.part').unlink()
+                (progs / '2.img').write_bytes(b'c' * 1500)
+                return 'packed'
+            with mock.patch.object(self.prog, 'watch', side_effect=capture_watch), \
+                 mock.patch.object(nsp.pack_nup, 'sibling_romfs', return_value={2: [], 0: []}), \
+                 mock.patch.object(nsp.pack_nup, 'romfs_bytes', side_effect=AssertionError('sized twice')), \
+                 mock.patch.object(nsp.pack_nup, 'pack_version', side_effect=fake_pack):
+                nsp.extract_nup(ex, 'v0', object(), None, 0x0400, object(), total=4000)
+        by_step = [(e['step'], e['done'], e['total'], e['unit'], e['est'], e['frac']) for e in self.events('progress')]
+        self.assertIn(('checking the image', None, None, '', False, None), by_step)
+        unpack = [row for row in by_step if row[0] == 'unpacking' and row[1] is not None]
+        self.assertEqual(unpack, [
+            ('unpacking', 1000, 4000, 'B', True, 0.25),
+            ('unpacking', 2000, 4000, 'B', True, 0.5),
+            ('unpacking', 2800, 4000, 'B', True, 0.7),
+        ])
+        self.assertEqual(counts, ['1.0/~3.9 KB'])
+
+    def test_extract_dump_counts_sibling_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = Path(tmp) / 'extract'
+            watched = []
+            real_watch = self.prog.watch
+            def capture_watch(poll):
+                watched.append(poll); real_watch(poll)
+            def apply_poll():
+                r = watched[-1]()
+                if r: self.now += 1; self.prog.set(**r)
+                return r
+            def fake_pack(src, app, dst, say=None, under=None, siblings=None):
+                progs = dst / nsp.pack_nup.PROGRAMS
+                progs.mkdir(parents=True)
+                (dst / 'RomFS.img.part').write_bytes(b'a' * 600)
+                apply_poll()
+                (dst / 'RomFS.img.part').unlink()
+                (dst / 'RomFS.img').write_bytes(b'a' * 1000)
+                (progs / '0.img.part').write_bytes(b'b' * 500)
+                apply_poll()
+                (progs / '0.img.part').unlink()
+                (progs / '0.img').write_bytes(b'b' * 2000)
+            with mock.patch.object(self.prog, 'watch', side_effect=capture_watch), \
+                 mock.patch.object(nsp.pack_dump, 'pack_version', side_effect=fake_pack):
+                nsp.extract_dump(ex, 'v0', Path(tmp), 0x0400, total=3000, siblings={0: Path(tmp)})
+        counts = [(e['done'], e['total'], e['unit'], e['est'], e['frac']) for e in self.events('progress') if e['done'] is not None]
+        self.assertEqual(counts, [
+            (600, 3000, 'B', True, 0.2),
+            (1500, 3000, 'B', True, 0.5),
+        ])
+
 class ShadersStale(unittest.TestCase):
     """build_shaders tells a front end (event shaders_stale, json mode) that cached libraries cannot be reused, once, before it rebuilds them"""
     class Stop(Exception): pass

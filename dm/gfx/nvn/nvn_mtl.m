@@ -44227,7 +44227,7 @@ static void shot(id<MTLTexture> src, const char *path, int screen, const int cro
     if (dst) CFRelease(dst); if (url) CFRelease(url); CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs);
     MLOG("screenshot %zux%zu format %lu → %s %s", w, h, (unsigned long)read.pixelFormat, path, ok ? "ok" : "failed");
 }
-// ---------- DM_NVN_TEXDUMP=frame number:path (%d in the path is replaced with "index*100+mip level"): save each color render target used by that frame as an image ----------
+// ---------- DM_NVN_TEXDUMP=frame number:path (see td_target_path for %d): save each color render target used by that frame as an image ----------
 // Diagnostic: before the first render pass of the next frame is opened, wait for the GPU to finish, then draw each one (the mip level used by that frame) by full-screen sampling into RGBA8 and save as PNG (float formats are clamped to [0,1])
 static long g_td_frame = -2; static const char *g_td_path; static NSMutableArray *g_td_list; static int g_td_done;
 // DM_NVN_TEXDUMP=layers=<n>:path: the first frame with at least n draws into single layers of small (at most 64x64) array or cube texture levels, counted per pass or slice-merged layer
@@ -44332,6 +44332,22 @@ void dm_gfx_texdump_next(const char *path) {
     if (g_td_frame == -2) td_note(nil, 0);   // read DM_NVN_TEXDUMP first, so it does not override the request
     g_td_path = strdup(path); g_td_list = [NSMutableArray array]; g_td_done = 0; g_td_frame = (long)atomic_load(&g_cur_frame) + 1;
 }
+// The decimal index has one digit each for layer and mip. Layer 10 would overwrite the next texture's layer 0.
+static int td_target_path(char *path, size_t cap, uint64_t ser, NSUInteger sl, NSUInteger lv, int pass) {
+    if (pass < 0 && sl < 10 && lv < 10 && ser <= (INT_MAX - sl * 10 - lv) / 100)
+        return (size_t)snprintf(path, cap, g_td_path, (int)(ser * 100 + sl * 10 + lv)) < cap;
+    size_t n = snprintf(path, cap, g_td_path, 0);
+    if (n >= cap) return 0;
+    char tail[80];
+    if (pass >= 0) snprintf(tail, sizeof tail, "_s%03d_%llu_%lu", pass, (unsigned long long)ser, (unsigned long)lv);
+    else snprintf(tail, sizeof tail, "_t%llu_l%lu_m%lu", (unsigned long long)ser, (unsigned long)sl, (unsigned long)lv);
+    size_t len = strlen(tail);
+    if (n + len >= cap) return 0;
+    char *slash = strrchr(path, '/'), *dot = strrchr(slash ? slash + 1 : path, '.');
+    if (!dot) dot = path + n;
+    memmove(dot + len, dot, strlen(dot) + 1); memcpy(dot, tail, len);
+    return 1;
+}
 static void td_dump(void) {
     g_td_done = 1;
     rp_end(); enc_close_blit();
@@ -44377,19 +44393,20 @@ static void td_dump(void) {
     int snapraw = sr && *sr && strcmp(sr, "0") && strcmp(sr, "off");
     for (NSArray *e in g_td_list) {
         id<MTLTexture> t = e[0]; uint64_t ser = [e[1] unsignedLongLongValue]; NSUInteger lv = [e[2] unsignedIntegerValue], sl = [e[3] unsignedIntegerValue];
-        // 2D arrays are saved by the attached layer (file index ser*100 + layer*10 + level; layer 0 is named like 2D)
         if (t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray) { MLOG("[texdump] ser=%llu type %lu skipped", ser, (unsigned long)t.textureType); continue; }
+        char path[1024];
+        if (!td_target_path(path, sizeof path, ser, sl, lv, -1)) { MLOG("[RED] TEXDUMP path too long for ser=%llu", ser); continue; }
         size_t bpp = snapraw ? mtl_pf_bytes(t.pixelFormat) : 0;
         if (snapraw && !bpp) MLOG("[texdump] ser=%llu format %lu unsupported for SNAPRAW, skipping raw file", ser, (unsigned long)t.pixelFormat);
         if (bpp) {   // Also save the raw bytes (converting an HDR target to an 8-bit image truncates; first-line text header: width height format bytes-per-row)
             NSUInteger rw = MAX(t.width >> lv, 1u), rh = MAX(t.height >> lv, 1u);
             id<MTLBuffer> rb = [g_dev newBufferWithLength:rw * rh * bpp options:MTLResourceStorageModeShared];
             id<MTLCommandBuffer> rc = q_cb(); id<MTLBlitCommandEncoder> bb = [rc blitCommandEncoder];
-            [bb copyFromTexture:t sourceSlice:0 sourceLevel:lv sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(rw, rh, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:rw * bpp destinationBytesPerImage:rw * rh * bpp];
+            [bb copyFromTexture:t sourceSlice:sl sourceLevel:lv sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(rw, rh, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:rw * bpp destinationBytesPerImage:rw * rh * bpp];
             [bb endEncoding]; [rc commit]; [rc waitUntilCompleted];
-            char rp_[1024]; snprintf(rp_, sizeof rp_, g_td_path, (int)(ser * 100 + lv));
-            if (e.count > 4) { char tail[64]; snprintf(tail, sizeof tail, "_s%03d", [e[4] intValue]); strlcat(rp_, tail, sizeof rp_); }   // TEXSNAP copies of one target: one file per pass
-            strlcat(rp_, ".raw", sizeof rp_);
+            char rp_[sizeof path + 20];
+            if (e.count > 4) snprintf(rp_, sizeof rp_, "%s_s%03d.raw", path, [e[4] intValue]);
+            else snprintf(rp_, sizeof rp_, "%s.raw", path);
             FILE *f = fopen(rp_, "wb"); if (f) { fprintf(f, "%lu %lu %lu %zu\n", (unsigned long)rw, (unsigned long)rh, (unsigned long)t.pixelFormat, rw * bpp); fwrite(rb.contents, 1, rw * rh * bpp, f); fclose(f); }
         }
         id<MTLTexture> v = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(lv, 1) slices:NSMakeRange(sl, 1)];
@@ -44403,9 +44420,7 @@ static void td_dump(void) {
         id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
         [en setRenderPipelineState:ps]; [en setFragmentTexture:v atIndex:0]; [en setFragmentSamplerState:sp atIndex:0];
         [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
-        char path[1024]; snprintf(path, sizeof path, g_td_path, (int)(ser * 100 + sl * 10 + lv));
-        if (e.count > 4) { snprintf(path, sizeof path, g_td_path, 0); char *dot = strrchr(path, '.'); char ext[16] = ""; if (dot) { strlcpy(ext, dot, sizeof ext); *dot = 0; }
-            char tail[64]; snprintf(tail, sizeof tail, "_s%03d_%llu_%lu%s", [e[4] intValue], (unsigned long long)ser, (unsigned long)lv, ext); strlcat(path, tail, sizeof path); }   // TEXSNAP copy
+        if (e.count > 4 && !td_target_path(path, sizeof path, ser, sl, lv, [e[4] intValue])) { MLOG("[RED] TEXSNAP path too long for ser=%llu", ser); continue; }
         MLOG("[texdump] ser=%llu lv=%lu layer %lu format %lu %lux%lu", ser, (unsigned long)lv, (unsigned long)sl, (unsigned long)t.pixelFormat, (unsigned long)w, (unsigned long)h);
         shot(o, path, 0, NULL);
     }

@@ -263,7 +263,61 @@ static int bench_case(void) {
     mtl_drain(); return 0;
 }
 
+static int apple_case(void) {
+    setenv("DM_FRAMEGEN", "2", 1);
+    setenv("DM_PRESENT_HZ", "0", 1);
+    setenv("DM_PRESENT_LINK", "0", 1);
+    g_sw = 1280; g_sh = 720;
+    mtl_init();
+    if (![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g_dev]) {
+        CHECK("unsupported Apple interpolation falls back to nxnative", fg_on() && !g_fg_apple);
+        puts("Apple GPU readback skipped on unsupported device");
+        return failed != 0;
+    }
+    g_test_layer = [CAMetalLayer layer];
+    g_test_layer.device = g_dev;
+    g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    CHECK("Apple interpolation requested", fg_on() && g_fg_apple);
+    id<MTL4FXFrameInterpolator> previous = nil;
+    for (int size = 0; size < 2; size++) {
+        if (size) { g_sw = 960; g_sh = 540; }
+        g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh);
+        mtl_present_layer(g_sw, g_sh);
+        for (int i = 0; i < 7; i++) {
+            g_sb_obj = i * 8;
+            tex_t t = sb_tex(i * 8, size * 7 + i);
+            present_enqueue(&t, 1.0 / 30, NULL, 0, 0, NULL);
+            mtl_present_flush();
+            copied();
+            int k = last_slot();
+            if (i < 2) CHECK("startup or resize holds original frames", !g_snap[k].gen_ok);
+        }
+        int k = last_slot();
+        id<MTLTexture> generated = g_snap[k].gen;
+        CHECK("Apple scaler created for drawable size", g_fi && g_fi != previous &&
+              g_fi.outputWidth == (NSUInteger)g_sw && g_fi.outputHeight == (NSUInteger)g_sh);
+        CHECK("Apple generated frame is publishable at the current size", g_snap[k].gen_ok &&
+              g_fi_pin[k] == g_fi && generated.width == (NSUInteger)g_sw && generated.height == (NSUInteger)g_sh);
+        if (g_snap[k].gen_ok && generated.width == (NSUInteger)g_sw && generated.height == (NSUInteger)g_sh) {
+            mtl_drain();
+            uint8_t *pixels = sb_read(generated);
+            double lo = 1, hi = 0;
+            for (int y = 0; y < g_sh; y += 8) for (int x = 0; x < g_sw; x += 8) {
+                double luma = sb_luma(pixels, x, y);
+                lo = fmin(lo, luma); hi = fmax(hi, luma);
+            }
+            free(pixels);
+            CHECK("GPU readback has contrast", hi - lo > 0.25 && hi > 0.5);
+        }
+        previous = g_fi;
+    }
+    mtl_drain();
+    printf("Apple frame generation: %d checks, %d failed\n", checks, failed);
+    return failed != 0;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
+    if (argc > 1 && !strcmp(argv[1], "apple")) return apple_case();
     if (argc > 1 && !strcmp(argv[1], "size")) return size_case();
     if (argc > 1 && !strcmp(argv[1], "stab")) return stab_case();
     if (argc > 1 && !strcmp(argv[1], "bench")) return bench_case();

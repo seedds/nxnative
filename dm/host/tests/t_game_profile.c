@@ -29,6 +29,7 @@ int main(void) {
     unsetenv("DM_PROGRAM");
     CHECK(DM_GAME_SHARED_FONT_TTF == -1, "default shared_font_ttf is unset (-1)");
     CHECK(DM_GAME_NVN_API_MAJOR == 0, "default nvn_api_major is unset (0)");
+    CHECK(DM_GAME_CLOCK_POLL == 0, "default clock_poll is off");
     CHECK(dm_game_program_count() == 1, "default program count is 1");
     CHECK(!dm_game_is_loaded_from_file(), "not loaded from file initially");
     CHECK(!strcmp(DM_GAME_APP_TITLE_ID, "0000000000002000"), "default app title_id");
@@ -57,6 +58,7 @@ int main(void) {
         "fps_max\t120\n"
         "fps_target\t60\n"
         "fps_hold\t0\n"
+        "clock_poll\t1\n"
         "shared_font_ttf\t1\n"
         "nvn_api_major\t53\n"
         "nvn_api_minor\t313\n"
@@ -77,6 +79,7 @@ int main(void) {
     CHECK(!strcmp(DM_GAME_ROMFS_MARKER, "System/Boot"), "romfs_marker");
     CHECK(DM_GAME_MEM_RESERVE == 0x180000000ull && DM_GAME_MEM_ALIAS == 0x20000000ull && DM_GAME_MEM_ALIAS_ALIGN == 0x40000000ull, "memory fields");
     CHECK(DM_GAME_MEM_39BIT == 1 && DM_GAME_FPS_MAX == 120 && DM_GAME_FPS_TARGET == 60 && DM_GAME_FPS_HOLD == 0, "fps/39bit");
+    CHECK(DM_GAME_CLOCK_POLL == 1, "clock_poll");
     CHECK(DM_GAME_SHARED_FONT_TTF == 1, "shared_font_ttf override");
     CHECK(DM_GAME_NVN_API_MAJOR == 53 && DM_GAME_NVN_API_MINOR == 313, "nvn_api override");
     CHECK(DM_GAME_SHADER_KEY_SKIP_OFF == 0x770u && DM_GAME_SHADER_KEY_SKIP_LEN == 0x78u, "shader_key_skip");

@@ -242,6 +242,8 @@ def resolve_profile(g):
     if g.get('enc_thread', ''): print(f'{g.id}: enc_thread is ignored: Metal encoding runs on its own thread for every game (DM_NVN_ENC_THREAD=0 turns it off)', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
     cp = g.get('core_preempt', 'off')   # same-core preemption approximation (hle_thread.c): on / off
     if cp not in ('on', 'off'): sys.exit(f'{g.id}: core_preempt must be on or off: {cp}')
+    ck = g.get('clock_poll', 'off')   # a loop that only reads the clock sleeps between its reads (hle_thread.c dm_clock_poll): on / off
+    if ck not in ('on', 'off'): sys.exit(f'{g.id}: clock_poll must be on or off: {ck}')
     if g.get('alloc_big_align', ''): print(f'{g.id}: alloc_big_align is ignored: the host aligns StandardAllocator blocks of 64 KB or more to 64 KB for every game', file=sys.stderr)
     sf = g.get('shared_font', 'bfttf')   # what the shared-font address points at (hle_sdk16.c): bfttf = 8-byte header + TTF, ttf = the TTF alone
     if sf not in ('bfttf', 'ttf'): sys.exit(f'{g.id}: shared_font must be bfttf or ttf: {sf}')
@@ -316,6 +318,7 @@ def resolve_profile(g):
         'snowdrop_64k': sp_mb[2] << 20,
         'present_display': int(pi == 'display'),
         'core_preempt': int(cp == 'on'),
+        'clock_poll': int(ck == 'on'),
         'fps_target': int(ft),
         'fps_max': int(fm),
         'fps_hold': int(fh == 'on'),
@@ -347,7 +350,7 @@ _TSV_SCALAR_KEYS = (
     'mem_stack', 'app_pool', 'mem_used', 'sys_resource',
     'args', 'env', 'launch_param', 'mem_39bit', 'stdalloc_cap',
     'snowdrop_large', 'snowdrop_512k', 'snowdrop_64k', 'present_display',
-    'core_preempt', 'fps_target', 'fps_max', 'fps_hold',
+    'core_preempt', 'clock_poll', 'fps_target', 'fps_max', 'fps_hold',
     'ue_texture_pool', 'ue_fps_cvar', 'present_snap', 'pad_layout',
     'opmode', 'perf_boost', 'shader_key_skip_off', 'shader_key_skip_len',
     'invalidate_wait', 'upscaler_keys', 'upscaler_n',
@@ -419,6 +422,7 @@ def _header_macros(p):
         ('DM_GAME_SNOWDROP_64K', *u64(p['snowdrop_64k'])),
         ('DM_GAME_PRESENT_DISPLAY', *i32(p['present_display'])),
         ('DM_GAME_CORE_PREEMPT', *i32(p['core_preempt'])),
+        ('DM_GAME_CLOCK_POLL', *i32(p['clock_poll'])),
         ('DM_GAME_FPS_TARGET', *i32(p['fps_target'])),
         ('DM_GAME_FPS_MAX', *i32(p['fps_max'])),
         ('DM_GAME_FPS_HOLD', *i32(p['fps_hold'])),

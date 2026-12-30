@@ -3671,10 +3671,13 @@ static void tex_generate_mipmap(tex_t *t) {
     if (t->use >= g_serial) { pass_end(); cb = cb_get(); } else { cb = [g_q commandBuffer]; cb.label = @"gl mipmaps"; }
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     if (t->levels == 1 && umax(t->w, t->h) > 1) {
-        id<MTLTexture> old = t->tex; t->made = 0; t->tex = nil; t->defined = 0; t->slevels = MAXLV;
+        // slevels asks tex_make for every level. Left set, it would mark the texture as glTexStorage's, which the game may not give again
+        id<MTLTexture> old = t->tex; const int storage = t->slevels; t->made = 0; t->tex = nil; t->slevels = MAXLV;
         tex_make(t, old.storageMode == MTLStorageModePrivate);
+        t->slevels = storage; t->defined = (1 << t->levels) - 1;
         if (!t->tex) { [b endEncoding]; return; }
-        for (int f = 0; f < tex_faces(t); f++) [b copyFromTexture:old sourceSlice:f sourceLevel:0 toTexture:t->tex destinationSlice:f destinationLevel:0 sliceCount:1 levelCount:1];
+        [b copyFromTexture:old sourceSlice:0 sourceLevel:0 toTexture:t->tex destinationSlice:0 destinationLevel:0
+                sliceCount:t->target == GL_TEXTURE_2D_ARRAY ? t->d : (uint32_t)tex_faces(t) levelCount:1];
         t->gen++;
     }
     if (t->levels > 1) [b generateMipmapsForTexture:t->tex];

@@ -3344,6 +3344,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `make -C dm/gfx/tests GAME=010024601BB16000 check_t_gl_imports` (`test_teximage3d_mipmaps`): multi-level 2D arrays, NULL allocation followed by `glTexSubImage3D` before the next mip level, multi-level 3D volumes, and immutable storage rejection.
 - **Found on:** [Tomb Raider IV-VI Remastered](../../dm/games/0100BC101C896000/README.md) 1.0.4 (Tomb Raider VI: The Angel of Darkness).
 
+### `glGenerateMipmap` empties the layers of a GL texture array
+
+- **Symptom:** after `glGenerateMipmap` on a 2D texture array given with one level, every layer but the first is empty, at every level. Or a texture keeps its old picture: `glTexImage3D`, `glCompressedTexImage3D`, `glTextureStorage2D` or `glTextureImage2DEXT` on it returns `GL_INVALID_OPERATION` after `glGenerateMipmap`. No red line.
+- **Cause:** a texture of one level is made again with its full chain, and level 0 is copied over. The copy took one slice (six for a cube), not the array's layers. To ask for the full chain it set `slevels`, the mark of `glTexStorage` storage, and left it set, so the texture counted as immutable from then on.
+- **Fix:** `tex_generate_mipmap` copies every layer, and puts `slevels` back once the texture is made.
+- **Check:** `t_gl_imports` (`test_mipmap_layers`, also with `--cpu`): an array, a cube and a volume, and an array and a named texture given again after their mipmaps.
+- **Found on:** reading the code; no game is known to hit it.
+
 ### Extensions a GL renderer checks for, and its ARB names
 
 - **Symptom:** the game aborts about 2 s after `[gl] EGL context: OpenGL 4.5`, before it asks `eglGetProcAddress` for its buffer functions: `game called nn::diag abort: Result 0` with `main+0x26220` in the backtrace, no GL call red, nothing drawn. `main` holds strings such as `GL_ARB_fragment_program not available`.

@@ -78,7 +78,7 @@ run-audio-aux: $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_audio_stats
 	$(B)/t_audio_stats
 run-condvar-old: $(B)/t_condvar_old
 	$(B)/t_condvar_old
-run-sched: $(B)/t_thread_leak $(B)/t_condvar $(B)/t_pollwait $(B)/t_clockwait $(B)/t_yield_pri $(B)/t_preempt $(B)/t_pause $(B)/t_pause_stress $(B)/t_hitch_dump $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_system_event
+run-sched: $(B)/t_thread_leak $(B)/t_condvar $(B)/t_pollwait $(B)/t_clockwait $(B)/t_yield_pri $(B)/t_preempt $(B)/t_pause $(B)/t_pause_stress $(B)/t_hitch_dump $(B)/t_sync_wait $(B)/t_sync $(B)/t_arbitrate_lock $(B)/t_system_event
 	$(B)/t_thread_leak
 	$(B)/t_condvar
 	$(B)/t_pollwait
@@ -90,6 +90,7 @@ run-sched: $(B)/t_thread_leak $(B)/t_condvar $(B)/t_pollwait $(B)/t_clockwait $(
 	$(B)/t_pause_stress --seconds 1
 	$(B)/t_hitch_dump
 	$(B)/t_sync_wait $(QUIET)
+	$(B)/t_sync
 	$(B)/t_arbitrate_lock
 	$(B)/t_system_event
 run-net: $(B)/t_net_eventfd $(B)/t_net_loopback $(B)/t_net $(B)/t_net_resolve $(B)/t_ldn $(B)/t_lan_discovery
@@ -163,6 +164,16 @@ $(B)/t_sync_wait: t_sync_wait.c t_condvar_stub.c ../hle_thread.c ../hle_os.c ../
 sync-wait: $(B)/t_sync_wait
 	$(B)/t_sync_wait
 .PHONY: sync-wait
+# Sync SVCs between real guest threads (CreateThread / StartThread / ExitThread through thread_main): wake order, wake-one / wake-all,
+# timed condvar-to-lock timeout, WaitForAddress / SignalToAddress arithmetic, and concurrent queue / semaphore lost-wakeup checks.
+# run / asan / tsan-threads use fixed iterations; `make sync [SYNC_SECONDS=N]` runs a timed soak.
+SYNC_SECONDS ?= 10
+run: $(B)/t_sync
+$(B)/t_sync: t_sync.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_THREAD_ENTER -I.. $(GINC) -o $@ t_sync.c t_condvar_stub.c
+.PHONY: sync
+sync: $(B)/t_sync
+	T_SYNC_SECS=$(SYNC_SECONDS) $(B)/t_sync
 run: $(B)/t_arbitrate_lock
 $(B)/t_arbitrate_lock: t_arbitrate_lock.c t_condvar_stub.c ../hle_thread.c ../thread.c ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_THREAD_ENTER -DDM_TEST_REAL_THREAD -I.. $(GINC) -o $@ t_arbitrate_lock.c t_condvar_stub.c ../thread.c
@@ -690,7 +701,7 @@ include ../../sanitizers/sanitizers.mk
 asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
-TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_hitch_dump t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_arbitrate_lock t_ue_heap_span
+TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_hitch_dump t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_sync t_arbitrate_lock t_ue_heap_span
 TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account t_nfc t_movie_avc
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
@@ -721,7 +732,7 @@ tsan-run-audio: $(B)/t_audio $(B)/t_audio_in $(B)/t_audio_stats $(B)/t_audio_dev
 # Configure against a late packet only: output_notifications in the same test counts events exactly, and TSan's timing can deliver one twice
 tsan-run-movie: $(B)/t_movie_avc
 	CONFIGURE_ONLY=1 $(B)/t_movie_avc
-tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $(B)/t_preempt $(B)/t_hitch_dump $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_altstack $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_ue_heap_span
+tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $(B)/t_preempt $(B)/t_hitch_dump $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_altstack $(B)/t_sync_wait $(B)/t_sync $(B)/t_arbitrate_lock $(B)/t_ue_heap_span
 	$(B)/t_thread_leak
 	$(B)/t_oe
 	$(B)/t_condvar
@@ -736,6 +747,7 @@ tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $
 	$(B)/t_handoff_wait --all-peers
 	$(B)/t_altstack
 	$(B)/t_sync_wait
+	$(B)/t_sync
 	$(B)/t_arbitrate_lock
 	$(B)/t_ue_heap_span
 	DM_QOS_MAP=1 $(B)/t_notify_sched

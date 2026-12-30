@@ -170,6 +170,9 @@ int main(void) { @autoreleasepool {
         NVNcommandHandle h_draw = record_draw_ubo(UBO_A, 256, 0, 0);
         nvn_queue_test_hold(1);
         P(nvnQueueSubmitCommands)(&queue, 1, &h_copy);
+        // Keep the copy in its own submission for ubwp_since. A coalesced draw sees the pending write directly.
+        NVNsync copy; P(nvnSyncInitialize)(&copy, &device);
+        P(nvnQueueFenceSync)(&queue, &copy, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
         P(nvnQueueSubmitCommands)(&queue, 1, &h_draw);
         NVNsync s; P(nvnSyncInitialize)(&s, &device);
         P(nvnQueueFenceSync)(&queue, &s, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
@@ -177,6 +180,7 @@ int main(void) { @autoreleasepool {
         NVNsyncWaitResult r = P(nvnSyncWait)(&s, 5000000000ull);
         require(r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED, "in-flight GPU write test completed");
         P(nvnSyncFinalize)(&s);
+        P(nvnSyncFinalize)(&copy);
         CHECK(pixels(0, 0, 0, 255), "in-flight GPU copy overrides stale submit-time snapshot (draws blue)");
         if (mode == 2) CHECK(g_ubs_sub_gpu > sub_gpu0, "mode 2: ubwp_since rejected submit-time copy after in-flight GPU write");
     }

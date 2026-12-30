@@ -233,7 +233,7 @@ int main(void) { @autoreleasepool {
     char reg_path[700];
     snprintf(reg_path, sizeof reg_path, "%s.regions", path);
     int got_lines = 0, got_reg = 0;
-    for (int i = 0; i < 200; i++) {
+    for (time_t end = time(NULL) + 60; time(NULL) < end;) {   // ends as soon as both files are there; the region walk alone can take seconds under ASan on a busy machine
         FILE *rf = fopen(path, "r");
         if (rf) {
             if (fgets(hdr0, sizeof hdr0, rf) && fgets(hdr1, sizeof hdr1, rf) && fgets(row0, sizeof row0, rf))

@@ -110,10 +110,9 @@ int main(void) {
     assert(dm_sk_sendto(self, data, SK_UDP_MAX + 1, 0, a, 16) == -1 && h_sk_GetLastError() == SK_EMSGSIZE);
 
     // Poll and Select observe UDP and EventFd together, including an arrival after the wait starts.
-    assert(h_nsk_Fcntl(other, 4, 0) == 0); pthread_t thread;
-    assert(pthread_create(&thread, NULL, delayed_sender, b) == 0);
-    // Disconnect the receiver so a packet from a newly created endpoint is eligible.
-    uint8_t unspec[16] = {0}; assert(h_nsk_Connect(other, unspec, 16) == 0);
+    // Disconnect the receiver first, so a packet from a newly created endpoint is eligible: on a busy machine the sender can run before this thread goes on.
+    uint8_t unspec[16] = {0}; assert(h_nsk_Fcntl(other, 4, 0) == 0 && h_nsk_Connect(other, unspec, 16) == 0);
+    pthread_t thread; assert(pthread_create(&thread, NULL, delayed_sender, b) == 0);
     assert(h_sk_Poll(&poll, 1, 1000) == 1 && poll.revents == SK_POLLIN); pthread_join(thread, NULL);
     assert(h_sk_EventFdWrite(event, 1) == 0);
     uint64_t rs[16] = {0}; rs[event >> 6] |= 1ull << (event & 63); rs[other >> 6] |= 1ull << (other & 63); int64_t zero[2] = {0, 0};

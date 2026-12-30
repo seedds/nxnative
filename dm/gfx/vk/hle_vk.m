@@ -1626,7 +1626,8 @@ static MTLBlendFactor blend_f(VkBlendFactor f) {
         MTLBlendFactorSource1Color, MTLBlendFactorOneMinusSource1Color, MTLBlendFactorSource1Alpha, MTLBlendFactorOneMinusSource1Alpha};
     return (unsigned)f < sizeof t / sizeof *t ? t[f] : MTLBlendFactorOne;
 }
-static MTLColorWriteMask write_mask(VkColorComponentFlags m) {   // the bit order is reversed: Vulkan R = 1 … A = 8, Metal R = 8 … A = 1
+static MTLColorWriteMask write_mask(MTLPixelFormat pf, VkColorComponentFlags m) {   // the bit order is reversed: Vulkan R = 1 … A = 8, Metal R = 8 … A = 1
+    if (pf == MTLPixelFormatRGB9E5Float) return (m & (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT)) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
     return (m & VK_COLOR_COMPONENT_R_BIT ? MTLColorWriteMaskRed : 0) | (m & VK_COLOR_COMPONENT_G_BIT ? MTLColorWriteMaskGreen : 0) |
            (m & VK_COLOR_COMPONENT_B_BIT ? MTLColorWriteMaskBlue : 0) | (m & VK_COLOR_COMPONENT_A_BIT ? MTLColorWriteMaskAlpha : 0);
 }
@@ -1977,7 +1978,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             ca.pixelFormat = f ? f->pf : MTLPixelFormatInvalid;
             if (cb && i < cb->attachmentCount) {
                 const VkPipelineColorBlendAttachmentState *b = &cb->pAttachments[cb->attachmentCount > 1 ? i : 0];
-                ca.writeMask = write_mask(b->colorWriteMask);
+                ca.writeMask = write_mask(ca.pixelFormat, b->colorWriteMask);
                 if (b->blendEnable && f && f->kind == K_COLOR) {
                     ca.blendingEnabled = YES;
                     ca.sourceRGBBlendFactor = blend_f(b->srcColorBlendFactor); ca.destinationRGBBlendFactor = blend_f(b->dstColorBlendFactor); ca.rgbBlendOperation = (MTLBlendOperation)b->colorBlendOp;

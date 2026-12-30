@@ -11,8 +11,7 @@ static struct { void *self; size_t guard; } g_stack_allocs[STACK_ALLOC_MAX];
 static int g_nstack_allocs;
 static pthread_mutex_t g_stack_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void stack_alloc_track(void *self, uint64_t start, uint64_t end, size_t guard, size_t forbidden_count) {
-    int match = !forbidden_count && dm_stack_region_matches(start, end);
+static void stack_alloc_track(void *self, size_t guard, int match) {
     pthread_mutex_lock(&g_stack_alloc_mu);
     int idx = -1;
     for (int i = 0; i < g_nstack_allocs; i++) if (g_stack_allocs[i].self == self) { idx = i; break; }
@@ -23,6 +22,14 @@ static void stack_alloc_track(void *self, uint64_t start, uint64_t end, size_t g
         g_stack_allocs[idx] = g_stack_allocs[--g_nstack_allocs];
     }
     pthread_mutex_unlock(&g_stack_alloc_mu);
+}
+
+// SDK 0.12.17 hardcodes the stack window instead of querying the host's stack bounds.
+// Its ASLR allocator has the same start and guard but ends at 0x1000000000.
+// Keep the SDK constructor intact and route only its stack requests through dm_stack_alloc.
+static void track_v1(void *self, uint64_t start, uint64_t end, uint64_t guard) {
+    int legacy = start == 0x08000000 && end == 0x80000000 && guard == 0x4000;
+    stack_alloc_track(self, guard, legacy || dm_stack_region_matches(start, end));
 }
 
 static int stack_alloc_lookup(void *self, size_t *guard_out) {
@@ -86,7 +93,7 @@ HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocatorC1Emmm",
     if (!g_orig_ctor_c1) die("AddressSpaceAllocator::C1 not found in sdk");
     sdk0_rewrite_region(&start, &end);
     g_orig_ctor_c1(self, start, end, guard);
-    stack_alloc_track(self, start, end, (size_t)guard, 0);
+    track_v1(self, start, end, guard);
 }
 
 HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocatorC2Emmm",
@@ -96,7 +103,7 @@ HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocatorC2Emmm",
     if (!g_orig_ctor_c2) die("AddressSpaceAllocator::C2 not found in sdk");
     sdk0_rewrite_region(&start, &end);
     g_orig_ctor_c2(self, start, end, guard);
-    stack_alloc_track(self, start, end, (size_t)guard, 0);
+    track_v1(self, start, end, guard);
 }
 
 HLE_FORCE("_ZN2nn2os6detail25AddressSpaceAllocatorBaseImmEC2EmmmPKNS1_36AddressSpaceAllocatorForbiddenRegionEm",
@@ -105,7 +112,7 @@ HLE_FORCE("_ZN2nn2os6detail25AddressSpaceAllocatorBaseImmEC2EmmmPKNS1_36AddressS
     pthread_once(&g_sa_once, stack_alloc_resolve);
     if (!g_orig_base_ctor) die("AddressSpaceAllocatorBase::C2 not found in sdk");
     g_orig_base_ctor(self, start, end, guard, forbidden, forbidden_count);
-    stack_alloc_track(self, start, end, (size_t)guard, forbidden_count);
+    stack_alloc_track(self, guard, !forbidden_count && dm_stack_region_matches(start, end));
 }
 
 HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocator13AllocateSpaceEmm",

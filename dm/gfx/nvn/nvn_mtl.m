@@ -12850,6 +12850,28 @@ typedef struct { uint64_t ser, bytes; uint32_t lv, sl; int idx; uint8_t depth, s
 // Depth and stencil have independent store decisions, even in one combined texture.
 // Eight color targets therefore need ten records (XC2 uses the full set).
 enum { SD_ATT_MAX = 8 + 2 };
+// MCSM 1.0.0 resolves the scene depth into R32Float before lighting. The window
+// depth is cleared by the final copy. Never infer depth from a texture size alone.
+static int mc_title(void) { return !strcmp(dm_game_cur()->id, "010059C002AC2000"); }
+static int mc_temporal(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *v = getenv("DM_PRESENT_UPSCALE");
+        enabled = v && !strcmp(v, "temporal") && !strcmp(dm_game_cur()->id, "010059C002AC2000");
+    }
+    return enabled;
+}
+static float mc_camera[48][4];
+static int mc_camera_valid;
+static int mc_wants_camera(void) {
+    static int on = -1;
+    if (on < 0) { const char *fg = getenv("DM_FRAMEGEN"); on = mc_temporal() || (mc_title() && fg && atoi(fg)>0); }
+    return on;
+}
+static uint64_t mc_depth_pass, mc_depth_frame, mc_depth_serial;
+static id<MTLTexture> mc_depth, mc_scene, mc_copy_from;
+static uint64_t mc_scene_pass, mc_scene_frame, mc_final_frame;
+static float mc_tone[4];
 static sd_att g_sd[SD_ATT_MAX]; static int g_nsd;
 static uint32_t g_sd_pend;   // udc_note_draw fast exit: bits 0..7 color slots needing wrote/rast, bit 8 depth, bit 9 stencil, bit 10 any attachment needing img/wrote
 static uint8_t g_sd_dup_mask;   // bit i: R.rt.color[i] duplicates an earlier slot in the open pass (checked once in rp_begin_ex_)
@@ -13540,6 +13562,20 @@ static void rp_end_at(const char *fn, int line) { if (__builtin_expect(g_side_en
     sd_finish(); if (g_rp.mode == 1 && !g_rp.clear_relaxed) m4_end(g_enc); else enc_r_end_pass(g_enc); g_gp_bw_l0 = g_bw_load; g_gp_bw_s0 = g_bw_store;   // the profile's per-pass ledger counts from the previous pass end, profiled or not
     rp_state_reset();
     if (g_ndraw_copy) draw_copy_flush();
+    if (mc_copy_from) {
+        if (!mc_scene) {
+            MTLTextureDescriptor *sd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1280 height:720 mipmapped:NO];
+            sd.storageMode=MTLStorageModePrivate; sd.usage=MTLTextureUsageShaderRead;
+            mc_scene=[g_dev newTextureWithDescriptor:sd];
+            if (mc_scene) { res_add(mc_scene); res_commit(); }
+        }
+        if (mc_scene) {
+            enc_b_copy_texture(blit(),mc_copy_from,0,0,MTLOriginMake(0,0,0),MTLSizeMake(1280,720,1),mc_scene,0,0,MTLOriginMake(0,0,0));
+            enc_b_end(g_blit); g_blit=nil;
+            mc_scene_frame=atomic_load(&g_cur_frame);
+        }
+        mc_copy_from=nil;
+    }
     ts_after(); if (__builtin_expect(g_ks_pass_natt, 0)) ks_pass_clear();
     if (g_nubd && g_nubd >= ubd_lazy()) ubd_flush();   // the inline updates deferred in this pass, in order (see mtl_sub_update); across passes they wait for the next copy or dispatch (blit_raw)
     if (g_nbcrt) { bcrt_flush(); if (g_blit && !g_nbcp) { enc_b_end(g_blit); g_blit = nil; } }   // blocks drawn into shadows go back into their compressed textures
@@ -13797,6 +13833,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
 // clear_only: a pass opened only to land pending clears, attaching only the attachments that have clears - the other attachments are not touched by this pass, and attaching them costs a pointless load and store on TBDR
 // (Mac character select screen: the color-clear pass drags along a 400x225 depth load and store)
 // The replay holds the encoder in g_enc until rp_end, including across the profiling wrapper.
+#include "nvn_mc_velocity.inc"
 static void *rp_begin_ex_ref(int clear_only);
 #define rp_begin_ex(clear_only) ((__bridge id<MTL4RenderCommandEncoder>)rp_begin_ex_ref(clear_only))
 static NSUInteger g_rp_aw; static int g_rp_whole;
@@ -14251,6 +14288,7 @@ static void *rp_begin_ex_(int clear_only) {
     enc_close_blit();   // the copy encoder the shadows' blocks were moved in with (bcrt_attach)
     g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar;
     g_stat_pass++;   // gp_begin records this pass; match the attachment and draw dump labels
+    if (!clear_only && mc_vattach(pd)) att_mask |= 2;
     g_enc = enc_r_begin_pass_ex(pd, clear_only == 1, att_mask);
     if (g_enc && ds_clear) fb_ds_note_write(ds_clear);
     if (enc_label_on()) { id<MTLTexture> lt = pd.colorAttachments[0].texture ?: pd.depthAttachment.texture ?: pd.stencilAttachment.texture; g_el_w = (int)lt.width; g_el_h = (int)lt.height; g_el_draws = 0; g_el_key[0] = 0; }
@@ -20590,6 +20628,39 @@ static void bc_bind(id<MTLCommandEncoder> en) {
 #define PSO_FACE @"built whole, colour map inherited"   // a face-split draw's pipeline (FSP_MARK): see pso_build_ex
 #define PSO_PULL @"pulling base"   // pso_desc_pull's label: stays on unspecialized base + specialization so p*.mtl4a / <gpu>.mtl4a cover every colour state
 static int pso4_on(void);
+#include "nvn_mc_skin.inc"
+static id<MTLFunction> mc_skin_vs[2],mc_skin_ps[2];
+static int mc_vprepare(void) {
+    if (mc_vloaded) return mc_velocity != nil;
+    mc_vloaded = 1;
+    const char *dir = getenv("DM_MC_VELOCITY_DIR"), *map = getenv("DM_NVN_SHMAP");
+    NSString *root = dir ? @(dir) : map ? [@(map) stringByDeletingLastPathComponent] : nil;
+    for (int i=0;i<2;i++) {
+        NSString *path = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"mc-%s-%s.metallib", DMSH_CHAIN,
+            i ? "b991e72f5ed02399" : "77cfb6906929b4c8"]];
+        NSError *err = nil;
+        id<MTLLibrary> lib = path ? lib_from_file(path,&err) : nil;
+        mc_vfn[i] = lib ? fn_lib_spec(lib,@"main0",[MTLFunctionConstantValues new],&err) : nil;
+        if (!mc_vfn[i]) { MLOG("[RED] MCSM velocity library unavailable: %s", err.localizedDescription.UTF8String ?: "missing"); return 0; }
+        NSString *base=[path stringByDeletingPathExtension];
+        id<MTLLibrary> vl=lib_from_file([base stringByAppendingString:@"-vs.metallib"],&err);
+        id<MTLLibrary> pl=lib_from_file([base stringByAppendingString:@"-ps.metallib"],&err);
+        if (vl && pl) {
+            mc_skin_vs[i]=fn_lib_spec(vl,@"mc_skin",[MTLFunctionConstantValues new],&err);
+            mc_skin_ps[i]=fn_lib_spec(pl,@"main0",[MTLFunctionConstantValues new],&err);
+        }
+        if (!mc_skin_vs[i] || !mc_skin_ps[i]) MLOG("[RED] MCSM: no skin history pair %d, using object velocity",i);
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:1280 height:720 mipmapped:NO];
+    td.storageMode=MTLStorageModePrivate; td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+    mc_velocity=[g_dev newTextureWithDescriptor:td];
+    if (!mc_velocity) return 0;
+    mc_velocity.label=@"MCSM velocity in pixels";
+    res_add(mc_velocity); res_commit();
+    MLOG("MCSM: velocity MRT 1280x720 RG16Float ready");
+    return 1;
+}
+
 static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvShader *fs_, id<MTLFunction> fsfn_, int merged) {
     NvShader *fs = k->bias_clamp ? nil : fs_;
     id<MTLFunction> fsfn = k->bias_clamp ? bc_fs_fn(k->bias_clamp) : fsfn_;
@@ -20690,6 +20761,14 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
             c.rgbBlendOperation = bop(bl.eq_rgb); c.alphaBlendOperation = bop(bl.eq_a);
         }
     }
+    if (k->cfmt[1] == MTLPixelFormatRG16Float && fs && !merged && !k->atest && !k->logic && mc_title()) {
+        int variant = mc_vkey(fs->key);
+        if (variant && mc_vfn[variant-1]) {
+            d.fragmentFunction=mc_vfn[variant-1];
+            d.colorAttachments[1].blendingEnabled=NO;
+            d.colorAttachments[1].writeMask=MTLColorWriteMaskRed|MTLColorWriteMaskGreen;
+        }
+    }
     d.depthAttachmentPixelFormat = (MTLPixelFormat)k->dfmt; d.stencilAttachmentPixelFormat = (MTLPixelFormat)k->sfmt;
     if (k->icb) d.supportIndirectCommandBuffers = YES;
     if (!vs) return d;   // a native mesh pipeline reuses only the fragment and attachment state
@@ -20761,6 +20840,16 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
     }
     #undef ZERO_ATTR
     d.vertexDescriptor = vd;
+    if (fs && vs && k->cfmt[1]==MTLPixelFormatRG16Float && !merged && !k->logic && !k->atest) {
+        int v=mc_vkey(fs->key)-1;
+        if (v>=0 && mc_skin_vs[v] && mc_skin_ps[v] && d.vertexFunction==vs->fn &&
+            !strcmp(vs->key,v ? "a7c91f78c85017c2_b" : "1f1fc74b58f0c75e_b")) {
+            d.vertexFunction=mc_skin_vs[v]; d.fragmentFunction=mc_skin_ps[v];
+            static _Atomic int logged_skin[2];
+            if (!atomic_exchange(&logged_skin[v],1))
+                MLOG("MCSM skin: using paired historical vertex pipeline %s + %s",vs->key,fs->key);
+        }
+    }
     return d;
 }
 // ---- Metal 4 pipelines: a base per pipeline with its colour state unspecialized, a per-game archive of the bases ----
@@ -32436,6 +32525,18 @@ static void sd_finish(void) {
                 if (ce) { if (t->depth == 1) ce->d_ok = 0; else ce->s_ok = 0; }
             }
         } else if (!dead && t->fam_tex) {
+            if (mc_scene_pass && mc_scene_pass==g_stat_pass && !t->depth && !t->idx && !t->lv && !t->sl) {
+                id<MTLTexture> sc=(__bridge id<MTLTexture>)t->fam_tex;
+                if (sc.pixelFormat==MTLPixelFormatRGBA8Unorm && sc.width==1280 && sc.height==720 &&
+                    sc.textureType==MTLTextureType2D && sc.sampleCount==1) mc_copy_from=sc;
+            }
+            if (mc_depth_pass && mc_depth_pass == g_stat_pass && !t->depth && !t->idx && !t->lv && !t->sl) {
+                id<MTLTexture> z = (__bridge id<MTLTexture>)t->fam_tex;
+                if (z.pixelFormat == MTLPixelFormatR32Float && z.textureType == MTLTextureType2D &&
+                    z.width == 1280 && z.height == 720 && z.sampleCount == 1) {
+                    mc_depth = z; mc_depth_frame = atomic_load(&g_cur_frame); mc_depth_serial = t->ser;
+                }
+            }
             fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
         }
         g_sd_n_all++; if (dead) { g_sd_n_dead++; g_sd_dead_bytes += t->bytes; g_bw_store -= t->bytes; if (udc_dead) g_udc_saved_bytes += t->bytes; }
@@ -38677,9 +38778,23 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     int allow_bias = !g_geo_program && !g_mtk.on && !g_pvm.on && !g_wl.on && !g_rp.sm_pass && !g_sm_plan.on && !g_fsp_plan.on && !S.rast_discard && !S.tf_on;
     uint32_t vbuf_bias = (g_geo_mesh.on || (g_pvm.on && vertex && vertex->pvm_pull)) ? vbuf_prepare_slow(vertex, dw, di, 1, 0) : g_pvm.on ? 0 : vbuf_prepare_draw_ex(vertex, vused, dw, di, allow_bias, is_rep);
     g_dual_c0 = dual_c0;
+    // The velocity attachment follows the scene pass, independent of both post effects.
+    int mv_kind = pr->sh[1] ? mc_vkey(pr->sh[1]->key) : 0;
+    if (mv_kind && !mc_title()) mv_kind = 0;
+    mc_vplan = mv_kind;
     g_fd_dw = dw; g_fd_di = di; g_fd_pr = pr;
     __unsafe_unretained id en = g_enc ? (id)g_enc : (id)rp_begin_ex(0);   // unretained: g_enc holds the strong reference for the pass
     g_fd_dw = NULL; g_fd_di = NULL; g_fd_pr = nil;
+    mc_vplan = 0;
+    if (mv_kind && g_pass.cfmt[1] == MTLPixelFormatRG16Float) {
+        uint64_t n = ++mc_vdraws[mv_kind-1];
+        if (n == 1 || !(n % (mv_kind==1 ? 30000 : 240))) {
+            float scale[2]={0};
+            int valid = ubo_read(1,mv_kind-1,39*16+12,sizeof scale,scale);
+            MLOG("MCSM: velocity pass %d frame %llu draw %llu scale_valid=%d scale=%g intensity=%g",
+                mv_kind,(unsigned long long)mc_vframe,(unsigned long long)n,valid,scale[0],scale[1]);
+        }
+    }
     g_rp_layered = 0; g_dual_c0 = 0; g_sm_plan.on = 0; g_fsp_plan.on = 0;
     if (!en) { PD("Z %llu draw skipped: the render pass did not begin vs=%.16s fs=%.16s", g_stat_pass, pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-"); return; }   // Z lines: why a draw was dropped at these early returns
     if (__builtin_expect(g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq, 0) && !fb_early_after()) {   // planned a tile read for another pass than the one that opened: its snapshot, then the pass again
@@ -38688,7 +38803,9 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (di && !trst_prepared(tr)) tr = trst_prepare(di);
         if (g_geo_mesh.on || (g_pvm.on && vertex && vertex->pvm_pull)) vbuf_prepare_slow(vertex, dw, di, 1, 0);
         else if (!g_pvm.on) vbuf_bias = vbuf_prepare_draw_ex(vertex, vused, dw, di, allow_bias, is_rep);
-        en = (id)rp_begin_ex(0); g_rp_layered = 0; g_dual_c0 = 0;
+        mc_vplan = mv_kind;
+        en = (id)rp_begin_ex(0);
+        mc_vplan = 0; g_rp_layered = 0; g_dual_c0 = 0;
         if (!en) return;
     }
     uint64_t draw_pgen = pool_gen_cur();
@@ -38753,6 +38870,16 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (g_pso_lmap) { g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz); PSO_DIRTY(); }   // The next draw fetches again according to its own situation
     __unsafe_unretained id<MTLRenderPipelineState> ps = cur_ps;
     if (!ps) { PD("Z %llu draw skipped: no render pipeline (vertex %s fragment %s)", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); return; }
+    if (mc_wants_camera() && pr->sh[1] && g_nsd && !g_sd[0].depth && !g_sd[0].idx) {
+        if (!strcmp(pr->sh[1]->key,"1cf4311bc510ccfc_b")) mc_scene_pass=g_stat_pass;
+        if (!strcmp(pr->sh[1]->key,"f6ce12f9ec10fbc3_b") && ubo_read(1,0,18*16,sizeof mc_tone,mc_tone))
+            mc_final_frame=atomic_load(&g_cur_frame);
+    }
+    if (mc_wants_camera() && g_nsd && !g_sd[0].depth && !g_sd[0].idx && pr->sh[1] &&
+        !strcmp(pr->sh[1]->key, "3482cd1039164e18_b")) {
+        mc_depth_pass = g_stat_pass;
+        mc_camera_valid = S.ubo[1][0].size == sizeof mc_camera && ubo_read(1,0,0,sizeof mc_camera,mc_camera);
+    }
     if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
     if (g_rp.sm_pass && g_rp.sm_applied != g_rp.sm_cur) {   // the layer this draw goes to (see g_sm_plan)
         MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_rp.sm_cur - g_rp.sm_lo)}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; g_rp.sm_applied = g_rp.sm_cur; }
@@ -38857,6 +38984,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         }
         if (pr->sh[0]) vconv_bind(en, pr->sh[0], S.rast_discard, g_geo_vrange ? g_geo_vrange : dw, g_geo_vrange ? NULL : di);   // integer inputs fed float-type formats or 8 / 16-bit integers of the other sign (see vconv_ncomp, vconv_int); a lean geometry draw: the vertices its indices name
     }
+    if (mv_kind && g_pass.cfmt[1]==MTLPixelFormatRG16Float && mc_skin_vs[mv_kind-1])
+        enc_r_vbuf(en,12,mc_skin_bind(di,vbuf_bias));
     g_kd_force = kd_draw(pr, dw, di);
     g_sb_flip = 0;
     int fsp_sb_keep = g_rp.fsp_pass && sb_fits_elig3(NULL, pr->sh[0], pr->sh[1]);
@@ -44493,7 +44622,7 @@ static int fg_on(void); static double fg_fixed_scale(void);
 static int fx_mode(void) {
     if (g_fx_mode >= 0) return g_fx_mode;
     const char *e = getenv("DM_PRESENT_UPSCALE"); int v = 0;
-    if (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) v = 1;
+    if (e && (!strcmp(e, "metalfx") || !strcmp(e, "temporal") || !strcmp(e, "1"))) v = 1;
     else if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) v = 0;
     else if (e && *e) MLOG("[RED] DM_PRESENT_UPSCALE=%s: metalfx or off; keeping %s", e, v ? "metalfx" : "off");
     if (!v && fg_on() && fg_fixed_scale() > 0 && fg_fixed_scale() < 1.0) { v = 1; MLOG("present upscaling: metalfx, as frame generation scales its frames below shown size (DM_FRAMEGEN_SCALE)"); }
@@ -45198,7 +45327,10 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     [q waitForDrawable:dr];
     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
-    int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present);
+    // Temporal snapshots and their generated partners are already reconstructed.
+    // For a different drawable size use the ordinary final viewport transform.
+    int reconstructed = (serial >> 61) == 1 && (serial & (1ull << 41));
+    int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], reconstructed ? NULL : &g_fx_present);
     id<MTLResidencySet> drs = ((CAMetalLayer *)dr.layer).residencySet;   // the drawable's
     id<MTL4CommandBuffer> buffers[] = {cb};
     if (!kind) {
@@ -45488,7 +45620,7 @@ static struct timespec link_deadline(uint64_t ns);
         pq_item ow = g_fg_owe; uint64_t tk = g_fg_owe_tk;
         g_fg_owe.src = NULL; g_fg_owed = 0;
         if (!newer && !atomic_load(&g_present_suspended)) {
-            if (!(++g_fg_shown % 1800)) MLOG("frame generation on the display link: %llu generated frames shown, each followed by its present's own picture; %llu of those skipped for a newer present; "
+            if (++g_fg_shown == 1 || !(g_fg_shown % 600)) MLOG("frame generation on the display link: %llu generated frames shown, each followed by its present's own picture; %llu of those skipped for a newer present; "
                                              "presents shown without theirs while frames dropped: %llu late or after a late one, %llu taken over dropped ones or after them", (unsigned long long)g_fg_shown, (unsigned long long)g_fg_late,
                                              (unsigned long long)g_fg_paused_late, (unsigned long long)g_fg_paused_behind);
             atomic_fetch_add(&g_link_presenting, 1);
@@ -45753,6 +45885,9 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     int tgt = mtl_fps_target();
     int vrr120 = link_vrr_120();
     if (!g_present_link_env && want && tgt == 30 && !vrr120 && link_30hz() && !fg_on()) want = 3;   // 30 Hz power-saving mode when the link rate is automatic (not with frame generation, which shows a frame on every 60 Hz tick)
+    // The game still acquires once per 60 Hz period. Reserve the other tick for FG,
+    // including in a window on a fixed-rate display. Preserve an explicit link choice.
+    if (!g_present_link_env && want == 1 && tgt == 60 && fg_on() && front_screen_max_fps() >= 120) want = 2;
     if (!g_present_link_env && want && (tgt == 40 || tgt == 120)) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps
     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
     int vrr_keep_link = want == 1 && vrr120 && (fg_on() || mtl_vrr_fps() > 0);
@@ -46226,6 +46361,7 @@ int mtl_snap_on(void) {
     static int v = -1; if (v >= 0) return v;
     const char *e = getenv("DM_PRESENT_SNAP");
     int n = e ? atoi(e) : DM_GAME_PRESENT_SNAP ? 2 : 0;   // the profile's present_snap (a ring of 2)
+    if (mc_temporal() && g_q4 && n < 3) n = 3;
     if (fg_on() && n < 3) { MLOG("frame generation: present snapshots on with a ring of 3 (DM_PRESENT_SNAP=%d)", n); n = 3; }
     v = n > 0; g_snap_n = n < 2 ? 2 : n > SNAP_MAX ? SNAP_MAX : n;
     if (v) MLOG("present snapshots (DM_PRESENT_SNAP=%d): each present is copied into a ring of %d host textures, so the screen never samples the game's texture", n, g_snap_n);
@@ -46307,6 +46443,8 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
     pthread_mutex_lock(&g_pq_mu); int busy = !snap_slot_free(atomic_load(&g_snap[k].ticket)); pthread_mutex_unlock(&g_pq_mu);
     uint64_t ev = atomic_load(&g_snap[k].ev);
     if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
+    mc_slots[k].source = nil; mc_slots[k].ready = mc_slots[k].separated = 0;
+    g_fi_pin[k] = nil;
     fgw_retire_drain();
     // The completed replacement copy followed the old texture's last present by queue order on g_q4 or by g_pres_ev from g_pq4.
     // Hold removed allocations alive until after [g_snap_res commit] and unlock g_res_commit_mu so no concurrent Metal 4 commit reads a freed allocation.
@@ -46372,15 +46510,16 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
         [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the game's next writes to its texture come after the copy
         [ce endEncoding];
     }
-    if (fg_on()) {
+    if (fg_on() || mc_temporal()) {
         int pk = (int)((atomic_load(&g_snap_next) + (uint64_t)g_snap_n - 1) % (uint64_t)g_snap_n);
         g_snap[k].seq = g_fg_seq;
         fg_snap_encode(cb, k, pk, period);
     }
+    mc_depth = nil; mc_camera_valid = 0;
     cb_end(cb, nil);
     MTL4CommitOptions *o = nil;
     if (g_snap[k].gen_ok && g_fg_heap) {
-        o = [MTL4CommitOptions new]; id<MTL4CounterHeap> heap = g_fg_heap; int slot = k; NSUInteger gw = dst.width, gh = dst.height;
+        o = [MTL4CommitOptions new]; id<MTL4CounterHeap> heap = g_fg_heap; int slot = k; NSUInteger gw = g_snap[k].gen.width, gh = g_snap[k].gen.height;
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
             if (f.error) { MLOG("[RED] frame generation: %s", f.error.description.UTF8String); return; }
             NSData *r = [heap resolveCounterRange:NSMakeRange(2 * slot, 2)]; const uint64_t *ts = r.bytes;
@@ -46407,6 +46546,11 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
         q4_commit_slow(elapsed, "snap_take (snapshot copy)");
     }
     g_snap[k].ev = v;
+    if (mc_slots[k].ready) {
+        if (out_tex) *out_tex = mc_slots[k].separated ? mc_slots[k].shown : mc_slots[k].out;
+        if (whole) *whole = 1;
+        return mc_slots[k].serial;
+    }
     if (out_tex) *out_tex = dst;
     return g_snap[k].serial;
 }
@@ -46469,7 +46613,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
     }
     pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, (void *)CFBridgingRetain(src), period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), ev_val, ss ? g_snap[slot].ev : 0, !ss && !ev_val && on_sub_thread() ? g_fence : 0, 0, NULL, flags};
     if (crop && !(ss && whole)) memcpy(it->crop, crop, sizeof it->crop);   // (a snapshot that holds the crop alone is shown whole) The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
-    if (ss && g_snap[slot].gen_ok && g_snap[slot].gen) { it->gen = g_snap[slot].gen_serial; it->gen_src = (void *)CFBridgingRetain(g_snap[slot].gen); }
+    if (ss && g_snap[slot].gen_ok && g_snap[slot].gen) { it->gen = g_snap[slot].gen_serial; it->gen_src = (void *)CFBridgingRetain(mc_slots[slot].separated ? mc_slots[slot].mid : g_snap[slot].gen); }
     uint64_t tk = ++g_pq_in;
     g_pres_tin[tk % PRING] = it->t_in;
     g_pres_frm[tk % PRING] = it->frame;

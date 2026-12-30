@@ -620,6 +620,15 @@ def pack(a):
         if a.settings: shutil.copyfile(a.settings, dm / 'launcher.json')
         if a.control_nacp: shutil.copyfile(a.control_nacp, res / 'control.nacp')
         msl_name = a.msl_name or shader_lib.name_of(msl)
+        if a.title_id.upper() == '010059C002AC2000' and msl_name.startswith('b-'):
+            # Extra color outputs require the exact translated MSL used by this chain.
+            # A refresh from a seed can have only compiled libraries.
+            db = msl.parent / ('cas-' + msl_name[2:] + '.db')
+            if db.is_file():
+                import mc_velocity
+                try: mc_velocity.build(db, dm)
+                except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                    print(f'MCSM: optional velocity libraries unavailable ({exc}); using camera motion', file=sys.stderr)
         old_app = out if out.is_dir() else None
         took = {f[0]: f[1:] for f in inputs['files']}   # what the app's key took of each selected file
         common = [DATA_FORMAT, a.sign, str(codesign), digest(codesign), a.bundle_id or a.title_id]

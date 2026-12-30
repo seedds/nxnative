@@ -1309,6 +1309,25 @@ static uint8_t *slurp(const char *path, size_t *n) {
     close(fd); *n = st.st_size; return p;
 }
 
+// MCSM v0 GameRender::RenderFrame uses the same camera decision for its
+// inlined Velocity scene pass and T3PostEffectUtil::Draw(0xe). Keep the camera
+// update and all surrounding view eligibility checks. Only change the two
+// consumers on the private copy, before sealing text.
+static void mc_velocity_policy(module_t *m) {
+    if (strcmp(m->name,"main") || strcmp(m->build_id,"c030115577de4703e8bdcf85eccf440f")) return;
+    const char *v = getenv("DM_MCSM_MOTION_BLUR");
+    int mode = v && !strcmp(v,"0") ? 0 : v && !strcmp(v,"1") ? 1 : -1;
+    uint32_t *code = (uint32_t *)m->base;
+    if (m->text_end < 0x7181d4 || code[0x7179b8/4] != 0x36000508 ||
+        code[0x717a54/4] != 0x97fff375 || code[0x718184/4] != 0x36000288 ||
+        code[0x7181bc/4] != 0x321f0be2) {
+        LOG("[RED] MCSM: unexpected RenderFrame layout, keeping original passes"); return;
+    }
+    code[0x7179b8/4] = 0xd503201f; // prepare Velocity even when the camera disabled blur
+    if (mode >= 0) code[0x718184/4] = mode ? 0xd503201f : 0x14000014; // skip to 0x7181d4
+    LOG("MCSM: independent Velocity pass, Motion Blur %s",mode<0?"game":mode?"on":"off");
+}
+
 // Rewriter cuts marked ALIAS_CUT only exist to fit an iPhone's small alias region (mem_alias). On the Mac, whose alias region is at least the Switch's 64 GB (DM_SWITCH_ALIAS),
 // restore their original bytes while text is still writable so the game keeps its native reservation layout (docs/reference/memory.md). A smaller DM_ALIAS_SIZE (such as
 // build_ipa_from_nsp.py's heap check reproducing an iPhone layout) or DM_KEEP_ALIAS_CUTS=1 (region_check measuring the iPhone binary's reservations) keeps the cuts in place.
@@ -1403,7 +1422,7 @@ static void map_image(module_t *m, const char *dir) {
         free(raw);
         if (!m->nro && m->key_page_off > m->file_image_len)
             dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
-        install_key_page(m); undo_alias_cuts(m);
+        install_key_page(m); undo_alias_cuts(m); mc_velocity_policy(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
@@ -1416,7 +1435,7 @@ static void map_image(module_t *m, const char *dir) {
     if (!slot && m->span_slot && m->span_len >= m->size) slot = m->span_slot;
     m->base = mmap(slot, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
-    memcpy(m->base, raw, sz); free(raw); install_key_page(m); undo_alias_cuts(m);
+    memcpy(m->base, raw, sz); free(raw); install_key_page(m); undo_alias_cuts(m); mc_velocity_policy(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
     uint64_t po = m->patch_off & ~0x3FFFull;

@@ -1,0 +1,26 @@
+# Minecraft: Story Mode - The Complete Adventure 1.0.0. Telltale Tool, Nintendo SDK 0.12.17, NVN.
+
+title_id	010059C002AC2000
+program_id	010059C002AC2000
+device_api	52.32
+name	Minecraft: Story Mode - The Complete Adventure
+ipa	MinecraftStoryModeTheCompleteAdventure.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=c030115577de4703e8bdcf85eccf440f	subsdk0=627779200b168225b3a00e913bdbb7eb	subsdk1=0d4e5a20c551c40872284e05818d7c6a	subsdk2=a3fcbe6ce8296d8fc7d7562707df8729	sdk=cc774be5e129d8ec6d0513eafc826336
+package	v0
+shader_versions	v0
+
+modules	main subsdk0 subsdk1 subsdk2 sdk
+romfs_marker	MCSM_nx_Minecraft108_ms.ttarch2
+zip_store	.ttarch2:.metallib
+
+# No NPDM system resource. The 3.14 GiB heap fits the standard 3.25 GiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/=romfs
+shader_note	Minecraft: Story Mode - The Complete Adventure shaders

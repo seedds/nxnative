@@ -106,6 +106,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Xenoblade Chronicles X Switch 2 Edition](../../dm/games/0400453019AA8001/README.md) (mounts its own index 1 as `romo:`) and [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](../../dm/games/0100C2A01A730000/README.md) 1.1.3 (SDK 17.5.3; program 1 `main+0x18b5208` calls `MountRom("rom0", 0, ...)` and loads shaders from program 0's RomFS; [issue #3644](https://github.com/seedds/nxnative/issues/3644)).
 - **Check:** `dm/host/tests/t_fs.c` (index 0 and index 1 profiles, `DM_PROGRAMS` image and folder lookup, `romfs_programs/` precedence, and `[RED]` on missing index 0 from a non-zero program) and `dm/gfx/tests/t_shmap_warm.m` (primary ownership, folder and packed `.img` sibling libraries, lazy `c1_full.tsv`/`cb_extent.tsv` stamp checks).
 
+### A sibling program's shaders were not found in an app named outside ASCII
+
+- **Symptom:** in a multi-program Mac app or Mac run whose path has a letter outside ASCII (an app with a Korean name, `Pokémon.app`, or any folder above it), a program that takes shaders from another program of the application logs `[RED] shader … is not in the shader map` for each of them and their draws are missing, with no `sibling shader library (program …)` line. The other program's RomFS mounts, and the same app under an ASCII name finds the libraries.
+- **Cause:** `shmap_add_sibling_cb` (`nvn_mtl.m`) put the sibling's `DM_MSL_DIR` from `programs.tsv` into the library's path with `%s` in an `NSString` format, which reads a C string in the system encoding, not in UTF-8: Mac OS Roman on an English Mac, which garbles the letters, and Mac OS Korean on a Korean one, which drops the whole text. The path named no file, and the function returned without a word. The running program's own library and the RomFS lookup take the same bytes as UTF-8.
+- **Fix:** general: the path goes in as an `NSString` (`@()`). The two development defaults beside it had the same `%s` and got the same change (`exe_rel`, and the library folder without `DM_MSL_DIR`). A row whose library is not there now says so once at start: `sibling shader library (program 0): none at <path>`. An iPhone app was not affected, since its bundle is always `DmIOS.app`.
+- **Found on:** reading the code; no game was run. The app in [issue #3644](https://github.com/seedds/nxnative/issues/3644), which [the lookup above](#mounting-the-current-programs-romfs-by-index) was written for, has such a name.
+- **Check:** `dm/gfx/tests/t_shmap_warm.m` (a folder and a packed `.img` sibling library below an ASCII, a Korean and an accented app name, the last two with whole and with decomposed letters).
+
 ### SDK 4's `friends::GetBlockedUserList` without a `Uid`
 
 - **Symptom:** abort in `sm::Initialize` under `nn::friends::GetBlockedUserList` after the opening movie.
@@ -1566,7 +1574,7 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** the explanation in the software keyboard's box (the game's subtitle and guide text) shows `Spieler hinzuf√ºgen` for "Spieler hinzufügen", on the Mac and on iOS, while the box's title and text field are right. The same in the Mac's controller prompt with a front end's texts (`DM_CTRL_PROMPT_TEXT`), and for display names in the log line `DM_SCREEN=… names no screen (available: …)`.
 - **Cause:** these texts were put together with `%s` in an `NSString` format, which reads a C string in the system encoding (Mac OS Roman), not in UTF-8. ASCII texts are the same in both.
-- **Fix:** general: `front_text_lines` (`front_text_apple.h`), which both front ends use, and the log line take them in as `NSString`s. A game's, a front end's or the player's text never goes into an `NSString` format with `%s`; `printf` and `LOG` are fine.
+- **Fix:** general: `front_text_lines` (`front_text_apple.h`), which both front ends use, and the log line take them in as `NSString`s. A game's, a front end's or the player's text, or [a path](#a-sibling-programs-shaders-were-not-found-in-an-app-named-outside-ascii), never goes into an `NSString` format with `%s`; `printf` and `LOG` are fine.
 - **Found on:** reading the code; no game was run.
 - **Check:** `t_user_select_mac` (`front_text_lines`).
 

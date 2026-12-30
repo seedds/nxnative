@@ -14596,7 +14596,7 @@ static NSString *exe_rel(const char *rel) {
     char buf[4096]; uint32_t n = sizeof buf;
     if (_NSGetExecutablePath(buf, &n)) return nil;
     char *dir = dirname(buf);
-    return [NSString stringWithFormat:@"%s/%s", dir, rel];
+    return [NSString stringWithFormat:@"%@/%s", @(dir), rel];   // @(): a path is UTF-8, which %s does not read (it takes the system encoding: Mac OS Roman on an English Mac)
 }
 // Shader mapping table (output of tools/shader_map.py): only 'Switch control section key → stage' is used. The Mac development compiler can add translations of new stages separately.
 static void shmap_read(void);
@@ -14727,11 +14727,14 @@ static void shmap_add_sibling_cb(int idx, const char *row, void *ctx) {
     char shbuf[2048], mslbuf[2048];
     if (!dm_programs_row_get(row, "DM_NVN_SHMAP", shbuf, sizeof shbuf) || !dm_programs_row_get(row, "DM_MSL_DIR", mslbuf, sizeof mslbuf)) return;
     NSString *shpath = @(shbuf);
-    NSString *mdir = [NSString stringWithFormat:@"%s/b-%s", mslbuf, DMSH_CHAIN];
+    NSString *mdir = [NSString stringWithFormat:@"%@/b-%s", @(mslbuf), DMSH_CHAIN];   // @(): the path is UTF-8, which %s would not read as such (an app named in Korean found no sibling library)
     if ([mdir isEqualToString:g_msl_dir]) return;
     for (MslSibLib *e in g_sib_libs) if ([e->msl_dir isEqualToString:mdir]) return;
     NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm fileExistsAtPath:mdir] && ![fm fileExistsAtPath:[mdir stringByAppendingString:@".img"]]) return;
+    if (![fm fileExistsAtPath:mdir] && ![fm fileExistsAtPath:[mdir stringByAppendingString:@".img"]]) {
+        MLOG("sibling shader library (program %d): none at %s (a folder or a .img file); a shader only that program's library has will be missing", idx, mdir.UTF8String);
+        return;
+    }
     NSData *raw = [NSData dataWithContentsOfFile:shpath];
     if (!raw || !raw.length) return;
     if (!g_sib_libs) g_sib_libs = [NSMutableArray array];
@@ -14758,7 +14761,7 @@ static void shmap_read(void) {
     g_shmap_path = path;
     const char *m = getenv("DM_MSL_DIR");
     // Library directory = <DM_MSL_DIR or default cache>/b-<translation chain version>: the version comes from dm/gfx/nvn/dmsh_chain.h (tools/dmsh_chain.py), one for every game; a host built from an old source tree only accepts libraries of the old version
-    g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", getenv("DM_ROOT") ?: getenv("HOME"), getenv("DM_ROOT") ? "" : "/dm-work"], DMSH_CHAIN];
+    g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%@%s/build/cache/metal_shader_cache", @(getenv("DM_ROOT") ?: getenv("HOME") ?: ""), getenv("DM_ROOT") ? "" : "/dm-work"], DMSH_CHAIN];
     if (![NSFileManager.defaultManager fileExistsAtPath:g_msl_dir]) {
         NSString *image = [g_msl_dir stringByAppendingString:@".img"];
         if ([NSFileManager.defaultManager fileExistsAtPath:image]) MLOG("shader libraries: one file, %s", image.UTF8String);

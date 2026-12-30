@@ -72,7 +72,23 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Super Nintendo Entertainment System – Nintendo Classics](../../dm/games/01008D300C50C000/README.md) (`01008D300C50C000`, 6.0.0, SDK 20.5.21), when starting a game from the list. [PR #2164](https://github.com/seedds/nxnative/pull/2164) reports the original abort and Mac gameplay with the separate friends hook and game profile.
 - **Check:** `make -C dm/host/tests GAME=<id> build/t_sf`, then `dm/host/tests/build/t_sf`, checks initialization with the PID/reserved input, event submission with the `Uid` and input buffer, success without output data or handles, untouched input, and refusal of the other `mnpp` service names. The same test retains its existing offline-service, alarm and camera checks.
 
+### SDK 0 leaves address bits 36+ out of HIPC buffer descriptors
+
+- **Symptom:** a `SIGBUS` in a host-served HIPC service (such as `audren:u` / `audren:r`) on an address below 2^36 when an SDK 0 (`nnSdk-0_12_*`) binary passes a buffer in the host's guest block.
+- **Cause:** SDK 0 targets a 36-bit process layout and writes only address bits 0..35 into HIPC X, A, B and W descriptors, leaving the high address bits zero when the host guest block lies above 2^36 (e.g. `0x7000000000` on macOS).
+- **Fix:** when `dm_sdk_major() == 0` and a nonzero 64-bit descriptor has zero high bits (`hi == 0`) and is not already inside the guest block, a loaded module (`module_of`), or the calling host thread's stack, `sf_desc_addr` (`hle_sf.c`) calls `dm_guest_as_resolve_36` (`hle_svc.c`) to restore bits 36+ from backed guest memory (live heap, mapped stack/shared memory, or mapped alias pages), disambiguating Mac guest blocks that span more than 64 GB and leaving unbacked pointers unchanged. SDK 1+ and Arm32 are unchanged.
+- **Found on:** Cars 3: Driven to Win 1.0.0 (`01008D1001512000`, `nnSdk-0_12_17`, [PR #4094](https://github.com/seedds/nxnative/pull/4094)); tracked with ARMS 1.0.0 (`01009B500007C000`, `nnSdk-0_12_17`, [issue #4647](https://github.com/seedds/nxnative/issues/4647)).
+- **Check:** `t_sf` verifies SDK 0 gating and module/host-stack/guest-AS exclusions; `t_svc_memory` verifies `dm_guest_as_resolve_36` across live heap, mapped stacks, mapped alias pages, unbacked pointers, and a >64 GB guest block.
+
 ## SDK names that changed between versions
+
+### SDK 0 version string treated as unknown
+
+- **Symptom:** `[dm] sdk: NintendoSDK nnSdk-0_12_17-Release (major 0, in sdk)` is immediately followed by `[RED] sdk: no SDK version string in the SDK modules; SDK-dependent behaviour takes the newer SDKs' side` and `[nvn] device API 55.15 (SDK 0)`.
+- **Cause:** `dm_sdk_major()` (`loader.c`) used `0` as its "unknown" sentinel, and `DM_SDK_OLD(major)` (`dm.h`) and `settings_language_count()` (`hle_sdk16.c`) required `major > 0`. An SDK 0 binary was therefore treated as a modern SDK (reporting NVN API 55.15 instead of 53.x, zeroing 0x40 instead of 0x20 bytes in `nv::GetGraphicsMemoryInfo`, using the SDK 11+ shared-font branch, and returning 18 instead of 15 available languages).
+- **Fix:** `dm_sdk_major()` now returns `-1` when no version string is found (`0` is a valid parsed major version), `DM_SDK_OLD(major)` accepts `major >= 0 && major <= 10`, `settings_language_count()` accepts `major >= 0 && major < 4`, and the weak stub in `hle_nvn.c` returns `-1`. `hle_swkbd.c` continues to fail closed on both unknown (`-1`) and unverified (`0`, `2`, `17`) layouts when static decoding finds no offset.
+- **Found on:** ARMS 1.0.0 (`01009B500007C000`, `nnSdk-0_12_17`, [issue #4647](https://github.com/seedds/nxnative/issues/4647)).
+- **Check:** `t_symbols`, `t_nv`, `t_language`, `t_swkbd`, and `t_nvn` verify SDK 0 vs unknown `-1` across the host and NVN consumers.
 
 ### Older SDK names for the same calls
 

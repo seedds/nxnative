@@ -8,7 +8,9 @@ int dm_sdk_major(void) { return dm_test_sdk_major; }   // t_nvn checks nvn_api a
 #endif
 __attribute__((weak)) uint64_t g_t0_ns;   // process start time (host main.c), read by hle_nvn's per-frame timing
 __attribute__((weak)) _Atomic uint64_t dm_present_ns;   // when the last present was made, for DM_HITCH_DUMP (hle_thread.c)
-__attribute__((weak)) int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }   // no guest address space (hle_bigstack.c)
+__attribute__((weak)) int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }   // no guest address space (hle_bigstack.c, hle_sf.c)
+__attribute__((weak)) uint64_t dm_guest_as_resolve_36(uint64_t a36, uint64_t size) { (void)size; return a36; }   // no guest address space (hle_sf.c)
+__attribute__((weak)) void *module_of(const void *p) { (void)p; return (void *)0; }   // no loader (hle_sf.c)
 int g_shape_w, g_shape_h; void front_picture_shape(int w, int h) { g_shape_w = w; g_shape_h = h; }   // the shape the present reports to the front end (t_present_crop reads it)
 int g_layer_hdr = -1, g_layer_hdr_calls; void front_layer_hdr(int mode) { g_layer_hdr = mode; g_layer_hdr_calls++; }   // the HDR layer the present asks for (t_present_crop reads it)
 __attribute__((weak)) int dm_vi_docked_res(int *w, int *h) { (void)w; (void)h; return 0; }   // no vi docked resolution (hle_vi.c), read by hle_vk's surface capabilities

@@ -1593,6 +1593,48 @@ int main(int argc, char **argv) {
     assert(room <= g_heap_cap && !resize(room) && info(I_UsedMem) == DM_GAME_MEM_USED + room && !resize(0));
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
+    // dm_guest_regions and SDK 0 36-bit HIPC address resolution: resolves backed heap, mapped stack, and mapped alias
+    // addresses (including disambiguating a >64 GB block where two h<<36 slots fall inside g_as), leaving unbacked pointers unchanged.
+    {
+        uint64_t reg_as = 0, reg_as_n = 0, reg_stack = 0, reg_stack_n = 0;
+        dm_guest_regions(&reg_as, &reg_as_n, &reg_stack, &reg_stack_n);
+        assert(reg_as == (uintptr_t)g_as && reg_as_n == g_reserve && reg_stack == stack && reg_stack_n == info(I_StackSize));
+
+        uint64_t low_mask = (UINT64_C(1) << 36) - 1;
+        assert(!resize(0x200000));
+        uint64_t h_ptr = heap + 0x1234;
+        assert(dm_guest_as_resolve_36(h_ptr & low_mask, 0x100) == h_ptr);
+        assert(dm_guest_as_resolve_36((heap + g_heap_cur + 0x1000) & low_mask, 0x100) == ((heap + g_heap_cur + 0x1000) & low_mask));
+
+        assert(!pages(1, alias, 0x20000));
+        uint64_t a_ptr = alias + 0x4560;
+        assert(dm_guest_as_resolve_36(a_ptr & low_mask, 0x100) == a_ptr);
+        assert(dm_guest_as_resolve_36((alias + 0x30000) & low_mask, 0x100) == ((alias + 0x30000) & low_mask));
+
+        uint64_t s_dst = dm_stack_alloc(0x10000, P, 0, 0x4000);
+        assert(s_dst && !map(s_dst, alias, 0x10000));
+        assert(dm_guest_as_resolve_36((s_dst + 0x800) & low_mask, 0x80) == s_dst + 0x800);
+        assert(!unmap(s_dst, alias, 0x10000));
+        assert(!pages(0, alias, 0x20000));
+        assert(!resize(0));
+
+        // Synthetic >64 GB block check: when the same low 36-bit offset lands in unallocated heap (h=7)
+        // and mapped alias tail (h=8), backing selects h=8 rather than unmapped h=7.
+        uint8_t *orig_as = g_as, *orig_heap = g_heap, *orig_alias = g_alias;
+        size_t orig_res = g_reserve, orig_hcur = g_heap_cur, orig_acap = g_alias_cap;
+        g_as = (uint8_t *)(uintptr_t)0x7000000000ull;
+        g_reserve = 0x1160000000ull;
+        g_heap = (uint8_t *)(uintptr_t)0x7010000000ull;
+        g_heap_cur = 0x1000000ull;
+        g_alias = (uint8_t *)(uintptr_t)0x8020000000ull;
+        g_alias_cap = orig_acap;
+        atomic_store(&g_alias_bits[0], 1ull);   // first 4 KiB page of alias (0x8020000000..0x8020001000) mapped
+        assert(dm_guest_as_resolve_36(0x010000100ull, 0x40) == 0x7010000100ull);   // backed heap at h=7
+        assert(dm_guest_as_resolve_36(0x020000100ull, 0x40) == 0x8020000100ull);   // unallocated at h=7, backed alias at h=8
+        assert(dm_guest_as_resolve_36(0x020004100ull, 0x40) == 0x020004100ull);    // unbacked at both h=7 and h=8 -> unchanged
+        atomic_store(&g_alias_bits[0], 0ull);
+        g_as = orig_as; g_reserve = orig_res; g_heap = orig_heap; g_heap_cur = orig_hcur; g_alias = orig_alias; g_alias_cap = orig_acap;
+    }
     snowdrop_pools_gate();
     monolith_region_gate();
     re_engine_region_gate();

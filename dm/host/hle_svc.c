@@ -924,6 +924,13 @@ static uint64_t stack_try_place(uint64_t sb, uint64_t se, uint64_t sz, uint64_t 
     }
     return stack_find_gap(spans, n, sb, se, sz, align, off, guard, top_down);
 }
+void dm_guest_regions(uint64_t *as, uint64_t *as_n, uint64_t *stack, uint64_t *stack_n) {
+    mem_init();
+    if (as) *as = (uint64_t)(uintptr_t)g_as;
+    if (as_n) *as_n = g_reserve;
+    if (stack) *stack = (uint64_t)(uintptr_t)g_stack;
+    if (stack_n) *stack_n = g_stack_cap;
+}
 int dm_stack_region_matches(uint64_t start, uint64_t end) {
     mem_init();
     uint64_t sb = (uintptr_t)g_stack;
@@ -1147,6 +1154,28 @@ static int transfer_source_backed(uintptr_t address, size_t size) {
     int backed = map_source_backed(address, size) && !map_source_busy(address, size);
     pthread_mutex_unlock(&g_map_lock);
     return backed;
+}
+
+// SDK 0 (36-bit process layout) omits address bits 36+ from HIPC buffer descriptors. Restore them from backed guest memory
+// (live heap, mapped stack/shared memory, or mapped alias pages), handling Mac guest blocks that span >64 GB cleanly.
+uint64_t dm_guest_as_resolve_36(uint64_t a36, uint64_t size) {
+    if (!g_as || !g_reserve || !a36 || (a36 >> 36)) return a36;
+    uint64_t as_lo = (uintptr_t)g_as, as_hi = as_lo + g_reserve;
+    uint64_t h_lo = as_lo >> 36, h_hi = (as_hi - 1) >> 36;
+    uint64_t check_len = size ? size : 1;
+    pthread_mutex_lock(&g_map_lock);
+    for (uint64_t h = h_lo; h <= h_hi; h++) {
+        uint64_t cand = a36 | (h << 36);
+        if (!memory_contains(as_lo, g_reserve, cand, check_len)) continue;
+        if (memory_contains((uintptr_t)g_heap, g_heap_cur, cand, check_len)) { pthread_mutex_unlock(&g_map_lock); return cand; }
+        int k = map_find(cand, check_len);
+        if (k && memory_contains(g_map[k - 1].base, g_map[k - 1].size, cand, check_len)) { pthread_mutex_unlock(&g_map_lock); return cand; }
+        if (memory_contains((uintptr_t)g_alias, g_alias_cap, cand, check_len) && !alias_unmapped(cand - (uintptr_t)g_alias, check_len)) {
+            pthread_mutex_unlock(&g_map_lock); return cand;
+        }
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    return a36;
 }
 
 int hle_map_transfer_memory(hle_transfer_mapping *mapping, uint32_t handle, uint64_t size, uint32_t owner_perm) {

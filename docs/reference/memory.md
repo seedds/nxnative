@@ -78,6 +78,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Found on:** [GRID Autosport](../../dm/games/0100DC800A602000/README.md) v0 (`1.4RC9`, SDK 8.2.0, [issue #3730](https://github.com/seedds/nxnative/issues/3730)), both on a derived profile and on a provisional profile during GLSLC capture.
 - **Check:** `make -C dm/host/tests GAME=010015100B514000 memory memory-tsan memory-profile` verifies the 2 GB Mac default, `DM_STACK_SIZE` compact-region override and exhaustion/reclaim behavior, `mem_alias_align` preservation, and `reserve_guest_as` entitled/unentitled/borderline/override iOS probe paths.
 
+### SDK 0 hardcodes 36-bit address-space bounds
+
+- **Symptom:** an `nn::diag` abort (`Break#1 reason=0 Result=0`) under `nn::os::detail::ThreadManager::CreateThread` with no `[RED] MapMemory refused` line, on an SDK 0 (`nnSdk-0_12_*`) binary.
+- **Cause:** `nnosInitialize` in SDK 0 never queries `svcGetInfo` for the ASLR or stack region; it constructs `AddressSpaceAllocator(this, 0x8000000, 0x1000000000, 0x4000)` (ASLR) and `(this, 0x8000000, 0x80000000, 0x4000)` (stack) from hardcoded 36-bit process constants. `hle_stack_alloc.c` only recognized the host's `[g_stack, g_stack + g_stack_cap)` bounds, so SDK 0 picked destinations below 2 GB that `svcMapMemory` rejected silently with `0xdc01` (`map_arguments`).
+- **Fix:** when `dm_sdk_major() == 0`, `hle_stack_alloc.c` (`sdk0_rewrite_region`) replaces those exact `(0x8000000, 0x80000000)` and `(0x8000000, 0x1000000000)` constructor bounds with the host's actual stack and guest AS bounds (`dm_guest_regions`, `hle_svc.c`) before forwarding to the SDK constructor and tracking the stack allocator. SDK 1+ is unchanged.
+- **Found on:** Cars 3: Driven to Win 1.0.0 (`01008D1001512000`, `nnSdk-0_12_17`, [PR #4094](https://github.com/seedds/nxnative/pull/4094)); ARMS 1.0.0 (`01009B500007C000`, `nnSdk-0_12_17`, [issue #4647](https://github.com/seedds/nxnative/issues/4647)).
+- **Check:** `t_stack_alloc` verifies SDK 0 stack/ASLR rewriting and deterministic stack routing, non-matching SDK 0 ranges left untouched, and SDK 1+ ignoring the constants.
+
 ### Shared memory maps in the ASLR region
 
 - **Symptom:** after creating `hid:ar`, the SDK calls `nn::os::MapSharedMemory` and aborts with `Result 0xdc01`.

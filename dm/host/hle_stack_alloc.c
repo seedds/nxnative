@@ -60,11 +60,31 @@ static void stack_alloc_resolve(void) {
     g_orig_alloc_v3  = sdk_sym("_ZN2nn2os6detail25AddressSpaceAllocatorBaseImmE13AllocateSpaceEmmmPFmmE");
 }
 
+// SDK 0 (nnSdk-0_12_*) constructs nn::os's ASLR and stack AddressSpaceAllocators from hardcoded 36-bit bounds
+// ([0x8000000, 0x1000000000) ASLR, [0x8000000, 0x80000000) stack) without calling svcGetInfo. Substitute the host's
+// actual guest regions so both the SDK's own ASLR allocator and deterministic stack tracking operate on the real layout.
+static void sdk0_rewrite_region(uint64_t *start, uint64_t *end) {
+    if (dm_sdk_major() != 0 || *start != 0x8000000ull) return;
+    if (*end != 0x1000000000ull && *end != 0x80000000ull) return;
+    uint64_t as = 0, as_n = 0, stack = 0, stack_n = 0;
+    dm_guest_regions(&as, &as_n, &stack, &stack_n);
+    if (*end == 0x80000000ull) {
+        if (!stack || !stack_n) return;
+        *start = stack; *end = stack + stack_n;
+        LOG("sdk0 address space layout: stack allocator -> [%#llx, %#llx)", (unsigned long long)*start, (unsigned long long)*end);
+    } else {
+        if (!as || !as_n) return;
+        *start = as; *end = as + as_n;
+        LOG("sdk0 address space layout: ASLR allocator -> [%#llx, %#llx)", (unsigned long long)*start, (unsigned long long)*end);
+    }
+}
+
 HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocatorC1Emmm",
           "record stack-region allocator instance and guard size for deterministic stack placement (hle_svc.c dm_stack_alloc)",
           void, h_asa_ctor_c1, void *self, uint64_t start, uint64_t end, uint64_t guard) {
     pthread_once(&g_sa_once, stack_alloc_resolve);
     if (!g_orig_ctor_c1) die("AddressSpaceAllocator::C1 not found in sdk");
+    sdk0_rewrite_region(&start, &end);
     g_orig_ctor_c1(self, start, end, guard);
     stack_alloc_track(self, start, end, (size_t)guard, 0);
 }
@@ -74,6 +94,7 @@ HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocatorC2Emmm",
           void, h_asa_ctor_c2, void *self, uint64_t start, uint64_t end, uint64_t guard) {
     pthread_once(&g_sa_once, stack_alloc_resolve);
     if (!g_orig_ctor_c2) die("AddressSpaceAllocator::C2 not found in sdk");
+    sdk0_rewrite_region(&start, &end);
     g_orig_ctor_c2(self, start, end, guard);
     stack_alloc_track(self, start, end, (size_t)guard, 0);
 }

@@ -164,9 +164,16 @@ HLE_FORCE("_ZN2nn2sf4hipc6client18DuplicateSessionExEPNS_3svc6HandleES4_j", "con
 // A request on a host session. The message (Atmosphère / libnx): HIPC header {u16 type, X / A / B / W descriptor counts; data word count, special header flag}, the special header (process ID,
 // copied and moved handles) and the descriptors, then the data words, whose CMIF part starts 16-byte aligned to the buffer. X descriptors are 2 words {index:6, address 36..41:6, address
 // 32..35:4, size:16; address low}, A / B / W 3 words {size low; address low; mode:2, address 36..57:22, size 32..35:4, address 32..35:4}
-static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi) {
+// SDK 0 (36-bit process layout) omits address bits 36+ when serializing descriptors; for SDK 0 only, restore them from backed guest memory unless the address already points into a loaded module,
+// the calling host thread's stack, or the guest address block.
+static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi, uint64_t size) {
     uint64_t a = lo | (uint64_t)mid4 << 32 | (uint64_t)hi << 36;
-    return (g_is_arm32 && a) ? (uint64_t)(uintptr_t)arm32_ptr((uint32_t)a) : a;
+    if (g_is_arm32) return a ? (uint64_t)(uintptr_t)arm32_ptr((uint32_t)a) : a;
+    if (a && !hi && dm_sdk_major() == 0 && !dm_guest_as_contains((uintptr_t)a) && !module_of((void *)(uintptr_t)a)) {
+        uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self()), ssz = pthread_get_stacksize_np(pthread_self());
+        if (!(top >= ssz && a >= top - ssz && a < top)) return dm_guest_as_resolve_36(a, size);
+    }
+    return a;
 }
 Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size);
 HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request on a session (svcSendSyncRequest) → answered by the host for its sessions", Result, h_sf_Send,
@@ -196,10 +203,13 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
         for (unsigned k = 0; k < (sh >> 1 & 15); k++, p++) if (q.ncopy < 4) q.copy[q.ncopy++] = *p;
         for (unsigned k = 0; k < (sh >> 5 & 15); k++, p++) if (q.nmove < 4) q.move[q.nmove++] = *p;
     }
-    for (unsigned k = 0; k < nx; k++, p += 2)
-        if (q.nx < 4) { q.x[q.nx].p = (uint8_t *)(uintptr_t)sf_desc_addr(p[1], p[0] >> 12 & 15, p[0] >> 6 & 63); q.x[q.nx++].size = p[0] >> 16; }
+    for (unsigned k = 0; k < nx; k++, p += 2) {
+        uint64_t n = p[0] >> 16;
+        if (q.nx < 4) { q.x[q.nx].p = (uint8_t *)(uintptr_t)sf_desc_addr(p[1], p[0] >> 12 & 15, p[0] >> 6 & 63, n); q.x[q.nx++].size = n; }
+    }
     for (unsigned k = 0; k < na + nb + nw; k++, p += 3) {
-        uint8_t *a = (uint8_t *)(uintptr_t)sf_desc_addr(p[1], p[2] >> 28, p[2] >> 2 & 0x3fffff); uint64_t n = p[0] | (uint64_t)(p[2] >> 24 & 15) << 32;
+        uint64_t n = p[0] | (uint64_t)(p[2] >> 24 & 15) << 32;
+        uint8_t *a = (uint8_t *)(uintptr_t)sf_desc_addr(p[1], p[2] >> 28, p[2] >> 2 & 0x3fffff, n);
         if (k < na) { if (q.na < 4) { q.a[q.na].p = a; q.a[q.na++].size = n; } }
         else if (k < na + nb) { if (q.nb < 4) { q.b[q.nb].p = a; q.b[q.nb++].size = n; } }
     }

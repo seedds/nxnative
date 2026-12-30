@@ -41431,6 +41431,20 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
               e->out_mv ? " (output-size)" : "", (unsigned long)out.pixelFormat, e->mask ? (unsigned long)bias.pixelFormat : 0ul);
     return e->sc ? e : NULL;
 }
+// Each caller owns its scaler history and orders its textures before encoding.
+static void mfx_encode_temporal(id<MTL4FXTemporalScaler> scaler, id<MTL4CommandBuffer> cb,
+                                float motion_x, float motion_y, float jitter_x, float jitter_y,
+                                float pre_exposure, BOOL depth_reversed, BOOL reset) {
+    scaler.motionVectorScaleX = motion_x;
+    scaler.motionVectorScaleY = motion_y;
+    scaler.jitterOffsetX = jitter_x;
+    scaler.jitterOffsetY = jitter_y;
+    scaler.preExposure = pre_exposure;
+    scaler.depthReversed = depth_reversed;
+    scaler.reset = reset;
+    [scaler encodeToCommandBuffer:cb];
+}
+
 static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *src, NSUInteger iw, NSUInteger ih) {
     id<MTL4FXTemporalScaler> sc = e->sc;
     MTLTextureUsage mask_usage = 0;
@@ -41746,12 +41760,8 @@ static void dlss_eval(const p_dlss *c) {
             if (bias) { sc.reactiveMaskContentOffsetX = (NSUInteger)a.base[DLSS_BIAS][0]; sc.reactiveMaskContentOffsetY = (NSUInteger)a.base[DLSS_BIAS][1]; }
             sc.outputOffsetX = stage_out ? 0 : (NSUInteger)a.base[DLSS_OUTPUT][0]; sc.outputOffsetY = stage_out ? 0 : (NSUInteger)a.base[DLSS_OUTPUT][1];
         }
-        sc.motionVectorScaleX = a.mv[0]; sc.motionVectorScaleY = a.mv[1];
-        sc.jitterOffsetX = a.jitter[0]; sc.jitterOffsetY = a.jitter[1];
-        sc.preExposure = a.pre_exposure;
-        sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
-        sc.reset = reset;
-        [sc encodeToCommandBuffer:cb];
+        mfx_encode_temporal(sc, cb, a.mv[0], a.mv[1], a.jitter[0], a.jitter[1],
+                            a.pre_exposure, (a.flags & DLSS_F_DEPTH_INVERTED) != 0, reset);
         if (stage_out) {
             id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];

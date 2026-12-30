@@ -17,7 +17,7 @@
 // its HID elements. GameController gives a controller no HID identity, so front_mac.m leaves GameController's controllers of that model unread (hidpad_gc_unread) rather than
 // read a pad twice. When GameController lists them all again, they go back to it. A model is matched to GameController's controllers by its name (vendorName is the HID product
 // string), a Pro Controller by its product category; the other pads of Microsoft, Sony and Nintendo cannot be matched by name, so they are never read this way.
-// Such pads have no rumble or player lights, and Home does not quit from them. DM_PAD_IDENTICAL=0 turns this part off.
+// Such pads have no player lights, and Home does not quit from them; twin Switch Pro Controllers get HD rumble through output report 0x10 (GitHub issue #4681). DM_PAD_IDENTICAL=0 turns this part off.
 // Only entries with a pad behind them are counted (hidpad_live): a Pro Controller's while it sends report 0x30 (pro_live), another model's once it has sent any input
 // report. After a long Bluetooth disconnect IOKit kept a second entry of one Pro Controller, at USB location 0, that sends nothing and whose output fails with
 // MACH_SEND_INVALID_DEST; counted, it made one pad two and both players (GitHub issue #2237).
@@ -172,9 +172,11 @@ static dispatch_queue_t g_hidpad_out;
 #ifndef HIDPAD_NIN_WAIT_NS
 #define HIDPAD_NIN_WAIT_NS 1000000000ull   // for the device info reply, and after the handshake for report 0x30
 #endif
-enum { HIDPAD_NIN_TRIES = 3, HIDPAD_NIN_STEPS = JC1_HANDSHAKE_SUBS + 1 };   // the handshake's subcommands, then the lights
-typedef struct { uint8_t b[JC1_REPORT_LEN]; char name[64]; } hidpad_out;   // by value into the block
-_Static_assert(PAD_DS3_OUT_LEN <= JC1_REPORT_LEN, "hidpad_out holds a DualShock 3 output report");
+enum { HIDPAD_NIN_TRIES = 3, HIDPAD_NIN_STEPS = JC1_HANDSHAKE_SUBS + 1, HIDPAD_PRO_USB_LEN = 64 };   // the handshake's subcommands, then the lights; USB Pro output report length
+typedef struct { uint8_t b[HIDPAD_PRO_USB_LEN]; char name[64]; } hidpad_out;   // by value into the block
+_Static_assert(PAD_DS3_OUT_LEN <= HIDPAD_PRO_USB_LEN, "hidpad_out holds a DualShock 3 output report");
+_Static_assert(JC1_REPORT_LEN <= HIDPAD_PRO_USB_LEN, "hidpad_out holds a Nintendo Bluetooth output report");
+static size_t hidpad_pro_out_len(const hid_pad *d) { return !strcmp(hidpad_transport(d), "Bluetooth") ? JC1_REPORT_LEN : HIDPAD_PRO_USB_LEN; }
 static void hidpad_write(hid_pad *d, const uint8_t *out, size_t n) {
     IOHIDDeviceRef hid = d->hid; hidpad_out o = {{0}, {0}};
     if (n > sizeof o.b) n = sizeof o.b;
@@ -196,13 +198,31 @@ static void hidpad_lights(hid_pad *d, int p) {
     uint8_t pat = jc1_led_pattern(p); if (d->lights == pat) return;
     d->lights = pat; hidpad_send(d, JC1_SUB_LEDS, &pat, 1);
 }
-// Rumble: the game's two motors per player, sent every 15 ms to each pad of the protocol with a player and the rumble report 0x10 in its descriptor (jc1_rumble_encode, HD
-// rumble: the left motor on its left actuator, the right on its right); a buzz goes out every tick while it lasts, then three reports of silence, then nothing (as pad_jc1_mac.h)
+// Rumble: the game's two motors per player, sent every 15 ms to each pad of Nintendo's protocol with report 0x10 and each active Switch Pro Controller (twins and silent
+// profiles, hidpad_pro_active; GitHub issue #4681) via jc1_rumble_encode (HD rumble: left motor on the left actuator, right on the right); a buzz goes out every tick while
+// it lasts, then three reports of silence, then nothing (as pad_jc1_mac.h). Padded to 49 bytes over Bluetooth and 64 bytes over USB for Switch Pro Controllers (as haptics_apple.m).
 #define HIDPAD_RUMBLE_TICK_NS 15000000ull
 static jc1_rumble_hold g_hidpad_rv[DM_PLAYERS];
 static os_unfair_lock g_hidpad_rv_lock = OS_UNFAIR_LOCK_INIT;
-static dispatch_source_t g_hidpad_rumble_timer; static int g_hidpad_ticking;
-static int hidpad_rumbles(const hid_pad *d) { return d->proto && d->talks && (d->nin & PAD_NIN_RUMBLE); }
+static dispatch_source_t g_hidpad_rumble_timer; static int g_hidpad_ticking, g_hidpad_rumble_exit_registered;
+static int hidpad_rumbles(const hid_pad *d) { return (d->proto && d->talks && (d->nin & PAD_NIN_RUMBLE)) || hidpad_pro_active(d); }
+static size_t hidpad_rumble_len(const hid_pad *d) { return hidpad_is_pro(d) ? hidpad_pro_out_len(d) : JC1_REPORT_LEN; }
+static void hidpad_rumble_neutral(hid_pad *d) {
+    uint8_t out[HIDPAD_PRO_USB_LEN] = {0};
+    jc1_rumble_report(out, d->pro_counter++, jc1_neutral_rumble, jc1_neutral_rumble);
+    hidpad_write(d, out, hidpad_rumble_len(d));
+}
+static void hidpad_rumble_exit(void) {
+    void (^silence)(void) = ^{
+        for (hid_pad *d = g_hidpads; d; d = d->next) if (d->opened && d->rumble_off > 0 && hidpad_rumbles(d)) {
+            uint8_t out[HIDPAD_PRO_USB_LEN] = {0};
+            jc1_rumble_report(out, d->pro_counter++, jc1_neutral_rumble, jc1_neutral_rumble);
+            (void)IOHIDDeviceSetReport(d->hid, kIOHIDReportTypeOutput, out[0], out, (CFIndex)hidpad_rumble_len(d));
+            d->rumble_off = 0;
+        }
+    };
+    if (g_hidpad_out) dispatch_sync(g_hidpad_out, silence); else silence();
+}
 // The sink for a player whose pad rumbles (front_mac.m, dm_haptics_apple_set_sink); called on the haptics queue
 static void dm_hidpad_rumble(const dm_haptic_state *st) {
     if (!st || st->player < 0 || st->player >= DM_PLAYERS) return;
@@ -222,13 +242,17 @@ static void hidpad_rumble_tick(void) {
         if (jc1_vibration_on(&v[0]) || jc1_vibration_on(&v[1])) d->rumble_off = 3;
         else if (d->rumble_off > 0) d->rumble_off--;
         else continue;
-        uint8_t l[4], r[4], out[JC1_REPORT_LEN] = {0}; jc1_rumble_encode(&v[0], l); jc1_rumble_encode(&v[1], r); jc1_rumble_report(out, d->pro_counter++, l, r);
-        hidpad_write(d, out, sizeof out);   // padded to the output report's 49 bytes, as for a Joy-Con
+        uint8_t l[4], r[4], out[HIDPAD_PRO_USB_LEN] = {0};
+        if (jc1_vibration_on(&v[0])) jc1_rumble_encode(&v[0], l); else memcpy(l, jc1_neutral_rumble, 4);
+        if (jc1_vibration_on(&v[1])) jc1_rumble_encode(&v[1], r); else memcpy(r, jc1_neutral_rumble, 4);
+        jc1_rumble_report(out, d->pro_counter++, l, r);
+        hidpad_write(d, out, hidpad_rumble_len(d));
     }
 }
 static void hidpad_rumble_sync(void) {   // the timer runs while a pad rumbles
     if (!g_hidpad_rumble_timer) return;
     int any = 0; for (hid_pad *d = g_hidpads; d; d = d->next) any |= hidpad_rumbles(d);
+    if (any && !g_hidpad_rumble_exit_registered) { g_hidpad_rumble_exit_registered = 1; atexit(hidpad_rumble_exit); }
     if (any == g_hidpad_ticking) return;
     g_hidpad_ticking = any;
     if (any) dispatch_resume(g_hidpad_rumble_timer); else dispatch_suspend(g_hidpad_rumble_timer);
@@ -383,7 +407,10 @@ static void hidpad_drop(hid_pad *d) {
     CFRelease(d->hid); free(d);
 }
 static void hidpad_keep_gc(hid_pad *d) {
-    if (d->opened) hidpad_stop(d);
+    if (d->opened) {
+        if (d->rumble_off > 0 && hidpad_rumbles(d)) { hidpad_rumble_neutral(d); d->rumble_off = 0; }
+        hidpad_stop(d);
+    }
     if (d->silent_profile) { CFRelease(d->silent_profile); d->silent_profile = NULL; }
     d->virtual_hid = d->observing = d->check_pending = 0; d->obs_buttons = 0;
     d->twin = d->twin_want = 0; d->proto = d->talks = d->full = d->steps = 0; d->next = g_hidpads_gc; g_hidpads_gc = d; hidpad_listen(d);
@@ -414,15 +441,28 @@ static void hidpad_use(hid_pad *d) {
     else if (d->vid != PAD_HID_DEFAULT_VENDOR && !getenv("DM_HID_MAP"))
         LOG("controller '%s' (HID, %04x:%04x): buttons use 8BitDo's numbering; if they are in the wrong places, DM_HID_LOG=1 logs each button's number for a DM_HID_MAP", d->name, d->vid, d->pid);
 }
-// Switch a silent physical Switch Pro Controller onto report 0x30 (buttons, calibrated sticks, gyro), matching the twin Pro path without setting d->twin.
-static void hidpad_use_pro(hid_pad *d) {
-    if (!hidpad_open(d)) { hidpad_drop(d); return; }
-    d->pro = (pad_pro){0}; d->pro_m = 0; memset(d->pro_s, 0, sizeof d->pro_s); d->motion = (pro_motion){0}; d->pro_logged = 0;
-    d->next = g_hidpads; g_hidpads = d;
+// Start reading an active Switch Pro Controller (twin or silent GameController profile) from report 0x30 with HD rumble and SPI stick calibration.
+// Sends subcommand 0x48 (enable vibration) first and spaces SPI calibration reads by HIDPAD_NIN_STEP_NS so back-to-back subcommands are not dropped.
+static void hidpad_pro_begin(hid_pad *d) {
+    d->pro = (pad_pro){0}; d->pro_m = 0; memset(d->pro_s, 0, sizeof d->pro_s); d->motion = (pro_motion){0}; d->pro_logged = 0; d->rumble_off = 0;
     IOHIDDeviceRegisterInputValueCallback(d->hid, NULL, NULL);
     IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_report, d);
+    uint8_t out[HIDPAD_PRO_USB_LEN] = {0}, on = 1;
+    jc1_output_report(out, d->pro_counter++, JC1_SUB_VIBRATION, &on, 1);
+    hidpad_write(d, out, hidpad_pro_out_len(d));
+    hidpad_rumble_sync();
     hidpad_attach(d);
-    hidpad_pro_cal_ask(d, 3);
+    id device = (__bridge id)d->hid;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)HIDPAD_NIN_STEP_NS), dispatch_get_main_queue(), ^{
+        hid_pad *h = hidpad_read_by((__bridge IOHIDDeviceRef)device);
+        if (h && hidpad_pro_active(h) && !h->pro.cal[0] && !h->pro.cal[1]) hidpad_pro_cal_ask(h, 3);
+    });
+}
+// Switch a silent physical Switch Pro Controller onto report 0x30 (buttons, calibrated sticks, gyro, HD rumble), matching the twin Pro path without setting d->twin.
+static void hidpad_use_pro(hid_pad *d) {
+    if (!hidpad_open(d)) { hidpad_drop(d); return; }
+    d->next = g_hidpads; g_hidpads = d;
+    hidpad_pro_begin(d);
 }
 static int hidpad_gc_matches(GCController *c, const hid_pad *d) {
     if (!c.extendedGamepad) return 0;
@@ -866,16 +906,13 @@ static void hidpad_twins_take(GCController *gone) {
         d->observing = d->check_pending = 0; d->obs_buttons = 0;
         d->twin = 1; d->next = g_hidpads; g_hidpads = d;
         if (pro) {
-            d->pro = (pad_pro){0}; d->pro_m = 0; memset(d->pro_s, 0, sizeof d->pro_s); d->motion = (pro_motion){0}; d->pro_logged = 0;
-            IOHIDDeviceRegisterInputValueCallback(d->hid, NULL, NULL);
-            IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_report, d);
-        } else {
-            uint8_t has[PH_AXES]; memcpy(has, d->st.has, sizeof has);   // the axes hidpad_found saw
-            pad_hid_init(&d->st, getenv("DM_HID_MAP"), d->st.layout); memcpy(d->st.has, has, sizeof has);   // nothing held from an earlier turn
-            IOHIDDeviceRegisterInputValueCallback(d->hid, hidpad_value, d);
+            hidpad_pro_begin(d);
+            continue;
         }
+        uint8_t has[PH_AXES]; memcpy(has, d->st.has, sizeof has);   // the axes hidpad_found saw
+        pad_hid_init(&d->st, getenv("DM_HID_MAP"), d->st.layout); memcpy(d->st.has, has, sizeof has);   // nothing held from an earlier turn
+        IOHIDDeviceRegisterInputValueCallback(d->hid, hidpad_value, d);
         hidpad_attach(d);
-        if (pro) hidpad_pro_cal_ask(d, 3);
     }
 }
 static void hidpad_start(void) {

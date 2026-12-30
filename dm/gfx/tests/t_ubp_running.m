@@ -239,6 +239,15 @@ int main(void) { @autoreleasepool {
         ubc_wait(g_ubp_ready);
         CHECK(g_ubp_made == m0 + 2 && ((const uint32_t *)c3)[0] == 0x12345678u && ((const uint32_t *)c3)[1] == 0xdeadbeefu,
               "rebuilt shadow contains both old and new overlapping writes");
+
+        // Tracking overflow can leave g_npend and g_sbw_gen unchanged: a cached shadow must still be rejected
+        uint64_t g4 = 0; const uint8_t *c4 = NULL;
+        g_pend_over = 1;
+        CHECK(!ubp_shadow((uint64_t)mem + 0x19000, (uint64_t)mem + 0x19040, &g4, &c4), "g_pend_over rejects cached shadow even when g_npend is unchanged");
+        g_pend_over = 0;
+        g_sbw_over = 1;
+        CHECK(!ubp_shadow((uint64_t)mem + 0x19000, (uint64_t)mem + 0x19040, &g4, &c4), "g_sbw_over rejects cached shadow even when g_sbw_gen is unchanged");
+        g_sbw_over = 0;
     }
 
     pend_reset(); g_nubd = 0;

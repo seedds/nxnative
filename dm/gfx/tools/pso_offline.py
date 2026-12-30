@@ -430,25 +430,13 @@ def _akb_fn3(h, lib_tag, entry, consts):
     _akb_u(h, 1); _akb_s(h, lib_tag); _akb_s(h, entry)
 
 
-def _lib_tag_cache(lib_dir, names):
-    """Map library stem -> host lib_tag_bytes digest (first 16 bytes of SHA-256 in lowercase hex) of the original <lib>.metallib bytes."""
-    def one(name):
-        h = hashlib.sha256()
-        with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
-            while chunk := f.read(1 << 20): h.update(chunk)
-        return h.hexdigest()[:32]
-    uniq = sorted(set(names))
-    if not uniq: return {}
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        return dict(zip(uniq, pool.map(one, uniq)))
-
-
 def bundle_keys3(lib_dir, bases, computes=(), constants_map=None, tags=None, declared=None, sparse_off_false=None):
     """Canonical DMPSOIX3 uint64 keys matching nvn_mtl.m arch_key3() for pair bases and compute pipelines (using original <lib>.metallib bytes even when needs_cut compiled a cut copy).
     Items in sparse_off_false (('b', base) or ('c', compute)) are hashed with dm_sparse_off = False to match the archived fallback descriptor."""
     cmap = HOST_CONSTANTS if constants_map is None else constants_map
     if tags is None:
-        tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [c[0] for c in computes])
+        tags = {}
+        library_digest(lib_dir, bases, computes, tags=tags)
     if declared is None: declared = {}
     def fn_consts(lib, entry, use_sparse_false=False, use_pool_mark_off=False):
         if lib not in declared:
@@ -538,8 +526,9 @@ def run_reused(work, key, out, archs, most=0, trim=''):
     except (OSError, KeyError, TypeError, AttributeError): return None
 
 
-def library_digest(lib_dir, bases, computes=()):
-    """The bytes metal-tt consumes: a profile/chain stamp does not change when the same shaders are rebuilt by another Metal compiler."""
+def library_digest(lib_dir, bases, computes=(), *, tags=None):
+    """The bytes metal-tt consumes: a profile/chain stamp does not change when the same shaders are rebuilt by another Metal compiler.
+    When requested, keep each original library's first 16 digest bytes in hex for the host index (lib_tag_bytes)."""
     def digest(name):
         lib = hashlib.sha256()
         with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
@@ -548,7 +537,9 @@ def library_digest(lib_dir, bases, computes=()):
     names = sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {c[0] for c in computes})
     h = hashlib.sha256()
     with concurrent.futures.ThreadPoolExecutor(8) as pool:   # the libraries read and hashed on a few threads, their digests taken in order: the same key
-        for name, d in zip(names, pool.map(digest, names)): h.update(name.encode() + b'\0'); h.update(d)
+        for name, d in zip(names, pool.map(digest, names)):
+            h.update(name.encode() + b'\0'); h.update(d)
+            if tags is not None: tags[name] = d[:16].hex()
     return h.hexdigest()
 
 
@@ -2009,11 +2000,11 @@ def build(a, lib_dir, out, work, scratch):
     gpus = archs   # the prewarm files' architectures, also when there is no pair archive
     if not bases and not computes: archs = []   # no pair, or every eligible pair needs device specialization, and no compute pipeline; clear old archives and still write the stamp and the remainder list
     tv = tool_version(a.platform) if bases or computes else 'not used (function constants only)'
-    libraries = library_digest(lib_dir, bases, computes)
+    lib_tags = {}
+    libraries = library_digest(lib_dir, bases, computes, tags=lib_tags)
     keys = {arch: archive_key(configuration, libraries, arch, a.platform, osmin, tv) for arch in archs}
     del configuration   # the compiler reads the script from disk
     failed_bases, failed_computes = [], []   # what metal-tt could not compile for some architecture (compile_isolating): those pairs go to the device with rest
-    lib_tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [c[0] for c in computes]) if archs else {}
     declared_cache = {}
     published = {}   # each architecture's archive files
     trim, groups = trim_state(a.platform), groups_of(bases, computes, a.batch_size) if a.batch_size else []

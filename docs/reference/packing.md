@@ -501,6 +501,13 @@
 - **Fix:** the fast key also records the inode and change time, as the image reader does (`romfs._resolve`), and its format is version 2. A changed identity goes through `archive_key`, which hashes the libraries' bytes; an unchanged image still takes the fast path.
 - **Found on:** no game; reproduced with synthetic libraries during the review of PR #2820. `test_pso_offline.Build.test_a_changed_image_with_preserved_size_and_mtime_is_read_again` changes used metallib bytes inside a valid image, restores its modification time, and checks that the compiler is called again before subsequent unchanged runs are reused.
 
+### The offline pipeline archive hashes every selected library twice
+
+- **Symptom:** before the first pipeline batch, `pso_offline.py` reads every selected Metal library twice when the fast reuse check misses.
+- **Cause:** the archive key uses each library's full SHA-256 digest. The host index computed it again for the first 16 bytes.
+- **Fix:** `library_digest` keeps those 16 bytes in lowercase hex for the index as it builds the archive key. Both use the original library even when the compiler needs a cut copy. Each batch still checks its own inputs.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game) on the Mac.
+
 ### A missing shader's key was lost after two more starts
 
 - **Symptom:** a `--seen-shaders` build does not add a shader the game reported missing (`[RED] shader <key> (<stage>) failed to load`, or `failed to load shader <key>_b`) in a session before the last two starts of the app: the area still draws without it after the rebuild.

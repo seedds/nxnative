@@ -134,6 +134,8 @@ void dm_web_failed(const char *why);
 // again, when the player allowed notifications (else it asks on screen to open the app again); it returns when the notification is scheduled. With no DM_EXEC_OUT (an app of one program, which asks to start itself again) it asks the player on
 // screen to open the app again. The default (hle_oe.c, weak) returns at once
 void front_program_handoff(int index, const char *name);
+// iOS program.bin: returns the offset of the opaque launch parameter, or 0 for an invalid record.
+size_t dm_program_header(const void *data, size_t len, int32_t *index, unsigned *users);
 
 // Mac execve hand-over (oe::ExecuteProgram, oe::RestartProgram, oe::RequestToRelaunchApplication; hle_oe.c):
 // front_fullscreen_handoff reports the live window's fullscreen state for DM_FULLSCREEN in the replacement image (-1 = no window, leave DM_FULLSCREEN untouched; 0 = window; 1 = fullscreen or entering fullscreen).

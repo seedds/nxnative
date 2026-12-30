@@ -3,20 +3,21 @@
 // Environment switches: DM_OPMODE=0 handheld / 1 console (default: the profile's op_mode, console unless set; console corresponds to the console-mode render profile); DM_LANG=language code (default: first supported language in control.nacp, else en-US; the apps set it from Info.plist DMLanguage).
 #include "hle.h"
 #include "front.h"
+#include "account_users.h"
 
 // The operation mode is runtime state (the front end can change it: iOS overheat downgrade switches to handheld): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
 #include <stdatomic.h>
 #include <errno.h>
 #include <TargetConditionals.h>
 #include <unistd.h>
-static int write_launch_file(const char *path, const void *param, size_t n) {
+static int write_launch_file(const char *path, const void *header, size_t hlen, const void *param, size_t n) {
     char *tmp;
     if (asprintf(&tmp, "%s.XXXXXX", path) < 0) return 0;
     int fd = mkstemp(tmp), ok = 0;
     if (fd >= 0) {
         FILE *f = fdopen(fd, "wb");
         if (f) {
-            ok = !n || fwrite(param, 1, n, f) == n;
+            ok = (!hlen || fwrite(header, 1, hlen, f) == hlen) && (!n || fwrite(param, 1, n, f) == n);
             if (fclose(f)) ok = 0;
             if (ok) ok = rename(tmp, path) == 0;
         } else close(fd);
@@ -262,7 +263,7 @@ HLE_FORCE("_ZN2nn2oe23GetPreviousProgramIndexEv", "previous program index: the p
 // restart from HOME. No table (a program run by itself): ExecuteProgram of its own index starts this host again, with its own arguments and folder; another program cannot start, and this one ends.
 // oe::RequestToRelaunchApplication is the same start of program 0 with no parameter and no previous program (GetPreviousProgramIndex -1, as from HOME), and DM_RELAUNCH=1 instead of
 // DM_LAUNCH_PARAM and DM_PREV_PROGRAM (DM_CTL resumes at the end of its file after either, instead of replaying the presses that led here).
-// The iPhone cannot start a process: with DM_EXEC_OUT=<file> (main.m, an app holding several programs) the program index (4 bytes) and the parameters go to that file, the front end names the next
+// The iPhone cannot start a process: with DM_EXEC_OUT=<file> (main.m, an app holding several programs) the program index, pushed users and parameters go to that file, the front end names the next
 // program and schedules a notification that opens the app (front_program_handoff), the app ends, and its next start reads the file and runs that program. A program the app lacks: its first
 // program, with no parameters. An app of one program cannot start itself again: the front end asks the player to open the app again (front_program_handoff with no DM_EXEC_OUT), and the app ends.
 #if !TARGET_OS_IPHONE
@@ -322,7 +323,7 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
         char *pp = NULL, *pe = NULL, *pv = NULL, *ou = NULL;
         if (asprintf(&pp, "%s/launch_param.bin", dir) < 0 || asprintf(&pe, "DM_LAUNCH_PARAM=%s", pp) < 0 || asprintf(&pv, "DM_PREV_PROGRAM=%d", (int)(DM_GAME_PROGRAM_ID & 0xfff)) < 0) die("%s: out of memory", call);
         if (open_users && asprintf(&ou, "DM_OPEN_USERS=%x", open_users) < 0) die("%s: out of memory", call);
-        if (!write_launch_file(pp, param, n)) {
+        if (!write_launch_file(pp, NULL, 0, param, n)) {
             LOG("[RED] %s: cannot write %s", call, pp);
             free(pp); free(pe); free(pv); free(ou);
             return 0;
@@ -378,6 +379,21 @@ static void prog_exec(void *p) {
     LOG("[RED] oe: cannot start %s (errno %d)", P->exe, errno);
 }
 #endif
+// The original record starts with a nonnegative index and arbitrary bytes. Only a negative first word can distinguish an extended header.
+enum { PROGRAM_WITH_USERS = -1 };
+typedef struct { int32_t tag, index; uint32_t users; } prog_users;
+size_t dm_program_header(const void *data, size_t len, int32_t *index, unsigned *users) {
+    int32_t first;
+    if (len < sizeof first) return 0;
+    memcpy(&first, data, sizeof first);
+    if (first >= 0) { *index = first; *users = 0; return sizeof first; }
+    prog_users h;
+    if (first != PROGRAM_WITH_USERS || len < sizeof h) return 0;
+    memcpy(&h, data, sizeof h);
+    if (h.index < 0 || !h.users || h.users >= (1u << DM_USERS)) return 0;
+    *index = h.index; *users = h.users;
+    return sizeof h;
+}
 static const char *prog_name(int index) {   // the profile's name of a program of this app (game.py profile), NULL when it has no such program
     if (dm_game_program_count() <= 1) return NULL;
     const dm_game_t *g = dm_game_by_program(index);
@@ -401,14 +417,14 @@ static void oe_start(int index, const void *param, size_t n, enum oe_start_kind 
     if (rec && *rec) {   // the iPhone, an app holding several programs
         const char *name = prog_name(index); int32_t ix = name ? index : 0;
         if (!name) LOG("[RED] %s: this application has no such program here; its first program starts instead", call);
-        FILE *fp = fopen(rec, "wb");
-        if (!fp || fwrite(&ix, 4, 1, fp) != 1 || (name && n && fwrite(param, n, 1, fp) != 1)) LOG("[RED] %s: cannot write DM_EXEC_OUT %s", call, rec);
-        if (fp) fclose(fp);
-        LOG("%s: program %d recorded, this program ends", call, ix);
-        front_program_handoff(ix, prog_name(ix));
+        prog_users h = {PROGRAM_WITH_USERS, ix, name && !relaunch ? dm_account_pushed_users() : 0};
+        if (write_launch_file(rec, h.users ? (const void *)&h : &ix, h.users ? sizeof h : sizeof ix, param, name ? n : 0)) {
+            LOG("%s: program %d recorded, this program ends", call, ix);
+            front_program_handoff(ix, prog_name(ix));
+        } else LOG("[RED] %s: cannot write DM_EXEC_OUT %s", call, rec);
     } else if (kind == OE_RESTART) {   // iOS, one program: the next opening consumes the restart parameter
         const char *path = getenv("DM_RESTART_OUT");
-        if (path && *path && write_launch_file(path, param, n)) {
+        if (path && *path && write_launch_file(path, NULL, 0, param, n)) {
             LOG("%s: restart recorded for the next app launch", call);
             front_program_handoff(cur, NULL);
         } else LOG("[RED] %s: cannot record the restart parameter", call);

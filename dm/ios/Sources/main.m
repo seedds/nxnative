@@ -257,7 +257,7 @@ static int boot_env(void) {
 
 // The running program's files (an app holding the programs of one game, build_ipa.sh PROGRAMS_TSV: Super Mario 3D All-Stars' launcher and the games it starts): dm/programs.txt lists them, and each has
 // its own: <App>/p<N>/romfs.img (html and jit beside it), <App>/msl/p<N>, <App>/dm/p<N> (rewriter tables, shader tables, launcher settings) and its modules in sections tagged p<N> (DM_EMBED_TAG, loader.c).
-// The host's profile is the program's (DM_PROGRAM, main.c dm_game_cur). oe::ExecuteProgram records the program and its parameters in Documents/program.bin (DM_EXEC_OUT, hle_oe.c), names it on screen, schedules a
+// The host's profile is the program's (DM_PROGRAM, main.c dm_game_cur). oe::ExecuteProgram records the program, pushed users and parameters in Documents/program.bin (DM_EXEC_OUT, hle_oe.c), names it on screen, schedules a
 // notification that opens the app (front_ios.m front_program_handoff) and ends; this start reads the record and takes it away, so a later start, after the player quit the game, is at the launcher as on the Switch.
 // Started from the record, the settings screen stays away (DM_LAUNCHER=0): the player is on the way into a game. Returns the program's dm folder (the host's modules folder), nil when its game files are missing
 static NSString *program_env(void) {
@@ -268,12 +268,21 @@ static NSString *program_env(void) {
     if (plist) {
         NSArray *have = [plist componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         NSString *rec = [doc stringByAppendingPathComponent:@"program.bin"]; NSData *d = [NSData dataWithContentsOfFile:rec]; int32_t n = 0;
-        if (d.length >= 4) { memcpy(&n, d.bytes, 4); [fm removeItemAtPath:rec error:nil]; setenv("DM_LAUNCHER", "0", 1); }
+        unsigned users = 0; size_t header = 0;
+        if (d && [fm removeItemAtPath:rec error:nil]) header = dm_program_header(d.bytes, d.length, &n, &users);
+        if (d && !header) { fprintf(stderr, "[RED] boot: cannot consume program.bin, starting program 0\n"); d = nil; }
         if (![have containsObject:[NSString stringWithFormat:@"%d", n]]) { fprintf(stderr, "[RED] boot: program %d is not in this app; program 0\n", n); n = 0; d = nil; }
-        prog = [NSString stringWithFormat:@"p%d", n];
         NSString *lp = [doc stringByAppendingPathComponent:@"launch_param.bin"];
-        if (d.length > 4) { [[d subdataWithRange:NSMakeRange(4, d.length - 4)] writeToFile:lp atomically:YES]; setenv("DM_LAUNCH_PARAM", lp.fileSystemRepresentation, 1); }
+        NSData *param = d.length > header ? [d subdataWithRange:NSMakeRange(header, d.length - header)] : nil;
+        if (param && ![param writeToFile:lp atomically:YES]) {
+            fprintf(stderr, "[RED] boot: cannot write launch_param.bin; program 0\n"); n = 0; d = nil; param = nil;
+        }
+        if (param) setenv("DM_LAUNCH_PARAM", lp.fileSystemRepresentation, 1);
         else { [fm removeItemAtPath:lp error:nil]; unsetenv("DM_LAUNCH_PARAM"); }
+        if (d) setenv("DM_LAUNCHER", "0", 1);
+        if (d && users) setenv("DM_OPEN_USERS", [NSString stringWithFormat:@"%x", users].UTF8String, 1);
+        else unsetenv("DM_OPEN_USERS");
+        prog = [NSString stringWithFormat:@"p%d", n];
         setenv("DM_PROGRAM", [NSString stringWithFormat:@"%d", n].UTF8String, 1);
         setenv("DM_EMBED_TAG", prog.UTF8String, 1);
         setenv("DM_EXEC_OUT", rec.fileSystemRepresentation, 0);
@@ -301,7 +310,7 @@ static NSString *program_env(void) {
         }
         NSString *ptsv = [doc stringByAppendingPathComponent:@"programs.tsv"];
         if ([rows writeToFile:ptsv atomically:YES encoding:NSUTF8StringEncoding error:nil]) setenv("DM_PROGRAMS", ptsv.fileSystemRepresentation, 0);
-        fprintf(stderr, "boot: program %d of %s (%zu bytes of launch parameter)\n", n, [[plist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String, d.length > 4 ? (size_t)d.length - 4 : 0);
+        fprintf(stderr, "boot: program %d of %s (%zu bytes of launch parameter)\n", n, [[plist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String, (size_t)param.length);
     } else {
         // RestartProgram of a single-program app saves its opaque parameter before asking the player to reopen.
         NSString *record = [doc stringByAppendingPathComponent:@"restart_param.bin"];

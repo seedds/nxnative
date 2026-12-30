@@ -6,7 +6,7 @@ void objc_autoreleasePoolPop(void *);
 
 // Ready continuations of NVN queues share the renderer's one ordered Metal queue.
 // An unresolved wait parks its queue, never the submitting CPU or another queue.
-typedef struct nq_receipt { unsigned refs, published, fenced; uint64_t fence, present, copy; } nq_receipt;   // present, copy: a present's display ticket and its snapshot copy (mtl_present)
+typedef struct nq_receipt { unsigned refs, published, fenced, waited; uint64_t fence, present, copy; } nq_receipt;   // present, copy: a present's display ticket and its snapshot copy (mtl_present)
 typedef struct nq_signal { volatile uint32_t *event; unsigned mode; uint32_t value; } nq_signal;
 typedef struct nq_node {
     struct nq_node *next;
@@ -29,7 +29,7 @@ typedef struct nq_write { uint64_t lo, hi; nq_receipt *receipt; } nq_write;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 // An empty open job stays at the head of its queue until more nodes arrive.
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, submitted;
-    nq_node *staged_first, *staged_last; int open, waits; nq_cs *cs; nq_range *writes; unsigned nwrites, cwrites;
+    nq_node *staged_first, *staged_last; int open, waits, cap_waits; nq_cs *cs; nq_range *writes; unsigned nwrites, cwrites;
     uint64_t last_obj_ptr; int last_obj_kind; nq_owned *last_obj; } nq_job;
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
@@ -193,7 +193,10 @@ static int nvn_sync_gpu_point(const sync_t *s, uint64_t *serial, int *from_nvn) 
     nq_receipt *receipt = kind == 3 ? (nq_receipt *)(uintptr_t)s->fence : NULL;
     if (receipt) {
         receipt->refs++;
-        while (!receipt->published) pthread_cond_wait(&nq_cv, &nq_mu);
+        if (!receipt->published) {
+            receipt->waited = 1;
+            while (!receipt->published) pthread_cond_wait(&nq_cv, &nq_mu);
+        }
         *serial = receipt->fence;
         nq_put(receipt);
     } else if (kind == 1 || kind == 2 || kind == NVN_SYNC_GL) *serial = s->fence;
@@ -306,6 +309,82 @@ static int nq_node_ready_locked(const nq_node *n) {
     }
     return 1;
 }
+static int nq_receipt_in_list(const nq_receipt *r, nq_receipt *const *list, unsigned n) {
+    for (unsigned i = 0; i < n; i++) if (list[i] == r) return 1;
+    return 0;
+}
+// Peek a queue for the next reachable NQ_COMMANDS node on j_frame across non-fenced empty jobs,
+// NQ_FENCE nodes, and NQ_SYNC waits satisfied by already-published fences or in-CB local/extra/peek fences.
+// Caller holds nq_mu.
+static nq_node *nq_peek_queue_locked(nq_queue *cand_q, uint64_t j_frame,
+                                     nq_receipt *const *local_fences, unsigned nlocal_fences,
+                                     nq_receipt *const *extra_fences, unsigned nextra_fences,
+                                     unsigned max_fences, int *out_sync, int *out_job) {
+    nq_receipt *peek_fences[128];
+    unsigned npeek = 0;
+    nq_job *pj = cand_q->first;
+    nq_node *pn = pj ? pj->first : NULL;
+    int saw_sync = 0, saw_job = 0;
+    while (pj) {
+        while (pj && !pn && !pj->open) {
+            if (pj->receipt->fenced || pj->receipt->waited) return NULL;
+            pj = pj->next; pn = pj ? pj->first : NULL; saw_job = 1;
+        }
+        if (!pj || !pn || pj->frame != j_frame) return NULL;
+        if (pn->kind == NQ_COMMANDS) {
+            *out_sync = saw_sync; *out_job = saw_job;
+            return pn;
+        }
+        if (pn->kind == NQ_FENCE) {
+            if (nlocal_fences + nextra_fences + npeek >= max_fences || npeek >= 128) return NULL;
+            if ((pj->receipt->fenced || pj->receipt->waited) && !pn->next && !pj->open) return NULL;
+            if (pn->receipt && pn->receipt->waited) return NULL;
+            if (pn->receipt) peek_fences[npeek++] = pn->receipt;
+            pn = pn->next;
+            continue;
+        }
+        if (pn->kind == NQ_SYNC) {
+            if (pn->wait_kind == NVN_SYNC_GL || pn->wait_present) return NULL;
+            int r_ok = !pn->receipt || pn->receipt->published ||
+                       nq_receipt_in_list(pn->receipt, local_fences, nlocal_fences) ||
+                       nq_receipt_in_list(pn->receipt, extra_fences, nextra_fences) ||
+                       nq_receipt_in_list(pn->receipt, peek_fences, npeek);
+            int nr_ok = !pn->next_receipt || pn->next_receipt->published ||
+                        nq_receipt_in_list(pn->next_receipt, local_fences, nlocal_fences) ||
+                        nq_receipt_in_list(pn->next_receipt, extra_fences, nextra_fences) ||
+                        nq_receipt_in_list(pn->next_receipt, peek_fences, npeek);
+            if (!r_ok || !nr_ok) return NULL;
+            saw_sync = 1;
+            pn = pn->next;
+            continue;
+        }
+        return NULL;
+    }
+    return NULL;
+}
+static void nq_pop_to_target_locked(nq_queue *src_q, nq_node *target,
+                                    nq_node **b_tail, nq_job **j_head, nq_job **j_tail,
+                                    nq_receipt **local_fences, unsigned *nlocal_fences, unsigned max_fences) {
+    for (;;) {
+        while (src_q->first && !src_q->first->first && !src_q->first->open) {
+            nq_job *ej = src_q->first; src_q->first = ej->next; if (!src_q->first) src_q->last = NULL;
+            ej->next = NULL; if (*j_tail) (*j_tail)->next = ej; else *j_head = ej; *j_tail = ej;
+        }
+        nq_node *take = src_q->first->first;
+        src_q->first->first = take->next; if (!src_q->first->first) src_q->first->last = NULL;
+        take->next = NULL; (*b_tail)->next = take; *b_tail = take;
+        if (take->kind == NQ_FENCE && take->receipt && *nlocal_fences < max_fences) {
+            local_fences[(*nlocal_fences)++] = take->receipt;
+        } else if (take->kind == NQ_SYNC) {
+            uint64_t f = take->wait_fence;
+            if (take->receipt && take->receipt->published && take->receipt->fence > f) f = take->receipt->fence;
+            if (take->next_receipt && take->next_receipt->published && take->next_receipt->fence > f) f = take->next_receipt->fence;
+            if (f > src_q->physical) src_q->physical = f;
+            if (take->wait_since) src_q->wait_passed = guest_ns();
+        }
+        if (take == target) break;
+    }
+}
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay"); { void mtl_pc_claim(void); mtl_pc_claim(); }   // its address-to-pool cache needs no thread-local lookup (nvn_mtl.m pc_tab)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
@@ -381,6 +460,7 @@ static void *nq_worker(void *unused) {
         uint64_t fence=0, present=0, copy=0;
         nq_node *b_head=n, *b_tail=n; n->next=NULL;
         nq_job *j_head=NULL, *j_tail=NULL;
+        nq_queue *touched_q[16]; unsigned ntouched_q=1; touched_q[0]=q;
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT || wait_gl) {
             nvn_rt_tick(rt);
             dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
@@ -395,10 +475,11 @@ static void *nq_worker(void *unused) {
                 mtl_exec_rest(NULL, 0);
                 fence = mtl_sub_commit();
             } else if(n->kind==NQ_COMMANDS) {
-                // Coalesce consecutive already-queued NQ_COMMANDS nodes on the same queue and frame into one Metal
-                // submission so games that submit one draw per nvnQueueSubmitCommands (e.g. Wii U GX2 ports like
-                // Pikmin 3 Deluxe, ~1,850 submits/frame) keep a single open render pass instead of splitting and
-                // reloading/storing attachments on every submit.
+                // Coalesce consecutive already-queued NQ_COMMANDS nodes on the same frame into one Metal
+                // submission — across open compute encoders, intra-queue NQ_FENCE nodes, already-satisfied
+                // NQ_SYNC waits, and cross-queue FenceSync/WaitSync handoffs (since all NVN queues share the
+                // single serial Metal command queue) — avoiding hundreds of tiny Metal command buffers per frame.
+                enum { NQ_COALESCE_MAX = 128 };
                 static int cap_on = -1;
                 if (cap_on < 0) { const char *e = getenv("DM_NVN_CAPTURE"); cap_on = e && *e; }
                 uint64_t handle=(uintptr_t)n->bytes;
@@ -406,28 +487,94 @@ static void *nq_worker(void *unused) {
                 mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
                 uint64_t sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg);
                 mtl_exec_rest(NULL,0);
+                nq_receipt *local_fences[NQ_COALESCE_MAX];
+                unsigned nlocal_fences = 0, co_nodes = 0;
+                nq_queue *cur_q = q;
                 for (nq_node *cur = n; ; ) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
                     mtl_exec(cur->bytes);
                     mtl_sbq_set(NULL); mtl_b2tq_set(NULL, NULL); mtl_ubq_set(NULL);
-                    if (cap_on || cur->signal_count || !mtl_sub_can_coalesce(cur->wreceipt != NULL)) break;
+                    if (cap_on || cur->signal_count || co_nodes >= NQ_COALESCE_MAX ||
+                        !mtl_sub_can_coalesce(cur->wreceipt != NULL)) break;
                     nq_node *nx = NULL;
+                    nq_queue *picked_q = cur_q;
+                    int crossed_sync = 0, crossed_job = 0;
                     pthread_mutex_lock(&nq_mu);
                     int fenced = 0;
-                    while (q->first && !q->first->first && !q->first->open) {
-                        nq_job *ej = q->first; q->first = ej->next; if (!q->first) q->last = NULL;
-                        if (ej->receipt->fenced) fenced = 1;
+                    for (unsigned fi = 0; fi < nlocal_fences && !fenced; fi++) if (local_fences[fi]->waited) fenced = 1;
+                    while (cur_q->first && !cur_q->first->first && !cur_q->first->open) {
+                        nq_job *ej = cur_q->first; cur_q->first = ej->next; if (!cur_q->first) cur_q->last = NULL;
+                        if (ej->receipt->fenced || ej->receipt->waited) fenced = 1;
                         ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
+                        crossed_job = 1;
                     }
-                    int other_ready = 0;
-                    for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && nq_node_ready_locked(oq->first->first)) { other_ready = 1; break; }
-                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == j_frame) {
-                        nx = q->first->first; q->first->first = nx->next; if (!q->first->first) q->first->last = NULL;
-                        nx->next = NULL; b_tail->next = nx; b_tail = nx;
+                    // Yield immediately if another queue has an earlier frame or a ready present.
+                    int other_urgent = 0;
+                    for (nq_queue *oq = nq_queues; oq && !other_urgent; oq = oq->next) {
+                        if (oq == cur_q || !oq->first || !oq->first->first) continue;
+                        nq_node *on = oq->first->first;
+                        if (nq_node_ready_locked(on) && (oq->first->frame < j_frame || on->kind == NQ_PRESENT)) other_urgent = 1;
+                    }
+                    if (!fenced && !nq_test_held && !other_urgent) {
+                        int p_sync = 0, p_job = 0;
+                        nq_node *target = nq_peek_queue_locked(cur_q, j_frame, local_fences, nlocal_fences, NULL, 0, NQ_COALESCE_MAX, &p_sync, &p_job);
+                        if (target) {
+                            crossed_sync = p_sync;
+                            crossed_job |= p_job;
+                            nq_pop_to_target_locked(cur_q, target, &b_tail, &j_head, &j_tail, local_fences, &nlocal_fences, NQ_COALESCE_MAX);
+                            nx = target;
+                        } else {
+                            // cur_q cannot advance further (empty or blocked on another queue's fence).
+                            // Collect any leading un-fenced-job NQ_FENCE nodes on cur_q so a sibling queue waiting on
+                            // them can continue inside this same Metal command buffer.
+                            nq_receipt *tail_fences[16];
+                            nq_node *tail_last = NULL;
+                            unsigned ntail = 0;
+                            nq_job *fj = cur_q->first;
+                            nq_node *fn = fj ? fj->first : NULL;
+                            while (fj && ntail < 16 && nlocal_fences + ntail < NQ_COALESCE_MAX) {
+                                while (fj && !fn && !fj->open) {
+                                    if (fj->receipt->fenced || fj->receipt->waited) { fj = NULL; break; }
+                                    fj = fj->next; fn = fj ? fj->first : NULL;
+                                }
+                                if (!fj || !fn || fj->frame != j_frame || fn->kind != NQ_FENCE) break;
+                                if ((fj->receipt->fenced || fj->receipt->waited) && !fn->next && !fj->open) break;
+                                if (fn->receipt && fn->receipt->waited) break;
+                                if (fn->receipt) tail_fences[ntail++] = fn->receipt;
+                                tail_last = fn;
+                                fn = fn->next;
+                            }
+                            for (nq_queue *oq = nq_queues; oq; oq = oq->next) {
+                                if (oq == cur_q) continue;
+                                int seen_q = 0;
+                                for (unsigned qi = 0; qi < ntouched_q; qi++) if (touched_q[qi] == oq) { seen_q = 1; break; }
+                                if (!seen_q && ntouched_q >= 16) continue;
+                                int osync = 0, ojob = 0;
+                                nq_node *ot = nq_peek_queue_locked(oq, j_frame, local_fences, nlocal_fences, tail_fences, ntail, NQ_COALESCE_MAX, &osync, &ojob);
+                                // Only jump to a sibling queue across an explicit FenceSync -> WaitSync handoff; keep independent queues separate.
+                                if (!ot || !osync) continue;
+                                if (tail_last) nq_pop_to_target_locked(cur_q, tail_last, &b_tail, &j_head, &j_tail, local_fences, &nlocal_fences, NQ_COALESCE_MAX);
+                                nq_pop_to_target_locked(oq, ot, &b_tail, &j_head, &j_tail, local_fences, &nlocal_fences, NQ_COALESCE_MAX);
+                                picked_q = oq;
+                                crossed_sync = 1;
+                                crossed_job = 1;
+                                nx = ot;
+                                if (!seen_q) touched_q[ntouched_q++] = oq;
+                                break;
+                            }
+                        }
                     }
                     pthread_mutex_unlock(&nq_mu);
                     if (!nx) break;
-                    mtl_sub_coalesce_step();
+                    co_nodes++;
+                    int ub_changed = crossed_job || cur->ubq != NULL || nx->ubq != NULL;
+                    // End any open render pass and preserve cur_q bindings before activating picked_q.
+                    mtl_sub_coalesce_step(crossed_sync, ub_changed, picked_q != cur_q);
+                    if (picked_q != cur_q) {
+                        mtl_queue_activate(picked_q->serial);
+                        mtl_set_queue_origin_lower_left(picked_q->origin);
+                        cur_q = picked_q;
+                    }
                     if (nx->submit_rg > sub_rg) { sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg); }
                     cur = nx;
                 }
@@ -447,21 +594,28 @@ static void *nq_worker(void *unused) {
         }
         pthread_mutex_lock(&nq_mu);
         if(n->kind==NQ_PRESENT) { q->present=present; q->copy=copy; j->receipt->present=present; j->receipt->copy=copy; }
-        if(fence) q->physical=fence;
+        if(fence) {
+            for (unsigned qi = 0; qi < ntouched_q; qi++) if (fence > touched_q[qi]->physical) touched_q[qi]->physical = fence;
+        }
+        uint64_t pub_fence = fence ? fence : q->physical;
         for (nq_node *cur = b_head, *nx; cur; cur = nx) {
             nx = cur->next;
             if(cur->pending_wait) atomic_fetch_sub_explicit(&nq_pending_events,1,memory_order_release);
-            if(cur->wreceipt) { nq_publish(cur->wreceipt,q->physical); nq_put(cur->wreceipt); cur->wreceipt=NULL; }
+            if(cur->kind==NQ_FENCE && cur->receipt) nq_publish(cur->receipt,pub_fence);
+            if(cur->wreceipt) { nq_publish(cur->wreceipt,pub_fence); nq_put(cur->wreceipt); cur->wreceipt=NULL; }
             if(fence) for(unsigned i=0;i<cur->signal_count;i++) nq_event_issued(cur->signals[i].event,fence,cur->signals[i].mode,cur->signals[i].value);
             if(cur->receipt) nq_put(cur->receipt);
             if(cur->next_receipt) nq_put(cur->next_receipt);
             free(cur->signals); nq_buf_give_locked(cur->bytes, cur->capacity); free(cur);
         }
-        while (q->first && !q->first->first && !q->first->open) {
-            nq_job *ej = q->first; q->first = ej->next; if (!q->first) q->last = NULL;
-            ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
+        for (unsigned qi = 0; qi < ntouched_q; qi++) {
+            nq_queue *tq = touched_q[qi];
+            while (tq->first && !tq->first->first && !tq->first->open) {
+                nq_job *ej = tq->first; tq->first = ej->next; if (!tq->first) tq->last = NULL;
+                ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
+            }
         }
-        for (nq_job *ej = j_head; ej; ej = ej->next) { nq_publish(ej->receipt, q->physical); nq_put(ej->receipt); }
+        for (nq_job *ej = j_head; ej; ej = ej->next) { nq_publish(ej->receipt, pub_fence); nq_put(ej->receipt); }
         pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
         if (j_head) {
             pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
@@ -480,7 +634,11 @@ static nq_node *nq_append(nq_job *j,unsigned kind) {
     if(kind==NQ_COMMANDS) nq_buf_take(n);
     if(j->staged_last) j->staged_last->next=n; else j->staged_first=n;
     j->staged_last=n;
-    j->waits|=kind==NQ_EVENT || kind==NQ_SYNC;
+    // Only CPU-signaled events (NQ_EVENT) and cross-API GL syncs (NVN_SYNC_GL, checked in nq_record_one) allow
+    // CPU/GL writes to uniforms/SSBOs/B2T sources after nvnQueueSubmitCommands; NVN GPU-to-GPU NQ_SYNC waits are
+    // already covered by sbw_hits / ubwp_since and keep submit-time snapshots active.
+    j->waits |= kind == NQ_EVENT;
+    j->cap_waits |= kind == NQ_EVENT || kind == NQ_SYNC;
     return n;
 }
 // Under nq_mu at a wait/fence boundary or at end of input: snapshot the syncs in
@@ -711,7 +869,11 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
     if(h.op==OP_WAIT_EVENT || h.op==OP_WAIT_SYNC || h.op==OP_FENCE_SYNC) {
         nq_end(j); nq_node *n=nq_append(j,h.op==OP_WAIT_EVENT?NQ_EVENT:h.op==OP_WAIT_SYNC?NQ_SYNC:NQ_FENCE);
         if(h.op==OP_WAIT_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); }
-        else { memcpy(&n->sync_source,a,8); if(h.op==OP_FENCE_SYNC) n->receipt=nq_new(); }
+        else {
+            memcpy(&n->sync_source,a,8);
+            if(h.op==OP_FENCE_SYNC) n->receipt=nq_new();
+            else if(n->sync_source && n->sync_source->magic==MAGIC('S','Y','N','C') && n->sync_source->fenced==NVN_SYNC_GL) j->waits=1;
+        }
         if(j->open) {
             pthread_mutex_lock(&nq_mu);
             nq_publish_staged(j);
@@ -855,7 +1017,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     }
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
     nq_cost_end(cost); objc_autoreleasePoolPop(pool);
-    nvn_cap_queue(q->serial,j->waits);
+    nvn_cap_queue(q->serial,j->cap_waits);
     pthread_mutex_lock(&nq_mu); nq_writes_publish_locked(j); nq_publish_staged(j);
     if(stream) { j->open=0; pthread_cond_broadcast(&nq_cv); }
     else nq_enqueue(nq_get(q),j);
@@ -1045,6 +1207,7 @@ void nvn_queue_fence(queue_t *q,sync_t *s) {
 int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
     uint64_t start=now_ns(),fence=0; pthread_mutex_lock(&nq_mu);
     while(!nq_sync_encoded(s,&fence)) {
+        if(s->fenced==3) ((nq_receipt *)(uintptr_t)s->fence)->waited=1;
         uint64_t elapsed=now_ns()-start; if(timeout!=UINT64_MAX && elapsed>=timeout) { pthread_mutex_unlock(&nq_mu); return 0; }
         if(timeout==UINT64_MAX) pthread_cond_wait(&nq_cv,&nq_mu);
         else { uint64_t left=timeout-elapsed; struct timespec ts={(time_t)(left/1000000000ull),(long)(left%1000000000ull)}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&ts); }

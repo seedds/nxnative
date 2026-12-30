@@ -33,7 +33,12 @@ The game natively paces at `30 fps` (`rhi.SyncInterval = 2`). With `fps_target 6
 | Prologue real-time opening | Native `30 fps` (`F16200–F18300`) | `29.8–30.0` | `33.33–33.35 / 33.73–34.00 ms` | `4.99–5.48 / 8.34–10.26 ms` | `8.18–9.39 / 12.40–13.48 ms` | `83–89%`, `1.02–1.13 W` |
 | Prologue live first-person gameplay | Native `30 fps` (`F23100–F24600`) | `29.9–30.0` | `33.34–33.35 / 34.20–34.57 ms` | `5.42–6.17 / 7.34–8.93 ms` | `9.22–10.16 / 12.43–13.96 ms` | `86–93%`, `0.71–1.12 W` |
 | Title screen / menus | `fps_target 60` (`DM_ALIAS_SIZE=0x158000000`, `F3600–F5400`) | `60.0` | `16.65–16.67 / 17.14–17.36 ms` | `2.07–2.62 / 3.16–3.28 ms` | `9.07–10.07 / 12.02–12.33 ms` | `87–97%`, `0.59–0.70 W` |
-| Prologue real-time opening | `fps_target 60` (`DM_ALIAS_SIZE=0x158000000`, `F10200–F11700`) | `59.6–60.0` | `16.66–16.67 / 16.79–16.84 ms` | `2.89–3.02 / 3.73–4.03 ms` | `10.02–10.63 / 11.78–12.08 ms` | `106–110%`, `2.90–3.08 W` |
+| Prologue real-time opening | `fps_target 60` (`DM_ALIAS_SIZE=0x158000000`, `F10200–F11700`, baseline) | `59.6–60.0` | `16.66–16.67 / 16.79–16.84 ms` | `2.89–3.02 / 3.73–4.03 ms` | `10.02–10.63 / 11.78–12.08 ms` | `106–110%`, `2.90–3.08 W` |
+| Prologue real-time opening | `fps_target 60` (`DM_ALIAS_SIZE=0x158000000`, `F14100–F15300`, post-coalescing) | `58.6–60.0` | `16.66–16.67 / 16.84–16.95 ms` | `2.85–3.00 / 3.73–3.94 ms` | `7.08–7.18 / 8.14–8.40 ms` | `102–105%`, `2.03–2.27 W` |
+
+## Found on this game
+
+- [Submission coalescing across compute encoders and GPU syncs, storage-image fast paths, and format-view usage latching](../../../docs/reference/rendering.md#submission-coalescing-across-compute-encoders-and-gpu-syncs-storage-image-fast-paths-and-format-view-usage-latching): cut settled 60 fps Prologue GPU p50/p95 from `10.02–10.52 / 11.78–12.04 ms` to `7.08–7.18 / 8.14–8.40 ms` (`−31%` / `−30%`), command buffers from `160–162` to `91–97 / frame` (`−43%`), replay instructions from `31.1–31.9 M` to `25.3–25.8 M / frame` (`−22%` per draw), CPU cycles from `12.7–13.2 M` to `10.5–11.2 M / frame` (`−19%`), CPU energy from `2.90–3.08 W` to `2.03–2.27 W` (`−30%`), and steady-state `tex_upgrade_pfv` upgrades from `16–19` to `0` per 300 frames.
 
 ## Shaders and pipeline prewarm
 

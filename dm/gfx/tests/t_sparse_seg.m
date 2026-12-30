@@ -1100,7 +1100,7 @@ int main(void) { @autoreleasepool {
             CHECK("rp_end() bumped g_mdx_epoch and mdx_live() stayed valid", g_mdx_epoch > ep_before && mdx_live());
             // Also verify mtl_sub_coalesce_step() invalidates cached mdx entries and g_mdx_stop
             g_mdx_stop = (const uint8_t *)0x1234;
-            mtl_sub_coalesce_step();
+            mtl_sub_coalesce_step(0, 1, 0);
             CHECK("mtl_sub_coalesce_step invalidates mdx_live and clears g_mdx_stop", !mdx_live() && g_mdx_stop == NULL);
             finish();
             memset(px, 0, sizeof px);

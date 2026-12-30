@@ -144,6 +144,58 @@ int main(void) { @autoreleasepool {
     submit(1, record(&target, &stable_green, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 0, 255, 0), "another queue binds and draws green after job A retires");
     submit(0, record(&target, NULL, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 255, 0, 0), "job B draws with its queue's red program without another bind");
 
+    puts("CASE cross-queue coalescing preserves bound program and target across retired jobs");
+    {
+        NVNsync sync_ab, sync_bc, sync_done;
+        P(nvnSyncInitialize)(&sync_ab, &device); P(nvnSyncInitialize)(&sync_bc, &device); P(nvnSyncInitialize)(&sync_done, &device);
+        memset(memory + OUTPUT, 0x5a, BYTES * 2);
+        park();
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferWaitEvent)(&command, &event, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+        const NVNtexture *ca[] = {&target}; const float vp[] = {0, 0, W, H}, blue[] = {0, 0, 1, 1};
+        P(nvnCommandBufferSetRenderTargets)(&command, 1, ca, NULL, NULL, NULL);
+        P(nvnCommandBufferSetViewports)(&command, 0, 1, vp); P(nvnCommandBufferSetScissor)(&command, 0, 0, W, H);
+        P(nvnCommandBufferClearColor)(&command, 0, blue, 15);
+        P(nvnCommandBufferBindProgram)(&command, &stable_red, 3);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferFenceSync)(&command, &sync_ab, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle h_a = P(nvnCommandBufferEndRecording)(&command);
+
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferWaitSync)(&command, &sync_ab);
+        const NVNtexture *cb[] = {&replacement};
+        P(nvnCommandBufferSetRenderTargets)(&command, 1, cb, NULL, NULL, NULL);
+        P(nvnCommandBufferSetViewports)(&command, 0, 1, vp); P(nvnCommandBufferSetScissor)(&command, 0, 0, W, H);
+        P(nvnCommandBufferClearColor)(&command, 0, blue, 15);
+        P(nvnCommandBufferBindProgram)(&command, &stable_green, 3);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &replacement, NULL, &region, output + BYTES, 0);
+        P(nvnCommandBufferFenceSync)(&command, &sync_bc, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle h_b = P(nvnCommandBufferEndRecording)(&command);
+
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferWaitSync)(&command, &sync_bc);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
+        NVNcommandHandle h_c = P(nvnCommandBufferEndRecording)(&command);
+
+        P(nvnQueueSubmitCommands)(&queues[0], 1, &h_a);
+        P(nvnQueueSubmitCommands)(&queues[1], 1, &h_b);
+        P(nvnQueueSubmitCommands)(&queues[0], 1, &h_c);
+        P(nvnQueueFenceSync)(&queues[0], &sync_done, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        release();
+        finish(&sync_done);
+        CHECK(pixels(0, 255, 0, 0) && pixels(BYTES, 0, 255, 0), "cross-queue coalesced fence/sync handoffs preserve both queues' bindings");
+        // Verify queues[0]'s preserved program and target also survive after all coalesced jobs are freed.
+        memset(memory + OUTPUT, 0x5a, BYTES);
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
+        submit(0, P(nvnCommandBufferEndRecording)(&command), &sync); finish(&sync);
+        CHECK(pixels(0, 255, 0, 0), "queue 0 still draws with its preserved red program after coalesced jobs retire");
+        P(nvnSyncFinalize)(&sync_ab); P(nvnSyncFinalize)(&sync_bc);
+    }
+
     puts("CASE submitted texture object reused behind an event");
     submit(0, record(&replacement, NULL, 0, 0, BYTES), &sync); finish(&sync); CHECK(pixels(BYTES, 0, 0, 255), "replacement texture backing starts blue");
     park(); submit(0, record(&target, &stable_red, 1, 1, 0), &sync);

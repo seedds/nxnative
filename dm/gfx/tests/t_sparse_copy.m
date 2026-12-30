@@ -392,6 +392,7 @@ int main(void) { @autoreleasepool {
     trst_run(&sparse_indices);
     const trst_ent *compacted = trst_find(&sparse_indices, UINT16_MAX);
     CHECK(compacted && compacted->args, "the sparse indices compact on the GPU");
+    enc_close_blit();   // A draw closes the compaction encoder before these updates can defer.
     mtl_sub_update(&word, index.ibuf + alias_size, sizeof word);
     CHECK(g_nubd && !ubd_sbuf_addr_hit(virtual_index), "a deferred update beside the backing can stay deferred");
     CHECK(trst_find(&sparse_indices, UINT16_MAX) == compacted, "an unrelated write retains sparse compaction");

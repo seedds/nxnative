@@ -474,14 +474,16 @@ static void on_key(NSEvent *e, int down) {
 // With DM_PAD_MERGE=1 every controller is player 1, as before (the last one moved wins; when the last one goes away its buttons and sticks are released)
 static pad_slots g_slots;
 static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
-static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): what each button sends, applied to every full-controller path in pad_set
+static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): what each button sends
 // A controller's state for player p (GameController, raw HID, USB GIP/XUSB, Switch 2 BLE, or HID Joy-Con merged path):
 // a pressed button or a stick past 15% hides the pointer (cursor_hide_for_input), a resting stick's drift does not
-static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
-    m = pad_map_apply(&g_padmap, m);
+static void pad_set_mapped(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     const int32_t dead = DM_STICK_MAX * 15 / 100;
     if (m || abs(lx) > dead || abs(ly) > dead || abs(rx) > dead || abs(ry) > dead) cursor_hide_for_input();
     dm_pad_set_player(p, m, lx, ly, rx, ry);
+}
+static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    pad_set_mapped(p, pad_map_apply(&g_padmap, m), lx, ly, rx, ry);
 }
 static void hq_poll(void);
 static void shot_take(void);   // clean async screenshot of the next frame (Capture button, Window → Take Screenshot)
@@ -520,13 +522,13 @@ static void pad_read(GCExtendedGamepad *g) {
     hq_poll(); if (hq_blocks_input(g_hq.phase)) return;
     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)g.controller);
     if (p < 0 && (!g_press_to_join || pad_gc_unread(g.controller))) return;   // a controller read from its HID reports: GameController's controller of it stays unread
-    uint64_t m = pad_gc_buttons(g);
+    uint64_t m = pad_gc_buttons(g), extra = dm_pad_extra_buttons(g, &g_padmap);
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button
-        GCController *c = g.controller; if (!pad_slot_ready(&g_slots, (__bridge const void *)c, m) || (p = pad_join((__bridge const void *)c, pad_name(c))) < 0) return;
+        GCController *c = g.controller; if (!pad_slot_ready(&g_slots, (__bridge const void *)c, m | extra) || (p = pad_join((__bridge const void *)c, pad_name(c))) < 0) return;
         g_held[p] = c; pad_lights(c, p); dm_motion_attach(c, p); pads_motion_changed(nil);
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
-    if (m) merge_rumble_to(NULL);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad or Joy-Cons read from HID
+    if (m || extra) merge_rumble_to(NULL);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad or Joy-Cons read from HID
     dm_haptics_apple_controller(p, g.controller);
     int32_t st[4];
     stick_deadzone_stick_f(g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
@@ -536,13 +538,14 @@ static void pad_read(GCExtendedGamepad *g) {
                      g.rightThumbstick.xAxis.value != 0.f, g.rightThumbstick.yAxis.value != 0.f};
         dm_pro_sticks(p, nz, st);
     }
-    pad_set(p, m, st[0], st[1], st[2], st[3]);
+    pad_set_mapped(p, pad_map_apply(&g_padmap, m) | extra, st[0], st[1], st[2], st[3]);
 }
 static int hidpad_can_compare(GCController *c) {
     return g_in.key && g_in.pad_on && c.extendedGamepad.valueChangedHandler != nil;
 }
 static GCExtendedGamepadValueChangedHandler const pad_gc_value_changed = ^(GCExtendedGamepad *g, GCControllerElement *el) {
     (void)el;
+    if (!g.valueChangedHandler) return;   // queued before disconnect or handover to HID
     hidpad_gc_event(g.controller);
     pad_read(g);
 };
@@ -1187,7 +1190,8 @@ static void pads_reassign(void) {
     for (hid_pad *d = g_hidpads; d; d = d->next) { d->sink = 0; hidpad_lights(d, -1); }
     pad_slots_reset(&g_slots);
     for (GCController *c in GCController.controllers)
-        if (c.extendedGamepad && !pad_gc_unread(c) && pad_gc_buttons(c.extendedGamepad)) pad_slot_hold_until_release(&g_slots, (__bridge const void *)c);
+        if (c.extendedGamepad && !pad_gc_unread(c) && (pad_gc_buttons(c.extendedGamepad) || dm_pad_extra_buttons(c.extendedGamepad, &g_padmap)))
+            pad_slot_hold_until_release(&g_slots, (__bridge const void *)c);
     for (hid_pad *d = g_hidpads; d; d = d->next)
         if (hidpad_full(d) ? d->pro_m : pad_hid_buttons(&d->st)) pad_slot_hold_until_release(&g_slots, d);
     for (gip_pad *d = g_gippads; d; d = d->next)

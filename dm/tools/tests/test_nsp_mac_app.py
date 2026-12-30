@@ -1278,7 +1278,7 @@ class App(unittest.TestCase):
             r, text = run()
             self.assertEqual(r['DM_KEYMAP'], 'ZR=56,ZL=59,L=58,R=60')
             # Invalid values (including Command 54/55, Caps Lock 57, fn 63, and back buttons in DM_KEYMAP) are ignored whole; valid peer still applies
-            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=54', 'A=55', 'A=57', 'A=63', 'A=abc', 'A=LUp', 'GL=40'):
+            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=54', 'A=55', 'A=57', 'A=63', 'A=abc', 'A=LUp', 'GL=40', 'Paddle1=40'):
                 with self.subTest(bad=bad):
                     save('DM_KEYMAP', '-string', bad)
                     r, text = run()
@@ -1289,12 +1289,18 @@ class App(unittest.TestCase):
             save('DM_PAD_MAP', '-string', 'GL=B,GR=A')
             r, text = run()
             self.assertEqual(r['DM_PAD_MAP'], 'GL=B,GR=A')
-            for bad in ('A=40', 'A=LUp', 'SL=A', 'A=GL', 'GL=GR', ''):
+            extra = 'A=B,GL=X,Paddle1=ZL,BackL=LS,BackR=none,Touchpad=Minus'
+            save('DM_PAD_MAP', '-string', extra)
+            for target in (app, app_with_settings):
+                r, text = run(target)
+                self.assertEqual(r['DM_PAD_MAP'], extra)
+            for bad in ('A=40', 'A=LUp', 'SL=A', 'A=GL', 'GL=GR', 'A=B,GL=Touchpad', 'Paddle1=BackL', ''):
                 with self.subTest(bad_pad=bad):
                     save('DM_PAD_MAP', '-string', bad)
                     r, text = run()
                     self.assertNotIn('DM_PAD_MAP', r)
                     self.assertIn(f'saved choice DM_PAD_MAP={bad} ignored', text)
+                    self.assertNotIn('[RED] input map:', text)   # whole-choice validation uses the silent parser
             save('DM_PAD_MAP', '-float', '1.5')
             r, text = run()
             self.assertNotIn('DM_PAD_MAP', r)

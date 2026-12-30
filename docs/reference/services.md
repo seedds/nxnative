@@ -1029,6 +1029,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** live verification with a second physical ordinary raw HID gamepad alongside a TCC-denied keyboard-class gamepad on macOS without Input Monitoring is pending (confirmed on live macOS with non-keyboard HID devices and denied keyboard devices in the same manager, and in `t_pad_hid_mac` with synthetic gamepad elements). The Joy-Con and Pro Controller motion readers (`pad_jc1_mac.h`, `motion_pro_mac.h`) still use `IOHIDManagerOpen`; they match only specific controller VID/PIDs with no keyboard collection.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (v131072), on an M1 Pro with macOS 27.2.1 ([PR #3386](https://github.com/seedds/nxnative/pull/3386)).
 
+### GameController paddles and touchpad clicks
+
+- **Symptom:** a controller tester sees a paddle or a touchpad click, but the player cannot assign it to a Switch button.
+- **Cause:** the Mac and iOS readers sampled only the standard buttons of an extended gamepad. The only extra sources in `DM_PAD_MAP` were Switch 2 GL and GR.
+- **Fix:** [the extra sources](../frontends.md#saved-choices) use the existing player's GameController callback. `dm_pad_extra_buttons` in `pad_apple.h` reads the current profile, ignores duplicate aliases and adds assigned targets after the ordinary remap. No extra bit reaches the game. An unassigned paddle cannot join a player or switch rumble.
+- **Found on:** [NX2Apple issue 1086](https://github.com/LNPANDY/NX2Apple/issues/1086). Checked with synthetic profiles in `t_pad_apple`, parser and saved-choice tests and two players in `t_hid`. Physical controllers remain unverified. A controller or firmware that only mirrors an ordinary button supplies no separate input to map.
+
 ### Face buttons by position, not by an Xbox pad's letters
 
 - **Symptom:** with a controller lettered as an Xbox pad (an Xbox pad, a wired USB Xbox One / Xbox 360 pad, the Steam Controller, Steam's virtual pad), A and B act swapped, and X and Y: the button marked X does what the game shows for Y. In The Legend of Zelda: Ocarina of Time, X swung the sword instead of jumping and Y jumped.

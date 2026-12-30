@@ -3047,6 +3047,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - Formats Metal does not have at all (R4G4, B4G4R4A4, B5G6R5, B5G5R5A1, A4R4G4B4, A4B4G4R4) get a wider texture. Linear CPU-written images unpack on the CPU before each submit (`conv_unpack` / `conv_sync`, small N64 textures); buffer ↔ image copies of optimal-tiled images unpack and pack on the GPU: [`VK_EXT_4444_formats` and the 4444 packs](#vk_ext_4444_formats-and-the-4444-packs).
 - **Found on:** [Super Mario 64 (Super Mario 3D All-Stars)](../../dm/games/010049900F546001/README.md).
 
+### Converted Vulkan image outlives its memory
+
+- **Symptom:** after a game freed memory, a small texture turns empty or into other data, `[RED] cannot create an MTLBuffer of … bytes` appears with an absurd size at each submit, or `conv_sync` crashes in a `vkQueueSubmit`.
+- **Cause:** a linear image of a [format Metal lacks](#packed-16-bit-and-8-bit-formats) is unpacked from its memory before every submit, also one that does not use the image. Vulkan lets a game free memory before it destroys the images bound to it, but the image kept only a pointer to the memory object, so the next submit read a freed one.
+- **Fix:** the image holds the memory's `MTLBuffer` itself (`cbuf`), as the texture of any other linear image does, and lets go of it in `vkDestroyImage`.
+- **Check:** `check_t_vk_conv_upload` (`test_memory_freed_first`): two images in one memory object, which is freed before new memory with other bytes and a submit. Under AddressSanitizer the read itself is reported.
+- **Found on:** reading the code; no game is known to show it. [Super Mario 64 (Super Mario 3D All-Stars)](../../dm/games/010049900F546001/README.md) uses such images; the order it frees them in was not looked at.
+
 ### `VK_EXT_4444_formats` and the 4444 packs
 
 - **Symptom:** a 4-bit font atlas draws as solid blocks — every glyph cell an opaque rectangle (a cyan box with a white glyph in it for STAR WARS Battlefront Classic Collection's version text) — or a 4444 texture's red and blue come out exchanged. `[RED] image format 1000340000 not mapped` for a pipeline or an image made with `VK_FORMAT_A4R4G4B4_UNORM_PACK16` or `A4B4G4R4_UNORM_PACK16`, or `[RED] image format 1000340000 is converted only for linear images (this one is optimal)` for an optimal-tiled one.

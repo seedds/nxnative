@@ -1,0 +1,43 @@
+# Chants Of Sennaar, Switch update 1.0.3 (v196608).
+# Unity 2021.3.16f1 IL2CPP, Wwise, NintendoSDK_movie, Nintendo SDK 14.3.1, NVN 55.15.
+
+# ---- Identity ----
+title_id	0100543019CB0000
+program_id	0100543019CB0000
+
+# ---- App ----
+name	Chants Of Sennaar
+ipa	ChantsOfSennaar.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=4965231c2c9fa6d39184b5205eb1e667	subsdk0=75c83c09e25f9a4e60bd960815722e86	sdk=2587a39ac2547a780ec0e4b77e22afab
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Audio/GeneratedSoundBanks/Switch/Main.bnk
+zip_store	.bnk:.dat:.mp4:.png:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Limit the SDK StandardAllocator reservation (3.14 GiB requested at main+0x647e60) so Unity's own regions fit inside the 4.375 GiB compact iPhone alias layout.
+stdalloc_cap	0x60000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Chants Of Sennaar shaders
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0 at startup; build offline pipeline bases for that mode.
+depth_mode	zero
+
+# Gameplay and title run at 30 fps natively (present interval 2); the Unity locator overrides vSyncCount to 1 for 60 fps.
+fps_target	60

@@ -103,6 +103,10 @@ typedef struct {
     uint8_t early_z, writes_depth;   // fragment: main0 carries [[early_fragment_tests]] (early_z) or writes [[depth(...)]] (writes_depth) (dmsh_reflect.py raster_facts)
     uint8_t pos_far;         // vertex: gl_Position z = w (dmsh_reflect.py far_plane): drawn with a depth bias past the far value and depth clamping (nvn_mtl.m draw)
     uint8_t fs_tri;          // vertex: static fullscreen triangle from vertex_id 0..2 (dmsh_reflect.py fullscreen_tri): bit 0 = proven, bit 1 = CCW in NDC, bit 2 = z in [0,w] for main0, bit 3 = z in [0,w] for main0_z
+    uint8_t fs_tri_z_ubo;    // bit 0: z read from vertex UBO slot fs_tri_z_slot at byte fs_tri_z_off (constant w = fs_tri_z_w); bit 1: main0 applies GL z remap
+    uint8_t fs_tri_z_slot;
+    uint16_t fs_tri_z_off;
+    float fs_tri_z_w;
     nvn_pos_expr *pos_expr;  // vertex: symbolic RPN for gl_Position from one float stage_in attribute + UBOs (dmsh_reflect.py pos_expr; NULL when unprovable)
     uint8_t pos_expr_owned;
     // fragment: the SPH's output map (word 18, dmsh_build.py ps_omap): 4 bits per colour output, R G B A from the low bit; the GPU writes only these components of the target.

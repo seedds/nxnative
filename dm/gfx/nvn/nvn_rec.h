@@ -157,6 +157,10 @@ static int g_rx_after, g_rx_want_stamp;   // the last record was a held submissi
 static uint64_t g_rx_ubc;   // the newest uniform shadow the held submissions read (ubc_wait at the commit)
 static struct { uint64_t v; _Atomic uint64_t *p; } g_rx_post[2 * RX_PEND_MAX + 4]; static id g_rx_post_ev[2 * RX_PEND_MAX + 4]; static int g_rx_npost;   // the signals (an event) and notes that followed held commits: made after the real one, in order
 static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (test drain); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: synthetic in-flight commits
+// Pool of finished MTL4CommandBuffers recycled on the encode thread once g_rx_ev passes their commit sequence (avoids per-CB Metal 4 creation + FramePacing kevent_id overhead).
+enum { RX_CB_POOL_MAX = 64 };
+static struct { id cb; uint64_t seq; } g_rx_cb_pool[RX_CB_POOL_MAX];
+static uint32_t g_rx_cb_pool_r, g_rx_cb_pool_w;
 static id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence, g_rx_queued;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence); RO_COMMIT buffers queued on the encode thread and not yet committed to g_q4
 static uint64_t g_rx_merged, g_rx_cbs; static int g_rx_last_nb;   // submissions / segments held and committed with a later one; commit calls of main command buffers; command buffers in the last one
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
@@ -225,7 +229,13 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
     uint64_t at = commit_now(); for (id fb in fbs) if (fb != NSNull.null) gpu_tag_commit(fb, at);
     uint64_t elapsed = q4_commit_elapsed(buffers, (NSUInteger)nb, o);
     rx_mark_locked();
+    uint64_t done_seq = atomic_load_explicit(&g_rx_seq, memory_order_relaxed);
     os_unfair_lock_unlock(&g_res_commit_mu);
+    for (int i = 0; i < nb && (uint32_t)(g_rx_cb_pool_w - g_rx_cb_pool_r) < RX_CB_POOL_MAX; i++) {
+        uint32_t idx = g_rx_cb_pool_w++ & (RX_CB_POOL_MAX - 1);
+        g_rx_cb_pool[idx].cb = buffers[i];
+        g_rx_cb_pool[idx].seq = done_seq;
+    }
     atomic_fetch_sub_explicit(&g_rx_queued, (uint64_t)nb, memory_order_release);   // after rx_mark_locked() so rx_work_pending() sees no 0 gap between queued and in-flight
     if (cur) g_rx_cb = nil;
     g_rx_cbs++; g_rx_merged += (uint64_t)n; g_rx_last_nb = nb;
@@ -266,7 +276,18 @@ static void rec_exec(uint32_t op, uint32_t nobj, const uint64_t *a) {
     __unsafe_unretained id e = g_rx_enc;
     int after = g_rx_after; if (op != RO_SIGNAL && op != RO_NOTE) g_rx_after = 0;
     switch (op) {
-    case RO_CB_NEW: g_rx_cb = [g_dev newCommandBuffer]; break;
+    case RO_CB_NEW: {
+        id reused = nil;
+        if (g_rx_cb_pool_r != g_rx_cb_pool_w && g_rx_ev) {
+            uint32_t idx = g_rx_cb_pool_r & (RX_CB_POOL_MAX - 1);
+            if (g_rx_ev.signaledValue >= g_rx_cb_pool[idx].seq) {
+                reused = g_rx_cb_pool[idx].cb;
+                g_rx_cb_pool[idx].cb = nil;
+                g_rx_cb_pool_r++;
+            }
+        }
+        g_rx_cb = reused ? reused : [g_dev newCommandBuffer];
+        break; }
     case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0])]; break;
     case RO_CB_END: cb_end(g_rx_cb, nil); break;   // names the residency sets (nvn_mtl.m res_name)
     case RO_CB_BLOCK: ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(g_rx_cb); break;
@@ -653,6 +674,13 @@ static inline void rec_singletons_init(void) {
     }
 }
 
+static inline id<MTL4RenderCommandEncoder> rec_re_begin_owned(id cb, MTL4RenderPassDescriptor *d) {
+    if (g_rec_cb_singleton && cb == (id)g_rec_cb_singleton) {
+        rec_putn(RO_RE_BEGIN, 1, 1)[0] = rec_obj(d);
+        return (id<MTL4RenderCommandEncoder>)g_rec_enc_singleton;
+    }
+    return [(id<MTL4CommandBuffer>)cb renderCommandEncoderWithDescriptor:d];
+}
 // The replay's entry points
 static id rec_cb_new(void) { if (!rec_on()) return [g_dev newCommandBuffer]; rec_singletons_init(); rec_putn(RO_CB_NEW, 0, 0); return g_rec_cb_singleton; }
 // Work a framework encodes itself (MetalFX's scalers) needs the real command buffer: on the encoding thread, in order with the recorded encoders

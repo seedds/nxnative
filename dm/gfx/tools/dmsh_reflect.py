@@ -68,11 +68,33 @@ def _i32(x):
     return x - (1 << 32) if x & _I32_SIGN else x
 def _u32(x): return int(x) & _U32_MASK
 
-def _eval_fs_expr(expr, env, vid):
+def _eval_fs_expr(expr, env, vid, c1=b''):
     expr = expr.strip()
     if expr in env: return env[expr]
     if expr == 'gl_VertexIndex': return ('u', _u32(vid))
     if expr == '(*spvDescriptorSet0.vp_c0)._m0[100].x': return ('f', 0.0)   # baseVertex (0 when draw first == 0)
+    if c1 and expr.startswith('(*spvDescriptorSet0.vp_c1)._m0['):
+        rest = expr[len('(*spvDescriptorSet0.vp_c1)._m0['):]
+        d, end1 = 1, -1
+        for idx, ch in enumerate(rest):
+            if ch == '[': d += 1
+            elif ch == ']':
+                d -= 1
+                if d == 0: end1 = idx; break
+        if end1 > 0:
+            v_expr, tail = rest[:end1], rest[end1 + 1:]
+            c_val = None
+            if len(tail) == 2 and tail[0] == '.' and tail[1] in 'xyzw':
+                c_val = ('i', 'xyzw'.index(tail[1]))
+            elif tail.startswith('[') and tail.endswith(']'):
+                c_val = _eval_fs_expr(tail[1:-1], env, vid, c1)
+            v_val = _eval_fs_expr(v_expr, env, vid, c1)
+            if v_val and c_val and v_val[0] != 'f' and c_val[0] != 'f':
+                vec, comp = int(v_val[1]), int(c_val[1])
+                if 0 <= comp <= 3 and vec >= 0:
+                    off = vec * 16 + comp * 4
+                    if off + 4 <= len(c1): return ('f', struct.unpack_from('<f', c1, off)[0])
+        return None
     if re.fullmatch(r'-?\d+\.\d*(?:e[+-]?\d+)?', expr): return ('f', _f32(float(expr)))
     if re.fullmatch(r'-?\d+u?', expr):
         return ('u', _u32(int(expr[:-1]))) if expr.endswith('u') else ('i', _i32(int(expr)))
@@ -83,13 +105,13 @@ def _eval_fs_expr(expr, env, vid):
             elif c == ')': d -= 1
             if d == 0: break
         else:
-            return _eval_fs_expr(expr[1:-1], env, vid)
+            return _eval_fs_expr(expr[1:-1], env, vid, c1)
     if expr.startswith('~'):
-        r = _eval_fs_expr(expr[1:], env, vid)
+        r = _eval_fs_expr(expr[1:], env, vid, c1)
         if not r or r[0] == 'f': return None
         return (r[0], _i32(~r[1]) if r[0] == 'i' else _u32(~r[1]))
     if expr.startswith('-'):
-        r = _eval_fs_expr(expr[1:], env, vid)
+        r = _eval_fs_expr(expr[1:], env, vid, c1)
         if not r: return None
         return ('f', _f32(-r[1])) if r[0] == 'f' else (r[0], _i32(-r[1]) if r[0] == 'i' else _u32(-r[1]))
     m = re.fullmatch(r'(as_type<float>|as_type<int>|as_type<uint>|float|int|uint)\((.*)\)', expr)
@@ -102,7 +124,7 @@ def _eval_fs_expr(expr, env, vid):
             if d < 0: break
         else:
             if d == 0:
-                r = _eval_fs_expr(inner, env, vid)
+                r = _eval_fs_expr(inner, env, vid, c1)
                 if not r: return None
                 t, v = r
                 if fn == 'as_type<float>': return ('f', _i2f(v) if t != 'f' else v)
@@ -121,7 +143,7 @@ def _eval_fs_expr(expr, env, vid):
                 cur.append(c)
         args.append(''.join(cur))
         if len(args) == 3:
-            rs = [_eval_fs_expr(a, env, vid) for a in args]
+            rs = [_eval_fs_expr(a, env, vid, c1) for a in args]
             if all(rs): return ('f', _f32(rs[0][1] * rs[1][1] + rs[2][1]))
     for ops in (('|',), ('^',), ('&',), ('<<', '>>'), ('+', '-'), ('*', '/')):
         d = 0
@@ -132,8 +154,8 @@ def _eval_fs_expr(expr, env, vid):
             elif d == 0:
                 for op in ops:
                     if expr[i:i + len(op)] == op and expr[i - 1] == ' ' and i + len(op) < len(expr) and expr[i + len(op)] == ' ':
-                        L = _eval_fs_expr(expr[:i], env, vid)
-                        R = _eval_fs_expr(expr[i + len(op):], env, vid)
+                        L = _eval_fs_expr(expr[:i], env, vid, c1)
+                        R = _eval_fs_expr(expr[i + len(op):], env, vid, c1)
                         if not L or not R: return None
                         t = 'f' if L[0] == 'f' or R[0] == 'f' else L[0]
                         a, b = L[1], R[1]
@@ -151,68 +173,108 @@ def _eval_fs_expr(expr, env, vid):
                         if op == '>>': return (t, _i32(a >> (b & 31)) if t == 'i' else _u32(_u32(a) >> (b & 31)))
     return None
 
-def fullscreen_tri(src):
-    """Whether a vertex shader's main0 deterministically produces a single clip-space triangle covering [-1, 1]^2 from gl_VertexIndex 0..2 (with baseVertex = 0, no attributes/uniforms/branches
-    affecting gl_Position, and no clip distances). Returns a bitmask (bit 0 = proven, bit 1 = CCW in NDC, bit 2 = 0 <= z/w <= 1 for GL main0, bit 3 = 0 <= z/w <= 1 for main0_z), or 0."""
-    if '[[vertex_id]]' not in src or 'clip_distance' in src or 'ClipDistance' in src: return 0
+def fullscreen_tri_info(src, c1=b''):
+    """Whether a vertex shader's main0 deterministically produces a single clip-space triangle covering [-1, 1]^2 from gl_VertexIndex 0..2 (with baseVertex = 0, optional shader-owned c1
+    constant-table lookups, and optional single-UBO float for gl_Position.z; no attributes or branches affecting gl_Position, and no clip distances). Returns (bits, z_ubo) where bits is
+    the fs_tri bitmask (bit 0 = proven, bit 1 = CCW in NDC, bit 2 = 0 <= z/w <= 1 for GL main0, bit 3 = 0 <= z/w <= 1 for main0_z) and z_ubo is [slot, off, w, z_remap] or None."""
+    if '[[vertex_id]]' not in src or 'clip_distance' in src or 'ClipDistance' in src: return 0, None
     m = re.search(r'\bvertex\s+\w+\s+main0\s*\(.*?\)\s*\{', src, re.S)
-    if not m: return 0
+    if not m: return 0, None
     i, d = m.end(), 1
     while i < len(src) and d > 0:
         if src[i] == '{': d += 1
         elif src[i] == '}': d -= 1
         i += 1
     body = src[m.end():i - 1]
-    if body.count('return ') != 1: return 0
-    pts, z_gl, z_zero = [], True, True
+    if body.count('return ') != 1: return 0, None
+    pts, z_gl, z_zero, z_modes = [], True, True, []
     for vid in (0, 1, 2):
         env = {'out.gl_Position.x': ('f', 0.0), 'out.gl_Position.y': ('f', 0.0), 'out.gl_Position.z': ('f', 0.0), 'out.gl_Position.w': ('f', 1.0)}
-        z_raw, depth = 0.0, 0
+        ubo_env = {}
+        z_raw, z_ubo_vid, z_remap_vid, depth = 0.0, None, False, 0
         for line in body.splitlines():
             s = line.strip()
             ob, cb = s.count('{'), s.count('}')
             if depth > 0 or ob or cb:
-                for am in re.finditer(r'(\w+(?:\.\w+)*)\s*(?:[+\-*/&|^]|<<|>>)?=', s): env.pop(am.group(1), None)
+                for am in re.finditer(r'(\w+(?:\.\w+)*)\s*(?:[+\-*/&|^]|<<|>>)?=', s):
+                    env.pop(am.group(1), None); ubo_env.pop(am.group(1), None)
+                    if am.group(1) == 'out.gl_Position.z': z_ubo_vid = None
                 depth += ob - cb
                 continue
             if not s.endswith(';'): continue
             s = s[:-1].strip()
             if s == 'out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5)':
                 r = env.get('out.gl_Position.z')
-                if not r: return 0
-                z_raw = r[1]
-                env['out.gl_Position.z'] = ('f', _f32(z_raw * 0.5 + env['out.gl_Position.w'][1] * 0.5))
+                if r is not None:
+                    z_raw = r[1]
+                    env['out.gl_Position.z'] = ('f', _f32(z_raw * 0.5 + env['out.gl_Position.w'][1] * 0.5))
+                    z_ubo_vid = None; z_remap_vid = False
+                elif z_ubo_vid is not None:
+                    z_remap_vid = True
+                else:
+                    return 0, None
                 continue
             am = re.match(r'(?:(?:const\s+)?(?:float|int|uint)\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
             if not am:
-                if 'out.gl_Position' in s and '=' in s and not s.startswith('main0_out'): return 0
+                if 'out.gl_Position' in s and '=' in s and not s.startswith('main0_out'): return 0, None
                 continue
-            lhs, rhs = am.group(1), am.group(2)
-            val = _eval_fs_expr(rhs, env, vid)
-            if val is None:
-                if lhs.startswith('out.gl_Position'): return 0
+            lhs, rhs = am.group(1), am.group(2).strip()
+            val = _eval_fs_expr(rhs, env, vid, c1)
+            if val is not None:
+                env[lhs] = val; ubo_env.pop(lhs, None)
+                if lhs == 'out.gl_Position.z': z_raw = val[1]; z_ubo_vid = None; z_remap_vid = False
+                continue
+            u = ubo_env.get(rhs)
+            if u is None:
+                um = _POS_UBO_RE.fullmatch(rhs)
+                if um:
+                    bank, vec = int(um.group(1)), int(um.group(2))
+                    comp = 'xyzw'.index(um.group(3)) if um.group(3) else int(um.group(4))
+                    off = vec * 16 + comp * 4
+                    if 3 <= bank <= 18 and 0 <= off <= 65532: u = (bank - 3, off)
+            if u is not None:
                 env.pop(lhs, None)
+                if lhs == 'out.gl_Position.z': z_ubo_vid = u; z_raw = None; z_remap_vid = False
+                elif not lhs.startswith('out.gl_Position'): ubo_env[lhs] = u
+                else: return 0, None
             else:
-                env[lhs] = val
-                if lhs == 'out.gl_Position.z': z_raw = val[1]
+                if lhs.startswith('out.gl_Position'): return 0, None
+                env.pop(lhs, None); ubo_env.pop(lhs, None)
         px, py, pz, pw = env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w')
-        if not (px and py and pz and pw) or not all(math.isfinite(v) for v in (px[1], py[1], pz[1], pw[1], z_raw)) or pw[1] <= 0.0: return 0
+        if not (px and py and pw) or not all(math.isfinite(v) for v in (px[1], py[1], pw[1])) or pw[1] <= 0.0: return 0, None
         w = pw[1]
         x, y = px[1] / w, py[1] / w
-        if not (math.isfinite(x) and math.isfinite(y)): return 0
+        if not (math.isfinite(x) and math.isfinite(y)): return 0, None
         pts.append((x, y))
-        if not (0.0 <= pz[1] / w <= 1.0): z_gl = False
-        if not (0.0 <= z_raw / w <= 1.0): z_zero = False
+        if pz is not None and z_raw is not None:
+            if not (math.isfinite(pz[1]) and math.isfinite(z_raw)): return 0, None
+            if not (0.0 <= pz[1] / w <= 1.0): z_gl = False
+            if not (0.0 <= z_raw / w <= 1.0): z_zero = False
+            z_modes.append(('const',))
+        elif z_ubo_vid is not None:
+            z_gl = False; z_zero = False
+            z_modes.append(('ubo', z_ubo_vid[0], z_ubo_vid[1], w, int(z_remap_vid)))
+        else:
+            return 0, None
     (x0, y0), (x1, y1), (x2, y2) = pts
     area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
-    if not math.isfinite(area2) or abs(area2) < 8.0 - 1e-4: return 0
+    if not math.isfinite(area2) or abs(area2) < 8.0 - 1e-4: return 0, None
     sgn = 1.0 if area2 > 0 else -1.0
     for cx, cy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
         if min(((x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0)) * sgn,
                ((x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1)) * sgn,
                ((x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2)) * sgn) < -1e-5:
-            return 0
-    return 1 | (2 if area2 > 0 else 0) | (4 if z_gl else 0) | (8 if z_zero else 0)
+            return 0, None
+    if all(zm == ('const',) for zm in z_modes):
+        z_ubo = None
+    elif z_modes[0][0] == 'ubo' and z_modes[0] == z_modes[1] == z_modes[2]:
+        z_ubo = [z_modes[0][1], z_modes[0][2], z_modes[0][3], z_modes[0][4]]
+    else:
+        return 0, None
+    return (1 | (2 if area2 > 0 else 0) | (4 if z_gl else 0) | (8 if z_zero else 0)), z_ubo
+
+def fullscreen_tri(src, c1=b''):
+    return fullscreen_tri_info(src, c1)[0]
 
 _POS_FLOAT_RE = re.compile(r'-?\d+\.\d*(?:e[+-]?\d+)?f?')
 _POS_ATTR_RE = re.compile(r'in\.(\w+)(?:\.([xyzw]))?')
@@ -377,7 +439,7 @@ def pos_expr(src):
         compiled.append(ops)
     return {'attr': attr_loc, 'z_remap': z_remap, 'ops': compiled}
 
-def raster_facts(stage, src):
+def raster_facts(stage, src, c1=b''):
     """Static facts needed for the runtime proof that the load can be skipped (full-coverage first draw) (nvn_mtl.m first_draw_covers):
         Vertex: whether position x / y / z are taken unchanged from the .x / .y / .z of one and the same vertex attribute (w is the constant 1 or the same attribute's .w), with no branches and no clip distances in the main function - if so, pos_attr = attribute slot;
         Fragment: whether it may discard (discard_fragment), whether it writes sample_mask, and which color indices it writes. Anything unrecognized is treated as "unprovable" (pos_attr = -1 / discard = 1).
@@ -396,8 +458,10 @@ def raster_facts(stage, src):
                    for k, p in (('float_colors', ('float', 'half')), ('uint_colors', ('uint',)), ('sint_colors', ('int',)))}}
     if stage != 'vs': return {}
     scr: dict[str, object] = {'screen': dmsh_fetch.screen_varyings(src)}   # clip → screen varyings (dmsh_fetch.py): the vertex side of a projective sample's tile read
-    ft = fullscreen_tri(src)
-    if ft: scr['fs_tri'] = ft
+    ft, ft_z_ubo = fullscreen_tri_info(src, c1)
+    if ft:
+        scr['fs_tri'] = ft
+        if ft_z_ubo is not None: scr['fs_tri_z_ubo'] = ft_z_ubo
     pe = pos_expr(src)
     if pe: scr['pos_expr'] = pe
     body = re.search(r'\bvertex\s+\w+\s+\w+\s*\(.*?\)\s*\{(.*)\}\s*$', src, re.S)   # the main function is the last function in the file

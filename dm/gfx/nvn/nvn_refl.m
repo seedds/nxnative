@@ -258,6 +258,19 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             o->writes_depth = [ra[@"writes_depth"] intValue] != 0;
             o->pos_far = [ra[@"far"] intValue] != 0;
             o->fs_tri = (uint8_t)[ra[@"fs_tri"] unsignedIntValue];
+            NSArray *fzu = ra[@"fs_tri_z_ubo"];
+            if ([fzu isKindOfClass:[NSArray class]] && fzu.count == 4 &&
+                [fzu[0] isKindOfClass:[NSNumber class]] && [fzu[1] isKindOfClass:[NSNumber class]] &&
+                [fzu[2] isKindOfClass:[NSNumber class]] && [fzu[3] isKindOfClass:[NSNumber class]]) {
+                int sl = [fzu[0] intValue], off = [fzu[1] intValue], zr = [fzu[3] intValue] != 0;
+                float w = [fzu[2] floatValue];
+                if (sl >= 0 && sl <= 15 && off >= 0 && off <= 65532 && !(off & 3) && isfinite(w) && w > 0.0f) {
+                    o->fs_tri_z_ubo = (uint8_t)(1u | (zr ? 2u : 0u));
+                    o->fs_tri_z_slot = (uint8_t)sl;
+                    o->fs_tri_z_off = (uint16_t)off;
+                    o->fs_tri_z_w = w;
+                }
+            }
             NSDictionary *pej = ra[@"pos_expr"];
             if ([pej isKindOfClass:[NSDictionary class]]) {
                 id at = pej[@"attr"]; NSArray *ops = pej[@"ops"];

@@ -5,6 +5,7 @@
 //   gpu_mhz: the mean clock of the powered time, when pmgr's voltage-states9 table has one frequency per powered state (else the clock is left out and gpu_pstate stays)
 //   gpu_on: % of the interval the GPU was powered (not OFF): powered is not busy, the GPU stays powered between closely spaced submissions
 //   gpu_w: GPU power, watts, IOReport "Energy Model" / "GPU Energy"
+//   gpu_pwrctrl_perf, gpu_pwrctrl_se, gpu_pwrctrl_deadline: % of the interval in the GPU power controller's PERF, SE and DEADLINE states, including idle in the denominator
 //   gpu_boost: the boost controller's requested state, mean P index (BSTGPUPH)
 //   gpu_cltm, gpu_droop: % of the interval a thermal limit (GPU_CLTM other than NO_CLTM) and a voltage droop limit (GPUDVDH other than 100%) applied
 //   role: the process's role (task_policy_get TASK_CATEGORY_POLICY: 1 foreground app, 2 background app, ...), thermal: NSProcessInfo's thermal state (0 nominal ... 3 critical),
@@ -36,7 +37,7 @@ static int (*ir_format)(CFDictionaryRef), (*ir_nstates)(CFDictionaryRef);
 static CFStringRef (*ir_state_name)(CFDictionaryRef, int);
 static int64_t (*ir_residency)(CFDictionaryRef, int), (*ir_value)(CFDictionaryRef, int32_t);
 
-enum { CH_GPUPH, CH_BOOST, CH_CLTM, CH_DROOP, CH_ENERGY, CH_N };
+enum { CH_GPUPH, CH_BOOST, CH_CLTM, CH_DROOP, CH_ENERGY, CH_PWRCTRL, CH_N };
 // Each channel and where it is: its group and subgroup (a subgroup keeps the subscription to the channels used: "GPU Stats" has about 140, "Energy Model" about 360). GPU Energy has
 // no subgroup, so its group's channels are filtered by name (ch_take)
 static const struct { const char *name, *group, *sub; } k_ch[CH_N] = {
@@ -45,6 +46,7 @@ static const struct { const char *name, *group, *sub; } k_ch[CH_N] = {
     [CH_CLTM] = {"GPU_CLTM", "GPU Stats", "CLTM-induced GPU Performance States"},
     [CH_DROOP] = {"GPUDVDH", "GPU Stats", "DVD Request States"},
     [CH_ENERGY] = {"GPU Energy", "Energy Model", NULL},
+    [CH_PWRCTRL] = {"PWRCTRL", "GPU Stats", "GPU Power Controller States"},
 };
 
 static double g_freq[32]; static int g_nfreq;
@@ -149,12 +151,33 @@ static const char *role_name(int r) {
 typedef struct { FILE *f; double t; unsigned seen; } out_t;   // seen: the channels that gave a value in a delta (logged once, after the first)
 static void row(out_t *o, const char *name, double v) { fprintf(o->f, "%.3f\t%s\t%.3f\n", o->t, name, v); }
 
+// PWRCTRL reports a policy, separate from the GPU clock. Count every state in the interval and distinguish an absent label from zero time in that state.
+static void read_pwrctrl(CFDictionaryRef c, out_t *o) {
+    if (ir_format(c) != 2) return;
+    double total = 0, perf = -1, se = -1, deadline = -1;
+    for (int k = 0, n = ir_nstates(c); k < n; k++) {
+        double r = (double)ir_residency(c, k);
+        if (r < 0) return;
+        total += r;
+        CFStringRef name = ir_state_name(c, k);
+        if (str_is(name, "PERF")) perf = r;
+        else if (str_is(name, "SE")) se = r;
+        else if (str_is(name, "DEADLINE")) deadline = r;
+    }
+    if (total <= 0 || (perf < 0 && se < 0 && deadline < 0)) return;
+    if (perf >= 0) row(o, "gpu_pwrctrl_perf", 100 * perf / total);
+    if (se >= 0) row(o, "gpu_pwrctrl_se", 100 * se / total);
+    if (deadline >= 0) row(o, "gpu_pwrctrl_deadline", 100 * deadline / total);
+    o->seen |= 1u << CH_PWRCTRL;
+}
+
 // One interval's channels: the GPU's state residencies and its energy
 static void read_delta(CFDictionaryRef d, double secs, out_t *o) {
     CFArrayRef a = CFDictionaryGetValue(d, CFSTR("IOReportChannels"));
     for (CFIndex i = 0; a && i < CFArrayGetCount(a); i++) {
         CFDictionaryRef c = CFArrayGetValueAtIndex(a, i); int ch = ch_of(ir_name(c));
         if (ch < 0) continue;
+        if (ch == CH_PWRCTRL) { read_pwrctrl(c, o); continue; }
         if (ch == CH_ENERGY) {
             if (ir_format(c) != 1) continue;   // a simple value: energy since the previous sample
             CFStringRef u = ir_unit(c);

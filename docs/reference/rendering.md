@@ -3352,6 +3352,23 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `make -C dm/gfx/tests GAME=010024601BB16000 check_t_gl_imports` (`test_teximage3d_mipmaps`): multi-level 2D arrays, NULL allocation followed by `glTexSubImage3D` before the next mip level, multi-level 3D volumes, and immutable storage rejection.
 - **Found on:** [Tomb Raider IV-VI Remastered](../../dm/games/0100BC101C896000/README.md) 1.0.4 (Tomb Raider VI: The Angel of Darkness).
 
+### `glGenerateMipmap` empties the layers of a GL texture array
+
+- **Symptom:** after `glGenerateMipmap` on a 2D texture array given with one level, every layer but the first is empty, at every level. Or a texture keeps its old picture: `glTexImage3D`, `glCompressedTexImage3D`, `glTextureStorage2D` or `glTextureImage2DEXT` on it returns `GL_INVALID_OPERATION` after `glGenerateMipmap`. No red line.
+- **Cause:** a texture of one level is made again with its full chain, and level 0 is copied over. The copy took one slice (six for a cube), not the array's layers. To ask for the full chain it set `slevels`, the mark of `glTexStorage` storage, and left it set, so the texture counted as immutable from then on.
+- **Fix:** `tex_generate_mipmap` leaves 1-level immutable (`glTexStorage`) textures alone, copies every layer when remaking a mutable 1-level texture, and clears `slevels` once the texture is made.
+- **Check:** `t_gl_imports` (`test_mipmap_layers`, also with `--cpu`): an array, a cube and a volume, an array and a named texture given again after their mipmaps, and 1-level immutable storage.
+- **Found on:** reading the code; no game is known to hit it.
+
+### A GL cube map allocated empty keeps only its largest level
+
+- **Symptom:** a mipmapped cube map shimmers or looks too sharp in reflections: the texture has one level. The game allocates every level of every face with `glTexImage2D` without data first and fills them with `glTexSubImage2D` afterwards. No red line: an upload into a level the texture lacks is dropped.
+- **Cause:** `tex_image` counts a cube level as given once all six faces have it, and took the face's data as the sign. A level above 0 without data never counted, so the first `glTexSubImage2D` made the Metal texture with level 0 alone.
+- **Fix:** a face's level counts as given by its size, with or without data.
+- **Limitations:** a 2D texture or cube map whose level 0 is filled *before* its level 1 is allocated still keeps level 0 only, and says so (`[gl] [RED] texture level 1 given after the texture was made with 1 levels: ignored`). No game's log has shown that line. Arrays and volumes keep their levels in that order too ([Multi-level `glTexImage3D` textures](#multi-level-glteximage3d-textures)).
+- **Check:** `t_gl_imports` (`test_cube_levels`, also with `--cpu`): the level count and a texel of every level.
+- **Found on:** reading the code. FNA (FNA3D's OpenGL driver) and id Tech 4's BFG renderer make uncompressed cube maps in this order; no report names it.
+
 ### Extensions a GL renderer checks for, and its ARB names
 
 - **Symptom:** the game aborts about 2 s after `[gl] EGL context: OpenGL 4.5`, before it asks `eglGetProcAddress` for its buffer functions: `game called nn::diag abort: Result 0` with `main+0x26220` in the backtrace, no GL call red, nothing drawn. `main` holds strings such as `GL_ARB_fragment_program not available`.
@@ -4034,6 +4051,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** `hle_gl.m` tracks `S.pack_buf` (bind, delete, context release, `GL_PIXEL_PACK_BUFFER_BINDING`), implements `glMapBuffer` and `glMapNamedBuffer` (mapped through `buf_map` with `b->write_use` GPU-write synchronization for read maps and `glGetBufferSubData` / `buf_subdata`), and extends `readpix_impl` with `MTLPixelFormatRGBA16Float` (`GL_HALF_FLOAT`) and `MTLPixelFormatRGBA32Float` (`GL_FLOAT`) plus direct async GPU blits into `S.pack_buf.obj->mb` when no CPU swizzle/decompression/stride conversion is needed (avoiding per-frame stalls on double-buffered async PBO readbacks). `cap_set` accepts `GL_LINE_SMOOTH` as a no-op (Metal has no separate smoothed-line rasterizer), and unsupported shader stages are rejected cleanly at compile time and tracked in `prog_t.other` so they neither corrupt `.frag` captures nor overwrite `p->fs`.
 - **Check:** `test_pixel_pack_pbo_and_unsupported_stage` in `t_gl_imports` (`make -C dm/gfx/tests GAME=<id> t_gl_imports`) verifies `RGBA16F` FBO `glReadPixels(..., GL_HALF_FLOAT, NULL)` into `GL_PIXEL_PACK_BUFFER`, synchronized `glMapBuffer(GL_READ_ONLY)`, `glGetBufferSubData`, error cases, unbind on delete, `GL_LINE_SMOOTH`, and `GL_GEOMETRY_SHADER` attachment/linking/detachment.
 - **Found on:** [Barony](../../dm/games/0100A4E00F670000/README.md) (4.3.2, OpenGL 3.2): HDR tone-mapping auto-exposure reads back the 1920 × 1080 `RGBA16F` framebuffer through double-buffered PBOs every 3D frame, and its startup splash `gear shader` attaches a `GL_GEOMETRY_SHADER`.
+
+### A GL pixel buffer copy and an upload after it run in the wrong order
+
+- **Symptom:** a texture that the game fills from the buffer it has just read the screen into (`glReadPixels` into a pixel buffer, then `glTexSubImage2D` or `glTexImage2D` from it) shows what the buffer held before: one copy late, or garbage the first time. Or `glGetTexImage` into a pixel buffer returns what a later upload wrote into the texture. No red line.
+- **Cause:** both reads are GPU copies in the frame being recorded. An upload reads its buffer with the CPU at once and did not look at `buf_t.write_use`, the serial of that copy, as `glMapBuffer` and `glGetBufferSubData` do. `glGetTexImage` did not set the texture's `use`, as every other copy does, so an upload after it was a CPU write that ran first.
+- **Fix:** `unpack_resolve` waits for the copy (`buf_wait_gpu`), only while one is still to come; `glGetTexImage` sets `use`.
+- **Check:** `t_gl_imports` (`test_pixel_buffer_order`, also with `--cpu`): four upload calls and `glGetTexImage`, each with and without a `glFinish` between, and that an upload from a buffer the frame only reads submits nothing.
+- **Found on:** reading the code; no game is known to hit it.
 
 ### OpenGL legacy GLSL version preprocessing, macro gl_FragColor and shadow2D lowering
 

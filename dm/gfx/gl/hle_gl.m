@@ -1234,7 +1234,7 @@ static void tex_image(tex_t *t, GLenum target, GLint level, GLint ifmt, int f, u
     level_t *l = &t->pend[face][level]; lv_free(l);
     *l = (level_t){conv, pitch, pitch * fmt_rows(f, h) * depth, w, h, depth};
     int faces = t->target == GL_TEXTURE_CUBE_MAP ? 6 : 1, all = 1;
-    for (int k = 0; k < faces; k++) all &= faces == 1 || t->pend[k][level].data != NULL || (level == 0 && !conv);
+    for (int k = 0; k < faces; k++) all &= faces == 1 || t->pend[k][level].w || (level == 0 && !conv);   // w: given, with or without data
     if (all) t->defined |= 1 << level;
 }
 
@@ -3258,7 +3258,7 @@ static int sub_cv(int f, GLenum format, GLenum type) {
     return type == GL_UNSIGNED_SHORT_5_6_5 ? CV_565 : type == GL_UNSIGNED_SHORT_4_4_4_4 ? CV_4444 : type == GL_UNSIGNED_SHORT_5_5_5_1 ? CV_5551 :
            format == GL_RGB ? CV_RGB8 : format == GL_COLOR_INDEX ? CV_INDEX : CV_COPY;
 }
-// With GL_PIXEL_UNPACK_BUFFER bound, an upload's pointer is a byte offset into it.
+// With GL_PIXEL_UNPACK_BUFFER bound, an upload's pointer is a byte offset into it. The CPU reads the bytes here, so it waits for what the GPU still has to write there (glReadPixels)
 static int unpack_resolve(const void *p, size_t need, const void **out) {
     if (!S.unpack_buf.obj) { *out = p; return 1; }
     buf_t *b = S.unpack_buf.obj;
@@ -3269,6 +3269,7 @@ static int unpack_resolve(const void *p, size_t need, const void **out) {
         gl_error(GL_INVALID_OPERATION);
         return 0;
     }
+    if (need && b->write_use > atomic_load(&g_done) && !buf_wait_gpu(b, "texture upload", GL_PIXEL_UNPACK_BUFFER, (GLintptr)off, (GLsizeiptr)need)) return 0;
     *out = (const uint8_t *)b->mb.contents + off;
     return 1;
 }
@@ -3667,14 +3668,19 @@ static void tex_generate_mipmap(tex_t *t) {
     tex_clear_flush(t);
     if ((!t->made && !tex_make(t, 0)) || !t->tex) return;
     if (g_fmt[t->fmt].kind != K_COL) { RED1("glGenerateMipmap of a %s texture not implemented", g_fmt[t->fmt].name); return; }
+    if (t->levels == 1 && (t->slevels || umax(umax(t->w, t->h), t->target == GL_TEXTURE_3D ? t->d : 1) <= 1)) return;
     id<MTLCommandBuffer> cb;
     if (t->use >= g_serial) { pass_end(); cb = cb_get(); } else { cb = [g_q commandBuffer]; cb.label = @"gl mipmaps"; }
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-    if (t->levels == 1 && umax(t->w, t->h) > 1) {
+    if (t->levels == 1) {
+        // slevels asks tex_make for every level; clear it again so the texture stays mutable (glTexStorage textures returned above)
         id<MTLTexture> old = t->tex; t->made = 0; t->tex = nil; t->defined = 0; t->slevels = MAXLV;
         tex_make(t, old.storageMode == MTLStorageModePrivate);
+        t->slevels = 0;
         if (!t->tex) { [b endEncoding]; return; }
-        for (int f = 0; f < tex_faces(t); f++) [b copyFromTexture:old sourceSlice:f sourceLevel:0 toTexture:t->tex destinationSlice:f destinationLevel:0 sliceCount:1 levelCount:1];
+        t->defined = (1 << t->levels) - 1;
+        [b copyFromTexture:old sourceSlice:0 sourceLevel:0 toTexture:t->tex destinationSlice:0 destinationLevel:0
+                sliceCount:t->target == GL_TEXTURE_2D_ARRAY ? t->d : (uint32_t)tex_faces(t) levelCount:1];
         t->gen++;
     }
     if (t->levels > 1) [b generateMipmapsForTexture:t->tex];
@@ -4235,7 +4241,7 @@ static void readpix_impl(const readpix_args *a) {
             if (!t || (!t->made && !tex_make(t, 0))) return;
             lv = a->level; sl = cube ? (int)(a->target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
             if (lv < 0 || lv >= t->levels) { gl_error(GL_INVALID_VALUE); return; }
-            src = t->tex;
+            src = t->tex; t->use = g_serial;   // a copy into a pixel buffer runs with the frame: an upload after it goes behind it
             tex.w = (GLsizei)umax(1, t->w >> lv); tex.h = (GLsizei)umax(1, t->h >> lv);
             a = &tex;
         }

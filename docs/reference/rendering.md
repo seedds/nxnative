@@ -4044,6 +4044,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `test_pixel_pack_pbo_and_unsupported_stage` in `t_gl_imports` (`make -C dm/gfx/tests GAME=<id> t_gl_imports`) verifies `RGBA16F` FBO `glReadPixels(..., GL_HALF_FLOAT, NULL)` into `GL_PIXEL_PACK_BUFFER`, synchronized `glMapBuffer(GL_READ_ONLY)`, `glGetBufferSubData`, error cases, unbind on delete, `GL_LINE_SMOOTH`, and `GL_GEOMETRY_SHADER` attachment/linking/detachment.
 - **Found on:** [Barony](../../dm/games/0100A4E00F670000/README.md) (4.3.2, OpenGL 3.2): HDR tone-mapping auto-exposure reads back the 1920 × 1080 `RGBA16F` framebuffer through double-buffered PBOs every 3D frame, and its startup splash `gear shader` attaches a `GL_GEOMETRY_SHADER`.
 
+### A GL pixel buffer copy and an upload after it run in the wrong order
+
+- **Symptom:** a texture that the game fills from the buffer it has just read the screen into (`glReadPixels` into a pixel buffer, then `glTexSubImage2D` or `glTexImage2D` from it) shows what the buffer held before: one copy late, or garbage the first time. Or `glGetTexImage` into a pixel buffer returns what a later upload wrote into the texture. No red line.
+- **Cause:** both reads are GPU copies in the frame being recorded. An upload reads its buffer with the CPU at once and did not look at `buf_t.write_use`, the serial of that copy, as `glMapBuffer` and `glGetBufferSubData` do. `glGetTexImage` did not set the texture's `use`, as every other copy does, so an upload after it was a CPU write that ran first.
+- **Fix:** `unpack_resolve` waits for the copy (`buf_wait_gpu`), only while one is still to come; `glGetTexImage` sets `use`.
+- **Check:** `t_gl_imports` (`test_pixel_buffer_order`, also with `--cpu`): four upload calls and `glGetTexImage`, each with and without a `glFinish` between, and that an upload from a buffer the frame only reads submits nothing.
+- **Found on:** reading the code; no game is known to hit it.
+
 ### OpenGL legacy GLSL version preprocessing, macro gl_FragColor and shadow2D lowering
 
 - **Symptom:** A game assembling `#version 110`/`120` shaders with `#if (__VERSION__ >= 130)` renders solid black or fails translation with `'shadow2DProj' : no matching overloaded function found`; or shaders with `#define gl_FragColor (o_av4OutColor[0])` emit an unused `gm_FragColor` at `[[color(0)]]` that collides with the explicit output.

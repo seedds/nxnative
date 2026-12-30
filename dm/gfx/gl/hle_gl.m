@@ -3258,7 +3258,7 @@ static int sub_cv(int f, GLenum format, GLenum type) {
     return type == GL_UNSIGNED_SHORT_5_6_5 ? CV_565 : type == GL_UNSIGNED_SHORT_4_4_4_4 ? CV_4444 : type == GL_UNSIGNED_SHORT_5_5_5_1 ? CV_5551 :
            format == GL_RGB ? CV_RGB8 : format == GL_COLOR_INDEX ? CV_INDEX : CV_COPY;
 }
-// With GL_PIXEL_UNPACK_BUFFER bound, an upload's pointer is a byte offset into it.
+// With GL_PIXEL_UNPACK_BUFFER bound, an upload's pointer is a byte offset into it. The CPU reads the bytes here, so it waits for what the GPU still has to write there (glReadPixels)
 static int unpack_resolve(const void *p, size_t need, const void **out) {
     if (!S.unpack_buf.obj) { *out = p; return 1; }
     buf_t *b = S.unpack_buf.obj;
@@ -3269,6 +3269,7 @@ static int unpack_resolve(const void *p, size_t need, const void **out) {
         gl_error(GL_INVALID_OPERATION);
         return 0;
     }
+    if (b->write_use > atomic_load(&g_done) && !buf_wait_gpu(b, "texture upload", GL_PIXEL_UNPACK_BUFFER, (GLintptr)off, (GLsizeiptr)need)) return 0;
     *out = (const uint8_t *)b->mb.contents + off;
     return 1;
 }
@@ -4238,7 +4239,7 @@ static void readpix_impl(const readpix_args *a) {
             if (!t || (!t->made && !tex_make(t, 0))) return;
             lv = a->level; sl = cube ? (int)(a->target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
             if (lv < 0 || lv >= t->levels) { gl_error(GL_INVALID_VALUE); return; }
-            src = t->tex;
+            src = t->tex; t->use = g_serial;   // a copy into a pixel buffer runs with the frame: an upload after it goes behind it
             tex.w = (GLsizei)umax(1, t->w >> lv); tex.h = (GLsizei)umax(1, t->h >> lv);
             a = &tex;
         }

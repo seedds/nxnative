@@ -408,7 +408,7 @@ static void test_teximage3d_mipmaps(void) {
     h_glDeleteTextures(1, &name);
 }
 
-// What a texture holds after GPU copies and level changes. Copies only, no draws, so it also runs with --cpu
+// What a texture and a pixel buffer hold after GPU copies and level changes. Copies only, no draws, so it also runs with --cpu
 enum { UP_RED = 0xff0000ffu, UP_GREEN = 0xff00ff00u, UP_BLUE = 0xffff0000u, UP_YELLOW = 0xff00ffffu };
 static unsigned g_up_n, g_up_bad;
 static void up_case(const char *what, int n, const uint32_t *got, const uint32_t *want) {
@@ -480,10 +480,49 @@ static void test_cube_levels(void) {
         h_glBindTexture(GL_TEXTURE_CUBE_MAP, 0); h_glDeleteTextures(1, &name);
     }
 }
+// glReadPixels and glGetTexImage into a pixel buffer are GPU copies in the frame being recorded: an upload from that buffer sees the pixels read, and an upload into the texture read comes after
+static void test_pixel_buffer_order(void) {
+    static const char *const names[] = {"glTexSubImage2D", "glTexImage2D", "glTexSubImage3D", "glTexImage3D"};
+    uint32_t blue[16], green[16]; up_fill(blue, 16, UP_BLUE); up_fill(green, 16, UP_GREEN); const uint32_t red = UP_RED;
+    GLuint fb, buf, src = up_tex(GL_TEXTURE_2D); char what[96];
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb); h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+    h_glClearColor(1, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT); h_glGenBuffers(1, &buf);
+    for (int how = 0; how < 4; how++) for (int finish = 1; finish >= 0; finish--) {
+        const GLenum target = how < 2 ? GL_TEXTURE_2D : GL_TEXTURE_2D_ARRAY; GLuint t = up_tex(target);
+        if (how == 0) h_glTexImage2D(target, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (how == 2) h_glTexImage3D(target, 0, GL_RGBA8, 4, 4, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        h_glBindBuffer(GL_PIXEL_PACK_BUFFER, buf); h_glBufferData(GL_PIXEL_PACK_BUFFER, sizeof blue, blue, 0x88e2 /* STREAM_COPY */);
+        h_glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, NULL); h_glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        if (finish) h_glFinish();
+        h_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buf);
+        if (how == 0) h_glTexSubImage2D(target, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (how == 1) h_glTexImage2D(target, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (how == 2) h_glTexSubImage3D(target, 0, 0, 0, 0, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (how == 3) h_glTexImage3D(target, 0, GL_RGBA8, 4, 4, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        const uint32_t got = up_texel(t, 0, 0); snprintf(what, sizeof what, "%s from the buffer glReadPixels fills%s", names[how], finish ? ", after glFinish" : "");
+        up_case(what, 1, &got, &red);
+        // An upload from a buffer the frame only reads submits nothing and waits for nothing
+        buf_of(buf)->use = g_serial; const uint64_t serial = g_serial;
+        if (how < 2) h_glTexSubImage2D(target, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, NULL); else h_glTexSubImage3D(target, 0, 0, 0, 0, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        assert(g_serial == serial && buf_of(buf)->use == serial);
+        h_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); h_glBindTexture(target, 0); h_glDeleteTextures(1, &t);
+    }
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0); h_glDeleteFramebuffers(1, &fb);
+    h_glBindTexture(GL_TEXTURE_2D, src); h_glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
+    for (int finish = 1; finish >= 0; finish--) {
+        h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, blue); h_glFinish();
+        h_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); if (finish) h_glFinish();
+        h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, green);
+        uint32_t got[16]; h_glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof got, got);
+        up_case(finish ? "the buffer glGetTexImage fills, with an upload after glFinish" : "the buffer glGetTexImage fills, with an upload after it", 1, got, blue);
+    }
+    h_glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); h_glDeleteBuffers(1, &buf); h_glBindTexture(GL_TEXTURE_2D, 0); h_glDeleteTextures(1, &src); h_glClearColor(0, 0, 0, 0);
+}
 static int test_texture_contents(void) {
     dev_init(); assert(h_glGetError() == GL_NO_ERROR);
-    test_mipmap_layers(); test_cube_levels(); assert(h_glGetError() == GL_NO_ERROR);
-    printf("GL texture layers and levels: %u of %u right\n", g_up_n - g_up_bad, g_up_n); return g_up_bad != 0;
+    test_mipmap_layers(); test_cube_levels(); test_pixel_buffer_order(); assert(h_glGetError() == GL_NO_ERROR);
+    printf("GL texture layers, levels and pixel buffers: %u of %u right\n", g_up_n - g_up_bad, g_up_n); return g_up_bad != 0;
 }
 
 static void test_packed_uploads(void) {

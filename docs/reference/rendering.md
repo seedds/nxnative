@@ -2870,6 +2870,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Cost and limits:** a direct draw without indices costs nothing beyond the draw. Direct indexed fans use one compute pass per stretch of a render pass with fans (one thread per triangle or a serial scan with restart). Indirect fans split the pass and wait for the encoded prefix once per indirect command. Games without fan pipelines skip the scan.
 - **Found on:** [KINGDOM HEARTS II FINAL MIX](../../dm/games/010090C022978003/README.md)'s Gummi missions, [issue #1026](https://github.com/seedds/nxnative/issues/1026).
 
+### Consecutive Vulkan render passes on the same attachments
+
+- **Symptom:** a Vulkan game slows down in effect-heavy scenes while its draw count hardly rises; the GPU time grows with the number of render passes, up to hundreds a frame.
+- **Cause:** the game draws each effect as a render pass of its own, one draw on the full-screen multisampled colour and depth, both loaded and stored. Each pass had a Metal render encoder of its own, so a tile GPU loaded and stored both targets for every effect.
+- **Fix:** `join_rp` in `dm/gfx/vk/hle_vk.m` draws a pass in the encoder of the pass before when both have the same attachments (the same level and layer of the same images), the second clears and resolves nothing, and only commands that set state stand between them. The encoder ends with the last pass's store actions. Any other command ends it first. A draw that samples one of the targets splits it, so it reads what the earlier passes drew. A pass whose shaders can write buffers or images neither joins an earlier encoder nor is held for a later one, because Metal orders those writes between encoders only. So does a pass that ends inside an occlusion query. `DM_VK_PASS_JOIN=0` turns it off. `t_vk_pass_join` checks the pixels and the encoder count of each case with both settings.
+- **Cost and limits:** 200 such passes at 1920x1080 with four samples take 1 encoder instead of 200, and 0.1 to 0.3 ms of GPU time instead of 10 ms or more, on an M2 Max. A pass with a storage buffer counts as writing it, also when its shader only reads. Passes begun with `vkCmdBeginRendering` do not join, and each indexed triangle fan in a joined pass splits it.
+- **Found on:** [KINGDOM HEARTS II FINAL MIX](../../dm/games/010090C022978003/README.md)'s battles, [issue #1026](https://github.com/seedds/nxnative/issues/1026).
+
 ### Vulkan shaders generated at run time
 
 - **Symptom:** no SPIR-V file in the RomFS; SPIRV-Cross refuses a module with "Struct member does not have ArrayStride set".

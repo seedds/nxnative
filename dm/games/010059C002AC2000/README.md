@@ -1,6 +1,6 @@
 # Minecraft: Story Mode - The Complete Adventure (`010059C002AC2000`)
 
-Version 1.0.0 uses Telltale Tool, FMOD, SDK 0.12.17 and NVN. See [the profile](game.tsv) for all five module IDs. The first thread required [legacy stack placement](../../../docs/reference/memory.md#legacy-sdk-stack-window-outside-the-host-reservation). The game checks [NVN 52.32](../../../docs/reference/nvn-objects.md#nvn-52-on-a-pre-10-sdk) during device initialization. The Mac build compiled 246 vertex and 2,449 pixel shaders. Episode 8 and save reload were exercised on M6. Other episodes and iOS have not been fully tested.
+Version 1.0.0 uses Telltale Tool, FMOD, SDK 0.12.17 and NVN. See [the profile](game.tsv) for all five module IDs. The first thread required [legacy stack placement](../../../docs/reference/memory.md#sdk-0-hardcodes-36-bit-address-space-bounds). The game checks [NVN 52.32](../../../docs/reference/nvn-objects.md#older-nvn-minor-versions-from-the-sdk) during device initialization. The Mac build compiled 246 vertex and 2,449 pixel shaders. Episode 8 and save reload were exercised on M6. Other episodes and iOS have not been fully tested.
 
 ## Mac camera reprojection
 

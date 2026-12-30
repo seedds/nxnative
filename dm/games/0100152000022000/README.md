@@ -87,6 +87,8 @@ The Mac launcher only asks for access, so it never logs `discovery http`, and no
 
 ## Found on this game
 
+- [Output polls missing from the movie trace](../../../docs/reference/movies.md#output-polls-missing-from-the-movie-trace). The [solo Grand Prix credits hang on 4.0.1](https://github.com/seedds/nxnative/issues/1316) is still open.
+
 - [LAN rooms across nxnative devices](../../../docs/reference/services.md#lan-rooms-across-nxnative-devices).
 
 - [Offline HTML startup overflows a small guest stack](../../../docs/reference/services.md#offline-html-startup-overflows-a-small-guest-stack): the Info screen (main menu, bottom row) crashed on 4.0.1. Checked on the Mac with 4.0.0 (2026-11-13): the page (`htmlcontents.htdocs/html/USen/index.html`) shows, B closes it (exit reason 1), it opens again and the menu takes input after.

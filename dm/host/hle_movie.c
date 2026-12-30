@@ -1252,14 +1252,23 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
             d->out[s].cli = 1; r = 0;
         }
     }
+    if (r) {
+        int pending = d->npend, queued = d->noutq, eos = d->in_eos;
+        const char *why = !d->started ? "decoder not started" : queued ? "all client indices held" : "output queue empty";
+        pthread_mutex_unlock(&d->mu);
+        // ncall[8] counts frames handed out. An unsuccessful poll belongs only in the full trace.
+        if (md_trace_all()) LOG("[movie] [%p] [%p] AcquireOutputBufferIndex → %#x (%s, %d pending inputs, %d queued outputs, input EOS %d)",
+                                (void *)pthread_self(), (void *)d, r, why, pending, queued, eos);
+        return r;
+    }
     pthread_mutex_unlock(&d->mu);
-    if (!r && !MD_AUDIO(d)) {
+    if (!MD_AUDIO(d)) {
         dm_movie_picture(d, "nn::movie", *pts * 1000, 30, queued_out ? 0 : atomic_load_explicit(&d->dec_last, memory_order_relaxed));   // its times are in µs
         // Deferred notifications coalesce. A client taking one output per event still needs a wake for the rest of the batch.
         if (*left) md_pump_ev(d, 1);
     }
-    if (!r) MD_TRACE(d, 8, "AcquireOutputBufferIndex → index %d time %lld flags %#x left %d", *idx, (long long)*pts, *flags, *left);
-    return r;
+    MD_TRACE(d, 8, "AcquireOutputBufferIndex → index %d time %lld flags %#x left %d", *idx, (long long)*pts, *flags, *left);
+    return 0;
 }
 // The rate of the PCM handed out: AAC's decoded rate (the SBR rate for HE-AAC, which may be known from the configuration before the decoder opens), else the stream's
 static int md_out_rate(const mdec_t *d) {

@@ -847,6 +847,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - abort in NVIDIA's video path (`NvRmChannelOpen` → `NvOsDrvOpen`). → [The SDK's hardware decoder opens nvdrv](../reference/movies.md#the-sdks-hardware-decoder-opens-nvdrv)
 - constructing a movie decoder aborts with `FATAL movie: missing SDK symbol _ZNK5movie6Buffer4DataEv`. → [SDK 1 movie buffer getters](../reference/movies.md#sdk-1-movie-buffer-getters)
 - the game waits forever at a movie (Engage's 94 s opening `S01F.webm`; frames keep presenting, nothing happens). → [`movie::Decoder` taken over as a MediaCodec-style protocol](../reference/movies.md#moviedecoder-taken-over-as-a-mediacodec-style-protocol)
+- `DM_MOVIE_TRACE=1` goes quiet after a packet even if the player keeps calling `AcquireOutputBufferIndex`. → [Output polls missing from the movie trace](../reference/movies.md#output-polls-missing-from-the-movie-trace)
 - a movie in grey with vertical bands of colour, its luma sharp; or a read far outside guest memory at `main+0x344f74` on the first movie picture (CRI Sofdec2's NV12 → RGB conversion). → [Output format keys (`md_format`)](../reference/movies.md#output-format-keys-md_format)
 - The game throws `Invalid texture size` when it receives the first decoded video frame. → [Decoded output includes its media type](../reference/movies.md#decoded-output-includes-its-media-type)
 - a movie freezes forever on its first frame after decoding begins. → [Output format includes `frame-rate`](../reference/movies.md#output-format-includes-frame-rate)

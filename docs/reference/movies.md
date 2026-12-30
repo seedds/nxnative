@@ -57,6 +57,13 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Found on:** [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md): when the movie ends the game continues to its title screen.
 - **Note:** output slots, VP9 decoding and the output format keys are in their own entries ([Packets wait while every output slot is taken](#packets-wait-while-every-output-slot-is-taken), [VP9 on host threads with libvpx](#vp9-on-host-threads-with-libvpx), [Output format keys (`md_format`)](#output-format-keys-md_format)).
 
+### Output polls missing from the movie trace
+
+- **Symptom:** `DM_MOVIE_TRACE=1` goes quiet after a packet even if the player keeps calling `AcquireOutputBufferIndex`.
+- **Cause:** only successful calls reached the trace. Their counter also supplies the decoder's final frame count.
+- **Fix:** the full trace logs `0x100e` separately for a decoder that has not started, an empty output queue or all client indices held. Pending inputs are packets still waiting to decode. Input EOS means the decoder accepted an end-of-stream packet since the last reset, stop or flush.
+- **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md#found-on-this-game) while reading the solo credits report. Reproduced in `t_movie_avc` and `t_movie_vpx`. The credits hang remains open.
+
 ### Output format keys (`md_format`)
 
 - **Symptom:** a movie in grey with vertical bands of colour, its luma sharp; or a read far outside guest memory at `main+0x344f74` on the first movie picture (CRI Sofdec2's NV12 → RGB conversion).

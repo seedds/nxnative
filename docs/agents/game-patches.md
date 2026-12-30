@@ -37,6 +37,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 | Now → goal | Locator | Patch | Purpose | Status | Evidence | Games | Where | Why |
 |---|---|---|---|---|---|---|---|---|
+| `game` → `engine` | `structural` | KIDS read-ahead: leave room to unpack | memory | gap | checked: v327680 main (0xfed0e0) and v458752 main (0xfef750) | 1 | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | KIDS's own scheduler code; other games on it may fill their heap the same way, not checked |
+| `game` → `engine` | `structural` | KTGL texture upload buffer: wait for the graphics heap | memory | gap | checked: v327680 main (0x17d0370) and v458752 main (0x17d29e0) | 1 | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | KTGL's own upload code; other KTGL games on the KIDS resource scheduler may drop textures the same way, not checked |
 | `game` → `engine` | `structural` | Pokémon Sword and Shield interned path lifetime | race | blocked: only Sword 1.3.2 verified so far; Shield, Sword 1.0.0 and other Game Freak titles remain unchecked | checked: Sword 1.3.2 on Mac, including the path vtables, shared reference count, final release and both removal paths | 2 | [Pokémon Shield](../../dm/games/01008DB008C2C000/README.md); [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) | The file loader can acquire a path whose last owner has already started destruction. Treat an expired entry as a miss and preserve any replacement. |
 | `game` → `engine` | `structural` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
 | `game` → `engine` | `structural` | DXVK D3D11 feature-level predicates | runtime | blocked: only Trails from Zero 1.5.8 verified so far (1.0.2 predates this DXVK checker); moving to engine_patches.py requires checking another DXVK title | checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8; 1.5.8 structural match and rewrite parity verified offline | 1 | [The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md) | DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; structural matching skips unsupported predicates without hardcoding main offsets |
@@ -57,7 +59,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 97 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 99 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -89,7 +91,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Fire Emblem: Three Houses](#fire-emblem-three-houses) | 0 | 0 | 5 | 1 | 0 | `game` | `structural` |
 | [GRIME II](#grime-ii) | 0 | 0 | 2 | 0 | 0 | `game` | `structural` |
 | [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
-| [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 5 | 0 | 0 | `game` | `structural` |
+| [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 7 | 0 | 0 | `game`, `game` → `engine` ×2 | `structural` |
 | [JoJo's Bizarre Adventure: All-Star Battle R](#jojos-bizarre-adventure-all-star-battle-r) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
 | [JUMP FORCE Deluxe Edition](#jump-force-deluxe-edition) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
@@ -490,8 +492,12 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md), `01002B00111A2000`, [patches.py](../../dm/games/01002B00111A2000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: v458752 main: structural locator, five stub sites and decoded globals verified; nso_fnmap into those five mains (2026-11-09): 60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters. The game's own frame code, placed structurally across four functions, with the KTGL device global and frame-rate block decoded from their code. No KTGL sibling shares it: the KIDS task has no exact match in Three Hopes, Taiko Risshiden V DX, Three Houses, Hyrule Warriors: Definitive Edition or Age of Imprisonment
+- **`game` → `engine`**, memory, gap, checked: v327680 main (0xfed0e0) and v458752 main (0xfef750): KIDS read-ahead: leave room to unpack. KIDS's own scheduler code; other games on it may fill their heap the same way, not checked
+- **`game` → `engine`**, memory, gap, checked: v327680 main (0x17d0370) and v458752 main (0x17d29e0): KTGL texture upload buffer: wait for the graphics heap. KTGL's own upload code; other KTGL games on the KIDS resource scheduler may drop textures the same way, not checked
 
 - **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): 60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters: KIDS frame task + nnMain device config + scene cutscene counters + frame-rate block writer, its sites checked in each build's code; on the reviewed builds `+0x134`, `+0x2e0` in it (nnMain: `+0x1e60`; scene update: `+0x86c`, `+0x890`)
+- **anchored stub** (`structural`, `main` of builds without STUBS): KIDS read-ahead: leave room to unpack: read-ahead buffer allocation of the resource scheduler, on the reviewed builds `+0x26c` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): KTGL texture upload buffer: wait for the graphics heap: upload buffer allocation (size + 0x1c8) and its failure exit, on the reviewed builds `+0x21c` in it
 
 ### JoJo's Bizarre Adventure: All-Star Battle R
 

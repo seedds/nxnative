@@ -1,7 +1,7 @@
 # Hyrule Warriors: Age of Calamity (01002B00111A2000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
 # CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import struct
-from nso_asm import ADRP, B
+from nso_asm import ADRP, B, BL
 from nso_match import MatchError, locator_searches
 # Hyrule Warriors: Age of Calamity steps its game a fixed amount per update, from two 30 fps values. A KIDS task (main+0x166d980, on a KIDSTaskScheduler thread, once per update)
 # waits until 1 / fps has passed since the last update (fps at time +0x30: 30 from a frame-rate object, main+0x166daa4; csinc at main+0x166db80) and then steps the game clock
@@ -223,6 +223,125 @@ MATCH_FRAME_STEP = {'main': [
      }]},
 ]}
 
+# KIDS's resource scheduler reads files ahead, with no limit in this game (2^31 - 1 files), into buffers of a 48 MB heap (main+0xfef998: heap->Allocate(file size)); the KIDSTaskScheduler threads unpack them. The
+# same heap holds the temporary upload buffer each new texture is filled through (main+0x17d29e0: heap->Allocate(size + 0x1c8)). When a story film starts in "Air and Lightning", before the Vah Medoh
+# battle, the game asks for the next battle's files at once. Read faster than they are unpacked, 62 files fill the heap (46.9 of 48 MB) and leave no room to unpack any of them: the upload buffer's
+# allocation returns null, the texture is dropped (the scheduler's queue has passed it, nothing asks for it again) and BackReadThread waits for it for ever on the loading screen (issue #4663). Two changes:
+#   - reading ahead leaves read_ahead_room of the heap free, in one piece. The scheduler has its own path for "no memory to read ahead": the thread reads and unpacks that file itself.
+#   - an upload buffer that still finds no room asks again every 1 ms, up to upload_tries times, before it fails as the game's does. Alone this is not enough: with the heap full of files, all the
+#     threads can end up waiting for each other (4 of 20 runs).
+read_ahead_room = 0x1000000   # 16 MB: an upload buffer is the whole texture with its mips (2048 x 2048 BC7: 5.6 MB), one per thread
+
+def _locate_kids_read_ahead(module):
+    img = module.image
+    fn_of, scan_words = locator_searches(module)
+    # ldr x0,[x19,#0x10]; mov w8,#0x3069; stur w8,[x29,#-0x68]; stur xzr,[x29,#-0x60]; ldr x8,[x0]; ldr x20,[x19,#0x40]; sub x2,x29,#0x68; mov x1,x20; ldr x8,[x8,#0x30]; blr x8
+    hits = scan_words((0xf9400a60, 0x52860d28, 0xb81983a8, 0xf81a03bf, 0xf9400008, 0xf9402274, 0xd101a3a2, 0xaa1403e1, 0xf9401908, 0xd63f0100))
+    if len(hits) != 1 or fn_of(hits[0]) is None:
+        raise MatchError(f'expected 1 KIDS read-ahead buffer allocation, found {len(hits)}')
+    start, end = fn_of(hits[0])
+    call = hits[0] + 36
+    test = struct.unpack_from('<I', img, call + 4)[0]
+    if call + 8 > end or test & 0xff00001f != 0xb4000000:
+        raise MatchError('KIDS read-ahead buffer allocation: no null test after it')
+    return start, {'call': call - start}
+
+def read_ahead_reserve(ctx):
+    call = ctx.base + ctx.found['call']
+    here, emit = ctx.here, ctx.emit
+    ctx.site(call, '00013fd6')
+    start = here()
+    for w in (0xa9bd7bfd,   # stp x29,x30,[sp,#-0x30]!
+              0x910003fd,   # mov x29,sp
+              0xa90107e0,   # stp x0,x1,[sp,#0x10]     the heap, the file's size
+              0xa90223e2,   # stp x2,x8,[sp,#0x20]     the request, heap->Allocate
+              0x91400021 | (read_ahead_room // 2 >> 12) << 10,   # add x1,x1,#read_ahead_room / 2 (twice: the immediate ends at 0xfff000)
+              0x91400021 | (read_ahead_room // 2 >> 12) << 10,
+              0xd63f0100):  # blr x8                   is there room for the file and the reserve?
+        emit(w)
+    emit(0xb4000000 | 9 << 5)   # cbz x0,out          no: nothing allocated, the scheduler's own path
+    for w in (0xaa0003e1,   # mov x1,x0
+              0xf9400be0,   # ldr x0,[sp,#0x10]
+              0xf9400008,   # ldr x8,[x0]
+              0xf9403108,   # ldr x8,[x8,#0x60]        heap->Free
+              0xd63f0100,   # blr x8
+              0xa94107e0,   # ldp x0,x1,[sp,#0x10]
+              0xa94223e2,   # ldp x2,x8,[sp,#0x20]
+              0xd63f0100,   # blr x8                   the file's buffer
+              0xa8c37bfd,   # out: ldp x29,x30,[sp],#0x30
+              0xd65f03c0):  # ret
+        emit(w)
+    ctx.put(call, [BL(call, start)], f'KIDS resource scheduler: files read ahead leave {read_ahead_room >> 20} MB of the heap free for unpacking')
+
+
+upload_tries = 1000
+
+def _locate_ktgl_upload_buffer(module):
+    img = module.image
+    fn_of, scan_words = locator_searches(module)
+    word = lambda at: struct.unpack_from('<I', img, at)[0]
+    # mov x2,sp; mov x0,x24; mul x26,x8,x25; add x8,x27,x26; add x1,x8,#0x1c8; ldr x8,[x24]; ldr x8,[x8,#0x30]; blr x8; cbz x0,<fail>; fail: str xzr,[x20]; b <out>
+    hits = scan_words((0x910003e2, 0xaa1803e0, 0x9b197d1a, 0x8b1a0368, 0x91072101, 0xf9400308, 0xf9401908, 0xd63f0100))
+    if len(hits) != 1 or fn_of(hits[0]) is None:
+        raise MatchError(f'expected 1 KTGL upload buffer allocation, found {len(hits)}')
+    start, end = fn_of(hits[0])
+    test = hits[0] + 32
+    if word(test) & 0xff00001f != 0xb4000000:
+        raise MatchError('KTGL upload buffer allocation: no null test after it')
+    fail = test + 4 * (word(test) >> 5 & 0x7ffff)
+    if not test < fail < end or word(fail) != 0xf900029f or word(fail + 4) & 0xfc000000 != 0x14000000:
+        raise MatchError('KTGL upload buffer allocation: other code where it fails')
+    # nn::os::SleepThread's import stub: the target of every "mov w0,#0x4240; movk w0,#0xf,lsl #16; bl" (1 ms) of the resource loader
+    sleeps = {p + 8 + 4 * ((word(p + 8) & 0x3ffffff ^ 0x2000000) - 0x2000000) for p in scan_words((0x52884800, 0x72a001e0)) if word(p + 8) & 0xfc000000 == 0x94000000}
+    if len(sleeps) != 1:
+        raise MatchError(f'expected 1 target of the 1 ms sleeps, found {len(sleeps)}')
+    return start, {'test': test - start, 'fail': fail - start}, {'SleepThread': sleeps.pop()}
+
+def upload_buffer_retry(ctx):
+    sleep = ctx.others.get('SleepThread')
+    if sleep is None: return
+    test, fail = ctx.base + ctx.found['test'], ctx.base + ctx.found['fail']
+    here, emit = ctx.here, ctx.emit
+    ctx.site(fail, '9f0200f9')
+    start = here()
+    emit(0x52800016 | upload_tries << 5)   # mov w22,#upload_tries
+    loop = here()
+    emit(0x52884800); emit(0x72a001e0)     # mov w0,#0x4240; movk w0,#0xf,lsl #16    1 ms
+    emit(BL(here(), sleep))
+    for w in (0x528000a8,   # mov w8,#5             the allocation's own arguments again
+              0xb90003e8,   # str w8,[sp]
+              0xf90007ff,   # str xzr,[sp,#8]
+              0x910003e2,   # mov x2,sp
+              0xaa1803e0,   # mov x0,x24            the heap
+              0x8b1a0368,   # add x8,x27,x26
+              0x91072101,   # add x1,x8,#0x1c8
+              0xf9400308,   # ldr x8,[x24]
+              0xf9401908,   # ldr x8,[x8,#0x30]
+              0xd63f0100,   # blr x8
+              0xb4000040):  # cbz x0,+2
+        emit(w)
+    emit(B(here(), test + 4))              # got one: on after the null test
+    emit(0x710006d6)                       # subs w22,w22,#1
+    emit(0x54000001 | ((loop - here()) // 4 & 0x7ffff) << 5)   # b.ne loop
+    emit(0xf900029f)                       # str xzr,[x20]         the original: no buffer
+    emit(B(here(), fail + 4))
+    ctx.put(fail, [B(fail, start)], f'KTGL texture upload buffer: a full graphics heap is asked again every 1 ms, up to {upload_tries} times, before the texture is dropped')
+
+
+MATCH_STUBS = {'main': [
+    {'name': 'KIDS read-ahead: leave room to unpack',
+     'anchor': 'read-ahead buffer allocation of the resource scheduler',
+     'locate': _locate_kids_read_ahead,
+     'stub': read_ahead_reserve,
+     'reviewed': [{'call': 0x26c}]},
+    {'name': 'KTGL texture upload buffer: wait for the graphics heap',
+     'anchor': 'upload buffer allocation (size + 0x1c8) and its failure exit',
+     'locate': _locate_ktgl_upload_buffer,
+     'others': ('SleepThread',),
+     'stub': upload_buffer_retry,
+     'reviewed': [{'test': 0x11c, 'fail': 0x21c}]},
+]}
+
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
@@ -230,4 +349,10 @@ BINDING = [
      'why': "the game's own frame code, placed structurally across four functions, with the KTGL device global and frame-rate block decoded from their code. No KTGL sibling shares "
             'it: the KIDS task has no exact match in Three Hopes, Taiko Risshiden V DX, Three Houses, Hyrule Warriors: Definitive Edition or Age of Imprisonment',
      'checked': 'v458752 main: structural locator, five stub sites and decoded globals verified; nso_fnmap into those five mains (2026-11-09)'},
+    {'what': 'KIDS read-ahead: leave room to unpack', 'now': 'game', 'goal': 'engine', 'purpose': 'memory',
+     'why': "KIDS's own scheduler code; other games on it may fill their heap the same way, not checked",
+     'checked': 'v327680 main (0xfed0e0) and v458752 main (0xfef750)'},
+    {'what': 'KTGL texture upload buffer: wait for the graphics heap', 'now': 'game', 'goal': 'engine', 'purpose': 'memory',
+     'why': "KTGL's own upload code; other KTGL games on the KIDS resource scheduler may drop textures the same way, not checked",
+     'checked': 'v327680 main (0x17d0370) and v458752 main (0x17d29e0)'},
 ]

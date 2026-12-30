@@ -9,7 +9,7 @@ Verified on an Apple M6 (`Mac18,5`, 16 GB, macOS 27.3.1, Metal 32023.928) in the
 - Boots cleanly through the WhisperGames intro movie (`WG_logoTrim.mp4`), the moonlit opening scene, the Demo prompt, and into the live battle Demo (stormy parallax field, HUD, player movement and scrolling, slime enemies) with stereo audio (48 kHz, 240 samples/frame, SDK 16 `AudioRenderSystem` update lock at `+0x1f0`; `DM_AUDIO_DUMP` confirmed 37.08 s stereo PCM, peak 22,091, RMS 2,161.7, 75.2% non-zero, 0 underruns after initial startup callbacks 2,000–10,000).
 - **Frame rate (clean 55 s windowed run without screenshot overhead, 3,000 frames):**
   - Intro movie, moonlit opening, and Demo prompt (frames 301–1800): **59.2–60.0 fps**; `frame time` p50 16.64–16.67 ms, p95 16.73–16.97 ms; NVN submit+present p50 0.10–0.12 ms; GPU p50 0.23–0.35 ms.
-  - Live battle Demo gameplay (frames 2401–3000, 600 frames): **60.0 fps**; `frame time` p50 16.67 ms, p95 16.90–16.91 ms, p99 16.95–16.96 ms, max 16.99 ms; NVN submit+present p50 0.23–0.24 ms (max 0.93 ms); GPU p50 0.54 ms (p95 0.82–0.83 ms, max 1.07 ms); CPU 14% (0.47–0.48 W).
+  - Live battle Demo gameplay (frames 2401–3000, 600 frames): **60.0 fps**; `frame time` p50 16.67 ms, p95 16.75–16.78 ms; NVN submit+present p50 0.23 ms (0.67–0.77 M cycles/frame); GPU p50 0.37–0.45 ms (attachment load 16 MB/frame, 0 load-all store-all passes); CPU 8% (main thread 18–19 ms/s, CPU energy 0.13–0.16 W / 2.2–2.7 mJ per frame, wakeups 580–646/s).
 - **Memory:** `[mem] heap 3.14 GB (heap region 3.25 GB)`; resident 3,278–3,355 MB in intro/menus (1,491–1,577 MB GPU allocated) and 3,404–3,503 MB in the Demo battle (1,568–1,693 MB GPU allocated), stable with zero memory growth.
 
 Open / not yet tested: full story progression past the battle Demo, standalone base version `v0`, final Mac `.app` and iOS IPA builds, and iOS device testing.
@@ -34,3 +34,6 @@ Run `scripts/build_ipa_from_nsp.py` with `--platform mac`, then run the command 
 ## Found on this game
 
 - [DxLib LZ-compressed GLSL shaders compiled offline via `DM_GLSLC_SERVE`](../../../docs/reference/shaders.md#dxlib-lz-compressed-glsl-shaders-compiled-offline-via-dm_glslc_serve).
+- [Native HLE waits release the guest core](../../../docs/reference/threads.md#native-hle-waits-release-the-guest-core) (blocking NVN waits in `nvnSyncWait` / `acq_wait_run` / `nvnWindowAcquireTexture` / `nvnQueueFinish`).
+- [Batched descriptor-pool teardown with occupancy bitmaps](../../../docs/reference/nvn-objects.md#batched-descriptor-pool-teardown-with-occupancy-bitmaps).
+- [Unread and fullscreen-triangle attachment load elision](../../../docs/reference/rendering.md#unread-and-fullscreen-triangle-attachment-load-elision) (raised `pass_unused_load_mask` scan budget to 2,048 ops / 256 draws so 63–74 draw 2D passes elide their unused 8.1 MB depth load).

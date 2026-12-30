@@ -87,6 +87,66 @@ int main(void) { @autoreleasepool {
     CHECK(mtl_wait(f, 5000000000ull), "the submission completed");
     CHECK(gone_within(1000), "and the buffer goes with no submission after it");
 
+    // Batched descriptor pool unregistration: occupancy bitmap mirrors g_treg[id].ok across word boundaries
+    // and mtl_tex_pool_move, while mtl_unreg_samp_range retires >64 materialized samplers cleanly.
+    {
+        static const int ids[] = {0, 1, 63, 64, 65, 127, 128};
+        tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .d = {.target = NVN_TEXTURE_TARGET_2D, .width = 4, .height = 4, .depth = 1, .levels = 1, .format = NVN_FORMAT_RGBA8}};
+        for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
+            t.serial = 88000 + i;
+            mtl_reg_tex(ids[i], &t, NULL);
+        }
+        mtl_unreg_tex_range(1, 126);   // clears [1..126] (1, 63, 64, 65), keeps 0, 127, 128
+        os_unfair_lock_lock(&g_rmu);
+        int bit_ok = 1;
+        for (int id_ = 0; id_ < g_ntreg; id_++) {
+            int want = (id_ == 0 || id_ == 127 || id_ == 128);
+            int bit = (g_treg_occ[(unsigned)id_ >> 6] >> (id_ & 63)) & 1;
+            if (g_treg[id_].ok != want || bit != want) bit_ok = 0;
+        }
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(bit_ok, "mtl_unreg_tex_range clears exact span across 64-bit word boundaries and keeps bitmap in sync");
+        mtl_tex_pool_move(0, 256, 256);   // moves 0, 127, 128 -> 256, 383, 384
+        os_unfair_lock_lock(&g_rmu);
+        int move_ok = !g_treg[0].ok && !g_treg[127].ok && !g_treg[128].ok &&
+                      g_treg[256].ok && g_treg[383].ok && g_treg[384].ok &&
+                      !(g_treg_occ[0] & 1ull) && ((g_treg_occ[256 >> 6] >> (256 & 63)) & 1) &&
+                      ((g_treg_occ[383 >> 6] >> (383 & 63)) & 1) && ((g_treg_occ[384 >> 6] >> (384 & 63)) & 1);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(move_ok, "mtl_tex_pool_move keeps g_treg_occ synchronized");
+        mtl_unreg_tex_range(256, 256);
+        os_unfair_lock_lock(&g_rmu);
+        int all_clear = 1;
+        for (int w = 0; w < g_ntreg_occ; w++) if (g_treg_occ[w]) all_clear = 0;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(all_clear, "mtl_unreg_tex_range empties all moved slots");
+
+        samp_par sp = {.magf = 1, .minf = 1, .ws = 0, .wt = 0, .wr = 0, .lod_max = 1000.f, .aniso = 1.f};
+        for (int sid = 10; sid < 90; sid++) {
+            mtl_reg_samp(sid, &sp);
+            os_unfair_lock_lock(&g_rmu);
+            id<MTLSamplerState> s = samp_by_id(sid);
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK(s != nil, "sampler materializes before range unregistration");
+        }
+        mtl_unreg_samp_range(11, 78);   // clears [11..88] (>64 retired samplers, exercising heap spill), keeps 10 and 89
+        os_unfair_lock_lock(&g_rmu);
+        int samp_ok = g_sreg_ok[10] && g_sview[10] != NULL && g_sreg_ok[89] && g_sview[89] != NULL;
+        for (int sid = 0; sid < g_nsreg; sid++) {
+            int want = (sid == 10 || sid == 89);
+            int bit = (g_sreg_occ[(unsigned)sid >> 6] >> (sid & 63)) & 1;
+            if (g_sreg_ok[sid] != want || bit != want || (!want && g_sview[sid])) samp_ok = 0;
+        }
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(samp_ok, "mtl_unreg_samp_range clears exact range, retires views, and keeps g_sreg_occ in sync");
+        mtl_unreg_samp_range(10, 80);
+        os_unfair_lock_lock(&g_rmu);
+        int samp_clear = 1;
+        for (int w = 0; w < g_nsreg_occ; w++) if (g_sreg_occ[w]) samp_clear = 0;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(samp_clear, "mtl_unreg_samp_range empties g_sreg_occ cleanly");
+    }
+
     CHECK(!mtl_last_commit_error(), "no GPU error");
     printf("t_pool_retire: %d checks, %d failed\n", checks, failed);
     return failed != 0;

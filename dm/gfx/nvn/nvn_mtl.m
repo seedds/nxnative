@@ -1241,6 +1241,21 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
     // After the entry is in: a feedback handler stores g_done before it drains, so either its drain finds the entry or this load sees its fence
     if (fence <= atomic_load(&g_done)) defer_kick();
 }
+static void defer_objs_at(void *const *objs, size_t n, int keep_resident, uint64_t fence) {
+    if (!n) return;
+    pthread_mutex_lock(&g_deferred_mu);
+    if (!g_deferred) g_deferred = [NSMutableArray array];
+    for (size_t i = 0; i < n; i++) {
+        if (!objs[i]) continue;
+        NvDeferredRelease *d = [NvDeferredRelease new];
+        d->object = (__bridge id)objs[i];
+        d->fence = fence;
+        d->keep_resident = keep_resident;
+        [g_deferred addObject:d];
+    }
+    pthread_mutex_unlock(&g_deferred_mu);
+    if (fence <= atomic_load(&g_done)) defer_kick();
+}
 static int on_sub_thread(void);
 static id<MTL4CommandBuffer> g_up_cb;
 static _Thread_local int t_defer_in;
@@ -16058,6 +16073,7 @@ typedef struct { int ok, view_pkg; void *view, *view_fam; const void *view_span;
 _Static_assert(offsetof(treg_t, view_sw) + sizeof(((treg_t *)0)->view_sw) <= 128, "treg_t hot lookup fields fit within one 128-byte cache line");
 enum { STAND_NO = 1, STAND_WAIT = 2 };   // treg_t.stand_no: no stand-in while the registration stands; none until a mapping over its pages notes it (treg_sparse_notes)
 static treg_t *g_treg; static int g_ntreg;
+static uint64_t *g_treg_occ; static int g_ntreg_occ;   // 1-bit occupancy map mirroring g_treg[id].ok (under g_rmu), so mtl_unreg_tex_range skips empty pool slots without striding across treg_t
 static nvn_hmap g_treg_serial = {.klen = 8};   // serial → first registered descriptor index + 1; mutated under g_rmu + g_treg_ser_lk (readers holding either lock are excluded from writers)
 static nvn_hmap g_treg_pool = {.klen = 8};     // pool → first registered descriptor index + 1; under g_rmu, so treg_finalize_pool avoids scanning all g_ntreg slots
 static int treg_serial_held(uint64_t serial) { return nvn_hm_get(&g_treg_serial, &serial) != NULL; }   // a pool ID registers it; caller holds g_rmu or g_treg_ser_lk
@@ -16455,7 +16471,7 @@ static inline uint64_t tex_loc_tag(const tex_t *t) {
 static _Atomic uint64_t g_fbc_gen = 1;
 static inline uint64_t fbc_gen_load(void) { return atomic_load_explicit(&g_fbc_gen, memory_order_acquire); }
 static inline void fbc_gen_bump(void) { atomic_fetch_add_explicit(&g_fbc_gen, 1, memory_order_release); }
-static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; static uint64_t *g_srid; static int g_nsreg;   // g_sview: sampler ID → MTLSamplerState (retained)
+static samp_par *g_sreg; static uint8_t *g_sreg_ok; static uint64_t *g_sreg_occ; static int g_nsreg_occ; static void **g_sview; static uint64_t *g_srid; static int g_nsreg;   // g_sview: sampler ID → MTLSamplerState (retained); g_sreg_occ mirrors g_sreg_ok (under g_rmu)
 static void **g_sview_w; static uint64_t *g_srid_w; static float (*g_sbk)[4];   // a sampler's twin for a border colour Metal lacks (retained, NULL = none) and the shader's factors k (see nvn_border.h)
 static void **g_sview_g; static uint64_t *g_srid_g;   // a sampler DM_NVN_ANISO raised: its state at the game's own anisotropy, for single-level textures (retained, NULL = not raised; nvn_aniso.h)
 static void **g_sview_wg; static uint64_t *g_srid_wg;   // matching game-anisotropy border twin when a raised sampler also has a border twin (retained, NULL = none)
@@ -17320,9 +17336,25 @@ void mtl_reg_tex_gone(int tid) {
     if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok) treg_gone(&g_treg[tid]);
     os_unfair_lock_unlock(&g_rmu);
 }
-static int reg_tex_locked(int id_, const tex_t *t, const view_t *v) {   // caller holds g_rmu; 1: the ID already held this, -1: it was empty and stays so, or is negative
+static int treg_log_want(void) {
+    static int want = -2;
+    if (want == -2) { const char *e = getenv("DM_NVN_TREG_ID"); want = e ? atoi(e) : -1; }
+    return want;
+}
+static int reg_tex_locked_ex(int id_, const tex_t *t, const view_t *v, int bump_fbc) {   // caller holds g_rmu; 1: the ID already held this, -1: it was empty and stays so, or is negative
     if (id_ < 0 || (!t && (id_ >= g_ntreg || !g_treg[id_].ok))) return -1;
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc_or_die(g_treg, n * sizeof *g_treg, "the texture registrations"); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= g_ntreg) {
+        int n = id_ + 1024;
+        g_treg = realloc_or_die(g_treg, n * sizeof *g_treg, "the texture registrations");
+        memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg);
+        int nw = (n + 63) / 64;
+        if (nw > g_ntreg_occ) {
+            g_treg_occ = realloc_or_die(g_treg_occ, (size_t)nw * sizeof *g_treg_occ, "the texture registration bitmap");
+            memset(g_treg_occ + g_ntreg_occ, 0, (size_t)(nw - g_ntreg_occ) * sizeof *g_treg_occ);
+            g_ntreg_occ = nw;
+        }
+        g_ntreg = n;
+    }
     // Registering what the ID already holds changes nothing: its view and the registration generation stay (the lookup still checks the base texture). About 1 in 6 of the
     // registrations KTGL (Age of Calamity) makes before every bind repeat the ID's texture; the rest cycle textures through its IDs (the view cache below, vc_get)
     treg_t *rr = &g_treg[id_];
@@ -17340,7 +17372,10 @@ static int reg_tex_locked(int id_, const tex_t *t, const view_t *v) {   // calle
         treg_unlink(id_); treg_pool_unlink(id_); treg_drop_views(rr); treg_drop_stand(rr);
         rr->tt1 = 0; rr->reg_frame = atomic_load(&g_cur_frame);
         if (rr->ok) { bcp_idx(id_, &rr->t, 0); ua_reg_idx(id_, &rr->t, 0); imshape_treg_idx(id_, &rr->t, 0); }
-        rr->ok = t != NULL; if (t) rr->t = *t; rr->has_v = v != NULL; if (v) rr->v = *v;
+        rr->ok = t != NULL;
+        if (t) g_treg_occ[(unsigned)id_ >> 6] |= 1ull << (id_ & 63);
+        else g_treg_occ[(unsigned)id_ >> 6] &= ~(1ull << (id_ & 63));
+        if (t) rr->t = *t; rr->has_v = v != NULL; if (v) rr->v = *v;
         if (t) treg_pool_link(id_);
         if (t && tex_reg_target_of(t, v) == NVN_TEXTURE_TARGET_RECTANGLE) atomic_store_explicit(&g_has_rect_tex, 1, memory_order_relaxed);
         if (t) { bcp_idx(id_, t, 1); ua_reg_idx(id_, t, 1); imshape_treg_idx(id_, t, 1); }   // a side of a compressed-alias pair, found by its storage
@@ -17363,8 +17398,42 @@ static int reg_tex_locked(int id_, const tex_t *t, const view_t *v) {   // calle
         atomic_store_explicit(&g_tloc[id_], tex_loc_tag(t), memory_order_release);
         atomic_store_explicit(&g_tser[id_], t ? t->serial : 0, memory_order_release);
     }
-    if (!same || was_gone) fbc_gen_bump();
+    if (bump_fbc && (!same || was_gone)) fbc_gen_bump();
     return same;
+}
+static int reg_tex_locked(int id_, const tex_t *t, const view_t *v) { return reg_tex_locked_ex(id_, t, v, 1); }
+void mtl_unreg_tex_range(int base, int count) {
+    if (count <= 0) return;
+    int64_t lo64 = base < 0 ? 0 : (int64_t)base;
+    int64_t hi64 = (int64_t)base + (int64_t)count;
+    if (hi64 <= lo64) return;
+    int want = treg_log_want(), logged_want = 0, any = 0;
+    os_unfair_lock_lock(&g_rmu);
+    int lo = (int)lo64;
+    int hi = hi64 > g_ntreg ? g_ntreg : (int)hi64;
+    if (lo < hi) {
+        int wi0 = lo >> 6, wi1 = (hi - 1) >> 6;
+        for (int wi = wi0; wi <= wi1; wi++) {
+            uint64_t mask = ~0ull;
+            if (wi == wi0) mask &= ~0ull << (lo & 63);
+            if (wi == wi1 && (hi & 63)) mask &= (1ull << (hi & 63)) - 1;
+            uint64_t w = g_treg_occ[wi] & mask;
+            while (w) {
+                int bit = __builtin_ctzll(w);
+                w &= w - 1;
+                int id_ = (wi << 6) + bit;
+                if (reg_tex_locked_ex(id_, NULL, NULL, 0) >= 0) {
+                    any = 1;
+                    if (id_ == want) logged_want = 1;
+                }
+            }
+        }
+        if (any) fbc_gen_bump();
+    }
+    os_unfair_lock_unlock(&g_rmu);
+    if (logged_want)
+        MLOG("TREG id %d frame %llu → ser=0 0x0 format=0x0 target -1 levels 0 view 0 (levels 0:0+0 layers 0:0+0 target 0:0)",
+             want, (unsigned long long)atomic_load(&g_cur_frame));
 }
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     os_unfair_lock_lock(&g_rmu);
@@ -17374,8 +17443,7 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     // Both lines below give the view's levels and layers as pool_first_read does, "set:first+count", and its target as "set:target": the guest's values (count 0: the rest; a 2D
     // view or a 3D texture still has one layer, tex_by_id_ref), which say which levels a draw through this ID samples
     {   // DM_NVN_TREG_ID=n logs every registration of texture ID n: what it holds from then on, and when (the frame being recorded)
-        static int want = -2; if (want == -2) { const char *e = getenv("DM_NVN_TREG_ID"); want = e ? atoi(e) : -1; }
-        if (want == tid) MLOG("TREG id %d frame %llu %s ser=%llu %ux%u format=%#x target %d levels %u view %d (levels %d:%u+%u layers %d:%u+%u target %d:%d)", tid, (unsigned long long)atomic_load(&g_cur_frame), same ? "(the same)" : "→",
+        if (treg_log_want() == tid) MLOG("TREG id %d frame %llu %s ser=%llu %ux%u format=%#x target %d levels %u view %d (levels %d:%u+%u layers %d:%u+%u target %d:%d)", tid, (unsigned long long)atomic_load(&g_cur_frame), same ? "(the same)" : "→",
                               t ? (unsigned long long)t->serial : 0ull, t ? t->d.width : 0, t ? t->d.height : 0, t ? t->d.format : 0, t ? (int)t->d.target : -1, t ? t->d.levels : 0, v != NULL,
                               v ? v->set_levels : 0, v ? v->base_level : 0, v ? v->nlevels : 0, v ? v->set_layers : 0, v ? v->min_layer : 0, v ? v->nlayers : 0, v ? v->set_target : 0, v ? v->target : 0);
     }
@@ -17416,7 +17484,14 @@ void mtl_reg_samp(int sid, const samp_par *sp) {
         memset(g_sview_g + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview_g); memset(g_srid_g + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid_g);
         memset(g_sview_wg + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview_wg); memset(g_srid_wg + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid_wg);
         memset(g_sview_u + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview_u); memset(g_srid_u + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid_u);
-        memset(g_sview_wu + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview_wu); memset(g_srid_wu + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid_wu); g_nsreg = n; }
+        memset(g_sview_wu + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview_wu); memset(g_srid_wu + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid_wu);
+        int nw = (n + 63) / 64;
+        if (nw > g_nsreg_occ) {
+            g_sreg_occ = realloc_or_die(g_sreg_occ, (size_t)nw * sizeof *g_sreg_occ, "the sampler registration bitmap");
+            memset(g_sreg_occ + g_nsreg_occ, 0, (size_t)(nw - g_nsreg_occ) * sizeof *g_sreg_occ);
+            g_nsreg_occ = nw;
+        }
+        g_nsreg = n; }
     if (g_sview[id_]) { old[nold++] = g_sview[id_]; g_sview[id_] = NULL; g_srid[id_] = 0; }
     if (g_sview_w[id_]) { old[nold++] = g_sview_w[id_]; g_sview_w[id_] = NULL; g_srid_w[id_] = 0; }
     if (g_sview_g[id_]) { old[nold++] = g_sview_g[id_]; g_sview_g[id_] = NULL; g_srid_g[id_] = 0; }
@@ -17424,6 +17499,8 @@ void mtl_reg_samp(int sid, const samp_par *sp) {
     if (g_sview_u[id_]) { old[nold++] = g_sview_u[id_]; g_sview_u[id_] = NULL; g_srid_u[id_] = 0; }
     if (g_sview_wu[id_]) { old[nold++] = g_sview_wu[id_]; g_sview_wu[id_] = NULL; g_srid_wu[id_] = 0; }
     g_sreg_ok[id_] = sp != NULL;
+    if (sp) g_sreg_occ[(unsigned)id_ >> 6] |= 1ull << (id_ & 63);
+    else g_sreg_occ[(unsigned)id_ >> 6] &= ~(1ull << (id_ & 63));
     if (sp) {
         g_sreg[id_] = *sp;
         int bn, bw; float k[4]; const uint8_t wrap[3] = {sp->ws, sp->wt, sp->wr};
@@ -17438,6 +17515,67 @@ void mtl_reg_samp(int sid, const samp_par *sp) {
         uint64_t fence = open ? open : atomic_load(&g_fence);
         @autoreleasepool { for (int i = 0; i < nold; i++) { defer_obj_at((__bridge id)old[i], 1, fence); CFRelease(old[i]); } }
     }
+}
+void mtl_unreg_samp_range(int base, int count) {
+    if (count <= 0) return;
+    int64_t lo64 = base < 0 ? 0 : (int64_t)base;
+    int64_t hi64 = (int64_t)base + (int64_t)count;
+    if (hi64 <= lo64) return;
+    void *old_stk[64];
+    void **old = old_stk;
+    size_t nold = 0, cap = sizeof old_stk / sizeof old_stk[0];
+    int has_rect = atomic_load_explicit(&g_has_rect_tex, memory_order_relaxed);
+    os_unfair_lock_lock(&g_rmu);
+    int lo = (int)lo64;
+    int hi = hi64 > g_nsreg ? g_nsreg : (int)hi64;
+    if (lo < hi) {
+        int wi0 = lo >> 6, wi1 = (hi - 1) >> 6;
+        for (int wi = wi0; wi <= wi1; wi++) {
+            uint64_t mask = ~0ull;
+            if (wi == wi0) mask &= ~0ull << (lo & 63);
+            if (wi == wi1 && (hi & 63)) mask &= (1ull << (hi & 63)) - 1;
+            uint64_t w = g_sreg_occ[wi] & mask;
+            g_sreg_occ[wi] &= ~w;
+            while (w) {
+                int bit = __builtin_ctzll(w);
+                w &= w - 1;
+                int id_ = (wi << 6) + bit;
+                void *slot_old[6]; int ns = 0;
+                if (g_sview[id_]) {
+                    slot_old[ns++] = g_sview[id_]; g_sview[id_] = NULL; g_srid[id_] = 0;
+                    if (g_sview_w[id_]) { slot_old[ns++] = g_sview_w[id_]; g_sview_w[id_] = NULL; g_srid_w[id_] = 0; }
+                    if (g_sview_g[id_]) { slot_old[ns++] = g_sview_g[id_]; g_sview_g[id_] = NULL; g_srid_g[id_] = 0; }
+                    if (g_sview_wg[id_]) { slot_old[ns++] = g_sview_wg[id_]; g_sview_wg[id_] = NULL; g_srid_wg[id_] = 0; }
+                }
+                if (has_rect && g_sview_u[id_]) {
+                    slot_old[ns++] = g_sview_u[id_]; g_sview_u[id_] = NULL; g_srid_u[id_] = 0;
+                    if (g_sview_wu[id_]) { slot_old[ns++] = g_sview_wu[id_]; g_sview_wu[id_] = NULL; g_srid_wu[id_] = 0; }
+                }
+                if (ns && nold + (size_t)ns > cap) {
+                    size_t ncap = cap * 2;
+                    while (ncap < nold + (size_t)ns) ncap *= 2;
+                    void **nv = old == old_stk ? malloc(ncap * sizeof *nv) : realloc(old, ncap * sizeof *nv);
+                    if (!nv) { os_unfair_lock_unlock(&g_rmu); MDIE("retired sampler list: out of memory"); }
+                    if (old == old_stk) memcpy(nv, old_stk, nold * sizeof *nv);
+                    old = nv; cap = ncap;
+                }
+                for (int k = 0; k < ns; k++) old[nold++] = slot_old[k];
+                g_sreg_ok[id_] = 0;
+                reg_bump(id_, 1);
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_rmu);
+    if (nold) {
+        atomic_thread_fence(memory_order_seq_cst);
+        uint64_t open = atomic_load(&g_sub_open);
+        uint64_t fence = open ? open : atomic_load(&g_fence);
+        @autoreleasepool {
+            defer_objs_at(old, nold, 1, fence);
+            for (size_t i = 0; i < nold; i++) CFRelease(old[i]);
+        }
+    }
+    if (old != old_stk) free(old);
 }
 // Handles of deferred binds (BindTexturesDeferred) are read at execution: the record keeps the address of the handles (see hle_nvn.c); every reader of a bind record refreshes it first. Command memory is writable, so it is updated in place
 static inline void bh_fresh(const p_bind_handles *b) {
@@ -43170,7 +43308,7 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
     int unb = 0, draws = 0;
     const char *saved_diff = g_rt_diff;
     const uint8_t *q; op_hdr hq; const void *aq;
-    for (int guard = 0; guard < 128; guard++) {
+    for (int guard = 0; guard < 2048; guard++) {
         int prev_rest = op.rest_i;
         if (!op_next(&op, &q, &hq, &aq)) {
             if (op.bad) goto bail;
@@ -43196,13 +43334,13 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
                 break;
             case OP_DRAW: {
                 const p_draw *dw = aq;
-                if (DM_IS_MESH_TASKS(dw->prim) || ++draws > 32) goto bail;
+                if (DM_IS_MESH_TASKS(dw->prim) || ++draws > 256) goto bail;
                 used |= pass_draw_used_mask(bst, &cm, &col, &ds, &dbnd, rast_discard, load_mask);
                 if (used == load_mask) goto bail;
                 break;
             }
             case OP_DRAW_IDX: case OP_MULTI_DRAW:
-                if (++draws > 32) goto bail;
+                if (++draws > 256) goto bail;
                 used |= pass_draw_used_mask(bst, &cm, &col, &ds, &dbnd, rast_discard, load_mask);
                 if (used == load_mask) goto bail;
                 break;

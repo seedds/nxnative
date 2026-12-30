@@ -32,4 +32,5 @@ sys_resource	0x0
 
 # ---- Shader split ----
 # All 3,508 shaders are DxLib LZ-compressed GLSL sources embedded in main, compiled offline via subsdk0 (DM_GLSLC_SERVE).
+shader_groups	/=romfs
 shader_note	ASTLIBRA Revision shaders

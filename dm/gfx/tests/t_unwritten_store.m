@@ -245,6 +245,35 @@ static void open_pass_checks(id<MTLLibrary> lib) {
             wrong += !!memcmp(nv_memory + OUT_OFF + (y * PW + x) * 4, x < PW / 2 ? green : blue8, 4);
         CHECK(wrong == 0, "coalesced scissored ClearColor preserves pixels beside scissor after elided color load");
     }
+    // A 64-draw pass (> 32 draws / > 128 ops) that leaves depth/stencil unused still elides depth/stencil loads,
+    // while a 64-draw pass whose final draw uses depth keeps the depth load and produces exact pixels.
+    for (int use_last_depth = 0; use_last_depth < 2; use_last_depth++) {
+        const float blue[] = {0, 0, 1, 1}, grey[] = {.3f, .4f, .5f, .6f};
+        nv_begin(&nv_color, &nv_depth, PW); P(nvnCommandBufferClearColor)(&nv_cmd, 0, blue, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .75f, 1, 0x2d, 0xff);
+        NVNcommandHandle h = nv_end(); nv_submit(1, &h); nv_finish();
+        nv_begin(&other_color, &other_depth, OTHER); P(nvnCommandBufferClearColor)(&nv_cmd, 0, grey, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .2f, 1, 0x11, 0xff);
+        nv_state(1, 1, 1, NVN_DEPTH_FUNC_LESS, 0); nv_draw(&nv_red); h = nv_end(); nv_submit(1, &h); nv_finish();
+        nv_begin(&nv_color, &nv_depth, PW);
+        nv_state(1, 0, 0, NVN_DEPTH_FUNC_ALWAYS, 0);
+        for (int d = 0; d < 63; d++) nv_draw(&nv_red);
+        if (use_last_depth) { nv_state(1, 1, 0, NVN_DEPTH_FUNC_LESS, 0); nv_draw(&nv_green); }
+        else nv_draw(&nv_red);
+        h = nv_end();
+        uint64_t p0 = g_stat_pass, b0 = g_bw_load;
+        nv_submit(1, &h); nv_finish();
+        CHECK(g_stat_pass - p0 == 1, "64-draw pass stays in one render pass");
+        if (!use_last_depth) {
+            CHECK(g_bw_load - b0 == PBYTES, "64-draw pass without depth/stencil use elides depth/stencil loads");
+            nv_begin(&nv_color, &nv_depth, PW); nv_state(1, 1, 0, NVN_DEPTH_FUNC_LESS, 0); nv_draw(&nv_green); h = nv_end(); nv_submit(1, &h); nv_finish();
+        } else {
+            CHECK(g_bw_load - b0 == PBYTES + (uint64_t)PW * PH * 4, "64-draw pass whose 64th draw tests depth keeps depth load");
+        }
+        const NVNcopyRegion region = {0, 0, 0, PW, PH, 1};
+        P(nvnCommandBufferBeginRecording)(&nv_cmd); P(nvnCommandBufferCopyTextureToBuffer)(&nv_cmd, &nv_color, NULL, &region, nv_out, 0); h = nv_end(); nv_submit(1, &h); nv_finish();
+        static const uint8_t green[4] = {0, 255, 0, 255};
+        int wrong = 0; for (int i = 0; i < PW * PH; i++) wrong += !!memcmp(nv_memory + OUT_OFF + i * 4, green, 4);
+        CHECK(wrong == 0, "64-draw pass preserves/uses DRAM depth accurately");
+    }
 }
 static result run(int mode) { return run_then(mode, NOTHING); }
 int main(int argc,char **argv) { @autoreleasepool {

@@ -93,8 +93,8 @@
 ### Unpacking a NUP shows a bare byte count
 
 - **Symptom:** `unpack v0 · unpacking` shows a number such as `8,284,518,369` without a unit, total or percentage. In `--progress json` the count has an empty `unit` and a null `total`.
-- **Cause:** `extract_nup` gave the estimated size to the stage. Starting a step clears the counters, and the poll of `RomFS.img.part` supplied only the number of bytes written.
-- **Fix:** pass the same byte unit and size estimate to the step. The disk space check already computed the size.
+- **Cause:** `extract_nup` gave the estimated size to the stage. Starting a step clears the counters, and the poll of `RomFS.img.part` supplied only the number of bytes written. The estimate included the other programs, but the counter stopped when the first image finished.
+- **Fix:** pass the byte unit and the estimate from the disk space check to the step. For NUPs and dump folders, add the sizes of the completed images to the bytes written so far in the current one.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) 1.8.0 on the Mac.
 
 ### A completed build still needs its original package or NUP

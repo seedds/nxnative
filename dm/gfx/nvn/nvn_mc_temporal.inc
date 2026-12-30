@@ -144,6 +144,13 @@ static int mc_prepare(int k, id<MTLTexture> c) {
 }
 
 static float mc_last_vp[4][4];
+static BOOL mc_same_vp(const float lhs[4][4], const float rhs[4][4]) {
+    for (int row = 0; row < 4; row++)
+        for (int column = 0; column < 4; column++)
+            if (lhs[row][column] != rhs[row][column]) return NO;
+    return YES;
+}
+
 static float mc_prev_camera[48][4];
 static int mc_cut(const float now[48][4],const float old[48][4]) {
     float dot=0, dist=0;
@@ -165,7 +172,7 @@ static void mc_encode(id<MTL4CommandBuffer> cb, int k, int pk, id<MTLTexture> co
     [en setComputePipelineState:mc_motion_ps];
     // A repeated picture can retain the camera from before a loading pause.
     // In that case the previous presented camera is identical to the current one.
-    if (mc_active && !memcmp(mc_last_vp,mc_camera,sizeof mc_last_vp))
+    if (mc_active && mc_same_vp(mc_last_vp, mc_camera))
         memcpy(mc_camera+26,mc_last_vp,sizeof mc_last_vp);
     memcpy(mc_slots[k].camera.contents,mc_camera,sizeof mc_camera);
     id<MTL4ArgumentTable> args = mc_slots[k].args;
@@ -194,7 +201,7 @@ static void mc_encode(id<MTL4CommandBuffer> cb, int k, int pk, id<MTLTexture> co
     BOOL reset = !mc_active || mc_seq + 1 != g_snap[k].seq || mc_last_depth != mc_depth_serial ||
         mc_last_frame + 1 != mc_depth_frame || cut || !mc_slots[pk].valid || mc_slots[pk].separated!=separate;
     if (cut) MLOG("MCSM: camera cut at frame %llu, reset both histories",(unsigned long long)mc_depth_frame);
-    if (!reset && memcmp(mc_last_vp,mc_camera+26,sizeof mc_last_vp)) reset=YES;
+    if (!reset && !mc_same_vp(mc_last_vp, mc_camera + 26)) reset=YES;
     memcpy(mc_last_vp,mc_camera,sizeof mc_last_vp);
     memcpy(mc_prev_camera,mc_camera,sizeof mc_prev_camera);
     mc_reset=reset;

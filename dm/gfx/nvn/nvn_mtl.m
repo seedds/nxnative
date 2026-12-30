@@ -12852,12 +12852,12 @@ typedef struct { uint64_t ser, bytes; uint32_t lv, sl; int idx; uint8_t depth, s
 enum { SD_ATT_MAX = 8 + 2 };
 // MCSM 1.0.0 resolves the scene depth into R32Float before lighting. The window
 // depth is cleared by the final copy. Never infer depth from a texture size alone.
-static int mc_title(void) { return !strcmp(dm_game_cur()->id, "010059C002AC2000"); }
+static int mc_title(void) { return DM_GAME_MCSM_SCENE_MOTION; }
 static int mc_temporal(void) {
     static int enabled = -1;
     if (enabled < 0) {
         const char *v = getenv("DM_PRESENT_UPSCALE");
-        enabled = v && !strcmp(v, "temporal") && !strcmp(dm_game_cur()->id, "010059C002AC2000");
+        enabled = v && !strcmp(v, "temporal") && mc_title();
     }
     return enabled;
 }

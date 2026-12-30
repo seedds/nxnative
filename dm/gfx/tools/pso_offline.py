@@ -430,25 +430,12 @@ def _akb_fn3(h, lib_tag, entry, consts):
     _akb_u(h, 1); _akb_s(h, lib_tag); _akb_s(h, entry)
 
 
-def _lib_tag_cache(lib_dir, names):
-    """Map library stem -> host lib_tag_bytes digest (first 16 bytes of SHA-256 in lowercase hex) of the original <lib>.metallib bytes."""
-    def one(name):
-        h = hashlib.sha256()
-        with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
-            while chunk := f.read(1 << 20): h.update(chunk)
-        return h.hexdigest()[:32]
-    uniq = sorted(set(names))
-    if not uniq: return {}
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        return dict(zip(uniq, pool.map(one, uniq)))
-
-
 def bundle_keys3(lib_dir, bases, computes=(), constants_map=None, tags=None, declared=None, sparse_off_false=None):
     """Canonical DMPSOIX3 uint64 keys matching nvn_mtl.m arch_key3() for pair bases and compute pipelines (using original <lib>.metallib bytes even when needs_cut compiled a cut copy).
     Items in sparse_off_false (('b', base) or ('c', compute)) are hashed with dm_sparse_off = False to match the archived fallback descriptor."""
     cmap = HOST_CONSTANTS if constants_map is None else constants_map
     if tags is None:
-        tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [c[0] for c in computes])
+        tags = {name: d[:16].hex() for name, d in _library_digests(lib_dir, bases, computes).items()}
     if declared is None: declared = {}
     def fn_consts(lib, entry, use_sparse_false=False, use_pool_mark_off=False):
         if lib not in declared:
@@ -538,17 +525,25 @@ def run_reused(work, key, out, archs, most=0, trim=''):
     except (OSError, KeyError, TypeError, AttributeError): return None
 
 
-def library_digest(lib_dir, bases, computes=()):
-    """The bytes metal-tt consumes: a profile/chain stamp does not change when the same shaders are rebuilt by another Metal compiler."""
+def _library_digests(lib_dir, bases, computes=()):
+    """Map sorted library stem -> SHA-256 digest bytes of the original <lib>.metallib bytes (read on 8 threads)."""
     def digest(name):
         lib = hashlib.sha256()
         with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
             while chunk := f.read(1 << 20): lib.update(chunk)
         return lib.digest()
     names = sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {c[0] for c in computes})
-    h = hashlib.sha256()
+    if not names: return {}
     with concurrent.futures.ThreadPoolExecutor(8) as pool:   # the libraries read and hashed on a few threads, their digests taken in order: the same key
-        for name, d in zip(names, pool.map(digest, names)): h.update(name.encode() + b'\0'); h.update(d)
+        return dict(zip(names, pool.map(digest, names)))
+
+
+def library_digest(lib_dir, bases, computes=(), digests=None):
+    """The bytes metal-tt consumes: a profile/chain stamp does not change when the same shaders are rebuilt by another Metal compiler."""
+    names = sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {c[0] for c in computes})
+    if digests is None: digests = _library_digests(lib_dir, bases, computes)
+    h = hashlib.sha256()
+    for name in names: h.update(name.encode() + b'\0'); h.update(digests[name])
     return h.hexdigest()
 
 
@@ -1027,12 +1022,12 @@ def real_libraries(lib_dir, bases, work, computes=()):
 def clear_real_libraries(work): shutil.rmtree(Path(work) / 'libraries', ignore_errors=True)
 
 
-def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), scratch=None, known_bad=None, ever_clean=None, sparse_bad_fns=None):
+def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), scratch=None, known_bad=None, ever_clean=None, sparse_bad_fns=None, digests=None):
     """Cache one bounded group by its actual libraries and descriptors; also used for an isolated pilot. The pipelines it left out are in read_failed(work, arch)"""
     work.mkdir(parents=True, exist_ok=True)
     configuration = script(lib_dir, bases, computes, host_constants(platform, osmin))
     js = work / 'bases.mtl4-json'
-    key = archive_key(configuration, library_digest(lib_dir, bases, computes), arch, platform, osmin, toolchain)
+    key = archive_key(configuration, library_digest(lib_dir, bases, computes, digests=digests), arch, platform, osmin, toolchain)
     del configuration
     dst, kf = work / f'{arch}.mtl4a', work / f'key.{arch}'
     if dst.is_file() and dst.stat().st_size and kf.is_file() and kf.read_text().strip() == key and not failed_needs_sparse_retry(work, arch):
@@ -1202,7 +1197,7 @@ def files_note(files):   # '820 MB', or '16012 MB in 4 files'
     return f'{sum(f.stat().st_size for f in files) / 2**20:.0f} MB' + (f' in {len(files)} files' if len(files) > 1 else '')
 
 
-def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None, sparse_fallbacks=None, base_jobs=1):
+def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None, sparse_fallbacks=None, base_jobs=1, digests=None):
     """Limit compiler input size, then combine every completed group into the usual single archive, or into one file per part (parts_of) when the groups exceed a part; returns
     (failed_bases, failed_computes, partials, chunk_items) where partials holds [part] for one file or part_name(arch, 1..total, total) + '.partial' beside it for the caller to publish.
 
@@ -1222,7 +1217,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
         _say(f'pso_offline: {arch}: {kind} batch {index}/{kind_total}: {f"{len(group)} bases" if group else f"{len(cgroup)} compute pipelines"}, compiling or checking cache')
         with fb_lock: kb, ec, sbf = (set(known_bad), set(ever_clean), set(sparse_bad_fns)) if group else (None, None, None)
         bdir = work / f'batches.{arch}' / name
-        try: piece, reused = compile_batch(lib_dir, group, bdir, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec, sparse_bad_fns=sbf)
+        try: piece, reused = compile_batch(lib_dir, group, bdir, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec, sparse_bad_fns=sbf, digests=digests)
         except BaseException:
             stopped.set(); raise
         _say(f'pso_offline: {arch}: {kind} batch {index}/{kind_total}: ready ({"reused" if reused else "compiled"})')
@@ -2009,11 +2004,12 @@ def build(a, lib_dir, out, work, scratch):
     gpus = archs   # the prewarm files' architectures, also when there is no pair archive
     if not bases and not computes: archs = []   # no pair, or every eligible pair needs device specialization, and no compute pipeline; clear old archives and still write the stamp and the remainder list
     tv = tool_version(a.platform) if bases or computes else 'not used (function constants only)'
-    libraries = library_digest(lib_dir, bases, computes)
+    lib_digests = _library_digests(lib_dir, bases, computes)
+    libraries = library_digest(lib_dir, bases, computes, digests=lib_digests)
     keys = {arch: archive_key(configuration, libraries, arch, a.platform, osmin, tv) for arch in archs}
     del configuration   # the compiler reads the script from disk
     failed_bases, failed_computes = [], []   # what metal-tt could not compile for some architecture (compile_isolating): those pairs go to the device with rest
-    lib_tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [c[0] for c in computes]) if archs else {}
+    lib_tags = {name: d[:16].hex() for name, d in lib_digests.items()} if archs else {}
     declared_cache = {}
     published = {}   # each architecture's archive files
     trim, groups = trim_state(a.platform), groups_of(bases, computes, a.batch_size) if a.batch_size else []
@@ -2049,10 +2045,10 @@ def build(a, lib_dir, out, work, scratch):
         sparse_fb = set()
         try:
             if len(groups) > 1:
-                fb, fc, partials, chunk_items = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch, sparse_fallbacks=sparse_fb, base_jobs=a.base_jobs)
+                fb, fc, partials, chunk_items = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch, sparse_fallbacks=sparse_fb, base_jobs=a.base_jobs, digests=lib_digests)
             else:
                 if groups and a.platform == 'macos':   # cached as a group of several is, whole, so a change of the trim runs no metal-tt
-                    piece, _ = compile_batch(lib_dir, bases, work / f'batches.{arch}' / groups[0][0], arch, a.platform, osmin, tv, computes, scratch=scratch)
+                    piece, _ = compile_batch(lib_dir, bases, work / f'batches.{arch}' / groups[0][0], arch, a.platform, osmin, tv, computes, scratch=scratch, digests=lib_digests)
                     (fb, fc), sparse_fb = read_failed(piece.parent, arch), read_sparse_fallback(piece.parent, arch)
                     cpart = part; shutil.copyfile(piece, cpart)
                 else:

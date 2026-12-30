@@ -653,6 +653,41 @@ int main(void) { @autoreleasepool {
         msl_image_reset();
         EXPECT_EQ("msl_image_reset closes sibling image slots", 1, atomic_load(&g_msl_slots[2].img) == NULL);
         g_sib_libs = nil; g_shlib = nil;
+
+        // The same two libraries inside an app whose name has letters outside ASCII (#3644's app has a Korean name). programs.tsv gets the path as dm/mac/launcher.c writes it: the
+        // UTF-8 bytes realpath() reads back from the file system, each letter in the form the folder was made with, in one piece or in parts (e and its accent).
+        NSString *korean = @"\uC0BC\uAD6D\uC9C0" "8 REMAKE.app", *accent = @"Pok\u00E9mon.app";
+        NSArray<NSString *> *apps = @[@"Three Kingdoms 8 REMAKE.app", korean, korean.decomposedStringWithCanonicalMapping, accent, accent.decomposedStringWithCanonicalMapping];
+        for (NSUInteger i = 0; i < apps.count; i++) {
+            // One folder per name: APFS takes both forms of a name for the same file
+            NSString *top = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"app%lu", (unsigned long)i]];
+            char made[PATH_MAX], app[PATH_MAX];
+            snprintf(made, sizeof made, "%s/%s", top.UTF8String, apps[i].UTF8String);
+            if (mkdir(top.UTF8String, 0755) || mkdir(made, 0755) || !realpath(made, app)) { perror(made); return 2; }
+            NSString *app1 = [@(app) stringByAppendingPathComponent:@"sib1"], *app2 = [@(app) stringByAppendingPathComponent:@"sib2"];
+            if (![NSFileManager.defaultManager copyItemAtPath:sib1 toPath:app1 error:nil] || ![NSFileManager.defaultManager copyItemAtPath:sib2 toPath:app2 error:nil]) { printf("cannot copy the siblings into %s\n", app); return 2; }
+            // Keys of this round's own, as the shader table keeps those of the rounds before
+            NSString *k1 = [NSString stringWithFormat:@"eeee%012lu", (unsigned long)i], *k2 = [NSString stringWithFormat:@"ffff%012lu", (unsigned long)i];
+            put(app1, @"shader_map.tsv", [NSString stringWithFormat:@"v0\trdb\tpixel\t%@\tsibling-only\n", k1]);
+            put(app2, @"shader_map.tsv", [NSString stringWithFormat:@"v0\trdb\tcompute\t%@\tsibling-img\n", k2]);
+            FILE *tsv = fopen(ptsv.UTF8String, "w");
+            if (!tsv) { perror("programs.tsv"); return 2; }
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/none\tDM_NVN_SHMAP=%s/sib1/shader_map.tsv\n", dup_idx, app, app);   // a library that is not there: skipped with a line in the log
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/sib1\tDM_NVN_SHMAP=%s/sib1/shader_map.tsv\n", sib1_idx, app, app);
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/sib2\tDM_NVN_SHMAP=%s/sib2/shader_map.tsv\n", sib2_idx, app, app);
+            fclose(tsv);
+            setenv("DM_PROGRAMS", ptsv.UTF8String, 1);
+            dm_programs_each(shmap_add_sibling_cb, NULL);
+            unsetenv("DM_PROGRAMS");
+
+            char what[256];
+            snprintf(what, sizeof what, "%s (%zu bytes): sibling libraries found", apps[i].UTF8String, strlen(apps[i].UTF8String));
+            EXPECT_EQ(what, 2, (long long)g_sib_libs.count);
+            EXPECT_EQ("  its folder library holds the first sibling's shader", 1, msl_lib_index(k1) == 1 && msl_data([msl_dir_at(1) stringByAppendingPathComponent:@"cccc000000000003_b.json"]) != nil);
+            EXPECT_EQ("  its .img library holds the second sibling's shader", 1, msl_lib_index(k2) == 2 && msl_data([msl_dir_at(2) stringByAppendingPathComponent:@"dddd000000000004_b.json"]) != nil);
+            msl_image_reset();
+            g_sib_libs = nil; g_shlib = nil;
+        }
     }
 
     // Two-generation (hot / warm) pipeline cache rotation (#4223): policy parsing, warm promotion,

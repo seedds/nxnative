@@ -55,17 +55,26 @@ def is_stage(ctl):
     return {6: 'ts', 7: 'ms'}.get(ctl[0x56]) if len(ctl) > 0x56 else None
 
 
+def sph_words(sph):
+    """The attribute byte offsets (0x000..0x3bc, four bytes per bit) an SPH's 240-bit OMAP enables (bytes 0x32..0x4f), in SoA block order."""
+    return [bit * 4 for bit in range(240) if sph[0x32 + (bit >> 3)] >> (bit & 7) & 1]
+
+
 def sph_outputs(sph):
-    """The components an SPH's OMAP enables, in the order of the attribute area: [('psiz', 0)] for the point size (byte 0x35, bit 3), [(None, c)] for the position's (byte 0x35,
-    bits 4..7), then [(n, c)] for generic attribute n's (bytes 0x36 on, a nibble an attribute, bit c its component)."""
-    out = ([('psiz', 0)] if sph[0x35] >> 3 & 1 else []) + [(None, c) for c in range(4) if sph[0x35] >> (4 + c) & 1]
-    for n in range(32):
-        out += [(n, c) for c in range(4) if sph[0x36 + n // 2] >> (4 * (n % 2) + c) & 1]
+    """The components an SPH's 240-bit OMAP enables (bytes 0x32..0x4f), in the order of the attribute area: ('psiz', 0) for point size (0x06c), (None, c) for position
+    (0x070..0x07c), (n, c) for generic attribute n (0x080..0x27c), and ('sys', attr) for any other enabled OMAP bit (primitive id 0x060, clip distances 0x2c0..0x2dc,
+    viewport mask 0x3a0, ...)."""
+    out = []
+    for a in sph_words(sph):
+        if a == 0x6c: out.append(('psiz', 0))
+        elif 0x70 <= a <= 0x7c: out.append((None, (a - 0x70) >> 2))
+        elif 0x80 <= a <= 0x27c: out.append(((a - 0x80) >> 4, (a >> 2) & 3))
+        else: out.append(('sys', a))
     return out
 
 
 def sph_system(sph):
-    """The system-value components an SPH's OMAP enables besides the position (byte 0x34, byte 0x35 bits 0..3), lowest bit first."""
+    """The leading system-value components an SPH's OMAP enables besides the position (byte 0x34, byte 0x35 bits 0..3), lowest bit first."""
     bits = sph[0x34] | (sph[0x35] & 0xf) << 8
     return [b for b in range(12) if bits >> b & 1]
 
@@ -80,9 +89,12 @@ def info(ctl, area):
     if kind == 'ms':
         max_v, max_p = struct.unpack_from('<2H', ctl, 0x60)
         at = struct.unpack_from('<I', ctl, 0x64)[0] if ctl[0x68] & 0x80 else 0
-        prim = sph_outputs(area[at:at + 0x80]) if at else []
-        out.update(shared=shared, task=bool(ctl[0x5e]), verts=ctl[0x5f] or 3, max_v=max_v, max_p=max_p, vertex=sph_outputs(area[:0x80]), primitive=[c for c in prim if isinstance(c[0], int)],
-                   primitive_system=len(sph_system(area[at:at + 0x80])) if at else 0, primitive_builtins=sph_system(area[at:at + 0x80]) if at else [])
+        prim_all = sph_outputs(area[at:at + 0x80]) if at else []
+        out.update(shared=shared, task=bool(ctl[0x5e]), verts=ctl[0x5f] or 3, max_v=max_v, max_p=max_p, vertex=sph_outputs(area[:0x80]),
+                   primitive=[c for c in prim_all if isinstance(c[0], int)],
+                   primitive_all=prim_all,
+                   primitive_system=sum(1 for c in prim_all if not isinstance(c[0], int)),
+                   primitive_builtins=sph_system(area[at:at + 0x80]) if at else [])
     return out
 
 
@@ -114,6 +126,8 @@ PRIMITIVE_BUILTINS = {8: ('dm_pid', 'primitive_id')}
 
 def primitive_builtins(i):
     """[(the member's name, its Metal attribute, its component in a primitive block)] of the per-primitive system values the mesh function hands on."""
+    if 'primitive_all' in i:
+        return [PRIMITIVE_BUILTINS[b] + (k,) for k, c in enumerate(i['primitive_all']) if c[0] == 'sys' and 0x40 <= c[1] < 0x70 and (b := (c[1] - 0x40) >> 2) in PRIMITIVE_BUILTINS]
     return [PRIMITIVE_BUILTINS[b] + (k,) for k, b in enumerate(i.get('primitive_builtins', [])) if b in PRIMITIVE_BUILTINS]
 
 
@@ -123,8 +137,8 @@ def blocks_of(n):
 
 
 def per_primitive(i):
-    """A mesh shader's per-primitive components: its per-primitive system values, then its per-primitive attributes."""
-    return i.get('primitive_system', 0) + len(i['primitive'])
+    """A mesh shader's per-primitive components: all components enabled in its per-primitive SPH's OMAP."""
+    return len(i['primitive_all']) if 'primitive_all' in i else i.get('primitive_system', 0) + len(i['primitive'])
 
 
 def own_shared(code):
@@ -301,11 +315,18 @@ def to_stage(msl, i, reads=None):
     if verts not in TOPOLOGY: raise ValueError(f'ms: primitive vertex count {verts} is not 1, 2 or 3')
     if max_v > METAL_MAX_VERTICES or max_p > METAL_MAX_PRIMITIVES: raise ValueError(f'ms: {max_v} vertices and {max_p} primitives exceed a Metal mesh')
     v_blocks = max(max(max_v, 1) + BLOCK - 1, 0) // BLOCK
-    nsys = i.get('primitive_system', 0)   # a primitive block's system values come first
+    nsys = i.get('primitive_system', 0)   # fallback when primitive_all is absent
     v_stride, p_stride = max(len(vertex), 1) * BLOCK, max(per_primitive(i), 1) * BLOCK   # words of a vertex or primitive attribute block
     p_out = out + v_blocks * len(vertex) * BLOCK   # per-primitive blocks follow all vertex blocks
     word = lambda comps: [f'{mem}[b + {comps[k] * BLOCK}u]' if comps[k] is not None else None for k in range(4)]
-    vm, pm = _members(vertex), {n: [c + nsys if c is not None else None for c in v] for n, v in _members(primitive).items()}
+    vm = _members(vertex)
+    prim_all = i.get('primitive_all')
+    if prim_all is not None:
+        pm = {n: [prim_all.index((n, c)) if (n, c) in prim_all else None for c in range(4)] for n in dict.fromkeys(c[0] for c in prim_all if isinstance(c[0], int))}
+        vmask = prim_all.index(('sys', 0x3a0)) if ('sys', 0x3a0) in prim_all else None
+    else:
+        pm = {n: [c + nsys if c is not None else None for c in v] for n, v in _members(primitive).items()}
+        vmask = None
     pb = primitive_builtins(i)
     if pm or pb:
         i['prim'] = 1   # the build writes mesh_stage.prim from it: Metal 4 specialization zeros per-primitive outputs, so the host builds this mesh shader's pipelines whole
@@ -329,7 +350,7 @@ def to_stage(msl, i, reads=None):
     p_block = lambda p: f'{p_out}u + ({p} / {BLOCK}u) * {p_stride}u + {p} % {BLOCK}u'
     sets = ''.join(f'            v.point_size = as_type<float>({word(c)[0]});\n' if n == 'psiz' else
                    f'            v.position = {_value(4, word(c))};\n' if n is None else
-                   f'            v.a{n} = {_value(vw[n], word(c))};\n' for n, c in vm.items()) + \
+                   f'            v.a{n} = {_value(vw[n], word(c))};\n' if isinstance(n, int) else '' for n, c in vm.items()) + \
         ''.join(f'            v.dm_pad{n} = {_value(w, [None] * 4)};\n' for n, w in mw.items())
     psets = ''.join(f'            p.{name} = {mem}[b + {k * BLOCK}u];\n' for name, _, k in pb) + ''.join(f'            p.p{n} = {_value(pw[n], word(c))};\n' for n, c in pm.items())
     if None not in vm: raise ValueError('ms: its SPH enables no position component')
@@ -346,7 +367,16 @@ def to_stage(msl, i, reads=None):
                   '            dm_out.set_vertex(n, v);\n        }\n')
         p_loop = (f'        for (uint n = {lid}; n < np; n += {thr}u)\n        {{\n            uint b = {p_block("n")};\n            dm_prim_t p;\n{psets}            dm_out.set_primitive(n, p);\n        }}\n'
                   if pm or pb else '')
-        i_loop = (f'        for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n        {{\n            uint at = {prim + 4}u + n;\n            dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n        }}\n')
+        # Per-primitive ViewportMask (SPH 0x4f bit 0, attr 0x3a0): Ampere lowers SV_CullPrimitive to ViewportMask = cull ? 0 : 1.
+        # Collapsing culled triangles/lines to degenerate vertex 0 drops them before rasterization with zero fragment work.
+        if vmask is not None and verts >= 2:
+            i_loop = (f'        for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n        {{\n'
+                      f'            uint at = {prim + 4}u + n;\n'
+                      f'            uint p = n / {verts}u;\n'
+                      f'            uint pb = {p_block("p")};\n'
+                      f'            dm_out.set_index(n, {mem}[pb + {vmask * BLOCK}u] != 0u ? (({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu) : 0u);\n        }}\n')
+        else:
+            i_loop = (f'        for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n        {{\n            uint at = {prim + 4}u + n;\n            dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n        }}\n')
         return (f'[[mesh]] void {name}({sig}, dm_mesh_t dm_out' + (', const object_data dm_payload_t& dm_payload [[payload]]' if i['task'] else ', const object_data dm_block_t& dm_block [[payload]]') +
                 scr + f')\n{{\n{start}{fill}'
                 f'    threadgroup_barrier({bar});\n    {call}\n    threadgroup_barrier({bar});\n'

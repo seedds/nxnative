@@ -2354,6 +2354,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md): 494 of its 539 mesh shaders enable the primitive id, among them the title's lunar terrain (`5aab38bb5ba67ef7`, `28ef097c07ceb429`) and the visibility pass (`765e6d9d2588ce70`, `bc8b4e0fcbb79159`).
 - **Check:** `python3 dm/gfx/tests/test_dmsh_meshstage.py`.
 
+### Mesh shader extended OMAP attributes and per-primitive `ViewportMask` culling
+
+- **Symptom:** mesh-shaded shadow-map passes drop geometry or fail to cull masked primitives (for example, FINAL FANTASY VII REBIRTH's Sector 0 outdoor cascaded shadow map mesh shaders write per-primitive `ViewportMask` at ISBE attribute `0x3a0` and extended attributes above OMAP byte `0x46`).
+- **Cause:** `dmsh_meshstage.py` only scanned SPH OMAP bytes `0x32..0x46` (truncating the full 240-bit OMAP `0x32..0x4f` / `0x000..0x3bc`), omitted per-primitive `ViewportMask` (`0x3a0`, OMAP byte `0x4f` bit 0) from primitive block sizing and primitive emission, and did not cull primitives whose `ViewportMask` evaluates to `0u`.
+- **Fix:** general (`host`, `runtime`) in `dm/gfx/tools/dmsh_meshstage.py` (with `dm/gfx/nvn/dmsh_chain.h` regenerated): scan the full 240-bit SPH OMAP (`0x32..0x4f`) with exact OMAP indices, skip `'sys'` entries in vertex sets, account for per-primitive `ViewportMask` (`0x3a0`), and cull triangles whose `ViewportMask == 0u` by emitting degenerate vertex index `0u`.
+- **Check:** `python3 -m unittest dm/gfx/tests/test_dmsh_meshstage.py` (`61` tests OK) and `python3 -m unittest dm/tools/tests/test_nsp_chain.py` (`30` tests OK).
+- **Found on:** [FINAL FANTASY VII REBIRTH](../../dm/games/04008BE0262BC000/README.md#found-on-this-game) ([issue #4644](https://github.com/seedds/nxnative/issues/4644)).
+
 ### Mesh shaders that also address their vertices as records
 
 - **Symptom:** thin streaks or stray triangles from a mesh shader over parts of the picture its geometry does not cover (PRAGMATA: white vertical streaks over the cockpit window in the opening), or static meshlets (stone pagoda, lanterns, statues) exploding horizontally across the screen while leaving Y and Z intact (Kunitsu-Gami: Mt. Kafuku Summit).

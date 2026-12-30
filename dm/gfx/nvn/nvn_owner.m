@@ -1051,9 +1051,10 @@ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also) {
 // Sparse virtual pool unmap/overwrite of [lo, hi) (nvnMemoryPoolMapVirtual): detaching or replacing the physical backing of a virtual range invalidates non-sparse shared textures
 // overlapping [lo, hi) just as nvnMemoryPoolFinalize invalidates the whole pool. Walks only the affected 64 KB cells in g_alias_cells. Partially sparse textures (NVN_TEXTURE_FLAGS_SPARSE)
 // that are still held by a live texture object or pin are spared because their other tiles may stay mapped; finalized ones go. Caller holds g_smu.
-uint32_t own_pool_unmap_range_locked(const void *pool, int64_t lo, int64_t hi, uint64_t **serials, uint32_t *nserials) {
+uint32_t own_pool_unmap_range_locked(const void *pool, int64_t lo, int64_t hi, uint64_t **serials, uint32_t *nserials, int *dropped_held_buf_out) {
     if (serials) *serials = NULL;
     if (nserials) *nserials = 0;
+    if (dropped_held_buf_out) *dropped_held_buf_out = 0;
     if (!pool || !g_alias.n || hi <= lo) return 0;
     uint32_t n = 0, cap = 0; alias_key *ks = NULL;
     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL; c++) {
@@ -1090,7 +1091,8 @@ uint32_t own_pool_unmap_range_locked(const void *pool, int64_t lo, int64_t hi, u
     alias_del_batch(ks, n);
     free(ks);
     g_alias_evicted += n; g_alias_pool_entries += nsers;
-    if (dropped_held_buf) own_epoch();
+    if (dropped_held_buf_out) *dropped_held_buf_out = dropped_held_buf;
+    else if (dropped_held_buf) own_epoch();
     if (serials && nserials) { *serials = sers; *nserials = nsers; }
     else free(sers);
     return n;

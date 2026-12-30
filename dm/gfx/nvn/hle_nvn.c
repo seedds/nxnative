@@ -377,14 +377,15 @@ static void pool_mark_addressed(const pool_t *o) {
     static __thread const uint8_t *last; static __thread uint64_t last_gen;
     if (o->mem && (o->mem != last || gen != last_gen)) { last = o->mem; last_gen = gen; mtl_pool_addressed(o->mem, o->size); }
 }
-// A shader-code pool's own address (NVN_MEMORY_POOL_FLAGS_SHADER_CODE, 0x40; neither virtual nor compressible) is asked for to place programs: nvnProgramSetShaders takes code addresses. The GPU never reads that code,
-// as the shaders run translated and their constants are copied into the host's buffers, so it does not put the pool into the raw pool table, where it would be resident and its pages wired.
-// Ocarina of Time on the iPhone: 223 such pools, 317 MB, wired for nothing on an 8 GB device that pages the guest's files out. A buffer made in the pool still puts it in (nvnBufferInitialize).
-// A pool that also carries NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE (0x80) is not a dedicated shader-code pool (shader code is not compressible): UE 4.27 on Switch 2 (Persona 3 Reload) allocates
-// its unified GPU pools with 0xe2 (CPU_UNCACHED | GPU_CACHED | SHADER_CODE | COMPRESSIBLE) and sub-allocates GPUScene buffers via nvnMemoryPoolGetBufferAddress without nvnBufferInitialize
+// nvnMemoryPoolGetBufferAddress hands the guest a GPU virtual address for the pool, so raw global memory (gmem_map) may reach it.
+// Engines routinely set NVN_MEMORY_POOL_FLAGS_SHADER_CODE on general GPU pools and sub-allocate buffers from GetBufferAddress without
+// nvnBufferInitialize (UE 4.27 Persona 3 Reload uses 0xe2 with COMPRESSIBLE; UE 4.26 FF7 Rebirth uses 0x64 CPU_CACHED | GPU_CACHED | SHADER_CODE
+// for GI probe volumes and structured buffers read via indexed raw pointers). Dedicated shader-code-only pools (such as Ocarina of Time's 223
+// 0x62 pools, 317 MB) are kept out of gmem_map by nvnProgramSetShaders -> mtl_pool_shcode once shader code is placed in them and nothing uses
+// them for GPU data.
 NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
     const pool_t *o = (const pool_t *)p;
-    if ((o->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_SHADER_CODE | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE)) != NVN_MEMORY_POOL_FLAGS_SHADER_CODE) pool_mark_addressed(o);
+    pool_mark_addressed(o);
     return (NVNbufferAddress)o->mem;
 }
 
@@ -1553,6 +1554,7 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     prog_keys_t *k = pk_get(o->serial);   // a new serial: a new record
     k->device = device;
     for (int i = 0; i < n; i++) {
+        if (sd[i].data) mtl_pool_shcode((uint64_t)sd[i].data);
         if (sd[i].control) {
             uint32_t nctl, ncode; nvn_ctl_lens(sd[i].control, &nctl, &ncode);
             k->ncode[i] = ncode; k->ncode_ok |= (uint8_t)(1u << i);

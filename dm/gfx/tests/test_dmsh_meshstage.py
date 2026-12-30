@@ -451,6 +451,56 @@ class Stage(unittest.TestCase):
         src = self.mesh()[0]
         self.assertNotIn('dm_prim_t', src); self.assertNotIn('[[primitive_id]]', src)
 
+    def test_per_primitive_viewport_mask_alone(self):
+        # FF7 Rebirth 81946e00dfb03d41 / 0d894e6dce90a03f: per-primitive SPH enables only ViewportMask (0x4f bit 0, attr 0x3a0), which Ampere uses for SV_CullPrimitive (1 = keep, 0 = cull).
+        # It must reserve a primitive block before prim (else primitive 0's mask overwrites the count byte and every workgroup draws nothing) and collapse culled triangles to degenerate vertex 0.
+        psph = bytearray(0x80); psph[0x4f] = 0x01
+        i = ms.info(control(7, payload=128, max_v=32, max_p=32, prim_at=0x80), sph(0xf0) + bytes(psph))
+        self.assertEqual((i['primitive'], i['primitive_system']), ([], 1))
+        lay, size = ms.memory(i)
+        self.assertEqual(lay, [0, 0x10, 0x90, 0x90 + 4 * 0x80 + 1 * 0x80])
+        src = ms.to_stage(KERNEL % (size // 4, lay[3] // 4), i)
+        self.assertNotIn('dm_prim_t', src)
+        self.assertNotIn('prim', i)
+        self.assertIn('uint np = min(_23[196] >> 24, 32u);', src)
+        self.assertIn('uint pb = 164u + (p / 32u) * 32u + p % 32u;', src)
+        self.assertIn('_23[pb + 0u] != 0u ? ((_23[at >> 2] >> ((at & 3u) * 8u)) & 0xffu) : 0u', src)
+
+    def test_per_primitive_generic_before_viewport_mask(self):
+        # FF7 Rebirth d0f334b3cc9c0776: per-primitive SPH enables generic 0.x (0x36 bit 0) and ViewportMask (0x4f bit 0).
+        # In OMAP bit order generic 0.x comes at component 0 and ViewportMask at component 1 (not shifted by trailing system bits).
+        psph = bytearray(0x80); psph[0x36] = 0x01; psph[0x4f] = 0x01
+        i = ms.info(control(7, payload=128, max_v=32, max_p=32, prim_at=0x80), sph(0xf0) + bytes(psph))
+        self.assertEqual((i['primitive'], i['primitive_system']), ([(0, 0)], 1))
+        lay, size = ms.memory(i)
+        self.assertEqual(lay[3], 0x90 + (4 + 2) * 0x80)
+        src = ms.to_stage(KERNEL % (size // 4, lay[3] // 4), i)
+        self.assertIn('uint b = 164u + (n / 32u) * 64u + n % 32u;', src)
+        self.assertRegex(src, r'p\.p0 = float4\(as_type<float>\(_23\[b \+ 0u\]\), 0\.0, 0\.0, 1\.0\);')
+        self.assertIn('_23[pb + 32u] != 0u ?', src)
+
+    def test_per_primitive_pid_generic_and_viewport_mask_order(self):
+        # Leading system value (0x60 PrimitiveId), generic 0.x (0x80), trailing system value (0x3a0 ViewportMask) -> components 0, 1, 2
+        psph = bytearray(0x80); psph[0x35] = 0x01; psph[0x36] = 0x01; psph[0x4f] = 0x01
+        i = ms.info(control(7, payload=128, max_v=32, max_p=32, prim_at=0x80), sph(0xf0) + bytes(psph))
+        lay, size = ms.memory(i)
+        self.assertEqual(lay[3], 0x90 + (4 + 3) * 0x80)
+        src = ms.to_stage(KERNEL % (size // 4, lay[3] // 4), i)
+        self.assertIn('p.dm_pid = _23[b + 0u];', src)
+        self.assertRegex(src, r'p\.p0 = float4\(as_type<float>\(_23\[b \+ 32u\]\), 0\.0, 0\.0, 1\.0\);')
+        self.assertIn('_23[pb + 64u] != 0u ?', src)
+
+    def test_vertex_trailing_omap_bit_reserves_stride(self):
+        # FF7 Rebirth ms_game.bin (0b806355d3977e52 / ce1ac4d740cf01de): vertex SPH sets 0x48 bit 7 (ClipDistance7, 0x2dc) after position + 11 generics -> 16 components per 32-vertex block.
+        vsph = bytearray(sph(0xf0, b'\xff\x07')); vsph[0x48] = 0x80
+        i = ms.info(control(7, payload=128, max_v=128, max_p=128), bytes(vsph))
+        self.assertEqual(len(i['vertex']), 16)
+        lay, size = ms.memory(i)
+        self.assertEqual(lay[3], 0x90 + 4 * 16 * 0x80)
+        src = ms.to_stage(KERNEL % (size // 4, lay[3] // 4), i)
+        self.assertIn('uint b = 36u + (n / 32u) * 512u + n % 32u;', src)
+        self.assertNotIn('asys', src)
+
     def test_past_metal_refused(self):
         with self.assertRaises(ValueError): self.mesh(vertices=300)
 

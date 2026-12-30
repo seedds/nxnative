@@ -1483,7 +1483,7 @@ static void shader_missing_note(const char *key) {
 // How far a pool entry's buffer reaches (BIG_MIN / sparse segmentation): REACH_WHOLE a large pool's whole-pool buffer; REACH_END to its pool's end (an ordinary pool, or a chunk that reaches the end);
 // REACH_SHORT a chunk or segmented sparse run that ends before its contiguous pool does (answers only lookups with a known length in pc_holds); REACH_SPAN a cross-segment zero-copy buffer over contiguous sparse segments
 enum { REACH_WHOLE, REACH_END, REACH_SHORT, REACH_SPAN };
-typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; const void *key; int res; uint64_t born; uintptr_t end; int reach; uint32_t n_tex_reads, n_other; uint64_t blen; uint32_t flags; int gmem_skip; } pool_ent;   // res: already in the residency set (on demand, see pool_res); born: when it was added (ns); end: where the buffer ends, reach: how far that is (a large pool's chunk or sparse segment); n_tex_reads / n_other: lookups by texture uploads / by anything else (mem_census); blen: buf.length cached when the buffer is created; flags: NVN memory pool flags (diagnostic); gmem_skip: 1 when gmem_map excluded this texture-only sparse segment
+typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; const void *key; int res; uint64_t born; uintptr_t end; int reach; uint32_t n_tex_reads, n_other; uint64_t blen; uint32_t flags; int gmem_skip; uint8_t shcode; } pool_ent;   // res: already in the residency set (on demand, see pool_res); born: when it was added (ns); end: where the buffer ends, reach: how far that is (a large pool's chunk or sparse segment); n_tex_reads / n_other: lookups by texture uploads / by anything else (mem_census); blen: buf.length cached when the buffer is created; flags: NVN memory pool flags (diagnostic); gmem_skip: 1 when gmem_map excluded this texture-only or shader-code-only pool; shcode: 1 once nvnProgramSetShaders placed shader code in this SHADER_CODE pool
 static pool_ent *g_pools; static int g_npool, g_cap;
 static int *g_pidx; static uintptr_t *g_pidx_maxhi; static int g_pidx_cap;
 static int g_pidx_ok, g_plast = -1, g_nspan;   // whether the address→pool index is valid, the last hit (pool_find), count of REACH_SPAN entries
@@ -2081,6 +2081,19 @@ static int pool_vtex_skippable_locked(const pool_ent *p) {
     if (!(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && (p->reach != REACH_END || big_of((uint64_t)p->lo) >= 0)) return 0;
     return !p->n_other && !vrange_overlaps(&g_vbuf, p->lo, p->hi) && !vtouch_overlaps(p->lo, p->hi) && pool_vtex_covers_locked(p);
 }
+// Whether nvnProgramSetShaders placed shader code in this non-virtual ordinary SHADER_CODE pool and no GPU data use
+// (direct lookup, NVNbuffer, buffer/linear texture, or pointer scan) touches it. Dedicated shader-code pools stay out
+// of gmem_map and non-resident (Ocarina of Time's 223 pools, 317 MB; FF7 Rebirth's 26 shader pools, 49.5 MB), while
+// general-purpose pools that carry SHADER_CODE for buffer sub-allocation (Persona 3 Reload 0xe2, FF7 Rebirth 0x64 GI
+// probe pools) remain in gmem_map.
+static int pool_shcode_skippable_locked(const pool_ent *p) {
+    if (!p->shcode || p->reach != REACH_END || (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return 0;
+    if (big_of((uint64_t)p->lo) >= 0) return 0;
+    return !p->n_other && !vrange_overlaps(&g_vbuf, p->lo, p->hi) && !vtouch_overlaps(p->lo, p->hi);
+}
+static int pool_gmem_skippable_locked(const pool_ent *p) {
+    return pool_vtex_skippable_locked(p) || pool_shcode_skippable_locked(p);
+}
 static int vtouch_add_locked(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return 0;
     size_t i = vtouch_first(lo);
@@ -2229,7 +2242,7 @@ static int vseg_clear_skip_locked(uintptr_t lo, uintptr_t hi, int only_if_no_vte
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->lo >= hi) break;
         if (p->reach == REACH_SPAN || !p->gmem_skip || p->hi <= lo) continue;
-        if (only_if_no_vtex && pool_vtex_covers_locked(p)) continue;
+        if (only_if_no_vtex && pool_gmem_skippable_locked(p)) continue;
         p->gmem_skip = 0; woke = 1;
     }
     return woke;
@@ -2337,7 +2350,7 @@ void mtl_vtex_drop_pool(const void *pool) {
         atomic_store_explicit(&g_vtex_n, g_vtex.n, memory_order_relaxed);
         int woke = 0;
         for (int i = 0; i < g_npool; i++)
-            if (g_pools[i].gmem_skip && !pool_vtex_covers_locked(&g_pools[i])) { g_pools[i].gmem_skip = 0; woke = 1; }
+            if (g_pools[i].gmem_skip && !pool_gmem_skippable_locked(&g_pools[i])) { g_pools[i].gmem_skip = 0; woke = 1; }
         if (woke) atomic_fetch_add(&g_pool_gen, 1);
     }
     os_unfair_lock_unlock(&g_mu);
@@ -2384,6 +2397,38 @@ static void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t 
         }
         if (gone) pool_gone_release(gone);
     }
+    os_unfair_lock_unlock(&g_mu);
+    }
+}
+static int pool_held_base(uint64_t addr, uint64_t len);
+void mtl_pool_shcode(uint64_t addr) {
+    if (!addr) return;
+    @autoreleasepool {
+    NSMutableArray<id<MTLBuffer>> *gone = nil;
+    os_unfair_lock_lock(&g_mu);
+    if (big_of(addr) < 0) {
+        int i = pool_held_base(addr, 1);
+        if (i >= 0) {
+            pool_ent *p = &g_pools[i];
+            if ((p->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && p->reach == REACH_END && !p->shcode) {
+                p->shcode = 1;
+                // Reclaim a zero-copy buffer that gmem_map materialized before nvnProgramSetShaders ran on this pool,
+                // provided no direct lookup, texture upload lookup, live NVNbuffer, or buffer touch ever used it.
+                if (p->res && !p->n_other && !p->n_tex_reads && pool_shcode_skippable_locked(p)) {
+                    id<MTLBuffer> b = p->buf;
+                    p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; p->gmem_skip = 1; g_pool_res_n--;
+                    if (b) {
+                        [g_keep removeObject:b];
+                        gone = [NSMutableArray arrayWithObject:b];
+                        if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+                        [g_dead_pools addObject:b];
+                    }
+                    atomic_fetch_add(&g_pool_gen, 1);
+                }
+            }
+        }
+    }
+    if (gone) pool_gone_release(gone);
     os_unfair_lock_unlock(&g_mu);
     }
 }
@@ -2504,7 +2549,7 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the per-thread caches are invalid (pool_find, pc_get)
-    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0};   // buffer materialized on first residency (pool_res / gmem_map)
+    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0, 0};   // buffer materialized on first residency (pool_res / gmem_map)
     pidx_insert_locked(g_npool - 1);
     g_pool_adds++;
 }
@@ -2669,7 +2714,7 @@ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end, int r
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
-    g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 0};
+    g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 0, 0};
     [g_keep addObject:buf];
     return g_npool - 1;
 }
@@ -2844,7 +2889,7 @@ static int vspan_get_locked(uintptr_t lo, uintptr_t hi) {
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
     g_nspan++;
-    g_pools[g_npool++] = (pool_ent){lo, hi, a, buf, buf.gpuAddress, NULL, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), hi, REACH_SPAN, 0, 0, buf.length, NVN_MEMORY_POOL_FLAGS_VIRTUAL, 0};
+    g_pools[g_npool++] = (pool_ent){lo, hi, a, buf, buf.gpuAddress, NULL, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), hi, REACH_SPAN, 0, 0, buf.length, NVN_MEMORY_POOL_FLAGS_VIRTUAL, 0, 0};
     [g_keep addObject:buf];
     return g_npool - 1;
 }
@@ -7335,7 +7380,7 @@ static void image_desc_drop_pool(const void *pool) {   // caller holds g_smu
 }
 // On memory pool Finalize, the pool's textures and the serial entries that name them go (own_pool_finalize_locked says why), its image descriptions go, then its texture IDs
 static void treg_finalize_pool(const void *pool, void (^drop_owner)(const uint64_t *gone_sers, size_t ngone));
-static void treg_drop_serial_views(const uint64_t *sers, uint32_t nser);
+static void treg_drop_unmap_range(const void *pool, int64_t lo, int64_t hi);
 static void cpu_tex_drop_pool(const void *pool);
 static void gws_drop_pool(const pool_t *p);
 static void gws_drop_range(uintptr_t lo, uintptr_t hi);
@@ -7553,14 +7598,7 @@ void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint
         uintptr_t lo = (uintptr_t)base + (uintptr_t)off, hi = lo + (uintptr_t)size;
         if (hi > lo) gws_drop_range(lo, hi);
     }
-    uint64_t *sers = NULL; uint32_t nser = 0;
-    os_unfair_lock_lock(&g_smu);
-    own_pool_unmap_range_locked(pool, (int64_t)off, (int64_t)(off + size), &sers, &nser);
-    os_unfair_lock_unlock(&g_smu);
-    if (nser) {
-        treg_drop_serial_views(sers, nser);
-        free(sers);
-    }
+    treg_drop_unmap_range(pool, (int64_t)off, (int64_t)(off + size));
 }
 // A packaged texture's entries hold the package, and once the GPU has written over its storage, its texture itself (cpu_unc_drop): both are the package's
 void own_hook_parts(id o, void (^add)(id part)) { if (![o isKindOfClass:[NvPkg class]]) return; NvPkg *pk = o; add(pk->tex); add(pk->view); add(pk->twin); add(pk->spare); }
@@ -12203,7 +12241,7 @@ static id<MTLTexture> tex_buffer(const tex_t *t) {
     if (!mt) RED_ONCE(39, "cannot create buffer texture: %u elements format %#x", t->d.width, t->d.format);
     return mt;
 }
-static id<MTLTexture> sparse_buf_tex_refresh(const tex_t *t, id<MTLTexture> cur, id<MTLTexture> root) {
+static id<MTLTexture> sparse_buf_tex_refresh(const tex_t *t, id<MTLTexture> cur, id<MTLTexture> root, int retired) {
     // Buffer-backed textures (TARGET_BUFFER and LINEAR / LINEAR_RENDER_TARGET) in a sparse virtual pool view a mapped run's MTLBuffer directly.
     // When vrun_set merges or splits that run (mtl_pool_replace) or remaps its pages, rebuild the view onto the new run buffer and retire the old texture,
     // or drop it when the pages are unmapped so the replaced run buffer is released instead of staying pinned.
@@ -12240,7 +12278,7 @@ static id<MTLTexture> sparse_buf_tex_refresh(const tex_t *t, id<MTLTexture> cur,
             id<MTLTexture> fresh = tex_buffer(t);
             if (!fresh) { own_drop_object(root); return nil; }
             res_add(fresh);
-            own_upgrade(root, fresh, t->serial, fresh);
+            own_upgrade(root, fresh, t->serial, retired ? nil : fresh);
             if (stb->buf) { defer_obj_release(stb->buf); stb->buf = nil; }
             defer_obj_release(root);
             return fresh;
@@ -12260,7 +12298,7 @@ static id<MTLTexture> sparse_buf_tex_refresh(const tex_t *t, id<MTLTexture> cur,
         id<MTLTexture> fresh = tex_buffer(t);
         if (!fresh) { own_drop_object(root); return nil; }
         res_add(fresh);
-        own_upgrade(root, fresh, t->serial, fresh);
+        own_upgrade(root, fresh, t->serial, retired ? nil : fresh);
         defer_obj_release(root);
         return fresh;
     }
@@ -12452,7 +12490,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
         id<MTLTexture> cur = (id<MTLTexture>)have, root = cur;
         while (root.parentTexture) root = root.parentTexture;
         if (root.buffer) {
-            have = sparse_buf_tex_refresh(t, cur, root);
+            have = sparse_buf_tex_refresh(t, cur, root, retired);
             if (!have) return NULL;
         }
     }
@@ -16652,7 +16690,16 @@ static void treg_drop_transient_all(int force) {   // caller holds g_rmu
         if (force || (r->transient_sub && r->transient_sub == g_sub_serial)) {
             if (!r->transient_sub) {
                 dropped_owned = 1;
-                if (r->t.serial && !treg_retired_owned(&r->t)) { r->evicted = 1; pool_seen_clear(tid); }
+                if (r->t.serial && !treg_retired_owned(&r->t)) {
+                    // A sparse TARGET_BUFFER dropped because its virtual pages were unmapped (own_drop_object) is not idle-evicted or taken over;
+                    // only mark it evicted when another texture in g_alias took over its storage.
+                    int sparse_buf_unmap = 0;
+                    if (r->t.d.target == NVN_TEXTURE_TARGET_BUFFER && r->t.pool && nvn_sparse_pool(r->t.pool)) {
+                        alias_key ak = tex_alias_key(&r->t);
+                        sparse_buf_unmap = !own_alias_overlaps(&ak);
+                    }
+                    if (!sparse_buf_unmap) { r->evicted = 1; pool_seen_clear(tid); }
+                }
             }
             treg_drop_views(r); r->transient_sub = 0; r->in_transient = 0;
             continue;
@@ -17350,13 +17397,32 @@ static void treg_finalize_pool(const void *pool, void (^drop_owner)(const uint64
     os_unfair_lock_unlock(&g_rmu);
     if (sers != stack_sers) free(sers);
 }
-static void treg_drop_serial_views(const uint64_t *sers, uint32_t nser) {
-    if (!sers || !nser) return;
+static void treg_drop_unmap_range(const void *pool, int64_t lo, int64_t hi) {
+    uint64_t *sers = NULL; uint32_t nser = 0; int dropped_held_buf = 0;
     os_unfair_lock_lock(&g_rmu);
+    os_unfair_lock_lock(&g_smu);
+    own_pool_unmap_range_locked(pool, lo, hi, &sers, &nser, &dropped_held_buf);
+    os_unfair_lock_unlock(&g_smu);
     for (uint32_t i = 0; i < nser; i++)
         for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &sers[i]); k; k = g_treg[k - 1].next)
             treg_drop_views(&g_treg[k - 1]);
+    if (dropped_held_buf) {
+        // Retired NVN_TEXTURE_TARGET_BUFFER descriptors live in g_alias without g_ghost, so own_pool_unmap_range_locked cannot list their serials.
+        // Drop their cached views and emit targeted notes here (without setting evicted or clearing pool_seen) instead of triggering a full own_epoch(),
+        // which would otherwise make treg_drop_transient_all(1) mistake the virtual-page remap for an idle/takeover eviction and defer the live buffer to dummy.
+        uint64_t pk = (uint64_t)(uintptr_t)pool;
+        for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_pool, &pk); k; k = g_treg[k - 1].pool_next) {
+            treg_t *r = &g_treg[k - 1];
+            if (!r->ok || r->gone || !r->view || r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) continue;
+            int64_t rlo = r->t.off, rhi = rlo + (int64_t)r->t.L.size;
+            if (rhi <= lo || rlo >= hi) continue;
+            treg_drop_views(r); r->transient_sub = 0;
+            if (r->t.serial) own_note(r->t.serial);
+            else reg_bump(k - 1, 0);
+        }
+    }
     os_unfair_lock_unlock(&g_rmu);
+    free(sers);
 }
 // Which texture IDs shaders read through a pool (dmsh_reflect.py pool_arrays): a bitmap the shaders set, one bit an ID, which the host folds into g_seen_done at each submission. A handle read from game
 // memory may name any registered texture, and only the GPU knows which, so without this every texture had to be made in case it is read (pool_gpu)
@@ -29442,8 +29508,9 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->reach == REACH_SPAN && !p->res) continue;   // emit already-resident REACH_SPANs so interior base segments are not double-wired
         if (!addr_meets(p->lo, p->hi)) continue;
-        // A sparse virtual segment or ordinary pool whose entire range is covered by live block-linear textures keeps its texels in Metal textures; do not wire a duplicate zero-copy buffer in gmem_map.
-        if (pool_vtex_skippable_locked(p)) {
+        // A sparse virtual segment or ordinary pool covered by live block-linear textures, or a dedicated SHADER_CODE pool
+        // with shader programs placed by nvnProgramSetShaders and no GPU data use, needs no zero-copy buffer in gmem_map.
+        if (pool_gmem_skippable_locked(p)) {
             p->gmem_skip = 1;
             continue;
         }

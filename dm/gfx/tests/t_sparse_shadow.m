@@ -235,7 +235,7 @@ int main(void) {
         map_req u_tbuf = { NULL, 0, (int64_t)(8 * pg), 2 * pg, 0, 0 };
         CHECK("unmap pages under buffer texture", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&u_tbuf));
         CHECK("sparse_buf_tex_refresh drops view on unmap without RED_ONCE(37)",
-              sparse_buf_tex_refresh((const tex_t *)&t_unmap, mt_now, mt_now) == nil && atomic_load(&g_red_once[37]) == 0);
+              sparse_buf_tex_refresh((const tex_t *)&t_unmap, mt_now, mt_now, 0) == nil && atomic_load(&g_red_once[37]) == 0);
         CHECK("fresh tex_buffer after unmap returns nil without RED_ONCE(37)",
               tex_buffer((const tex_t *)&t_unmap) == nil && atomic_load(&g_red_once[37]) == 0);
 
@@ -458,6 +458,124 @@ int main(void) {
         mtl_reg_tex(tid_u, NULL, NULL);
         h_nvnTextureFinalize(&t_uf);
         h_nvnTextureFinalize(&t_uu);
+    }
+
+    // 4d. Retired sparse TARGET_BUFFER spanning multiple virtual pages: remapping or unmapping a subset of its pages
+    //     via MapVirtual (mtl_alias_drop_range) must drop its cached view and emit a targeted note without bumping g_treg_ep
+    //     (own_epoch), without marking it evicted or clearing pool_seen, and without entering g_ghost. The next pool_gpu
+    //     rematerializes it immediately (no dummy_tbuf frame, no dm_pool_mark required). Full unmap -> remap also recovers
+    //     immediately on remap without dm_pool_mark.
+    {
+        const int tid_r = 42;
+        NVNtexture t_ret;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetDevice(&tb, &dev);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32UI);
+        h_nvnTextureBuilderSetSize1D(&tb, (int)((2 * pg) / 4));
+        h_nvnTextureBuilderSetStorage(&tb, &virt, (ptrdiff_t)(10 * pg));
+        CHECK("retired sparse 2-page buffer texture init", h_nvnTextureInitialize(&t_ret, &tb));
+        uint64_t ret_ser = ((const tex_t *)&t_ret)->serial;
+        mtl_reg_tex(tid_r, (const tex_t *)&t_ret, NULL);
+        h_nvnTextureFinalize(&t_ret);
+
+        map_req m2 = { &phys1, 0, (int64_t)(10 * pg), 2 * pg, 0, 0 };
+        CHECK("map 2 pages for retired sparse buffer", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m2));
+        __unsafe_unretained id<MTLBuffer> bu = nil;
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK("initial retired sparse buffer table commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        const uint64_t *ue = (const uint64_t *)((const uint8_t *)bu.contents + DMSH_POOL_HEAD);
+        CHECK("retired sparse buffer resolves in g_alias without g_ghost",
+              g_treg[tid_r].retired && g_treg[tid_r].view && !g_treg[tid_r].evicted && own_peek_ref(ret_ser) == NULL &&
+              ue[tid_r] != g_dummy_tbuf_rid[NVN_DPF_UINT]);
+
+        // Unmap only the second page while the first page stays mapped -> triggers mtl_alias_drop_range.
+        uint64_t ep0 = g_treg_ep;
+        map_req u1 = { NULL, 0, (int64_t)(11 * pg), pg, 0, 0 };
+        CHECK("unmap second page of retired sparse buffer", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&u1));
+        CHECK("partial page unmap drops cached view without epoch reset or eviction",
+              !g_treg[tid_r].view && !g_treg[tid_r].evicted && g_treg_ep == ep0);
+
+        // Next submission materializes the updated live view immediately without dm_pool_mark.
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK("post-partial-unmap retired sparse buffer table commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        ue = (const uint64_t *)((const uint8_t *)bu.contents + DMSH_POOL_HEAD);
+        CHECK("retired sparse buffer stays live (not deferred dummy) and out of g_ghost after partial page unmap",
+              g_treg[tid_r].view && !g_treg[tid_r].evicted && g_treg_ep == ep0 && own_peek_ref(ret_ser) == NULL &&
+              ue[tid_r] != g_dummy_tbuf_rid[NVN_DPF_UINT]);
+
+        // Remap the second page onto phys2 (disjoint physical pages -> NvSparseTbuf staging via sparse_buf_tex_refresh).
+        map_req m_p2 = { &phys2, 0, (int64_t)(11 * pg), pg, 0, 0 };
+        CHECK("remap second page onto phys2", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p2));
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK("post-remap retired sparse buffer table commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        ue = (const uint64_t *)((const uint8_t *)bu.contents + DMSH_POOL_HEAD);
+        CHECK("retired sparse buffer rematerializes immediately after remap without g_ghost",
+              g_treg[tid_r].view && !g_treg[tid_r].evicted && own_peek_ref(ret_ser) == NULL &&
+              ue[tid_r] != g_dummy_tbuf_rid[NVN_DPF_UINT]);
+
+        // Overwriting an already-mapped page (phys2 -> phys1) goes through mtl_alias_drop_range without an epoch reset.
+        uint64_t ep1 = g_treg_ep;
+        map_req m_ov = { &phys1, (int64_t)pg, (int64_t)(11 * pg), pg, 0, 0 };
+        CHECK("overwrite mapped second page back to phys1", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_ov));
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK("post-overwrite retired sparse buffer commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        ue = (const uint64_t *)((const uint8_t *)bu.contents + DMSH_POOL_HEAD);
+        CHECK("overwriting a mapped page of a retired sparse buffer avoids epoch reset, eviction, and g_ghost",
+              g_treg[tid_r].view && !g_treg[tid_r].evicted && g_treg_ep == ep1 && own_peek_ref(ret_ser) == NULL &&
+              ue[tid_r] != g_dummy_tbuf_rid[NVN_DPF_UINT]);
+
+        // Direct sparse_buf_tex_refresh upgrade on a retired buffer texture must not insert it into g_ghost.
+        CHECK("remap second page onto phys2 for refresh test", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p2));
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK("pre-refresh retired sparse buffer commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        id<MTLTexture> cur_r = (__bridge id<MTLTexture>)g_treg[tid_r].view;
+        dm_guest_write_prepare(p2_mem, pg);
+        p2_mem[0] ^= 0x5Au;
+        id<MTLTexture> up_r = sparse_buf_tex_refresh(&g_treg[tid_r].t, cur_r, cur_r, 1);
+        CHECK("sparse_buf_tex_refresh upgrades retired sparse buffer without inserting into g_ghost",
+              up_r != nil && own_peek_ref(ret_ser) == NULL);
+
+        // Unmap all pages -> reverts to deferred dummy with evicted=0; remapping wakes immediately without dm_pool_mark.
+        map_req u_all = { NULL, 0, (int64_t)(10 * pg), 2 * pg, 0, 0 };
+        CHECK("unmap all pages of retired sparse buffer", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&u_all));
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK("fully unmapped retired sparse buffer commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        ue = (const uint64_t *)((const uint8_t *)bu.contents + DMSH_POOL_HEAD);
+        CHECK("fully unmapped retired sparse buffer binds dummy_tbuf without setting evicted",
+              !g_treg[tid_r].view && !g_treg[tid_r].evicted && ue[tid_r] == g_dummy_tbuf_rid[NVN_DPF_UINT]);
+
+        CHECK("remap pages after full unmap of retired sparse buffer", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m2));
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &bu);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK("post-full-remap retired sparse buffer commit", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        ue = (const uint64_t *)((const uint8_t *)bu.contents + DMSH_POOL_HEAD);
+        CHECK("retired sparse buffer immediately rematerializes after full unmap+remap without dm_pool_mark",
+              g_treg[tid_r].view && !g_treg[tid_r].evicted && own_peek_ref(ret_ser) == NULL &&
+              ue[tid_r] != g_dummy_tbuf_rid[NVN_DPF_UINT]);
+
+        CHECK("cleanup unmap for retired sparse buffer", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&u_all));
+        mtl_reg_tex(tid_r, NULL, NULL);
     }
 
     // 5. tex_from_storage allows NVN_TEXTURE_FLAGS_IMAGE on compressed formats (BC1) in sparse pool, rejects uncompressed

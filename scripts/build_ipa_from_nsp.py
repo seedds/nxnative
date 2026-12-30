@@ -1868,9 +1868,9 @@ def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP
         try: return {'done': part.stat().st_size}
         except OSError: return None
     try:
-        size = dict(unit='B', total=pack_nup.romfs_bytes(n, k, base) if total is None else total, est=True)
-        PROG.stage(f'unpack {name}', poll=poll, **size)
-        how = pack_nup.pack_version(n, k, base, app, dst, say=lambda s: None, step=lambda s: PROG.set(step=s, **size), note=say)
+        if total is None: total = pack_nup.romfs_bytes(n, k, base)
+        PROG.stage(f'unpack {name}', poll=poll, unit='B', total=total, est=True)
+        how = pack_nup.pack_version(n, k, base, app, dst, say=lambda s: None, step=lambda s: PROG.set(step=s, unit='B', total=total, est=True), note=say)
     except pack_nup.Error as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B') + {'kept': ', reused (inputs unchanged)', 'verified': ', reused (image checked)'}.get(how, ''))
     return dst

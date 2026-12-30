@@ -44267,27 +44267,44 @@ void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl)
     [g_td_list addObject:@[t, @(ser), @(lv), @(sl)]];
 }
 // The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
-// The Mac's DM_CTL "texraw <serial> <path>" (hle_hid.c): level 0 of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
+// The Mac's DM_CTL "texraw <serial>[.<level>] <path>" (hle_hid.c): one level of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
 // for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on
-void dm_gfx_texraw(uint64_t serial, const char *path) {
-    __unsafe_unretained id o = tex_get(serial);
+void dm_gfx_texraw(uint64_t serial, unsigned level, const char *path) { @autoreleasepool {
+    // Keep the object alive across the GPU wait without recording a replay use of a retired serial.
+    os_unfair_lock_lock(&g_smu);
+    id o = (__bridge id)own_peek_ref_locked(serial);
+    os_unfair_lock_unlock(&g_smu);
     if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
     if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) { MLOG("[texraw] ser=%llu: no host texture", (unsigned long long)serial); return; }
-    id<MTLTexture> t = o; mtl_finish_gpu();
-    if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return;
-    NSUInteger w = t.width, h = t.height, row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
+    id<MTLTexture> t = o;
+    if (level >= t.mipmapLevelCount) { MLOG("[texraw] ser=%llu: no level %u (%lu levels)", (unsigned long long)serial, level, (unsigned long)t.mipmapLevelCount); return; }
+    if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid || t.framebufferOnly || t.sampleCount != 1) {
+        MLOG("[texraw] ser=%llu: cannot blit this texture", (unsigned long long)serial); return;
+    }
+    mtl_finish_gpu();
+    NSUInteger w = mip_extent(t.width, level), h = mip_extent(t.height, level);
+    NSUInteger row = w * 16, sz = row * h;   // keep the padded file layout, enough for a whole BC block even at 1x1
     int d3 = t.textureType == MTLTextureType3D;   // a 3D texture: every depth slice, as slices
-    NSUInteger ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);   // every slice (a cube's six faces), one after another
+    NSUInteger ns = d3 ? mip_extent(t.depth, level) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);   // every slice (a cube's six faces), one after another
     id<MTLBuffer> buf = [g_dev newBufferWithLength:sz * ns options:MTLResourceStorageModeShared];
+    if (!buf) { MLOG("[texraw] cannot allocate %lu bytes", (unsigned long)(sz * ns)); return; }
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    if (!b) { MLOG("[texraw] cannot start blit"); return; }
     MTLBlitOption bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
     for (NSUInteger s = 0; s < ns; s++)
-        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
-    FILE *f = fopen(path, "wb"); if (f) { fprintf(f, "%lu %lu %lu %lu", (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)row); if (ns > 1) fprintf(f, " %lu", (unsigned long)ns); fputc('\n', f); fwrite(buf.contents, 1, sz * ns, f); fclose(f); }
+    if (cb.status != MTLCommandBufferStatusCompleted) { MLOG("[texraw] blit failed: %s", cb.error.localizedDescription.UTF8String); return; }
+    FILE *f = fopen(path, "wb");
+    if (!f) { MLOG("[texraw] cannot open %s: %s", path, strerror(errno)); return; }
+    fprintf(f, "%lu %lu %lu %lu", (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)row);
+    if (ns > 1) fprintf(f, " %lu", (unsigned long)ns);
+    fputc('\n', f);
+    size_t written = fwrite(buf.contents, 1, sz * ns, f);
+    if (fclose(f) || written != sz * ns) { MLOG("[texraw] write failed: %s", path); return; }
     const uint8_t *p = buf.contents;
-    MLOG("[texraw] ser=%llu %lux%lu format %lu type %lu → %s; first bytes %02x %02x %02x %02x %02x %02x %02x %02x", (unsigned long long)serial, (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)t.textureType, path, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
-}
+    MLOG("[texraw] ser=%llu level %u %lux%lu format %lu type %lu → %s; first bytes %02x %02x %02x %02x %02x %02x %02x %02x", (unsigned long long)serial, level, (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)t.textureType, path, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+} }
 // The Mac's DM_CTL "texlist <NVN target>" (hle_hid.c): the registered textures of that target (2 = 3D), with their storage (guest address, size) and block-linear layout, for "memdump"
 void dm_gfx_texlist(int target) {
     os_unfair_lock_lock(&g_rmu);

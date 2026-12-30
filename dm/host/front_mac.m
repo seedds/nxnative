@@ -2550,6 +2550,8 @@ void front_run(void (*guest)(void)) {
             if (next == hold) return;
             int old = hold;
             hold = next;
+            // The motors first: held, the game cannot end its rumble; running again, its first frame may start one.
+            if (old == FRONT_MAC_WINDOW_RUNNING || next == FRONT_MAC_WINDOW_RUNNING) dm_haptics_apple_hold(next != FRONT_MAC_WINDOW_RUNNING);
             // A minimized window stays suspended when the focus pause is toggled off.
             if (next == FRONT_MAC_WINDOW_MINIMIZED) dm_audio_suspend(1);
             if (old == FRONT_MAC_WINDOW_RUNNING) dm_gfx_suspend(1);

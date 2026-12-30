@@ -105,6 +105,61 @@ int main(void) { @autoreleasepool {
     buf_fin(&cbuf); pool_fin(&cp); pool_fin(&lp); pool_fin(&dp); pool_fin(&csp);
     munmap(code, n); munmap(late, n); munmap(data, n); munmap(cached_sc, n);
 
+    // Resident gmem_map buffer recycling: completed tables stay resident in g_gmem_pool and are reused across
+    // rebuilds without allocating new MTLBuffers, respect g_fb_done when a table is still in flight, clear stale
+    // trailing entries on shrink, and release idle tables via gmem_pool_trim.
+    {
+        uint64_t saved_fence = g_fence, saved_fb = atomic_load(&g_fb_done);
+        g_fence = 10; atomic_store(&g_fb_done, 10);
+        unsigned trim_n = 0;
+        gmem_pool_trim(0, &trim_n);
+        uint8_t *r1 = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *r2 = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (r1 == MAP_FAILED || r2 == MAP_FAILED) abort();
+        uint64_t a1 = (uint64_t)(uintptr_t)r1, a2 = (uint64_t)(uintptr_t)r2;
+        NVNmemoryPool p1, p2;
+        pb_def(&pb); pb_sto(&pb, r1, n); pb_flg(&pb, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        CHECK("recycle pool 1 initializes", pool_init(&p1, &pb));
+        CHECK("recycle pool 1 address", pool_addr(&p1) == a1);
+        id<MTLBuffer> t1 = gmem_map();
+        CHECK("gmem_map includes pool 1", IN_TABLE(a1 + 4096));
+        g_fence = 11; atomic_store(&g_fb_done, 11);
+        gmem_pool_trim(0, &trim_n);
+        CHECK("pool is empty before second rebuild", g_gmem_pool.count == 0);
+        pb_sto(&pb, r2, n);
+        CHECK("recycle pool 2 initializes", pool_init(&p2, &pb));
+        CHECK("recycle pool 2 address", pool_addr(&p2) == a2);
+        // First rebuild retires t1 behind fence 12 and allocates t2.
+        id<MTLBuffer> t2 = gmem_map();
+        CHECK("second gmem_map uses distinct buffer while retiring first", t2 != t1 && g_gmem_pool.count == 1);
+        CHECK("gmem_map includes pool 1 and pool 2", IN_TABLE(a1 + 4096) && IN_TABLE(a2 + 4096));
+        // While submission 12 is still in flight (g_fb_done == 11), rebuilding must NOT overwrite t1.
+        pool_fin(&p2);
+        id<MTLBuffer> t3 = gmem_map();
+        CHECK("in-flight gmem_map buffer is not overwritten before g_fb_done", t3 != t1 && t3 != t2 && g_gmem_pool.count == 2);
+        CHECK("rebuilt gmem_map clears removed pool entry", IN_TABLE(a1 + 4096) && !IN_TABLE(a2 + 4096));
+        // Once submission 12 completes (g_fb_done == 12), t1 and t2 are eligible for recycling without allocation.
+        g_fence = 12; atomic_store(&g_fb_done, 12);
+        pb_sto(&pb, r2, n);
+        CHECK("recycle pool 2 re-initializes", pool_init(&p2, &pb));
+        CHECK("recycle pool 2 re-address", pool_addr(&p2) == a2);
+        id<MTLBuffer> t4 = gmem_map();
+        CHECK("completed gmem_map buffer is recycled from g_gmem_pool", t4 == t1 || t4 == t2);
+        CHECK("recycled gmem_map includes both pools", IN_TABLE(a1 + 4096) && IN_TABLE(a2 + 4096));
+        // Shrink again after fence 13 completes: recycled buffer must clear stale trailing entry for pool 2.
+        g_fence = 13; atomic_store(&g_fb_done, 13);
+        pool_fin(&p2);
+        id<MTLBuffer> t5 = gmem_map();
+        CHECK("shrunk gmem_map recycles resident buffer", t5 == t1 || t5 == t2 || t5 == t3);
+        CHECK("recycled shrunk gmem_map clears removed pool entry", IN_TABLE(a1 + 4096) && !IN_TABLE(a2 + 4096));
+        g_fence = 14; atomic_store(&g_fb_done, 14);
+        uint64_t freed = gmem_pool_trim(0, &trim_n);
+        CHECK("gmem_pool_trim frees completed pooled buffers", trim_n >= 2 && freed > 0 && g_gmem_pool.count == 0);
+        g_fence = saved_fence; atomic_store(&g_fb_done, saved_fb);
+        pool_fin(&p1);
+        munmap(r1, n); munmap(r2, n);
+    }
+
     // Incremental g_pidx / g_pidx_maxhi maintenance: verify order and prefix maxima stay identical to pidx_sort()
     // across out-of-order inserts, equal-lo ties, and swap-removes (rm == last and rm != last).
     {

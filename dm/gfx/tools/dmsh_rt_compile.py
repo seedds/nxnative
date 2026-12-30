@@ -201,6 +201,8 @@ def rewrite(source: str) -> str:
         source = dmsh_rewrite.raw_noinline(source)
     if 'dmsh_sparse_storage_' in source:
         source = dmsh_rewrite.sparse_storage_inline(source)
+    if 'dm_pool_read_1d(' in source:
+        source = dmsh_reflect.hoist_pool_read_1d(source, 'cs')
     return dmsh_rewrite.max_threads(source, list(LOCAL))
 
 

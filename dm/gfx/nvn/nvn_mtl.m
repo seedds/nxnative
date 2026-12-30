@@ -8488,6 +8488,7 @@ static const uint64_t CRIT_DRAIN_MIN_BYTES = 32ull << 20;   // minimum pending d
 static const uint64_t CRIT_DRAIN_WAIT_NS = 250000000ull;    // 250 ms cap on critical mem_trim GPU drain so a gated/external event cannot hang
 static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out);
 static uint64_t geo_big_trim(uint64_t idle, unsigned *n_out);
+static uint64_t gmem_pool_trim(uint64_t idle, unsigned *n_out);
 static own_dead_stats tu_pass_pressure(int critical);
 static int tu_mode(void);
 static dispatch_queue_t mp_census_queue(void) {
@@ -8545,6 +8546,7 @@ static void mem_trim(void) {
     unsigned en = 0; uint64_t eb = pkg_evict_idle(idle_ds, &en);   // uploaded textures idle for 30 s (5 s on critical pressure)
     g_sweep_last = g_tu_now;   // pkg_sweep runs right after mem_trim; avoid a back-to-back scan on the same submission
     unsigned gn = 0; uint64_t gb = geo_big_trim(0, &gn);   // completed geometry scratch blocks waiting in the pool
+    unsigned gmn = 0; uint64_t gmb = gmem_pool_trim(0, &gmn); (void)gmn; (void)gmb;   // completed raw global memory pool tables waiting in the pool
     unsigned qn = 0; uint64_t qb = ubq_trim(0, &qn); (void)qn; (void)qb;   // idle submit-time uniform snapshot slabs
     unsigned bn = 0; uint64_t bb = b2tq_trim(0, &bn); (void)bn; (void)bb;   // idle submit-time B2T snapshot slabs
     unsigned sbn = 0; uint64_t sbb = sbq_trim(0, &sbn); (void)sbn; (void)sbb;   // idle submit-time compute SSBO snapshot slabs
@@ -18568,6 +18570,7 @@ void arena_begin(void) {
     ubq_trim(ARENA_IDLE, NULL);
     b2tq_trim(ARENA_IDLE, NULL);
     sbq_trim(ARENA_IDLE, NULL);
+    gmem_pool_trim(ARENA_IDLE, NULL);
     if (g_arena_next) { NvArena *a = g_arena_next; g_arena_next = nil; [g_arenas removeObjectIdenticalTo:a]; [g_sub_arenas addObject:a]; g_cur_arena = a; }
 }
 void arena_commit(uint64_t fence) {
@@ -29482,9 +29485,28 @@ static uint64_t support_gpu(void) { static uint64_t gpu; if (!gpu) gpu = support
 // vertex shader writes {count 0, instances 1} into each indirect draw record whose address its storage buffer lists, every frame before the terrain's culling refills them; with the
 // stores dropped, the terrain's walls and floor were never drawn (instance count 0) and the counts grew frame after frame.
 // Layout (dmsh_abi.h DMSH_GMEM_MAP_*): sorted by start, entry 0 empty, then the pools as disjoint ranges (a pool overlapping an earlier one keeps only its part past that one's end: every
-// pool wraps the guest's own pages, so any pool holding an address gives its GPU address), unused entries starting at ~0. Rebuilt when the pools change; the replaced table goes through
-// deferred release, so submissions encoded with it keep it. Only pools something gave an address in are listed (mtl_pool_addressed), each made resident, as the shader may reach any of them
+// pool wraps the guest's own pages, so any pool holding an address gives its GPU address), unused entries starting at ~0. Rebuilt when the pools change; the replaced table stays resident
+// in g_gmem_pool behind its fence and is reused once g_fb_done passes it (after GPU completion and any gml_read/gml_writeback callbacks), avoiding multi-megabyte buffer allocations and
+// residency-set commits on every streaming pool change, and released after ARENA_IDLE submissions unused or immediately under memory pressure (mem_trim). Only pools something gave an
+// address in are listed (mtl_pool_addressed), each made resident, as the shader may reach any of them
 static id<MTLBuffer> g_gmem_buf, g_gmem_zero_buf; static uint64_t g_gmem_gen; static int g_gmem_n;
+static NvArena *g_gmem_cur;
+static NSMutableArray<NvArena *> *g_gmem_pool;
+static _Atomic uint64_t g_gmem_pool_bytes;
+static uint64_t gmem_pool_trim(uint64_t idle, unsigned *n_out) {
+    uint64_t done = atomic_load_explicit(&g_fb_done, memory_order_acquire), freed = 0; unsigned n = 0;
+    for (NSUInteger i = g_gmem_pool.count; i-- > 0;) {
+        NvArena *a = g_gmem_pool[i];
+        if (a->fence <= done && g_fence >= a->fence + idle) {
+            res_remove(a->buf);
+            atomic_fetch_sub_explicit(&g_gmem_pool_bytes, a->len, memory_order_relaxed);
+            freed += a->len; n++;
+            [g_gmem_pool removeObjectAtIndex:i];
+        }
+    }
+    if (n_out) *n_out = n;
+    return freed;
+}
 static id<MTLBuffer> gmem_map_ex(int commit_res) {
     if (big_can_drain_now()) big_prepare_gmem();
     uint64_t gen = atomic_load(&g_pool_gen);
@@ -29495,10 +29517,18 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
         memset(g_gmem_zero_buf.contents, 0, NVN_GMEM_ZERO_BANK_BYTES);
         res_add(g_gmem_zero_buf);
     }
+    static uint8_t *g_gmem_t;
+    static int g_gmem_t_hi;
+    static nvn_gmem_range_t *g_gmem_raw_rng, *g_gmem_rng;
+    static int g_gmem_rng_cap;
     size_t ent_bytes = (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY;
-    uint8_t *t = calloc(1, ent_bytes);
-    if (!t) MDIE("raw global memory: out of memory for pool table entries");
-    for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) memset(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
+    if (!g_gmem_t) {
+        g_gmem_t = calloc(1, ent_bytes);
+        if (!g_gmem_t) MDIE("raw global memory: out of memory for pool table entries");
+        for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) memset(g_gmem_t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
+        g_gmem_t_hi = 1;
+    }
+    uint8_t *t = g_gmem_t;
     int n = 1, over = 0; uint64_t end = 0;
     os_unfair_lock_lock(&g_mu);
     g_gmem_active = 1;
@@ -29527,28 +29557,35 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
             if (next4g > lo && next4g < sub_hi) sub_hi = next4g;
             if (sub_hi - lo > UINT32_MAX) sub_hi = lo + (1ull << 31);
             uint8_t *entry = t + (size_t)n++ * DMSH_GMEM_MAP_ENTRY;
-            uint64_t e[3] = {lo, sub_hi, delta};
+            uint64_t e[4] = {lo, sub_hi, delta, (uint64_t)(uint32_t)(sub_hi - lo) << 32};
             memcpy(entry, e, sizeof e);
-            uint32_t span = (uint32_t)(sub_hi - lo);
-            memcpy(entry + 28, &span, sizeof span);
             lo = sub_hi;
         }
         if (lo > end) end = lo;
     }
     os_unfair_lock_unlock(&g_mu);
-    // Avoid allocating a multi-megabyte pool table buffer and committing the residency set when g_pool_gen
-    // advanced only for unaddressed or texture-only (gmem_skip) pools and the table entries did not change.
+    for (int k = n; k < g_gmem_t_hi; k++) {
+        uint64_t z[4] = {~0ull, 0, 0, 0};
+        memcpy(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, z, sizeof z);
+    }
+    g_gmem_t_hi = n;
+    // Avoid rebuilding the table and touching the residency set when g_pool_gen advanced only for
+    // unaddressed or texture-only (gmem_skip) pools and the table entries did not change.
     if (g_gmem_buf && n == g_gmem_n && memcmp(t, g_gmem_buf.contents, (size_t)n * DMSH_GMEM_MAP_ENTRY) == 0) {
-        free(t);
         g_gmem_gen = gen;
         return g_gmem_buf;
     }
     // Build the unified 2-level (1 MiB L1 / 4 KiB L2, 128-bit {delta, hi|(map_idx<<48)} leaves) directory right after
     // the 12-word header at DMSH_GMEM_HDR_WORD. If the pool VA span exceeds 1 TiB, append the 4-level (9+9+9+9) radix
     // fallback after the minimal L1/L2 tail so all 48-bit addresses (0..256 TiB) stay sound.
-    nvn_gmem_range_t *raw_rng = (n > 1) ? malloc((size_t)(n - 1) * sizeof *raw_rng) : NULL;
-    nvn_gmem_range_t *rng = (n > 1) ? malloc((size_t)(n - 1) * sizeof *rng) : NULL;
-    if (n > 1 && (!raw_rng || !rng)) MDIE("raw global memory: out of memory for unified ranges");
+    if (n - 1 > g_gmem_rng_cap) {
+        int ncap = g_gmem_rng_cap ? g_gmem_rng_cap * 2 : 512;
+        while (ncap < n - 1) ncap *= 2;
+        g_gmem_raw_rng = realloc_or_die(g_gmem_raw_rng, (size_t)ncap * sizeof *g_gmem_raw_rng, "raw global memory unified ranges");
+        g_gmem_rng = realloc_or_die(g_gmem_rng, (size_t)ncap * sizeof *g_gmem_rng, "raw global memory coalesced ranges");
+        g_gmem_rng_cap = ncap;
+    }
+    nvn_gmem_range_t *raw_rng = g_gmem_raw_rng, *rng = g_gmem_rng;
     for (int k = 1; k < n; k++) {
         uint64_t e[3];
         memcpy(e, t + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof e);
@@ -29568,21 +29605,53 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     size_t hdr_bytes = (size_t)DMSH_GMEM_HDR_WORDS * sizeof(uint32_t);
     size_t tail_bytes = plan.total_words * sizeof(uint32_t);
     size_t rad_bytes = rlen * sizeof(uint32_t);
-    id<MTLBuffer> b = [g_dev newBufferWithLength:ent_bytes + hdr_bytes + tail_bytes + rad_bytes options:MTLResourceStorageModeShared];
-    if (!b) MDIE("raw global memory: out of memory for pool table buffer");
-    memcpy(b.contents, t, ent_bytes);
+    size_t need = ent_bytes + hdr_bytes + tail_bytes + rad_bytes;
+    if (!g_gmem_pool) g_gmem_pool = [NSMutableArray array];
+    uint64_t fb_done = atomic_load_explicit(&g_fb_done, memory_order_acquire);
+    NvArena *a = nil;
+    for (NvArena *it in g_gmem_pool) {
+        if (it->fence <= fb_done && it->len >= need && (!a || it->len < a->len || (it->len == a->len && it->fence > a->fence))) a = it;
+    }
+    if (a) {
+        [g_gmem_pool removeObjectIdenticalTo:a];
+        atomic_fetch_sub_explicit(&g_gmem_pool_bytes, a->len, memory_order_relaxed);
+    } else {
+        // Quantize table allocations to 1 MiB and drop smaller completed tables so streaming growth does not strand obsolete sizes in g_gmem_pool.
+        size_t alloc_len = (need + (1ull << 20) - 1) & ~((1ull << 20) - 1);
+        for (NSUInteger i = g_gmem_pool.count; i-- > 0;) {
+            NvArena *old = g_gmem_pool[i];
+            if (old->fence <= fb_done && old->len < alloc_len) {
+                res_remove(old->buf);
+                atomic_fetch_sub_explicit(&g_gmem_pool_bytes, old->len, memory_order_relaxed);
+                [g_gmem_pool removeObjectAtIndex:i];
+            }
+        }
+        a = [NvArena new];
+        a->buf = [g_dev newBufferWithLength:alloc_len options:MTLResourceStorageModeShared];
+        if (!a->buf) MDIE("raw global memory: out of memory for pool table buffer");
+        a->gpu = a->buf.gpuAddress; a->len = a->buf.length; a->used = DMSH_GMEM_MAP_ENTRIES;
+        res_add(a->buf);
+    }
+    id<MTLBuffer> b = a->buf;
+    int copy_n = MAX(n, (int)a->used);
+    memcpy(b.contents, t, (size_t)copy_n * DMSH_GMEM_MAP_ENTRY);
+    a->used = (uint64_t)n;
+    a->fence = 0;
     uint32_t *b_hdr = (uint32_t *)((uint8_t *)b.contents + ent_bytes);
     uint32_t *b_tail = b_hdr + DMSH_GMEM_HDR_WORDS;
     nvn_gmem_fill(&plan, rng, nr, g_gmem_zero_buf.gpuAddress,
                   b.gpuAddress + (uint64_t)plan.l2_word_off * sizeof(uint32_t),
                   radix_word_off, b_hdr, b_tail);
     if (rad && rad_bytes) memcpy(b_tail + plan.total_words, rad, rad_bytes);
-    free(raw_rng); free(rng); free(t); free(rad);
+    free(rad);
     if (over) RED_ONCE(140, "raw global memory: %d more memory pools than the %d entries of the pool table; addresses in them are not reached", over, DMSH_GMEM_MAP_ENTRIES - 1);
-    res_add(b);
     if (commit_res) res_commit();
-    if (g_gmem_buf) defer_obj_release(g_gmem_buf);
-    g_gmem_buf = b; g_gmem_gen = gen; g_gmem_n = n;
+    if (g_gmem_cur) {
+        g_gmem_cur->fence = defer_fence_now();
+        [g_gmem_pool addObject:g_gmem_cur];
+        atomic_fetch_add_explicit(&g_gmem_pool_bytes, g_gmem_cur->len, memory_order_relaxed);
+    }
+    g_gmem_cur = a; g_gmem_buf = b; g_gmem_gen = gen; g_gmem_n = n;
     { static int said; if (!said++) MLOG("raw global memory: pool table of %d ranges (%zu KB unified L1/L2%s, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, tail_bytes >> 10, rad_bytes ? " + wide-VA radix fallback" : "", (unsigned long long)gen); }
     return b;
 }

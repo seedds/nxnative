@@ -180,6 +180,32 @@ class CompileDatabase(unittest.TestCase):
         self.assertEqual([(lint.rel(x['file']), x['arguments'][1]) for x in db],
                          [('dm/gfx/vk/hle_vk.m', '-DHOST'), ('dm/host/loader.c', '-DHOST'), ('dm/host/tests/t_fs.c', '-DTEST')])
 
+    def test_dry_run_forces_serial_and_strips_ambient_make_env(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured['cmd'] = cmd
+            captured['env'] = kwargs['env']
+            return mock.Mock(stdout=(
+                f"make[1]: Entering directory '{REPO / 'dm/host'}'\n"
+                "clang -c ../third_party/spirv-cross/spirv_cfg.cpp\n"
+                f"make[1]: Leaving directory '{REPO / 'dm/host'}'\n"
+                "clang -c t_nvn.c\n"
+            ))
+
+        extra = {'MAKEFLAGS': '-j5 --no-print-directory', 'GNUMAKEFLAGS': '-j4', 'MFLAGS': '-w', 'MAKELEVEL': '2', 'KEEP_ME': '1'}
+        with mock.patch.dict(lint.os.environ, extra), mock.patch.object(lint.subprocess, 'run', side_effect=fake_run):
+            out = lint.dry_run('dm/gfx/tests', ['t_nvn'], lint.DEFAULT_GAME)
+        self.assertIn('-j1', captured['cmd'])
+        for k in ('MAKEFLAGS', 'GNUMAKEFLAGS', 'MFLAGS', 'MAKELEVEL'):
+            self.assertNotIn(k, captured['env'])
+        self.assertEqual(captured['env'].get('KEEP_ME'), '1')
+        self.assertEqual(out, [
+            (REPO / 'dm/host', 'clang -c ../third_party/spirv-cross/spirv_cfg.cpp'),
+            (REPO / 'dm/gfx/tests', 'clang -c t_nvn.c'),
+            (REPO / 'dm/gfx/tests', ''),
+        ])
+
 
 class Against(unittest.TestCase):
     """--against: the baseline may not grow over the base's, unless LLVM_VERSION was raised."""

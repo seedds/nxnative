@@ -53,8 +53,12 @@ def make_targets(d):
     ts = re.findall(r'^(t_[a-z0-9_]+):', (REPO / d / 'Makefile').read_text(), re.M)
     return sorted({t for t in ts if not re.search(r'tsan|asan|sanitize', t)})
 
+MAKE_ENV_STRIP = ('MAKEFLAGS', 'GNUMAKEFLAGS', 'MFLAGS', 'MAKELEVEL')
+
 def dry_run(d, targets, game):
-    r = subprocess.run(['make', '-n', '-B', '-k', '-w', 'CCACHE=', f'GAME={game}', *targets], cwd=REPO / d, capture_output=True, text=True)
+    # Run serially and isolate ambient Make flags so recursive submakes cannot interleave or suppress Entering/Leaving directory lines.
+    env = {k: v for k, v in os.environ.items() if k not in MAKE_ENV_STRIP}
+    r = subprocess.run(['make', '-j1', '-n', '-B', '-k', '-w', 'CCACHE=', f'GAME={game}', *targets], cwd=REPO / d, env=env, capture_output=True, text=True)
     dirs, out = [REPO / d], []   # make -w names the folder each recursive make enters and leaves
     for line in r.stdout.split('\n'):
         m = re.match(r"make(?:\[\d+\])?: (Entering|Leaving) directory [`']([^']+)'", line)

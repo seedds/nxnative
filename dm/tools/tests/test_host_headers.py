@@ -111,6 +111,30 @@ class HostHeaders(unittest.TestCase):
         self.assertEqual(ccache_entries, stock_entries)
         self.assertGreater(len(ccache_entries), 100)
 
+    def test_lint_c_dry_run_ignores_ambient_makeflags(self):
+        # Parallel or --no-print-directory MAKEFLAGS must not corrupt recursive submake directory tracking.
+        clean_keys = ('MAKEFLAGS', 'GNUMAKEFLAGS', 'MFLAGS', 'MAKELEVEL')
+        saved = {k: os.environ.get(k) for k in clean_keys}
+        try:
+            for d in ('dm/gfx/tests', 'dm/host/tests'):
+                targets = lint.make_targets(d)
+                for k in clean_keys:
+                    os.environ.pop(k, None)
+                baseline = lint.merge_entries(e for cwd, line in lint.dry_run(d, targets, GAME) for e in lint.entries(cwd, line, ''))
+                os.environ['MAKEFLAGS'] = '-j5 --no-print-directory'
+                os.environ['GNUMAKEFLAGS'] = '-j5'
+                os.environ['MAKELEVEL'] = '1'
+                isolated = lint.merge_entries(e for cwd, line in lint.dry_run(d, targets, GAME) for e in lint.entries(cwd, line, ''))
+                self.assertEqual(isolated, baseline, f'{d} dry_run differed under ambient MAKEFLAGS')
+                missing = [e['file'] for e in isolated if not Path(e['file']).exists()]
+                self.assertEqual(missing, [], f'{d} dry_run emitted missing source paths: {missing[:5]}')
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_build_ipa_from_nsp_fingerprints_every_generated_header(self):
         text = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
         for hdr in sorted(dry_run_generated_headers('host_headers')):

@@ -3778,14 +3778,14 @@ void mtl_prepare(void) {
 static void sub_cut_begin(void); static void ts_sub_begin(void), ts_boundary(void); static int ts_on(void);
 static void pm_probe_sync(void);
 static void pm_probe_commit(uint64_t fence);
-static void tu_tick(void);
+static uint64_t tu_tick(void);
 static void gmem_commit_patch(void);   // the raw pool table words of the arguments encoded so far follow the pools (gmem_slot_note)
 static void treg_sparse_notes(void);
 static void treg_sampled_pkg_notes(int force_full);
 static void pass_split_try(void);
 static uint64_t g_setrt_n;   // render target changes so far (pass_split_try: splits per NVN pass)
 static int g_split_resume;   // the pass was split at this draw: it opens again where the dispatch scan already looked (cs_hoist_try)
-static void mem_trim(void);
+static void mem_trim(uint64_t tick_bytes);
 static void pso_cache_tick(void);
 static uint32_t pso_cache_pressure_trim(int critical);
 static void pkg_sweep(void);
@@ -3844,11 +3844,11 @@ void mtl_sub_begin(void) {
     defer_drain();
     rh_trim();
     pm_probe_sync();   // advance g_pm_probe_tu only once a complete mark-ON frame has finished on the GPU
-    tu_tick();   // the render targets drawn over since their last use go, once a second
+    uint64_t tick_bytes = tu_tick();   // the render targets drawn over since their last use go, once a second
     spare_trim(0, NULL);   // packaged textures' spares no re-upload took
     movie_trim(0);   // idle direct-upload movie staging buffers
     wt_trim(0);      // idle WriteTexels sub-region staging slabs
-    mem_trim();   // memory pressure asked for one (mem_pressure_event)
+    mem_trim(tick_bytes);   // memory pressure asked for one (mem_pressure_event)
     pkg_sweep();   // small devices, or while OS memory pressure stays elevated: uploaded textures idle for PKG_IDLE_DS
     pso_cache_tick();   // two-generation rotation for archive-backed pipelines (bounds live GPU slabs and footprint)
     mtl_prepare();   // done by then in the submit entry; the replay tool (nvn_replay) reaches it here
@@ -8503,7 +8503,7 @@ static void mem_trim_reclaim(unsigned *rn_io, uint64_t *rb_io) {
     unsigned rn = 0; uint64_t rb = rh_trim_n(1, &rn);
     if (rn) { *rn_io += rn; *rb_io += rb; res_commit(); }
 }
-static void mem_trim(void) {
+static void mem_trim(uint64_t tick_bytes) {
     int lv = atomic_exchange(&g_mp_want, 0);
     int from_budget = 0;
     uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
@@ -8578,7 +8578,8 @@ static void mem_trim(void) {
         }
     }
     pthread_mutex_unlock(&g_deferred_mu);
-    if (wait_f && (pend_bytes >= CRIT_DRAIN_MIN_BYTES || tu_st.bytes + eb + sb + ub >= CRIT_DRAIN_MIN_BYTES)) {
+    // The periodic pass may already have evicted the targets this trim looked for. Placed textures count only through their heaps in pend_bytes.
+    if (wait_f && (pend_bytes >= CRIT_DRAIN_MIN_BYTES || tick_bytes + tu_st.bytes + eb + sb + ub >= CRIT_DRAIN_MIN_BYTES)) {
         if (on_sub_thread()) rec_publish();
         (void)mtl_wait_at(wait_f, CRIT_DRAIN_WAIT_NS, WS_DIAG);
         mem_trim_reclaim(&rn, &rb);
@@ -28255,7 +28256,7 @@ static own_dead_stats tu_pass_ex(uint32_t idle_ds, uint32_t max_evict, uint32_t 
     }
     return st;
 }
-static void tu_pass(void) { (void)tu_pass_ex(TU_IDLE, TU_MAX, ALIAS_IDLE); }
+static uint64_t tu_pass(void) { return tu_pass_ex(TU_IDLE, TU_MAX, ALIAS_IDLE).bytes; }
 static uint32_t g_nua_bdirty;
 static uint32_t g_pm_probe_tu;   // g_tu_now of the last complete mark-ON frame whose GPU fence completed
 enum { PM_PROBE_RING = 16 };
@@ -28357,27 +28358,27 @@ static int pool_mark_off(void) {
 }
 static int g_tu_manual;   // the tests keep the clock themselves and call tu_pass
 static int tu_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_RT_DEAD", 1); return m; }
-static void tu_tick_step(void) {
+static uint64_t tu_tick_step(void) {
     if (g_tu_now - g_tu_last >= 10) {
         if (g_pm_skipped_since_tu && !g_pm_tu_probe_frame && (!g_pm_probe_tu || g_tu_now - g_pm_probe_tu >= 15)) {
             // Run one complete frame with pool read marks enabled if no periodic/warm probe ran in the last 1.5 s (half of TU_IDLE).
             g_pm_tu_probe_frame = atomic_load(&g_cur_frame) + 1;
             g_pm_tu_probe_fence = 0;
-            return;
+            return 0;
         }
         if (g_pm_tu_probe_frame) {
             uint64_t f = atomic_load(&g_cur_frame);
-            if (f <= g_pm_tu_probe_frame) return;
+            if (f <= g_pm_tu_probe_frame) return 0;
             if (!g_pm_tu_probe_fence) g_pm_tu_probe_fence = atomic_load(&g_fence);
-            if (g_done < g_pm_tu_probe_fence) return;
+            if (g_done < g_pm_tu_probe_fence) return 0;
             g_pm_tu_probe_frame = 0; g_pm_tu_probe_fence = 0; g_pm_skipped_since_tu = 0;
         }
         if (sw_on(tu_mode())) {
             int bp = mp_act_level() ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
             int os_mp = mp_act_level() ? atomic_load_explicit(&g_mp_cur, memory_order_relaxed) : 0;
             if (bp >= 1 || (mp_act_level() && os_mp >= mp_act_level()))
-                (void)tu_pass_pressure(bp >= 3 || os_mp >= 2);
-            else tu_pass();
+                return tu_pass_pressure(bp >= 3 || os_mp >= 2).bytes;
+            return tu_pass();
         }
         else {
             g_tu_last = g_tu_now;
@@ -28385,12 +28386,13 @@ static void tu_tick_step(void) {
             if (own_alias_buf_any()) { os_unfair_lock_lock(&g_smu); own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu); }
         }
     }
+    return 0;
 }
-static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
-    if (g_tu_manual) return;
+static uint64_t tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
+    if (g_tu_manual) return 0;
     static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
     g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
-    tu_tick_step();
+    return tu_tick_step();
 }
 static id<MTLBuffer> dummy_buf(void) { static id<MTLBuffer> b; if (!b) { b = [g_dev newBufferWithLength:64 << 10 options:MTLResourceStorageModeShared]; res_add(b); } return b; }
 static uint64_t dummy_buf_gpu(void) { static uint64_t gpu; if (!gpu) gpu = dummy_buf().gpuAddress; return gpu; }

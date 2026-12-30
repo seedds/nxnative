@@ -393,6 +393,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Luigi's Mansion 2 HD](010048701995E000/README.md) | `010048701995E000` | 1.0.0 | 16.2.4 | Next Level Games' engine (ARM32) | NVN | [60 fps target](010048701995E000/README.md#frame-rate) |
 | [Luigi's Mansion 3](0100DCA0064A6000/README.md) | `0100DCA0064A6000` | 1.4.0 | 7.3.2 | Next Level Games' engine | NVN | [60 fps target](0100DCA0064A6000/README.md#frame-rate) |
 | [LUNAR Remastered Collection](0100DCD01E9EE000/README.md) | `0100DCD01E9EE000` | 1.0.3 | 18.3.2 | Collection launcher and two games, CRIWARE | NVN | — |
+| [Maestro](0100E1C0252F8000/README.md) | `0100E1C0252F8000` | 1.0.4 (Mac Masterclass opening verified) | 20.5.15 | Unreal Engine 4.27.2, PhysX 3.4, Oodle, NintendoSDK_movie | NVN | — |
 | [Maid of Salvation](01002AA026586000/README.md) | `01002AA026586000` | 1.1.3 | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN | — |
 | [Manual Samuel](0100748009A28000/README.md) | `0100748009A28000` | 1.0.0 (base) | 3.5.3 | Unity 5.6.4p2 IL2CPP, FMOD | NVN | — |
 | [MARVEL Cosmic Invasion](010059D020C26000/README.md) | `010059D020C26000` | 1.10 (Mac first mission verified) | 20.5.29 | ParisEngine, FNA / .NET NativeAOT, FMOD | Vulkan | — |

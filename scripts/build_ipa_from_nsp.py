@@ -4426,7 +4426,11 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
         PROG.add(1); PROG.stage('Pipeline prebuild', step='building')
         penv = run_saves.cloud_off(dict(env, **{k: str(v) for k, v in renv.items()}, DM_PSO_PREBUILD='tool'))   # the environment file's DM_SAVE_SYNC is for the player's runs
         if g.get('depth_mode', 'gl') == 'zero': penv['DM_PSO_PREBUILD_DEPTH'] = 'zero'   # a game that sets the near = 0 depth mode (the profile says so: the host learns it only at run time, which for a provisional or derived profile includes its check boots)
-        run([host], logs / 'pso_prebuild.log', env=penv, cwd=rd)
+        def prebuild_line(line):
+            if m := re.search(r'pipeline prebuild: (?:(\d+) of )?(\d+) (shader pairs|pairs|prewarm lines)(?: of |,)', line):
+                warm = m[3] == 'prewarm lines'
+                PROG.set(step='prewarming' if warm else 'building', done=int(m[1] or 0), total=int(m[2]), unit='lines' if warm else 'pairs')
+        run([host], logs / 'pso_prebuild.log', env=penv, cwd=rd, on_line=prebuild_line)
         PROG.end()
     if partial: renv['DM_NVN_MISSING_KEYS'] = rd / 'shader_missing.txt'   # for the play runs only, so set after the prebuild above: what that tool loads is not what the game asked for
     q = lambda v: shlex.quote(str(v))

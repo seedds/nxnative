@@ -410,12 +410,16 @@ class PackReuse(unittest.TestCase):
                 p = self.tmp / name; st = p.stat(); data = p.read_bytes(); p.write_bytes(bytes([data[0] ^ 1]) + data[1:])
                 os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns)); self.assert_repacked()
 
+    @staticmethod
+    def toggle_owner_write(p):
+        p.chmod(p.stat().st_mode ^ 0o200)   # a fixed mode may already match under the caller's umask
+
     def test_romfs_and_aoc_stat_trees_include_paths_modes_and_empty_directories(self):
         self.pack()
         for name in ('romfs/marker', 'aoc/1/data'):
             with self.subTest(name=name):
                 p = self.tmp / name; p.write_bytes(b'changed size'); self.assert_repacked()
-                p.chmod(0o600); self.assert_repacked()
+                self.toggle_owner_write(p); self.assert_repacked()
                 p.with_name('added').write_bytes(b'new'); self.assert_repacked()
                 p.with_name('added').rename(p.with_name('renamed')); self.assert_repacked()
         (self.tmp / 'romfs/new-empty').mkdir(); self.assert_repacked()
@@ -523,7 +527,7 @@ class PackReuse(unittest.TestCase):
         st = launcher.stat(); os.utime(launcher, ns=(st.st_atime_ns, st.st_mtime_ns + 1000000000)); self.assert_repacked()
         extra = Path(self.args.out) / 'Contents/extra'; extra.mkdir(); self.assert_repacked()
         empty = Path(self.args.out) / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs/empty'
-        empty.chmod(0o700); self.assert_repacked()
+        self.toggle_owner_write(empty); self.assert_repacked()
         empty.rename(empty.with_name('renamed')); self.assert_repacked()
         shutil.rmtree(self.args.out); self.assert_repacked()
 
@@ -541,7 +545,7 @@ class PackReuse(unittest.TestCase):
         changes = (('GameData.bundle/Contents/Resources/romfs/marker', lambda p: p.write_bytes(b'gamf')),   # the same size
                    ('ShaderLibraries.bundle/Contents/Resources/msl/msl/added.metallib', lambda p: p.write_bytes(b'x')),
                    ('PipelineArchive.bundle/Contents/Resources/pso/gpu.mtl4a', Path.unlink),
-                   ('AddOnContent.bundle/Contents/Resources/aoc/1/data', lambda p: p.chmod(0o600)))
+                   ('AddOnContent.bundle/Contents/Resources/aoc/1/data', self.toggle_owner_write))
         for name, change in changes:
             with self.subTest(change=name):
                 change(plugins / name); out = self.pack()

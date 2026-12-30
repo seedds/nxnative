@@ -12796,6 +12796,12 @@ static uint64_t g_fsm_moved, g_fsm_npass;
 static MTLLogicalToPhysicalColorAttachmentMap *g_fsm_map[FSM_MAX + 1][8];   // colour output i to attachment k, made once
 void mtl_fsm_stats(uint64_t *moved, uint64_t *passes) { *moved = g_fsm_moved; *passes = g_fsm_npass; }
 static void fsm_attach(MTL4RenderPassDescriptor *pd);
+static void td_joined(const fsm_draw *m);
+// At pass opening, joined attachments belong to later draws. R.rt still names the first draw's faces.
+static uint64_t pass_color_serial(NSUInteger i) {
+    if (i && i <= (NSUInteger)g_fsm_na) return g_fsm[i - 1].ser;
+    return i < (NSUInteger)R.rt.n && R.rt.color[i] ? R.rt.color[i]->serial : 0;
+}
 void mtl_sm_stats(uint64_t *np, uint64_t *nc, uint64_t *nw) { *np = g_sm_npass; *nc = g_sm_ncont; *nw = g_sm_nwait; }
 static __unsafe_unretained id<MTLRenderPipelineState> g_enc_pso; static __unsafe_unretained id<MTLDepthStencilState> g_enc_dss;   // Already set on this encoder (not set again if identical)
 // Dynamic state already sent on the open render encoder: each draw used to send all nine (stencil reference, viewport, scissor, cull, winding, fill, depth bias, depth clip, blend colour);
@@ -14371,9 +14377,10 @@ static void *rp_begin_ex_(int clear_only) {
     g_fsm_na = 0;
     if (g_fsm_np) { if (g_rp.fsp_pass) { fsm_attach(pd); if (g_fsm_na > 0) att_mask |= ((1u << g_fsm_na) - 1u) << 1; } g_fsm_np = 0; }   // later face-split draws of the same level size moved into this pass (fsm_plan)
     if (g_nrtm) rt_mirror_layers(pd);   // after fsm_attach so joined CPU-visible targets also take renderTargetArrayLength
-    { void td_note(id pd, NSUInteger nc); td_note(pd, (NSUInteger)R.rt.n);
-      void ts_note(id pd, NSUInteger nc); ts_note(pd, (NSUInteger)R.rt.n);
-      if (__builtin_expect(g_ks_left != 0, 0)) ks_note(pd, (NSUInteger)R.rt.n); }
+    { NSUInteger nc = g_rp.fsp_pass ? (NSUInteger)(1 + g_fsm_na) : (NSUInteger)R.rt.n;
+      void td_note(id pd, NSUInteger nc); td_note(pd, nc);
+      void ts_note(id pd, NSUInteger nc); ts_note(pd, nc);
+      if (__builtin_expect(g_ks_left != 0, 0)) ks_note(pd, nc); }
     enc_close_blit();   // the copy encoder the shadows' blocks were moved in with (bcrt_attach)
     g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar;
     g_stat_pass++;   // gp_begin records this pass; match the attachment and draw dump labels
@@ -33919,7 +33926,7 @@ static void ks_note(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
         id<MTLTexture> t = pd.colorAttachments[i].texture; if (!t) continue;
         ks_tex_ent *e = &g_ks_pass_att[g_ks_pass_natt++];
         e->tex = t; e->slot = (int)i; e->tid = -1; e->is_img = 0;
-        e->ser = R.rt.color[i] ? R.rt.color[i]->serial : 0;
+        e->ser = pass_color_serial(i);
         e->lv = pd.colorAttachments[i].level;
         e->sl = t.textureType == MTLTextureType3D ? pd.colorAttachments[i].depthPlane : pd.colorAttachments[i].slice;
         e->pf = t.pixelFormat;
@@ -35812,7 +35819,8 @@ static void fsm_run(id<MTL4RenderCommandEncoder> en) {
             int r = pr && pr->sh[0] && pr->sh[1] ? fsm_encode(en, pr, d, x) : 0;
             g_rp.fsp_phys = 0;
             if (r < 0) break;   // the pass ended: the rest are drawn where they are
-            if (r > 0) { g_fsm_taken[g_fsm_ntaken++] = q; g_fsm_moved++; PD("L %llu face-split draw into ser=%llu lv%lu sl%lu joined as attachment %d", g_stat_pass, (unsigned long long)g_fsm[k].ser,
+            if (r > 0) { td_joined(&g_fsm[k]);
+                g_fsm_taken[g_fsm_ntaken++] = q; g_fsm_moved++; PD("L %llu face-split draw into ser=%llu lv%lu sl%lu joined as attachment %d", g_stat_pass, (unsigned long long)g_fsm[k].ser,
                                                                             (unsigned long)g_fsm[k].level, (unsigned long)g_fsm[k].slice, k + 1); }
             k++; continue; }
         if (h.op == OP_BARRIER || state_op(h.op, a)) continue;
@@ -43830,9 +43838,9 @@ void mtl_exec(const uint8_t *p) {
                 }
                 if (g_enc && g_rp.sm_pass && !pend && !g_game_barrier) { int sl;   // another layer of the slice-merged pass's level (sm_scan planned it)
                     if (sm_rt_slice(&R.rt, r, &sl) && sl >= g_rp.sm_lo && sl <= g_rp.sm_hi) { R.rt = *r; g_rp.sm_cur = sl; g_sm_ncont++; g_fb_tiled_bar = 0;
-                        { void td_note_layer(id<MTLTexture>, uint64_t, NSUInteger, NSUInteger);
+                        { void td_note_layer(id<MTLTexture>, uint64_t, NSUInteger, NSUInteger, int);
                           for (int k = 0; k < r->n && k < 8 && r->color[k]; k++)
-                              td_note_layer(tex_mtl_replay(r->color[k]), r->color[k]->serial, r->cview[k].set_levels ? r->cview[k].base_level : 0, (NSUInteger)sl); }
+                              td_note_layer(tex_mtl_replay(r->color[k]), r->color[k]->serial, r->cview[k].set_levels ? r->cview[k].base_level : 0, (NSUInteger)sl, k == 0); }
                         PD("M %llu slice-merged pass goes on in layer %d", g_stat_pass, sl); break; } }
                 if (pend && !g_enc && g_cb && lc_on()) lc_push(); else rp_flush();   // clears with no draw wait for the next pass that attaches their targets (lc_push)
                 g_fb_tiled_bar = 0; sub_cut(); R.rt = *r; R.has_rt = 1; R.dup_prefer = 0; break;
@@ -44234,6 +44242,14 @@ static long g_td_frame = -2; static const char *g_td_path; static NSMutableArray
 // (Breath of the Wild's cube map filter frame, every tenth: about 150 against 20): its targets are kept frame by frame and dumped when such a frame ends, the same frame with or without DM_NVN_SLICE_MERGE
 static int g_td_layers, g_td_lcount; static long g_td_lframe = -1;
 static void td_layer_count(id<MTLTexture> t, NSUInteger lv) { if (t && (t.textureType == MTLTextureType2DArray || t.textureType == MTLTextureTypeCube) && MAX(t.width >> lv, 1ul) <= 64) g_td_lcount++; }
+static void td_joined(const fsm_draw *m) {
+    if (g_td_layers && !g_td_done && g_td_frame == (long)atomic_load(&g_cur_frame)) td_layer_count(tex_made(m->rt.color[0]), m->level);
+}
+static void td_remember(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl) {
+    if (t.textureType != MTLTextureType2DArray) sl = 0;
+    for (NSArray *e in g_td_list) if (e.count < 5 && [e[1] unsignedLongLongValue] == ser && [e[2] unsignedIntegerValue] == lv && [e[3] unsignedIntegerValue] == sl) return;
+    [g_td_list addObject:@[t, @(ser), @(lv), @(sl)]];
+}
 static void td_dump(void);
 // DM_NVN_TEXDUMP=size=WxH:path instead picks the frame by content: the first frame that opens a render pass whose first color attachment level is WxH (for one-off work whose frame differs between runs)
 static unsigned g_td_w, g_td_h;
@@ -44252,19 +44268,19 @@ void td_note(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
     if (f > g_td_frame) { td_dump(); return; }
     if (f != g_td_frame) return;
     for (NSUInteger i = 0; i < nc && i < 8; i++) {
-        id<MTLTexture> t = pd.colorAttachments[i].texture; if (!t) continue;
-        uint64_t ser = i < (NSUInteger)R.rt.n && R.rt.color[i] ? R.rt.color[i]->serial : 0;
-        NSUInteger lv = pd.colorAttachments[i].level, sl = t.textureType == MTLTextureType2DArray ? pd.colorAttachments[i].slice : 0;
-        BOOL seen = NO; for (NSArray *e in g_td_list) if (e.count < 5 && [e[1] unsignedLongLongValue] == ser && [e[2] unsignedIntegerValue] == lv && [e[3] unsignedIntegerValue] == sl) seen = YES;
-        if (!seen) [g_td_list addObject:@[t, @(ser), @(lv), @(sl)]];
+        MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; id<MTLTexture> t = c.texture; if (!t) continue;
+        uint64_t ser = pass_color_serial(i);
+        if (g_rp.fsp_pass && t.textureType == MTLTextureType2DArray) {
+            const uint8_t *layers = i ? g_fsm[i - 1].layer : g_rp.fsp_layer;
+            int n = i ? g_fsm[i - 1].n : g_rp.fsp_n;
+            for (int k = 0; k < n; k++) td_remember(t, ser, c.level, c.slice + layers[k]);
+        } else td_remember(t, ser, c.level, g_rp.sm_pass ? (NSUInteger)g_rp.sm_cur : c.slice);
     }
 }
-void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl) {   // a slice-merged pass's other layers (see g_sm_plan)
+void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl, int first) {   // a slice-merged pass's other layers (see g_sm_plan)
     if (g_td_frame < 0 || g_td_done || g_td_frame == LONG_MAX || (long)atomic_load(&g_cur_frame) != g_td_frame || !t) return;
-    if (g_td_layers) td_layer_count(t, lv);
-    if (t.textureType != MTLTextureType2DArray) sl = 0;
-    for (NSArray *e in g_td_list) if (e.count < 5 && [e[1] unsignedLongLongValue] == ser && [e[2] unsignedIntegerValue] == lv && [e[3] unsignedIntegerValue] == sl) return;
-    [g_td_list addObject:@[t, @(ser), @(lv), @(sl)]];
+    if (g_td_layers && first) td_layer_count(t, lv);
+    td_remember(t, ser, lv, sl);
 }
 // The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
 // The Mac's DM_CTL "texraw <serial> <path>" (hle_hid.c): level 0 of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
@@ -44439,7 +44455,9 @@ void ts_note(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
     int idx = (int)(g_stat_pass - g_ts_first); for (int i = 0; i < g_ts_n; i++) if (g_ts_idx[i] == idx) g_ts_on = idx + 1;
     g_ts_na = 0; if (!g_ts_on) return;
     for (NSUInteger i = 0; i < nc && i < 8; i++) { id<MTLTexture> t = pd.colorAttachments[i].texture; if (!t) continue;
-        g_ts_att[g_ts_na] = t; g_ts_ser[g_ts_na] = R.rt.color[i] ? R.rt.color[i]->serial : 0; g_ts_lv[g_ts_na] = pd.colorAttachments[i].level; g_ts_na++; }
+        uint64_t ser = pass_color_serial(i); NSUInteger lv = pd.colorAttachments[i].level;
+        int j = 0; while (j < g_ts_na && (g_ts_att[j] != t || g_ts_ser[j] != ser || g_ts_lv[j] != lv)) j++;
+        if (j == g_ts_na) { g_ts_att[j] = t; g_ts_ser[j] = ser; g_ts_lv[j] = lv; g_ts_na++; } }
 }
 void ts_after(void) {
     if (!g_ts_on) return;

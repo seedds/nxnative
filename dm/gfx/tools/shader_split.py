@@ -7058,6 +7058,69 @@ def glslc_module(exefs):   # a module of the profile's that defines glslcCompile
         if m != 'main' and os.path.exists(p) and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso_image(p))): return m
     return None
 
+def _read_exact_pipe(stream, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk: return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def dxlib_glsl_shaders(img, label):
+    """Extract DxLib LZ-compressed GLSL sources from main and compile them offline through the game's own GLSLC module (DM_GLSLC_SERVE)."""
+    import dxlib_shaders
+    sources = dxlib_shaders.dxlib_glsl_sources(img)
+    if not sources:
+        return []
+    host, mods = os.environ.get('DM_OODLE_HOST'), os.environ.get('DM_OODLE_MODULES')
+    if not host or not mods:
+        red(f'{label}: main holds {len(sources)} DxLib compressed GLSL shaders: set DM_OODLE_HOST and DM_OODLE_MODULES to compile them with DM_GLSLC_SERVE')
+    workers = max(1, min(int(os.environ.get('J', '8')), 8, len(sources)))
+    slices = [sources[i::workers] for i in range(workers)]
+    env = dict(os.environ, DM_GLSLC_SERVE='1')
+    def run_slice(batch):
+        import tempfile
+        err = tempfile.TemporaryFile()
+        p = subprocess.Popen([host, mods], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env)
+        assert p.stdin is not None and p.stdout is not None
+        out = []
+        failed = None
+        try:
+            for src_label, stage, src in batch:
+                p.stdin.write(struct.pack('<II', stage, len(src)))
+                p.stdin.write(src)
+                p.stdin.flush()
+                hdr = _read_exact_pipe(p.stdout, 4)
+                if hdr is None:
+                    failed = f'DM_GLSLC_SERVE exited while compiling {label}#{src_label}'
+                    break
+                olen, = struct.unpack('<I', hdr)
+                if not olen:
+                    failed = f'DM_GLSLC_SERVE failed to compile {label}#{src_label} (stage {stage})'
+                    break
+                data = _read_exact_pipe(p.stdout, olen)
+                if data is None:
+                    failed = f'DM_GLSLC_SERVE truncated output for {label}#{src_label}'
+                    break
+                out.extend(glslc_shaders(data, f'{label}#{src_label}', need=True, offsets=(0,)))
+        finally:
+            _oodle_close(p)
+            err.seek(0)
+            err_text = err.read().decode('utf-8', 'replace')
+            err.close()
+        if failed:
+            tail = '\n'.join(err_text.splitlines()[-12:])
+            red(f'{failed}\n{tail}' if tail else failed)
+        return out
+    found = []
+    if workers == 1:
+        found.extend(run_slice(slices[0]))
+    else:
+        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            for chunk in ex.map(run_slice, slices):
+                found.extend(chunk)
+    return found
+
 def ue_shaders(d, label):
     """An Unreal Engine shader code archive with every shader decoded (Octopath Traveler 0: the two .ushaderbytecode files of its pak, whose shaders are Oodle-compressed; the NSP script decodes them
     on the Mac with the game's own Oodle, uepak.py): each shader is an LSLG record holding one stage's code area and control section (uepak.lslg); the stage is the record's tag (SV vertex,
@@ -9275,6 +9338,8 @@ def main():
             found += kha_shaders(img, 'main' + ('@' + tag if tag else ''))
         if b'KPKl' in img or b'bKPK' in img:
             found += keen_pak_shaders(img, 'main' + ('@' + tag if tag else ''))
+        if b'#version ' in img and 'glslcCompile' in main_imports(img) and glslc_module(os.path.dirname(os.path.abspath(mainnso))):
+            found += dxlib_glsl_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
         if CGSB in img: found += cgsb_scan(img, 'main' + ('@' + tag if tag else ''))   # FromSoftware Switch 2 embedded CGSB shaders in main
         found += raw_shaders(img, 'main' + ('@' + tag if tag else ''),

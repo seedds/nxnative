@@ -79,6 +79,7 @@ DM_GFX_SCALE	diagnostic	The graphics scale tier `oe::GetCurrentGraphicsScale` an
 DM_GIP_LOG	diagnostic	`1` logs each packet other than an input report that an Xbox One pad read over USB sends (`pad_gip_mac.h`), its command and length; Mac only
 DM_GIP_PADS	switch	`0` stops reading Xbox One pads over USB that macOS has no driver for, such as a PDP Wired Controller (`pad_gip_mac.h`); Mac only
 DM_GLSLC_CAPTURE	path	`=<dir>` saves every supported GLSLC output the game compiles at run time. The splitter reads it (default `<version dir>/glslc_capture`). Use a separate folder for captures made while playing and pass it to the packer with `--glslc-play DIR`.
+DM_GLSLC_SERVE	switch	`=1`: the host answers GLSL compile requests on stdin / stdout with the game's own GLSLC module (`subsdk*`) after module init and exits when stdin ends (`hle_glslc.c`, used by `shader_split.py` for embedded DxLib compressed GLSL shaders)
 DM_GL_CAPTURE	path	`=<dir>`: the GL layer writes every shader source the game compiles (`<key>.vert` / `<key>.frag`) for `gl_shaders.py`; the NSP script uses it to capture run-time shaders
 DM_GL_CAPTURE_COMPILER	path	`=<path to gl_shaders.py>`: during Mac GL capture, compile and load missing shaders as the game requests them (set by the NSP script)
 DM_GL_CAPTURE_PYTHON	path	`=<python executable>`: Python to run the Mac GL capture compiler (the NSP script uses its own Python; defaults to `python3`)

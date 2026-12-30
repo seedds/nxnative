@@ -1897,6 +1897,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Shaders
 
+- The shader split reports `[RED] the shader split found no shaders in main or the RomFS` even though `main` imports `glslcCompile` and loads GLSLC (`subsdk0`), and a boot-time `DM_GLSLC_CAPTURE` captures only the subset of shaders compiled on the title screen while missing shaders compiled lazily during gameplay. → [DxLib LZ-compressed GLSL shaders compiled offline via `DM_GLSLC_SERVE`](../reference/shaders.md#dxlib-lz-compressed-glsl-shaders-compiled-offline-via-dm_glslc_serve)
 - The shader split finds shaders in `/darksiders.shadercache`, but the host reports `shader … is not in the shader map` and `program has no vertex shader` at boot for built-in UI, video and post-processing shaders. → [Kaiko / Keen PakFileDevice (`KPKl` / `bKPK`) archives](../reference/shaders.md#kaiko--keen-pakfiledevice-kpkl--bkpk-archives)
 - The split misses the game's material programs even though it finds the loose NDSR pack. → [Glacier material and embedded shaders](../reference/shaders.md#glacier-material-and-embedded-shaders)
 - `shader … is not in the shader map` and `program has no vertex shader` at boot even though the split found GLSLC outputs in the same archive. → [Gx shader packages in GDAT archives](../reference/shaders.md#gx-shader-packages-in-gdat-archives)

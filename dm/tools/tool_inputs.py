@@ -10,6 +10,7 @@ import romfs as rfs
 
 PROFILE_LOADER = 'dm/games/game.py'
 DECODER = 'dm/host/hle_oodle.c'
+GLSLC_SERVE = 'dm/host/hle_glslc.c'
 PROGRAMS_DIR = 'romfs_programs'
 SPLIT_KEY_VERSION = 'split-v4'
 SPLIT_META_VERSION = 1
@@ -216,7 +217,10 @@ def split_base_inputs(repo, roms, mains, g, *, env=None, provisional=False, writ
     if oodle:
         if modules is None:
             raise ValueError('split_shaders requires modules when oodle is set')
-        inputs += [('files', [repo / DECODER]), ('modules', (package_key_fn or package_key)(modules))]
+        helper_files = [repo / DECODER]
+        if (repo / GLSLC_SERVE).is_file():
+            helper_files.append(repo / GLSLC_SERVE)
+        inputs += [('files', helper_files), ('modules', (package_key_fn or package_key)(modules))]
     return inputs, sib_roms, play_files
 
 

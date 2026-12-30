@@ -66,6 +66,7 @@ static void guest_main(void) {
     run_module_inits();   // rtld callback B: each module's DT_INIT (global constructors)
     { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(1); }   // DM_OODLE_SERVE with a decoder that needs the game's malloc (LZ5, hle_oodle.c)
     { void dm_oodle_job_maybe(void); dm_oodle_job_maybe(); }   // DM_OODLE_JOB: decode a job file with the game's own Oodle and exit (hle_oodle.c, for the offline shader tools)
+    { void dm_glslc_serve_maybe(void); dm_glslc_serve_maybe(); }   // DM_GLSLC_SERVE: compile GLSL sources on stdin with the game's own GLSLC module and exit (hle_glslc.c)
     LOG(">>> nnMain"); ((fn0)req("nnMain"))();
     LOG("nnMain returned");
 }

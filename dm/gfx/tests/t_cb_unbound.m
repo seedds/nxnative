@@ -70,6 +70,8 @@ int main(void) { @autoreleasepool {
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "third submission completed"); mtl_drain();
     CHECK(out[1] == 8, "control: the guarded read takes the bound slot's value");
     out[1] = 0;
+    a->cb_ext = calloc(16, sizeof *a->cb_ext);
+    if (!a->cb_ext) return 1;
     a->cb_ext[3] = 4; a->rf.b[1].fixw = 1;
     S.ubo[5][3].size = 2 * page;   // the declared bank exceeds the pool, while all reads fit
     mtl_sub_begin(); en = enc_c_begin(); args_dirty_all();

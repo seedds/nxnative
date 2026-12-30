@@ -93,6 +93,14 @@ static void offset_case(unsigned offset) {
     if (!(offset%alignment)) CHECK((g_tbs_copies + g_tb2_copy)==copies,"aligned public BUFFER path performs no snapshot copies");
     P(nvnTextureFinalize)(&texture);
 }
+// NvShader owns its reflection arrays. Set up each reader without changing the saved buffer reader's bindings.
+static void reader_bindings(NvShader *shader, int rows) {
+    shader->rf.nb = 3; shader->rf.tbias_n = 4; shader->rf.tg[0] = shader->rf.tg[1] = shader->rf.tg[2] = 1;
+    shader->rf.b[0] = (nvn_rbind){.kind = rows ? NVN_RB_TEX : NVN_RB_TBUF, .reg = 0, .aid = 0,
+        .dtt = rows ? MTLTextureType2D : MTLTextureTypeTextureBuffer, .dpf = NVN_DPF_UINT, .tbx = 1, .f1d = rows};
+    shader->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1, .rw = 1};
+    shader->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TBIAS, .aid = 2, .n = 4};
+}
 static void row_case(id<MTLLibrary> library) {
     NvProg *compiled = (NvProg *)serial_get(((prog_t *)&program)->serial);
     NvShader *saved = compiled->sh[5], *shader = [NvShader new]; shader->stage = 5;
@@ -100,7 +108,7 @@ static void row_case(id<MTLLibrary> library) {
     shader->fn = [library newFunctionWithName:@"sample_rows"];
     require(shader->fn != nil, "row shader exists");
     shader->ae = [shader->fn newArgumentEncoderWithBufferIndex:0]; shader->arg_len = shader->ae.encodedLength;
-    shader->rf = saved->rf; shader->rf.b[0].kind = NVN_RB_TEX; shader->rf.b[0].dtt = MTLTextureType2D; shader->rf.b[0].f1d = 1;
+    reader_bindings(shader, 1);
     strcpy(shader->key, "feed00000000caff"); compiled->sh[5] = shader;
     uint64_t copies = g_tb2_copy;
     offset_case(4);
@@ -109,7 +117,7 @@ static void row_case(id<MTLLibrary> library) {
     edge->fn = [library newFunctionWithName:@"sample_rows_edge"];
     require(edge->fn != nil, "row-boundary shader exists");
     edge->ae = [edge->fn newArgumentEncoderWithBufferIndex:0]; edge->arg_len = edge->ae.encodedLength;
-    edge->rf = shader->rf; strcpy(edge->key, "feed00000000caf0"); compiled->sh[5] = edge;
+    reader_bindings(edge, 1); strcpy(edge->key, "feed00000000caf0"); compiled->sh[5] = edge;
     NVNtexture texture; texture_init_n(&texture, &pool, 0x80004, 16384 + COUNT);
     P(nvnCommandBufferBeginRecording)(&command);
     for (int v = 0; v < 2; v++) {
@@ -368,10 +376,7 @@ int main(void) { @autoreleasepool {
     NvShader *shader=[NvShader new]; shader->stage=5; shader->fn=[library newFunctionWithName:@"sample_buffer"];
     shader->ae=[shader->fn newArgumentEncoderWithBufferIndex:0]; shader->arg_len=shader->ae.encodedLength;
     require(shader->fn&&shader->ae,"real shader reflection encoder exists"); strcpy(shader->key,"feed00000000cafe");
-    shader->rf.nb=3; shader->rf.tbias_n=4; shader->rf.tg[0]=shader->rf.tg[1]=shader->rf.tg[2]=1;
-    shader->rf.b[0]=(nvn_rbind){.kind=NVN_RB_TBUF,.reg=0,.aid=0,.dtt=MTLTextureTypeTextureBuffer,.dpf=NVN_DPF_UINT,.tbx=1};
-    shader->rf.b[2]=(nvn_rbind){.kind=NVN_RB_TBIAS,.aid=2,.n=4};
-    shader->rf.b[1]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=1,.rw=1};
+    reader_bindings(shader, 0);
     NvProg *compiled=[NvProg new]; compiled->sh[5]=shader;
     prog_t *p=(prog_t *)&program; p->serial=nvn_new_serial(); serial_put(p->serial,compiled);
     const unsigned offsets[]={4,8,12,16};

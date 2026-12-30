@@ -320,6 +320,13 @@
 - **Fix:** `pso_offline.py` now writes concurrent worker lines atomically under a lock (`_say`) and reports `render batch` and `compute batch` counts separately. `PsoLines` maps them to `<arch>: render` and `<arch>: compute` steps (restarting the count and ETA for compute), and `Progress._line` drops `unit` on narrow terminals before clipping the ETA.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) v131072 on an M5 ([PR #4237](https://github.com/seedds/nxnative/pull/4237)). Checked in `dm/tools/tests/test_pso_offline.py` and `dm/tools/tests/test_nsp_progress.py`.
 
+### Pipeline prebuild shows only elapsed time on the Mac
+
+- **Symptom:** `Pipeline prebuild · building` keeps reporting elapsed time with no count, even as `logs/pso_prebuild.log` reports progress.
+- **Cause:** the Mac development build (`--platform mac`) saved the host's output without forwarding its shader pair and prewarm counts to the progress display.
+- **Fix:** `mac_run` reads the totals, intermediate counts and completion lines as the host prints them. The `building` step counts pairs. The `prewarming` step starts a new count and ETA in lines. A cached build can skip the pairs, and an empty prewarm list is ignored.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game) 1.8.0 on an M5 Pro ([PR #4694](https://github.com/seedds/nxnative/pull/4694)). A single worker took 32 min 24 s for 9,591 pairs and 14,189 prewarm lines. Checked in `dm/tools/tests/test_nsp_progress.py`.
+
 ### The shader step stands at 99% after the last shader
 
 - **Symptom:** a shader build's progress line stops just short of its total (`42,811 of 42,848` for Ocarina of Time, every shader from the cache) and stays frozen through the late mesh, library-image and table steps before the stage ends, which looks like a hang.

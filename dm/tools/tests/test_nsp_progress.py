@@ -139,6 +139,54 @@ class Json(unittest.TestCase):
         counts = [(e['done'], e['total'], e['unit']) for e in self.events('progress') if e['step'] in ('g18p: render', 'g18p: compute')]
         self.assertEqual(counts, [(0, 1, 'batches'), (1, 1, 'batches')] * 2)
 
+    def test_mac_prebuild_forwards_pairs_and_prewarm_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp); game = t / 'ex'; (game / 'RomFS').mkdir(parents=True)
+            (t / 'shader_pairs.tsv').write_text('v\tf\n')
+            g = mock.Mock(); g.table.side_effect = lambda n: t / n; g.get.return_value = ''
+            host_lines = [
+                (0, '[dm] [nvn-mtl] pipeline prebuild: 9591 shader pairs of /p/shader_pairs.tsv, 1 workers (tool)'),
+                (120, '[dm] [nvn-mtl] pipeline prebuild: 1000 of 9591 pairs, 900 built, 100 already archived, 0 left to the draws, 0 failed, 120 s'),
+                (10, '[dm] [nvn-mtl] [RED] pipeline prebuild: 2 pairs need a library file this app does not carry'),
+                (10, '[dm] [nvn-mtl] pipeline prebuild: 3 pairs whose base failed are left to the draws'),
+                (10, '[dm] [nvn-mtl] pipeline prebuild done: 9591 pairs, 9591 bases built, 0 already archived, 0 left to the draws, 0 failed, 150.0 s; 0 times'),
+                (1, '[dm] [nvn-mtl] pipeline prebuild: 14189 prewarm lines of /p/pso_manifest.tsv.gz in 14000 tasks, 1 workers'),
+                (10, '[dm] [nvn-mtl] pipeline prebuild: 2000 of 14189 prewarm lines, 1800 bases compiled, 50 already archived, 1 failed, 10 s'),
+                (10, "[dm] [nvn-mtl] pipeline prebuild: the prewarm lists' 14189 lines in 20.0 s: 13739 render pipelines"),
+                (1, '[dm] [nvn-mtl] pipeline prebuild: 5 captures found another of the same shader function under way (fn_claim)'),
+            ]
+            def fake_run(cmd, log, env=None, cwd=None, on_line=None):
+                for dt, ln in host_lines:
+                    self.now += dt
+                    if on_line: on_line(ln)
+            with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+                nsp.mac_run(t, game, t / 'patched', t / 'dmhost', t / 'font', t / 'msl', None, 'nvn', 'en-US', {}, t / 'logs', g)
+            steps = [e['step'] for e in self.events('step')]
+            self.assertEqual(steps, ['prewarming'])
+            progress = [(e['step'], e['done'], e['total'], e['unit'], e['eta']) for e in self.events('progress') if e['done'] is not None]
+            self.assertEqual(progress, [
+                ('building', 0, 9591, 'pairs', None),
+                ('building', 1000, 9591, 'pairs', 8591 * 120 / 1000),
+                ('building', 9591, 9591, 'pairs', 0.0),
+                ('prewarming', 0, 14189, 'lines', None),
+                ('prewarming', 2000, 14189, 'lines', 12189 * 10 / 2000),
+                ('prewarming', 14189, 14189, 'lines', 0.0),
+            ])
+            # Cached pairs skip straight to prewarming; an empty prewarm list emits no count or step change
+            self.out.seek(0); self.out.truncate(0)
+            host_lines = [
+                (0, '[dm] [nvn-mtl] pipeline prebuild: no pairs to build (prebuilt.tsv says it is done)'),
+                (1, '[dm] [nvn-mtl] pipeline prebuild: 0 prewarm lines of /p/pso_user.tsv in 0 tasks, 8 workers'),
+                (1, "[dm] [nvn-mtl] pipeline prebuild: the prewarm lists' 0 lines in 0.0 s: 0 render pipelines"),
+                (1, '[dm] [nvn-mtl] pipeline prebuild: 50 prewarm lines of /p/pso_manifest.tsv in 50 tasks, 8 workers'),
+                (5, '[dm] [nvn-mtl] pipeline prebuild: 25 of 50 prewarm lines, 25 bases compiled, 0 already archived, 0 failed, 5 s'),
+            ]
+            with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+                nsp.mac_run(t, game, t / 'patched', t / 'dmhost', t / 'font', t / 'msl', None, 'nvn', 'en-US', {}, t / 'logs', g)
+            self.assertEqual([e['step'] for e in self.events('step')], ['prewarming'])
+            progress = [(e['step'], e['done'], e['total'], e['unit']) for e in self.events('progress') if e['done'] is not None]
+            self.assertEqual(progress, [('prewarming', 0, 50, 'lines'), ('prewarming', 25, 50, 'lines')])
+
     def test_build_shaders_tail_and_regression_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp); sh, logs = t / 'sh', t / 'logs'; logs.mkdir()

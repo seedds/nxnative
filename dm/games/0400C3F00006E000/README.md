@@ -213,6 +213,7 @@ Mac regression on the M4 Pro with macOS 27.2.1 and Xcode 27.2, 2026-11-19. Both 
 - [Indirect-count multi-draws split the pass an earlier draw opened](../../../docs/reference/rendering.md#indirect-count-multi-draws-split-the-pass-an-earlier-draw-opened): the scene passes' colour and depth loaded again.
 
 - [A NUP with complete standalone updates stops at "no base game"](../../../docs/reference/packing.md#a-nup-with-complete-standalone-updates-stops-at-no-base-game) (packing reproduced with the base dump)
+- [Pipeline prebuild shows only elapsed time on the Mac](../../../docs/reference/packing.md#pipeline-prebuild-shows-only-elapsed-time-on-the-mac)
 - [Large sparse textures as Metal placement sparse textures](../../../docs/reference/nvn-objects.md#large-sparse-textures-as-metal-placement-sparse-textures)
 - [Physical pages mapped at several places of a placement sparse texture](../../../docs/reference/nvn-objects.md#physical-pages-mapped-at-several-places-of-a-placement-sparse-texture)
 - [Small GPU-written sparse staging textures dropped writes across physical-page remaps](../../../docs/reference/nvn-objects.md#small-gpu-written-sparse-staging-textures-dropped-writes-across-physical-page-remaps) (Free Roam rideable boats destroyed after ~1.5 s, [issue #3441](https://github.com/seedds/nxnative/issues/3441))

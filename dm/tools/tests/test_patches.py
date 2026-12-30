@@ -3880,7 +3880,7 @@ class Registry(unittest.TestCase):
         from nso_match import resolve
 
         m = MODS[REPO / 'dm/games/0100544020572000/patches.py']
-        rule, = m.MATCH_CUTS['main']
+        rule = next(r for r in m.MATCH_CUTS['main'] if r['name'] == m.native_interval)
         self.assertTrue(rule.get('fps_60'))
         self.assertTrue(callable(rule.get('locate')))
 
@@ -3955,6 +3955,112 @@ class Registry(unittest.TestCase):
             with self.subTest(bad=label):
                 bad_logs = []
                 self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_atelier_yumia_va_reservation_locator(self):
+        import struct
+        from nso_asm import ADDI, ADRP, BL
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/0100544020572000/patches.py']
+        rule = next(r for r in m.MATCH_CUTS['main'] if r['name'] == m.va_reservation)
+        self.assertTrue(rule.get('alias_only'))
+        self.assertEqual(rule.get('calls'), '_ZN2nn2os21AllocateAddressRegionEPmm')
+
+        def make_image(functions, sym='_ZN2nn2os21AllocateAddressRegionEPmm', plt=0x1800, slot=0x2500):
+            img = bytearray(0x4000)
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(functions) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(functions))
+            struct.pack_into('<II', img, 0x3200, 16, 0)
+            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for i, (start, words) in enumerate(sorted(functions.items())):
+                struct.pack_into('<' + 'I' * len(words), img, start, *words)
+                fde = 0x3240 + i * 24
+                struct.pack_into('<ii', img, 0x300c + i * 8, start - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, start - (fde + 8), len(words) * 4)
+            for i, (tag, val) in enumerate(((20, 7), (23, 0x2200), (2, 24), (6, 0x2300), (5, 0x2400), (0, 0))):
+                struct.pack_into('<qQ', img, 0x2100 + i * 16, tag, val)
+            struct.pack_into('<QQq', img, 0x2200, slot, (1 << 32) | 1026, 0)
+            struct.pack_into('<I', img, 0x2318, 1)
+            raw = b'\0' + sym.encode() + b'\0'
+            img[0x2400:0x2400 + len(raw)] = raw
+            lo = slot & 0xfff
+            struct.pack_into('<4I', img, plt, ADRP(16, plt, slot), 0xf9400211 | (lo // 8) << 10, ADDI(16, 16, lo), 0xd61f0220)
+            return img
+
+        def fn_words(start=0x100, plt=0x1800, *, cap_reg=9, base_reg=8,
+                     use_orr=False, shared_x1=False, clobber_x1=False,
+                     skip_store=False, sp_store=False, extra_post=False,
+                     wrong_size=False, second_call=False):
+            mov60 = (0xb2600fe0 if use_orr else 0xd2c001e0)
+            if wrong_size:
+                mov60 = 0xd2c00100  # 32 GiB
+            body = [0xd10143ff]  # sub sp, sp, #0x50
+            if shared_x1:
+                body.append(mov60 | 1)
+                if not skip_store:
+                    body.append(0xf9000000 | ((31 if sp_store else base_reg) << 5) | 1)
+            else:
+                body.append(mov60 | cap_reg)
+                body.append(mov60 | 1)
+                if not skip_store:
+                    body.append(0xf9000000 | ((31 if sp_store else base_reg) << 5) | cap_reg)
+            if clobber_x1:
+                body.append(0xd2800001)  # mov x1, #0
+            body.append(0xaa1303e0)  # mov x0, x19
+            body.append(BL(start + len(body) * 4, plt))
+            if second_call:
+                body.append(BL(start + len(body) * 4, plt))
+            if extra_post:
+                body.append(0xd2c001ea)  # mov x10, #0xf00000000
+            body.append(0xd65f03c0)  # ret
+            return body
+
+        # Positive 1: canonical two-register movz form (1.0.0 / 1.2.1)
+        alias = set()
+        cuts = resolve(make_image({0x100: fn_words()}), 0x2000, [rule], lambda _: None, alias_only=alias)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x104, 'e901c0d2', 'e90f62b2'),
+            (0x108, 'e101c0d2', 'e10f62b2'),
+        ])
+        self.assertEqual(alias, {0x104, 0x108})
+
+        # Positive 2: reallocated register + orr immediate encoding
+        alias2 = set()
+        cuts2 = resolve(make_image({0x100: fn_words(cap_reg=12, base_reg=10, use_orr=True)}),
+                        0x2000, [rule], lambda _: None, alias_only=alias2)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts2], [
+            (0x104, 'ec0f60b2', 'ec0f62b2'),
+            (0x108, 'e10f60b2', 'e10f62b2'),
+        ])
+        self.assertEqual(alias2, {0x104, 0x108})
+
+        # Positive 3: compiler reuses x1 for both capacity store and AllocateAddressRegion argument
+        alias3 = set()
+        cuts3 = resolve(make_image({0x100: fn_words(shared_x1=True)}),
+                        0x2000, [rule], lambda _: None, alias_only=alias3)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts3], [
+            (0x104, 'e101c0d2', 'e10f62b2'),
+        ])
+        self.assertEqual(alias3, {0x104})
+
+        # Fail-closed negatives
+        for label, fns in (
+            ('clobber_x1', {0x100: fn_words(clobber_x1=True)}),
+            ('skip_store', {0x100: fn_words(skip_store=True)}),
+            ('sp_store', {0x100: fn_words(sp_store=True)}),
+            ('extra_post', {0x100: fn_words(extra_post=True)}),
+            ('wrong_size', {0x100: fn_words(wrong_size=True)}),
+            ('second_call', {0x100: fn_words(second_call=True)}),
+            ('two_callers', {0x100: fn_words(start=0x100), 0x300: fn_words(start=0x300)}),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(resolve(make_image(fns), 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
     def test_nba_2k26_default_frame_lock_locator(self):

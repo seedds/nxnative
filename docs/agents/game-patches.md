@@ -57,7 +57,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 96 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 97 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -68,7 +68,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 |---|---|---|---|---|---|---|---|
 | [Advance Wars 1+2: Re-Boot Camp](#advance-wars-12-re-boot-camp) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` | `fixed` |
-| [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
+| [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [Batman: Arkham Knight](#batman-arkham-knight) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
@@ -304,8 +304,10 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](../../dm/games/0100544020572000/README.md), `0100544020572000`, [patches.py](../../dm/games/0100544020572000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: structural locator verified with byte-identical rewrite parity on 1.0.0 (main+0x23f4098, flag +0x288) and 1.2.1 (main+0x2476a48, flag +0x28c): Atelier Yumia native 60 Hz interval. The title uses this interval for NVN presentation and engine timing. Selecting one tick here also covers later settings writes and preserves the original mode.
+- **`game`**, address space, at goal, checked: structural locator verified offline on 1.0.0 (main+0x242ceb0) and 1.2.1 (main+0x24aff80), and Mac 16 GiB alias boot under DM_ALIAS_SIZE=0x400000000 DM_KEEP_ALIAS_CUTS=1: Atelier Yumia 60 GiB address region to 15 GiB for iOS. Gust hardcodes a 60 GiB VA reservation in nninitStartup without checking failure, while the game pools stay under 15 GiB; shrinking to 15 GiB fits entitled iOS 16 GiB alias regions (increased-memory-limit) and alias_only restores 60 GiB on Mac.
 
 - **anchored cut** (`structural`, `main` of builds without CUTS): Atelier Yumia native 60 Hz interval: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): Atelier Yumia 60 GiB address region to 15 GiB for iOS: the one function that calls `_ZN2nn2os21AllocateAddressRegionEPmm`
 
 ### Batman: Arkham Knight
 

@@ -11671,7 +11671,9 @@ static void sparse_view(NvPkg *pk, const tex_t *t) {
     if (r != (unsigned)pk->vbase) { static int nl; if (nl++ < 6) MLOG("sparse texture ser=%llu %ux%u: sampled from level %u of %u (finer levels not mapped)", (unsigned long long)t->serial, t->d.width, t->d.height, r, n); }
     pk->vbase = (int)r;
 }
-static uint64_t g_texinfo_ser[8]; static int g_texinfo_n;
+enum { TEXINFO_MAX = 8 };
+static os_unfair_lock g_texinfo_lk = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_texinfo_ser[TEXINFO_MAX]; static int g_texinfo_n;
 // NVN storage is bytes, not descriptions: texture objects over one pool offset read and write one another's texels. A 4-sample colour target of W x H and the single-sample image
 // of 2W x 2H in its format over the same offset are one storage, sample s of pixel (x, y) being texel (2x + (s & 1), 2y + (s >> 1)), and an engine may draw through one and read
 // through the other: Metro 2033 Redux draws its effects (particles, beams, decals, the laser sight, the muzzle flash) into a 640x360 4-sample RGBA8_SRGB target over the bytes of
@@ -12345,12 +12347,21 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
     { void *mv_out = NULL; if (movie_tex_resolve(t, off, owned, &mv_out)) return mv_out; }
     int packaged = tex_from_storage(t);
     {   // Diagnostic DM_NVN_TEXINFO=WxH: log storage and description of textures of that size on first resolution (to tell whether two textures share storage and why they were not merged)
-        static int ti = -1; static uint32_t tw, th; static uint64_t last[64]; static int nl;
-        if (ti > 0 && t->d.width == tw && t->d.height == th && g_texinfo_n < 8) { int dup = 0; for (int i = 0; i < g_texinfo_n; i++) dup |= g_texinfo_ser[i] == t->serial; if (!dup && !(t->d.flags & 8)) g_texinfo_ser[g_texinfo_n++] = t->serial; }   // remember the non-render-target ones (no COMPRESSIBLE) for DM_NVN_TEXRAW=info
-        if (ti < 0) { const char *e = getenv("DM_NVN_TEXINFO"); ti = e && sscanf(e, "%ux%u", &tw, &th) == 2; }
+        static dispatch_once_t once; static int ti; static uint32_t tw, th;
+        dispatch_once(&once, ^{ const char *e = getenv("DM_NVN_TEXINFO"); ti = e && sscanf(e, "%ux%u", &tw, &th) == 2; });
         if (ti && t->d.width == tw && t->d.height == th) {
+            // ReadTexels can resolve a texture on a guest thread while replay collects matches for TEXRAW.
+            static uint64_t last[64], n; static int nl;
+            os_unfair_lock_lock(&g_texinfo_lk);
+            if (!(t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && g_texinfo_n < TEXINFO_MAX) {
+                int i = 0; while (i < g_texinfo_n && g_texinfo_ser[i] != t->serial) i++;
+                if (i == g_texinfo_n) g_texinfo_ser[g_texinfo_n++] = t->serial;
+            }
             int seen = 0; for (int i = 0; i < nl; i++) if (last[i] == t->serial) seen = 1;
-            static uint64_t n; if (!seen && (n++ < 40 || n % 600 == 0)) { if (nl < 64) last[nl++] = t->serial; else last[n % 64] = t->serial;
+            int emit = !seen && (n++ < 40 || n % 600 == 0);
+            if (emit) { if (nl < 64) last[nl++] = t->serial; else last[n % 64] = t->serial; }
+            os_unfair_lock_unlock(&g_texinfo_lk);
+            if (emit) {
                 uint64_t nz = 0; if (t->mem && t->L.size <= (64u << 20)) { uint8_t *m = t->mem, *part = NULL;   // non-zero bytes in guest memory: content the CPU wrote (a sparse pool's texture through its page table)
                     if (t->pool && nvn_sparse_pool(t->pool) && (part = malloc(t->L.size))) { nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); m = part; }
                     for (uint64_t i = 0; i < t->L.size; i++) nz += m[i] != 0;
@@ -44353,10 +44364,16 @@ static void td_dump(void) {
     }
     MLOG("[texdump] frame %ld: %lu color targets", g_td_frame, (unsigned long)g_td_list.count);
     // DM_NVN_TEXRAW=index,...: save raw bytes by texture index (including 3D; file: %d in the path is replaced with the index, suffix .raw, first-line text header: width height depth format bytes-per-row)
+    char info[21 * TEXINFO_MAX];   // Expand the selection for this dump only. A later dump can have more matches.
     for (const char *q = getenv("DM_NVN_TEXRAW"); q && *q; q = strchr(q, ',') ? strchr(q, ',') + 1 : q + strlen(q)) {
         if (!strncmp(q, "info", 4)) {   // DM_NVN_TEXRAW=info: the textures remembered by DM_NVN_TEXINFO
-            static char buf[256]; size_t o = 0; for (int i = 0; i < g_texinfo_n; i++) o += snprintf(buf + o, sizeof buf - o, "%s%llu", i ? "," : "", (unsigned long long)g_texinfo_ser[i]);
-            if (o) { static char env[300]; snprintf(env, sizeof env, "%s", buf); setenv("DM_NVN_TEXRAW", env, 1); q = getenv("DM_NVN_TEXRAW"); MLOG("[texraw] info → %s", q); } else continue;
+            uint64_t selected[TEXINFO_MAX];
+            os_unfair_lock_lock(&g_texinfo_lk);
+            int n = g_texinfo_n; memcpy(selected, g_texinfo_ser, sizeof selected);
+            os_unfair_lock_unlock(&g_texinfo_lk);
+            if (!n) continue;
+            size_t o = 0; for (int i = 0; i < n; i++) o += snprintf(info + o, sizeof info - o, "%s%llu", i ? "," : "", (unsigned long long)selected[i]);
+            q = info; MLOG("[texraw] info → %s", q);
         }
         uint64_t ser = (uint64_t)atoll(q); id o = tex_get(ser);
         id<MTLTexture> t = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : o;

@@ -2021,6 +2021,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Check:** `t_ldn` (ASan/UBSan and TSan) holds the station thread with a `SyncNetwork` just read while `Disconnect` stops it and while `Connect` gives up, then checks the state, `GetNetworkInfo`, the room's peers, the signals and that the next `Connect` joins.
 - **Found on:** reading the code; no game is known to show it.
 
+### Local wireless: a player who stops reading
+
+- **Symptom:** under `DM_NETWORK=lan`, one player's app is suspended, or stops for another reason, while its connection stays open. After some hundred changes of the host's data, most further changes reach the players who joined after it half a second late, or a second with two such players. Scans, joins and `DestroyNetwork` wait as long, and that player never leaves the room or frees its place.
+- **Cause:** the access point has one thread for everything. `ldn_send_tcp` waits up to 500 ms for room in a full socket, and `ldn_ap_broadcast_sync` ignored that it had failed: the station stayed accepted, without that `SyncNetwork`, and the later ones waited for it again (on a Mac's loopback, 100 updates took 40 s). Nothing else removes it: its connection is still open, and the 5 s limit is only for stations not yet accepted. It takes a full socket on both sides, about 900 updates of 580 bytes on a Mac's loopback.
+- **Fix:** when the send fails, `ldn_ap_broadcast_sync` ends the connection with `shutdown`. The next `poll` reports the hang-up, and `ldn_ap_drop_client` removes the node and tells the others, as for any lost connection. It is not called right there because it broadcasts too. The 500 ms stay, so a slow station that reads again in that time keeps its place. An app that comes back later reads what was sent before, then the end of the connection: state `Station`, disconnect reason 4, and it can join again. A `SyncNetwork` is never cut in half: Darwin's `SO_SNDLOWAT` is 2048, as large as the largest packet, so a non-blocking send takes all of it or nothing. A host whose data does not change sends nothing and so does not notice such a player.
+- **Check:** `t_ldn` (ASan/UBSan and TSan) lets one station read nothing until the host waits for it and then go on (it stays, with the newest data), and then stops two for good: both leave, the host waits once for each, the last station is told, the place is free, and the two find the room lost when they read again.
+- **Found on:** reading the code; no game is known to show it.
+
 ### Network mode: the game's sockets on the host's own
 
 - **Symptom:** with every socket served inside the process, a game's LAN mode finds no other console: `Socket` works, but nothing it sends leaves the Mac, and `nifm` reports no network, so a LAN menu stays empty or refuses to open.

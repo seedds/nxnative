@@ -90,6 +90,13 @@
 - **Check:** `test_nsp_nup` covers survey, disk sizing and image packing with two program directories and a separate add-on.
 - **Found on:** [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](../../dm/games/040074F013262001/README.md), 3.0.0, program 1.
 
+### Unpacking a NUP shows a bare byte count
+
+- **Symptom:** `unpack v0 · unpacking` shows a number such as `8,284,518,369` without a unit, total or percentage. In `--progress json` the count has an empty `unit` and a null `total`.
+- **Cause:** `extract_nup` gave the estimated size to the stage. Starting a step clears the counters, and the poll of `RomFS.img.part` supplied only the number of bytes written.
+- **Fix:** pass the same byte unit and size estimate to the step. The disk space check already computed the size.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) 1.8.0 on the Mac.
+
 ### A completed build still needs its original package or NUP
 
 - **Symptom:** after a successful build, removing the original NSPs or NUP saves tens of gigabytes, but the next `build_ipa_from_nsp.py` run asks for `prod.keys` or reports no package. The build already holds the complete `extract/v*/ExeFS` and `RomFS.img` that the game runs from.

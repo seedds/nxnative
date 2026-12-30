@@ -210,6 +210,7 @@ static int apply_kv(prof_pool_t *pool, dm_game_t *g, unsigned *req, const char *
     else if (!strcmp(k, "fps_hold")) { if (!parse_int(v, &iv)) return 0; g->fps_hold = iv; }
     else if (!strcmp(k, "ue_texture_pool")) { if (!parse_int(v, &iv)) return 0; g->ue_texture_pool = iv; }
     else if (!strcmp(k, "ue_fps_cvar")) g->ue_fps_cvar = pool_dup(pool, v);
+    else if (!strcmp(k, "mcsm_scene_motion")) { if (!parse_int(v, &iv) || (iv != 0 && iv != 1)) return 0; g->mcsm_scene_motion = iv; }
     else if (!strcmp(k, "present_snap")) { if (!parse_int(v, &iv)) return 0; g->present_snap = iv; }
     else if (!strcmp(k, "shared_font_ttf")) { if (!parse_int(v, &iv)) return 0; g->shared_font_ttf = iv; }
     else if (!strcmp(k, "pad_layout")) { if (!parse_int(v, &iv)) return 0; g->pad_layout = iv; }

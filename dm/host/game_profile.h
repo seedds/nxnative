@@ -51,6 +51,7 @@ typedef struct {
     int ue_texture_pool;
     const char *ue_fps_cvar;
     int present_snap;
+    int mcsm_scene_motion;
     int shared_font_ttf;   // -1 = unset (auto by SDK), 0 = bfttf, 1 = ttf
     int pad_layout;
     int opmode;
@@ -158,6 +159,7 @@ __attribute__((weak)) void dm_game_set_override(const dm_game_t *g) { (void)g; }
 #define DM_GAME_FPS_HOLD            (dm_game_cur()->fps_hold)
 #define DM_GAME_UE_TEXTURE_POOL     (dm_game_cur()->ue_texture_pool)
 #define DM_GAME_UE_FPS_CVAR         (dm_game_cur()->ue_fps_cvar)
+#define DM_GAME_MCSM_SCENE_MOTION    (dm_game_cur()->mcsm_scene_motion)
 #define DM_GAME_PRESENT_SNAP        (dm_game_cur()->present_snap)
 #define DM_GAME_SHARED_FONT_TTF     (dm_game_cur()->shared_font_ttf)
 #define DM_GAME_PAD_LAYOUT          (dm_game_cur()->pad_layout)

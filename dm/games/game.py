@@ -322,6 +322,7 @@ def resolve_profile(g):
         'ue_texture_pool': int(utp),
         'ue_fps_cvar': ufc,
         'present_snap': int(ps == 'on'),
+        'mcsm_scene_motion': int(g.get('mcsm_scene_motion', '0')),
         'shared_font_ttf': int(sf == 'ttf') if has_sf else None,
         'pad_layout': ('simple', 'full', 'touch').index(pl),
         'opmode': int(om == 'console'),
@@ -348,7 +349,7 @@ _TSV_SCALAR_KEYS = (
     'args', 'env', 'launch_param', 'mem_39bit', 'stdalloc_cap',
     'snowdrop_large', 'snowdrop_512k', 'snowdrop_64k', 'present_display',
     'core_preempt', 'fps_target', 'fps_max', 'fps_hold',
-    'ue_texture_pool', 'ue_fps_cvar', 'present_snap', 'pad_layout',
+    'ue_texture_pool', 'ue_fps_cvar', 'present_snap', 'mcsm_scene_motion', 'pad_layout',
     'opmode', 'perf_boost', 'shader_key_skip_off', 'shader_key_skip_len',
     'invalidate_wait', 'upscaler_keys', 'upscaler_n',
 )

@@ -1,0 +1,42 @@
+# I am an Air Traffic Controller AIRPORT HERO Centrair 20TH ANNIVERSARY, Switch update 1.0.7 (v458752).
+# Unity 2022.3.33f1 IL2CPP, FMOD, Nintendo SDK 18.3.2, NVN.
+
+# ---- Identity ----
+title_id	01004D8020468000
+program_id	01004D8020468000
+
+# ---- App ----
+name	I am an Air Traffic Controller AIRPORT HERO Centrair 20TH ANNIVERSARY
+ipa	IAmAnAirTrafficControllerAirportHeroCentrair20th.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.0.7	main=1bd5b3f620b769f0b812ac76bfa2c8eb	subsdk0=14765b1d77b12d8654ea87a61c65e2b1	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/model_port_other_assets_all.bundle
+zip_store	.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. Unity allocates through SDK address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Limit the SDK StandardAllocator reservation (3.14 GiB requested, ~0.12 GiB mapped at boot) so Unity's own regions fit inside the 4.375 GiB compact iPhone alias layout.
+stdalloc_cap	0x40000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	I am an Air Traffic Controller AIRPORT HERO Centrair 20TH ANNIVERSARY shaders
+
+# The game calls nvnDeviceSetDepthMode with near = 0 at startup; build offline pipeline bases for that mode.
+depth_mode	zero
+
+# Menus run at 60 fps and stages switch QualitySettings.vSyncCount to 2 (30 fps).
+fps_target	60

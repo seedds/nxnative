@@ -37,6 +37,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 | Now → goal | Locator | Patch | Purpose | Status | Evidence | Games | Where | Why |
 |---|---|---|---|---|---|---|---|---|
+| `build` → `game` | `fixed` | Minecraft: Story Mode velocity and motion blur policy | MetalFX presentation | gap | checked: the Mac build of Minecraft: Story Mode 1.0.0 | 1 | [Minecraft: Story Mode - The Complete Adventure](../../dm/games/010059C002AC2000/README.md) | the original game shares a camera decision between velocity and motion blur |
 | `game` → `engine` | `structural` | Pokémon Sword and Shield interned path lifetime | race | blocked: only Sword 1.3.2 verified so far; Shield, Sword 1.0.0 and other Game Freak titles remain unchecked | checked: Sword 1.3.2 on Mac, including the path vtables, shared reference count, final release and both removal paths | 2 | [Pokémon Shield](../../dm/games/01008DB008C2C000/README.md); [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) | The file loader can acquire a path whose last owner has already started destruction. Treat an expired entry as a miss and preserve any replacement. |
 | `game` → `engine` | `structural` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
 | `game` → `engine` | `structural` | DXVK D3D11 feature-level predicates | runtime | blocked: only Trails from Zero 1.5.8 verified so far (1.0.2 predates this DXVK checker); moving to engine_patches.py requires checking another DXVK title | checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8; 1.5.8 structural match and rewrite parity verified offline | 1 | [The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md) | DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; structural matching skips unsupported predicates without hardcoding main offsets |
@@ -57,7 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 96 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 96 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -102,6 +103,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural` |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural` |
 | [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 0 | 2 | 0 | 0 | `game` ×2 | `structural` |
+| [Minecraft: Story Mode - The Complete Adventure](#minecraft-story-mode---the-complete-adventure) | 0 | 0 | 0 | 0 | 1 | `build` → `game` | `fixed` |
 | [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` | `structural` |
 | [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
@@ -594,6 +596,15 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **anchored stub** (`structural`, `main` of builds without STUBS): offline skin verification skips empty entitlement set: UVerifyOfflineLoadoutsAreEntitledState::OnEnter via Unreal class registration, on the reviewed builds `+0x1a0` in it
 - **anchored stub** (`structural`, `main` of builds without STUBS): lobby disconnect null-player guard: URecentlyLeftUserSubsystem::HandleControllerConnectionChange via Unreal class registration, on the reviewed builds `+0x198` in it
+
+### Minecraft: Story Mode - The Complete Adventure
+
+[Minecraft: Story Mode - The Complete Adventure](../../dm/games/010059C002AC2000/README.md), `010059C002AC2000`.
+
+- **`build` → `game`**, MetalFX presentation, gap, checked: the Mac build of Minecraft: Story Mode 1.0.0: Minecraft: Story Mode velocity and motion blur policy. The original game shares a camera decision between velocity and motion blur
+
+- **1.0.0 `main`** `c0301155…`
+  - host [loader.c:1317](../../dm/host/loader.c#L1317): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 

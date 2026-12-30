@@ -45452,8 +45452,18 @@ static struct timespec link_deadline(uint64_t ns);
     // A callback that cannot take a present must not reset the watchdog or count a pacing tick. The next enqueue that hands off the layer may be waiting for a texture.
     if (!g_dm_present_link || g_rescue_mode || atomic_load(&g_covered) || atomic_load(&g_vrr_no_link)) { pthread_mutex_unlock(&g_pq_mu); return; }
     g_link_probe_at = 0;   // the tried link called back: off probation
-    if (g_stall_t0) { uint64_t since = dm_focus_in_since(), t = now_ns();
-        MLOG("display link recovered: stalled %.0f ms (%.0f ms of it active), fallback dropped %llu frames (stall #%llu)", (t - g_stall_t0) / 1e6, (t - (g_stall_t0 > since ? g_stall_t0 : since)) / 1e6, (unsigned long long)g_stall_drop, (unsigned long long)g_stall_n); g_stall_t0 = 0; }
+    if (g_stall_t0) {
+        int active = link_watchdog_active();
+        uint64_t since = dm_focus_in_since(), t = now_ns();
+        char status[64] = "watchdog inactive at recovery";
+        if (active) {   // Losing focus leaves the last activation timestamp in place.
+            uint64_t from = g_stall_t0 > since ? g_stall_t0 : since;
+            snprintf(status, sizeof status, "last %.0f ms in focus", (t - from) / 1e6);
+        }
+        MLOG("display link recovered: stalled %.0f ms (%s), fallback dropped %llu frames (stall #%llu)",
+             (t - g_stall_t0) / 1e6, status, (unsigned long long)g_stall_drop, (unsigned long long)g_stall_n);
+        g_stall_t0 = 0;
+    }
     pthread_mutex_unlock(&g_pq_mu);
     double vp = g_link_vperiod, tick_time = update.targetPresentationTimestamp;
     if (vp > 0) {   // virtual ticks: only the refresh nearest each slot of a steady clock at the wanted rate counts (link_range)

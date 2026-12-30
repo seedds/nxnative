@@ -167,10 +167,10 @@ class Json(unittest.TestCase):
             self.assertEqual(progress, [
                 ('building', 0, 9591, 'pairs', None),
                 ('building', 1000, 9591, 'pairs', 8591 * 120 / 1000),
-                ('building', 9591, 9591, 'pairs', 0.0),
+                ('building', 9591, 9591, 'pairs', None),
                 ('prewarming', 0, 14189, 'lines', None),
                 ('prewarming', 2000, 14189, 'lines', 12189 * 10 / 2000),
-                ('prewarming', 14189, 14189, 'lines', 0.0),
+                ('prewarming', 14189, 14189, 'lines', None),
             ])
             # Cached pairs skip straight to prewarming; an empty prewarm list emits no count or step change
             self.out.seek(0); self.out.truncate(0)
@@ -236,6 +236,55 @@ class Json(unittest.TestCase):
         es = self.events()
         self.assertEqual([es[-2][k] for k in ('done', 'frac')], [3, 0.99])
         self.assertEqual(es[-1]['ev'], 'stage_end')
+
+    def test_stale_eta_expires_once_in_json(self):
+        with mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+            self.prog.stage('rewrite', done=0, total=4, unit='modules')
+            self.now += 18
+            self.prog.set(done=3)
+            self.assertEqual(self.events('progress')[-1]['eta'], 6.0)
+            # Before expiry, ticking does not emit extra progress events.
+            self.now += 3
+            self.prog._tick(OneTick())
+            self.assertEqual(len(self.events('progress')), 2)
+            # Once the 6 s forecast passes, the ticker clears eta exactly once.
+            self.now += 3
+            self.prog._tick(OneTick())
+            self.prog._tick(OneTick())
+            ps = self.events('progress')
+            self.assertEqual([(p['done'], p['eta']) for p in ps], [(0, None), (3, 6.0), (3, None)])
+            # A later count after expiry computes a fresh ETA; ending after expiry skips a redundant eta: null before stage_end.
+            self.prog.stage('compile', done=0, total=10, unit='batches')
+            self.now += 10
+            self.prog.set(done=1)
+            self.assertEqual(self.events('progress')[-1]['eta'], 90.0)
+            self.now += nsp.Progress.ETA_WINDOW   # 60 s without progress expires a long forecast too
+            self.prog._tick(OneTick())
+            self.assertIsNone(self.events('progress')[-1]['eta'])
+            self.now += 10
+            self.prog.set(done=2)   # (t0, 0) falls out of the 60 s window: 1 batch in 70 s → 8 left = 560 s
+            self.assertEqual(self.events('progress')[-1]['eta'], 560.0)
+            self.now += nsp.Progress.ETA_WINDOW
+            self.prog.end()
+            es = self.events()
+            self.assertEqual([(e['ev'], e.get('done'), e.get('eta')) for e in es[-2:]],
+                             [('progress', 2, 560.0), ('stage_end', None, None)])
+
+    def test_unchanged_polls_do_not_refresh_eta_samples(self):
+        with mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+            self.prog.stage('extract', done=0, total=10, unit='B')
+            for _ in range(70):
+                self.now += 1
+                self.prog.set(done=0)   # repeated unchanged polls keep the original (t0, 0) sample
+            self.now += 10
+            self.prog.set(done=2)
+            # 2 units in 80 s → 8 units left = 320 s
+            self.assertEqual(self.events('progress')[-1]['eta'], 320.0)
+            for _ in range(nsp.Progress.ETA_WINDOW):
+                self.now += 1
+                self.prog.set(done=2)   # polling the same count cannot keep the ETA alive past ETA_WINDOW
+            ps = self.events('progress')
+            self.assertEqual([(p['done'], p['eta']) for p in ps], [(0, None), (2, 320.0), (2, None)])
 
     def test_no_prompt(self):
         with mock.patch.object(nsp, 'in_ipython', return_value=True), mock.patch('builtins.input') as inp:
@@ -490,6 +539,13 @@ class HumanModes(unittest.TestCase):
             self.assertLess(len(pw_line), 80)
             self.assertIn('1/3', pw_line)
             self.assertIn('ETA 1:00', pw_line)
+            # Between counts, ETA counts down and disappears once its forecast passes or reaches ETA_WINDOW, and when done >= total.
+            clock.return_value = 640
+            self.assertIn('ETA 0:50', prog._line(prog.cur, 80))
+            clock.return_value = 690
+            self.assertNotIn('ETA', prog._line(prog.cur, 80))
+            prog.set(done=3)
+            self.assertNotIn('ETA', prog._line(prog.cur, 80))
 
     def test_lines(self):
         for mode in ('bar', 'lines', 'off'):

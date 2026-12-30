@@ -160,6 +160,7 @@ class Progress:
     (for output piped to a file); off = only each stage's start and end lines. Counters come from set(), or from a poll function that runs in a thread of its own (it may walk a big folder) and returns set()'s arguments.
     Messages go through say(), which prints them above the live line. json (for a program that shows the build) = one JSON object per stdout line instead: the events stage, step, progress, stage_end, say, shaders_stale and game;
     a count change goes out at most every JSON_INTERVAL seconds (the ticker sends one held back), any other change at once"""
+    ETA_WINDOW = 60
     SPIN, BLOCKS, POLL, JSON_INTERVAL = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏', ' ▏▎▍▌▋▊▉', 1.0, 0.5
 
     def __init__(self, mode='off'):
@@ -176,7 +177,7 @@ class Progress:
         with self.lock:
             self.end()
             self.k += 1; now = time.time()
-            self.cur = types.SimpleNamespace(name=name, step=step, unit='', total=None, done=None, est=False, note='', t0=now, hist=collections.deque(), beat=now, pstop=None, jlast=None, jstate=None)
+            self.cur = types.SimpleNamespace(name=name, step=step, unit='', total=None, done=None, est=False, note='', t0=now, hist=collections.deque(), beat=now, pstop=None, jlast=None, jstate=None, jeta=None)
             if self.mode == 'json':
                 self._json({'ev': 'stage', 'k': self.k, 'n': self.n, 'name': name, 'step': step, 't': round(now, 3)})
             elif self.mode != 'bar': self._out(f'[{clock()}] [{self.k}/{self.n}] {name}' + (f' · {step}' if step else '') + ' …')
@@ -209,21 +210,23 @@ class Progress:
             if total is not None: st.total = total
             if est is not None: st.est = est
             if note is not None: st.note = note
-            if done is not None:
+            if done is not None and done != st.done:
                 st.done = done; now = time.time(); st.hist.append((now, done))
-                while len(st.hist) > 2 and st.hist[1][0] < now - 60: st.hist.popleft()   # the ETA follows the rate of the last minute
+                while len(st.hist) > 2 and st.hist[1][0] < now - self.ETA_WINDOW: st.hist.popleft()   # the ETA follows the rate of the last minute
             if self.mode == 'json': self._json_progress(st)
 
     def _json_progress(self, st, force=False):   # a progress event when anything changed; a count change alone waits JSON_INTERVAL unless forced (the caller holds the lock)
         state = (st.step, st.total, st.unit, st.est, st.note, st.done)
-        if state == st.jstate: return
+        eta = self._eta(st)
+        expired = st.jeta is not None and eta is None
+        if state == st.jstate and (force or not expired): return   # clear a stale ETA once, unless stage_end follows
         now = time.monotonic()
         if not force and st.jstate is not None and state[:-1] == st.jstate[:-1] and now - st.jlast < self.JSON_INTERVAL: return
-        st.jlast, st.jstate = now, state
+        st.jlast, st.jstate, st.jeta = now, state, eta
         self._json({'ev': 'progress', 'k': self.k, 'name': st.name, 'step': st.step, 'done': st.done, 'total': st.total,
                     'unit': st.unit, 'est': st.est, 'note': st.note,
                     'frac': min(st.done / st.total, 0.99) if st.total and st.done is not None else None,
-                    'eta': self._eta(st), 'elapsed': round(time.time() - st.t0, 3)})
+                    'eta': eta, 'elapsed': round(time.time() - st.t0, 3)})
 
     def _json(self, obj):   # one JSON object per stdout line (a message's newlines are escaped)
         obj.setdefault('t', round(time.time(), 3))
@@ -268,7 +271,10 @@ class Progress:
         if not st.total or len(st.hist) < 2: return None
         (t1, d1), (t2, d2) = st.hist[0], st.hist[-1]
         if t2 - t1 < 3 or d2 <= d1: return None
-        return max(st.total - st.done, 0) * (t2 - t1) / (d2 - d1)
+        left = (st.total - d2) * (t2 - t1) / (d2 - d1)
+        age = max(0, time.time() - t2)
+        if age >= self.ETA_WINDOW or age >= left: return None
+        return left - age
 
     def _fields(self, st):   # (head, fraction done or None, count, note, times)
         head = f'[{self.k}/{self.n}] {st.name}' + (f' · {st.step}' if st.step else '')

@@ -320,6 +320,13 @@
 - **Fix:** `metallib()` runs from the files' common folder with relative paths and an absolute output path, so the command length no longer depends on the work folder's name.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md), with its dump in a folder named after both games of the cartridge. Applies to every Vulkan game's shader step.
 
+### The build keeps showing the same ETA
+
+- **Symptom:** the rewrite still shows `ETA 0:06` at 31, 61 and 91 seconds, with three of four modules finished. The last module finishes at 119 seconds.
+- **Cause:** `Progress._eta` projected the time left at the last count. Redrawing the line reused that value, and polling the same count could move the sample time forward without any work finishing.
+- **Fix:** sample changes in the count, subtract the time since the last change and hide the estimate once its predicted finish passes or its last sample is a minute old. The next count can give a new estimate. JSON sends a single `eta: null` update when the estimate expires.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game) 1.8.0, Mac development build on an M5 Pro.
+
 ### Pipeline compilation estimates hours until the merge
 
 - **Symptom:** after 11 of 293 batches the build estimated 2 h 29 min until the merge. The remaining batches took 14 min 36 s, and concurrent compute workers occasionally glued two status lines together, dropping ready counts.

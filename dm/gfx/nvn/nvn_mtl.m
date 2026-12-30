@@ -44619,6 +44619,8 @@ static fx_state g_fx_present;   // only the present thread encodes or replaces t
 static id<MTL4Compiler> g_fx_comp;
 static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
 static int fg_on(void); static double fg_fixed_scale(void);
+static int mc_fg_screen(void);
+static int mc_fg_period(double period, int rate, double tick);
 static int fx_mode(void) {
     if (g_fx_mode >= 0) return g_fx_mode;
     const char *e = getenv("DM_PRESENT_UPSCALE"); int v = 0;
@@ -45721,7 +45723,7 @@ static struct timespec link_deadline(uint64_t ns);
     int submitted; uint64_t s0 = now_ns();
     ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v);
     uint64_t p0 = now_ns(), a0 = g_present_alloc_wait_ns;
-    int gen = it.gen && it.gen_src && hold_ticks >= 2;
+    int gen = it.gen && it.gen_src && (mc_title() ? hold_ticks == 2 && mc_fg_period(it.period, rate, tick_period) : hold_ticks >= 2);
     @autoreleasepool {
         id<MTLTexture> show_src = nil;
         if (gen) {
@@ -45887,7 +45889,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     if (!g_present_link_env && want && tgt == 30 && !vrr120 && link_30hz() && !fg_on()) want = 3;   // 30 Hz power-saving mode when the link rate is automatic (not with frame generation, which shows a frame on every 60 Hz tick)
     // The game still acquires once per 60 Hz period. Reserve the other tick for FG,
     // including in a window on a fixed-rate display. Preserve an explicit link choice.
-    if (!g_present_link_env && want == 1 && tgt == 60 && fg_on() && front_screen_max_fps() >= 120) want = 2;
+    if (!g_present_link_env && want == 1 && tgt == 60 && mc_title() && fg_on() && mc_fg_screen()) want = 2;
     if (!g_present_link_env && want && (tgt == 40 || tgt == 120)) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps
     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
     int vrr_keep_link = want == 1 && vrr120 && (fg_on() || mtl_vrr_fps() > 0);

@@ -31,6 +31,18 @@ static inline double nvn_link_tick_period(int rate, double vperiod, int screen_h
     return 1.0 / (double)rate;
 }
 
+// The 60→120 experiment uses a native fixed 120 Hz screen, without virtual ticks.
+static inline int nvn_fg_120_screen(int target, int native, int active, int vrr) {
+    return target == 60 && native == 120 && active == 120 && !vrr;
+}
+
+static inline int nvn_fg_120_period(double period, int rate, double tick) {
+    // The game period is truncated to whole nanoseconds by present_period.
+    const double native_tick = 1.0 / 120.0;
+    return rate == 120 && tick >= native_tick - 1e-9 && tick <= native_tick + 1e-9 &&
+           period >= 2.0 * tick - 1e-9 && period <= 2.0 * tick + 1e-9;
+}
+
 // Whether a screen running at `screen_hz` (0 = unknown) is too slow to pace or FIFO-present frames targeting `target_hz`
 // (at most half the target rate, e.g. a 30 Hz AirPlay receiver or 30 Hz HDMI display for a 60 fps game).
 // Displays at 47.95 / 48 / 50 Hz keep 1:1 display-link pacing without frame-drop judder, and 30 fps games on a 30 Hz

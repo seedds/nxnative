@@ -10,6 +10,8 @@ The dedicated Metal kernel converts normalized distance to device depth and proj
 
 With MetalFX Temporal and Apple interpolation enabled, the scaler reconstructs real frames at 2560×1440. The interpolator uses two such frames and 1280×720 depth and motion with a 2× motion scale. Generated frames bypass spatial upscaling. The host resets history after camera discontinuities and falls back to real frames if camera or depth data is missing. No custom frame synthesis fallback is used for this title.
 
+The 60 to 120 fps path requires a 60 fps target, a fixed display with native and active refresh at 120 Hz, and a real-frame hold of exactly two 120 Hz display-link ticks (allowing the nanosecond truncation of the hold). The display link checks the match again before showing a queued generated frame. Otherwise the game can keep Temporal and its real-frame history without allocating interpolation output or encoding synthesis. This experiment retains the existing default frame-generation cadence for other titles.
+
 ## Velocity before motion blur
 
 In Episode 8 the velocity draws bind fragment programs `77cfb6906929b4c8_b` and `b991e72f5ed02399_b`. The post-processing pass `8986e286e641bd18_b` reads the resulting RGBA8 texture. Its serial changes and the same allocation has other uses. Do not sample it at presentation.

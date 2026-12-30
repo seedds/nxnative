@@ -39,6 +39,15 @@ static id<MTL4FXFrameInterpolator> mc_interpolator(int k, int pk) {
         MLOG("MCSM: MTL4FXFrameInterpolator camera reprojection, colors/output %lux%lu, depth/motion %lux%lu",
              (unsigned long)d.outputWidth, (unsigned long)d.outputHeight, (unsigned long)d.inputWidth, (unsigned long)d.inputHeight);
     }
+    if (!mc_slots[k].mid) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:col.pixelFormat
+            width:col.width height:col.height mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        mc_slots[k].mid = [g_dev newTextureWithDescriptor:d];
+        if (!mc_slots[k].mid) return nil;
+        snap_res_add(mc_slots[k].mid);
+    }
     if (!g_snap[k].gen) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:col.pixelFormat width:col.width height:col.height mipmapped:NO];
         d.storageMode = MTLStorageModePrivate;
@@ -119,8 +128,8 @@ static int mc_prepare(int k, id<MTLTexture> c) {
         mc_slots[k].camera = [g_dev newBufferWithLength:sizeof mc_camera + 16 options:MTLResourceStorageModeShared];
         mc_slots[k].stats = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
         if (!mc_slots[k].args || !mc_slots[k].camera || !mc_slots[k].stats) { mc_failed=1; return 0; }
-        id<MTLTexture> surfaces[5];
-        for (int j=0;j<5;j++) {
+        id<MTLTexture> surfaces[4];
+        for (int j=0;j<4;j++) {
             int scale=j>=3 && mc_temporal()?2:1;
             MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:j==2?MTLPixelFormatR8Unorm:c.pixelFormat
                 width:c.width*scale height:c.height*scale mipmapped:NO];
@@ -131,9 +140,9 @@ static int mc_prepare(int k, id<MTLTexture> c) {
             surfaces[j]=[g_dev newTextureWithDescriptor:td];
             if (!surfaces[j]) { mc_failed=1; return 0; }
         }
-        for(int j=0;j<5;j++) snap_res_add(surfaces[j]);
+        for(int j=0;j<4;j++) snap_res_add(surfaces[j]);
         mc_slots[k].clean=surfaces[0]; mc_slots[k].overlay=surfaces[1]; mc_slots[k].mask=surfaces[2];
-        mc_slots[k].shown=surfaces[3]; mc_slots[k].mid=surfaces[4];
+        mc_slots[k].shown=surfaces[3];
         snap_res_add(mc_slots[k].camera); snap_res_add(mc_slots[k].stats);
         mc_slots[k].out = t[0]; mc_slots[k].motion = t[1]; mc_slots[k].z = t[2];
         for (int i = !mc_temporal(); i < 3; ++i) snap_res_add(t[i]);

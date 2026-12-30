@@ -58,6 +58,19 @@ int main(void) {
     CHECK(NEAR(nvn_link_tick_period(60, 0, 144, 1), T60), "VRR non-multiple screen without virtual ticks keeps 1/rate");
     CHECK(nvn_link_tick_period(0, 0, 60, 0) == 0, "zero rate returns 0");
 
+    CHECK(nvn_fg_120_screen(60, 120, 120, 0), "native fixed 120 Hz allows 60 fps");
+    CHECK(!nvn_fg_120_screen(60, 144, 120, 0) && !nvn_fg_120_screen(60, 165, 165, 0),
+          "higher nonmatching physical refresh rates are rejected");
+    CHECK(!nvn_fg_120_screen(60, 120, 60, 0) && !nvn_fg_120_screen(60, 120, 120, 1),
+          "current 60 Hz and variable refresh are rejected");
+    CHECK(!nvn_fg_120_screen(30, 120, 120, 0) && !nvn_fg_120_screen(40, 120, 120, 0) &&
+          !nvn_fg_120_screen(120, 120, 120, 0), "other source targets do not activate the experiment");
+    CHECK(nvn_fg_120_period(16666666 / 1e9, 120, 1.0 / 120.0), "two ticks accept nanosecond truncation");
+    CHECK(!nvn_fg_120_period(1.0 / 40.0, 120, 1.0 / 120.0) &&
+          !nvn_fg_120_period(1.0 / 120.0, 120, 1.0 / 120.0) &&
+          !nvn_fg_120_period(1.0 / 60.0, 60, 1.0 / 60.0) &&
+          !nvn_fg_120_period(0.0167, 120, 1.0 / 120.0), "odd, single, slower and fractional ticks are rejected");
+
     // Slow-screen decoupling predicate (nvn_screen_too_slow, nvn_period_hz)
     CHECK(!nvn_screen_too_slow(60, 0) && !nvn_screen_too_slow(60, 60) && !nvn_screen_too_slow(60, 120), "unknown, 60 Hz, and 120 Hz screens are not too slow for 60 fps");
     CHECK(!nvn_screen_too_slow(60, 48) && !nvn_screen_too_slow(60, 50), "48 Hz and 50 Hz screens keep 1:1 display-link pacing");

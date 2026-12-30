@@ -15,7 +15,20 @@ static id<MTLTexture> g_fi_depth;
 static int g_fi_clear;
 static uint64_t g_fi_seq;
 static double g_fi_period;
-static int fg_on(void) {
+// Limit the experiment to native fixed 120 Hz timing. No virtual cadence on
+// 144/165 Hz screens, and no automatic 120 Hz request for other game targets.
+static int mc_fg_screen(void) {
+    const char *link = getenv("DM_PRESENT_LINK");
+    if (link && atoi(link) != 2) return 0;
+    return nvn_fg_120_screen(mtl_fps_target(), front_screen_capable_fps(),
+                             front_screen_max_fps(), front_screen_variable_refresh());
+}
+
+static int mc_fg_period(double period, int rate, double tick) {
+    return mc_fg_screen() && nvn_fg_120_period(period, rate, tick);
+}
+
+static int fg_requested(void) {
     if (g_fg_mode >= 0) return g_fg_mode;
     const char *e = getenv("DM_FRAMEGEN"); int v = e && atoi(e) > 0;
     int sup = g_q4 != nil;
@@ -34,6 +47,10 @@ static int fg_on(void) {
         MLOG("frame generation: %s, 30 to 60 or 60 to 120 on a 120 Hz link", g_fg_apple ? "Apple MetalFX requested" : "nxnative");
     }
     return g_fg_mode = v;
+}
+
+static int fg_on(void) {
+    return fg_requested() && (!mc_title() || (mc_temporal() && mc_fg_screen()));
 }
 
 // Formats compute shaders can write directly (shader write; sRGB swapchains are normalized to their non-sRGB storage format in snap_take via present_raw_src).
@@ -426,13 +443,21 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed, doubl
 // Synthesis entry point called by snap_take right after copying slot k.
 static void fg_snap_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
     g_snap[k].gen_ok = 0;
-    // present_period truncates to whole nanoseconds. Require two usable ticks:
-    // a forced 120 Hz link on a 60 Hz panel cannot display an intermediate frame.
-    int high_rate = mtl_link_rate() == 120 && front_screen_max_fps() >= 120 &&
-                    period + 1e-9 >= 2.0 * nvn_link_tick_period(120, g_link_vperiod, front_screen_max_fps(), front_screen_variable_refresh()) &&
-                    nvn_period_hz(period) == 60;
-    int gen_period = fg_on() && (period > 0.025 || high_rate);
-    if (mc_title()) { mc_render(cb, k, pk, period, gen_period); mc_composite(cb,k); return; }
+    if (mc_title()) {
+        int rate = mtl_link_rate();
+        double tick = nvn_link_tick_period(rate, g_link_vperiod, front_screen_max_fps(), front_screen_variable_refresh());
+        int synth = fg_on() && mc_fg_period(period, rate, tick);
+        static int previous = -1;
+        if (fg_requested() && synth != previous) {
+            MLOG("MCSM: Apple interpolation cadence %s (screen %d/%d Hz, link %d Hz, hold %.6f ms)",
+                 synth ? "matched" : "inactive", front_screen_max_fps(), front_screen_capable_fps(), rate, period * 1000);
+            previous = synth;
+        }
+        if (synth || mc_temporal()) { mc_render(cb, k, pk, period, synth); mc_composite(cb, k); }
+        else g_fg_warm = 0;
+        return;
+    }
+    int gen_period = fg_on() && period > 0.025;
     int timed = gen_period && g_fg_heap != nil;
     if (!fgw_pyramid(cb, k, timed)) { g_fg_warm = 0; return; }
     if (gen_period) fgw_encode(cb, k, pk, timed, period, gen_period); else g_fg_warm = 0;

@@ -1234,7 +1234,7 @@ static void tex_image(tex_t *t, GLenum target, GLint level, GLint ifmt, int f, u
     level_t *l = &t->pend[face][level]; lv_free(l);
     *l = (level_t){conv, pitch, pitch * fmt_rows(f, h) * depth, w, h, depth};
     int faces = t->target == GL_TEXTURE_CUBE_MAP ? 6 : 1, all = 1;
-    for (int k = 0; k < faces; k++) all &= faces == 1 || t->pend[k][level].data != NULL || (level == 0 && !conv);
+    for (int k = 0; k < faces; k++) all &= faces == 1 || t->pend[k][level].w || (level == 0 && !conv);   // w: given, with or without data
     if (all) t->defined |= 1 << level;
 }
 

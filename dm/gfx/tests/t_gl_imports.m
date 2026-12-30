@@ -408,7 +408,7 @@ static void test_teximage3d_mipmaps(void) {
     h_glDeleteTextures(1, &name);
 }
 
-// What a texture holds after GPU copies. Copies only, no draws, so it also runs with --cpu
+// What a texture holds after GPU copies and level changes. Copies only, no draws, so it also runs with --cpu
 enum { UP_RED = 0xff0000ffu, UP_GREEN = 0xff00ff00u, UP_BLUE = 0xffff0000u, UP_YELLOW = 0xff00ffffu };
 static unsigned g_up_n, g_up_bad;
 static void up_case(const char *what, int n, const uint32_t *got, const uint32_t *want) {
@@ -465,10 +465,25 @@ static void test_mipmap_layers(void) {
     h_glGenerateMipmap(GL_TEXTURE_2D); got[0] = up_texel(t, 0, 2); up_case("glGenerateMipmap again, level 2", 1, got, yellow + 1);
     h_glBindTexture(GL_TEXTURE_2D, 0); h_glDeleteTextures(1, &t);
 }
+// Every level of every face allocated without data and then filled, as FNA and id Tech 4 make a cube map: all levels are there
+static void test_cube_levels(void) {
+    static const uint32_t want[] = {GL_NO_ERROR, 3, UP_RED, UP_GREEN, UP_BLUE};   // the error flag, the level count, a texel of each level
+    for (int empty = 0; empty < 2; empty++) {
+        GLuint name = up_tex(GL_TEXTURE_CUBE_MAP); uint32_t px[16];
+        for (int fill = 0; fill < 2; fill++) for (GLenum f = 0; f < 6; f++) for (int lv = 0; lv < 3; lv++) {
+            const GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + f; const int w = 4 >> lv; up_fill(px, 16, want[2 + lv]);
+            if (!fill) h_glTexImage2D(face, lv, GL_RGBA8, w, w, 0, GL_RGBA, GL_UNSIGNED_BYTE, empty ? NULL : px);
+            else h_glTexSubImage2D(face, lv, 0, 0, w, w, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        }
+        uint32_t got[5] = {h_glGetError()}; for (int lv = 0; lv < 3; lv++) got[2 + lv] = up_texel(name, 5, lv);
+        got[1] = (uint32_t)tex_of(name)->tex.mipmapLevelCount; up_case(empty ? "a cube map, all levels allocated empty and then filled" : "a cube map, all levels given with data", 5, got, want);
+        h_glBindTexture(GL_TEXTURE_CUBE_MAP, 0); h_glDeleteTextures(1, &name);
+    }
+}
 static int test_texture_contents(void) {
     dev_init(); assert(h_glGetError() == GL_NO_ERROR);
-    test_mipmap_layers(); assert(h_glGetError() == GL_NO_ERROR);
-    printf("GL texture layers: %u of %u right\n", g_up_n - g_up_bad, g_up_n); return g_up_bad != 0;
+    test_mipmap_layers(); test_cube_levels(); assert(h_glGetError() == GL_NO_ERROR);
+    printf("GL texture layers and levels: %u of %u right\n", g_up_n - g_up_bad, g_up_n); return g_up_bad != 0;
 }
 
 static void test_packed_uploads(void) {

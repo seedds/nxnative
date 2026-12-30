@@ -3352,6 +3352,15 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `t_gl_imports` (`test_mipmap_layers`, also with `--cpu`): an array, a cube and a volume, and an array and a named texture given again after their mipmaps.
 - **Found on:** reading the code; no game is known to hit it.
 
+### A GL cube map allocated empty keeps only its largest level
+
+- **Symptom:** a mipmapped cube map shimmers or looks too sharp in reflections: the texture has one level. The game allocates every level of every face with `glTexImage2D` without data first and fills them with `glTexSubImage2D` afterwards. No red line: an upload into a level the texture lacks is dropped.
+- **Cause:** `tex_image` counts a cube level as given once all six faces have it, and took the face's data as the sign. A level above 0 without data never counted, so the first `glTexSubImage2D` made the Metal texture with level 0 alone.
+- **Fix:** a face's level counts as given by its size, with or without data.
+- **Limitations:** a 2D texture or cube map whose level 0 is filled *before* its level 1 is allocated still keeps level 0 only, and says so (`[gl] [RED] texture level 1 given after the texture was made with 1 levels: ignored`). No game's log has shown that line. Arrays and volumes keep their levels in that order too ([Multi-level `glTexImage3D` textures](#multi-level-glteximage3d-textures)).
+- **Check:** `t_gl_imports` (`test_cube_levels`, also with `--cpu`): the level count and a texel of every level.
+- **Found on:** reading the code. FNA (FNA3D's OpenGL driver) and id Tech 4's BFG renderer make uncompressed cube maps in this order; no report names it.
+
 ### Extensions a GL renderer checks for, and its ARB names
 
 - **Symptom:** the game aborts about 2 s after `[gl] EGL context: OpenGL 4.5`, before it asks `eglGetProcAddress` for its buffer functions: `game called nn::diag abort: Result 0` with `main+0x26220` in the backtrace, no GL call red, nothing drawn. `main` holds strings such as `GL_ARB_fragment_program not available`.

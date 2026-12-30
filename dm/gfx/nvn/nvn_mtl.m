@@ -46751,7 +46751,10 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
     if (!ev_val && mtl_snap_on()) {
         slot = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n); g_fg_seq++;
         id<MTLTexture> snap_tex = nil;
-        if ((ss = snap_take(src, period, crop, &whole, &snap_tex))) { memset(&snap, 0, sizeof snap); snap.magic = MAGIC('T', 'E', 'X', 0); snap.serial = ss; t = &snap; src = snap_tex; }
+        if ((ss = snap_take(src, period, crop, &whole, &snap_tex))) {
+            PD("X ser=%llu snapshot=%llu", t->serial, ss);
+            memset(&snap, 0, sizeof snap); snap.magic = MAGIC('T', 'E', 'X', 0); snap.serial = ss; t = &snap; src = snap_tex;
+        }
     }
     int slow_rate = period > 0 ? nvn_period_hz(period) : mtl_fps_target();
     int slow_screen = link_screen_slow(slow_rate);

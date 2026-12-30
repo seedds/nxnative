@@ -2159,6 +2159,7 @@ class RuntimeCompilerBundleTest(unittest.TestCase):
         sources = pack_app.runtime_sources()
         source_set = {p.resolve() for p in sources}
         self.assertIn((REPO / 'dm/tools/nso.py').resolve(), source_set)
+        self.assertIn((REPO / 'dm/gfx/tools/dmsh_xlate_bin/THIRD-PARTY-NOTICES.txt').resolve(), source_set)
         expected_xlate = {p.resolve() for p in dmsh_chain.xlate_source_files()}
         self.assertTrue(expected_xlate.issubset(source_set))
         for p in sources:

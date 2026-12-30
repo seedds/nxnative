@@ -658,7 +658,7 @@ int main(void) { @autoreleasepool {
     assert(pc.haptics.attempts == 1 && pc.haptics.engines[0].testPlayer.levels.lastObject.floatValue == 0.6f);
     send_pair(0, 0); drain();
     dm_haptics_apple_controller(0, nil); drain();
-    // Skips another Nintendo product, a synthetic GameController device, a refused open and a dead entry whose 0x48 enable fails (#2237)
+    // Skips another Nintendo product, a synthetic GameController device, a refused open and a dead entry whose neutral report fails (#2237)
     hid_add_vp(0x057E, 0x2006);
     TestHid *proSynth = hid_add_vp(0x057E, 0x2009); proSynth.synthetic = YES;
     TestHid *proRefused = hid_add_vp(0x057E, 0x2009); proRefused.failOpen = YES;
@@ -668,17 +668,17 @@ int main(void) { @autoreleasepool {
     dm_haptics_apple_controller(0, (id)pc1); drain();
     assert(pro_of(0) == proBt && proBt.opens == 1 && proSynth.opens == 0 && proDead.opens == 1 && proDead.closes == 1);
     assert(channels[0].count == 2 && [channels[0][0] isKindOfClass:DmProChannel.class] && pc1.haptics.attempts == 0);
-    // Connect enables vibration with 49-byte subcommand 0x48 01 over Bluetooth
+    // Connect probes with a neutral rumble report, with no subcommand for macOS to mistake for its calibration reply (#4723)
     assert(proBt.reports.count == 1 && proBt.report.length == JC1_REPORT_LEN);
     b = proBt.report.bytes;
-    assert(b[0] == 0x01 && b[1] == 0x00 && !memcmp(b + 2, jc1_neutral_rumble, 8) && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
+    assert(b[0] == 0x10 && b[1] == 0 && !memcmp(b + 2, jc1_neutral_rumble, 8));
     // Second Pro Controller over USB gets its own device and 64-byte reports
     TestHid *proUsb = hid_add_vp(0x057E, 0x2009); proUsb.bluetooth = NO;
     TestController *pc2 = [TestController new]; pc2.haptics = [TestHaptics new]; pc2.productCategory = @"Switch Pro Controller"; pc2.vendorName = @"Pro Controller";
     dm_haptics_apple_controller(1, (id)pc2); drain();
     assert(pro_of(1) == proUsb && pro_of(0) == proBt && proUsb.reports.count == 1 && proUsb.report.length == 64);
     b = proUsb.report.bytes;
-    assert(b[0] == 0x01 && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
+    assert(b[0] == 0x10 && b[1] == 0 && !memcmp(b + 2, jc1_neutral_rumble, 8));
     // Stereo L/R and both frequency bands via pad_jc1.h's exact table (including 0.04 -> code 9, and silent non-default frequency -> neutral)
     dm_vibration_update pu[] = {
         {0, 0, {0.04f, 160, 0.5f, 1000}},
@@ -690,21 +690,26 @@ int main(void) { @autoreleasepool {
     uint8_t wantL[4], wantR[4];
     dm_vibration vL = {0.04f, 160, 0.5f, 1000}, vFull = {1, 160, 1, 320};
     jc1_rumble_encode(&vL, wantL); jc1_rumble_encode(&vFull, wantR);
-    assert(proBt.reports.count == 2 && proBt.report.length == JC1_REPORT_LEN);
+    // The first effect enables vibration once, then plays both motors in the next packet.
+    assert(proBt.reports.count == 3 && proBt.reports[1].length == JC1_REPORT_LEN && proBt.report.length == JC1_REPORT_LEN);
+    b = proBt.reports[1].bytes;
+    assert(b[0] == 0x01 && b[1] == 1 && !memcmp(b + 2, jc1_neutral_rumble, 8) && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
     b = proBt.report.bytes;
-    assert(b[0] == 0x10 && b[1] == 1 && !memcmp(b + 2, wantL, 4) && !memcmp(b + 6, jc1_neutral_rumble, 4));
+    assert(b[0] == 0x10 && b[1] == 2 && !memcmp(b + 2, wantL, 4) && !memcmp(b + 6, jc1_neutral_rumble, 4));
     assert((b[4] >> 7) == (9 & 1) && b[5] == 0x40 + 9 / 2);   // exact log table code 9 for 0.04
-    assert(proUsb.reports.count == 2 && proUsb.report.length == 64);
+    assert(proUsb.reports.count == 3 && proUsb.reports[1].length == 64 && proUsb.report.length == 64);
+    b = proUsb.reports[1].bytes;
+    assert(b[0] == 0x01 && b[1] == 1 && !memcmp(b + 2, jc1_neutral_rumble, 8) && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
     b = proUsb.report.bytes;
-    assert(b[0] == 0x10 && b[1] == 1 && !memcmp(b + 2, jc1_neutral_rumble, 4) && !memcmp(b + 6, wantR, 4));
+    assert(b[0] == 0x10 && b[1] == 2 && !memcmp(b + 2, jc1_neutral_rumble, 4) && !memcmp(b + 6, wantR, 4));
     // Steady state refreshes every 30 ms without extra writes in between
     advance(0.029);
-    assert(proBt.reports.count == 2 && proUsb.reports.count == 2);
-    advance(0.001);
     assert(proBt.reports.count == 3 && proUsb.reports.count == 3);
-    assert(((const uint8_t *)proBt.report.bytes)[1] == 2);
+    advance(0.001);
+    assert(proBt.reports.count == 4 && proUsb.reports.count == 4);
+    assert(((const uint8_t *)proBt.report.bytes)[1] == 3);
     advance(0.030);
-    assert(proBt.reports.count == 4 && ((const uint8_t *)proBt.report.bytes)[1] == 3);
+    assert(proBt.reports.count == 5 && ((const uint8_t *)proBt.report.bytes)[1] == 4);
     // 15 ms pacing with peak-hold: a 5 ms spike (0.8) cleared to silence at 10 ms is not dropped and does not flood Bluetooth
     NSUInteger before = proBt.reports.count;
     advance(0.005); send_pair(0.8f, 0);

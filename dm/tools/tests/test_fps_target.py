@@ -727,7 +727,9 @@ class KatanaFpsModeTest(unittest.TestCase):
 
 class KatanaFpsTableModeTest(unittest.TestCase):
     def make_image(self, mode_addr=0xa600, got_slot=0xa080, use_got=False,
-                   readers=4, with_writer=True, duplicate=False):
+                   readers=4, with_writer=True, duplicate=False, use_smull=False,
+                   unrelated_idx=False, unrelated_tab=False, unrelated_stride=False,
+                   use_smsubl=False, neighbor_global=None):
         img = bytearray(END)
         struct.pack_into('<I', img, 4, MOD0)
         img[MOD0:MOD0 + 4] = b'MOD0'
@@ -747,33 +749,62 @@ class KatanaFpsTableModeTest(unittest.TestCase):
 
         def emit_reader(at, addr, via_got=False):
             words = []
+            if neighbor_global is not None:
+                words.append(ADRP(12, at, neighbor_global))
+                words.append(0xb980018c | (((neighbor_global & 0xfff) // 4) << 10))  # ldrsw x12, [x12, #lo]
+            p_load = at + len(words) * 4
             if via_got:
-                words.append(ADRP(8, at, got_slot))
+                words.append(ADRP(8, p_load, got_slot))
                 words.append(LDRX(8, 8, (got_slot & 0xfff) // 8))
                 words.append(0xb9800108)                                          # ldrsw x8, [x8]
             else:
-                words.append(ADRP(8, at, addr))
+                words.append(ADRP(8, p_load, addr))
                 words.append(0xb9800108 | (((addr & 0xfff) // 4) << 10))          # ldrsw x8, [x8, #lo]
-            p_tab = at + len(words) * 4
-            words.extend([
-                ADRP(10, p_tab, tab),
-                0x9100014a | ((tab & 0xfff) << 10),                               # add x10, x10, #tab_lo
-                0x52800289,                                                        # mov w9, #0x14
-                0x9b292908,                                                        # smaddl x8, w8, w9, x10
-                RET,
-            ])
+            idx = 2 if unrelated_idx else 8
+            sreg = 3 if unrelated_stride else 9
+            if use_smull:
+                words.append(0x52800289)                                          # mov w9, #0x14
+                words.append(0x9b207c08 | (sreg << 16) | (idx << 5))              # smull x8, wIdx, wS
+                p_tab = at + len(words) * 4
+                words.extend([
+                    ADRP(10, p_tab, tab),
+                    0x9100014a | ((tab & 0xfff) << 10),                           # add x10, x10, #tab_lo
+                    0xb8686948 if not unrelated_tab else 0xb8686888,              # ldr w8, [x10/x4, x8]
+                    RET,
+                ])
+            else:
+                p_tab = at + len(words) * 4
+                ra = 4 if unrelated_tab else 10
+                op = 0x9b208008 if use_smsubl else 0x9b200008
+                words.extend([
+                    ADRP(10, p_tab, tab),
+                    0x9100014a | ((tab & 0xfff) << 10),                           # add x10, x10, #tab_lo
+                    0x52800289,                                                    # mov w9, #0x14
+                    op | (sreg << 16) | (ra << 10) | (idx << 5),                  # smaddl/smsubl x8, wIdx, wS, xA
+                    RET,
+                ])
             struct.pack_into(f'<{len(words)}I', img, at, *words)
 
         def emit_writer(at, addr):
+            idx = 2 if unrelated_idx else 1
+            sreg = 3 if unrelated_stride else 8
+            ra = 4 if unrelated_tab else 9
+            op = 0x9b208008 if use_smsubl else 0x9b200008
             words = [
                 ADRP(8, at, addr),
                 ADRP(9, at + 4, tab),
                 0x91000129 | ((tab & 0xfff) << 10),                               # add x9, x9, #tab_lo
                 0xb9000101 | (((addr & 0xfff) // 4) << 10),                       # str w1, [x8, #lo]
                 0x52800288,                                                        # mov w8, #0x14
-                0x9b282428,                                                        # smaddl x8, w1, w8, x9
-                RET,
+                op | (sreg << 16) | (ra << 10) | (idx << 5),                      # smaddl/smsubl x8, wIdx, wS, xA
             ]
+            if neighbor_global is not None:
+                p_nb = at + len(words) * 4
+                words.extend([
+                    ADRP(12, p_nb, neighbor_global),
+                    0xb9000180 | (((neighbor_global & 0xfff) // 4) << 10),        # str w0, [x12, #lo]
+                ])
+            words.append(RET)
             struct.pack_into(f'<{len(words)}I', img, at, *words)
 
         for i in range(readers):
@@ -786,11 +817,34 @@ class KatanaFpsTableModeTest(unittest.TestCase):
             emit_writer(0x2800, mode_addr + 8)
         return bytes(img)
 
-    def test_finds_direct_and_got_readers(self):
+    def test_finds_direct_got_and_smull_readers(self):
         got, why = fps_target.find_katana_fps_table_mode(self.make_image(use_got=False), TEXT, RO, DATA, END)
         self.assertEqual(got, 0xa600, why)
         got2, why2 = fps_target.find_katana_fps_table_mode(self.make_image(use_got=True), TEXT, RO, DATA, END)
         self.assertEqual(got2, 0xa600, why2)
+        got3, why3 = fps_target.find_katana_fps_table_mode(self.make_image(use_smull=True), TEXT, RO, DATA, END)
+        self.assertEqual(got3, 0xa600, why3)
+
+    def test_unrelated_index_table_stride_or_smsubl_rejected(self):
+        for kw in (
+            {'unrelated_idx': True},
+            {'unrelated_idx': True, 'use_smull': True},
+            {'unrelated_tab': True},
+            {'unrelated_tab': True, 'use_smull': True},
+            {'unrelated_stride': True},
+            {'use_smsubl': True},
+        ):
+            with self.subTest(**kw):
+                self.assertEqual(
+                    fps_target.find_katana_fps_table_mode(self.make_image(**kw), TEXT, RO, DATA, END),
+                    (None, ''),
+                )
+
+    def test_unrelated_neighbor_global_ignored(self):
+        got, why = fps_target.find_katana_fps_table_mode(
+            self.make_image(neighbor_global=0xa620), TEXT, RO, DATA, END
+        )
+        self.assertEqual(got, 0xa600, why)
 
     def test_requires_enough_readers_and_writer(self):
         self.assertEqual(

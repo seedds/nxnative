@@ -1391,10 +1391,36 @@ def find_katana_fps_table_mode(img, text_end, ro_off, data_off, data_end=None):
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     rel = relocated(img)
 
+    def is_cf(u):
+        return ((u & 0x7c000000) == 0x14000000 or (u & 0xfe000000) == 0xd6000000 or
+                (u & 0x7e000000) in (0x34000000, 0x36000000) or (u & 0xff000010) == 0x54000000)
+
+    def clobbers(u, reg):
+        if is_cf(u):
+            return False
+        if (u & 0x3e400000) == 0x28400000 and not ((u >> 26) & 1):  # ldp / ldnp / ldpsw
+            if (u & 31) == reg or ((u >> 10) & 31) == reg:
+                return True
+            return ((u >> 23) & 3) in (1, 3) and ((u >> 5) & 31) == reg
+        if (u & 0xffc00000) == 0xb9800000 or (u & 0xffe00c00) == 0xb8800000:  # ldrsw
+            return (u & 31) == reg
+        return writes(u) == reg
+
+    def mov_src(u, rd):
+        if (u & 0x7fe0ffe0) == 0x2a0003e0 and (u & 31) == rd:  # mov xD/wD, xM/wM
+            rm = (u >> 16) & 31
+            return rm if rm != 31 else None
+        if (u & 0xfffffc00) == 0x93407c00 and (u & 31) == rd:  # sxtw xD, wN
+            rn = (u >> 5) & 31
+            return rn if rn != 31 else None
+        return None
+
     def resolve_global_addr(lo, k, reg, off=0):
         r, extra = reg, off
         for j in range(k - 4, lo - 4, -4):
             u = word(j)
+            if is_cf(u):
+                return None
             if is_adrp(u) and (u & 31) == r:
                 return adrp_page(u, j) + extra
             if (u & 0xffc00000) == 0x91000000 and (u & 31) == r and extra == off:
@@ -1406,14 +1432,30 @@ def find_katana_fps_table_mode(img, text_end, ro_off, data_off, data_end=None):
                 b = (u >> 5) & 31
                 for j2 in range(j - 4, lo - 4, -4):
                     v = word(j2)
+                    if is_cf(v):
+                        return None
                     if is_adrp(v) and (v & 31) == b:
                         return rel.get(adrp_page(v, j2) + got_off)
-                    if writes(v) == b:
+                    if clobbers(v, b):
                         return None
                 return None
-            if writes(u) == r:
+            if clobbers(u, r):
                 return None
         return None
+
+    def holds_20(blk_lo, before_pc, reg):
+        r = reg
+        for k in range(before_pc - 4, blk_lo - 4, -4):
+            u = word(k)
+            if (z := movz_w(u)) and z[0] == r:
+                return z[1] == 20
+            src = mov_src(u, r)
+            if src is not None:
+                r = src
+                continue
+            if clobbers(u, r):
+                return False
+        return False
 
     tpage, tlo = tpos & ~0xfff, tpos & 0xfff
     readers, writers = {}, {}
@@ -1425,30 +1467,102 @@ def find_katana_fps_table_mode(img, text_end, ro_off, data_off, data_end=None):
         add_pc = None
         for k in range(pc + 4, min(text_end, pc + 24), 4):
             u = word(k)
+            if is_cf(u):
+                break
             if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == tr and ((u >> 10) & 0xfff) == tlo:
                 add_pc = k
                 break
-            if writes(u) == tr:
+            if clobbers(u, tr):
                 break
         if add_pc is None:
             continue
-        win_lo, win_hi = max(0, pc - 0x30), min(text_end, add_pc + 0x30)
-        has_20 = any((z := movz_w(word(k))) and z[1] == 20 for k in range(win_lo, win_hi, 4))
-        has_mul = any((word(k) & 0xffe00000) == 0x9b200000 for k in range(win_lo, win_hi, 4))
-        if not (has_20 and has_mul):
-            continue
-        for k in range(win_lo, win_hi, 4):
-            u = word(k)
-            if (u & 0xffc00000) == 0xb9800000:   # ldrsw xT, [xB, #imm*4]
-                imm = ((u >> 10) & 0xfff) * 4
-                g = resolve_global_addr(max(0, k - 0x30), k, (u >> 5) & 31, imm)
-                if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
-                    readers.setdefault(g, set()).add(pc)
-            elif (u & 0xffc00000) == 0xb9000000:   # str wT, [xB, #imm*4]
-                imm = ((u >> 10) & 0xfff) * 4
-                g = resolve_global_addr(max(0, k - 0x30), k, (u >> 5) & 31, imm)
-                if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
-                    writers.setdefault(g, set()).add(pc)
+        treg = word(add_pc) & 31
+        blk_lo = pc
+        for k in range(pc - 4, max(-4, pc - 0x44), -4):
+            if is_cf(word(k)):
+                break
+            blk_lo = k
+        blk_hi = add_pc + 4
+        for k in range(add_pc + 4, min(text_end, add_pc + 0x40), 4):
+            if is_cf(word(k)):
+                break
+            blk_hi = k + 4
+
+        for mul_pc in range(blk_lo, blk_hi, 4):
+            m = word(mul_pc)
+            if (m & 0xffe08000) != 0x9b200000:   # smaddl / smull (bit 15 == 0; excludes smsubl)
+                continue
+            rd, rn, ra, rm = m & 31, (m >> 5) & 31, (m >> 10) & 31, (m >> 16) & 31
+            uses_tab = False
+            if ra != 31:
+                if mul_pc > add_pc:
+                    r = ra
+                    for k in range(mul_pc - 4, add_pc, -4):
+                        u = word(k)
+                        src = mov_src(u, r)
+                        if src is not None:
+                            r = src
+                        elif clobbers(u, r):
+                            r = None
+                            break
+                    uses_tab = (r == treg)
+            else:
+                # smull xD, wN, wM combined with treg via add or register-offset ldr [treg, xD]
+                t_ok = all(not clobbers(word(k), treg) for k in range(add_pc + 4, mul_pc + 4, 4)) if mul_pc > add_pc else True
+                d_ok = all(not clobbers(word(k), rd) for k in range(mul_pc + 4, add_pc + 4, 4)) if add_pc > mul_pc else True
+                if t_ok and d_ok:
+                    for k in range(max(add_pc, mul_pc) + 4, blk_hi, 4):
+                        c = word(k)
+                        if (((c & 0xffe0fc00) == 0x8b000000 or
+                             (c & 0xffe0fc00) in (0xb8606800, 0xf8606800, 0xbc606800, 0xfc606800, 0xb8a06800)) and
+                                {(c >> 5) & 31, (c >> 16) & 31} == {treg, rd}):
+                            uses_tab = True
+                            break
+                        if clobbers(c, treg) or clobbers(c, rd):
+                            break
+            if not uses_tab:
+                continue
+
+            rn20 = holds_20(blk_lo, mul_pc, rn)
+            rm20 = holds_20(blk_lo, mul_pc, rm)
+            if rn20 == rm20:
+                continue
+            idx_reg = rm if rn20 else rn
+            if idx_reg == 31:
+                continue
+
+            r = idx_reg
+            for k in range(mul_pc - 4, blk_lo - 4, -4):
+                u = word(k)
+                if (u & 0xffc00000) in (0xb9800000, 0xb9400000) and (u & 31) == r:   # ldrsw / ldr w
+                    imm = ((u >> 10) & 0xfff) * 4
+                    g = resolve_global_addr(max(blk_lo, k - 0x30), k, (u >> 5) & 31, imm)
+                    if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
+                        readers.setdefault(g, set()).add(pc)
+                    break
+                if (u & 0xffc00000) == 0xb9000000 and (u & 31) == r:                 # str w
+                    imm = ((u >> 10) & 0xfff) * 4
+                    g = resolve_global_addr(max(blk_lo, k - 0x30), k, (u >> 5) & 31, imm)
+                    if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
+                        writers.setdefault(g, set()).add(pc)
+                    continue
+                src = mov_src(u, r)
+                if src is not None:
+                    r = src
+                    continue
+                if clobbers(u, r):
+                    break
+            if rd != idx_reg:
+                for k in range(mul_pc + 4, blk_hi, 4):
+                    u = word(k)
+                    if (u & 0xffc00000) == 0xb9000000 and (u & 31) == idx_reg:       # str w
+                        imm = ((u >> 10) & 0xfff) * 4
+                        g = resolve_global_addr(max(blk_lo, k - 0x30), k, (u >> 5) & 31, imm)
+                        if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
+                            writers.setdefault(g, set()).add(pc)
+                        continue
+                    if clobbers(u, idx_reg):
+                        break
 
     cands = [g for g, rs in readers.items() if len(rs) >= 4 and g in writers]
     if len(cands) > 1:

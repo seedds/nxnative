@@ -27,4 +27,4 @@ Per-build shader tables (`shader_map.tsv`, `shader_facts.tsv`, `shader_pairs.tsv
 
 ## Open
 
-- Re-verifying the current pack (with `ue_region.py` and build-time shader splitting), Mac gameplay, and recording `pso_manifest.tsv`.
+- Re-verifying the current pack (with `ue_region.py` and build-time shader splitting), and Mac gameplay.

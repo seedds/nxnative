@@ -22,7 +22,7 @@ On the Mac (2026-10-29, a short gameplay check, as for the other SteamWorld game
 ## Shaders
 
 - **Current:** 9 distinct shaders (7 pixel, 2 vertex) from the 7 `.bnsh` files in `Shaders/` (`BasicEffect_Color`, `BasicEffect_ColorTexture` and five full-screen pixel shaders: bloom blend, blur, fake nearest, gamma, rescale colour), all translated for the Mac.
-- **Open:** the prewarm list (`pso_manifest.tsv`) is empty. The first Mac boot compiled 5 pipeline bases (126 ms, off the submit thread) by the title; a list recorded through the title and the first mine would spare the iPhone's first start those waits.
+- **Current:** the prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). Without it, the first Mac boot compiled 5 pipeline bases (126 ms, off the submit thread) by the title.
 
 ## Memory
 
@@ -43,6 +43,5 @@ Otherwise it runs on mechanisms found on other games, including SDK 3.4.0's NVN 
 ## Open
 
 - iPhone: the IPA is built but not tested.
-- The empty prewarm list ([Shaders](#shaders)).
 - The single 25–80 ms frames in play away from screenshots: cause unknown (not pipelines or uploads), as on [SteamWorld Dig 2](../0100CA9002322000/README.md#open).
 - Only the first minutes were played; digging, the town (Tumbleton), shops, a checkpoint save and its reload, the other languages are untested.

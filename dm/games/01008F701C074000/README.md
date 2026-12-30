@@ -26,7 +26,7 @@ No code of the game is cut. The game asks for present interval 1, so it needs no
 - RomFS: 278 files, 4.25 GB, under `Data/`: 177 UnityFS bundles (3.40 GB), 50 CRIWARE `.acb` / `.awb` / `.acf` files and 12 CRI USM movies (0.21 GB). Nine DLC (character skins and parts) are packed from their NSPs and reported by `aoc`.
 - 44,240 shaders: 22,088 vertex, 22,092 pixel, 59 compute and one geometry shader. 44,229 come from `Data/`, 11 are the player's GLSLC outputs in `main`. All built for the Mac with no failure, and no run met a shader missing from the map.
 - The game draws 1280x720 into 1920x1080 window textures and crops the window to it (`nvnWindowSetCrop`), so a `DM_CTL` `shot` (the whole texture) has the picture in its top-left corner; the window shows the crop.
-- **Open:** the prewarm list (`pso_manifest.tsv`) is empty.
+- **Current:** the prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz).
 
 ## Frame rate
 
@@ -47,5 +47,4 @@ No code of the game is cut. The game asks for present interval 1, so it needs no
 
 - iPhone: no IPA built yet; the iPhone layout is checked only on the Mac with `DM_ALIAS_SIZE`.
 - The frame-time alternation ([Frame rate](#frame-rate)).
-- The empty prewarm list ([Files and shaders](#files-and-shaders)).
 - Only Bridge Island Act 1 was played: later zones, bosses, the Emerald Powers, multiplayer, Battle Mode and the other languages are untested.

@@ -17,7 +17,7 @@ There is no game-specific patch and no cut: the rewriter needs only [a site for 
 
 - The dump holds the game as base and update v65536 with the same code modules; the update carries the RomFS: 26.4 GB under `raw/`, 1,435 PACx 403 archives (`.pac`), CRIWARE sound (`.acb`, `.awb`), 93 USM movies (6.05 GB) and texture streaming packages (`.ntsp`).
 - 4,958 shaders: 1,554 from 233 [Needle containers with NVN2 records](../../../docs/reference/shaders.md#needle-containers-with-nvn2-records) in `main` (1,586 records), 3,404 more from `raw/NeedleShader.pac`, [an archive of LZ4 chunks](../../../docs/reference/shaders.md#shaders-in-hedgehog-engine-2s-pacx-403-archives) (3,626 records). Decompressed whole, the other 1,434 archives hold no Needle container and no control section. The split takes about a minute and the Mac shaders 3 minutes (none fails); the NSP script's pipeline prebuild, 2,576 pairs, 23 s.
-- **Open:** the prewarm list (`pso_manifest.tsv`) is empty.
+- **Current:** the prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz).
 
 ## On the Mac
 
@@ -36,5 +36,4 @@ There is no game-specific patch and no cut: the rewriter needs only [a site for 
 ## Open
 
 - Only the start of the game was played, with scripted presses: the open zones, the Cyber Space stages after the first, combat and bosses, the USM movies, sound by ear, the other languages and the Definitive Edition's added content are not tested. The README's list of games that passed Mac gameplay testing waits for a longer run.
-- The prewarm list ([Files and shaders](#files-and-shaders)).
 - iPhone: no IPA built; the 9 GB heap region is the Switch 2's and has not been checked against an iPhone's memory.

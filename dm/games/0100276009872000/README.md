@@ -24,7 +24,7 @@ On the Mac (2026-11-06, M4 Pro): the logos, the Joy-Con notice, the intro movie,
 
 - RomFS: 5,744 files, 9.17 GB, under `data/` (`.dat`, `.bin`, `.dds`, `.idd`, CRIWARE `.afs2` / `.acf` / `.adx`) and 25 CRI USM movies (2.44 GB).
 - **Current:** 126 shaders (compute 8, geometry 2, pixel 88, vertex 28), one BNSH per file, all translated for the Mac. The game sets near = 0 depth and an upper-left window origin.
-- **Open:** the prewarm list (`pso_manifest.tsv`) is empty: the first title-screen frames spent about 200 ms making pipelines on the submit thread (one 99 ms frame).
+- **Current:** the prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). Before it was recorded, the first title-screen frames spent about 200 ms making pipelines on the submit thread (one 99 ms frame).
 
 ## Input
 
@@ -46,7 +46,6 @@ It runs on mechanisms found on other games, SDK 4.5.0's NVN, movie library and s
 
 - iPhone: no IPA built yet.
 - The prologue skip ([Input](#input)).
-- The empty prewarm list ([Files and shaders](#files-and-shaders)).
 - Combat, the Celestial Brush (touch and motion controls), later areas and the other languages are untested.
 
 ## iPad community report

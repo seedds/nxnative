@@ -28,4 +28,4 @@ The Switch 2 program of [Pikmin 4](../0100B7C00933A000/README.md). Build 2.0.0 (
 ## Tested and open
 
 - M4 Pro (Mac16,8, macOS 27.3, 2026-12-11 to 12): headless from a fresh save, 3,000 frames with the microphone off, the boot into the opening movie, no crash and no red line. The user played it in a window at 60 fps.
-- Open: the cutscene fade (the narration after Porquillon) on 2.0.0; 120 fps; the microphone on; the RT library; the add-on's content; the prewarm list; an IPA.
+- Open: the cutscene fade (the narration after Porquillon) on 2.0.0; 120 fps; the microphone on; the RT library; the add-on's content; an IPA.

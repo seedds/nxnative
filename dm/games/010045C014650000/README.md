@@ -32,6 +32,5 @@ Nothing: no host change was needed.
 ## Open
 
 - Not tested on the iPhone.
-- `pso_manifest.tsv` is not recorded yet (no prewarm).
 - Only the base game 1.00 was packed.
 - The 2× run: which setting it used (it set DM_UPSCALE=2, which nothing reads), and whether the red edges and stripes at the start of a battle also show at 1× (which would make them the game's transition, not an upscaling fault), were not captured.

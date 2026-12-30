@@ -51,5 +51,4 @@ Same-build A/B on Apple M6 (16 GB, `1920×1080`, chain `b8e43bbd5791`, `fps_targ
 ## Open
 
 - **iPhone/iPad:** not tested; `main` allocates an 8.81 GB heap from the Switch 2 9 GB pool and reaches ~6.7 GB resident in Chapel of Anticipation, so iOS devices without enough memory headroom will not fit.
-- **Pipeline prewarm (`pso_manifest.tsv.gz`):** not yet recorded; new areas compile pipelines on first draw.
 - **Extended gameplay / open world (Limgrave, Shadow of the Erdtree, Bink 2 movies):** only boot, character creation, and Chapel of Anticipation have been verified so far.

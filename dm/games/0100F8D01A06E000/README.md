@@ -25,7 +25,7 @@ Open / not yet tested: full story progression past the battle Demo, standalone b
 
 - Merged 1.1.0 RomFS: 10,894 files (~1.51 GB): `DIMG` images (`.dig`), `FNTF` fonts (`.dft`), `.dat` tables (`DAT/LOCALIZE_.DAT`), `.ogg`/`.wav`/`.opus`/`.mp3` audio, and `.mp4`/`.ogv` movies.
 - Shader split: 3,508 unique shaders (185 vertex, 3,323 pixel; 185 single-stage cover pairs) extracted structurally from four DxLib `NS_Decode` LZ-compressed GLSL blobs in `main` and compiled offline through `subsdk0` (`DM_GLSLC_SERVE`, 3,508/3,508 compiled with 0 failures in ~16 s). All 3,508 translate and compile for the Mac with 0 failures.
-- The committed `pso_manifest.tsv.gz` (23 render pipelines across 15 shaders from 1.0.7 / 1.1.0 inbox captures) prewarmed completely (23/23 pipelines, 0 missing shaders) and covered every pipeline drawn through boot, intro, menus, and the battle Demo (0 new entries in `pso_user.tsv`).
+- The committed `pso_manifest.tsv.gz` holds 24 render pipelines across 16 shaders: 23 from 1.0.7 / 1.1.0 inbox captures (which prewarmed 23/23 with 0 missing shaders and covered boot, intro, menus, and the battle Demo with 0 new `pso_user.tsv` entries on Mac) plus 1 Chapter 8 Future World pipeline from 1.1.0 (eliminating a 12.0–12.7 ms cold draw wait on iPad Pro M5).
 
 ## Running on the Mac
 

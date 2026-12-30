@@ -24,7 +24,7 @@ On 2026-11-23, Xcode 27.2 built `BabaIsYou.ipa` from the registered 1.0.12 profi
 ## Shaders
 
 - **Current:** 120 GLSLC outputs in `Assets.dat`, each a whole program (a vertex and a pixel shader, then a reflection section), give 131 distinct shaders (15 vertex, 116 pixel), all translated for the Mac. Read by the multi-stage GLSLC reader: [GLSLC outputs holding several stages](../../../docs/reference/shaders.md#glslc-outputs-holding-several-stages).
-- The prewarm list (`pso_manifest.tsv`) is empty: with about 200 draws a frame and a handful of pipelines, the first frames built theirs in the background without a draw waiting.
+- The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). Without it, with about 200 draws a frame and a handful of pipelines, the first frames built theirs in the background without a draw waiting.
 
 ## Memory
 

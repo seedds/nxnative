@@ -53,7 +53,6 @@ Default target is **60 fps** (`fps_target 60`, `STEP_MAX = 2`), running both 60 
 
 ## Open
 
-- No prewarm list (`pso_manifest.tsv.gz`) recorded yet.
 - Base game and other updates: not registered.
 - Pre-Apple10 Mac/iPhone retest of the 16,384 glyph-cache cut on current `main` (the 2026-11-30 retest verified the cut is applied and text renders cleanly, on an Apple10 M6 GPU).
 - iPhone and iPad: no IPA tested.

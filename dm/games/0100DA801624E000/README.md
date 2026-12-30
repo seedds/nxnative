@@ -46,7 +46,7 @@ Both reached the same beach scene with equivalent screenshots apart from animati
 - The RomFS has 10,553 files, 2.75 GB: 87 Unity serialized files (`.assets` and their `.resS` / `.ress`), 135 FMOD banks (0.71 GB), and under `Data/GI` 10,042 small files (`.neo`, `.caw`, `.ecm`, `.rgb`, `.vis`, `.pos`; 0.59 GB). No bundles, no DLC.
 - 35,753 shaders (17,845 vertex, 17,849 pixel, 56 compute, 3 geometry): 35,742 from `Data/` and 11 GLSLC outputs in `main`. Full Mac and iOS builds passed on chain `cd731f39944d` (2026-11-15): none failed, no shaders lost without failing, every binding decoded.
 - The Mac prebuild made pipeline bases from 17,847 shader pairs in 173.1 s on the Apple M6 (2026-11-15): 17,833 built, 14 left to the draws, none failed. A run whose working folder has no archive builds them while the game waits at boot; point it at the NSP script's `run/pso_archive`.
-- `pso_manifest.tsv` is empty: no run recorded one.
+- The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz).
 - The opening sea is an opaque saturated blue with a bright shore line, as on the console: its draws are `Custom/WaterEdge` over the clear colour. `Shader Forge/TUNIC water` is not drawn there.
 
 ## Sound

@@ -36,7 +36,7 @@ Render conditions, which the host evaluates for every game ([Conditional renderi
 ## Shaders
 
 - **Current:** 3,628 distinct shaders over both builds (the profile's tables are their union; 1.0.4 changes 45 of `shaders.rpf`'s); 1.0.0 has 3,583, all translated for the Mac: 3,413 from the 131 RAGE effects (`.nvn`, `rgxd`) in `shaders.rpf` (2,089 vertex, 1,324 pixel), 168 from effects in `main`, and 2 from the language selection's Double Eleven pack. Each RPF6 archive is read through `rpf6.py` ([RAGE RPF6 archives and `rgxd` effects](../../../docs/reference/shaders.md#rage-rpf6-archives-and-rgxd-effects)).
-- **Open:** the prewarm list (`pso_manifest.tsv`) is empty.
+- **Current:** the prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz).
 
 ## Memory
 
@@ -64,6 +64,5 @@ Otherwise it runs on mechanisms found on other games, including SDK 15.3.2's NVN
 - iPhone: the IPA is built but not tested; the 2.5 GB footprint needs the Increased Memory Limit entitlement.
 - Faint light-blue blocks on distant buildings at the horizon in Armadillo (1.0.0), and small dark blocks in distant foliage and on the ground in 1.0.4's title scenes: not looked at again since the depth fix ([Found on this game](#found-on-this-game)), which may be their cause too.
 - The sound has not been listened to.
-- The empty prewarm list ([Shaders](#shaders)).
 - 1.0.4 and 1.0.7 beyond Armadillo, and on an iPhone.
 - Only the opening and Armadillo were played: riding, gunfights, the wider map and reloading a save are untested (1.0.7 writes a new save).

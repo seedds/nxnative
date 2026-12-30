@@ -24,7 +24,7 @@ No rendering key, no rewriter patch and no host row: beyond that table, the prof
 
 - `vertex attribute format 0x27 (8 / 16-bit integer) feeds a float input` (RGBA8UI): converted on the CPU at replay, as for [Metroid Prime Remastered](../010012101468C000/README.md); no visible effect.
 - `NVN address lookup of an unknown name: nvnInstallGlobalDebugCallback`: the game asks for a debug entry point by name and goes on without it.
-- **Open: runs of 32 ms frames after a long frame.** A long frame in play (a first use of a pipeline, 28 to 111 ms in submit; a screenshot, 80 to 90 ms) is followed by 5 to 20 frames of 32 ms each whose submit and GPU times are normal (1 ms, 3 to 5 ms); the game never sets a present interval other than 1. Whether the game's own frame limiter halves its rate to catch up, as it would on the Switch, or the host's pacing does, was not traced. 21 pipelines were first built in 30 s of play although the prebuild had run; the prewarm list is empty ([Open](#open)).
+- **Open: runs of 32 ms frames after a long frame.** A long frame in play (a first use of a pipeline, 28 to 111 ms in submit; a screenshot, 80 to 90 ms) is followed by 5 to 20 frames of 32 ms each whose submit and GPU times are normal (1 ms, 3 to 5 ms); the game never sets a present interval other than 1. Whether the game's own frame limiter halves its rate to catch up, as it would on the Switch, or the host's pacing does, was not traced. 21 pipelines were first built in 30 s of play although the prebuild had run; that run had no prewarm list.
 
 ## Mac routes
 
@@ -49,7 +49,7 @@ General tool changes first needed here; each applies to every game:
 
 ## Open
 
-- The iPhone: no IPA built or tested. The game needs a 3.16 GB heap in a 4 GB layout, 4.0 GB resident on the Mac, and 68 GB of Mac shader libraries; the pipeline prewarm list `pso_manifest.tsv` is still empty.
+- The iPhone: no IPA built or tested. The game needs a 3.16 GB heap in a 4 GB layout, 4.0 GB resident on the Mac, and 68 GB of Mac shader libraries.
 - Only the opening and the first minute of Tanamaar have been played: combat, scanning, the Morph Ball, the psychic abilities, Sol Valley and Vi-O-La, bosses, saving at a station and loading a save are untested.
 - The base game 1.0.0 alone was not run (the NSP script packs it from a derived profile).
 - The runs of 32 ms frames ([Current](#current)).

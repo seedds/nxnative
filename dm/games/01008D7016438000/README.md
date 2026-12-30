@@ -24,6 +24,5 @@ No `patches.py`, no `sdk_patches.py` cut for its `sdk` build (`2d369d99…`), no
 ## Open
 
 - Not tested on the iPhone.
-- `pso_manifest.tsv` is not recorded yet (no prewarm).
 - Only the base game was packed; no update is known.
 - Whether the western base game's own `main` (v0) is this build was not checked; the western profile registers only its 1.10.

@@ -33,4 +33,3 @@ Plays on the Mac: boots natively, passes heap/address region checks, compiles al
 
 - iPhone / iPad: not built or tested (the 5 GB guest layout matches other Switch 1 Unreal Engine 4 profiles, but has not been verified on an iPhone).
 - Gameplay coverage: the Mac bring-up reported in-game 60 fps with audio, but specific areas, save reload, and longer play routes have not been documented.
-- The prewarm seed (`pso_manifest.tsv`) is empty.

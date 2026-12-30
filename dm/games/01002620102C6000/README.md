@@ -70,6 +70,5 @@ copied in.
   through; nothing past it was played. No save later in the game and no `smoke.tsv`/`bench.tsv` route exist yet. Headless
   runs reach frames after both legal pages, at 30 fps.
 - **The iPhone was not built.** The Mac app is the only artifact so far.
-- **`depth_mode` is unrecorded**, so an offline pipeline archive has no observed mode; **`pso_manifest.tsv` is empty**,
-  so pipelines compile on first draw.
+- **`depth_mode` is unrecorded**, so an offline pipeline archive has no observed mode.
 - The app is ad-hoc signed: it runs here, but `spctl` rejects it and it is not notarized.

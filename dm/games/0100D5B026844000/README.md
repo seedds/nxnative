@@ -55,5 +55,5 @@ Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform
 
 - `nvnTextureViewCompare` is unimplemented (`[RED]`, 60 to 75 calls in a short run); no visible effect has been found yet.
 - A long play session on this host with audio. No `smoke.tsv` route yet.
-- No prewarm list (`pso_manifest.tsv` is empty). A Mac app carries every pair's base in its archive; a run without one (`--platform mac`) builds them at its start.
+- The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). A Mac app carries every pair's base in its archive; a run without one (`--platform mac`) builds them at its start.
 - iOS: no IPA built, untested.

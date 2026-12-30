@@ -399,6 +399,13 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pool_stats` runs `t_pool_stats`, then its ThreadSanitizer build (`pool-stats-tsan`). One thread builds the 2D texture table whole 400 times with no spares kept, while another reads the counts. Without the lock the sanitizer reports the race between `mtl_pool_stats` and `pool_walk`; with it there is no report, and every read gives none or the one table's 64 KB.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), from the backtrace in [issue #3300](https://github.com/seedds/nxnative/issues/3300), whose reporter found that removing the read stopped the crash over several sessions of 1.5-2 h. The fix itself has not been run on the game.
 
+### ThreadSanitizer reports a read in the Metal commit handler
+
+- **Symptom:** `t_pool_stats_tsan` reports a race between `__rx_commit_block_invoke` and the block copy helper.
+- **Cause:** `rx_commit` incremented `g_rx_fly` before `addFeedbackHandler:` copied the block. The handler decrements the count before reading `fbs`, so the two atomic operations left the copy outside the ordering visible to ThreadSanitizer. At `-O0` the compiler instruments the copy helper's stores to the captured object slots.
+- **Fix:** increment `g_rx_fly` after registering the handler and before committing the buffers. The same atomic operations now order the copy before the handler reads its captures.
+- **Found on:** `t_pool_stats_tsan` on an M5 Pro with macOS 27.2.1. At `-O0` all five runs reported the race before the change and none of five after. Both versions passed five runs at `-O1`.
+
 ### More finalized textures in use than their table held
 
 - **Symptom:** while a game streams an area in, frames of 100 ms to about 1 s with the GPU at its usual time, no new pipelines and no texture uploads in them: the `[longframe]` lines put the whole frame in `submit+present`, and a long session falls into slow motion for a minute or two at a time. In the `[nvn-mtl] memory up to frame` line, `finalized textures still referenced 512 (small table, N put in total)` stays at 512 and N jumps by millions in one report (651 to 3,669,055 in 300 frames at an area transition; 43 million in one window riding into Hyrule Field), and `deferred-release queue` reaches tens of thousands. After the same game's pause menu, which it streams behind, 50 to 55 fps for about five seconds with `[nvn] pool tables … built whole` at 1.4 to 1.6 a frame (9 ms each) and the pool line's `a new submission over too many retired IDs` counting nearly every build.

@@ -215,7 +215,6 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
     g_rx_ubc = 0; g_rx_npend = 0; g_rx_want_stamp = 0; atomic_store(&g_rx_held, 0);
     ubc_wait(ubc);   // the uniform shadows these command buffers read
     MTL4CommitOptions *o = [MTL4CommitOptions new];
-    atomic_fetch_add(&g_rx_fly, 1);
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         atomic_fetch_sub(&g_rx_fly, 1);
         if (cnt == 1) { if (fbs[0] != NSNull.null) for (void (^b)(id<MTL4CommitFeedback>) in ((DmCommitFB *)fbs[0])->blocks) b(f); return; }
@@ -225,6 +224,8 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
         for (int i = 0; i < cnt; i++) { if (fbs[(NSUInteger)i] == NSNull.null) continue; DmPartFB *part = [DmPartFB new]; part->t0 = t[i]; part->t1 = t[i + 1]; part->err = f.error;
             for (void (^b)(id<MTL4CommitFeedback>) in ((DmCommitFB *)fbs[(NSUInteger)i])->blocks) b((id<MTL4CommitFeedback>)part); }
     }];
+    // Publish the copied block before commit. The handler decrements this count before reading its captures.
+    atomic_fetch_add(&g_rx_fly, 1);
     os_unfair_lock_lock(&g_res_commit_mu);
     uint64_t at = commit_now(); for (id fb in fbs) if (fb != NSNull.null) gpu_tag_commit(fb, at);
     uint64_t elapsed = q4_commit_elapsed(buffers, (NSUInteger)nb, o);

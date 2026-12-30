@@ -970,3 +970,22 @@ python3 dm/tools/il2cpp_sym.py "$W/extract/exefs/main" "$W/il2cpp/script.json" -
 The tool loads NSO/NRO segments with `nso.py`, prints the `ScriptMethod` name plus the offset into it, and annotates direct `b`/`bl` targets with Capstone. Aliases at one address are sorted and shown together. The table has no method sizes and leaves out native code, so the tool bounds each name by the module's `.eh_frame` functions (`nso_code.fde_ranges`; IL2CPP keeps unwind tables for its C++ exceptions, and they cover 98% of BALL x PIT's text): the nearest preceding method is named only when it starts in the function that holds the address. An address in a function no method starts prints `unknown (function 0x…+0x…)`, and one outside every function `unknown`; a module without `.eh_frame` ranges is an error. Use the exact original module/build that produced the table: inputs and `ScriptMethod.Address` must be module-relative offsets, not compressed-file offsets or absolute guest/Ghidra addresses. It rejects out-of-text addresses.
 
 For NSOs with separate file and memory offsets, Il2CppDumper's [NSO reader](https://github.com/Perfare/Il2CppDumper/blob/master/Il2CppDumper/ExecutableFormats/NSO.cs) may fail with `Sequence contains no matching element` while mapping MOD0. If its source still has `Position = header.TextSegment.FileOffset + modOffset + 4;`, change that line to `Position = MapVATR(modOffset) + 4;` and rebuild the dumper with the SDK its project targets. The correction is conditional and applies to the external dumper; it is not vendored here. Keep metadata, dumper output and all extracted files in the game's NSP work folder.
+
+## Prepare a downstream host patch worktree
+
+A downstream maintainer can apply local host, graphics, or tool changes before
+building without changing the upstream checkout. Fetch the upstream branch,
+then pass trusted `git format-patch` files in their intended order:
+
+```sh
+git fetch origin main
+python3 scripts/prepare_host_patches.py ../nxnative-patched \
+    /path/to/0001-host-change.patch /path/to/0002-render-change.patch
+```
+
+The script creates a detached worktree from the local `origin/main` ref, or
+from the commit selected with `--base`. Run the normal build commands from that
+worktree. If a patch conflicts, the worktree keeps the interrupted `git am`
+state. Inspect it there and use `git am --continue` or `git am --abort`.
+The patch stack remains the downstream maintainer's responsibility. This
+workflow applies source commits before compilation.

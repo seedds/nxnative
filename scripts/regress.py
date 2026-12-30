@@ -1981,8 +1981,8 @@ def prepare_extraction(g, gr, base, cand=None):
     gr['extraction'] = {'status': status, 'changed': changed, 'baseline': bst['status'], 'candidate': cst['status']}
 
 
-def cmd_baseline(a):
-    tree = Tree(a.rev); games = select(a, smoke=not a.no_smoke)
+def cmd_baseline(a, games):
+    tree = Tree(a.rev)
     rep = new_report(a, 'baseline', baseline=tree, candidate=None)
     for g in games:
         t0 = time.time(); gr = rep['games'][g.id] = {'name': g.name, 'status': 'PASS', 'reasons': [], 'known': [], 'secs': {}}
@@ -2020,13 +2020,12 @@ def cmd_baseline(a):
     return result
 
 
-def cmd_check(a, smoke=True):
-    smoke = smoke and not a.no_smoke
+def cmd_check(a, games):
+    smoke = not a.no_smoke
     base = Tree(a.baseline or git('merge-base', 'HEAD', 'main')); cand = Tree(a.candidate)
-    games = select(a, smoke=smoke and not a.no_smoke)
     rep = new_report(a, 'check' if smoke else 'chain', baseline=base, candidate=cand)
     rewrite = a.rewrite or rewriter_key(base) != rewriter_key(cand)
-    if rewrite and smoke and not a.no_smoke: say('the rewriter differs between the revisions: both rewrite the modules')
+    if rewrite and smoke: say('the rewriter differs between the revisions: both rewrite the modules')
     for g in games:
         t0 = time.time(); gr = rep['games'][g.id] = {'name': g.name, 'status': 'PASS', 'reasons': [], 'known': [], 'secs': {}}
         levels = collections.defaultdict(list)
@@ -2184,8 +2183,8 @@ def capture_meta(g):
     return meta | {'path': capture_dir(g) / f'{name}.nvncap'}
 
 
-def cmd_capture(a):
-    tree = Tree(a.rev); games = select(a, smoke=True)
+def cmd_capture(a, games):
+    tree = Tree(a.rev)
     rep = new_report(a, 'capture', baseline=tree, candidate=None)
     for g in games:
         t0 = time.time(); gr = rep['games'][g.id] = {'name': g.name, 'status': 'PASS', 'reasons': [], 'known': [], 'secs': {}}
@@ -2225,9 +2224,8 @@ def cmd_capture(a):
     return finish(rep, a)
 
 
-def cmd_replay(a):
+def cmd_replay(a, games):
     base = Tree(a.baseline or git('merge-base', 'HEAD', 'main')); cand = Tree(a.candidate)
-    games = select(a, smoke=False)
     if not a.games: games = [g for g in games if capture_meta(g)]   # named games without a capture are reported as errors
     rep = new_report(a, 'replay', baseline=base, candidate=cand)
     for g in games:
@@ -2256,9 +2254,9 @@ def cmd_replay(a):
     return finish(rep, a)
 
 
-def cmd_usage(a):
+def cmd_usage(a, games):
     """The usage manifest of each game (dm/tools/usage.py): shader features of the revision's chain build, and what one run of the route's quick part calls"""
-    tree = Tree(a.rev); games = select(a, smoke=True)
+    tree = Tree(a.rev)
     for g in games:
         ex_gr = {}
         prepare_extraction(g, ex_gr, tree)
@@ -2337,7 +2335,7 @@ def local_games(want=None):   # every command that works on the games stops here
     return games
 
 
-def select(a, smoke):
+def select(a):
     games = local_games(a.games.split(',') if a.games else None)
     say('games: ' + ', '.join(f"{g.id} ({g.name}, {g.kind}{', route' if g.route() else ''}{', the build profile' if g.derived else ''})" for g in games))
     return games
@@ -2520,6 +2518,7 @@ def main():
     try:
         if a.cmd == 'list': return cmd_list(a)
         if a.cmd == 'impact': return cmd_impact(a)
+        games = select(a)
         ROOT.mkdir(parents=True, exist_ok=True); (ROOT / 'tmp').mkdir(exist_ok=True)
         if a.cmd == 'chain': a.quick = False; a.no_smoke = True; a.rewrite = False
         if a.cmd == 'replay': a.quick = False
@@ -2527,7 +2526,7 @@ def main():
         a.jobs = a.jobs or os.cpu_count() or 8
         a.tools_fp = toolchain_fp()
         free = check_disk(a.min_free_gb, clean=True); say(f'internal disk: {free:.1f} GB free; root {ROOT}; {a.jobs} workers')
-        rc = {'baseline': cmd_baseline, 'check': cmd_check, 'usage': cmd_usage, 'chain': lambda a: cmd_check(a, smoke=False), 'capture': cmd_capture, 'replay': cmd_replay}[a.cmd](a)
+        rc = {'baseline': cmd_baseline, 'check': cmd_check, 'usage': cmd_usage, 'chain': cmd_check, 'capture': cmd_capture, 'replay': cmd_replay}[a.cmd](a, games)
         for w in sorted(WORK_FOLDERS): tree_tar.pack_quiet(w, say)   # at the end: nothing is measuring here any more
         return rc
     except HarnessError as e:

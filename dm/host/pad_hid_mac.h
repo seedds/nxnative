@@ -55,6 +55,7 @@ typedef struct hid_pad {
     uint64_t obs_buttons;      // last report 0x30 gameplay buttons while observing a Pro Controller (pad_pro_buttons)
     int opened;            // hidpad_open opened and scheduled it on the main run loop: unscheduled and closed when dropped
     int twin, twin_want;   // twin: read here although GameController lists its model; twin_want: hidpad_twins_eval's choice for it
+    uint64_t pro_session;  // identifies this turn as a report 0x30 reader, across queued writes and calibration retries
     int twin_rumble_len;   // output report length if this Pro Controller accepted the vibration subcommand as a twin
     uint64_t heard; int streams, shown;   // heard: its last input report; streams: it sends a Pro Controller's 0x30 (hidpad_live); shown: 1 / 2 logged as not counted / counted
     pad_pro pro; uint64_t pro_m; int32_t pro_s[4]; pro_motion motion; uint8_t pro_counter; int pro_logged;   // from its report 0x30 (a twin Pro Controller, or full), not from st
@@ -396,7 +397,7 @@ static void hidpad_keep_gc(hid_pad *d) {
     if (d->opened) hidpad_stop(d);
     if (d->silent_profile) { CFRelease(d->silent_profile); d->silent_profile = NULL; }
     d->virtual_hid = d->observing = d->check_pending = 0; d->obs_buttons = 0;
-    d->twin = d->twin_want = 0; d->proto = d->talks = d->full = d->steps = 0; d->next = g_hidpads_gc; g_hidpads_gc = d; hidpad_listen(d);
+    d->pro_session = 0; d->twin = d->twin_want = 0; d->proto = d->talks = d->full = d->steps = 0; d->next = g_hidpads_gc; g_hidpads_gc = d; hidpad_listen(d);
     hidpad_observe_virtual(d);
     hidpad_rumble_sync();
 }
@@ -841,7 +842,7 @@ static void hidpad_twins_release(void) {
         hid_pad *d = *link; if (!d->twin || d->twin_want) { link = &d->next; continue; }
         *link = d->next; LOG("[hid] '%s': GameController lists every pad of this model again: read through it", d->name);
         hidpad_detach(d);
-        if (d->twin_rumble_len) {
+        if (d->pro_session) {
             if (d->rumble_off) hidpad_rumble_report(d, jc1_neutral_rumble, jc1_neutral_rumble + 4);
             if (g_hidpad_out) dispatch_sync(g_hidpad_out, ^{});   // finish this pad's writes before GameController takes over
             d->twin_rumble_len = d->rumble_off = 0;
@@ -849,20 +850,49 @@ static void hidpad_twins_release(void) {
         hidpad_keep_gc(d);
     }
 }
-// A Pro Controller's stick calibration, from SPI flash (pad_pro.h): asked when it becomes a twin, and again a second later while it has not answered, tries times in all
-static void hidpad_pro_cal_ask(hid_pad *d, int tries) {
-    uint8_t out[16]; size_t n = pad_pro_spi_read(out, d->pro_counter++, PAD_PRO_SPI_FACTORY, PAD_PRO_SPI_FACTORY_LEN);
-    IOReturn e = IOHIDDeviceSetReport(d->hid, kIOHIDReportTypeOutput, out[0], out, (CFIndex)n);
-    n = pad_pro_spi_read(out, d->pro_counter++, PAD_PRO_SPI_USER, PAD_PRO_SPI_USER_LEN);
-    if (e == kIOReturnSuccess) e = IOHIDDeviceSetReport(d->hid, kIOHIDReportTypeOutput, out[0], out, (CFIndex)n);
+static hid_pad *hidpad_pro_reader(uint64_t session) {
+    for (hid_pad *d = g_hidpads; d; d = d->next) if (d->pro_session == session) return d;
+    return NULL;
+}
+static void hidpad_pro_cal_sent(uint64_t session, int tries, int len, IOReturn vibration, IOReturn e) {
+    hid_pad *d = hidpad_pro_reader(session); if (!d) return;   // gone or handed back, even if this same device has rejoined
+    if (len) {
+        if (vibration == kIOReturnSuccess) { d->twin_rumble_len = len; hidpad_rumble_sync(); }   // the next 0x30 installs its player's sink
+        else if (g_hidpad_log) LOG("[hid] Pro Controller '%s': cannot enable vibration (IOReturn 0x%x)", d->name, vibration);
+    }
     if (e != kIOReturnSuccess) { LOG("[hid] Pro Controller '%s': cannot ask its stick calibration (IOReturn 0x%x): its sticks measure themselves", d->name, e); return; }
-    IOHIDDeviceRef hid = d->hid;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        hid_pad *h = g_hidpads; while (h && h->hid != hid) h = h->next;
-        if (!h || !hidpad_pro_active(h) || h->pro.cal[0] || h->pro.cal[1]) return;   // gone, given back, or answered
+        hid_pad *h = hidpad_pro_reader(session);
+        if (!h || h->pro.cal[0] || h->pro.cal[1]) return;
         if (tries > 1) hidpad_pro_cal_ask(h, tries - 1);
         else LOG("[hid] Pro Controller '%s': no stick calibration answer: its sticks measure themselves", h->name);
     });
+}
+// A twin already streams 0x30. Enable vibration once, then ask for stick calibration (pad_pro.h) on the same queue as its rumble.
+// Only the calibration reads repeat, a second apart while unanswered. A single silent Pro Controller keeps its input-only path.
+static void hidpad_pro_cal_ask(hid_pad *d, int tries) {
+    static uint64_t next_session;
+    int len = d->twin && !d->pro_session ? (!strcmp(hidpad_transport(d), "Bluetooth") ? JC1_REPORT_LEN : HIDPAD_PRO_USB_LEN) : 0;
+    if (!d->pro_session) d->pro_session = ++next_session;
+    uint64_t session = d->pro_session; IOHIDDeviceRef hid = d->hid;
+    uint8_t first = d->pro_counter; d->pro_counter += 2 + !!len;
+    int queued = d->twin && g_hidpad_out;
+    dispatch_block_t send = ^{
+        uint8_t counter = first, out[HIDPAD_PRO_USB_LEN] = {0};
+        IOReturn vibration = kIOReturnSuccess;
+        if (len) {
+            uint8_t on = 1; jc1_output_report(out, counter++, JC1_SUB_VIBRATION, &on, 1);
+            vibration = IOHIDDeviceSetReport(hid, kIOHIDReportTypeOutput, out[0], out, len);
+        }
+        size_t n = pad_pro_spi_read(out, counter++, PAD_PRO_SPI_FACTORY, PAD_PRO_SPI_FACTORY_LEN);
+        IOReturn e = IOHIDDeviceSetReport(hid, kIOHIDReportTypeOutput, out[0], out, (CFIndex)n);
+        n = pad_pro_spi_read(out, counter, PAD_PRO_SPI_USER, PAD_PRO_SPI_USER_LEN);
+        if (e == kIOReturnSuccess) e = IOHIDDeviceSetReport(hid, kIOHIDReportTypeOutput, out[0], out, (CFIndex)n);
+        if (queued) dispatch_async(dispatch_get_main_queue(), ^{ hidpad_pro_cal_sent(session, tries, len, vibration, e); });
+        else hidpad_pro_cal_sent(session, tries, len, vibration, e);
+    };
+    if (queued) { CFRetain(hid); dispatch_async(g_hidpad_out, ^{ send(); CFRelease(hid); }); }
+    else send();
 }
 // The pads of a model GameController lists fewer of are read here, by USB location, so the same ports give the same players at the next start
 static void hidpad_twins_take(GCController *gone) {
@@ -885,13 +915,6 @@ static void hidpad_twins_take(GCController *gone) {
             d->pro = (pad_pro){0}; d->pro_m = 0; memset(d->pro_s, 0, sizeof d->pro_s); d->motion = (pro_motion){0}; d->pro_logged = 0;
             IOHIDDeviceRegisterInputValueCallback(d->hid, NULL, NULL);
             IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_report, d);
-            // Already streaming 0x30. Enable only vibration, as pro_route does, on the device that supplies this player's input.
-            int len = !strcmp(hidpad_transport(d), "Bluetooth") ? JC1_REPORT_LEN : HIDPAD_PRO_USB_LEN;
-            uint8_t out[HIDPAD_PRO_USB_LEN] = {0}, on = 1;
-            jc1_output_report(out, d->pro_counter++, JC1_SUB_VIBRATION, &on, 1);
-            IOReturn e = IOHIDDeviceSetReport(d->hid, kIOHIDReportTypeOutput, out[0], out, len);
-            if (e == kIOReturnSuccess) { d->twin_rumble_len = len; hidpad_rumble_sync(); }
-            else if (g_hidpad_log) LOG("[hid] Pro Controller '%s': cannot enable vibration (IOReturn 0x%x)", d->name, e);
         } else {
             uint8_t has[PH_AXES]; memcpy(has, d->st.has, sizeof has);   // the axes hidpad_found saw
             pad_hid_init(&d->st, getenv("DM_HID_MAP"), d->st.layout); memcpy(d->st.has, has, sizeof has);   // nothing held from an earlier turn

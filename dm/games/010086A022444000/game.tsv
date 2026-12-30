@@ -37,6 +37,10 @@ mem_alias	0x118000000
 mem_stack	0x10000000
 app_pool	0xCD500000
 
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0; the pipeline bases made before it runs need the matching vertex entry (main0_z)
+depth_mode	zero
+
 # ---- Shader split (shader_split.py; Unity Shader and ComputeShader objects, read by unityfs.py) ----
 # everything is under Data/: the player's serialized files and the StreamingAssets bundles (38,099 shaders, 11 of them GLSLC outputs of Unity's player in main)
 shader_groups	/Data/=data

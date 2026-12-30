@@ -11,6 +11,7 @@ On the Mac: the boot, the title, a new game, the intro and the descent into the 
 | Node area cut 1 GB → 62 MB | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `8bfebccd…` | Unity 6 takes all its memory through `AllocateAddressRegion`, after the node area; see [Memory](#memory) |
 | `sys_resource 0x1000000` | [`game.tsv`](game.tsv) | the NPDM declares 16 MB of system resource, so `IsVirtualAddressMemoryEnabled` is true |
 | 5 GB block: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | Engage's block of the other Unity games with virtual address memory (4.375 GB alias region) |
+| `depth_mode zero` | `game.tsv` | the game sets near = 0, so the pipeline bases made before it runs need the `main0_z` vertex entry; see [Files and shaders](#files-and-shaders) |
 | `pad_layout full` | `game.tsv` | the 3D gamepad layout: in a dive the right stick aims |
 
 ## Memory
@@ -30,6 +31,7 @@ On the Mac: the boot, the title, a new game, the intro and the descent into the 
 - Addressables: 11 bundles in `StreamingAssets/aa/Switch`; FMOD banks in `StreamingAssets` (one stereo AudioOut).
 - The loose serialized files (`resources.assets`, `sharedassets1.assets`, the built-in resources) have no type trees. They borrow the `Shader` tree that 10 of the bundles carry (the same type hash; `shader_split.py` defers a file that raises `NoTree` to a second pass), so `unityfs.py` needed no layout, as for Silksong ([Unity 6 Shader objects](../../../docs/reference/shaders.md#unity-6-shader-objects)).
 - `romfs_marker` is `Data/sharedassets1.assets`.
+- **Resolved: the pipeline prebuild was made for the wrong depth mode.** The profile had no `depth_mode`, so the prebuild made its 18,865 bases with the `gl` vertex entry, while the game sets near = 0 (`depth mode: near=0, vertex shaders use the main0_z entry`) and compiled the prewarm list's 571 bases again, none from the archive ([Offline pipeline archive and profile depth disagree](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree)).
 
 ## Input
 

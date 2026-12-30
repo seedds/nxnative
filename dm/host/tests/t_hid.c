@@ -22,6 +22,7 @@ static int hid_mutex_lock(pthread_mutex_t *m) {
     return pthread_mutex_lock(m);
 }
 #include "../pad_slots.h"
+#include "../input_map.h"
 #include "../front.h"
 #include "../account_users.h"
 #include <mach-o/getsect.h>
@@ -232,6 +233,15 @@ static void t_npads(void) {
     h_hid_ShowCtrl(info, NULL);
     CHECK(info[0] == 4, "the applet reports four players");
 
+    // Each pad contributes only its mapped targets. A click between reads arrives once, a held paddle leaves with its controller.
+    pad_map map; pad_map_default(&map);
+    CHECK(!pad_map_parse(&map, "Paddle1=A,A=B,Touchpad=Minus"), "extra button map");
+    uint64_t paddle = pad_map_target(&map, IM_PAD_PADDLE1);
+    dm_pad_set_player(1, paddle | pad_map_target(&map, IM_PAD_TOUCHPAD), 0, 0, 0, 0);
+    dm_pad_set_player(1, paddle, 0, 0, 0, 0);
+    CHECK(npad_of(1, STYLE_FULLKEY).buttons == (DM_BTN_A | DM_BTN_MINUS) && npad_of(1, STYLE_FULLKEY).buttons == DM_BTN_A,
+          "player 2 receives the click once and the held paddle directly, without source bits");
+    CHECK(buttons_of(0, STYLE_FULLKEY) == DM_BTN_Y, "player 1 still has only its own button");
     // Player 2 goes away: No2 disconnected, its input released
     dm_pad_players(0x1);
     CHECK(h_hid_GetStyle(&(uint32_t){1}) == 0 && atomic_load(&g_pad_btn[1]) == 0, "a disconnected player's npad and input are cleared");

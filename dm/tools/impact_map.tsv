@@ -134,7 +134,7 @@ dm/gfx/tools/vk_geom.py	api:vulkan	Vulkan geometry shader lowering to Metal mesh
 dm/gfx/tools/vk_gro.py	api:vulkan	Vulkan GRO shader cache reader
 dm/gfx/tools/smolv/*	api:vulkan	SMOL-V SPIR-V decoder used by Vulkan shader packing
 dm/gfx/tools/gl_shaders.py	api:gl	OpenGL shaders and resource-binding ABI
-dm/gfx/tools/pso_offline.py	present:pipeline_prebuild	the offline pipeline archive of the Mac app and the iPhone
+dm/gfx/tools/pso_offline.py	api:nvn	the Mac and iOS apps build their offline pipeline archives outside the smoke run
 dm/gfx/tools/c1_guard.py	shader:stage:*	the c1 guard table
 dm/gfx/tools/cb_extent.py	shader:stage:*	the uniform read extents
 dm/gfx/tools/shader_split.py	shader:stage:*	the shader tables (after a split)

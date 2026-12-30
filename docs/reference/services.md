@@ -1257,6 +1257,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `testVibrationComesBackAfterAnInterruptionWithoutAnEnd` in the [Duo harness](../../dm/ios/tests/duo/README.md) runs the production sound and vibration observers through these orders and compares the two after each. The test posts the notifications itself. No device was used.
 - **Found on:** reading the code.
 
+### Mac: a controller goes on rumbling while the game window is minimized
+
+- **Symptom:** on the Mac, the game window is minimized during a rumble: picture and sound stop, the controller goes on vibrating until the window is back. The same with "Pause When Unfocused" when another window of the app is in front (the amiibo file chooser, for example).
+- **Cause:** a vibration value lasts until the game sends the next one. The window hold (`sync_hold`, `front_mac.m`) stops the game's graphics and sound, so a game that sends vibration from its frame loop can no longer end it. Vibration stopped only when the app became inactive. Another window of the app does not do that, and minimizing is not known to (not tried on a real desktop).
+- **Fix:** the hold also suspends vibration (`dm_haptics_apple_hold`), for a reason of its own (`DM_HAPTICS_HELD`): becoming active again does not end it while the window is still minimized, and the window's return does not end it while another app is in front. As after a focus loss, no old value is replayed; the game's next one plays.
+- **Check:** `t_haptics_apple` runs the hold, alone and together with the inactive app, on Core Haptics, the DualShock 4 and Pro Controller reports and a player's own sink. That `front_mac.m` makes the call was checked outside the tests, with posted window notifications. No controller was used.
+- **Found on:** reading the code.
+
 ### DualShock 4 rumble through its effects report
 
 - **Symptom:** on the Mac, a DualShock 4 or a controller that presents itself as one (a GameSir Cyclone over Bluetooth: HID vendor `054C`, product `05C4`, `productCategory` "DualShock 4") does not rumble; Core Haptics failed on every locality with NSCocoaErrorDomain 4097 (issue #363, also in a minimal Swift app), while the same controller rumbles in an SDL-based emulator.

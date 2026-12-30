@@ -911,6 +911,7 @@ static void suspend(unsigned reason, BOOL on) {
     };
     if (on) { if (dispatch_get_specific(&queue)) stop(); else dispatch_sync(queue, stop); }
 }
+void dm_haptics_apple_hold(int on) { if (queue) suspend(DM_HAPTICS_HELD, on != 0); }
 void dm_haptics_apple_shutdown(void) {
     if (!queue) return;
     suspend(DM_HAPTICS_INACTIVE, YES);

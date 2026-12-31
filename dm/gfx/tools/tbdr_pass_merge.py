@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Adjacent passes with the same set of attachments (serial + mip level + layer) where the later one loads all of them: if the split in between is not necessary, merging saves one full load and one full store
 import collections, sys
-from tbdr_common import att_bytes, parse_p_line, parse_r_line
+from tbdr_common import att_bytes, parse_buffer_attachment, parse_p_line, parse_texture_read
 
 
 def main(argv=None):
@@ -10,7 +10,9 @@ def main(argv=None):
         sys.exit('usage: tbdr_pass_merge.py <log containing PASSDUMP>')
     passes = collections.OrderedDict()
     order = []
-    between = collections.defaultdict(set)
+    bindings = collections.defaultdict(set)
+    after = collections.defaultdict(set)
+    buffered = set()
     FA = None
     with open(args[0], errors='replace') as src:
         for line in src:
@@ -28,9 +30,17 @@ def main(argv=None):
                     order.append(p)
                 passes[p].append((slot, s, lv, sl, act, att_bytes(w, h, lv, fmt, slot)))
                 continue
-            r_row = parse_r_line(line)
-            if r_row is not None and FA is not None and r_row[0] == FA:
-                between[r_row[1]].add(r_row[2])   # textures sampled in this pass
+            alias = parse_buffer_attachment(line)
+            if alias is not None and alias[0] == FA:
+                buffered.add(alias[1])
+                continue
+            read = parse_texture_read(line)
+            if read is not None and read[0] == FA:
+                _, p, ser = read
+                if p is None:
+                    after[order[-1]].add(ser)
+                else:
+                    bindings[p].add(ser)
     if FA is None:
         print('no [pass] P rows found')
         return
@@ -38,14 +48,17 @@ def main(argv=None):
     n = sv = 0
     ex = []
     for a, b in zip(order, order[1:]):
+        # An attachment-less pass still takes a pass number.
+        if b != a + 1 or a in buffered or b in buffered:
+            continue
         if key(a) == key(b) and all(x[4] == 'load' for x in passes[b]):
             sers = {x[1] for x in passes[a]}
-            if not (sers & between[b]):   # the later pass samples its own attachment as a texture: cannot merge
+            if sers.isdisjoint(after[a]) and sers.isdisjoint(bindings[b]):
                 bb = sum(x[5] for x in passes[b])
                 n += 1
                 sv += 2 * bb
                 ex.append((a, b, bb))
-    print(f'frame {FA}: {len(order)} passes; splits between adjacent passes with the same attachments where the later pass loads them all and does not sample them: {n}; merging saves {sv / 1e6:.1f} MB/frame (one load and one store)')
+    print(f'frame {FA}: {len(order)} passes with attachments; adjacent passes with matching attachments loaded by the second pass and no recorded intervening or shader read of them: {n}; merging saves {sv / 1e6:.1f} MB/frame (one load and one store)')
     for a, b, bb in ex[:12]:
         atts = ' '.join(f'{x[0]}:ser{x[1]}' for x in passes[b])
         print(f'  {a}→{b}: {atts}  {bb / 1e6:.1f} MB')

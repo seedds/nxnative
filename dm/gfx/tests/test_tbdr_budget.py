@@ -104,6 +104,28 @@ class BudgetExport(unittest.TestCase):
         self.assertEqual(rows[0]['store_bytes'], '144')
         self.assertEqual(rows[0]['texture_est_bytes'], '64')
 
+    def test_observed_passes_per_pass_draw_counts_and_non_graphics_reads(self):
+        key = 'fedcba9876543210'
+        rows = self.export(f'''[pass] F700 M 0 set_rt n=1 depth=0 empty=0 enc=0
+[pass] F700 O 1 set_viewports first=0 n=1
+[pass] F700 P 1 c0 ser=1 fmt=70 4x4 ms1 lv0 sl0 clear
+[pass] F700 K 1 st1 key={key}_b nb=1
+[pass] F700 D 1 prim=4 vc=3 inst=1 blend=0 wm=f dt=0 dw=0 df=8 st=0 sc=0,0,4,4 tgt=4x4 vp=0,0,4,4
+[pass] F700 B 1 st5 tex reg0 tid=7 real ser=99 fmt=70 4x4x1
+[pass] F700 R 1 st5 ser=99
+[pass] F700 P 2 d ser=2 fmt=260 4x4 clear
+[pass] F700 D 2 prim=4 vc=0 inst=1 blend=0 wm=f dt=1 dw=1 df=2 st=0 sc=0,0,4,4 tgt=4x4 vp=0,0,4,4
+[pass] F700 N 3 pass skipped (no attachment could be attached) mode=0
+[pass] F700 Z 3 draw skipped (before the pass begins): empty direct draw (count=0)
+[pass] F700 K 4 st1 key={key}_b nb=1
+[pass] F700 d 4 fs={key}_b vc=3
+''')
+        self.assertEqual([int(r['pass']) for r in rows], [1, 2, 4])
+        self.assertEqual((rows[0]['draws'], rows[0]['draw_source']), ('1', 'shader_bindings'))
+        self.assertEqual((rows[0]['sampled_serials'], rows[0]['texture_est_bytes']), ('', '0'))
+        self.assertEqual((rows[1]['draws'], rows[1]['draw_source']), ('1', 'first_draw'))
+        self.assertEqual((rows[2]['draws'], rows[2]['draw_source']), ('1', 'PASSDUMP_ALL'))
+
 
 class TbdrAnalysisTools(unittest.TestCase):
     def _run_tool(self, name, text):
@@ -167,6 +189,48 @@ class TbdrAnalysisTools(unittest.TestCase):
         for tool in ('tbdr_load_dead.py', 'tbdr_pass_merge.py', 'tbdr_store_dead.py'):
             with self.subTest(tool=tool):
                 self.assertIn('no [pass]', self._run_tool(tool, ''))
+
+    def test_pass_merge_blocks_intervening_reads_buffer_backed_and_gaps(self):
+        log = '''[pass] F20 P 1 c0 ser=5 fmt=70 1000x1000 lv0 sl0 clear
+[pass] F20 T src=5 dst=buffer
+[pass] F20 P 2 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F20 R 2 st5 ser=5
+[pass] F20 P 3 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F20 W 3 st6 reg0 tid=2 real ser=5 fmt=70 1000x1000 view_sl=0 array=1 target=2 shader wants target 2
+[pass] F20 P 4 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F20 A 4 alias: c0 1000x1000 fmt 70 load 2 store 1: buffer-backed heap=0x0
+[pass] F20 P 5 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F20 P 6 attachment-less 1000x1000
+[pass] F20 P 7 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F20 P 8 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+'''
+        out = self._run_tool('tbdr_pass_merge.py', log)
+        self.assertIn('7 passes with attachments', out)
+        self.assertIn(': 1; merging saves 8.0 MB/frame', out)
+        self.assertIn('7→8: c0:ser5  4.0 MB', out)
+
+    def test_store_dead_keeps_copy_cpu_image_and_buffer_backed_stores(self):
+        log = '''[pass] F29 X ser=99
+[pass] F30 P 1 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 P 1 c1 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 P 1 c2 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 P 1 c3 ser=4 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 P 1 c4 ser=5 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 P 1 c5 ser=6 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 A 1 alias: c4 1000x1000 fmt 70 load 0 store 1: buffer-backed heap=0x0
+[pass] F30 T src=1 dst=buffer
+[pass] F30 T mip_batch ser=2 lv0..2 sl0 (2 steps)
+[pass] F30 U cpu_read ser=3 lv0 sl0 xyz=0,0,0 size=1000,1000,1 dst=0x1000 row=4000 img=4000000
+[pass] F30 W 1 st5 reg0 tid=1 real ser=4 fmt=70 1000x1000 view_sl=0 array=1 target=2 shader wants target 2
+[pass] F31 P 2 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F31 P 2 c1 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F31 P 2 c2 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F31 P 2 c3 ser=4 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F31 P 2 c4 ser=5 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F31 P 2 c5 ser=6 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+'''
+        out = self._run_tool('tbdr_store_dead.py', log)
+        self.assertIn('frame 30: attachment stores 6, 24.0 MB; provably unneeded 1, 4.0 MB (17%) for the reads in this dump only', out)
 
 
 if __name__ == '__main__':

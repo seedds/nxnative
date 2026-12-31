@@ -15048,7 +15048,7 @@ typedef struct {
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
     id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
     id<MTLComputePipelineState> geo_pso;
-    uint64_t loop_sub, loop_gpu; _Atomic int loop_reported;   // this submission's per-kernel cap-hit state; feedback logs at most once per loaded kernel
+    uint64_t loop_sub, loop_gpu; _Atomic int loop_reported, loop_invalid_reported;   // an invalid readback must not consume the kernel's first cap report
     int16_t *geo_slot;   // a lean passthrough kernel (dmsh_geometry.lean): capture word -> record slot (-1: not read)
     NvShader *geo_lean_v[5];   // a geometry shader's lean kernels by input topology (looked up once)
     NvShader *geo_bg_v[5], *geo_bgv_v;   // its kernels by input topology (_bg<n>) and its reader (_bgv), looked up once (bit 7: the reader)
@@ -40247,7 +40247,14 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind)
 static void loop_hit_complete(void *shader, const volatile uint32_t *slot, uint64_t fence) {
     NvShader *cs = CFBridgingRelease(shader);
     uint32_t site = *slot;
-    if (site != UINT32_MAX && !atomic_exchange(&cs->loop_reported, 1))
+    if (site == UINT32_MAX) return;
+    if (!site || site > cs->rf.loop_sites) {
+        if (!atomic_exchange(&cs->loop_invalid_reported, 1))
+            MLOG("[RED] invalid loop hit record: submission %llu, kernel %s, word 0x%08x (expected site 1..%u or UINT32_MAX)",
+                 (unsigned long long)fence, cs->key, site, cs->rf.loop_sites);
+        return;
+    }
+    if (!atomic_exchange(&cs->loop_reported, 1))
         MLOG("[RED] loop cap hit: submission %llu, kernel %s, loop site %u (loop_sites in its reflection; cause open)",
              (unsigned long long)fence, cs->key, site);
 }

@@ -32,12 +32,14 @@ On chain `8c76fb9e5c5b` (with `metalfe-32023.928.1` via `own_compilers.py`), the
 
 ## Found on this game
 
+- [Compute loop hit records](../../../docs/reference/shaders.md#compute-loops-that-outlive-the-process). In the previous run attached to [#4773](https://github.com/seedds/nxnative/issues/4773), 12 of 13 reported hits fell outside the kernels' one to three sites. Five words were zero and seven were `0x7e07e1f8` or `0x7e007e00`. The source of those values is open.
 - [Indirect vertex streams bound over sparse virtual pools with unmapped tails](../../../docs/reference/rendering.md#indirect-vertex-streams-bound-over-sparse-virtual-pools-with-unmapped-tails): `Edit Ranger` hair meshes drew via `DrawElementsIndirect` from an 8 MiB sparse virtual pool with only 384 KiB mapped.
 - [Task, mesh, or geometry-mesh shader triggering `tex_upgrade` mid-pass](../../../docs/reference/rendering.md#task-mesh-or-geometry-mesh-shader-triggering-tex_upgrade-mid-pass): transitioning past the opening cinematic upgraded a texture while binding an indirect task/mesh draw.
 - [Images with their handle in NVN2 push constants (`c[24]`)](../../../docs/reference/shaders.md#images-with-their-handle-in-nvn2-push-constants-c24): compute shader `14f10e5a2095db3d` (`cs_sdf.bin#1466`, 6-mip RGB + log2-luma SPD downsample) passes its log-luma output image handle at `c[24] + 0x110` (`cp_i_cb24_44_`); resolved on chain `bb98d64bede3` (`img_push` / `NVN_RB_IMGQ`), verified loading and dispatching cleanly through startup with zero `[RED]` errors.
 
 ## Open
 
+- On M4 (Apple9, `ae9510146dec`, chain `8343c3f326a3`), both runs in #4773 logged an unmapped `0x40000` at mesh shader `855b906aab72dab8_b`'s `c[24] + 0x218` and an in-range hit at site 1 of `c9946eed657d40bd_b`. The first failed submissions were 14442 and 15400. Neither observation establishes what caused the GPU page fault.
 - Full 45,863-shader build (the focused Broadleaf Basin run requested ~330 additional scene shaders outside the 8,566-shader partial library), later gameplay beyond Broadleaf Basin, final Mac app / iOS IPA builds, and iOS device validation remain open (the 40 GiB alias reservation requires `com.apple.developer.kernel.extended-virtual-addressing` on iOS).
 - The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on floating-point overflow; the opening and Broadleaf Basin showed no visible artifact from it.
 - Note for scripted automation (`DM_KBD`): `Enter your character's name.` dispatches `nn::swkbd::ShowKeyboard` on `AppletThread` before `GameThread` attaches its `OnClosed` delegate, so an instant-return `DM_KBD` completes before the delegate is registered and leaves the name dialog waiting; interactive native text input (`front_text_input`) is unaffected.

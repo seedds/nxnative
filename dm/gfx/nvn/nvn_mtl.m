@@ -39878,8 +39878,9 @@ static size_t copy_buf_align(id<MTLTexture> t, int bpb) {
 // texture on a pool's buffer, which holds the guest's bits (linear and buffer textures)
 static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt) { return mt.buffer ? 0 : rb_packed_shift(t->d.format); }
 // The host depth/stencil substitute has separate float and stencil planes.
-static void copy_d24s8_to_buffer(id<MTLTexture> t, const NVNcopyRegion *r, unsigned level, unsigned layer,
+static void copy_d24s8_to_buffer(id<MTLTexture> t, const p_copy_b2t *c, unsigned level, unsigned layer,
                                  unsigned slices, id<MTLBuffer> dst, size_t offset, size_t row, size_t image) {
+    const NVNcopyRegion *r = &c->r;
     size_t width = r->width, height = r->height;
     if (row < width * 4 || row > UINT32_MAX || image > UINT32_MAX ||
         image < (height - 1) * row + width * 4 ||
@@ -39918,6 +39919,7 @@ static void copy_d24s8_to_buffer(id<MTLTexture> t, const NVNcopyRegion *r, unsig
 
     MTLOrigin origin = MTLOriginMake(r->xoffset, r->yoffset, 0);
     MTLSize extent = MTLSizeMake(width, height, 1);
+    PD("T src=%llu dst=buffer", c->tex->serial);
     id<MTL4ComputeCommandEncoder> encoder = blit();
     for (unsigned z = 0; z < slices; ++z) {
         enc_b_copy_texture_buffer_opt(encoder, t, layer + z, level, origin, extent, depths,
@@ -39957,9 +39959,10 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
         c->r.zoffset >= 0 && c->tex->d.format == NVN_FORMAT_DEPTH24_STENCIL8 &&
         (!c->has_view || !c->view.set_format || c->view.format == NVN_FORMAT_DEPTH24_STENCIL8) &&
         t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && t.sampleCount == 1) {
-        copy_d24s8_to_buffer(t, &c->r, level, layer0 + c->r.zoffset, nz, db, mo, row, img);
+        copy_d24s8_to_buffer(t, c, level, layer0 + c->r.zoffset, nz, db, mo, row, img);
         return;
     }
+    if (c->r.width > 0 && c->r.height > 0 && nz > 0) PD("T src=%llu dst=buffer", c->tex->serial);
     int rgb3 = rgb3_comp_bytes(c->tex->d.format);
     if (rgb3) {
         if (c->r.width <= 0 || !rows || nz <= 0) return;

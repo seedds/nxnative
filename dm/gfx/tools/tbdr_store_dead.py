@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-# Look for stores in the first frame with attachments that no later sample, load, present or texture copy reads before the next clear.
-# Compare loads and clears by (texture, level, layer). Count samples, presents and copy sources conservatively across the whole texture.
-# A mip batch replaces the individual copy rows. Some reads, including texture-to-buffer copies, have no source row.
-# The host's Z rows give the actual store decisions.
+# Look for first-frame stores with no later read in the dump before the next clear.
+# Only attachment rows identify the subresource. Keep other reads conservative across the whole texture.
+# Older dumps omit texture-to-buffer copies. The host's Z rows give the actual store decisions.
 import collections, sys
-from tbdr_common import att_bytes, parse_copy_source, parse_p_line, parse_r_line, parse_x_line
+from tbdr_common import att_bytes, parse_buffer_attachment, parse_p_line, parse_texture_read
 
 
 def main(argv=None):
@@ -13,19 +12,21 @@ def main(argv=None):
         sys.exit('usage: tbdr_store_dead.py <log containing PASSDUMP>')
     ev = []   # (frame, kind, pass, ser, load|clear, bytes, fmt, w, h, slot, (lv, sl))
     with open(args[0], errors='replace') as src:
+        buffered = set()
         for line in src:
             p_row = parse_p_line(line)
             if p_row is not None:
                 f, p, slot, s, fmt, w, h, lv, sl, act = p_row
                 ev.append((f, 'P', p, s, act, att_bytes(w, h, lv, fmt, slot), fmt, max(w >> lv, 1), max(h >> lv, 1), slot, (lv, sl)))
                 continue
-            r_row = parse_r_line(line)
-            if r_row is not None:
-                ev.append((r_row[0], 'R', r_row[1], r_row[2], '', 0, 0, 0, 0, '', None))
+            alias = parse_buffer_attachment(line)
+            if alias is not None:
+                buffered.add(alias)
                 continue
-            read = parse_x_line(line) or parse_copy_source(line)
+            read = parse_texture_read(line)
             if read is not None:
-                ev.append((read[0], 'R', -1, read[1], '', 0, 0, 0, 0, '', None))
+                f, p, ser = read
+                ev.append((f, 'R', p, ser, '', 0, 0, 0, 0, '', None))
     FA = min((e[0] for e in ev if e[1] == 'P'), default=None)
     if FA is None:
         print('no [pass] P rows found')
@@ -39,6 +40,9 @@ def main(argv=None):
         tot += e[5]
         if e[4] == 'load':
             load_b += e[5]
+        slot = e[9] if e[9].startswith('c') else e[9][0]
+        if (e[0], e[2], slot) in buffered:
+            continue
         need = False
         for g in ev[i + 1:]:
             if g[3] != e[3]:
@@ -58,7 +62,7 @@ def main(argv=None):
             nsave += 1
             rows[(e[9][0], e[6], e[7], e[8])] += e[5]
     pct = 100 * save / tot if tot else 0
-    print(f'frame {FA}: attachment stores {nst}, {tot / 1e6:.1f} MB; provably unneeded {nsave}, {save / 1e6:.1f} MB ({pct:.0f}%); attachment loads {load_b / 1e6:.1f} MB (not judged)')
+    print(f'frame {FA}: attachment stores {nst}, {tot / 1e6:.1f} MB; provably unneeded {nsave}, {save / 1e6:.1f} MB ({pct:.0f}%) for the reads in this dump only; attachment loads {load_b / 1e6:.1f} MB (not judged)')
     for k, v in rows.most_common(10):
         kind = 'depth' if k[0] in ('d', 's') else 'color'
         print(f'  {kind} fmt{k[1]} {k[2]}x{k[3]}: {v / 1e6:.1f} MB')

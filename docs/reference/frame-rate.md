@@ -598,8 +598,8 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 ### A display link stall is logged as active while out of focus
 
 - **Symptom:** `display link recovered` labels the entire stall active even when the callback returns before the window regains focus.
-- **Cause:** `dm_focus_in_since()` keeps the last activation time when focus is lost. Subtracting the later of that time and the stall start can count the entire gap.
-- **Fix:** the recovery line checks `link_watchdog_active()` like the [rescue decision](#present-thread-rescues-a-silent-display-link). When active it reports the final stretch of the stall in focus. Otherwise it says the watchdog was inactive at recovery. The total gap and dropped frame count still cover the whole stall.
+- **Cause:** `dm_focus_set(1)` refreshes the timestamp even on a repeated InFocus update. Losing focus leaves that timestamp in place, so `dm_focus_in_since()` alone cannot tell whether the watchdog is active.
+- **Fix:** the recovery callback checks `link_watchdog_active()` like the [rescue decision](#present-thread-rescues-a-silent-display-link). When active, it measures from the later of the stall start and the latest InFocus timestamp it reads. Otherwise it says the watchdog was inactive at recovery. The total gap and dropped frame count still cover the whole stall.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game) on Mac.
 
 ### A finite `nvnSyncWait` runs out while the display link is silent

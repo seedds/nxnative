@@ -173,9 +173,15 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             bool ampere = translatorContext.Options.Flags.HasFlag(TranslationFlags.Ampere);
 
+            bool interlock = false;
+
             if (!ampere)
             {
                 FunctionMatch.RunPass(program);
+            }
+            else if (translatorContext.Stage == ShaderStage.Fragment)
+            {
+                interlock = AmpereInterlock.RunPass(program);
             }
 
             bool rayTracing = translatorContext.RayTracingProgram != null;
@@ -207,6 +213,13 @@ namespace Ryujinx.Graphics.Shader.Translation
                 {
                     EmitOutputsInitialization(context, translatorContext.AttributeUsage, translatorContext.GpuAccessor, translatorContext.Stage);
                     initializationOperations = context.OperationsCount;
+                }
+
+                if (interlock && index == 0)
+                {
+                    // No FSIEnd: the section runs to the shader's end, and SPIRV-Cross orders no resource (raster_order_group) when one lies in a branch of the main function
+                    context.FSIBegin();
+                    context.InInterlock = true;
                 }
 
                 DecodedFunction function = program.GetFunctionById(index);

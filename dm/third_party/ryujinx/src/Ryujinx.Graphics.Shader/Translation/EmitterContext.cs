@@ -19,6 +19,8 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public bool IsNonMain { get; }
 
+        public bool InInterlock { get; set; }   // the main function of a shader whose interlock protocol was removed (AmpereInterlock)
+
         public Block CurrBlock { get; set; }
         public InstOp CurrOp { get; set; }
 

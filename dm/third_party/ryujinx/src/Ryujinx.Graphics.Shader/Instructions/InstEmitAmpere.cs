@@ -260,6 +260,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return new ASrc(AKind.BindlessCbuf, x.Bits(38, 54), x.Bits(32, 38), neg, abs);   // cx[URb][offset], URb at 32 where the register form has Rb
             }
 
+            if (context.InInterlock && AmpereInterlock.IsCounterAddress(x.Bits(54, 59), x.Bits(38, 54)))
+            {
+                return new ASrc(AKind.Imm, 0);
+            }
+
             (int bank, int offset) = AMapC0(context, x.Bits(54, 59), x.Bits(38, 54));
 
             return new ASrc(AKind.Cbuf, offset, bank, neg, abs);

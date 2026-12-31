@@ -328,6 +328,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
                         break;
                     case 0x986:
                     case 0x386:
+                    case 0x385:
                     case 0x98e:
                     case 0x9a8:
                     case 0x3a8:

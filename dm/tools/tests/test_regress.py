@@ -1718,6 +1718,9 @@ class InterfaceCheck(unittest.TestCase):
             g = NS(id='0100000000000000', build=root / 'build',
                    profile_dir=lambda tree: prof, env=lambda tree: dict(os.environ))
             path0 = list(sys.path)
+            # Discovery can already have imported dmsh_abi for another test.
+            missing = object()
+            modules = {name: sys.modules.get(name, missing) for name in ('pso_offline', 'dmsh_abi', 'lazy_helper')}
             self.assertIn('romfs', sys.modules)
             for order in (('base', 'cand'), ('cand', 'base')):
                 res = {name: regress.interface_check(trees[name], g, out) for name in order}
@@ -1726,8 +1729,8 @@ class InterfaceCheck(unittest.TestCase):
                 self.assertEqual(res['cand']['not_in_archive'], 0)
                 self.assertEqual(res['cand']['bad'], [{'vs': vs, 'entry': 'main0', 'ps': ps, 'missing': ['locn1'], 'type': ['locn2 float4/int4']}])
             self.assertEqual(sys.path, path0)
-            for modname in ('pso_offline', 'dmsh_abi', 'lazy_helper'):
-                self.assertNotIn(modname, sys.modules)
+            for name, original in modules.items():
+                self.assertIs(sys.modules.get(name, missing), original, name)
 
 
 class Validated(unittest.TestCase):

@@ -789,6 +789,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Vampire Crawlers](010040502453E000/README.md) | `010040502453E000` | v1.5.1 (Mac opening verified) | 20.5.19 | Unity 6000.0.62f1 IL2CPP, FMOD | NVN | — |
 | [Vampire Survivors](010089A0197E4000/README.md) | `010089A0197E4000` | 1.14.111 (Mac opening verified) | 19.3.13 | Unity 6000.0.36f1 IL2CPP, FMOD | NVN | — |
 | [Velocity 2X](010002800B818000/README.md) | `010002800B818000` | 1.0.10 (Mac Level 01 verified) | 4.5.0 | FuturLab's Flayed engine | NVN | — |
+| [Virtua Fighter 5 R.E.V.O. World Stage](0400322024480000/README.md) | `0400322024480000` | 1.12 (Switch 2, Mac Arcade Stage 1 verified) | 20.5.14 (Ounce) | Ryu Ga Gotoku Studio's Dragon Engine, CRIWARE, DLSS | NVN2 | — |
 | [Voice of Cards: The Beasts of Burden](010022D016030000/README.md) | `010022D016030000` | 1.0.1 (Mac opening verified) | 13.3.5 | Unity 2019.4.36f1 IL2CPP, CRIWARE | NVN | — |
 | [Voice of Cards: The Forsaken Maiden](0100C39012E2A000/README.md) | `0100C39012E2A000` | 1.0.3 (Mac opening verified) | 12.3.9 | Unity 2019.4.31f1 IL2CPP, CRIWARE | NVN | — |
 | [Voice of Cards: The Isle Dragon Roars](010071400F836000/README.md) | `010071400F836000` | 1.0.3 (Mac opening verified) | 10.4.1 | Unity 2019.4.18f1 IL2CPP, CRIWARE | NVN | — |

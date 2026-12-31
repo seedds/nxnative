@@ -98,6 +98,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](dm/games/0400F2C0115B6001/README.md)
 - [The Witcher 3: Wild Hunt – Nintendo Switch 2 Edition](dm/games/040012F028BC2000/README.md)
 - [TRUXTON EXTREME](dm/games/0400E5502720C000/README.md) — opening movies, tutorial, title screen and Stage 1 combat tested with the Mac development build
+- [Virtua Fighter 5 R.E.V.O. World Stage](dm/games/0400322024480000/README.md) — opening movie, title screen, Main Menu and Arcade Stage 1 combat tested with the Mac development build
 - [Wo Long Fallen Dynasty Complete Edition](dm/games/04009360204A8000/README.md) — opening movies, character creation and Village of Calamity tested with the Mac development build
 - [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400FF500E34A001/README.md)
 - [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](dm/games/0400E95004038001/README.md)

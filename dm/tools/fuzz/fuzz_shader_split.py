@@ -190,10 +190,20 @@ def apf():
     return h + struct.pack('<I', ss.fnv1a32(h)) + packed + directory
 
 
+def simp():
+    """Thekla package (Order of the Sinking Star) with one LZ4-compressed GLSLC shader entry."""
+    import lz4.block
+    body = bytes(0x20) + glslc([VS, PS])
+    entry = struct.pack('<HHHHI', 2, 0x40, 3, 0x18, 0x18 + len(body)) + bytes(0x0c) + lz4.block.compress(body, store_size=False)
+    name = b'data-switch2/basic--43009.shader'
+    toc = ss.SIMP_TOC + struct.pack('<II', 0, 1) + bytes(0x34) + struct.pack('<I', len(name)) + name + b'\0' + struct.pack('<QQ', len(entry), ss.SIMP_HEADER)
+    return ss.SIMP_PACKAGE + struct.pack('<IQQ', 1, 0, ss.SIMP_HEADER + len(entry)) + bytes(0x28) + entry + toc
+
+
 def seeds():
     b = bnsh()
     return {'bnsh': b, 'bahs': bahs(), 'mshd': mshd(), 'sarc-yaz0': yaz0(sarc([(b'shader.bnsh', b)])), 'glslc': glslc([VS]), 'glslc-program': glslc([VS, PS]),
-            'sdf': sdf(), 'arh1': arh1(), 'rgxd': rgxd(), 'nxsd': nxsd(), 'nxvs': nxsh(b'NXVS', VS), 'nxfs': nxsh(b'NXFS', PS), 'vfs2': vfs2(), 'dbx': dbx(), 'nsgz': nsgz(), 'apf': apf()}
+            'sdf': sdf(), 'arh1': arh1(), 'rgxd': rgxd(), 'nxsd': nxsd(), 'nxvs': nxsh(b'NXVS', VS), 'nxfs': nxsh(b'NXFS', PS), 'vfs2': vfs2(), 'dbx': dbx(), 'nsgz': nsgz(), 'apf': apf(), 'simp': simp()}
 
 
 def check(data):
@@ -208,6 +218,8 @@ def check(data):
         elif data[:4] == b'arh1': ss.arh_entries(data); return
         elif data[:4] == ss.VU_APF:
             found = []; ss.apf_shaders_f(io.BytesIO(data), len(data), '/fuzz.apf', found)
+        elif data[:4] == ss.SIMP_PACKAGE:
+            found = []; ss.simp_shaders_f(io.BytesIO(data), len(data), '/fuzz.package', found)
         else:
             found = []; ss.scan_blob(data, '/fuzz', found)
             if not found and data[:4] != b'MSHD' and GLSLC in data: found += ss.glslc_shaders(data, '/fuzz', need=False)

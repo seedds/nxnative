@@ -66,6 +66,7 @@
 #   · IPK (Ubisoft's UbiArt, Rayman Legends: Definitive Edition v7, Just Dance 2022 v5): whole GLSLC outputs in the .fxb effect files of bundle_*.ipk (zlib entries), see ipk_shaders
 #   · Diesel (PAYDAY 2): BNSH programs in zlib-compressed shader resources indexed by bundle_db.blb and stream headers, see diesel_bundle.py
 #   · APF (Vector Unit, Beach Buggy Racing 2: Island Adventure): whole GLSLC outputs in the VuShaderAsset entries (LZ4 blocks) of Assets.apf, see apf_entries and apf_shaders
+#   · simp (Thekla, Order of the Sinking Star): whole GLSLC outputs in the LZ4-compressed .shader entries of data/shaders.package, see simp_entries and simp_shaders
 #   · Falcom .pkg / .pka (Trails into Reverie): headerless .pkg tables (LZ4 block or zstd entries) and deduplicated .pka archives (0x7ff7cf0d) holding BNSH or Phyre RYHP GLSLC effects, see falcom_pkg, falcom_pka_jobs
 #   · Shift / Marvelous .pkh / .pk (GOD EATER 3): big-endian PKH\0 index paired with a .pk blob of zlib-compressed or stored entries holding KPKy containers of BNSH shaders, see shift_pkh_jobs
 #   · NXSD (TETRIS THE GRAND MASTER 4): descriptor-referenced NVN control sections and code areas, one stage per entry; see nxsd_shaders
@@ -1906,6 +1907,59 @@ def apf_shaders(path, rel, out):
     with open(path, 'rb') as f:
         size = f.seek(0, 2); f.seek(0)
         apf_shaders_f(f, size, f'/{rel}', out)
+
+SIMP_PACKAGE, SIMP_TOC = b'simp', b'toc!'
+SIMP_HEADER = SIMP_TOC_HEADER = 0x40
+SIMP_LZ4 = struct.Struct('<HHHHI')   # an entry's compression header: u16 2, u16 0x40, u16 3 (one LZ4 block), u16 header length, u32 header + decoded length
+
+def simp_entries(f, size, label):
+    """The table of contents of a Thekla package (Order of the Sinking Star, 04002D6025C92000: data/shaders.package and three more). Little-endian: 'simp', u32 1, u64 0, u64 the
+    TOC's offset, zero to 0x40. The TOC: 'toc!', u32 0, u32 entry count, zero to 0x40, then per entry u32 name length, the name, a NUL, u64 length, u64 offset.
+    → [(name, offset, length)], every entry checked to lie in [SIMP_HEADER, TOC offset]"""
+    h = f.read(SIMP_HEADER)
+    if len(h) < SIMP_HEADER or h[:4] != SIMP_PACKAGE: red(f'{label}: not a Thekla package ({SIMP_PACKAGE!r})')
+    ver, at = struct.unpack_from('<I', h, 4)[0], struct.unpack_from('<Q', h, 0x10)[0]
+    if ver != 1: red(f'{label}: Thekla package version {ver} (only version 1 is read)')
+    if at < SIMP_HEADER or at > size - SIMP_TOC_HEADER: red(f'{label}: its TOC offset {at:#x} lies outside the file ({size:#x} bytes)')
+    f.seek(at); t = f.read(size - at)
+    if t[:4] != SIMP_TOC: red(f'{label}: magic {t[:4]!r} at the TOC offset {at:#x}, not {SIMP_TOC!r}')
+    n, p, es = struct.unpack_from('<I', t, 8)[0], SIMP_TOC_HEADER, []
+    for i in range(n):
+        if p + 4 > len(t): red(f'{label}: entry {i} of {n} runs past the TOC')
+        ln = struct.unpack_from('<I', t, p)[0]
+        if p + 4 + ln + 17 > len(t) or t[p + 4 + ln] != 0: red(f'{label}: entry {i} of {n} runs past the TOC or its name has no NUL')
+        name = t[p + 4:p + 4 + ln].decode('utf-8', 'replace')
+        length, off = struct.unpack_from('<QQ', t, p + 5 + ln)
+        if off < SIMP_HEADER or off > at or length > at - off: red(f'{label}/{name}: its {length:#x} bytes at {off:#x} lie outside the package data ({SIMP_HEADER:#x}..{at:#x})')
+        es.append((name, off, length)); p += 21 + ln
+    if p != len(t): red(f'{label}: {len(t) - p} bytes after the {n} entries of the TOC')
+    return es
+
+def simp_shaders_f(f, size, label, out):
+    """Read and scan one Thekla package from an open binary stream f of length size, entry by entry without reading the package whole. Entries with SIMP_LZ4's header are one LZ4
+    block each; others are scanned as stored only when they hold GLSLC's magic"""
+    for name, off, length in simp_entries(f, size, label):
+        where = f'{label}/{name}'
+        f.seek(off); raw = f.read(length)
+        if len(raw) != length: red(f'{where}: short read ({len(raw):#x} of {length:#x} bytes)')
+        m = raw
+        if len(raw) >= SIMP_LZ4.size and raw[:2] == b'\x02\x00' and raw[4:6] == b'\x03\x00':
+            _, _, _, hl, total = SIMP_LZ4.unpack_from(raw)
+            if hl < SIMP_LZ4.size or hl > len(raw) or total < hl: red(f'{where}: a compression header of {hl:#x} bytes for {total:#x} in all, in an entry of {length:#x}')
+            try: m = lz4_block(raw[hl:], total - hl)
+            except ValueError as e: red(f'{where}: {e}')
+        elif GLSLC_MAGIC not in raw: continue
+        found = []
+        scan_blob(m, where, found)
+        if not found and GLSLC_MAGIC in m: found = glslc_shaders(m, where, need=False)
+        out += found
+
+def simp_shaders(path, rel, out):
+    """The entries of a Thekla package (simp_entries), each decoded and scanned like a file. Order of the Sinking Star's 261 .shader entries are one LZ4 block each, decoding to the
+    material's parameters and one whole GLSLC output (258 of them; the other 3 are shared constant blocks); no entry name is relied on"""
+    with open(path, 'rb') as f:
+        size = f.seek(0, 2); f.seek(0)
+        simp_shaders_f(f, size, f'/{rel}', out)
 
 CPK = b'CPK '
 def cpk_jobs(files, parts=64):
@@ -8033,6 +8087,9 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == VU_APF:   # a Vector Unit APF package (apf_shaders): every entry decoded and scanned, without reading the package whole
         apf_shaders(path, rel, found)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == SIMP_PACKAGE:   # a Thekla package (simp_shaders): its entries decoded and scanned, without reading the package whole
+        simp_shaders(path, rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head == KTGL_DATABIN and rel.rsplit('/', 1)[-1] in ('databin', 'patchbin'):
         found = ktgl_databin_shaders(path, '/' + rel)

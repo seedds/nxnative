@@ -119,6 +119,7 @@ static thr_t *g_all;
 extern __thread _Atomic int dm_host_work;   // declared in hle.h too; defined in hle_nvn.c
 static _Atomic uint64_t g_preempt_n, g_preempt_ns;   // same-core handoffs: count and total wait (svc_thread)
 static int g_core_preempt;   // also check already-runnable peers after every thread SVC (profile / DM_PREEMPT)
+static int g_clock_poll;     // a loop that only reads the clock sleeps between its reads (dm_clock_poll; profile / DM_CLOCK_POLL)
 
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 // G is taken, let go and waited on only through g_lock, g_unlock and g_cond_wait. A wake is signalled with G let go: signalled while the waker held G, the woken thread woke
@@ -765,6 +766,7 @@ uint32_t svc_thread_main_init(void) {
     yield_spin_init();
     lock_spin_init();
     { const char *e = getenv("DM_PREEMPT"); g_core_preempt = e ? atoi(e) != 0 : DM_GAME_CORE_PREEMPT; }
+    { const char *e = getenv("DM_CLOCK_POLL"); g_clock_poll = e && *e ? atoi(e) != 0 : DM_GAME_CLOCK_POLL; }
     pause_install();
     hitch_init();
     thr_t *t = calloc(1, sizeof *t);
@@ -1346,10 +1348,14 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
 // Fast path: checking site, nsvc and gap <= CLK_POLL_GAP_NS keeps ordinary clock reads off any register hashing or sleep.
 // Once CLK_POLL_MIN consecutive polls at the same site keep identical x19-x29 (with live dm_clock_ticks masked), the thread
 // backs off with yield_for(..., clock=1), respecting DM_YIELD_CLOCK and DM_YIELD_BACKOFF, eliminating tick truncation and idle CPU burn.
+// Only in a game whose profile has clock_poll on (DM_CLOCK_POLL overrides it): the registers say that the loop keeps its pointers, not that a pass does nothing. The rewriter proves that
+// of a spin wait; nothing proves it of a clock poll. Unity's main thread loads a level in a share of each frame: it puts an object in place, reads the clock, and goes on with the next one
+// until the share is over. How far it is stays in memory and an object takes a few microseconds or less, so every test here passes and each object cost a sleep: 200,000 objects that
+// load in 0.5 s took 42 s (t_clockwait's sliced_load, 50 ms of each frame). A shorter CLK_POLL_GAP_NS does not tell the two apart: many objects take no longer than a poll's pass.
 #define CLK_POLL_GAP_NS 10000
 #define CLK_POLL_MIN 16
 void dm_clock_poll(uint64_t site, const uint64_t *regs) {
-    if (!g_yield_clock || !g_bo_cap) return;
+    if (!g_clock_poll || !g_yield_clock || !g_bo_cap) return;
     thr_t *me = pthread_getspecific(g_keythr);
     if (!me) return;
     uint64_t now = now_ns();

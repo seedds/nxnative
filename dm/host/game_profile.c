@@ -205,6 +205,7 @@ static int apply_kv(prof_pool_t *pool, dm_game_t *g, unsigned *req, const char *
     else if (!strcmp(k, "snowdrop_64k")) { if (!parse_u64(v, &u)) return 0; g->snowdrop_64k = u; }
     else if (!strcmp(k, "present_display")) { if (!parse_int(v, &iv)) return 0; g->present_display = iv; }
     else if (!strcmp(k, "core_preempt")) { if (!parse_int(v, &iv)) return 0; g->core_preempt = iv; }
+    else if (!strcmp(k, "clock_poll")) { if (!parse_int(v, &iv)) return 0; g->clock_poll = iv; }
     else if (!strcmp(k, "fps_target")) { if (!parse_int(v, &iv)) return 0; g->fps_target = iv; }
     else if (!strcmp(k, "fps_max")) { if (!parse_int(v, &iv)) return 0; g->fps_max = iv; }
     else if (!strcmp(k, "fps_hold")) { if (!parse_int(v, &iv)) return 0; g->fps_hold = iv; }

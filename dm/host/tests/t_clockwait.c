@@ -49,6 +49,22 @@ static int other_same(const char *what, struct other_wait a, struct other_wait b
            (unsigned long long)a.late, (unsigned long long)b.yields, (unsigned long long)b.sleeps, (unsigned long long)b.late);
     return a.yields == b.yields && a.sleeps == b.sleeps && a.late == b.late;
 }
+// A game's loading loop: a share of each frame goes to objects, put in place one after the other, with a clock read (site 0x90708) after each to see whether the share is over. How far
+// it is stays in memory, so x19-x29 are those of a loop that only waits. Returns the time from its first object to its last, the frames' other work (SVCs) taking none on this clock
+static uint64_t sliced_load(int objects, uint64_t share) {
+    static const uint64_t cost[] = {300, 700, 1500, 4000, 300, 9000, 600, 2500};   // ns: every read is under CLK_POLL_GAP_NS after the last one
+    uint64_t r[32] = {0}, t0 = test_now_ns();
+    for (int i = 19; i <= 29; i++) r[i] = 0x7000 + (uint64_t)i;
+    for (int done = 0; done < objects;) {
+        other_svc(); uint64_t frame = test_now_ns();
+        do {
+            atomic_fetch_add(&clk, cost[done % 8]);
+            dm_clock_poll(0x90708, r);
+            dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = test_now_ns() / 52;
+        } while (++done < objects && test_now_ns() - frame < share);
+    }
+    return test_now_ns() - t0;
+}
 int main(void) {
     alarm(20);
     svc_thread_main_init();
@@ -182,7 +198,26 @@ int main(void) {
     assert(self()->nbackoff == b0);
     puts("PASS: a clock-reading work loop with a changing non-tick register does not back off");
 
-    // Tight pure clock-polling spin loop (dm_clock_poll, no YieldThread): backs off once CLK_POLL_MIN consecutive
+    // svc_thread_main_init honors DM_CLOCK_POLL when non-empty and falls back to DM_GAME_CLOCK_POLL otherwise.
+    {
+        const char *e = getenv("DM_CLOCK_POLL");
+        assert(g_clock_poll == (e && *e ? atoi(e) != 0 : DM_GAME_CLOCK_POLL));
+    }
+
+    // A time-sliced load reads the clock as a tight poll does (dm_clock_poll's site, gap, SVC and register tests all pass), and each of its passes makes progress: it takes the time of its
+    // objects (18.9 ms for these 8,000) and no back-off sleep when clock_poll is off.
+    g_clock_poll = 0;
+    b0 = self()->nbackoff;
+    uint64_t load = sliced_load(8000, 4000000), sleeps = self()->nbackoff - b0;
+    printf("  a load of 8,000 objects, 4 ms of each frame: %.1f ms, %llu back-off sleeps\n", (double)load / 1e6, (unsigned long long)sleeps);
+    assert(sleeps == 0 && load == 8000 / 8 * 18900ull);
+    puts("PASS: a load that reads the clock after each object does not back off");
+    g_clock_poll = 1; b0 = self()->nbackoff; load = sliced_load(8000, 4000000);
+    sleeps = self()->nbackoff - b0;
+    printf("  the same load with clock_poll on: %.1f ms, %llu back-off sleeps\n", (double)load / 1e6, (unsigned long long)sleeps);
+    assert(sleeps > 0 && load > 8000 / 8 * 18900ull);
+
+    // Tight pure clock-polling spin loop (dm_clock_poll, no YieldThread; clock_poll on): backs off once CLK_POLL_MIN consecutive
     // same-site polls keep identical x19-x29 (with live dm_clock_ticks masked), while work loops and spaced reads do not.
     other_svc(); b0 = self()->nbackoff;
     uint64_t r[32] = {0};

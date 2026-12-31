@@ -6,13 +6,14 @@ On the Mac (Apple M6, macOS 27.3, 1600×900 window): intro logo, title, opening 
 
 ## What it needs
 
-The provisional profile's guesses held: no profile key override and no `patches.py` cuts are needed. One general host fix was needed (see [Found on this game](#found-on-this-game)).
+The provisional profile's guesses held, and no `patches.py` cuts are needed. One key is set by hand, `clock_poll` (see [Frame rate](#frame-rate)).
 
 | Setting | Where | Why |
 |---|---|---|
 | `modules main subsdk0 sdk` | [`game.tsv`](game.tsv) | `subsdk0` is GLSLC, used at boot to compile the game's GLSL effects |
 | `sys_resource 0x0` | `game.tsv` | the NPDM declares no system resource, so virtual address memory is disabled |
 | `mem_reserve 0xf0000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | `main` has 257.4 MB of bss and takes a 2.89 GB heap inside the 3.00 GB heap region |
+| `clock_poll on` | `game.tsv` | `Game.Tick` reads the clock without a pause until its frame is due: 1.2 fps without it |
 | `shader_groups /glslc_capture/=runtime` | `game.tsv` | the 39 GLSLC outputs captured at boot (54 stage shaders) |
 
 ## Shaders
@@ -27,7 +28,7 @@ The provisional profile's guesses held: no profile key override and no `patches.
 
 ## Frame rate
 
-- **Resolved: 1.2 fps (730–1000 ms/frame) during boot and menus on Apple Silicon.** MonoGame's `Game.Tick` (`main+0x3cf138`) tight-polls `nn::os::GetSystemTick()` (`sdk+0x90708: mrs x0, cntpct_el0`) without yielding, converts `delta_ticks` to 10 MHz C# `TimeSpan` ticks via `trunc(delta_ticks * 10e6 / 19.2e6)`, and unconditionally overwrites `prev_ticks`. On fast Apple Silicon a single poll iteration takes ~60–90 ns (`delta_ticks == 0` or `1`), truncating `1 * 10 / 19.2 = 0.52` to `0` and discarding ~98% of elapsed time. Fixed generally in the host via `dm_clock_poll`: [Tight clock-polling spin loops without yields](../../../docs/reference/threads.md#tight-clock-polling-spin-loops-without-yields).
+- **Resolved: 1.2 fps (730–1000 ms/frame) during boot and menus on Apple Silicon.** MonoGame's `Game.Tick` (`main+0x3cf138`) tight-polls `nn::os::GetSystemTick()` (`sdk+0x90708: mrs x0, cntpct_el0`) without yielding, converts `delta_ticks` to 10 MHz C# `TimeSpan` ticks via `trunc(delta_ticks * 10e6 / 19.2e6)`, and unconditionally overwrites `prev_ticks`. On fast Apple Silicon a single poll iteration takes ~60–90 ns (`delta_ticks == 0` or `1`), truncating `1 * 10 / 19.2 = 0.52` to `0` and discarding ~98% of elapsed time. Fixed in the host via `dm_clock_poll`, which `clock_poll on` turns on for this game: [Tight clock-polling spin loops without yields](../../../docs/reference/threads.md#tight-clock-polling-spin-loops-without-yields).
 - After the fix, steady **60.0 fps** across logos, title, opening scene, and first encounter.
 
 ## Audio
@@ -41,7 +42,7 @@ The provisional profile's guesses held: no profile key override and no `patches.
 
 ## Found on this game
 
-- [Tight clock-polling spin loops without yields](../../../docs/reference/threads.md#tight-clock-polling-spin-loops-without-yields) (general, `dm/host/hle_thread.c` `dm_clock_poll`, `hle.c`, `hle_svc.c`): backs off pure `cntpct_el0` / `svc GetSystemTick` spin loops whose callee-saved registers stay constant, fixing both fast-CPU tick truncation (1.2 → 60.0 fps on Transistor) and idle core burn.
+- [Tight clock-polling spin loops without yields](../../../docs/reference/threads.md#tight-clock-polling-spin-loops-without-yields) (`clock_poll on`; `dm/host/hle_thread.c` `dm_clock_poll`, `hle.c`, `hle_svc.c`): backs off pure `cntpct_el0` / `svc GetSystemTick` spin loops whose callee-saved registers stay constant, fixing both fast-CPU tick truncation (1.2 → 60.0 fps on Transistor) and idle core burn.
 
 ## Open
 

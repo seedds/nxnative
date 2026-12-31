@@ -859,6 +859,69 @@ static void DuoRumbleSink(const dm_haptic_state *state) { gDuoRumble = state->mo
     XCTAssertEqual(duo_harness_input().buttons, 0);
 }
 
+- (UIView *)rightStickPadWithSwipeGain:(const char *)gain {
+    // Read the startup settings in a new pad, then restore the harness environment.
+    const char *mode = getenv("DM_TOUCH_SWIPE"), *scale = getenv("DM_TOUCH_SWIPE_GAIN");
+    NSString *savedMode = mode ? @(mode) : nil, *savedGain = scale ? @(scale) : nil;
+    if (gain) {
+        setenv("DM_TOUCH_SWIPE", "1", 1);
+        setenv("DM_TOUCH_SWIPE_GAIN", gain, 1);
+    } else unsetenv("DM_TOUCH_SWIPE");
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    UIView *pad = [self padForLayout:dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9) bounds:bounds];
+    if (savedMode) setenv("DM_TOUCH_SWIPE", savedMode.UTF8String, 1);
+    else unsetenv("DM_TOUCH_SWIPE");
+    if (savedGain) setenv("DM_TOUCH_SWIPE_GAIN", savedGain.UTF8String, 1);
+    else unsetenv("DM_TOUCH_SWIPE_GAIN");
+    return pad;
+}
+
+- (void)testSwipeCameraStopsWhileHeldAndReversesBeforeCrossingTheStart {
+    for (int swipe = 0; swipe <= 1; swipe++) {
+        UIView *pad = [self rightStickPadWithSwipeGain:swipe ? "100" : NULL];
+        DuoFakeTouch *t = [self touchAt:CGPointMake(630, 175) time:1];
+        [self beginTouches:@[t] onPad:pad];
+        t.timestamp = 1.016;
+        [self moveTouch:t to:CGPointMake(660, 175) onPad:pad];
+        XCTAssertGreaterThan(duo_harness_input().rx, 0);
+        t.timestamp = 1.032;
+        [self moveTouch:t to:CGPointMake(656, 175) onPad:pad];
+        if (swipe) XCTAssertLessThan(duo_harness_input().rx, 0);
+        else XCTAssertGreaterThan(duo_harness_input().rx, 0);
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.10]];
+        if (swipe) XCTAssertEqual(duo_harness_input().rx, 0);
+        else XCTAssertGreaterThan(duo_harness_input().rx, 0);
+        [self endTouches:@[t] onPad:pad cancelled:NO];
+        XCTAssertEqual(duo_harness_input().rx, 0);
+    }
+}
+
+- (void)testSwipeCameraAveragesTravelAndScalesWithSensitivity {
+    for (NSString *gain in @[@"50", @"100", @"200"]) {
+        UIView *pad = [self rightStickPadWithSwipeGain:gain.UTF8String];
+        // 192 points/s. A slightly late sample must not produce a sudden turn.
+        for (NSNumber *interval in @[@0.035, @0.037]) {
+            DuoFakeTouch *t = [self touchAt:CGPointMake(630, 175) time:1];
+            [self beginTouches:@[t] onPad:pad];
+            t.timestamp = 1 + interval.doubleValue;
+            [self moveTouch:t to:CGPointMake(630 + 192 * interval.doubleValue, 175) onPad:pad];
+            XCTAssertEqualWithAccuracy(duo_harness_input().rx, DM_STICK_MAX * 0.30 * gain.intValue / 100, 1);
+            [self endTouches:@[t] onPad:pad cancelled:YES];
+            XCTAssertEqual(duo_harness_input().rx, 0);
+        }
+        // Two uneven steps cover the same distance over 1/30 s.
+        DuoFakeTouch *t = [self touchAt:CGPointMake(630, 175) time:2];
+        [self beginTouches:@[t] onPad:pad];
+        t.timestamp = 2 + 1.0 / 60;
+        [self moveTouch:t to:CGPointMake(630, 171) onPad:pad];
+        t.timestamp = 2 + 1.0 / 30;
+        [self moveTouch:t to:CGPointMake(630, 168.6) onPad:pad];
+        XCTAssertEqualWithAccuracy(duo_harness_input().ry, DM_STICK_MAX * 0.30 * gain.intValue / 100, 1);
+        [self endTouches:@[t] onPad:pad cancelled:NO];
+        XCTAssertEqual(duo_harness_input().ry, 0);
+    }
+}
+
 - (void)testMenuButtonModesDimFadeAndOff {
     const char *mode = getenv("DM_MENU_BUTTON");
     NSString *savedMode = mode ? [NSString stringWithUTF8String:mode] : nil;

@@ -6,6 +6,7 @@
 //   Virtual gamepad: top corners ZL above L (one column), ZR above R likewise, teardrops with the tip toward the screen corner; − and + side by side at the top centre; L3 / R3 (small round keys in the top row, inward of ZL / ZR);
 //     the left stick in the bottom-left corner (fixed ring, tilt measured from the ring centre, small dead zone), the D-pad inward of and below the left stick (8-way; when the left stick is hidden in Touch controls, the D-pad moves into the bottom-left thumb spot and expands to match the left stick's size),
 //     the A (right) B (bottom) X (top) Y (left) diamond in the bottom-right corner (sliding a finger between keys switches keys), and a right stick that is not drawn (a touch landing in the right third of the screen on no control holds it: centred where it lands, the centre dragged along once the finger passes the stick radius).
+//     With Swipe camera on, the same right stick area reads finger velocity and returns to neutral when motion stops.
 //     Left stick, D-pad, Right stick and L3 / R3 are all on by default and individually toggleable in the in-game Touch controls menu.
 //   Touch-down ownership: the menu button where it is nearer than a locked key (a view of its own, DmMenuButton), locked keys next (shoulders, − / +, L3 / R3), then whichever of the diamond, the D-pad and the left stick has the smallest distance / grab radius (the left stick's grab circle borders the D-pad),
 //     then the right stick for a touch in the right third.
@@ -246,9 +247,69 @@ static __weak DmGamepad *g_kbd_owner;
 static void pads_start(void);   // Physical controllers, below
 static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet prompt, below
 
+// Swipe camera uses only the right stick's own touch samples. Moving a second
+// finger can recompute the pad, but must not extend the camera movement.
+typedef struct {
+    CGPoint anchor, axis;
+    double timestamp, idle;
+    struct { CGFloat dx, dy; double dt; } samples[6];
+    int count;
+} DmSwipe;
+
+static int swipe_gain(void) {
+    const char *enabled = getenv("DM_TOUCH_SWIPE");
+    if (!enabled || strcmp(enabled, "1")) return 0;
+    const char *gain = getenv("DM_TOUCH_SWIPE_GAIN");
+    if (!gain) return 100;
+    if (!strcmp(gain, "50")) return 50;
+    if (!strcmp(gain, "75")) return 75;
+    if (!strcmp(gain, "125")) return 125;
+    if (!strcmp(gain, "150")) return 150;
+    if (!strcmp(gain, "200")) return 200;
+    return 100;
+}
+
+static BOOL swipe_move(DmSwipe *s, CGPoint p, double time, int gain) {
+    double dt = time - s->timestamp;
+    CGFloat dx = p.x - s->anchor.x, dy = p.y - s->anchor.y;
+    if (dt <= 0 || hypot(dx, dy) < 0.35) return NO;   // accumulate small movements without prolonging a hold
+
+    // Average velocity over about 30 ms of actual touch time (at most 50 ms).
+    // Discard the previous direction on reversal and start fresh after a pause.
+    if (dt > s->idle || dx * s->axis.x + dy * s->axis.y <= 0) s->count = 0;
+    s->anchor = p;
+    s->timestamp = time;
+    s->idle = fmin(0.046, fmax(0.032, dt * 1.35));   // allow a late sample at 30 Hz
+    double elapsed = fmin(dt, 0.060);   // bound the first interval after a long hold
+    CGFloat x = dx, y = dy;
+    int n = 0;
+    while (n < s->count && n < 5 && elapsed < 0.030) {
+        if (elapsed + s->samples[n].dt > 0.050) break;
+        x += s->samples[n].dx;
+        y += s->samples[n].dy;
+        elapsed += s->samples[n].dt;
+        n++;
+    }
+    memmove(s->samples + 1, s->samples, n * sizeof(s->samples[0]));
+    s->samples[0].dx = dx;
+    s->samples[0].dy = dy;
+    s->samples[0].dt = dt;
+    s->count = n + 1;
+
+    // Ignore drift up to 12 points/s. At 100% the next 600 points/s span the full stick.
+    CGFloat d = hypot(x, y);
+    double speed = d / fmax(elapsed, 1.0 / 240);
+    CGFloat magnitude = fmin(1, fmax(0, speed - 12) * gain / (600.0 * 100));
+    s->axis = magnitude > 0 ? CGPointMake(x * magnitude / d, y * magnitude / d) : CGPointZero;
+    return magnitude > 0;
+}
+
 @implementation DmGamepad {
     NSMapTable<UITouch *, NSNumber *> *_owner;     // touch → control (with the key for C_BTN or the stick for C_STICK, << 8)
     UITouch *_stick[2]; CGPoint _stickNow[2];      // the touch holding each stick and where it is now (0 left, 1 right)
+    DmSwipe _swipe;
+    NSTimer *_swipeIdleTimer;
+    int _swipeGain;                                // zero keeps the floating right stick
     CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past K_RSTICK_R
     uint64_t _faceBits, _dpadBits, _btnBits;
     NSMapTable<UITouch *, NSNumber *> *_faceOf;    // which keys each touch on the diamond currently holds
@@ -316,6 +377,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
             [(UIView *)environment setNeedsLayout];
         }];
         self.multipleTouchEnabled = YES; self.opaque = NO; self.backgroundColor = UIColor.clearColor;
+        _swipeGain = swipe_gain();
         const char *feedback = getenv("DM_TOUCH_HAPTICS");
         if (!feedback || atoi(feedback)) {
             _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
@@ -736,7 +798,27 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
 }
 
 // ---- Touch ----
+- (void)armSwipeIdle {
+    if (_swipeIdleTimer) {
+        _swipeIdleTimer.fireDate = [NSDate dateWithTimeIntervalSinceNow:_swipe.idle];
+        return;
+    }
+    _swipeIdleTimer = [NSTimer timerWithTimeInterval:_swipe.idle target:self
+                                           selector:@selector(swipeIdle:) userInfo:nil repeats:NO];
+    [NSRunLoop.mainRunLoop addTimer:_swipeIdleTimer forMode:NSRunLoopCommonModes];
+}
+- (void)swipeIdle:(NSTimer *)timer {
+    if (_swipeIdleTimer != timer) return;
+    _swipeIdleTimer = nil;
+    _swipe.axis = CGPointZero;
+    [self recompute];
+}
 - (void)recompute {
+    if (_swipeGain && !_stick[1]) {
+        [_swipeIdleTimer invalidate];
+        _swipeIdleTimer = nil;
+        _swipe = (DmSwipe){0};
+    }
     uint64_t face = 0; for (UITouch *t in _faceOf) face |= [_faceOf objectForKey:t].unsignedLongLongValue;
     uint64_t btn = 0, dpad = 0;
     for (UITouch *t in _owner) { uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff);
@@ -744,6 +826,11 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
         else if (c == C_DPAD) dpad |= [self dpadAt:[t locationInView:self]]; }
     int32_t ax[4] = {0};
     for (int i = 0; i < 2; i++) {
+        if (i == 1 && _swipeGain) {
+            ax[2] = (int32_t)lrint(_swipe.axis.x * 32767);
+            ax[3] = (int32_t)lrint(-_swipe.axis.y * 32767);
+            continue;
+        }
         CGPoint o = [self knobOffset:i]; CGFloat R = [self stickR:i], d = hypot(o.x, o.y), dz = R * K_DEAD;
         if (d <= dz) continue;
         CGFloat m = fmin((d - dz) / (R * K_FULL - dz), 1) / d;   // outside the dead zone: 0 rising to full at the full-tilt radius
@@ -829,7 +916,11 @@ static BOOL isDirectScreenTouch(UITouch *t) {
         CGFloat f = dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)); if (f <= best) { best = f; kind = C_FACE; }
         if (self.dpadOn) { CGFloat d = dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0); if (d < best) { best = d; kind = C_DPAD; } }
         if (self.leftStickOn && !_stick[0]) { CGFloat s = dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (s < best) { best = s; kind = C_STICK; } }
-        if (kind == C_NONE && self.rightStickOn && !_stick[1] && [self inRightArea:p]) { kind = C_STICK; idx = 1; _rCentre = p; }   // the right stick: centred where the touch lands
+        if (kind == C_NONE && self.rightStickOn && !_stick[1] && [self inRightArea:p]) {
+            kind = C_STICK; idx = 1;
+            if (_swipeGain) _swipe = (DmSwipe){.anchor = p, .timestamp = t.timestamp, .idle = 0.036};
+            else _rCentre = p;
+        }
         if (kind == C_FACE) { [_owner setObject:@(C_FACE) forKey:t]; [_faceOf setObject:@([self faceAt:p]) forKey:t]; }
         else if (kind == C_DPAD) [_owner setObject:@(C_DPAD) forKey:t];
         else if (kind == C_STICK) { [_owner setObject:@(C_STICK | (uint64_t)idx << 8) forKey:t]; _stick[idx] = t; _stickNow[idx] = p; }
@@ -843,9 +934,16 @@ static BOOL isDirectScreenTouch(UITouch *t) {
     for (UITouch *t in ts) {
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
         if (c == C_FACE) [_faceOf setObject:@([self faceAt:p]) forKey:t];
-        else if (c == C_STICK) { _stickNow[v >> 8] = p;
-            if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
-                if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
+        else if (c == C_STICK) {
+            _stickNow[v >> 8] = p;
+            if ((v >> 8) == 0) continue;
+            if (_swipeGain) {
+                if (swipe_move(&_swipe, p, t.timestamp, _swipeGain)) [self armSwipeIdle];
+            } else {
+                CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the centre follows a finger past the radius
+                if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d);
+            }
+        }
         else if (c == C_GAME) game = YES;
         else if (c == C_OUTSIDE && dm_game_touch_enters(_layout, p)) game |= [self gameBegin:t];   // from beside the picture onto it: a press at the edge, as a finger sliding from a console's bezel onto its screen
     }

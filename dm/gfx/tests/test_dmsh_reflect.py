@@ -533,6 +533,48 @@ class ImagePoolMarks(unittest.TestCase):
         self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('out.gl_Position.x = _79;', 'if (_41 > 0.0) { out.gl_Position.x = _79; }')))
         self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('float4 m_22', 'uint4 m_22')))
 
+        # Branch-invariant early return (Nintendo agl_common depth-copy / downsample vertex shader):
+        # gl_Position is set unconditionally before the branch, and both return paths apply the same z_remap.
+        agl_vs = (
+            'struct main0_in\n{\n'
+            '    float4 m_23 [[attribute(0)]];\n'
+            '    float4 m_25 [[attribute(1)]];\n'
+            '};\n'
+            'vertex main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.x = 0.0;\n'
+            '    out.gl_Position.y = 0.0;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    float _126 = in.m_23.x;\n'
+            '    float _128 = in.m_23.y;\n'
+            '    out.gl_Position.x = _126 * 2.0;\n'
+            '    out.gl_Position.y = _128 * 2.0;\n'
+            '    out.gl_Position.z = 1.0;\n'
+            '    if (!(_126 < 0.0))\n'
+            '    {\n'
+            '        out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '        return out;\n'
+            '    }\n'
+            '    out.m_28.x = in.m_25.x;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        pe_agl = dmsh_reflect.pos_expr(agl_vs)
+        self.assertIsNotNone(pe_agl)
+        self.assertEqual(pe_agl['attr'], 0)
+        self.assertEqual(pe_agl['z_remap'], 1)
+        self.assertEqual(pe_agl['ops'][0], [['a', 0], ['c', 2.0], ['*']])
+        self.assertEqual(pe_agl['ops'][1], [['a', 1], ['c', 2.0], ['*']])
+        self.assertEqual(pe_agl['ops'][2], [['c', 1.0]])
+        self.assertEqual(pe_agl['ops'][3], [['c', 1.0]])
+        # Reject mismatched z_remap between returns, non-returning branch z_remap, or gl_Position mutation after early return.
+        self.assertIsNone(dmsh_reflect.pos_expr(agl_vs.replace('        out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n', '')))
+        self.assertIsNone(dmsh_reflect.pos_expr(agl_vs.replace('        return out;\n', '')))
+        self.assertIsNone(dmsh_reflect.pos_expr(agl_vs.replace('    out.m_28.x = in.m_25.x;', '    out.gl_Position.z = 0.5;')))
+
 
 class HoistPoolRead1D(unittest.TestCase):
     POOL_HDR = (

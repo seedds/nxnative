@@ -236,3 +236,33 @@ HLE_FORCE_DIRECT("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK;
         pthread_once(&g_sa_once, sa_init);
     return size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
 }
+
+// ---------- nn::os::TryReceive[Light]MessageQueue: back off tight empty spin loops ----------
+// Forward directly to the SDK's own implementation (zero layout assumptions across SDK versions) on the host stack
+// (some polling threads have 4 KB guest stacks, e.g. Drag x Drive's game::ControllerModule), then notify dm_mq_poll so
+// tight zero-SVC empty-queue spin loops back off instead of pinning a host core.
+__attribute__((weak)) void dm_mq_poll(const void *q, uint64_t lr, int got) { (void)q; (void)lr; (void)got; }   // strong definition in hle_thread.c; standalone tests linking hle_os.c without hle_thread.c stay no-ops
+typedef uint8_t (*try_recv_mq_fn)(uint64_t *, void *);
+static _Atomic(try_recv_mq_fn) g_try_recv_lmq, g_try_recv_mq;
+HLE_FORCE("_ZN2nn2os27TryReceiveLightMessageQueueEPmPNS0_21LightMessageQueueTypeE", "passed to the SDK; tight empty-queue spin loops back off (dm_mq_poll)", uint8_t, h_os_TryReceiveLightMessageQueue, uint64_t *out, void *q) {
+    try_recv_mq_fn fn = atomic_load_explicit(&g_try_recv_lmq, memory_order_acquire);
+    if (__builtin_expect(!fn, 0)) {
+        fn = (try_recv_mq_fn)guest_sym("_ZN2nn2os27TryReceiveLightMessageQueueEPmPNS0_21LightMessageQueueTypeE");
+        if (!fn) die("nn::os::TryReceiveLightMessageQueue not found in the SDK");
+        atomic_store_explicit(&g_try_recv_lmq, fn, memory_order_release);
+    }
+    uint8_t got = fn(out, q);
+    dm_mq_poll(q, (uint64_t)(uintptr_t)dm_bigstack_caller(__builtin_return_address(0)), got != 0);
+    return got;
+}
+HLE_FORCE("_ZN2nn2os22TryReceiveMessageQueueEPmPNS0_16MessageQueueTypeE", "passed to the SDK; tight empty-queue spin loops back off (dm_mq_poll)", uint8_t, h_os_TryReceiveMessageQueue, uint64_t *out, void *q) {
+    try_recv_mq_fn fn = atomic_load_explicit(&g_try_recv_mq, memory_order_acquire);
+    if (__builtin_expect(!fn, 0)) {
+        fn = (try_recv_mq_fn)guest_sym("_ZN2nn2os22TryReceiveMessageQueueEPmPNS0_16MessageQueueTypeE");
+        if (!fn) die("nn::os::TryReceiveMessageQueue not found in the SDK");
+        atomic_store_explicit(&g_try_recv_mq, fn, memory_order_release);
+    }
+    uint8_t got = fn(out, q);
+    dm_mq_poll(q, (uint64_t)(uintptr_t)dm_bigstack_caller(__builtin_return_address(0)), got != 0);
+    return got;
+}

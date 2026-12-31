@@ -740,6 +740,19 @@ static void hoists(id<MTLLibrary> lib) {
         mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); CHECK("dispatch moved by the first scan",g_csh_moved==before+1 && g_csh_n==1);
         cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
         CHECK("a second scan does not run it again",g_csh_moved==before+1 && g_csh_n==1 && csh_take(g_csh_op[0]) && !g_csh_n);
+        // SetRenderEnable (mode >= 2) and unrelated SetRenderEnableConditional (mode < 2) allow hoisting; conditional reading compute-written memory blocks it.
+        chain rc_ok={0}; p_render_cond rce={.mode=2}; emit(&rc_ok,OP_RENDER_COND,&rce,sizeof rce); emit(&rc_ok,OP_DISPATCH,&d,sizeof d); emit(&rc_ok,OP_END,NULL,0);
+        g_csh_n=0; before=g_csh_moved;
+        mtl_sub_begin(); g_exec_next=rc_ok.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
+        CHECK("dispatch hoists across OP_RENDER_COND enable",g_csh_moved==before+1 && g_csh_n==1 && csh_take(g_csh_op[0]) && !g_csh_n);
+        chain rc_cond_ok={0}; p_render_cond rcc_ok={.addr=(uint64_t)mem+256,.mode=1}; emit(&rc_cond_ok,OP_RENDER_COND,&rcc_ok,sizeof rcc_ok); emit(&rc_cond_ok,OP_DISPATCH,&d,sizeof d); emit(&rc_cond_ok,OP_END,NULL,0);
+        g_csh_n=0; before=g_csh_moved;
+        mtl_sub_begin(); g_exec_next=rc_cond_ok.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
+        CHECK("dispatch hoists across unrelated OP_RENDER_COND conditional",g_csh_moved==before+1 && g_csh_n==1 && csh_take(g_csh_op[0]) && !g_csh_n);
+        chain rc_cond_hit={0}; p_render_cond rcc_hit={.addr=(uint64_t)mem,.mode=1}; emit(&rc_cond_hit,OP_RENDER_COND,&rcc_hit,sizeof rcc_hit); emit(&rc_cond_hit,OP_DISPATCH,&d,sizeof d); emit(&rc_cond_hit,OP_END,NULL,0);
+        g_csh_n=0; before=g_csh_moved;
+        mtl_sub_begin(); g_exec_next=rc_cond_hit.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
+        CHECK("conditional render report written by dispatch blocks hoist",g_csh_moved==before && !g_csh_n);
         cs->sh[5]->rf.nb=2;
     }
     g_exec_next=NULL;

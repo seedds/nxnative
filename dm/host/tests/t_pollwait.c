@@ -415,6 +415,45 @@ int main(void) {
     }
     puts("PASS: 3-yield barriers (DKB S1,S1,S2 and Ocarina S1,S2,S3 + SleepThread(20000)) back off while moving work loops do not");
 
+    // Tight empty TryReceive[Light]MessageQueue poll back-off (dm_mq_poll):
+    // - first MQ_POLL_MIN empty polls or gaps > SPIN_GAP_NS or received messages do not back off
+    // - sustained tight empty polls on one queue from one caller back off after 2 ms
+    // - changing queue or caller or receiving a message resets the run
+    {
+        uint64_t q1 = 0, q2 = 0;
+        atomic_fetch_add(&poll_clock, 30000);
+        uint64_t b0 = backoffs();
+        unsigned s0 = sleep_requests;
+        for (int i = 0; i < MQ_POLL_MIN; i++) dm_mq_poll(&q1, 0x523a5c, 0);
+        assert(backoffs() == b0 && sleep_requests == s0);
+        for (int i = 0; i < 199; i++) {   // 0..1.99 ms after MQ_POLL_MIN: no back-off yet
+            atomic_fetch_add(&poll_clock, 10000);
+            dm_mq_poll(&q1, 0x523a5c, 0);
+            assert(backoffs() == b0 && sleep_requests == s0);
+        }
+        atomic_fetch_add(&poll_clock, 10000);   // 2.00 ms: backs off
+        dm_mq_poll(&q1, 0x523a5c, 0);
+        assert(backoffs() == b0 + 1 && sleep_requests == s0 + 1);
+        // Receiving a message resets the run
+        dm_mq_poll(&q1, 0x523a5c, 1);
+        atomic_fetch_add(&poll_clock, 10000);
+        dm_mq_poll(&q1, 0x523a5c, 0);
+        assert(backoffs() == b0 + 1 && sleep_requests == s0 + 1);
+        // Gap > SPIN_GAP_NS resets the run
+        for (int i = 0; i < MQ_POLL_MIN; i++) dm_mq_poll(&q1, 0x523a5c, 0);
+        atomic_fetch_add(&poll_clock, 30000);
+        dm_mq_poll(&q1, 0x523a5c, 0);
+        assert(backoffs() == b0 + 1 && sleep_requests == s0 + 1);
+        // Switching between two queues never backs off
+        for (int i = 0; i < 300; i++) {
+            dm_mq_poll(&q1, 0x523a5c, 0);
+            dm_mq_poll(&q2, 0x523a5c, 0);
+            atomic_fetch_add(&poll_clock, 10000);
+        }
+        assert(backoffs() == b0 + 1 && sleep_requests == s0 + 1);
+    }
+    puts("PASS: dm_mq_poll backs off tight empty message-queue spin loops without throttling messages, gaps, or distinct queues");
+
     r[0] = ev_w; svc_thread(0x16, r); r[0] = ev_r; svc_thread(0x16, r);
     return 0;
 }

@@ -396,22 +396,42 @@ def pos_expr(src):
         elif src[i] == '}': d -= 1
         i += 1
     body = src[m.end():i - 1]
-    if body.count('return ') != 1 or not body.rstrip().endswith('return out;'): return None
+    if not body.rstrip().endswith('return out;'): return None
+    lines = [l.strip() for l in body.splitlines() if l.strip()]
+    if not lines or any('return ' in l and l != 'return out;' for l in lines): return None
     attrs = {am.group(2): (int(am.group(3)), am.group(1)) for am in attributes(src) if am.group(1).startswith('float') and int(am.group(3)) < 16}
     if not attrs: return None
     env = {'out.gl_Position.x': ('const', 0.0), 'out.gl_Position.y': ('const', 0.0), 'out.gl_Position.z': ('const', 0.0), 'out.gl_Position.w': ('const', 1.0)}
-    z_remap, depth = 0, 0
-    for line in body.splitlines():
-        s = line.strip()
+    z_remap, depth, blk_z_remap = 0, 0, 0
+    ret_snaps = []
+    Z_REMAP_STMT = 'out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);'
+    for idx, s in enumerate(lines):
         ob, cb = s.count('{'), s.count('}')
         if depth > 0 or ob or cb:
+            if s == Z_REMAP_STMT:
+                # Inside a branch, allow the canonical z_remap only once and immediately before `return out;` so it cannot fall through or apply twice.
+                if z_remap or idx + 1 >= len(lines) or lines[idx + 1] != 'return out;': return None
+                blk_z_remap = 1
+                continue
+            if s == 'return out;':
+                snap = (env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w'), 1 if (z_remap or blk_z_remap) else 0)
+                if not all(snap[:4]): return None
+                ret_snaps.append(snap)
+                blk_z_remap = 0
+                continue
             if 'out.gl_Position' in s and '=' in s: return None
             for am in re.finditer(r'(\w+(?:\.\w+)*)\s*(?:[+\-*/&|^]|<<|>>)?=', s): env.pop(am.group(1), None)
             depth += ob - cb
+            if depth == 0: blk_z_remap = 0
+            continue
+        if s == 'return out;':
+            snap = (env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w'), z_remap)
+            if not all(snap[:4]): return None
+            ret_snaps.append(snap)
             continue
         if not s.endswith(';'): continue
         s = s[:-1].strip()
-        if s == 'out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5)':
+        if s == Z_REMAP_STMT[:-1]:
             z_remap = 1
             continue
         am = re.match(r'(?:(?:const\s+)?float\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
@@ -426,8 +446,9 @@ def pos_expr(src):
         else:
             env[lhs] = node
             if lhs == 'out.gl_Position.z': z_remap = 0
-    comps = [env.get(f'out.gl_Position.{c}') for c in 'xyzw']
-    if not all(comps): return None
+    if not ret_snaps or any(snap != ret_snaps[0] for snap in ret_snaps[1:]): return None
+    comps = list(ret_snaps[0][:4])
+    z_remap = ret_snaps[0][4]
     used_attrs = set()
     for node in comps: _pos_expr_attrs(node, used_attrs)
     if len(used_attrs) != 1: return None

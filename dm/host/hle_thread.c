@@ -91,6 +91,8 @@ typedef struct thr {
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
     uint64_t clk_site, clk_svc, clk_sig, clk_t0, clk_ret;   // Current tight clock poll (dm_clock_poll): site, nsvc, x19-x29 signature, run start, last return
     uint32_t clk_run;                         // Consecutive matching tight clock polls at clk_site
+    const void *mq_q; uint64_t mq_lr, mq_svc, mq_t0, mq_ret;   // Current tight empty TryReceive[Light]MessageQueue poll (dm_mq_poll)
+    uint32_t mq_run;                          // Consecutive empty polls on mq_q from mq_lr without an SVC
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
     uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sigs[4], yrun_tsigs[4], poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and MRU sets of up to 4 distinct step signatures (unmasked and with live clock-tick registers masked; no duplicate eviction); when the last yield or short timed-out wait returned (poll_wait_begin)
     uint8_t yrun_nsig, yrun_ntsig;
@@ -1422,6 +1424,37 @@ static void poll_wait_end(thr_t *me, int64_t ns, int64_t r, const uint64_t *regs
     uint64_t bo = yield_backoff_ns(now - me->yrun_t0, 0);
     if (bo) { me->nyield++; backoff_sleep(me, bo); }   // counted as a yield that backed off (the power line)
     me->poll_ret = now_ns();
+}
+// Tight empty TryReceive[Light]MessageQueue polling loops: Nintendo EPD's sead::DelegateThread in NonBlocking mode
+// (Drag x Drive's priority-59 game::ControllerModule, main+0x523a00 -> main+0x2bcc70) polls nn::os::TryReceiveLightMessageQueue
+// in user space with no SVCs when its queue is empty, pinning a host core (~992 ms/s, ~8 W). Because the fast path runs
+// purely inside sdk without SVCs, thr_yield / poll_wait_end / dm_spin_wait never observe it.
+// Fast path: any received message, a change in queue/caller/nsvc, or the first MQ_POLL_MIN consecutive empty calls returns
+// without reading the clock. After MQ_POLL_MIN consecutive empty polls with gap <= SPIN_GAP_NS, the run backs off via
+// yield_backoff_ns / backoff_sleep (respecting DM_YIELD_BACKOFF, off when DM_YIELD_BACKOFF=0 or DM_DETCLOCK is active).
+#define MQ_POLL_MIN 64
+void dm_mq_poll(const void *q, uint64_t lr, int got) {
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (!me || !g_bo_cap) return;
+    if (got) { me->mq_run = 0; me->mq_svc = 0; return; }
+    if (me->mq_q != q || me->mq_lr != lr || me->mq_svc != me->nsvc) {
+        me->mq_q = q; me->mq_lr = lr; me->mq_svc = me->nsvc; me->mq_run = 1; me->mq_t0 = 0; me->mq_ret = 0;
+        return;
+    }
+    if (me->mq_run < MQ_POLL_MIN) {
+        if (++me->mq_run == MQ_POLL_MIN) { uint64_t now = now_ns(); me->mq_t0 = now; me->mq_ret = now; }
+        return;
+    }
+    uint64_t now = now_ns();
+    if (now < me->mq_ret || now - me->mq_ret > SPIN_GAP_NS) {
+        me->mq_run = 1; me->mq_t0 = 0; me->mq_ret = 0;
+        return;
+    }
+    if (!dm_detclock_enabled()) {
+        uint64_t bo = yield_backoff_ns(now - me->mq_t0, 0);
+        if (bo) { me->nyield++; backoff_sleep(me, bo); me->mq_ret = now_ns(); return; }
+    }
+    me->mq_ret = now;
 }
 // Short sleeps as polls. A loop that sleeps a few tens of microseconds between checks of a flag polls: on the Switch such a sleep costs little, here each one wakes a host
 // core. Unity 6's job workers do it while idle (Hollow Knight: Silksong, main+0xbd99e0: SleepThread of a global 25 µs between looks at the job queue, or a yield, by another global),

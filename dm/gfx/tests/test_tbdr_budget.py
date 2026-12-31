@@ -302,6 +302,50 @@ class TbdrAnalysisTools(unittest.TestCase):
         out = self._run_tool('tbdr_store_dead.py', log)
         self.assertIn('frame 70: attachment stores 4, 17.0 MB; provably unneeded 1, 4.0 MB (24%) for the reads in this dump only', out)
 
+    def test_texture_alias_copies_count_as_reads_and_skip_zero_and_dst_only(self):
+        # Store-dead: ser 1 (compressed alias copy), ser 2 (compressed alias fill source), and
+        # ser 3 (uncompressed alias copy) are read; ser 4 (zero-fill), ser 5 (dst-only alias copy),
+        # and ser 6 (compressed alias fill destination) are not read.
+        store_log = '''[pass] F80 P 1 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c1 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c2 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c3 ser=4 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c4 ser=5 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c5 ser=6 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 t compressed alias: ser=1 → ser=10 level 0 blocks 0,0 size 250x250
+[pass] F80 t compressed alias fill: ser=6 from ser=2
+[pass] F80 t uncompressed alias (0): ser=3 → ser=12 1000x1000
+[pass] F80 t uncompressed alias (0,z): ser=4 → ser=13 1000x1000
+[pass] F80 t compressed alias: dst=5 lv0 → ser=14 at blocks 0,0 size 250x250x1
+[pass] F81 P 2 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c1 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c2 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c3 ser=4 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c4 ser=5 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c5 ser=6 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+'''
+        out = self._run_tool('tbdr_store_dead.py', store_log)
+        self.assertIn('frame 80: attachment stores 6, 24.0 MB; provably unneeded 3, 12.0 MB (50%) for the reads in this dump only', out)
+
+        # Pass-merge: alias copy/fill reads block 1→2, 2→3, and 3→4; zero-fill and dst-only rows do not block 4→5 and 5→6.
+        merge_log = '''[pass] F80 P 1 c0 ser=5 fmt=70 1000x1000 lv0 sl0 clear
+[pass] F80 t compressed alias: ser=5 → ser=20 level 0 blocks 0,0 size 250x250
+[pass] F80 P 2 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F80 t compressed alias fill: ser=21 from ser=5
+[pass] F80 P 3 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F80 t uncompressed alias (2): ser=5 → ser=22 1000x1000
+[pass] F80 P 4 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F80 t uncompressed alias (0,z): ser=5 → ser=23 1000x1000
+[pass] F80 P 5 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F80 t compressed alias: dst=5 lv0 → ser=24 at blocks 0,0 size 250x250x1
+[pass] F80 P 6 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+'''
+        out = self._run_tool('tbdr_pass_merge.py', merge_log)
+        self.assertIn('6 passes with attachments', out)
+        self.assertIn(': 2; merging saves 16.0 MB/frame', out)
+        self.assertIn('4→5: c0:ser5  4.0 MB', out)
+        self.assertIn('5→6: c0:ser5  4.0 MB', out)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,5 +23,6 @@ sys_resource	0xc00000
 
 # Match the game's near = 0 depth mode when building pipeline bases offline.
 depth_mode	zero
+game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90
 shader_groups	/base/=base /virtualtextures/=virtualtextures
 shader_note	Wolfenstein: Youngblood shaders

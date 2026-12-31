@@ -14,19 +14,20 @@ The 1.6 RomFS holds 53 IDCL v13 `.resources` and `.pack` archives using the stan
 
 ## Frame rate
 
-The profile keeps the game's native 30 fps target (`r_swapInterval` 2). Standing in the opening *Der Nachtfalter* hangar on an Apple M6 Mac (macOS 27.2.1, `DM_WINDOW=1 DM_AUDIO=1`, 1280×720), stock timing held **30.0 fps** cleanly (`frame time p50 33.32–33.34 ms`, `p95 33.77–33.83 ms`, `NVN submit+present p50 10.48–10.72 ms`, `GPU p50 13.34–13.64 ms`, `p95 14.37–14.52 ms`, resident 3.90 GB, GPU allocated 1.53 GB, 0 audio underruns).
+The profile passes `+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90` through id Tech 6's command-line parser (matching [Wolfenstein II: The New Colossus](../01009040091E0000/README.md)) to target 60 fps on a 60 Hz display while letting the adaptive gameplay ticker follow elapsed time cleanly.
 
-Passing `+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90` switches the swap interval to 1 and ran the intro/title at **60.0 fps** (`p50 16.67 ms`), and *Der Nachtfalter* gameplay at **42.2–47.2 fps** (`frame time p50 21.16–23.89 ms`, `GPU p50 10.50–12.93 ms`, `NVN submit+present p50 13.39–14.16 ms` across ~1,468 draws/frame and ~525 single-draw mesh runs/frame). Because gameplay did not hold 60 fps on M6, the profile leaves the native 30 fps cap active.
+Before fixing pre-fragment depth self-feedback splitting and `trst_prescan` re-scanning, standing in the opening *Der Nachtfalter* hangar on an Apple M6 Mac (macOS 27.2.1, 1280×720) held **30.0 fps** at stock `r_swapInterval 2` (`NVN submit+present p50 10.48–10.72 ms`, `GPU p50 13.34–13.64 ms`), and **46.0–47.1 fps** (`42.2–47.2 fps` range) at `r_swapInterval 1` (`frame time p50 21.30–21.63 ms`, `NVN submit+present p50 13.42–13.66 ms`, `GPU p50 10.50–10.70 ms`, CPU energy `5.30–5.50 W` / `115–117 mJ/frame`, attachment traffic `2,595 MB` load / `2,599 MB` store across `549–550` load-all store-all passes/frame). After the general fixes in `dm/gfx/nvn/nvn_mtl.m`, the same scene holds **59.8–60.0 fps** locked (`frame time p50 16.66–16.67 ms`, `p95 17.13–17.20 ms`, `NVN submit+present p50 2.27–2.32 ms`, `GPU p50 4.99–5.35 ms`, CPU energy `2.68–2.75 W` / `44.6–45.8 mJ/frame`, attachment traffic `247 MB` load / `251 MB` store across `15` load-all store-all passes/frame).
 
 ## Mac validation
 
 On an Apple M6 Mac with macOS 27.2.1 and Xcode 27.2 (Metal compiler 32023.928), with DLC indices 1–4 supplied:
 
 - Booted cleanly with zero `[RED]` lines through intro videos, photosensitivity warning, title screen (`PRESS +`), brightness calibration, Deluxe Edition unlock prompt, loadout setup, `HOST GAME` → `NOBODY (OFFLINE)` → `START GAME`, opening Bink and real-time catacombs cutscenes (`A` to skip), and into first-person gameplay in *Der Nachtfalter* (Paris 1980).
-- Verified responsive movement, clean 3D rendering and HUD, audio playback (0 underruns on active streams), flat resident memory (~3.90 GB), and checkpoint save creation and reload (`PROFILE` / `PROFILE-SLOT-0`).
+- Verified locked **60.0 fps** gameplay in *Der Nachtfalter*, clean 3D rendering and HUD, responsive movement, audio playback (0 underruns on active streams), flat resident memory (~3.90 GB), and checkpoint save creation and reload (`PROFILE` / `PROFILE-SLOT-0`).
 - Use `DM_FOCUS_KEEP=1` for scripted runs because id Tech suppresses input when the window loses focus.
 - Final macOS `.app` and iOS `.ipa` packaging were skipped; iOS remains untested.
 
 ## Found on this game
 
 - [id Tech IDCL v13 shader archives](../../../docs/reference/shaders.md#id-tech-idcl-v13-shader-archives) — standard `0x78`-byte IDCL v13 header layout alongside Motor's `0x88`-byte v13 layout in `dm/gfx/tools/idcl.py`.
+- [Pre-fragment depth self-feedback snapshots and `trst_prescan` reuse](../../../docs/reference/rendering.md#pre-fragment-depth-self-feedback-snapshots-and-trst_prescan-reuse) — id Tech 6's Pre-Z geometry culling (`rpf_gcull`) samples the active depth attachment in stage 2 while writing depth with no barrier between ~531 draws, splitting the pass per draw and triggering quadratic `trst_prescan()` re-scans.

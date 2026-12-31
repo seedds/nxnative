@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-# Provably skippable TBDR stores: two frames of the DM_NVN_PASSDUMP data stream. Each attachment store (Store) in frame A is provably unnecessary (DontCare) if nothing reads it before that texture is next cleared
-# (sample R, load as an attachment, present X). Attachments are distinguished by (texture, level, layer): clearing another level / layer does not count as clearing it;
-# sample R only records the whole texture and is counted as a read (conservative). Copies / texture clears are not in the dump and cannot be seen here, so the result is an upper bound; the Z rows of DM_NVN_PASSDUMP (nvn_mtl.m) are authoritative. Lookahead runs to the end of frame B; cross-frame history reads count as "needed". Loads are not judged (that requires proving full coverage).
+# Look for stores in the first frame with attachments that no later sample, load, present or texture copy reads before the next clear.
+# Compare loads and clears by (texture, level, layer). Count samples, presents and copy sources conservatively across the whole texture.
+# A mip batch replaces the individual copy rows. Some reads, including texture-to-buffer copies, have no source row.
+# The host's Z rows give the actual store decisions.
 import collections, sys
-from tbdr_common import att_bytes, parse_p_line, parse_r_line, parse_x_line
+from tbdr_common import att_bytes, parse_copy_source, parse_p_line, parse_r_line, parse_x_line
 
 
 def main(argv=None):
@@ -22,13 +23,13 @@ def main(argv=None):
             if r_row is not None:
                 ev.append((r_row[0], 'R', r_row[1], r_row[2], '', 0, 0, 0, 0, '', None))
                 continue
-            x_row = parse_x_line(line)
-            if x_row is not None:
-                ev.append((x_row[0], 'X', -1, x_row[1], '', 0, 0, 0, 0, '', None))
-    if not ev:
-        print('no [pass] rows found')
+            read = parse_x_line(line) or parse_copy_source(line)
+            if read is not None:
+                ev.append((read[0], 'R', -1, read[1], '', 0, 0, 0, 0, '', None))
+    FA = min((e[0] for e in ev if e[1] == 'P'), default=None)
+    if FA is None:
+        print('no [pass] P rows found')
         return
-    FA = min(e[0] for e in ev)
     tot = save = nst = nsave = load_b = 0
     rows = collections.Counter()
     for i, e in enumerate(ev):
@@ -44,7 +45,7 @@ def main(argv=None):
                 continue
             if g[1] == 'P' and g[2] == e[2]:
                 continue          # the remaining attachment rows of the same pass
-            if g[1] in ('R', 'X'):
+            if g[1] == 'R':
                 need = True
                 break
             if g[1] == 'P' and g[10] != e[10]:

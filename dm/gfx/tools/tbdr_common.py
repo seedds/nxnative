@@ -31,6 +31,7 @@ _P_BODY_RE = re.compile(r'(c\d+|d|s) ser=(\d+) fmt=(\d+) (\d+)x(\d+)(?:.*? lv(\d
 _P_LINE_RE = re.compile(r'\[pass\] F(\d+) P (\d+) (.+)$')
 _R_LINE_RE = re.compile(r'\[pass\] F(\d+) R (\d+) st\d+ ser=(\d+)')
 _X_LINE_RE = re.compile(r'\[pass\] F(\d+) X ser=(\d+)')
+_COPY_SOURCE_RE = re.compile(r'\[pass\] F(\d+) T (?:src=|mip_batch ser=)(\d+)\b')
 _D_LINE_RE = re.compile(
     r'\[pass\] F(\d+) D (\d+) prim=(\d+) vc=(\d+) inst=(\d+) blend=(\S+) wm=(\S+) '
     r'dt=(\d) dw=(\d) df=(\d+) st=(\d) sc=(\d+),(\d+),(\d+),(\d+) tgt=(\d+)x(\d+) '
@@ -73,6 +74,12 @@ def parse_r_line(line):
 def parse_x_line(line):
     """Parse `[pass] F<frame> X ser=<serial>` into `(frame, ser)` or `None`."""
     m = _X_LINE_RE.search(line.strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def parse_copy_source(line):
+    """Return (frame, source serial) for a texture copy or the chain of copies in a mip batch."""
+    m = _COPY_SOURCE_RE.search(line)
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 

@@ -288,11 +288,15 @@ class GlslSources(unittest.TestCase):
             (root / 'shaders/sprite.FRAG').write_bytes('// café\nvoid main() {}\n'.encode())
             (root / 'shaders/basic.vs').write_bytes(b'#version 430\nin vec3 Position;\nvoid main() {}\n')
             (root / 'shaders/bloom.FS').write_bytes(b'#version 430\nout vec4 OutColor;\n')
+            (root / 'shaders/fs_court.glsl').write_bytes(b'#version 450\r\nout vec4 color;\r\nvoid main() {}\r\n')
+            (root / 'shaders/vs_sprite.GLSL').write_bytes(b'in vec2 pos;\nvoid main() {}\n')
             (root / 'shaders/notes.vs').write_bytes(b'not a shader file\n')
+            (root / 'shaders/helper.glsl').write_bytes(b'float helper(float x) { return x; }\n')
+            (root / 'shaders/binary.glsl').write_bytes(b'\x00#version 450\nvoid main() {}\n')
             (root / 'shaders/sprite.txt').write_bytes(b'void main() {}\n')   # not a shader file by its name
             (root / 'shaders/cipher.vert').write_bytes(hashlib.sha256(b'ciphertext').digest() * 128)   # Skyward Sword HD's Dummy.vert: encrypted, read only on a cache miss
             (root / 'shaders/empty.frag').write_bytes(b'')
-            self.assertEqual(pg.romfs_glsl_files(root), 4)
+            self.assertEqual(pg.romfs_glsl_files(root), 6)
 
     def test_glsl_in_lua_without_version_header(self):
         with tempfile.TemporaryDirectory() as d:

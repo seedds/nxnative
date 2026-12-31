@@ -435,15 +435,15 @@ def ue3_oodle_package(h, ext=''):
 
 
 def romfs_glsl_files(romfs):
-    """Count text .vert / .frag / .vs / .fs files and Lua scripts containing GLSL for run-time compilation."""
+    """Count text .vert / .frag / .vs / .fs / .glsl files and Lua scripts containing GLSL for run-time compilation."""
     n = 0
     for d, _, names in os.walk(romfs):
         for name in names:
             low = name.lower()
             if low.endswith(('.vert', '.frag')):
                 with open(Path(d) / name, 'rb') as f: n += glsl_text(f.read(4096))
-            elif low.endswith(('.vs', '.fs')):
-                # Plain text .vs / .fs files with GLSL (#version or void main(); The Binding of Isaac: Afterbirth+'s resources/shaders/*.vs, *.fs).
+            elif low.endswith(('.vs', '.fs', '.glsl')):
+                # Plain text .vs / .fs / .glsl files with GLSL (#version or void main(); The Binding of Isaac: Afterbirth+'s resources/shaders/*.vs, *.fs; Windjammers 2's shaders/*.glsl).
                 with open(Path(d) / name, 'rb') as f: head = f.read(4096)
                 if glsl_text(head) and (b'#version' in head or re.search(GL_ENTRY, head)): n += 1
             elif low.endswith('.lua'):

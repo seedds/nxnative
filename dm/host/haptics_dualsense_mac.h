@@ -290,10 +290,11 @@ static BOOL grip_apply(dm_haptic_state state) {
 static void grip_route(int p, DmGripDevice *device, BOOL replacing) {
     grip_output *o = &grips[p];
     if (!replacing && o->device == device) return;
+    BOOL availabilityChanged = (o->device == nil) != (device == nil);
     grip_stop(p);
     o->generation++; o->fallback = NO; o->retry = 0; o->device = device;
     if (replacing) o->last = (dm_haptic_state){ .player = p };
-    else if (!channels[p].count) dm_haptics_route(p, device != nil);
+    else if (!channels[p].count && availabilityChanged) dm_haptics_route(p, device != nil);
     else grip_replay(p);
     if (device) fprintf(stderr, "haptics: player %d DualSense HD rumble (%s)\n", p + 1, device->bluetooth ? "Bluetooth" : "USB");
 }
@@ -327,9 +328,36 @@ static DmGripDevice *grip_for(GCController *controller) {
     return d && d->present ? d : nil;
 }
 
-// GameController publishes no HID identifier. Keep known pairs across arrivals and bind only
-// the last unpaired controller to the last free physical pad. Two arriving together stay on
-// their own Core Haptics channels. Count even the controllers still waiting to join.
+// GameController and HID can report the same two removals in opposite orders. A lone
+// survivor on either side of an ambiguous group cannot identify the other one.
+static NSMutableSet<GCController *> *uncertainControllers;
+static NSMutableSet<NSNumber *> *uncertainPads;
+static void grip_observe(NSArray<GCController *> *connected, NSSet<NSNumber *> *entries, BOOL settled) {
+    // Keep candidates from overtaken notifications until both HID inventories agree.
+    // Two successive singleton snapshots can describe two different pads.
+    static NSMutableSet *newPads, *newControllers;
+    if (!newPads) { newPads = [NSMutableSet new]; newControllers = [NSMutableSet new]; }
+    [newPads unionSet:entries];
+    for (GCController *c in connected)
+        if ([c.productCategory isEqualToString:GCProductCategoryDualSense] && ![gripDevices objectForKey:c]) [newControllers addObject:c];
+    for (GCController *c in gripDevices) {
+        NSNumber *entry = @([gripDevices objectForKey:c]->entry);
+        if (![connected containsObject:c] && [entries containsObject:entry]) [uncertainPads addObject:entry];
+        [newPads removeObject:entry];
+    }
+    if (newControllers.count > 1 || newPads.count > 1) {
+        [uncertainControllers unionSet:newControllers];
+        [uncertainPads unionSet:newPads];
+    }
+    if (settled) {
+        [uncertainControllers intersectSet:[NSSet setWithArray:connected]];
+        [uncertainPads intersectSet:entries];
+        newPads = newControllers = nil;
+    }
+}
+
+// GameController publishes no HID identifier. Keep known pairs across arrivals. Count
+// even controllers still waiting to join, and only assign an unambiguous last pair.
 static void grip_match(NSArray<GCController *> *connected, NSMutableDictionary<NSNumber *, id> *freePads, BOOL complete) {
     NSMapTable *pairs = [NSMapTable strongToStrongObjectsMapTable];
     NSUInteger count = 0;
@@ -352,7 +380,8 @@ static void grip_match(NSArray<GCController *> *connected, NSMutableDictionary<N
         IOHIDDeviceRef pad = (__bridge IOHIDDeviceRef)freePads[entry];
         id serial = (__bridge id)IOHIDDeviceGetProperty(pad, CFSTR(kIOHIDSerialNumberKey));
         if (![serial isKindOfClass:NSString.class] || ![serial length]) serial = nil;
-        if (!old || (serial && [old->serial isEqualToString:serial])) {
+        BOOL fresh = ![uncertainControllers containsObject:unpaired] && ![uncertainPads containsObject:entry];
+        if (old ? serial && [old->serial isEqualToString:serial] : fresh) {
             DmGripDevice *d = [DmGripDevice new];
             d->entry = entry.unsignedLongLongValue; d->present = YES;
             d->pad = freePads[entry]; d->serial = [serial copy];
@@ -366,40 +395,51 @@ static void grip_match(NSArray<GCController *> *connected, NSMutableDictionary<N
         grip_route(p, grip_for(controllers[p]), NO);
 }
 
-static void grip_scan(void) {
+static void grip_scan(GCController *gone) {
     uint64_t scan = atomic_fetch_add(&gripScan, 1) + 1;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (scan != atomic_load(&gripScan)) return;
-        NSArray *connected = GCController.controllers;
+    dispatch_block_t capture = ^{
+        NSMutableArray *connected = [GCController.controllers mutableCopy];
+        if (gone) [connected removeObjectIdenticalTo:gone];   // still listed during the disconnect notification
         NSSet *devices = CFBridgingRelease(IOHIDManagerCopyDevices(gripManager));
         dispatch_async(gripDiscovery, ^{ @autoreleasepool {
+            NSMutableSet *observed = [NSMutableSet setWithArray:grip_inventory(devices).allKeys];
             // The manager may have received B's HID notification while GameController only knows A.
             // The registry already has A's service. Require the live snapshot and the notified set
             // to agree before assigning any new pair, and discard a scan overtaken by another event.
-            IOHIDManagerRef current = grip_manager();
+            IOHIDManagerRef current = scan == atomic_load(&gripScan) ? grip_manager() : NULL;
             NSSet *live = current ? CFBridgingRelease(IOHIDManagerCopyDevices(current)) : nil;
-            if (current) CFRelease(current);
             NSMutableDictionary *pads = grip_inventory(live);
-            BOOL complete = [[NSSet setWithArray:pads.allKeys] isEqualToSet:[NSSet setWithArray:grip_inventory(devices).allKeys]];
+            NSSet *entries = [NSSet setWithArray:pads.allKeys];
+            BOOL complete = current && [entries isEqualToSet:observed];
+            if (current) CFRelease(current);
+            [observed unionSet:entries];
             dispatch_async(queue, ^{
-                if (scan == atomic_load(&gripScan)) grip_match(connected, pads, complete);
+                BOOL latest = scan == atomic_load(&gripScan);
+                grip_observe(connected, observed, latest && complete);
+                if (latest) grip_match(connected, pads, complete);
             });
         } });
-    });
+    };
+    if (NSThread.isMainThread) capture();
+    else dispatch_async(dispatch_get_main_queue(), capture);
 }
 static void grip_changed(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
     (void)ctx; (void)result; (void)sender; (void)device;
-    grip_scan();
+    grip_scan(nil);
 }
 static void grip_init(void) {
     gripDiscovery = dispatch_queue_create("dm.rumble.discovery", DISPATCH_QUEUE_SERIAL);
     gripManager = grip_manager();
     if (!gripManager) return;
+    uncertainControllers = [NSMutableSet new];
+    uncertainPads = [NSMutableSet new];
     IOHIDManagerRegisterDeviceMatchingCallback(gripManager, grip_changed, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(gripManager, grip_changed, NULL);
     IOHIDManagerScheduleWithRunLoop(gripManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
     for (NSString *name in @[GCControllerDidConnectNotification, GCControllerDidDisconnectNotification])
-        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; grip_scan(); }];
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+            grip_scan([n.name isEqualToString:GCControllerDidDisconnectNotification] ? n.object : nil);
+        }];
     // A cable's HID service can appear before its sound device. Recover a held effect as
     // soon as Core Audio publishes the device, without waiting for a new guest value.
     AudioObjectPropertyAddress a = { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
@@ -413,5 +453,5 @@ static void grip_init(void) {
             }
         }
     });
-    grip_scan();
+    grip_scan(nil);
 }

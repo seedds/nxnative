@@ -12,7 +12,7 @@ static void fill(pso_key *k, unsigned seed) {
     memset(k, 0, sizeof *k);
     for (size_t i = 0; i < sizeof *k; i++) ((unsigned char *)k)[i] = (unsigned char)(seed + i * 13);
     k->vs = (void *)1; k->fs = (void *)2; k->fsfn = (void *)3;
-    k->atest = seed & 1; k->logic = (seed >> 1) & 1; k->border = seed & 1;
+    k->a2c = seed & 1; k->atest = seed & 1; k->logic = (seed >> 1) & 1; k->border = seed & 1;
     k->early_read_only = 0; k->pool_mark_off = 0; k->sparse = 0;
     k->bias_clamp = 0; k->sb_checked = 0; k->gmem_wide = 0; k->icb = 0;
 }
@@ -171,6 +171,8 @@ int main(void) {
         bad = base; bad.k.early_read_only = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.pool_mark_off = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.border = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.a2c = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.a2c = 4; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.atest = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.logic = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.merged = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);

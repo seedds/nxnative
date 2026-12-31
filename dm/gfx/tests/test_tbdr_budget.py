@@ -126,6 +126,21 @@ class BudgetExport(unittest.TestCase):
         self.assertEqual((rows[1]['draws'], rows[1]['draw_source']), ('1', 'first_draw'))
         self.assertEqual((rows[2]['draws'], rows[2]['draw_source']), ('1', 'PASSDUMP_ALL'))
 
+    def test_split_depth_stencil_mip_samples_area_layers_and_x32s8(self):
+        # Pass 1: mip 1 of 8x6 (4x3) D32S8 with depth load+discard and stencil clear+store -> 12 B store.
+        # Pass 2: 8x8 RGBA8 ms4 area=4x4 layers=5 load -> 4*4*5*4*4 = 1280 B load and store;
+        #         plus 8x8 X32_Stencil8 (fmt=261, 1 B/px) area=4x4 layers=5 clear -> 4*4*5*1 = 80 B store.
+        rows = self.export('''[pass] F700 P 1 d ser=2 fmt=260 8x6 ms1 lv1 sl0 load plane=depth
+[pass] F700 P 1 s ser=2 fmt=260 8x6 ms1 lv1 sl0 clear plane=stencil
+[pass] F700 Z 1 d ser=2 lv1 sl0 dontcare why=0
+[pass] F700 Z 1 s ser=2 lv1 sl0 store why=6
+[pass] F700 P 2 c0 ser=3 fmt=70 8x8 ms4 lv0 sl0 load mtl=0x2000 area=4x4 layers=5
+[pass] F700 P 2 s ser=4 fmt=261 8x8 ms1 lv0 sl0 clear plane=stencil area=4x4 layers=5
+''')
+        self.assertEqual((rows[0]['load_bytes'], rows[0]['store_bytes']), ('48', '12'))
+        self.assertEqual((rows[1]['load_bytes'], rows[1]['store_bytes']), ('1280', '1360'))
+        self.assertEqual(rows[1]['target_pixels'], '16')
+
 
 class TbdrAnalysisTools(unittest.TestCase):
     def _run_tool(self, name, text):
@@ -231,6 +246,61 @@ class TbdrAnalysisTools(unittest.TestCase):
 '''
         out = self._run_tool('tbdr_store_dead.py', log)
         self.assertIn('frame 30: attachment stores 6, 24.0 MB; provably unneeded 1, 4.0 MB (17%) for the reads in this dump only', out)
+
+    def test_load_dead_handles_samples_area_and_multilayer(self):
+        # Pass 1: 1000x1000 RGBA8 ms2 area=500x500 -> 2.0 MB fullscreen candidate.
+        # Pass 2: 1000x1000 RGBA8 ms1 layers=3 -> 12.0 MB rejected for unknown layer coverage.
+        log = '''[pass] F50 P 1 c0 ser=10 fmt=70 1000x1000 ms2 lv0 sl0 load mtl=0x1 area=500x500
+[pass] F50 D 1 prim=4 vc=3 inst=1 blend=0 wm=f dt=0 dw=0 df=8 st=0 sc=0,0,500,500 tgt=500x500 vp=0,0,500,500
+[pass] F50 P 2 c0 ser=11 fmt=70 1000x1000 ms1 lv0 sl0 load mtl=0x2 layers=3
+[pass] F50 D 2 prim=4 vc=3 inst=1 blend=0 wm=f dt=0 dw=0 df=8 st=0 sc=0,0,1000,1000 tgt=1000x1000 vp=0,0,1000,1000
+'''
+        out = self._run_tool('tbdr_load_dead.py', log)
+        self.assertIn('attachment loads 14.0 MB; candidates (fullscreen first draw, no dependency) 2.0 MB (14%)', out)
+        self.assertIn('layer coverage unknown', out)
+        self.assertIn('candidate pass 1 c0 ser=10 fmt70 2.0 MB', out)
+
+    def test_pass_merge_keeps_dontcare_planes_and_distinguishes_area(self):
+        # Passes 1->2 share c0 + d + unused stencil (dontcare): merge saves 2 * (4 + 4) = 16.0 MB (excluding dontcare stencil).
+        # Pass 3 has an all-dontcare intervening pass; pass 4 loads again -> 2 and 4 are not adjacent.
+        # Pass 5 has a shrunken area -> 4 and 5 do not match.
+        log = '''[pass] F60 P 1 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1
+[pass] F60 P 1 d ser=2 fmt=260 1000x1000 ms1 lv0 sl0 clear plane=depth
+[pass] F60 P 1 s ser=2 fmt=260 1000x1000 ms1 lv0 sl0 dontcare plane=stencil
+[pass] F60 P 2 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 load mtl=0x1
+[pass] F60 P 2 d ser=2 fmt=260 1000x1000 ms1 lv0 sl0 load plane=depth
+[pass] F60 P 2 s ser=2 fmt=260 1000x1000 ms1 lv0 sl0 dontcare plane=stencil
+[pass] F60 P 3 c0 ser=9 fmt=70 1000x1000 ms1 lv0 sl0 dontcare mtl=0x9
+[pass] F60 P 4 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 load mtl=0x1
+[pass] F60 P 4 d ser=2 fmt=260 1000x1000 ms1 lv0 sl0 load plane=depth
+[pass] F60 P 4 s ser=2 fmt=260 1000x1000 ms1 lv0 sl0 dontcare plane=stencil
+[pass] F60 P 5 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 load mtl=0x1 area=500x500
+[pass] F60 P 5 d ser=2 fmt=260 1000x1000 ms1 lv0 sl0 load plane=depth area=500x500
+[pass] F60 P 5 s ser=2 fmt=260 1000x1000 ms1 lv0 sl0 dontcare plane=stencil area=500x500
+'''
+        out = self._run_tool('tbdr_pass_merge.py', log)
+        self.assertIn('5 passes with attachments', out)
+        self.assertIn(': 1; merging saves 16.0 MB/frame', out)
+        self.assertIn('1→2: c0:ser1 d:ser2  8.0 MB', out)
+
+    def test_store_dead_tracks_planes_dontcare_and_partial_clears(self):
+        # Pass 1: depth (4 MB) cleared next pass -> dead; stencil (1 MB) passes through dontcare then loaded -> needed;
+        #         layered c0 (layers=2, 8 MB) partially cleared (1 layer) then layer 1 loaded -> needed;
+        #         c1 (4 MB) partially cleared (500x500) then loaded full -> needed.
+        log = '''[pass] F70 P 1 d ser=1 fmt=260 1000x1000 ms1 lv0 sl0 clear plane=depth
+[pass] F70 P 1 s ser=1 fmt=260 1000x1000 ms1 lv0 sl0 clear plane=stencil
+[pass] F70 P 1 c0 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x2 layers=2
+[pass] F70 P 1 c1 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x3
+[pass] F71 P 2 d ser=1 fmt=260 1000x1000 ms1 lv0 sl0 clear plane=depth
+[pass] F71 P 2 s ser=1 fmt=260 1000x1000 ms1 lv0 sl0 dontcare plane=stencil
+[pass] F71 P 2 c0 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x2
+[pass] F71 P 2 c1 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x3 area=500x500
+[pass] F71 P 3 s ser=1 fmt=260 1000x1000 ms1 lv0 sl0 load plane=stencil
+[pass] F71 P 3 c0 ser=2 fmt=70 1000x1000 ms1 lv0 sl1 load mtl=0x2
+[pass] F71 P 3 c1 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 load mtl=0x3
+'''
+        out = self._run_tool('tbdr_store_dead.py', log)
+        self.assertIn('frame 70: attachment stores 4, 17.0 MB; provably unneeded 1, 4.0 MB (24%) for the reads in this dump only', out)
 
 
 if __name__ == '__main__':

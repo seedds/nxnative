@@ -10,14 +10,15 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if not args:
         sys.exit('usage: tbdr_store_dead.py <log containing PASSDUMP>')
-    ev = []   # (frame, kind, pass, ser, load|clear, bytes, fmt, w, h, slot, (lv, sl))
+    ev = []   # (frame, kind, pass, ser, load action, bytes, fmt, w, h, slot, (lv, plane), [first layer, end))
     with open(args[0], errors='replace') as src:
         buffered = set()
         for line in src:
             p_row = parse_p_line(line)
             if p_row is not None:
-                f, p, slot, s, fmt, w, h, lv, sl, act = p_row
-                ev.append((f, 'P', p, s, act, att_bytes(w, h, lv, fmt, slot), fmt, max(w >> lv, 1), max(h >> lv, 1), slot, (lv, sl)))
+                f, p, slot, s, fmt, _w, _h, lv, sl, act, samples, area = p_row
+                b = att_bytes(area, fmt, samples, slot)
+                ev.append((f, 'P', p, s, act, b, fmt, *area[:2], slot, (lv, slot[0]), (sl, sl + area[2])))
                 continue
             alias = parse_buffer_attachment(line)
             if alias is not None:
@@ -40,7 +41,7 @@ def main(argv=None):
         tot += e[5]
         if e[4] == 'load':
             load_b += e[5]
-        if (e[0], e[2], e[9]) in buffered:
+        if (e[0], e[2], 'd' if e[9] == 'ds' else e[9]) in buffered:
             continue
         need = False
         for g in ev[i + 1:]:
@@ -51,11 +52,17 @@ def main(argv=None):
             if g[1] == 'R':
                 need = True
                 break
-            if g[1] == 'P' and g[10] != e[10]:
-                continue          # another level / layer of the same texture used as an attachment: unrelated to it
             if g[1] == 'P':
+                lo, hi = e[11]
+                start, end = g[11]
+                if g[10] != e[10] or end <= lo or start >= hi:
+                    continue      # different mip, plane or disjoint layers
+                if g[4] == 'dontcare':
+                    continue      # an unused plane skips both load and store, preserving the earlier contents
+                if g[4] == 'clear' and (start > lo or end < hi or g[7] < e[7] or g[8] < e[8]):
+                    continue      # only a clear covering the full area and every layer can kill the store
                 need = g[4] == 'load'
-                break             # next use is as an attachment: needed if loaded, not needed if cleared / load skippable (dontcare)
+                break
         if not need:
             save += e[5]
             nsave += 1

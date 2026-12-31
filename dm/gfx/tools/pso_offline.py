@@ -1350,33 +1350,39 @@ def prewarm_tables(shader_map):
     return [m.with_name(n) for n in PREWARM_TABLES if m.with_name(n).is_file()] if m.is_file() and m.name == 'shader_map.tsv' else []
 
 
-def library_stamp(lib_dir):
-    """The active image and directory files, including reflection. inputs.tsv names shader inputs, not the compiled bytes: another Metal compiler can rebuild them under that same stamp.
-    As in run_key, inode and ctime also catch replacements and same-sized writes preserving mtime, without hashing a multi-GB image on every unchanged build. An image can have a partial
-    directory beside it (shader_lib.view); those overrides count too"""
+def library_stamp(lib_dir, digests=None):
+    """Keep run_key's cheap stamp for a packed image. A loose file can change in place with the same size and times, even ctime within one filesystem tick.
+    Reuse the pair build's digests for libraries it read from this folder. When it read an image, a loose override with the same name has its own bytes."""
     source = Path(str(lib_dir)).resolve(); folder = Path(shader_lib.folder_of(source))
-    files = ([source] if source.is_file() else []) + (sorted(p for p in folder.iterdir() if p.is_file() and p.suffix in ('.metallib', '.json', '.tsv')) if folder.is_dir() else [])
     rows = []
-    for p in files:
-        st = p.stat(); rows.append([str(p), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+    if source.is_file():
+        st = source.stat(); rows.append([str(source), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+        digests = None
+    if folder.is_dir():
+        for p in sorted(folder.iterdir()):
+            if p.suffix not in shader_lib.APP_SUFFIXES or not p.is_file(): continue
+            digest = digests.get(p.stem) if digests and p.suffix == '.metallib' else None
+            if digest is None:
+                with p.open('rb') as f: digest = hashlib.file_digest(f, 'sha256').digest()
+            rows.append([str(p), digest.hex()])
     return json.dumps(rows).encode()
 
 
-def prewarm_host_key(host, rows, tables, lib_dir, zero, os_build='', mwa=True, rop_f16=None):
+def prewarm_host_key(host, rows, tables, lib_dir, zero, os_build='', mwa=True, rop_f16=None, digests=None):
     h = hashlib.sha256()
-    for part in (b'prewarm-export-1', Path(host).read_bytes(), rows.encode(), *(Path(t).read_bytes() for t in tables), library_stamp(lib_dir), b'zero' if zero else b'gl', os_build.encode(), b'mwa=1' if mwa else b'mwa=0', f'rop_f16={rop_f16}'.encode()):
+    for part in (b'prewarm-export-1', Path(host).read_bytes(), rows.encode(), *(Path(t).read_bytes() for t in tables), library_stamp(lib_dir, digests), b'zero' if zero else b'gl', os_build.encode(), b'mwa=1' if mwa else b'mwa=0', f'rop_f16={rop_f16}'.encode()):
         h.update(hashlib.sha256(part).digest())
     return h.hexdigest()
 
 
-def prewarm_export(host, lib_dir, shader_map, rows, work, zero, mwa=True, rop_f16=None):
+def prewarm_export(host, lib_dir, shader_map, rows, work, zero, mwa=True, rop_f16=None, digests=None):
     """Run the host's descriptor exporter (DM_PSO_PREBUILD=export) on rows -> (export folder, reused). The folder holds prewarm_export.json and prewarm.tsv; staged in export.new and
     swapped on success so a failed run never wipes a prior export. Raises PrewarmFailed"""
     host = Path(host).resolve(); lib_dir = shader_lib.view(Path(str(lib_dir)).resolve())
     pw = Path(work).resolve() / 'prewarm'; tables, made, staging = pw / 'tables', pw / 'export', pw / 'export.new'
     srcs = prewarm_tables(shader_map)
     if not srcs: raise PrewarmFailed(f'no shader map at {shader_map}')
-    key = prewarm_host_key(host, rows, srcs, lib_dir, zero, '', mwa, rop_f16)
+    key = prewarm_host_key(host, rows, srcs, lib_dir, zero, '', mwa, rop_f16, digests=digests)
     if (made / 'key').is_file() and (made / 'key').read_text().strip() == key and (made / 'prewarm_export.json').is_file():
         return made, True
     shutil.rmtree(staging, ignore_errors=True); staging.mkdir(parents=True)
@@ -1895,7 +1901,7 @@ def clear_prewarm(out):
     (out / 'prewarm.tsv').unlink(missing_ok=True)
 
 
-def update_prewarm(a, lib_dir, out, work, archs, zero, scratch=None):
+def update_prewarm(a, lib_dir, out, work, archs, zero, scratch=None, digests=None):
     """Validate and publish prewarm archives for both iOS and macOS, even when the pair archive uses its fast path; clears stale prewarm files whenever --prewarm-host is omitted or unused"""
     rows = prewarm_rows(a.manifest) if a.prewarm_host else ''
     prewarm = 'none (no --prewarm-host)' if not a.prewarm_host else 'none (the prewarm lists have no R or M rows)'
@@ -1904,7 +1910,7 @@ def update_prewarm(a, lib_dir, out, work, archs, zero, scratch=None):
         try:
             t1 = time.time(); n = rows.count('\n'); print(f'pso_offline: prewarm: {n} R and M rows, exporting descriptors ...', flush=True)
             osmin = a.os_min or os_min_default(a.platform)
-            export_dir, reused = prewarm_export(a.prewarm_host, lib_dir, a.shader_map[0] if a.shader_map else '', rows, work, zero, mwa_on(a.platform, osmin), rop_f16=rop_f16_for(a.platform))
+            export_dir, reused = prewarm_export(a.prewarm_host, lib_dir, a.shader_map[0] if a.shader_map else '', rows, work, zero, mwa_on(a.platform, osmin), rop_f16=rop_f16_for(a.platform), digests=digests)
             if reused: print('pso_offline: prewarm: exported descriptors reused (inputs unchanged)')
             tv = tool_version(a.platform)
             files, pfailed = prewarm_compile(export_dir, out, archs, a.platform, osmin, tv, work, lib_dir, a.batch_size, scratch=scratch)
@@ -2080,7 +2086,7 @@ def build(a, lib_dir, out, work, scratch):
         if f.name.startswith('._') or '-prewarm-' in f.name: continue
         if f.with_suffix('.mtl4a').name not in keep: f.unlink()
     write_changed(out / 'prebuilt.tsv', st)
-    prewarm = update_prewarm(a, lib_dir, out, work, gpus, zero, scratch=scratch)
+    prewarm = update_prewarm(a, lib_dir, out, work, gpus, zero, scratch=scratch, digests=lib_digests)
     rest = list(dict.fromkeys([*rest, *map(pair_of, failed_bases)]))   # the pairs the device still builds: those with function constants, then those metal-tt failed on
     rp = out / 'rest_pairs.tsv'
     if rest: write_changed(rp, ''.join(f'{v}\t{f}\n' for v, f in rest))

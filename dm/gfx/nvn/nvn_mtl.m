@@ -12881,6 +12881,9 @@ static uint64_t att_bytes_area(id<MTLTexture> t, NSUInteger level, NSUInteger aw
     return (uint64_t)w * h * bpp * t.sampleCount;
 }
 static uint64_t att_bytes(id<MTLTexture> t, NSUInteger level) { return att_bytes_area(t, level, 0, 0); }
+static NSUInteger color_layer(MTLRenderPassColorAttachmentDescriptor *c) {
+    return c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice;
+}
 // The render attachment selects a particular mip, while MTLTexture.width/height still describe the base level. Empty attachments do not take part in the bounds.
 static NSUInteger mip_extent(NSUInteger size, NSUInteger level) {
     return level < sizeof(size) * 8 ? MAX(size >> level, 1) : 1;
@@ -13448,7 +13451,7 @@ static int bcrt_is(id<MTLTexture> t);
 static void rt_mirror_layers(MTL4RenderPassDescriptor *pd) {
     for (int i = 0; i < g_nrtm; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[g_rtm[i].att];
         if (bcrt_is(c.texture)) continue;   // a bcrt shadow is always 1 slice/plane; keep the real target's slice/depthPlane from rp_begin_ex_
-        g_rtm[i].slice = (unsigned)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice);
+        g_rtm[i].slice = (unsigned)color_layer(c);
         g_rtm[i].n = MAX(g_rtm[i].n, (unsigned)pd.renderTargetArrayLength);
     }
 }
@@ -14283,7 +14286,7 @@ static void *rp_begin_ex_(int clear_only) {
         uint64_t b = att_bytes_area(c.texture, c.level, g_rp_aw, g_rp_ah); natt++; pass_att_bytes += b; g_bw_store += b; if (c.loadAction == MTLLoadActionLoad) { g_bw_load += b; nload++; }
         if (R.rt.has_cview[i] && R.rt.cview[i].set_format) PD("V %llu c%d view format %#x (base texture NVN format %#x)", g_stat_pass + 1, i, R.rt.cview[i].format, R.rt.color[i]->d.format);
         PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms%lu lv%lu sl%lu %s mtl=%p", g_stat_pass + 1, i, R.rt.color[i]->serial, (unsigned long)c.texture.pixelFormat,
-           (unsigned long)c.texture.width, (unsigned long)c.texture.height, (unsigned long)c.texture.sampleCount, (unsigned long)c.level, (unsigned long)c.slice,
+           (unsigned long)c.texture.width, (unsigned long)c.texture.height, (unsigned long)c.texture.sampleCount, (unsigned long)c.level, (unsigned long)color_layer(c),
            c.loadAction == MTLLoadActionClear ? "clear" : c.loadAction == MTLLoadActionDontCare ? "dontcare" : "load", (__bridge void *)(c.texture.parentTexture ? c.texture.parentTexture : c.texture));
     }
     if (att_mask & (AD_MASK_DEPTH | AD_MASK_STENCIL)) {   // Depth and stencil planes are counted separately (combined format 5 bytes = depth 4 + stencil 1; when only one is attached only that one is counted)
@@ -14293,17 +14296,19 @@ static void *rp_begin_ex_(int clear_only) {
         uint64_t db = dt ? (comb ? whole / 5 * 4 : whole) : 0, sb = stt && stt != dt ? (comb ? whole / 5 : whole) : stt ? whole - db : 0;
         if (dt) { natt++; pass_att_bytes += db; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
         if (stt) { natt += !dt; pass_att_bytes += sb; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
-        if (dt) PD("P %llu d ser=%llu fmt=%lu %lux%lu %s", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)dt.pixelFormat,
-                   (unsigned long)dt.width, (unsigned long)dt.height, pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.depthAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
-        else if (stt) PD("P %llu s ser=%llu fmt=%lu %lux%lu %s (stencil only)", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)stt.pixelFormat,
-                   (unsigned long)stt.width, (unsigned long)stt.height, pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.stencilAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
+        if (dt) PD("P %llu d ser=%llu fmt=%lu %lux%lu lv%lu sl%lu %s plane=depth", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)dt.pixelFormat,
+                   (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)pd.depthAttachment.level, (unsigned long)pd.depthAttachment.slice,
+                   pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.depthAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
+        if (stt) PD("P %llu s ser=%llu fmt=%lu %lux%lu lv%lu sl%lu %s plane=stencil", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)stt.pixelFormat,
+                    (unsigned long)stt.width, (unsigned long)stt.height, (unsigned long)pd.stencilAttachment.level, (unsigned long)pd.stencilAttachment.slice,
+                    pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.stencilAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
     }
     if (natt && nload == natt) g_pass_full_rw++;
     g_nsd = 0; g_sd_pend = 0; g_sd_dup_mask = dup_omit;
     {
         // A standalone clear has already stored before this pass; only a clear load action here writes this pass's tiles.
         for (int i = 0; i < R.rt.n && i < 8; i++) { if (!(att_mask >> i & 1)) continue; MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; if (!c.texture || bcrt_is(c.texture)) continue;
-            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.color[i]->serial; g_sd[g_nsd].bytes = att_bytes_area(c.texture, c.level, g_rp_aw, g_rp_ah); g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = (uint32_t)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i] || (unused_dc >> i & 1); g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture;
+            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.color[i]->serial; g_sd[g_nsd].bytes = att_bytes_area(c.texture, c.level, g_rp_aw, g_rp_ah); g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = (uint32_t)color_layer(c); g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i] || (unused_dc >> i & 1); g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture;
             if (!g_sd[g_nsd].wrote || !g_sd[g_nsd].rast) g_sd_pend |= 1u << i;
             g_sd_pend |= 1u << 10;
             g_nsd++;

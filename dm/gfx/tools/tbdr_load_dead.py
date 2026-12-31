@@ -50,7 +50,7 @@ def main(argv=None):
                     why.append('scissor not fullscreen')
                 if d['vp'][:2] != (0, 0) or d['vp'][2] < W or d['vp'][3] < H:
                     why.append('viewport not fullscreen')
-                if slot in ('d', 's'):
+                if slot in ('d', 's', 'ds'):
                     why.append('depth load (not judged)')
                 else:
                     i = int(slot[1:])

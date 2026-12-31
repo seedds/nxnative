@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Per-frame attachment bandwidth budget table (target 120 fps, ≤ 20 GB/s → ≤ 170 MB per frame): from one frame of the DM_NVN_PASSDUMP data stream, list load / store MB per pass,
 # sorted by their sum in descending order. Load is counted from P rows with load (clear / dontcare not counted); store is counted from the P rows' attachments, minus those the Z rows judge dontcare (store lookahead).
-# Combined depth-stencil formats (fmt 260 = Depth32Float_Stencil8) are split as depth 4 + stencil 1 bytes: d rows record the depth plane, s rows (stencil-only attachment) record the stencil plane.
+# A combined Depth32Float_Stencil8 attachment (fmt 260) has a 4-byte depth row and a 1-byte stencil row.
 # Texture sampling reads (supplementary column, rough estimate):
 #   fullscreen-class passes (draw vertex count ≤ 6 and ≤ 3 draws; draw count from the d rows of PASSDUMP_ALL, or else the number of fragment program binding rows): for each sampled bound view, min(whole bound view bytes, target pixel count × bytes per texel);
 #   geometry-class passes: target pixel count × number of texture slots declared by the fragment shaders in the pass (take the max) × average bytes per texel of the sampled textures (about one sample per pixel per slot; material textures have mips).
@@ -43,6 +43,7 @@ for l in open(log, errors='replace'):
         a = parse_p_body(r)
         if not a: continue
         slot, ser, fmt, w, h, lv, sl, act = a
+        if slot == 'ds': slot = 'd'   # Retain the old budget for logs without a separate stencil action.
         b = att_bytes(w, h, lv, fmt)
         if fmt == 260: b = b // 5 * (4 if slot == 'd' else 1)
         e['att'].append((slot, ser, lv, sl, b, act))

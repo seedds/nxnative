@@ -10,13 +10,13 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if not args:
         sys.exit('usage: tbdr_store_dead.py <log containing PASSDUMP>')
-    ev = []   # (frame, kind, pass, ser, load|clear, bytes, fmt, w, h, slot, (lv, sl))
+    ev = []   # (frame, kind, pass, ser, load action, bytes, fmt, w, h, slot, (lv, sl, plane))
     with open(args[0], errors='replace') as src:
         for line in src:
             p_row = parse_p_line(line)
             if p_row is not None:
                 f, p, slot, s, fmt, w, h, lv, sl, act = p_row
-                ev.append((f, 'P', p, s, act, att_bytes(w, h, lv, fmt, slot), fmt, max(w >> lv, 1), max(h >> lv, 1), slot, (lv, sl)))
+                ev.append((f, 'P', p, s, act, att_bytes(w, h, lv, fmt, slot), fmt, max(w >> lv, 1), max(h >> lv, 1), slot, (lv, sl, slot[0])))
                 continue
             r_row = parse_r_line(line)
             if r_row is not None:
@@ -48,10 +48,12 @@ def main(argv=None):
                 need = True
                 break
             if g[1] == 'P' and g[10] != e[10]:
-                continue          # another level / layer of the same texture used as an attachment: unrelated to it
+                continue          # a clear of another level, layer or plane leaves this one intact
             if g[1] == 'P':
+                if g[4] == 'dontcare':
+                    continue      # an unused plane skips both load and store, preserving the earlier contents
                 need = g[4] == 'load'
-                break             # next use is as an attachment: needed if loaded, not needed if cleared / load skippable (dontcare)
+                break
         if not need:
             save += e[5]
             nsave += 1

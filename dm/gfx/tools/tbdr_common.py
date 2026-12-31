@@ -3,7 +3,7 @@ import re
 
 # Attachment bytes/pixel keyed by MTLPixelFormat. Colour widths match mtl_pf_bytes in nvn_mtl.m.
 # Combined Depth32Float_Stencil8 (260) is 5 bytes total (4B depth + 1B stencil);
-# tbdr_budget.py splits d/s rows 4/1.
+# older dumps have one d row for the combined attachment.
 BPP = {
     10: 1, 11: 1, 12: 1, 13: 1, 14: 1,
     20: 2, 22: 2, 23: 2, 24: 2, 25: 2,
@@ -40,7 +40,9 @@ _D_LINE_RE = re.compile(
 
 def att_bytes(w, h, lv, fmt, slot=None):
     """Estimated byte footprint of one attachment level from its pixel dimensions and format."""
-    bpp = 1 if fmt == 260 and slot == 's' else BPP.get(fmt, 4)
+    bpp = BPP.get(fmt, 4)
+    if fmt == 260 and slot in ('d', 's'):
+        bpp = 4 if slot == 'd' else 1
     return max(int(w) >> lv, 1) * max(int(h) >> lv, 1) * bpp
 
 
@@ -50,6 +52,8 @@ def parse_p_body(body):
     if not m:
         return None
     slot, ser, fmt, w, h, lv, sl, act = m.groups()
+    if slot == 'd' and fmt == '260' and ' plane=depth' not in body:
+        slot = 'ds'   # Legacy d rows can cover both planes, with only the depth load action recorded.
     return slot, int(ser), int(fmt), int(w), int(h), int(lv or 0), int(sl or 0), act
 
 

@@ -17,8 +17,6 @@ def main(argv=None):
             p_row = parse_p_line(line)
             if p_row is not None:
                 f, p, slot, s, fmt, w, h, lv, sl, act = p_row
-                if act == 'dontcare':
-                    continue
                 if FA is None:
                     FA = f
                 if f != FA:

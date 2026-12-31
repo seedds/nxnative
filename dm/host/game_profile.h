@@ -45,6 +45,7 @@ typedef struct {
     uint64_t snowdrop_64k;
     int present_display;
     int core_preempt;
+    int clock_poll;
     int fps_target;
     int fps_max;
     int fps_hold;
@@ -153,6 +154,7 @@ __attribute__((weak)) void dm_game_set_override(const dm_game_t *g) { (void)g; }
 #define DM_GAME_SNOWDROP_64K        (dm_game_cur()->snowdrop_64k)
 #define DM_GAME_PRESENT_DISPLAY     (dm_game_cur()->present_display)
 #define DM_GAME_CORE_PREEMPT        (dm_game_cur()->core_preempt)
+#define DM_GAME_CLOCK_POLL          (dm_game_cur()->clock_poll)
 #define DM_GAME_FPS_TARGET          (dm_game_cur()->fps_target)
 #define DM_GAME_FPS_MAX             (dm_game_cur()->fps_max)
 #define DM_GAME_FPS_HOLD            (dm_game_cur()->fps_hold)

@@ -156,6 +156,15 @@ class MemMapLimit(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn('mem_39bit must be on or off: maybe', out)
 
+    def test_clock_poll_is_off_unless_a_profile_asks(self):
+        for rows, want in (('', '0'), ('clock_poll\ton\n', '1'), ('clock_poll\toff\n', '0')):
+            rc, text = self.header_text(rows)
+            self.assertEqual(rc, 0, text)
+            self.assertIn(f'#define DM_GAME_CLOCK_POLL {want}', text)
+        rc, out = self.header_text('clock_poll\tmaybe\n')
+        self.assertNotEqual(rc, 0)
+        self.assertIn('clock_poll must be on or off: maybe', out)
+
     def test_multi_program_header_keeps_scalar_fields(self):
         other = '0400000000F0F001'
         with tempfile.TemporaryDirectory() as d:

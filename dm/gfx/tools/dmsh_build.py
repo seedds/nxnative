@@ -1082,6 +1082,8 @@ def finish(key, w, j, c1):
         src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage'])); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline, raw_cache_by_value)
     if 'dmsh_sparse_storage_' in src:
         src = dmsh_rewrite.sparse_storage_inline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # let LLVM outline sparse helpers in huge shaders; mesh stays inline (see sparse_storage_inline)
+    if 'dm_pool_read_1d(' in src:
+        src = dmsh_reflect.hoist_pool_read_1d(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # hoist loop-invariant 1D buffer pool resolutions and unswitch fast buffer path (see hoist_pool_read_1d)
     pad = []
     if j['stage'] == 'vs':   # outputs start as (0,0,0,1) (see vs_init); no point size beside a layer output (see vs_layer); the base instance from Metal (see vs_base_instance)
         src = dmsh_entry.vs_base_instance(dmsh_entry.vs_layer(dmsh_entry.vs_init(src))); open(msl, 'w').write(src)

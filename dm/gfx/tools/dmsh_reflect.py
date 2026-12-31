@@ -858,6 +858,286 @@ ROW_POOL_READ = """template<typename P> static inline __attribute__((always_inli
 
 """
 
+ROW_POOL_READ_NOINLINE = ROW_POOL_READ.replace(
+    'static inline __attribute__((always_inline)) auto dm_pool_read_1d(',
+    'static __attribute__((noinline)) auto dm_pool_read_1d(',
+    1,
+)
+
+_ROW_POOL_READ_HOIST_TMPL = """struct dm_r1d_slot {{ uint i; uint lead; uint kind; }};
+template<typename P> static inline __attribute__((always_inline)) dm_r1d_slot dm_r1d_resolve(constant P* p, uint i)
+{{
+    constant auto* b = p->buffers;
+    uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(b) + b->bias)[i];
+    if (lead != uint(-1)) return {{dm_pool_mark(b, i), lead, 0u}};
+    constant auto* ub = p->ubuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(ub) + ub->bias)[i];
+    if (lead != uint(-1)) return {{dm_pool_mark(ub, i), lead, 1u}};
+    constant auto* sb = p->sbuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(sb) + sb->bias)[i];
+    if (lead != uint(-1)) return {{dm_pool_mark(sb, i), lead, 2u}};
+    return {{dm_pool_mark(p->rows, i), 0u, 3u}};
+}}
+template<typename P> static inline __attribute__((always_inline)) auto dm_r1d_read(constant P* p, dm_r1d_slot s, uint2 xy, uint lod)
+{{
+    constant auto* r = p->rows;
+    using R = decltype((&r->e[0])[0].read(xy, lod));
+    if (s.kind == 0u) {{
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&p->buffers->e[0])[s.i].read(c <= uint(-1) - s.lead ? c + s.lead : uint(-1)));
+    }}
+    if (s.kind == 1u) {{
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&p->ubuffers->e[0])[s.i].read(c <= uint(-1) - s.lead ? c + s.lead : uint(-1)));
+    }}
+    if (s.kind == 2u) {{
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&p->sbuffers->e[0])[s.i].read(c <= uint(-1) - s.lead ? c + s.lead : uint(-1)));
+    }}
+    return (&r->e[0])[s.i].read(xy, lod);
+}}
+template<typename P> {cold_attr} auto dm_r1d_read_cold(constant P* p, dm_r1d_slot s, uint2 xy, uint lod)
+{{
+    return dm_r1d_read(p, s, xy, lod);
+}}
+template<typename P> static inline __attribute__((always_inline)) auto dm_r1d_read_buf(constant P* p, dm_r1d_slot s, uint2 xy)
+{{
+    using R = decltype((&p->rows->e[0])[0].read(xy, 0u));
+    uint c = xy.x | (xy.y << 14);
+    return as_type<R>((&p->buffers->e[0])[s.i].read(c <= uint(-1) - s.lead ? c + s.lead : uint(-1)));
+}}
+
+"""
+
+ROW_POOL_READ_HOIST = _ROW_POOL_READ_HOIST_TMPL.format(cold_attr='static __attribute__((noinline))')
+ROW_POOL_READ_HOIST_INLINE = _ROW_POOL_READ_HOIST_TMPL.format(cold_attr='static inline __attribute__((always_inline))')
+
+_R1D_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
+_R1D_DO = re.compile(r'\bdo\s*\{')
+_R1D_NESTED_LOOP = re.compile(r'\b(?:for|while|do)\b')
+_R1D_JUMP = re.compile(r'\b(?:break|return|continue|goto)\b')
+_R1D_CALL = re.compile(r'\bdm_pool_read_1d\s*\(')
+_R1D_WRITE = re.compile(
+    r'\b(?:const\s+)?(?:u?int|u?short|u?char|u?long|bool|float|half|int[234]|uint[234]|float[234]|half[234])\s+([A-Za-z_]\w*)\s*='
+    r'|\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\.[xyzwrgba]+)*\s*(?:<<|>>|[-+*/%&|^])?=(?!=)'
+    r'|(?:\+\+|--)\s*([A-Za-z_]\w*)'
+    r'|\b([A-Za-z_]\w*)\s*(?:\+\+|--)'
+    r'|&\s*([A-Za-z_]\w*)'
+)
+_R1D_LOCAL_DECL = re.compile(r'^(?:u?int)\s+(_\d+)\s*=\s*([^;]+);$')
+_R1D_PURE_CALLS = {'as_type', 'int', 'uint', 'min', 'max', 'clamp', 'extract_bits'}
+_R1D_NOINLINE_THRESHOLD = 16
+
+
+def _r1d_strip_helpers(src):
+    for h in (POOL_MARK, BUFFER_POOL_READ, ROW_POOL_READ, ROW_POOL_READ_NOINLINE,
+              ROW_POOL_READ_HOIST, ROW_POOL_READ_HOIST_INLINE):
+        src = src.replace(h, '')
+    return src
+
+
+def _r1d_split_args(text, open_paren):
+    """Split balanced call arguments starting at open_paren '(' -> (close_paren, [(start, end), ...]) or (None, None)."""
+    depth, i, n = 1, open_paren + 1, len(text)
+    args, start = [], open_paren + 1
+    while i < n and depth:
+        c = text[i]
+        if c in '([{': depth += 1
+        elif c in ')]}':
+            depth -= 1
+            if depth == 0:
+                args.append((start, i))
+                return i, args
+        elif c == ',' and depth == 1:
+            args.append((start, i))
+            start = i + 1
+        i += 1
+    return None, None
+
+
+def _r1d_ids(expr):
+    """Identifiers in expr that name variables (excluding member names after '.' or '->' and type names in as_type<T>)."""
+    cleaned = re.sub(r'\bas_type\s*<\s*\w+\s*>', 'as_type', expr)
+    return {m.group(1) for m in re.finditer(r'(?<![.\w])(?<!->)([A-Za-z_]\w*)\b', cleaned)
+            if not m.group(1)[0].isdigit() and m.group(1) not in _R1D_PURE_CALLS}
+
+
+def _r1d_pure_scalar(rhs):
+    """True when rhs is a pure scalar integer expression safe to hoist before a loop."""
+    if any(ch in rhs for ch in ('[', '*', '.', '=')) or '->' in rhs or '++' in rhs or '--' in rhs:
+        return False
+    cleaned = re.sub(r'\bas_type\s*<\s*(?:u?int|u?short|u?char|u?long|bool|float|half)\s*>', 'as_type', rhs)
+    for m in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', cleaned):
+        if m.group(1) not in _R1D_PURE_CALLS:
+            return False
+    return True
+
+
+def _r1d_expand_idx(expr, limit_pos, local_defs):
+    cur = expr
+    for _ in range(16):
+        changed = False
+        def repl(im):
+            nonlocal changed
+            v = im.group(0)
+            info = local_defs.get(v)
+            if info and info[0] <= limit_pos:
+                changed = True
+                return f'({info[1]})'
+            return v
+        nxt = re.sub(r'\b_\d+\b', repl, cur)
+        cur = nxt
+        if not changed: break
+    return cur
+
+
+def _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, fn_name, drop_lod=False):
+    out, pos = [], 0
+    for idx, sk in matched:
+        cs, ce, pool_arg, _, xy_arg, lod_arg = calls[idx]
+        out.append(body_src[pos:cs])
+        if drop_lod:
+            out.append(f'{fn_name}({pool_arg}, _dm_r1d_{sk}, {xy_arg})')
+        else:
+            out.append(f'{fn_name}({pool_arg}, _dm_r1d_{sk}, {xy_arg}, {lod_arg})')
+        pos = ce
+    out.append(body_src[pos:])
+    return src[loop_start:brace_open + 1] + ''.join(out) + src[brace_close:loop_end]
+
+
+def hoist_pool_read_1d(src, stage='cs'):
+    """Hoist loop-invariant dm_pool_read_1d(pool, idx, ...) slot resolutions out of innermost `do { ... } while (...);` loops.
+
+    Each inlined dm_pool_read_1d loads three pool pointers, up to three bias words, and executes up to four dm_pool_mark calls
+    and four texture reads. In hot loops that fetch many elements from 1-2 loop-invariant texture handles (e.g. UE4 GI
+    ray-triangle loops: 10 reads/iter from 2 handles), resolving `dm_r1d_slot` once before `do` removes bias loads and
+    dm_pool_mark from every iteration, and unswitching `kind == 0u` removes the per-read 4-way branch and keeps the
+    cold fallback out of line. When many non-hoisted dm_pool_read_1d calls remain outside loops, marking dm_pool_read_1d
+    noinline (except on mesh stages) prevents code bloat.
+    """
+    if 'dm_pool_read_1d(' not in src or ROW_POOL_READ not in src:
+        return src
+    code = _R1D_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), src)
+    edits = []
+    hoisted_any = False
+    for m in _R1D_DO.finditer(code):
+        brace_open = m.end() - 1
+        depth, i, n = 1, brace_open + 1, len(code)
+        while i < n and depth:
+            c = code[i]
+            if c == '{': depth += 1
+            elif c == '}': depth -= 1
+            i += 1
+        if depth: continue
+        brace_close = i - 1
+        wm = re.match(r'\s*while\s*\(', code[brace_close + 1:])
+        if not wm: continue
+        w_close, _ = _r1d_split_args(code, brace_close + 1 + wm.end() - 1)
+        if w_close is None: continue
+        sm = re.match(r'\s*;', code[w_close + 1:])
+        if not sm: continue
+        loop_start, loop_end = m.start(), w_close + 1 + sm.end()
+        body_code = code[brace_open + 1:brace_close]
+        body_src = src[brace_open + 1:brace_close]
+        if _R1D_NESTED_LOOP.search(body_code):
+            continue
+        calls = []
+        for cm in _R1D_CALL.finditer(body_code):
+            c_close, args = _r1d_split_args(body_code, cm.end() - 1)
+            if c_close is None or args is None or len(args) != 4: continue
+            calls.append((cm.start(), c_close + 1, *(body_src[a:b].strip() for a, b in args)))
+        if len(calls) < 2:
+            continue
+        # Count every variable write inside the loop body.
+        write_counts = {}
+        for wm2 in _R1D_WRITE.finditer(body_code):
+            v = next(g for g in wm2.groups() if g)
+            write_counts[v] = write_counts.get(v, 0) + 1
+        written_vars = set(write_counts)
+        # Walk top-level statements and brace depth inside body_code to find single-assignment local defs and first jump.
+        local_defs = {}
+        call_depths = {}
+        call_idx = 0
+        first_jump = len(body_code)
+        jm = _R1D_JUMP.search(body_code)
+        if jm: first_jump = jm.start()
+        bdepth, st_start = 0, 0
+        for pos, ch in enumerate(body_code):
+            while call_idx < len(calls) and calls[call_idx][0] == pos:
+                call_depths[call_idx] = bdepth
+                call_idx += 1
+            if ch == '{':
+                bdepth += 1
+            elif ch == '}':
+                bdepth -= 1
+                if bdepth == 0: st_start = pos + 1
+            elif ch == ';' and bdepth == 0:
+                stmt = body_code[st_start:pos + 1].strip()
+                dm = _R1D_LOCAL_DECL.fullmatch(stmt)
+                if dm and write_counts.get(dm[1], 0) == 1 and _r1d_pure_scalar(dm[2]):
+                    local_defs[dm[1]] = (pos + 1, dm[2].strip())
+                st_start = pos + 1
+        slots, slot_map, call_slots = [], {}, []
+        for idx, (cs, ce, pool_arg, idx_arg, xy_arg, lod_arg) in enumerate(calls):
+            if _r1d_ids(pool_arg) & written_vars:
+                call_slots.append(None)
+                continue
+            canon = _r1d_expand_idx(idx_arg, cs, local_defs)
+            if _r1d_ids(canon) & written_vars:
+                call_slots.append(None)
+                continue
+            # Ensure canon contains no memory dereferences beyond `<pool>->n`.
+            canon_check = canon.replace(f'{pool_arg}->n', '0u')
+            if not _r1d_pure_scalar(canon_check):
+                call_slots.append(None)
+                continue
+            key = (pool_arg, re.sub(r'\s+', ' ', canon))
+            uncond = call_depths.get(idx, 1) == 0 and cs < first_jump
+            if uncond and key not in slot_map:
+                slot_map[key] = len(slots)
+                slots.append(key)
+            call_slots.append(key)
+        matched = [(idx, slot_map[k]) for idx, k in enumerate(call_slots) if k in slot_map]
+        if len(matched) < 2:
+            continue
+        hoisted_any = True
+        im_indent = re.match(r'[ \t]*', src[src.rfind('\n', 0, loop_start) + 1:loop_start])
+        indent = im_indent.group(0) if im_indent else ''
+        prelude = ''.join(
+            f'{indent}    dm_r1d_slot _dm_r1d_{sk} = dm_r1d_resolve({p_arg}, {c_idx});\n'
+            for sk, (p_arg, c_idx) in enumerate(slots)
+        )
+        if len(slots) <= 4 and len(matched) >= 4:
+            cond = ' && '.join(f'_dm_r1d_{sk}.kind == 0u' for sk in range(len(slots)))
+            fast = _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, 'dm_r1d_read_buf', drop_lod=True)
+            cold = _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, 'dm_r1d_read_cold', drop_lod=False)
+            rep = (
+                f'{{\n{prelude}'
+                f'{indent}    if ({cond})\n{indent}    {{\n{indent}        {fast}\n{indent}    }}\n'
+                f'{indent}    else\n{indent}    {{\n{indent}        {cold}\n{indent}    }}\n'
+                f'{indent}}}'
+            )
+        else:
+            single = _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, 'dm_r1d_read', drop_lod=False)
+            rep = f'{{\n{prelude}{indent}    {single}\n{indent}}}'
+        edits.append((loop_start, loop_end, rep))
+    if edits:
+        pieces, pos = [], 0
+        for a, b, rep in edits:
+            pieces.append(src[pos:a])
+            pieces.append(rep)
+            pos = b
+        pieces.append(src[pos:])
+        src = ''.join(pieces)
+    if hoisted_any:
+        hoist_defs = ROW_POOL_READ_HOIST_INLINE if stage == 'ms' else ROW_POOL_READ_HOIST
+        src = src.replace(ROW_POOL_READ, ROW_POOL_READ + hoist_defs, 1)
+    # Count remaining non-hoisted dm_pool_read_1d calls (excluding the definition itself).
+    remaining = src.count('dm_pool_read_1d(') - 1
+    if remaining >= _R1D_NOINLINE_THRESHOLD and stage != 'ms':
+        src = src.replace(ROW_POOL_READ, ROW_POOL_READ_NOINLINE, 1)
+    return src
+
 _DISCARD = re.compile(r'\bdiscard_fragment\b')
 _POOL_WRITES = re.compile(r'\[\[\s*depth\(|\[\[\s*sample_mask\s*\]\]|\[\[\s*stencil\s*\]\]|'
                           r'\.write\(|\bdm_buffer_write\b|\batomic_\w+_explicit\b|\.atomic_\w+\(|^\s*device\s', re.M)
@@ -868,7 +1148,7 @@ _ARRAY_DEVICE_ACCESSOR = re.compile(
 def fragment_stores(src):
     """True when a fragment shader writes memory of its own (an image, a buffer, an atomic) or exports depth, coverage or stencil: what must not happen for a fragment the depth
     test hides, so such a shader is tested before it runs whenever the game asks for that (dmsh_build.py early_killer). The host's texture read tracking is not counted"""
-    own = src.replace(POOL_MARK, '').replace(BUFFER_POOL_READ, '').replace(ROW_POOL_READ, '')
+    own = _r1d_strip_helpers(src)
     own = _ARRAY_DEVICE_ACCESSOR.sub('', own)
     return bool(_POOL_WRITES.search(own) or re.search(r'\bdevice\b', re.sub(r'\bconst\s+device\b', '', own)))
 
@@ -877,7 +1157,7 @@ def pool_early_variant(src):
     """Return the eligible draw state for a fragment with host texture read tracking."""
     if POOL_MARK not in src or '[[early_fragment_tests]]' in src:
         return None
-    own = src.replace(POOL_MARK, '').replace(BUFFER_POOL_READ, '').replace(ROW_POOL_READ, '')
+    own = _r1d_strip_helpers(src)
     # The template defines this accessor even when no writable device array is instantiated.
     # Leave the remaining device declarations and stores in the proof.
     own, removed = _ARRAY_DEVICE_ACCESSOR.subn('', own)

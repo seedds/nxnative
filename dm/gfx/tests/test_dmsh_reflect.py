@@ -534,5 +534,102 @@ class ImagePoolMarks(unittest.TestCase):
         self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('float4 m_22', 'uint4 m_22')))
 
 
+class HoistPoolRead1D(unittest.TestCase):
+    POOL_HDR = (
+        'struct spvDescriptorSetBuffer0\n{\n'
+        '    array<texture2d<float>, 1048576> cp_t2d_cb0_40000001 [[id(0)]];\n'
+        '};\n'
+    )
+
+    def test_hoists_and_unswitches_loop_invariant_calls(self):
+        src = self.POOL_HDR + '''
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    int _10 = 7;
+    int _11 = 9;
+    int _20 = 0;
+    do
+    {
+        int _30 = _10 & 1048575;
+        uint _31 = min(uint(_30), 1048575u);
+        float a = spvDescriptorSet0.cp_t2d_cb0_40000001[int(_31)].read(uint2(uint(_20), 0u), 0).x;
+        int _32 = _10 & 1048575;
+        uint _33 = min(uint(_32), 1048575u);
+        float b = spvDescriptorSet0.cp_t2d_cb0_40000001[int(_33)].read(uint2(uint(_20 + 1), 0u), 0).x;
+        int _34 = _10 & 1048575;
+        uint _35 = min(uint(_34), 1048575u);
+        float c = spvDescriptorSet0.cp_t2d_cb0_40000001[int(_35)].read(uint2(uint(_20 + 2), 0u), 0).x;
+        int _36 = _11 & 1048575;
+        uint _37 = min(uint(_36), 1048575u);
+        float d = spvDescriptorSet0.cp_t2d_cb0_40000001[int(_37)].read(uint2(uint(_20 + 3), 0u), 0).x;
+        _20 = _20 + 1;
+    } while (_20 < 8);
+}
+'''
+        out = dmsh_reflect.hoist_pool_read_1d(dmsh_reflect.pool_arrays(src), 'cs')
+        self.assertEqual(out.count('dm_r1d_resolve('), 3)   # 1 def + 2 unique slots (_10, _11)
+        self.assertIn('if (_dm_r1d_0.kind == 0u && _dm_r1d_1.kind == 0u)', out)
+        self.assertEqual(out.count('dm_r1d_read_buf('), 5)   # 1 def + 4 fast reads
+        self.assertEqual(out.count('dm_r1d_read_cold('), 5)   # 1 def + 4 cold reads
+        self.assertEqual(out.count('dm_pool_read_1d('), 1)   # only the unused definition remains
+        self.assertIn('static __attribute__((noinline)) auto dm_r1d_read_cold(', out)
+        # Mesh stage keeps cold helper inline
+        out_ms = dmsh_reflect.hoist_pool_read_1d(dmsh_reflect.pool_arrays(src), 'ms')
+        self.assertIn('static inline __attribute__((always_inline)) auto dm_r1d_read_cold(', out_ms)
+
+    def test_hoists_without_unswitching_for_two_or_three_calls(self):
+        src = self.POOL_HDR + '''
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    int _10 = 7;
+    int _20 = 0;
+    do
+    {
+        float a = spvDescriptorSet0.cp_t2d_cb0_40000001[_10].read(uint2(uint(_20), 0u), 0).x;
+        float b = spvDescriptorSet0.cp_t2d_cb0_40000001[_10].read(uint2(uint(_20 + 1), 0u), 0).x;
+        _20 = _20 + 1;
+    } while (_20 < 4);
+}
+'''
+        out = dmsh_reflect.hoist_pool_read_1d(dmsh_reflect.pool_arrays(src), 'cs')
+        self.assertEqual(out.count('dm_r1d_resolve('), 2)   # 1 def + 1 slot
+        self.assertNotIn('dm_r1d_read_buf(spvDescriptorSet0', out)
+        self.assertEqual(out.count('dm_r1d_read(spvDescriptorSet0'), 2)
+
+    def test_skips_loop_varying_and_conditional_indices(self):
+        # Loop-varying index (_20) and conditional index (inside if / after break) must not be hoisted.
+        src = self.POOL_HDR + '''
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    int _10 = 7;
+    int _20 = 0;
+    do
+    {
+        float a = spvDescriptorSet0.cp_t2d_cb0_40000001[_20].read(uint2(0u, 0u), 0).x;
+        if (_20 == 2) { break; }
+        float b = spvDescriptorSet0.cp_t2d_cb0_40000001[_10].read(uint2(1u, 0u), 0).x;
+        float c = spvDescriptorSet0.cp_t2d_cb0_40000001[_10].read(uint2(2u, 0u), 0).x;
+        _20 = _20 + 1;
+    } while (_20 < 4);
+}
+'''
+        base = dmsh_reflect.pool_arrays(src)
+        self.assertEqual(dmsh_reflect.hoist_pool_read_1d(base, 'cs'), base)
+
+    def test_noinline_cap_and_fragment_early_z_preservation(self):
+        reads = '\n'.join(f'    float v{i} = spvDescriptorSet0.fp_t2d_cb0_40000001[{i}u].read(uint2(0u, 0u), 0).x;' for i in range(18))
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<float>, 1048576> fp_t2d_cb0_40000001 [[id(0)]];\n'
+            '};\n'
+            'fragment float4 main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+            f'{reads}\n'
+            '    return float4(v0);\n}\n'
+        )
+        out = dmsh_reflect.hoist_pool_read_1d(dmsh_reflect.pool_arrays(src), 'ps')
+        self.assertIn('static __attribute__((noinline)) auto dm_pool_read_1d(', out)
+        self.assertFalse(dmsh_reflect.fragment_stores(out))
+
+
 if __name__ == '__main__':
     unittest.main()

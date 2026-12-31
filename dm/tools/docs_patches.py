@@ -71,6 +71,8 @@ SWITCH_BINDING = [
      'why': "the game uses only the low 39 bits to identify addresses. A full 64 or 128 GB alias region cannot fit below 2^39 on macOS 27, so affected profiles request the largest region that fits there"}),
     ('invalidate_wait', '', {'what': 'InvalidateMappedRange waits for overlapping queued GPU writes', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': 'in NVN InvalidateMappedRange is a non-blocking CPU cache invalidate; waiting globally stalls games that invalidate GPU-written ranges inside graphics submissions (Tears of the Kingdom #4146, Ocarina of Time), so the wait is opt-in for games whose unsynchronized readbacks race nq_worker translation (Donkey Kong Bananza #4049)'}),
+    ('clock_poll', '', {'what': 'a sleep between the reads of a loop that only reads the clock', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': 'the host cannot tell such a wait from a loop that puts one object in place per read until its share of the frame is over: a sleep per read there turns seconds of loading into minutes (Sonic Superstars)'}),
     ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
      'why': 'keeps a 2-image swapchain from idling between frames on iPhone 17 Pro Max (Breath of the Wild 30 → 60 fps), at the cost of extra memory and display latency',
      'checked': 'Breath of the Wild measured on iPhone 17 Pro Max (74 ms vs 46–60 ms without) and audited against nvn_mtl.m late latch, drain, and 30 fps windowed 60 Hz link paths (2026-12-15)',

@@ -327,9 +327,8 @@ static void ds4_release(int p) {
 // A Switch Pro Controller, or a controller that presents itself as one (Nintendo 057E / 2009: genuine Pro Controller, 8BitDo, GameSir Nova, XTRE041), is driven
 // through its own HD rumble report 0x10 (pad_jc1.h), as SDL's hidapi driver and pad_jc1_mac.h / pad_hid_mac.h send it. Core Haptics without advanced players merges
 // both handles onto one engine and collapses both frequency bands into one intensity and sharpness, and on Switch-mode clones gamecontrollerd's output stays silent
-// (PR #2607, issue #2804, PR #2787). Output reports are padded to 49 bytes over Bluetooth (JC1_REPORT_LEN) and 64 bytes over USB, after subcommand 0x48 enables
-// vibration on connect. Changes are paced to PRO_MIN_NS with peak-hold (jc1_rumble_hold) so 5 ms pulses are not dropped and Bluetooth is not flooded at 200 Hz, and
-// an active level is refreshed every PRO_REFRESH_NS.
+// (PR #2607, issue #2804, PR #2787). Output reports are padded to 49 bytes over Bluetooth (JC1_REPORT_LEN) and 64 bytes over USB. Changes are paced to PRO_MIN_NS
+// with peak-hold (jc1_rumble_hold) so 5 ms pulses are not dropped and Bluetooth is not flooded at 200 Hz, and an active level is refreshed every PRO_REFRESH_NS.
 #define PRO_MIN_NS     15000000ull
 #define PRO_REFRESH_NS 30000000ull
 typedef struct {
@@ -338,7 +337,7 @@ typedef struct {
     size_t len;                    // 49 over Bluetooth (JC1_REPORT_LEN), 64 over USB
     jc1_rumble_hold hold;          // peak-hold across the pacing interval (pad_jc1.h)
     uint8_t sent[8], counter;
-    BOOL armed, bluetooth;
+    BOOL armed, bluetooth, enabled;
 } pro_out;
 static pro_out pro[DM_PLAYERS];
 static void pro_encode_side(const dm_vibration *v, uint8_t out[4]) {
@@ -393,17 +392,29 @@ static void pro_step(int p) {
     }
     pro_arm(p, t, o->last + need);
 }
-static void pro_apply(dm_haptic_state s) {
+static BOOL pro_apply(dm_haptic_state s) {
     pro_out *o = &pro[s.player];
-    if (!o->dev) return;
+    if (!o->dev) return NO;
     dm_vibration m[2];
     for (int i = 0; i < 2; i++) {
         m[i] = s.motor[i];
         m[i].amplitude_low = controller_level(m[i].amplitude_low * gain);
         m[i].amplitude_high = controller_level(m[i].amplitude_high * gain);
     }
+    if (!o->enabled) {
+        if (!jc1_vibration_on(&m[0]) && !jc1_vibration_on(&m[1])) return YES;
+        uint8_t r[64] = {0}, on = 1;
+        jc1_output_report(r, o->counter++, JC1_SUB_VIBRATION, &on, 1);
+        IOReturn e = IOHIDDeviceSetReport(o->dev, kIOHIDReportTypeOutput, r[0], r, (CFIndex)o->len);
+        if (e != kIOReturnSuccess) {
+            fprintf(stderr, "[RED] haptics: Pro Controller enable vibration: IOReturn 0x%x, trying Core Haptics\n", e);
+            return NO;
+        }
+        o->enabled = YES;
+    }
     jc1_rumble_set(&o->hold, m);
     pro_step(s.player);
+    return YES;
 }
 static void pro_release(int p) {
     pro_out *o = &pro[p];
@@ -702,8 +713,8 @@ static IOHIDDeviceRef hid_take(int vendor, const int *pids, int npids, BOOL (^ta
     IOObjectRelease(it);
     return found;
 }
-// Only a controller GameController calls a Pro Controller, and only while a live non-synthetic 057E:2009 HID device accepts subcommand 0x48 (enable vibration):
-// after a long Bluetooth disconnect IOKit can keep a second entry of the pad whose output fails (MACH_SEND_INVALID_DEST, #2237), so this picks the live one
+// Probe with a neutral rumble report to skip dead Bluetooth entries (#2237) without a subcommand reply. On connect, macOS can mistake the reply to
+// 0x48 for its pending SPI read and abandon motion calibration (#4723). Only pro_apply enables vibration, on the first effect the pad would play.
 static BOOL pro_route(int p, GCController *controller) {
     if (![controller.productCategory isEqualToString:@"Switch Pro Controller"]) return NO;
     static const int pids[] = {0x2009};
@@ -711,8 +722,8 @@ static BOOL pro_route(int p, GCController *controller) {
     IOHIDDeviceRef dev = hid_take(0x057E, pids, 1, ^BOOL(uint64_t i) { for (int q = 0; q < DM_PLAYERS; q++) if (q != p && pro[q].dev && pro[q].id == i) return YES; return NO; },
                                   ^BOOL(IOHIDDeviceRef d) {
                                       BOOL bt = [(__bridge NSString *)IOHIDDeviceGetProperty(d, CFSTR(kIOHIDTransportKey)) isEqualToString:@"Bluetooth"];
-                                      uint8_t r[64] = {0}, on = 1;
-                                      jc1_output_report(r, 0, JC1_SUB_VIBRATION, &on, 1);
+                                      uint8_t r[64] = {0};
+                                      jc1_rumble_report(r, 0, jc1_neutral_rumble, jc1_neutral_rumble);
                                       return IOHIDDeviceSetReport(d, kIOHIDReportTypeOutput, r[0], r, (CFIndex)(bt ? JC1_REPORT_LEN : 64)) == kIOReturnSuccess;
                                   }, &id);
     if (!dev) return NO;
@@ -790,6 +801,7 @@ static void sink_apply(dm_haptic_state s) {   // on the queue: Rumble strength a
     sinks[s.player](&s);
 }
 static void sink_silence(int p) { dm_haptic_state z = {0}; z.player = p; if (sinks[p]) sinks[p](&z); }
+static void add_engine_channels(int p, GCController *controller);
 static void apply(dm_haptic_state s) {
     dispatch_async(queue, ^{ @autoreleasepool {
         if (s.epoch != dm_haptics_epoch(s.player)) return;
@@ -797,7 +809,15 @@ static void apply(dm_haptic_state s) {
         NSArray<DmRumbleChannel *> *out = channels[s.player];
 #if !TARGET_OS_IPHONE
         if ([out.firstObject isKindOfClass:DmDs4Channel.class]) { ds4_apply(s); return; }
-        if ([out.firstObject isKindOfClass:DmProChannel.class]) { pro_apply(s); return; }
+        if ([out.firstObject isKindOfClass:DmProChannel.class]) {
+            if (pro_apply(s)) return;
+            // The neutral probe worked but enable failed. Keep this first effect and its epoch on the fallback route.
+            pro_release(s.player);
+            channels[s.player] = [NSMutableArray new];
+            add_engine_channels(s.player, controllers[s.player]);
+            out = channels[s.player];
+            if (!out.count) dm_haptics_route(s.player, 0);
+        }
         if ([out.firstObject isKindOfClass:DmErmHidChannel.class]) { erm_hid_apply(s); return; }
 #endif
         for (NSUInteger i = 0; i < out.count; i++) {
@@ -829,6 +849,10 @@ static void configure(int p, GCController *controller) {
 #if !TARGET_OS_IPHONE
     if (controller && (ds4_route(p, controller) || pro_route(p, controller) || erm_hid_route(p, controller))) { dm_haptics_route(p, 1); return; }   // the report first, as SDL drives it
 #endif
+    add_engine_channels(p, controller);
+    dm_haptics_route(p, channels[p].count != 0);
+}
+static void add_engine_channels(int p, GCController *controller) {
     if (controller) {
         GCDeviceHaptics *h = controller.haptics;
         NSSet *localities = h.supportedLocalities;
@@ -874,7 +898,6 @@ static void configure(int p, GCController *controller) {
         add_engine(p, -1, @"phone", ^CHHapticEngine *(NSError **e) { return [[CHHapticEngine alloc] initWithAudioSession:AVAudioSession.sharedInstance error:e]; });
     }
 #endif
-    dm_haptics_route(p, channels[p].count != 0);
 }
 void dm_haptics_apple_set_sink(int p, void (*sink)(const dm_haptic_state *)) {
     if (!queue || p < 0 || p >= DM_PLAYERS) return;
@@ -887,9 +910,8 @@ void dm_haptics_apple_controller(int p, GCController *controller) {
     if (!queue || p < 0 || p >= DM_PLAYERS) return;
     pthread_mutex_lock(&routeLock);
     if (controllers[p] != controller) {
-        controllers[p] = controller;
         dm_haptics_route(p, 0);   // invalidate queued work before changing hardware
-        dispatch_sync(queue, ^{ configure(p, controller); });
+        dispatch_sync(queue, ^{ controllers[p] = controller; configure(p, controller); });
     }
     pthread_mutex_unlock(&routeLock);
 }

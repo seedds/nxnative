@@ -32,6 +32,10 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# ---- Frame rate ----
+# MonoGame's Game.Tick (main+0x3cf138) reads the clock without a pause until its frame is due, and rounds the time between two reads down to 0: 1.2 fps without a sleep between them
+clock_poll	on
+
 # ---- Shader split ----
 # The split reads the 39 GLSLC outputs captured at boot (54 stage shaders).
 shader_groups	/glslc_capture/=runtime

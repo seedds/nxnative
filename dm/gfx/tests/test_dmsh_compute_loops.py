@@ -180,10 +180,60 @@ kernel void main0(constant Args& a [[buffer(0)]])
         with_cont = short_loop.replace('a.buf[1] += uint(_11);', 'if (_11 == 3) { continue; }\n            a.buf[1] += uint(_11);')
         _, sites = rewrite.compute_loops(with_cont)
         self.assertEqual(len(sites), 1)
-        # Nested loop stays guarded
+        # Outer loop with nested short inner loop: outer stays guarded, short inner loop skips guard and charges dm_lg_add
         nested = short_loop.replace('a.buf[1] += uint(_11);', 'for (uint k = 0u; k < 2u; k++) { a.buf[1] += k; }')
-        _, sites = rewrite.compute_loops(nested)
+        out_n, sites = rewrite.compute_loops(nested)
+        self.assertEqual(len(sites), 1)
+        self.assertIn('dm_lg_add(dm_lg, dm_loop, 2u);', out_n)
+        # Nested loop with bound >= LOOP_ABORT_EVERY stays guarded
+        nested_long = short_loop.replace('a.buf[1] += uint(_11);', f'for (uint k = 0u; k < {rewrite.LOOP_ABORT_EVERY}u; k++) {{ a.buf[1] += k; }}')
+        _, sites = rewrite.compute_loops(nested_long)
         self.assertEqual(len(sites), 2)
+
+    def test_nested_short_do_while_negated_cond_and_loop_free_helper(self):
+        # Mirrors UE4 GI ray-triangle inner loops: nested inside an unbounded outer loop, calling a loop-free helper,
+        # bounded by `as_type<int>(x) & 255` with `bool cmp = uint(next) >= uint(bound); cond = !cmp; } while (cond);`
+        src = HEADER + ARGS + '''
+static inline float helper_read(device uint* p, uint i)
+{
+    return as_type<float>(p[i]);
+}
+kernel void main0(constant Args& a [[buffer(0)]])
+{
+    uint _10 = a.buf[0];
+    bool _11 = true;
+    do
+    {
+        float _12 = helper_read(a.buf, _10);
+        int _13 = as_type<int>(_12) & 255;
+        int _14 = 0;
+        bool _15 = false;
+        do
+        {
+            int _16 = _14;
+            a.buf[1] += uint(helper_read(a.buf, uint(_16)));
+            int _17 = _16 + 1;
+            _14 = _17;
+            bool _18 = uint(_17) >= uint(_13);
+            _15 = !_18;
+        } while (_15);
+        _10--;
+        _11 = _10 != 0u;
+    } while (_11);
+}
+'''
+        out, sites = rewrite.compute_loops(src)
+        self.assertEqual(len(sites), 1)
+        self.assertIn('} while (_15); dm_lg_add(dm_lg, dm_loop, uint(_14) + 1u); }', out)
+        self.assertIn('} while ((_11) && dm_lg_go(dm_lg, dm_loop, 1u)', out)
+        # If the outer loop contains a barrier, the inner loop MUST stay guarded so barrier budgets remain uniform.
+        with_barrier = src.replace('_10--;', 'threadgroup_barrier(mem_flags::mem_threadgroup);\n        _10--;')
+        _, sites_b = rewrite.compute_loops(with_barrier)
+        self.assertEqual(len(sites_b), 2)
+        # If _14 is declared OUTSIDE the outer loop (not re-initialized per outer iteration), inner loop MUST stay guarded.
+        outer_iv = src.replace('    bool _11 = true;\n    do\n    {', '    int _14 = 0;\n    bool _11 = true;\n    do\n    {').replace('        int _14 = 0;\n', '')
+        _, sites_o = rewrite.compute_loops(outer_iv)
+        self.assertEqual(len(sites_o), 2)
 
     def test_proven_short_for_and_counted_do_while_skip_guard(self):
         # Counted `for` loop with proven < 1024 bound skips guard completely

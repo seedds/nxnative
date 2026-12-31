@@ -38513,29 +38513,52 @@ enum { CSH_RN = 1024, CSH_MAX = 64 };
 static const uint8_t *g_csh_op[CSH_MAX]; static int g_csh_n; static uint64_t g_csh_moved, g_csh_depth, g_csh_stop[8];   // dispatches run ahead and not yet met by replay; moved, of them sampling the pass's depth; why scans stopped
 static int csh_has(const uint8_t *p) { for (int i = 0; i < g_csh_n; i++) if (g_csh_op[i] == p) return 1; return 0; }
 static int csh_take(const uint8_t *p) { for (int i = 0; i < g_csh_n; i++) if (g_csh_op[i] == p) { g_csh_op[i] = g_csh_op[--g_csh_n]; return 1; } return 0; }
-static int csh_add(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
-    if (!a) return 1;
+enum csh_reason {
+    CSH_OK, CSH_PROGRAM, CSH_INDIRECT, CSH_DYNAMIC, CSH_SLOT, CSH_ZERO_STORAGE, CSH_ZERO_UNIFORM, CSH_RANGE,
+    CSH_SPARSE, CSH_ATTACHMENT, CSH_ADDRESS, CSH_IMAGE, CSH_TEXTURE, CSH_UNRESOLVED, CSH_COLOR, CSH_REASONS
+};
+static const char *const csh_reason_name[CSH_REASONS] = {
+    [CSH_PROGRAM] = "missing or builtin shader", [CSH_INDIRECT] = "indirect dispatch", [CSH_DYNAMIC] = "bindless or dynamic access",
+    [CSH_SLOT] = "invalid buffer slot", [CSH_ZERO_STORAGE] = "size-0 storage", [CSH_ZERO_UNIFORM] = "size-0 uniform",
+    [CSH_RANGE] = "unknown range or table full", [CSH_SPARSE] = "sparse alias", [CSH_ATTACHMENT] = "buffer overlaps attachment",
+    [CSH_ADDRESS] = "indirect storage or raw memory", [CSH_IMAGE] = "image", [CSH_TEXTURE] = "indirect texture",
+    [CSH_UNRESOLVED] = "unresolved texture", [CSH_COLOR] = "texture overlaps color"
+};
+static _Atomic uint64_t g_csh_refused[CSH_REASONS];
+static int csh_refuse(__unsafe_unretained NvShader *cs, const nvn_rbind *b, enum csh_reason why) {
+    atomic_fetch_add_explicit(&g_csh_refused[why], 1, memory_order_relaxed);
+    PD("M %llu compute hoist stopped at dispatch %s (%s) kind=%d reg=%d", g_stat_pass + 1, cs && cs->key[0] ? cs->key : "-", csh_reason_name[why], b ? b->kind : -1, b ? b->reg : -1);
+    return 0;
+}
+static enum csh_reason csh_add(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
+    if (!a) return CSH_OK;
+    if (!sz || sz > UINT64_MAX - a || *n >= CSH_RN) return CSH_RANGE;
     // Sparse virtual addresses can name the same storage through different
     // pools. A guest-address comparison cannot establish independence there.
-    if (!sz || sz > UINT64_MAX - a || *n >= CSH_RN || nvn_sparse_alias(a, a + sz)) return 0;
-    r[(*n)++] = (csh_rng){a, a + sz}; return 1;
+    if (nvn_sparse_alias(a, a + sz)) return CSH_SPARSE;
+    r[(*n)++] = (csh_rng){a, a + sz}; return CSH_OK;
 }
 // A range a draw reads, listed once: the scan's first draw has what every draw shares, the last ones their emitter's (the first and last 32 are looked at)
 static int csh_read(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
     for (int i = 0; i < *n; i++) { if (i == 32 && *n > 64) i = *n - 32; if (r[i].lo == a && r[i].hi == a + sz) return 1; }
-    return csh_add(r, n, a, sz);
+    return csh_add(r, n, a, sz) == CSH_OK;
 }
 static int csh_hit(const csh_rng *a, int na, const csh_rng *b, int nb) { for (int i = 0; i < na; i++) for (int j = 0; j < nb; j++) if (a[i].lo < b[j].hi && b[j].lo < a[i].hi) return 1; return 0; }
-static int csh_attachment_hit(uint64_t addr, uint64_t size) {
-    if (!addr) return 0;
-    csh_rng access[1]; int na = 0; if (!csh_add(access, &na, addr, size)) return 1;
+static enum csh_reason csh_buffer(const p_bind_buf *u, int storage, csh_rng *w, int *nw) {
+    if (!u->addr) return CSH_OK;
+    if (!u->size) return storage ? CSH_ZERO_STORAGE : CSH_ZERO_UNIFORM;
+    csh_rng access[1]; int na = 0;
+    enum csh_reason why = csh_add(access, &na, u->addr, u->size);
+    if (why) return why;
     for (int k = 0; k < 9; k++) {
         const tex_t *t = k == 8 ? R.rt.depth : k < R.rt.n ? R.rt.color[k] : NULL;
         if (!t || !t->mem) continue;
-        csh_rng storage[1]; int ns = 0;
-        if (!csh_add(storage, &ns, (uint64_t)t->mem, t->L.size) || csh_hit(access, na, storage, ns)) return 1;
+        csh_rng attachment[1]; int ns = 0;
+        why = csh_add(attachment, &ns, (uint64_t)t->mem, t->L.size);
+        if (why) return why;
+        if (csh_hit(access, na, attachment, ns)) return CSH_ATTACHMENT;
     }
-    return 0;
+    return storage ? csh_add(w, nw, u->addr, u->size) : CSH_OK;
 }
 // The memory a draw reads besides textures; 0 when it cannot be listed or the draw may write memory
 static int csh_draw_reads(NvProg *pr, const p_draw *dw, const p_draw_idx *di, csh_rng *r, int *n) {
@@ -38560,18 +38583,26 @@ static int csh_draw_reads(NvProg *pr, const p_draw *dw, const p_draw_idx *di, cs
                 default: break; } } }
     return 1;
 }
-// A dispatch at its place in the stream (S as it is there): its storage buffers (counted as written), and whether it samples a colour attachment of the pass (1), only the depth (2)
+// Count only the first failed check for each dispatch the scan cannot move. Depth writes and earlier draw reads are separate stops in cs_hoist_try.
 static int csh_cs(NvShader *cs, const p_dispatch *dp, csh_rng *w, int *nw, int *depth) {
-    if (!cs || cs->builtin || dp->ind || cs->rf.bindless || cs->rf.dyn) return 0;
+    if (!cs || cs->builtin) return csh_refuse(cs, NULL, CSH_PROGRAM);
+    if (dp->ind) return csh_refuse(cs, NULL, CSH_INDIRECT);
+    if (cs->rf.bindless || cs->rf.dyn) return csh_refuse(cs, NULL, CSH_DYNAMIC);
     for (int i = 0; i < cs->rf.nb; i++) { const nvn_rbind *b = &cs->rf.b[i];
         switch (b->kind) {
-            case NVN_RB_SBUFP: if (b->reg >= 16 || csh_attachment_hit(S.ssbo[5][b->reg].addr, S.ssbo[5][b->reg].size) || !csh_add(w, nw, S.ssbo[5][b->reg].addr, S.ssbo[5][b->reg].size)) return 0; break;
-            case NVN_RB_CBUF: case NVN_RB_UBOP: if (b->reg >= 16 || csh_attachment_hit(S.ubo[5][b->reg].addr, S.ubo[5][b->reg].size)) return 0; break;
-            case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_IMGQ: case NVN_RB_IMGP: case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_GMEM: return 0;
+            case NVN_RB_SBUFP: case NVN_RB_CBUF: case NVN_RB_UBOP: {
+                if (b->reg >= 16) return csh_refuse(cs, b, CSH_SLOT);
+                int storage = b->kind == NVN_RB_SBUFP;
+                enum csh_reason why = csh_buffer(storage ? &S.ssbo[5][b->reg] : &S.ubo[5][b->reg], storage, w, nw);
+                if (why) return csh_refuse(cs, b, why);
+                break; }
+            case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_GMEM: return csh_refuse(cs, b, CSH_ADDRESS);
+            case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_IMGQ: case NVN_RB_IMGP: return csh_refuse(cs, b, CSH_IMAGE);
+            case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: return csh_refuse(cs, b, CSH_TEXTURE);
             case NVN_RB_TEX: case NVN_RB_TBUF: { uint64_t h = bound_tex(5, b->reg); int tid = bound_tex_id(h); if (tid < 0) break;
                 os_unfair_lock_lock(&g_rmu); tex_t t = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0}; os_unfair_lock_unlock(&g_rmu);
-                if (!t.serial) return 0;
-                for (int k = 0; k < R.rt.n && k < 8; k++) if (tex_storage_overlap(&t, R.rt.color[k])) return 0;
+                if (!t.serial) return csh_refuse(cs, b, CSH_UNRESOLVED);
+                for (int k = 0; k < R.rt.n && k < 8; k++) if (tex_storage_overlap(&t, R.rt.color[k])) return csh_refuse(cs, b, CSH_COLOR);
                 if (tex_storage_overlap(&t, R.rt.depth)) *depth = 1;
                 break; }
             default: break; } }
@@ -38624,7 +38655,7 @@ static int cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
             if (done) continue;   // not a second time
             const p_dispatch *dp = aq; __unsafe_unretained NvShader *cs = S.cprog && prog_get(S.cprog) ? prog_get(S.cprog)->sh[5] : nil;
             static csh_rng wr[CSH_RN]; int nwr = 0, depth = 0;
-            if (!csh_cs(cs, dp, wr, &nwr, &depth)) { g_csh_stop[2]++; break; }
+            if (!csh_cs(cs, dp, wr, &nwr, &depth)) break;
             if (depth && dwrote) { g_csh_stop[7]++; break; }   // it would miss depth the draws before it wrote
             if (csh_hit(wr, nwr, rd, nrd)) { g_csh_stop[3]++; break; }   // the draws before it read what it writes
             if (g_nlc && lc_stage_conflicts(cs, 5)) { g_csh_stop[5]++; break; }   // would need to land a waiting clear ahead of earlier draws
@@ -38665,7 +38696,18 @@ uint64_t mtl_geocomp_stats(char *out, size_t cap) {
     return total;
 }
 void mtl_geohoist_stats(uint64_t *moved, uint64_t *runs, uint64_t *stops) { *moved = g_geo_hoisted; *runs = g_geo_hoist_runs; memset(stops, 0, 6 * sizeof *stops); stops[3] = g_geo_dependency_splits; }
-void mtl_cshoist_stats(uint64_t *moved, uint64_t *depth, uint64_t *stops) { *moved = g_csh_moved; *depth = g_csh_depth; for (int i = 0; i < 8; i++) stops[i] = g_csh_stop[i]; }
+void mtl_cshoist_stats(uint64_t *moved, uint64_t *depth, uint64_t *stops, char *out, size_t cap) {
+    *moved = g_csh_moved; *depth = g_csh_depth; for (int i = 0; i < 8; i++) stops[i] = g_csh_stop[i];
+    // The encoding thread can still be scanning. Use the same reads for the residency total and its breakdown.
+    static uint64_t prev[CSH_REASONS]; size_t o = 0; stops[2] = 0;
+    if (cap) out[0] = 0;
+    for (int i = 1; i < CSH_REASONS; i++) {
+        uint64_t n = atomic_load_explicit(&g_csh_refused[i], memory_order_relaxed);
+        stops[2] += n;
+        if (n != prev[i] && o < cap) o += (size_t)snprintf(out + o, cap - o, "%s%s %llu", o ? ", " : "", csh_reason_name[i], (unsigned long long)(n - prev[i]));
+        prev[i] = n;
+    }
+}
 // Physical color attachments the selected pipeline can write. A merged pass remaps logical outputs and channel masks; a specialized fragment's outputs are unknown here.
 static uint32_t draw_color_writes(__unsafe_unretained NvProg *pr) {
     __unsafe_unretained NvShader *fs = pr ? pr->sh[1] : nil;   // the program holds it: no retain and release a draw (as below, where a draw's helpers name its shaders)

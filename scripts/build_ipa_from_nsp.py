@@ -4370,7 +4370,7 @@ def build_env_file(work, env_file, motion):
     return str(f)
 
 
-def prepare_acnh_ios_variant(work, package, game, patched, speedfix, env):
+def prepare_acnh_variant(work, package, game, patched, speedfix, env):
     from prepare_acnh_60 import PACING, prepare_payload
 
     out = work / f'acnh-speedfix-{package}'
@@ -4658,7 +4658,7 @@ def mac_shader_library(repo, msl, gfx):
     return msl / {'vulkan': 'vk', 'gl': 'gl'}[gfx]
 
 
-def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None, romfs_overlay=''):
+def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None, romfs_overlay='', variant=None):
     """The last stage of PLATFORM 'mac-app': pack the Mac app (dm/mac/pack_app.py) from what a Mac-only build made: the Mac host and font (mac_host), the packed version's RomFS and rewritten
     modules, the Mac shader libraries (msl: <shader>/cache, whose b-<chain> goes in, or a Vulkan or GL game's <shader>, whose vk / gl goes in), the DLC, the profile's tables (with the shader pairs
     the pipeline prebuild reads), the pipeline archive made offline for this Mac (mac_pso; gpus: --gpu / PSO_GPUS; prebake: --prewarm-host), the launcher settings and an environment file.
@@ -4667,6 +4667,7 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
     lib = mac_shader_library(repo, msl, gfx)
     pso = mac_pso(py, repo, work, lib, g, gpus, env, logs, host=host if prebake else None) if gfx == 'nvn' and g.table('shader_pairs.tsv').is_file() else None   # a stage of its own, before the app's
     PROG.stage('Mac app', step='starting')
+    if variant: patched = variant / 'patched'
     # The launcher settings the IPA carries (dm/games/settings.py), without the iPhone's own switches: the app's settings window and Mac front ends show them (docs/frontends.md)
     settings = work / 'app/launcher.json'; settings.parent.mkdir(parents=True, exist_ok=True)
     settings_gfx = 'nvn' if gfx == 'none' and any(r['gfx'] == 'nvn' for r in (programs or {}).values()) else gfx
@@ -4678,7 +4679,7 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
     split_pairs = work / 'shader/pso_pairs.tsv'   # the split's copy of pso_pairs.tsv, for a profile without the table (as mac_run's DM_PSO_PAIRS)
     for opt, v in (('--version', version), ('--category', g.get('app_category')), ('--marker', g.get('romfs_marker')), ('--aoc', aoc), ('--icon', icon),
                    ('--pso', pso), ('--pso-pairs', split_pairs if gfx == 'nvn' and not g.table('pso_pairs.tsv').is_file() and split_pairs.is_file() else None),
-                   ('--env-file', Path(os.path.expanduser(env_file)).resolve() if env_file else None), ('--settings', settings), ('--runtime-python', runtime_python),
+                   ('--env-file', Path(os.path.expanduser(env_file)).resolve() if env_file else None), ('--settings', settings), ('--runtime-python', runtime_python), ('--variant', variant),
                    ('--control-nacp', next((p for p in (control, game / 'control.nacp') if p and Path(p).is_file()), None))):
         if v: cmd += [opt, v]
     for ov in exefs_patch.split_dirs(romfs_overlay): cmd += ['--romfs-overlay', ov]
@@ -4769,7 +4770,7 @@ def parse_args(argv):
     ap.add_argument('--shader-files', action=argparse.BooleanOptionalAction, help='an NVN game\'s shader library goes into the IPA as its separate files, not as one file, for install tools that cannot copy '
                     'a large file (AltServer: 2 GiB; the game files then need --romfs separate too) (default: the SHADER_FILES setting, off)')
     ap.add_argument('--prepare-xcode', action='store_true', help='prepare a per-game Xcode project and add it to the shared workspace instead of packing an IPA (requires keeping extracted files)')
-    ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
+    ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS or with --platform mac-app using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) layered over the game\'s RomFS, in priority order: the first wins (repeatable or :-separated; packed into the iPhone or Mac app, or set in the Mac run command); their shaders are built beside the game\'s')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
@@ -5026,7 +5027,7 @@ def _main(args, cleanup):
     mac_pack = platform == 'mac-app'
     speedfix = getattr(args, 'acnh_speedfix', None)
     if speedfix is not None:
-        if mac: raise BuildError('--acnh-speedfix needs --platform ios. Use scripts/prepare_acnh_60.py for the Mac.')
+        if platform == 'mac': raise BuildError('--acnh-speedfix needs --platform ios or mac-app. For a Mac development build use scripts/prepare_acnh_60.py.')
         speedfix = speedfix.expanduser().resolve()
         if not speedfix.is_dir(): raise BuildError(f'--acnh-speedfix checkout does not exist: {speedfix}')
     romfs_overlay = getattr(args, 'romfs_overlay', None)
@@ -5210,7 +5211,7 @@ def _main(args, cleanup):
     out_home = out_dir or work.parent   # by default next to the build folder (the NSP folder, beside the NSPs and <id>_build/, unless --work-dir or --build-root moved it)
     out_ipa = out_file or out_home / g.get('ipa')
     if shadowed and not out_file: out_ipa = out_ipa.with_name(out_ipa.stem + '-provisional.ipa')   # never over the IPA of the game's real profile
-    if speedfix is not None and not out_file:
+    if speedfix is not None and not mac and not out_file:
         out_ipa = out_ipa.with_name(out_ipa.stem + '-60fps.ipa')
     if mac_pack and out_file and out_ipa.suffix != '.app': raise BuildError(f'the Mac app (-o / OUT_IPA) must end in .app: {out_ipa}')
     project = work / 'xcode/DmIOS.xcodeproj'
@@ -5338,7 +5339,14 @@ def _main(args, cleanup):
         try: xcode_projects.check_bundle_id(workspace, project, bundle_id)
         except ValueError as e: raise BuildError(str(e)) from e
     app_version = app_version_of(game, None if nup else base, g, pkg_ver, nup_label, nup_base=fam['base'] if nup else None)
-    if mac_pack and not out_file: out_ipa = out_home / f'{mac_app_name(app_name)}{"-provisional" if shadowed else ""}.app'
+    if mac_pack and not out_file:
+        suffix = ('-provisional' if shadowed else '') + ('-60fps' if speedfix is not None else '')
+        out_ipa = out_home / f'{mac_app_name(app_name)}{suffix}.app'
+    if mac_pack and speedfix is not None:
+        if not (args.app_name or APP_NAME): app_name += ' (60 fps)'
+        if not (args.bundle_id or BUNDLE_ID): bundle_id += '.60fps'
+    elif mac_pack and (out_ipa / 'Contents/Resources/dm/variant').is_dir():
+        raise BuildError(f'{out_ipa} contains a code variant. Rebuild it with --acnh-speedfix or choose another output with -o.')
     kept = False
     icon_dirs = (*([edition] if edition else []), game, base)
     if mac_pack and getattr(args, 'in_programs', None) is None and not user_icon and not spare_icon and not any((d / 'icon.jpg').exists() for d in icon_dirs) and out_ipa and Path(out_ipa).is_dir():
@@ -5371,7 +5379,7 @@ def _main(args, cleanup):
     g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional, romfs=game_romfs, aoc=aoc, dlc_roms=dlc_roms)
     if exefs_spec and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):
         warn_unmatched_exefs_patches(exefs_spec, [patched], [game / 'ExeFS'])
-    ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
+    variant = prepare_acnh_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
     if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
     if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
         PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)
@@ -5497,8 +5505,9 @@ def _main(args, cleanup):
         if not icon: say(f'no game icon: the {"NUP" if nup else "existing build" if existing else "dump"} carries none; the app\'s icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if (dump or existing) else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the app\'s icon will be blank')
         prebake = PREBAKE if args.prebake is None else args.prebake
         mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,
-                gpu_opt, programs, control, prebake, runtime_python=runtime_python, romfs=romfs, romfs_overlay=overlay_spec)
-        if (out_ipa / 'Contents/MacOS/dmhost').is_file():
+                gpu_opt, programs, control, prebake, runtime_python=runtime_python, romfs=romfs, romfs_overlay=overlay_spec, variant=variant)
+        # The GUI's per-title rebuild record has no input for a code variant. Keep the stock recipe.
+        if not variant and (out_ipa / 'Contents/MacOS/dmhost').is_file():
             save_last_build(
                 app, raw_input, keys=keys, work_dir_path=explicit_work, build_root_path=root,
                 build_folder=disposable_work,
@@ -5557,10 +5566,10 @@ def _main(args, cleanup):
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')
     if not prepare_xcode and free_gb(out_ipa.parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {out_ipa.parent}')
     say('preparing the Xcode project' if prepare_xcode else f'building the IPA → {out_ipa}')
-    ipa_work = work / ('ipa-speedfix' if ios_variant else 'ipa')
+    ipa_work = work / ('ipa-speedfix' if variant else 'ipa')
     ipa_env = dict(env, GAME=g.id, W=str(ipa_work), PATCHED=str(patched), ROMFS=str(romfs), MSL_IOS=str(ios), GFXAPI=gfx, DM_PYTHON=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / 'xcode-derived-data'), DM_TEAM_ID=team_id, DM_LANG=lang, CONTROL=str(control))
-    if ios_variant:
-        ipa_env.update(DM_IOS_VARIANT=str(ios_variant), PATCHED=str(ios_variant / 'patched'))
+    if variant:
+        ipa_env.update(DM_IOS_VARIANT=str(variant), PATCHED=str(variant / 'patched'))
     if overlay_spec: ipa_env['DM_IOS_ROMFS_OVERLAY'] = overlay_spec   # build_ipa.sh packs them as <App>/mods/<NNN>, which main.m layers over the RomFS
     else: ipa_env.pop('DM_IOS_ROMFS_OVERLAY', None)
     ipa_env.pop('FONT_PY', None)

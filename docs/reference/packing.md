@@ -961,6 +961,13 @@
 
 ## Launcher metadata
 
+### Code variants in Mac apps
+
+- **Symptom:** The Mac app build rejects `--acnh-speedfix`. Packing the modified code with ordinary mod folders and an env file lets a launch override change the timing without changing the code.
+- **Cause:** The code, overlay and switches have to match. A player's environment takes precedence over ordinary bundled settings and mod folders.
+- **Fix:** The build passes the prepared directory to `dm/mac/pack_app.py --variant` with its own `patched/`. The packer includes the required switches and overlay files in the reuse key. The launcher checks the inventory in `DMCodeVariant`, fixes the switches before resolving settings and prepends the overlay to `DM_ROMFS_OVERLAY` even on a launch without a window.
+- **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md#mac), issue [#4774](https://github.com/seedds/nxnative/issues/4774).
+
 ### A game packed from a NUP or a dump shows "Ver. ?" for a build its profile registers
 
 - **Symptom:** the game shows `?` where it shows its version (Super Mario Bros. Wonder's title screen: `Ver. ?`), and the build's lines name the version as `v327680 (?)`.

@@ -10,7 +10,7 @@
 // ignores them) and, for any unset setting, launcher.json's tested default.
 // DM_KEYMAP and DM_PAD_MAP are saved choices too (launcher.DM_KEYMAP, launcher.DM_PAD_MAP) but have no launcher.json rows: saved_controls() checks them with the host's own
 // parser (dm/host/input_map.h input_map_valid) on every launch (with or without the window), ignores any value the host would not take whole, and follows DM_SAVED_CHOICES=0.
-// So the order is: the launch environment, the player's env.txt, the bundle's, saved choices, launcher.json's tested defaults, then the host's fallbacks (docs/frontends.md, Saved choices).
+// So the order is: a code variant's requirements, the launch environment, the player's env.txt, the bundle's, saved choices, launcher.json's tested defaults, then the host's fallbacks (docs/frontends.md, Saved choices).
 // Before the host starts, dm_mac_launcher runs in this process and puts the resolved settings into the environment while keeping what the launch environment and env files set
 // (DM_ENV_LAUNCH_KEYS, DM_ENV_FILE_KEYS). DM_LAUNCHER=0 or --no-launcher (open <app> --args --no-launcher) starts the game without the window, applying the same resolved saved choices and
 // defaults without writing preferences; so does "Show this window at launch" turned off.
@@ -37,7 +37,7 @@
 
 extern char **environ;
 void dm_mac_record_launch_keys(void);   // Launcher.swift: records settings from dm/launcher.json already set in the launch environment into DM_ENV_LAUNCH_KEYS
-int dm_mac_launcher(int show_window);   // Launcher.swift: 1 = start the game (resolved settings in the environment), 0 = the player quit
+int dm_mac_launcher(int show_window);   // Launcher.swift: 1 = start the game, 0 = the player quit, -1 = incomplete variant
 void dm_prewarm_upload_schedule(void);
 int dm_prewarm_manifest_update_cli(void);   // Launcher.swift: --update-prewarm, one JSON line on stdout, the exit status
 int dm_mac_microphone_consent(void);
@@ -383,7 +383,13 @@ int main(int argc, char **argv) {
     int window = !(getenv("DM_LAUNCHER") && !strcmp(getenv("DM_LAUNCHER"), "0"));
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--no-launcher")) window = 0;
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
-    if (!dm_mac_launcher(window)) return 0;   // Quit: no game
+    int launch = dm_mac_launcher(window);
+    if (launch < 0) {
+        boot_failed(id);
+        alert(name, "This app cannot load its game variant's settings or data. Rebuild the app and check its path for colons.");
+        return 1;
+    }
+    if (!launch) return 0;   // Quit: no game
     saved_controls();
     int active_user = account_user();
     dm_prewarm_upload_schedule();

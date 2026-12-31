@@ -19115,7 +19115,15 @@ static int bind_vbufs_ex(__unsafe_unretained id<MTL4RenderCommandEncoder> en, co
         if (__builtin_expect(bias != 0 || !fast_dirty, 0)) {
             unsigned b = vbuf_bias_of(bias, (unsigned)s);
             if (b) { addr -= b; size += b; }
-            else if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) { uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0); if (c) { g_vbm[s].addr = 0; enc_r_vbuf_vb_s(en, VB_SLOT(s), c, S.stream[s].stride); continue; } }   // not cached: the copy is per submission
+            else if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) {
+                uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0);
+                if (c) {
+                    g_vbm[s].addr = 0;
+                    g_vbuf_dirty |= 1u << s;   // An in-range draw must replace the padded copy even if the guest binding is unchanged.
+                    enc_r_vbuf_vb_s(en, VB_SLOT(s), c, S.stream[s].stride);
+                    continue;
+                }
+            }
         }
         __typeof__(g_vbm[0]) *m = &g_vbm[s];
         if (m->addr == addr && m->size == size && m->gen == gen) { gpu = m->gpu; g_vbuf_reuse++; }

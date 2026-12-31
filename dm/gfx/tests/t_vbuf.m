@@ -181,6 +181,66 @@ static void native_byte_streams(id<MTLBuffer> out, uint8_t *dst, uint8_t *src) {
     EXPECT("32-bit stream rejects +2 bias", 0, vbuf_prepare_draw(&one, &draw, NULL, 1));
     finish();
 }
+static void padded_rebind_replay(id<MTLRenderPipelineState> tail, id<MTLBuffer> out, uint32_t *tri) {
+    // On the replay thread, an aligned stream cleaned by an earlier in-range draw must be marked
+    // dirty when a padded draw replaces its slot with a temporary copy, so a subsequent in-range
+    // draw restores the guest buffer and observes later writes even when the guest binding is unchanged.
+    uintptr_t prev_rep = g_pc_rep_tp;
+    mtl_pc_claim();
+    for (int i = 0; i < 9; i++) tri[i] = 0x1000u + (uint32_t)i;
+    nvn_refl rf = {.nv = 1};
+    S.nattr = 1;
+    S.attr[0] = (va_st){.fmt = 0x22, .offset = 0, .stream = 0};
+    S.stream[0] = (vs_st){.stride = 12, .divisor = 0};
+    g_vattr_gen++; g_vstream_gen++;
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(uintptr_t)tri, 12});
+    uint64_t tri_gpu = 0, off = 0; void *mb = NULL;
+    mtl_gpu_addr((uint64_t)(uintptr_t)tri, 12, &mb, &off, &tri_gpu);
+
+    p_draw dw = {.prim = 4, .first = 0, .count = 1, .instances = 1};
+    mtl_sub_begin();
+    vbuf_prepare(&rf, &dw, NULL);
+    id<MTL4RenderCommandEncoder> en = encoder_prepared(tail);
+    EXPECT("replay in-range draw binds stream", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &dw, NULL));
+    EXPECT("replay stream 0 is tracked as aligned", 0, g_vbuf_unaligned_mask & (0x10000u | 1u));
+    EXPECT("replay in-range draw clears dirty bit", 0, g_vbuf_dirty & 1u);
+    EXPECT("replay in-range draw binds guest buffer", tri_gpu, g_vt_addr[VB_SLOT(0)]);
+    capture(en, out, 0);
+    enc_r_end(en);
+    finish();
+    EXPECT("initial replay in-range readback", 0x1000u, ((const uint32_t *)out.contents)[0]);
+
+    dw.count = 3;
+    mtl_sub_begin();
+    vbuf_prepare(&rf, &dw, NULL);
+    EXPECT("replay padded draw computes need past bound size", 36, g_vbuf_need[0]);
+    en = encoder_prepared(tail);
+    EXPECT("replay padded draw binds temporary copy", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &dw, NULL));
+    EXPECT("replay padded draw marks stream dirty", 1, g_vbuf_dirty & 1u);
+    EXPECT("replay padded draw replaces guest address with copy", 1, g_vt_addr[VB_SLOT(0)] != tri_gpu);
+    capture(en, out, 1);
+    enc_r_end(en);
+    finish();
+    EXPECT("replay padded draw vertex 0", 0x1000u, ((const uint32_t *)out.contents)[4]);
+    EXPECT("replay padded draw vertex 1 reads zero", 0, ((const uint32_t *)out.contents)[5]);
+
+    tri[0] = 0xabcdefffu;
+    dw.count = 1;
+    mtl_sub_begin();
+    vbuf_prepare(&rf, &dw, NULL);
+    EXPECT("subsequent replay in-range draw needs no padding", 0, g_vbuf_need[0]);
+    en = encoder_prepared(tail);
+    EXPECT("subsequent replay in-range draw rebinds stream", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &dw, NULL));
+    EXPECT("subsequent replay in-range draw restores guest buffer", tri_gpu, g_vt_addr[VB_SLOT(0)]);
+    EXPECT("subsequent replay in-range draw clears dirty bit", 0, g_vbuf_dirty & 1u);
+    capture(en, out, 2);
+    enc_r_end(en);
+    finish();
+    EXPECT("subsequent replay in-range draw sees updated guest word", 0xabcdefffu, ((const uint32_t *)out.contents)[8]);
+    EXPECT("subsequent replay in-range draw reads guest pool tail", 0x1003u, ((const uint32_t *)out.contents)[9]);
+
+    g_pc_rep_tp = prev_rep;
+}
 int main(void) { @autoreleasepool {
     mtl_init(); id<MTLRenderPipelineState> ps = pipeline(@"v"), tail = pipeline(@"w");
     size_t size = (size_t)getpagesize(); uint32_t *mem;
@@ -485,6 +545,7 @@ int main(void) { @autoreleasepool {
     }
     native_half3(out, (uint8_t *)mem + 512, (uint8_t *)mem + 576);
     native_byte_streams(out, (uint8_t *)mem + 640, (uint8_t *)mem + 768);
+    padded_rebind_replay(tail, out, tri);
     // CPU-only binding microbenchmark, after GPU validation; reports overhead, not game frame time.
     {
         bind_vbufs(nil, NULL, NULL, NULL); uint64_t start = bp_now(), r = g_vbuf_resolve, w = g_vbuf_set;

@@ -44652,6 +44652,7 @@ void mtl_exec(const uint8_t *p) {
                               td_note_layer(tex_mtl_replay(r->color[k]), r->color[k]->serial, r->cview[k].set_levels ? r->cview[k].base_level : 0, (NSUInteger)sl, k == 0); }
                         PD("M %llu slice-merged pass goes on in layer %d", g_stat_pass, sl); break; } }
                 if (g_enc && R.has_rt && g_rp.mode != 1 && !g_rp.dual_c0 && (empty || (!g_rp.sm_pass && !g_rp.fsp_pass)) && !pend && rtc_on() && unb_on()) {
+                    if (!empty) g_fb_tiled_bar = 0;   // a later tiled barrier can arrive before the deferred switch takes effect
                     g_unb = 1; g_unb_rt = *r;
                     if (!g_unb_n++) MLOG("deferred target switch: first case pass %llu", g_stat_pass);
                     break;

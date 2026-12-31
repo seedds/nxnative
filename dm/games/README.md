@@ -622,6 +622,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Sid Meier's Civilization VII](0100C3601518C000/README.md) | `0100C3601518C000` | 1.5.0.1 (Mac; iOS address space open) | 19.3.11 | Firaxis, Coherent Gameface / V8, Wwise | NVN | — |
 | [Sifu](01007B5017A12000/README.md) | `01007B5017A12000` | v393216 (provisional Mac profile) | 13.3.2 | Unreal Engine 4.26.2, Wwise | NVN | [60 fps target](01007B5017A12000/README.md#frame-rate) |
 | [Silver Pines](0100D5B026844000/README.md) | `0100D5B026844000` | 1.0.0 (base) | 21.4.7 | Unity 6000.3.15f1 IL2CPP | NVN | — |
+| [Skul: The Hero Slayer](0100ACF013E9A000/README.md) | `0100ACF013E9A000` | 1.9.2 (Mac opening verified) | 17.5.6 | Unity 2022.3.25f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Slay the Spire](010026300BA4A000/README.md) | `010026300BA4A000` | 1.0 (base) | 7.3.2 | libGDX on MonoGame.Switch (BRUTE) | OpenGL | — |
 | [SnowRunner](0100FBD013AB6000/README.md) | `0100FBD013AB6000` | 1.0.42 (Mac opening verified) | 10.4.1 | Saber Interactive's engine, Havok | NVN | [60 fps target](0100FBD013AB6000/README.md#frame-rate) |
 | [SnowRunner](0400B3E026C64000/README.md) | `0400B3E026C64000` | 1.45.1 (Switch 2, Mac opening verified) | 20.5.15 (Ounce) | Saber Interactive's engine, Havok | NVN2 | [60 fps target](0400B3E026C64000/README.md#frame-rate) |

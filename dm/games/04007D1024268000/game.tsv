@@ -1,0 +1,40 @@
+# Yakuza Kiwami 2 2.13 (Switch 2, NUP v262144, SDK 20.5.14, Dragon Engine, NVN2, CRIWARE, DLSS).
+
+# ---- Identity ----
+title_id	04007D1024268000
+program_id	04007D1024268000
+
+# ---- App ----
+name	Yakuza Kiwami 2
+ipa	YakuzaKiwami2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# The supplied NUP (filename v262144) stores version 2.13 as its base package (v0).
+build	v0	2.13	main=29dbfb113e93fd83a138f35f5eca6a5c	subsdk2=03d74164c82e09504dcc218ae4493f62	sdk=dfb937c3d3e764f8393c5ce38dd276bf
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk2 is NintendoSDK_movie. subsdk0 and subsdk1 are not loaded (host supplies libc).
+modules	main subsdk2 sdk
+romfs_marker	data/stage_lexus2/st_kamuro.par
+zip_store	.acb:.awb:.dds:.nro:.par:.png:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 64 MiB of system resource on the Switch 2's 9 GiB application pool.
+# Boot regions (1 GiB + 56 GiB + 32 GiB) reach alias +89.17 GiB; Mac uses the 128 GiB Switch 2 alias floor automatically.
+# Keep the standard VAM layout for iOS; iOS virtual address space compatibility remains unverified.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x4000000
+
+# ---- Shader split ----
+shader_groups	/data/=data /toylets/=toylets /m2ftg/=m2ftg /.nrr/=nrr /module/=module
+shader_note	Yakuza Kiwami 2 shaders
+
+# ---- Graphics ----
+# Match the near-zero depth mode the game selects at boot.
+depth_mode	zero

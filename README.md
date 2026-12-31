@@ -105,6 +105,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400453019AA8001/README.md)
 - [Yakuza 0 Director's Cut](dm/games/0400BBB020FF0000/README.md)
 - [Yakuza Kiwami](dm/games/0400F65024266000/README.md) — opening sequence and Kamurocho street tested with the Mac development build
+- [Yakuza Kiwami 2](dm/games/04007D1024268000/README.md) — opening sequence and Chapter 1 cemetery tested with the Mac development build
 - [Yoshi and the Mysterious Book](dm/games/0400245021D2C000/README.md)
 
 ## Community front ends

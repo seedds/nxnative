@@ -115,21 +115,21 @@ static IOHIDDeviceRef ds_find_matching_usb(const ds_audio_usb_id *audio, uint32_
     return found;
 }
 
-void dm_ds_usb_mic_enable(AudioDeviceID device) {
+static IOHIDDeviceRef ds_hid_for_device(AudioDeviceID device, char name[0x100], uint32_t *mic_loc) {
     UInt32 transport = 0, size = sizeof transport;
     AudioObjectPropertyAddress address = { kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &transport) != noErr || transport != kAudioDeviceTransportTypeUSB) return;
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &transport) != noErr || transport != kAudioDeviceTransportTypeUSB) return NULL;
 
-    char model_uid[0x100], name[0x100], maker[0x100], device_uid[0x100], box_uid[0x100], serial[0x100];
+    char model_uid[0x100], maker[0x100], device_uid[0x100], box_uid[0x100], serial[0x100];
     ds_audio_usb_id audio = {0};
     if (object_string(device, kAudioDevicePropertyModelUID, model_uid) &&
         ds_parse_model_uid_vid_pid(model_uid, &audio.vid, &audio.pid)) {
         audio.has_vid_pid = 1;
-        if (!ds_is_dualsense_vid_pid(audio.vid, audio.pid)) return;
+        if (!ds_is_dualsense_vid_pid(audio.vid, audio.pid)) return NULL;
     } else {
         object_string(device, kAudioObjectPropertyName, name);
         object_string(device, kAudioObjectPropertyManufacturer, maker);
-        if (!strcasestr(maker, "Sony") && !strcasestr(name, "DualSense")) return;
+        if (!strcasestr(maker, "Sony") && !strcasestr(name, "DualSense")) return NULL;
     }
     object_string(device, kAudioObjectPropertyName, name);
     object_string(device, kAudioObjectPropertySerialNumber, serial);
@@ -144,14 +144,43 @@ void dm_ds_usb_mic_enable(AudioDeviceID device) {
         ds_parse_device_uid_location(device_uid, serial, &audio.location_id);
     audio.serial = serial;
 
-    uint32_t loc = 0;
-    IOHIDDeviceRef dev = ds_find_matching_usb(&audio, &loc);
-    if (!dev) {
-        if (audio.has_vid_pid)
-            fprintf(stderr, "[dm] audio input: DualSense over USB (\"%s\"): no unique matching USB HID device (loc=0x%08x)\n",
-                    name, audio.location_id);
-        return;
+    IOHIDDeviceRef dev = ds_find_matching_usb(&audio, mic_loc);
+    if (!dev && mic_loc && audio.has_vid_pid)
+        fprintf(stderr, "[dm] audio input: DualSense over USB (\"%s\"): no unique matching USB HID device (loc=0x%08x)\n",
+                name, audio.location_id);
+    return dev;
+}
+
+// Reverse the microphone's match without opening a HID device or sending a mic report.
+AudioDeviceID dm_ds_usb_audio(uint64_t hid_id) {
+    AudioObjectPropertyAddress a = { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 size = 0;
+    if (!hid_id || AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &size) != noErr || !size) return kAudioObjectUnknown;
+    AudioDeviceID *devices = malloc(size);
+    if (!devices) return kAudioObjectUnknown;
+    AudioDeviceID found = kAudioObjectUnknown;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, devices) == noErr) {
+        for (UInt32 i = 0; i < size / sizeof *devices; i++) {
+            char name[0x100];
+            IOHIDDeviceRef dev = ds_hid_for_device(devices[i], name, NULL);
+            if (!dev) continue;
+            uint64_t entry = 0;
+            kern_return_t result = IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(dev), &entry);
+            CFRelease(dev);
+            if (result != KERN_SUCCESS || entry != hid_id) continue;
+            if (found != kAudioObjectUnknown) { found = kAudioObjectUnknown; break; }
+            found = devices[i];
+        }
     }
+    free(devices);
+    return found;
+}
+
+void dm_ds_usb_mic_enable(AudioDeviceID device) {
+    char name[0x100];
+    uint32_t loc = 0;
+    IOHIDDeviceRef dev = ds_hid_for_device(device, name, &loc);
+    if (!dev) return;
     IOReturn e = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone);
     if (e == kIOReturnSuccess) {
         uint8_t r[DS_USB_STATE_LEN];

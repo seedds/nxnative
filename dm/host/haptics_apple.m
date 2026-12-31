@@ -796,16 +796,27 @@ static BOOL erm_hid_route(int p, GCController *controller) {
 #endif
 
 static void (*sinks[DM_PLAYERS])(const dm_haptic_state *);   // a player's own output instead of engines (dm_haptics_apple_set_sink)
-static void sink_apply(dm_haptic_state s) {   // on the queue: Rumble strength and cutoff, as the engines get them
+static dm_haptic_state controller_bands(dm_haptic_state s) {
     for (int m = 0; m < 2; m++) { s.motor[m].amplitude_low = controller_level(s.motor[m].amplitude_low * gain); s.motor[m].amplitude_high = controller_level(s.motor[m].amplitude_high * gain); }
-    sinks[s.player](&s);
+    return s;
 }
 static void sink_silence(int p) { dm_haptic_state z = {0}; z.player = p; if (sinks[p]) sinks[p](&z); }
 static void add_engine_channels(int p, GCController *controller);
+static void apply_engines(dm_haptic_state s, NSArray<DmRumbleChannel *> *out) {
+    for (NSUInteger i = 0; i < out.count; i++) {
+        if (s.epoch != dm_haptics_epoch(s.player)) break;   // a failed channel may replace this route
+        int m = out[i].motor;
+        dm_haptic_level level = m >= 0 ? dm_haptics_level(&s.motor[m], 1, gain) : dm_haptics_level(s.motor, 2, gain);
+        [out[i] apply:level];
+    }
+}
+#if !TARGET_OS_IPHONE
+#include "haptics_dualsense_mac.h"
+#endif
 static void apply(dm_haptic_state s) {
     dispatch_async(queue, ^{ @autoreleasepool {
         if (s.epoch != dm_haptics_epoch(s.player)) return;
-        if (sinks[s.player]) { sink_apply(s); return; }   // the player is in range, as channels[] below assumes (hle_haptics.c)
+        if (sinks[s.player]) { dm_haptic_state v = controller_bands(s); sinks[s.player](&v); return; }   // the player is in range, as channels[] below assumes (hle_haptics.c)
         NSArray<DmRumbleChannel *> *out = channels[s.player];
 #if !TARGET_OS_IPHONE
         if ([out.firstObject isKindOfClass:DmDs4Channel.class]) { ds4_apply(s); return; }
@@ -819,13 +830,9 @@ static void apply(dm_haptic_state s) {
             if (!out.count) dm_haptics_route(s.player, 0);
         }
         if ([out.firstObject isKindOfClass:DmErmHidChannel.class]) { erm_hid_apply(s); return; }
+        if (gripManager && [controllers[s.player].productCategory isEqualToString:GCProductCategoryDualSense] && grip_apply(s)) return;
 #endif
-        for (NSUInteger i = 0; i < out.count; i++) {
-            if (s.epoch != dm_haptics_epoch(s.player)) break;   // a failed channel may replace this route
-            int m = out[i].motor;
-            dm_haptic_level level = m >= 0 ? dm_haptics_level(&s.motor[m], 1, gain) : dm_haptics_level(s.motor, 2, gain);
-            [out[i] apply:level];
-        }
+        apply_engines(s, out);
     } });
 }
 static void add_engine(int p, int motor, NSString *target, CHHapticEngine *(^create)(NSError **)) {
@@ -844,13 +851,19 @@ static void configure(int p, GCController *controller) {
     channels[p] = [NSMutableArray new];
 #if !TARGET_OS_IPHONE
     ds4_release(p); pro_release(p); erm_hid_release(p);
+    if (gripManager) grip_route(p, nil, YES);
 #endif
     if (sinks[p]) { sink_silence(p); dm_haptics_route(p, 1); return; }
 #if !TARGET_OS_IPHONE
     if (controller && (ds4_route(p, controller) || pro_route(p, controller) || erm_hid_route(p, controller))) { dm_haptics_route(p, 1); return; }   // the report first, as SDL drives it
 #endif
     add_engine_channels(p, controller);
-    dm_haptics_route(p, channels[p].count != 0);
+    BOOL available = channels[p].count != 0;
+#if !TARGET_OS_IPHONE
+    DmGripDevice *pad = grip_for(controller);
+    if (pad) { grip_route(p, pad, YES); available = YES; }
+#endif
+    dm_haptics_route(p, available);
 }
 static void add_engine_channels(int p, GCController *controller) {
     if (controller) {
@@ -929,7 +942,13 @@ static void suspend(unsigned reason, BOOL on) {
 #endif
     dm_haptics_suspend(reason, on);
     void (^stop)(void) = ^{
-        for (int p = 0; p < DM_PLAYERS; p++) { for (DmRumbleChannel *c in channels[p]) [c stop]; sink_silence(p); }
+        for (int p = 0; p < DM_PLAYERS; p++) {
+#if !TARGET_OS_IPHONE
+            grip_stop(p);
+#endif
+            for (DmRumbleChannel *c in channels[p]) [c stop];
+            sink_silence(p);
+        }
     };
     if (on) { if (dispatch_get_specific(&queue)) stop(); else dispatch_sync(queue, stop); }
 }
@@ -950,15 +969,17 @@ void dm_haptics_apple_init(void) {
         gain = rumble_gain(getenv("DM_RUMBLE_GAIN"), gain);
         const char *e = getenv("DM_RUMBLE_MIN");
         if (e) { float v = strtof(e, NULL); if (isfinite(v)) rumble_min = fmaxf(0, fminf(0.9f, v)); }
-        e = getenv("DM_RUMBLE");
-        dm_haptics_init(apply, !e || atoi(e) != 0);
 #if !TARGET_OS_IPHONE
         e = getenv("DM_RUMBLE_LOG");
         rumble_log = e && (!*e || atoi(e) != 0);
+        e = getenv("DM_RUMBLE_DUALSENSE");
+        if (e && atoi(e)) grip_init();
 #endif
 #if TARGET_OS_IPHONE
         phoneSupported = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
 #endif
+        e = getenv("DM_RUMBLE");
+        dm_haptics_init(apply, !e || atoi(e) != 0);
         dispatch_sync(queue, ^{ configure(0, nil); });
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
 #if TARGET_OS_IPHONE

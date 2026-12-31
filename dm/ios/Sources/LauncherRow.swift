@@ -165,6 +165,7 @@ enum Symbols {
         "DM_RUMBLE": "water.waves",
         "DM_RUMBLE_GAIN": "dial.medium",
         "DM_RUMBLE_MIN": "line.3.horizontal.decrease",
+        "DM_RUMBLE_DUALSENSE": "waveform",
         "DM_PAD_PRESS_TO_JOIN": "person.badge.plus",
         "DM_PAD_LETTERS": "a.circle",
         "DM_KBD_PLAYER": "keyboard",

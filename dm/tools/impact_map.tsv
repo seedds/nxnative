@@ -226,6 +226,10 @@ dm/host/hle.c	hle:*	the HLE tables
 dm/host/front_mac.m	present:*	the Mac front end
 dm/host/front_role.h	present:*	task scheduling for windowless Mac games
 dm/host/dm_input.h	hle:*hid*	the shared input interface
+dm/host/haptics_*	hle:*Vibration*	controller and phone vibration output
+dm/host/audio_input_dualsense*	hle:*Vibration*	matching a DualSense to its USB grip output
+dm/host/dualsense_mic*	hle:*Vibration*	matching USB audio to the player's DualSense
+dm/third_party/macnativegames/*.h	hle:*Vibration*	DualSense grip waveforms and Bluetooth reports
 dm/host/motion_apple.h	hle:*SixAxisSensor*	controller motion supplied by GameController
 dm/host/pad_apple.h	hle:*hid*	controller face buttons and player lights from GameController
 dm/host/pad_hid.h	hle:*hid*	raw HID gamepad button and stick maps

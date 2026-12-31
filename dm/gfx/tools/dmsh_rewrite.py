@@ -1280,12 +1280,16 @@ def raw_cache_by_value(msl):
 SPARSE_LIVE_FC = (f'constant bool dm_sparse_off [[function_constant({abi.SPARSE_OFF_FC})]];\n'
                   'constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;\n')
 SPARSE_STORAGE_HELPER = re.compile(
-    r'\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n'
+    r'\nstatic(?: inline __attribute__\(\(always_inline\)\)| __attribute__\(\(noinline\)\))?\n'
     r'(\w+ dmsh_sparse_storage_(load|store|address)\(([^)]*)\)\n\{\n)'
 )
+# LLVM still inlines the plain static helpers in Clubhouse Games' Switch 2 vertex shader cf96a2d1c19d4809 (about 860 loads and stores, most in one loop) and hangs in the same place, so past
+# SPARSE_CALLS_MAX calls they are noinline (about 2 s).
+SPARSE_CALLS_MAX = 400
 def sparse_storage_inline(msl, stage='cs'):
     if 'dmsh_sparse_storage_' not in msl: return msl
-    attr = ' inline __attribute__((always_inline))' if stage == 'ms' else ''
+    huge = len(re.findall(r'\bdmsh_sparse_storage_\w+\(', msl)) > SPARSE_CALLS_MAX
+    attr = ' inline __attribute__((always_inline))' if stage == 'ms' else ' __attribute__((noinline))' if huge else ''
     def sub(m):
         head, kind, params = m.group(1), m.group(2), m.group(3)
         end = m.end()

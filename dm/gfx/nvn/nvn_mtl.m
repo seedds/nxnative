@@ -12935,9 +12935,10 @@ static uint64_t att_bytes_area(id<MTLTexture> t, NSUInteger level, NSUInteger aw
     NSUInteger w = MAX(t.width >> level, 1), h = MAX(t.height >> level, 1);
     if (aw && aw < w) w = aw;
     if (ah && ah < h) h = ah;
-    NSUInteger bpp = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? 5 : t.pixelFormat == MTLPixelFormatRGBA16Float || t.pixelFormat == MTLPixelFormatRG32Float ? 8 :
-                     t.pixelFormat == MTLPixelFormatRGBA32Float ? 16 : t.pixelFormat == MTLPixelFormatR8Unorm || t.pixelFormat == MTLPixelFormatStencil8 || t.pixelFormat == MTLPixelFormatX32_Stencil8 ? 1 :
-                     t.pixelFormat == MTLPixelFormatRG8Unorm || t.pixelFormat == MTLPixelFormatR16Float || t.pixelFormat == MTLPixelFormatDepth16Unorm ? 2 : 4;
+    MTLPixelFormat pf = t.pixelFormat;
+    NSUInteger bpp = pf == MTLPixelFormatDepth32Float_Stencil8 ? 5 : pf == MTLPixelFormatDepth16Unorm ? 2 :
+                     pf == MTLPixelFormatStencil8 || pf == MTLPixelFormatX32_Stencil8 ? 1 : mtl_pf_bytes(pf);
+    if (!bpp) bpp = 4;   // Depth32Float and formats with no known color width
     return (uint64_t)w * h * bpp * t.sampleCount;
 }
 static uint64_t att_bytes(id<MTLTexture> t, NSUInteger level) { return att_bytes_area(t, level, 0, 0); }

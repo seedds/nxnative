@@ -35,6 +35,7 @@ Update 1.3.0 (v327680) over the base game, with four DLC packages (one is only a
 ## Memory
 
 - **Resolved: `nnMain` returned right after `nv::InitializeGraphics`, with no error.** The game's `nninitStartup` (`main+0x8ad318`) sizes its heap as total − used memory (`QueryMemoryInfo`), calls `SetMemoryHeapSize` and hands the block to its own malloc. The host reported 64 MB used beside the heap, but `SetHeapSize` checks a request against the real size of the loaded modules (66.6 MB, 68 MB rounded), so `SetHeapSize(pool − 64 MB)` failed with ResultLimitReached, `AllocateMemoryBlock` returned 0x1003, malloc was never set up, the 866 MB graphics heap allocation came back null (`main+0x8aeb4c`) and `nnMain` returned. Found by probing `DM_SVC=1`'s `svc 0x1` request and the `AllocateMemoryBlock` result. `mem_used` 72 MB (the image plus stacks) gives a heap of 0xc8c00000 (3212 MB), in which the game's fifteen sub-heaps (3098 MB) fit.
+- **Resolved: "Air and Lightning" never finished loading after its film** (before the Vah Medoh battle, [GitHub issue #4663](https://github.com/seedds/nxnative/issues/4663)). KIDS read-ahead (limit `0x7fffffff`) filled the shared 48 MB graphics sub-heap faster than `KIDSTaskScheduler` workers unpacked textures, causing KTGL's upload-buffer allocation (`main+0x17d29e0` on 1.4.1) to return null and permanently drop a `Static` texture while `BackReadThread` waited forever. Fixed engine-wide in `dm/tools/engine_patches.py` ([KIDS reads files ahead until no room is left to unpack them](../../../docs/reference/memory.md#kids-reads-files-ahead-until-no-room-is-left-to-unpack-them)).
 
 ## Audio
 
@@ -96,6 +97,7 @@ General host changes first needed here; each applies to every game:
 - **Shadow vertex inputs** (`dmsh_vin.py`, `vin_ct` / `vin_on`) and **row wrap** for buffer textures read by 1D fetches (`fetch1d`, `tbuf_as_2d`, `nvn_tbuf_rows`): [Shadow vertex inputs](../../../docs/reference/rendering.md#shadow-vertex-inputs), [Buffer textures read by 1D integer fetches (row wrap)](../../../docs/reference/rendering.md#buffer-textures-read-by-1d-integer-fetches-row-wrap).
 - **`fps_hold off`** for games whose updates do not wait for the presents: [dm/games/README.md](../README.md).
 - **Alias registration indexes found by each ID's place** (`id_pos_tab` for `ua_reg_idx` and `bcp_idx`): [Alias registration indexes walked every ID at a storage address on each registration](../../../docs/reference/rendering.md#alias-registration-indexes-walked-every-id-at-a-storage-address-on-each-registration).
+- **Engine-wide KIDS read-ahead heap reserve and KTGL upload-buffer OOM retry** (`dm/tools/engine_patches.py` `ktgl_kids_read_ahead_reserve`, `ktgl_upload_buffer_retry`): [KIDS reads files ahead until no room is left to unpack them](../../../docs/reference/memory.md#kids-reads-files-ahead-until-no-room-is-left-to-unpack-them).
 
 ## Open
 

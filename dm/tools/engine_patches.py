@@ -7142,6 +7142,303 @@ def ktgl_batch_inflate_tasks(ctx):
     ctx.put(next_site, [nso_asm.B(next_site, next_stub)], 'KTGL: loop remaining 16 KiB chunks after draining CInflateTask batch')
 
 
+_ktgl_read_ahead_reserve = 0x1000000  # up to 16 MiB (capped at heap total / 3) left free for texture upload buffers
+_ktgl_upload_retry_tries = 1000       # retry transient upload-buffer OOM every 1 ms up to 1 s before returning NULL
+
+
+def _locate_ktgl_kids_read_ahead(module):
+    """Locate KIDS resource scheduler's async read-ahead buffer allocation structurally."""
+    ws = module.text
+    fn_of, _ = locator_searches(module)
+    hits = []
+    seen_fns = set()
+
+    for idx_abs, w in enumerate(ws):
+        # Bit-26+ flag test guarding async read-ahead: `lsr wD, wN, #0x1a` or `tst wN, #0xfc000000`.
+        if (w & 0xfffffc00) != 0x531a7c00 and (w & 0xfffffc1f) != 0x7206141f:
+            continue
+        bounds = fn_of(idx_abs * 4)
+        if bounds is None:
+            continue
+        fn_s, fn_e = bounds
+        if fn_s in seen_fns:
+            continue
+        fws = ws[fn_s // 4:fn_e // 4]
+        i0 = idx_abs - fn_s // 4
+        if i0 + 18 >= len(fws):
+            continue
+
+        # Must branch out on flag != 0 within 4 instructions (`cbnz wD` or `tbnz wD, #0`).
+        branch_k = None
+        for k in range(i0 + 1, min(len(fws), i0 + 5)):
+            uk = fws[k]
+            if (uk & 0xff000000) == 0x35000000 or (uk & 0xfff80000) == 0x37000000:
+                branch_k = k
+                break
+        if branch_k is None:
+            continue
+
+        # Adjacent 4-byte atomic fields on the scheduler object: in-flight count (+off) and limit (+off+4).
+        adds = []
+        for k in range(branch_k + 1, min(len(fws), branch_k + 15)):
+            uk = fws[k]
+            if (uk & 0xffc00000) == 0x91000000:
+                rd, rn, imm = uk & 31, (uk >> 5) & 31, (uk >> 10) & 0xfff
+                if rd != 31 and rn != 31 and imm >= 0x40:
+                    adds.append((k, rd, rn, imm))
+        pair = None
+        for a_i, (ka, ra, base_a, off_a) in enumerate(adds):
+            for kb, rb, base_b, off_b in adds[a_i + 1:]:
+                if base_a == base_b and off_b == off_a + 4 and ra != rb:
+                    pair = (ka, ra, kb, rb)
+                    break
+            if pair:
+                break
+        if pair is None:
+            continue
+        ka, r_cnt, kb, r_lim = pair
+
+        # Atomic increment of [r_cnt] and atomic load of [r_lim] (LL/SC on Switch 1, LSE on Switch 2).
+        seg_atom = fws[ka + 1:min(len(fws), kb + 14)]
+        has_inc_llsc = (
+            any((u & 0xffffffe0) == (0x885ffc00 | (r_cnt << 5)) for u in seg_atom)
+            and any((u & 0xffe0ffe0) == (0x8800fc00 | (r_cnt << 5)) for u in seg_atom)
+        )
+        has_inc_lse = any((u & 0xffe0ffe0) == (0xb8e00000 | (r_cnt << 5)) for u in seg_atom)
+        has_lim_llsc = any((u & 0xffffffe0) == (0x885ffc00 | (r_lim << 5)) for u in seg_atom)
+        has_lim_lse = any((u & 0xffe0ffe0) == (0x88e0fc00 | (r_lim << 5)) for u in seg_atom)
+        if not ((has_inc_llsc or has_inc_lse) and (has_lim_llsc or has_lim_lse)):
+            continue
+
+        # Limit comparison `cmp w*, w*` + `b.gt` / `b.le`.
+        cmp_k = None
+        for k in range(kb + 1, min(len(fws) - 1, kb + 16)):
+            u = fws[k]
+            if (u & 0xffe0fc1f) == 0x6b00001f and (fws[k + 1] & 0xff00001f) in (0x5400000c, 0x5400000d):
+                cmp_k = k
+                break
+        if cmp_k is None:
+            continue
+
+        # Read-ahead buffer allocation: `ldr xV, [x0]` ... `ldr xF, [xV, #0x30]` ... `blr xF; cbz x0, dec_tgt`.
+        alloc_k = alloc_reg = dec_idx = None
+        for k in range(cmp_k + 2, min(len(fws) - 2, cmp_k + 32)):
+            uk = fws[k]
+            if (uk & 0xfffffc00) != 0xf9401800:
+                continue
+            r_fn, r_vt = uk & 31, (uk >> 5) & 31
+            if r_fn in (0, 1, 2, 31):
+                continue
+            if not any(fws[j] == (0xf9400000 | r_vt) for j in range(max(cmp_k + 2, k - 8), k)):
+                continue
+            for b_k in range(k + 1, min(len(fws) - 1, k + 3)):
+                if fws[b_k] == (0xd63f0000 | (r_fn << 5)):
+                    w_cbz = fws[b_k + 1]
+                    if (w_cbz & 0xff00001f) == 0xb4000000:
+                        tgt = b_k + 1 + _signed((w_cbz >> 5) & 0x7ffff, 19)
+                        if 0 <= tgt < len(fws):
+                            alloc_k, alloc_reg, dec_idx = b_k, r_fn, tgt
+                    break
+            if alloc_k is not None:
+                break
+        if alloc_k is None or alloc_reg is None or dec_idx is None:
+            continue
+
+        # Failure path at dec_idx atomically decrements [r_cnt] before taking the direct-read fallback.
+        dec_seg = fws[dec_idx:min(len(fws), dec_idx + 8)]
+        has_dec_llsc = (
+            any((u & 0xffffffe0) == (0x885ffc00 | (r_cnt << 5)) for u in dec_seg)
+            and any((u & 0xfffffc00) == 0x51000400 for u in dec_seg)
+        )
+        has_dec_lse = any((u & 0xffe0ffe0) == (0xb8e00000 | (r_cnt << 5)) for u in dec_seg)
+        if not (has_dec_llsc or has_dec_lse):
+            continue
+
+        seen_fns.add(fn_s)
+        hits.append((fn_s, {'call_off': alloc_k * 4, 'alloc_reg': alloc_reg}))
+
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 KIDS read-ahead buffer allocation, found {len(hits)}')
+    return hits[0]
+
+
+# Koei Tecmo's KIDS resource scheduler reads compressed files ahead into a KTGL heap
+# with no file-count cap in titles like Age of Calamity (limit = 2^31 - 1). On fast
+# host storage, read-ahead fills a shared graphics heap faster than KIDSTaskScheduler
+# workers unpack textures, leaving no room for KTGL's temporary upload buffers; texture
+# creation then fails without re-queuing and BackReadThread waits forever (#4663).
+# Query the KTGL allocator's read-only GetTotalSize (+0x28) and GetMaxAllocatableSize
+# (+0x10) before allocating and return NULL (taking KIDS's built-in direct-read path)
+# when less than min(16 MiB, total / 3) contiguous room would remain.
+def ktgl_kids_read_ahead_reserve(ctx):
+    f = getattr(ctx, 'found', None) or {'call_off': 0x26c, 'alloc_reg': 8}
+    alloc_reg = f['alloc_reg']
+    call = ctx.base + f['call_off']
+    orig_blr = 0xd63f0000 | (alloc_reg << 5)
+    ctx.site(call, struct.pack('<I', orig_blr).hex())
+
+    here, emit = ctx.here, ctx.emit
+    start = here()
+    for w in (
+        0xa9bc7bfd,                           # stp x29, x30, [sp, #-0x40]!
+        0x910003fd,                           # mov x29, sp
+        0xa90107e0,                           # stp x0, x1, [sp, #0x10]      heap, size
+        0xa90203e2 | (alloc_reg << 10),       # stp x2, xAlloc, [sp, #0x20]  &param, Allocate
+        0xf9400008,                           # ldr x8, [x0]                 vtable
+        0xf9401508,                           # ldr x8, [x8, #0x28]          heap->GetTotalSize
+        0xd63f0100,                           # blr x8
+        0xb4000000 | (17 << 5),               # cbz x0, do_alloc (+17)       unbounded/0 total: skip check
+        0x52800069,                           # mov w9, #3
+        0x9ac90809,                           # udiv x9, x0, x9              total / 3
+        0xd2a0000a | ((_ktgl_read_ahead_reserve >> 16) << 5),  # movz x10, #0x100, lsl #16 (16 MiB)
+        0xeb0a013f,                           # cmp x9, x10
+        0x9a898149,                           # csel x9, x10, x9, hi         reserve = min(total / 3, 16 MiB)
+        0xf9400fea,                           # ldr x10, [sp, #0x18]         size
+        0xab09014a,                           # adds x10, x10, x9            need = size + reserve
+        0x54000002 | (14 << 5),               # b.cs ret_null (+14)          overflow -> no room
+        0xf9001bea,                           # str x10, [sp, #0x30]         save need
+        0xf9400be0,                           # ldr x0, [sp, #0x10]          heap
+        0xf9400008,                           # ldr x8, [x0]                 vtable
+        0xf9400908,                           # ldr x8, [x8, #0x10]          heap->GetMaxAllocatableSize
+        0xd63f0100,                           # blr x8
+        0xf9401be9,                           # ldr x9, [sp, #0x30]          need
+        0xeb09001f,                           # cmp x0, x9
+        0x54000003 | (6 << 5),                # b.lo ret_null (+6)           max_free < size + reserve
+        # do_alloc:
+        0xa94107e0,                           # ldp x0, x1, [sp, #0x10]      heap, size
+        0xa94223e2,                           # ldp x2, x8, [sp, #0x20]      &param, Allocate
+        0xd63f0100,                           # blr x8
+        0xa8c47bfd,                           # ldp x29, x30, [sp], #0x40
+        0xd65f03c0,                           # ret
+        # ret_null:
+        0xaa1f03e0,                           # mov x0, xzr
+        0xa8c47bfd,                           # ldp x29, x30, [sp], #0x40
+        0xd65f03c0,                           # ret
+    ):
+        emit(w)
+    ctx.put(call, [nso_asm.BL(call, start)],
+            f'KIDS read-ahead: leave up to {_ktgl_read_ahead_reserve >> 20} MiB (total / 3) contiguous room in heap')
+
+
+def _locate_ktgl_upload_buffer(module):
+    """Locate KTGL's NVN texture upload buffer allocator (size + 0x1c8) and nn::os::SleepThread PLT structurally."""
+    ws = module.text
+    fn_of, _ = locator_searches(module)
+    hits = []
+    seen_fns = set()
+
+    for idx_abs, w in enumerate(ws):
+        # `add x1, xN, #0x1c8` computes the allocation size argument for the NVN upload buffer + header.
+        if (w & 0xfffffc1f) != 0x91072001:
+            continue
+        bounds = fn_of(idx_abs * 4)
+        if bounds is None:
+            continue
+        fn_s, fn_e = bounds
+        if fn_s in seen_fns or not (0x100 <= fn_e - fn_s <= 0x480):
+            continue
+        fws = ws[fn_s // 4:fn_e // 4]
+        i0 = idx_abs - fn_s // 4
+
+        # AllocParam on stack (`mov w*, #5`, `mov x2, sp`) right before the allocation.
+        pre = fws[max(0, i0 - 16):i0]
+        if not (0x910003e2 in pre and any((u & 0xffffffe0) == 0x528000a0 for u in pre)):
+            continue
+
+        # Virtual `heap->Allocate` (vtable +0x30) call followed by `cbz x0, fail`.
+        alloc_k = alloc_reg = None
+        for b_k in range(i0 + 1, min(len(fws) - 2, i0 + 6)):
+            ub = fws[b_k]
+            if (ub & 0xfffffc1f) == 0xd63f0000:
+                r_fn = (ub >> 5) & 31
+                if r_fn in (0, 1, 2, 31):
+                    continue
+                if any((u & 0xfffffc1f) == (0xf9401800 | r_fn) for u in fws[max(0, b_k - 6):b_k]):
+                    for c_k in range(b_k + 1, min(len(fws), b_k + 3)):
+                        if (fws[c_k] & 0xff00001f) == 0xb4000000:
+                            alloc_k, alloc_reg = b_k, r_fn
+                            break
+                break
+        if alloc_k is None or alloc_reg is None:
+            continue
+
+        # Post-call NVN upload buffer initialization: `#0x1c7` alignment rounding and `#0x22` pool flags.
+        post = fws[alloc_k + 1:]
+        has_1c7 = any((u & 0xffc00000) == 0x91000000 and ((u >> 10) & 0xfff) == 0x1c7 for u in post[:24])
+        has_22 = any((u & 0xffffffe0) == 0x52800440 for u in post)
+        if not (has_1c7 and has_22):
+            continue
+
+        seen_fns.add(fn_s)
+        hits.append((fn_s, {'call_off': alloc_k * 4, 'alloc_reg': alloc_reg}))
+
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 KTGL upload buffer allocation, found {len(hits)}')
+
+    sleeps = set()
+    for fn, sites in module.callers('_ZN2nn2os11SleepThreadENS_8TimeSpanE').items():
+        for off in sites:
+            uw = ws[(fn + off) // 4]
+            if (uw & 0xfc000000) == 0x94000000:
+                sleeps.add(fn + off + _signed(uw & 0x3ffffff, 26) * 4)
+    if len(sleeps) != 1:
+        raise MatchError(f'expected 1 nn::os::SleepThread PLT stub, found {len(sleeps)}')
+
+    fn_s, found = hits[0]
+    return fn_s, found, {'SleepThread': sleeps.pop()}
+
+
+# Defensive second line for #4663: if multiple KIDSTaskScheduler workers concurrently
+# allocate large NVN texture upload buffers and transiently exhaust the graphics heap,
+# KTGL's failure exit silently drops the texture without re-queuing it. Intercept the
+# `blr xAlloc` call site so the exact caller arguments (including stack AllocParam) are
+# preserved with zero register-liveness assumptions, retrying every 1 ms up to 1,000
+# times on the cold NULL path before returning NULL to the original failure branch.
+def ktgl_upload_buffer_retry(ctx):
+    sleep = ctx.others.get('SleepThread')
+    if sleep is None:
+        return
+    f = getattr(ctx, 'found', None) or {'call_off': 0x118, 'alloc_reg': 8}
+    alloc_reg = f['alloc_reg']
+    call = ctx.base + f['call_off']
+    orig_blr = 0xd63f0000 | (alloc_reg << 5)
+    ctx.site(call, struct.pack('<I', orig_blr).hex())
+
+    here, emit = ctx.here, ctx.emit
+    start = here()
+    for w in (
+        0xa9bc7bfd,                           # stp x29, x30, [sp, #-0x40]!
+        0x910003fd,                           # mov x29, sp
+        0xa90107e0,                           # stp x0, x1, [sp, #0x10]      heap, size
+        0xa90203e2 | (alloc_reg << 10),       # stp x2, xAlloc, [sp, #0x20]  &param, Allocate
+        orig_blr,                             # blr xAlloc                   fast path
+        0xb5000000 | (14 << 5),               # cbnz x0, out (+14)
+        0x52800008 | (_ktgl_upload_retry_tries << 5),  # mov w8, #1000
+        0xb90033e8,                           # str w8, [sp, #0x30]
+    ):
+        emit(w)
+    loop = here()
+    emit(0x52884800)                          # mov w0, #0x4240
+    emit(0x72a001e0)                          # movk w0, #0xf, lsl #16       1,000,000 ns (1 ms)
+    emit(nso_asm.BL(here(), sleep))           # bl nn::os::SleepThread
+    for w in (
+        0xa94107e0,                           # ldp x0, x1, [sp, #0x10]
+        0xa94223e2,                           # ldp x2, x8, [sp, #0x20]
+        0xd63f0100,                           # blr x8
+        0xb5000000 | (5 << 5),                # cbnz x0, out (+5)
+        0xb94033e8,                           # ldr w8, [sp, #0x30]
+        0x71000508,                           # subs w8, w8, #1
+        0xb90033e8,                           # str w8, [sp, #0x30]
+    ):
+        emit(w)
+    emit(0x54000001 | (((loop - here()) // 4 & 0x7ffff) << 5))  # b.ne loop
+    # out:
+    emit(0xa8c47bfd)                          # ldp x29, x30, [sp], #0x40
+    emit(0xd65f03c0)                          # ret
+    ctx.put(call, [nso_asm.BL(call, start)],
+            f'KTGL texture upload buffer: retry NULL allocation every 1 ms up to {_ktgl_upload_retry_tries} times')
+
+
 def _locate_gsys_model_cmd_pool(module):
     """Locate gsys::ModelResource::create's command-pool allocation and agl::GPUMemMgr::alloc structurally."""
     ws = module.text
@@ -8122,6 +8419,28 @@ MATCH_STUBS = {'main': [
      'stub': ktgl_batch_inflate_tasks,
      'reviewed': [
          {'cap_off': 0x84, 'loop_off': 0x140, 'next_off': 0x2a0, 'r_chunks': 26, 'r_rem': 24, 'r_total': 23, 'r_done': 19, 'loop_word': '981a60f9'},  # Hyrule Warriors: Age of Imprisonment v0 / v196608
+     ]},
+    {'name': 'KIDS resource scheduler read-ahead heap reserve',
+     'anchor': 'KIDSResourceScheduler async read-ahead atomic limit check and heap->Allocate(vtable +0x30)',
+     'locate': _locate_ktgl_kids_read_ahead,
+     'stub': ktgl_kids_read_ahead_reserve,
+     'reviewed': [
+         {'call_off': 0x26c, 'alloc_reg': 8},  # Hyrule Warriors: Age of Calamity 1.4.1 (v458752)
+         {'call_off': 0x168, 'alloc_reg': 8},  # Atelier Yumia v0 / v327680
+         {'call_off': 0x164, 'alloc_reg': 8},  # DYNASTY WARRIORS: ORIGINS v0
+         {'call_off': 0x144, 'alloc_reg': 8},  # Wo Long: Fallen Dynasty Complete Edition v0
+     ]},
+    {'name': 'KTGL texture upload buffer OOM retry',
+     'anchor': 'KTGL NVN upload buffer allocation (size + 0x1c8, pool flags 0x22) and nn::os::SleepThread PLT',
+     'locate': _locate_ktgl_upload_buffer,
+     'others': ('SleepThread',),
+     'stub': ktgl_upload_buffer_retry,
+     'reviewed': [
+         {'call_off': 0x118, 'alloc_reg': 8},  # Hyrule Warriors: Age of Calamity 1.4.1 (v458752)
+         {'call_off': 0xac, 'alloc_reg': 8},   # Atelier Lydie & Suelle DX v0 / v196608
+         {'call_off': 0xb8, 'alloc_reg': 8},   # Atelier Yumia v0 / v327680
+         {'call_off': 0xbc, 'alloc_reg': 8},   # DYNASTY WARRIORS: ORIGINS v0
+         {'call_off': 0xc8, 'alloc_reg': 9},   # Wo Long: Fallen Dynasty Complete Edition v0
      ]},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
      'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes, task runner, and UiSys.Master OnSetup',

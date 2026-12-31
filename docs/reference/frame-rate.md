@@ -595,6 +595,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `make -C dm/gfx/tests GAME=010015100B514000 t_present_rescue` and `dm/gfx/tests/t_present_rescue` exercise the production wait and retry paths with a controlled clock and a silent link double, without a GPU. They cover foreground grace, backoff saturation, runtime mode changes, and layer release only after run-loop invalidation. The test also runs in CPU graphics CI. `make -C dm/gfx/tests GAME=010015100B514000 check_t_present_rescue` adds a paused real Metal display link on an offscreen Mac layer: rescue invalidates it, then `nextDrawable` succeeds (47 checks, zero failures with Metal validation when first added). `DM_TEST_LINK_STALL=<start seconds>,<duration seconds>` pauses a real window's display link for manual verification.
 - **Not checked:** gameplay during stalled-link recovery or the iPhone; the PR's gameplay runs were headless.
 
+### A display link stall is logged as active while out of focus
+
+- **Symptom:** `display link recovered` labels the entire stall active even when the callback returns before the window regains focus.
+- **Cause:** `dm_focus_set(1)` refreshes the timestamp even on a repeated InFocus update. Losing focus leaves that timestamp in place, so `dm_focus_in_since()` alone cannot tell whether the watchdog is active.
+- **Fix:** the recovery callback checks `link_watchdog_active()` like the [rescue decision](#present-thread-rescues-a-silent-display-link). When active, it measures from the later of the stall start and the latest InFocus timestamp it reads. Otherwise it says the watchdog was inactive at recovery. The total gap and dropped frame count still cover the whole stall.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game) on Mac.
+
 ### A finite `nvnSyncWait` runs out while the display link is silent
 
 - **Symptom:** the display link stops while the game runs (a covered window, a screen asleep), and the game stands still or reports a failed wait; the log repeats `[RED] nvnSyncWait: a … s wait on sync … expired after … (its acquire wait not satisfied …)`, with no `display link silent for …` line. A game that waits without a timeout goes on in the same place.

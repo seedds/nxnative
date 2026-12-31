@@ -65,6 +65,7 @@ static enum pad_hid_layout pad_hid_layout_for(int nin, int vid, int pid, const u
     if (vid == 0x0f0d && pid == 0x00f0) return PAD_HID_SWITCH_WIRED;   // the PS4-mode HORI Fighting Stick Alpha also declares 14 button usages
     if (vid == 0x0e6f && pid == 0x0185) return PAD_HID_SWITCH_WIRED;   // PDP Wired Fight Pad Pro (#3290): reporter measured 1 Y, 2 B, 3 A, 4 X, 5 L, 6 R; matched by verified ID as other PDP pads differ
     if (vid == 0x20d6 && pid == 0xa711) return PAD_HID_SWITCH_WIRED;   // PowerA Core (Plus) Wired Controller (PR #4029): verified live with the Switch wired order; other PowerA pads (e.g. Xbox) differ
+    if (vid == 0x11ec && pid == 0xa7e1) return PAD_HID_NINTENDO;       // Hekate gamepad emulation mode on the Switch
     return PAD_HID_DEFAULT;
 }
 

@@ -1139,7 +1139,19 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias
         uint64_t *ks = NULL; uint32_t nk = 0; drop_entries_naming_locked(dead, 1, 1, &ks, &nk);
         for (uint32_t j = 0; j < nv; j++) {
             id o = hm_get_id(&g_alias, &vk[j]);
-            if ([o respondsToSelector:@selector(allocatedSize)]) st.bytes += ((id<MTLTexture>)o).allocatedSize;
+            if ([o respondsToSelector:@selector(allocatedSize)]) {
+                id<MTLTexture> t = o;
+                uint64_t b = t.allocatedSize;
+                st.bytes += b;
+                // Count standalone backing once (matching res_bytes); placed targets are accounted for when their heap is reclaimed (rh_trim_n).
+                if (!view_parent(o) &&
+                    !([o respondsToSelector:@selector(buffer)] && t.buffer) &&
+                    (![o respondsToSelector:@selector(heap)] || !t.heap)) {
+                    const own_res_t *r = own_res_get((__bridge const void *)o);
+                    if (!r || (!r->live && !r->ghost && !r->pins && !r->treg && r->alias_held <= 1))
+                        st.standalone_bytes += b;
+                }
+            }
         }
         alias_del_batch(vk, nv);
         st.n = nv; st.serials = nk; *serials = ks; *nserials = nk;

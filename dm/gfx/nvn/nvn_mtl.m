@@ -3778,6 +3778,7 @@ void mtl_prepare(void) {
 static void sub_cut_begin(void); static void ts_sub_begin(void), ts_boundary(void); static int ts_on(void);
 static void pm_probe_sync(void);
 static void pm_probe_commit(uint64_t fence);
+static void tu_clock_tick(void);
 static void tu_tick(void);
 static void gmem_commit_patch(void);   // the raw pool table words of the arguments encoded so far follow the pools (gmem_slot_note)
 static void treg_sparse_notes(void);
@@ -3844,11 +3845,12 @@ void mtl_sub_begin(void) {
     defer_drain();
     rh_trim();
     pm_probe_sync();   // advance g_pm_probe_tu only once a complete mark-ON frame has finished on the GPU
+    tu_clock_tick();   // advance g_tu_now before mem_trim and periodic sweeps
+    mem_trim();   // memory pressure asked for one (mem_pressure_event); runs before periodic passes so a pressure trim sees dead targets directly instead of racing the 1 s periodic pass
     tu_tick();   // the render targets drawn over since their last use go, once a second
     spare_trim(0, NULL);   // packaged textures' spares no re-upload took
     movie_trim(0);   // idle direct-upload movie staging buffers
     wt_trim(0);      // idle WriteTexels sub-region staging slabs
-    mem_trim();   // memory pressure asked for one (mem_pressure_event)
     pkg_sweep();   // small devices, or while OS memory pressure stays elevated: uploaded textures idle for PKG_IDLE_DS
     pso_cache_tick();   // two-generation rotation for archive-backed pipelines (bounds live GPU slabs and footprint)
     mtl_prepare();   // done by then in the submit entry; the replay tool (nvn_replay) reaches it here
@@ -8565,28 +8567,58 @@ static void mem_trim(void) {
     unsigned rn = 0; uint64_t rb = 0;
     mem_trim_reclaim(&rn, &rb);
     // At critical pressure (>=92% residency or OS critical), if residency is still at critical and meaningful deferred releases sit behind in-flight GPU work
-    // (<= g_fence), wait for those submissions to finish so evicted render targets and heaps actually leave g_res before the next submission allocates and hits OOM.
+    // (<= g_fence), wait for those submissions to finish so evicted render targets, placement heaps, and packages actually leave g_res before the next submission allocates and hits OOM.
     uint64_t cur_fence = atomic_load_explicit(&g_fence, memory_order_acquire);
     uint64_t wait_f = 0, pend_bytes = 0;
+    CFMutableSetRef seen_heaps = NULL;
+    Class pkg_cls = [NvPkg class];
     pthread_mutex_lock(&g_deferred_mu);
     unsigned long d1 = (unsigned long)g_deferred.count;
     if (lv >= 2 && cur_fence && (!from_budget || res_budget_pressure(res_alloc_bytes_total(), ws) >= 3)) {
         uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
         for (NvDeferredRelease *d in g_deferred) {
-            if (d->fence > done && d->fence <= cur_fence) {
-                if (d->fence > wait_f) wait_f = d->fence;
-                if (!d->keep_resident && [d->object conformsToProtocol:@protocol(MTLResource)]) pend_bytes += res_bytes(d->object);
+            if (d->fence <= done || d->fence > cur_fence || d->keep_resident) continue;
+            id obj = d->object;
+            if (!obj) continue;
+            if ([obj conformsToProtocol:@protocol(MTLResource)]) {
+                uint64_t b = res_bytes(obj);
+                if (b) {
+                    pend_bytes += b;
+                    if (d->fence > wait_f) wait_f = d->fence;
+                } else if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+                    // res_bytes returns 0 for heap-backed textures so residency sums never double-count the heap; in g_deferred the texture's
+                    // dealloc returns its placement heap (NvRecycledHeap / NvImageHeap) to rh_wait -> rh_trim_n, so count each unique placement heap once.
+                    id<MTLTexture> t = (id<MTLTexture>)obj;
+                    id<MTLHeap> h = !t.parentTexture && !t.buffer && !t.isSparse ? t.heap : nil;
+                    if (h && h.type == MTLHeapTypePlacement) {
+                        const void *hk = (__bridge const void *)h;
+                        if (!seen_heaps) seen_heaps = CFSetCreateMutable(NULL, 0, NULL);
+                        if (!seen_heaps || !CFSetContainsValue(seen_heaps, hk)) {
+                            if (seen_heaps) CFSetAddValue(seen_heaps, hk);
+                            pend_bytes += h.allocatedSize ? h.allocatedSize : h.size;
+                        }
+                        if (d->fence > wait_f) wait_f = d->fence;
+                    }
+                }
+            } else if (object_getClass(obj) == pkg_cls) {
+                NvPkg *pk = (NvPkg *)obj;
+                uint64_t b = (pk->tex ? res_bytes(pk->tex) : 0) + (pk->spare ? res_bytes(pk->spare) : 0);
+                if (b) {
+                    pend_bytes += b;
+                    if (d->fence > wait_f) wait_f = d->fence;
+                }
             }
         }
     }
     pthread_mutex_unlock(&g_deferred_mu);
-    if (wait_f && (pend_bytes >= CRIT_DRAIN_MIN_BYTES || tu_st.bytes + eb + sb + ub >= CRIT_DRAIN_MIN_BYTES)) {
+    if (seen_heaps) CFRelease(seen_heaps);
+    if (wait_f && pend_bytes >= CRIT_DRAIN_MIN_BYTES) {
         if (on_sub_thread()) rec_publish();
         (void)mtl_wait_at(wait_f, CRIT_DRAIN_WAIT_NS, WS_DIAG);
         mem_trim_reclaim(&rn, &rb);
         pthread_mutex_lock(&g_deferred_mu); d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     }
-    atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub + tu_st.bytes);
+    atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub + tu_st.standalone_bytes);
     sys_mem_t m = sys_mem(); char snap_s[40]; snap_res_note(snap_s, sizeof snap_s);
     MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; drawn-over render targets %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, placed / heap %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB%s",
          from_budget ? (lv == 2 ? "residency budget critical" : "residency budget") : (lv == 2 ? "critical" : "warn"), rn, (unsigned long long)(rb >> 20), tu_st.n, (unsigned long long)(tu_st.bytes >> 20), sn, (unsigned long long)(sb >> 20), idle_ds / 10, en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
@@ -28408,10 +28440,13 @@ static void tu_tick_step(void) {
         }
     }
 }
-static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
+static void tu_clock_tick(void) {
     if (g_tu_manual) return;
     static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
     g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
+}
+static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
+    if (g_tu_manual) return;
     tu_tick_step();
 }
 static id<MTLBuffer> dummy_buf(void) { static id<MTLBuffer> b; if (!b) { b = [g_dev newBufferWithLength:64 << 10 options:MTLResourceStorageModeShared]; res_add(b); } return b; }

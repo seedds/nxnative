@@ -397,18 +397,22 @@ int main(void) { @autoreleasepool {
             CHECK(g_pm_probe_tu == 446 && !g_pm_skipped_since_tu, "completing frame 1141 advances g_pm_probe_tu to 446");
 
             // Critical mem_trim GPU drain: when residency is >= 92% and >= 32 MB of evicted targets wait behind an in-flight GPU submission,
-            // mem_trim waits for g_fence, drains g_deferred, releases the texture's placement heap via rh_trim_n(1), and drops g_res before returning.
+            // mem_trim waits for g_fence, drains g_deferred, releases the texture's placement heap via rh_trim_n(1), drops g_res before returning,
+            // and credits g_mp_freed once for the reclaimed heap (without double-counting the placed texture).
             {
                 const int64_t boff = 16 << 20;   // 16..48 MB of the 64 MB pool
                 at(460);
                 tex_t big_a = target(&pool, 97050, boff, NVN_FORMAT_RGBA16F, 2048);   // 32 MB render target
                 tex_t big_b = target(&pool, 97051, boff, NVN_FORMAT_RGBA8, 2048);     // 16 MB writer over big_a
+                uint64_t big_heap_sz = 0;
                 @autoreleasepool {
                     id<MTLTexture> t_biga = tex_mtl(&big_a); drawn(t_biga);
                     at(461);
                     id<MTLTexture> t_bigb = tex_mtl(&big_b); drawn(t_bigb);
                     CHECK(t_biga && t_biga.heap && t_bigb, "32 MB target and overlapping writer allocated on placement heaps");
+                    big_heap_sz = t_biga.heap.size;
                 }
+                rh_trim_n(1, NULL);
                 res_commit();
                 uint64_t res_before = atomic_load(&g_res_alloc_bytes);
                 atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
@@ -423,14 +427,71 @@ int main(void) { @autoreleasepool {
                 at(465);
                 g_budget_trim_lv = 2; g_budget_trim_last = 465;
                 g_pm_skipped_since_tu = 0;
+                uint64_t mp_freed_before = atomic_load(&g_mp_freed);
                 atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
                 mtl_sub_begin();   // escalates bp 2 -> 3, evicts 32 MB big_a, waits for f_big, drains g_deferred + g_rh + g_res
                 uint64_t res_after = atomic_load(&g_res_alloc_bytes);
+                uint64_t mp_freed_delta = atomic_load(&g_mp_freed) - mp_freed_before;
                 pthread_mutex_lock(&g_deferred_mu); unsigned long big_wait = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
                 os_unfair_lock_lock(&g_rh_lk); unsigned big_rh = g_rh_n; os_unfair_lock_unlock(&g_rh_lk);
                 CHECK(tex_get(big_a.serial) == nil && tex_get(big_b.serial) != nil, "critical mem_trim evicts 32 MB overwritten target while keeping writer");
                 CHECK(mtl_completed_fence() >= f_big && big_wait == 0 && big_rh == 0 && res_after + (32ull << 20) <= res_before, "critical mem_trim drains in-flight GPU work and frees >=32 MB placement heap from g_res before returning");
+                CHECK(big_heap_sz >= (32ull << 20) && mp_freed_delta == big_heap_sz && g_tu_last == 465,
+                      "critical mem_trim counts reclaimed placement heap once in g_mp_freed and updates g_tu_last");
                 mtl_tex_release(&big_a); mtl_tex_release(&big_b);
+            }
+
+            // Pre-evicted placed target in g_deferred: when an earlier pass (tu_tick_step or a prior warn trim) already evicted a >=32 MB
+            // placed target behind an in-flight fence before critical mem_trim runs, pend_bytes must count its unique placement heap so
+            // critical mem_trim still waits, drains g_deferred + g_rh + g_res, and counts the reclaimed heap once in g_mp_freed.
+            {
+                const int64_t poff = 32 << 20;   // 32..64 MB of the 64 MB pool (disjoint from big_b at 16..32 MB)
+                at(470);
+                tex_t pre_a = target(&pool, 97052, poff, NVN_FORMAT_RGBA16F, 2048);   // 32 MB render target
+                tex_t pre_b = target(&pool, 97053, poff, NVN_FORMAT_RGBA8, 2048);     // 16 MB writer over pre_a
+                uint64_t pre_heap_sz = 0;
+                @autoreleasepool {
+                    id<MTLTexture> t_prea = tex_mtl(&pre_a); drawn(t_prea);
+                    at(471);
+                    id<MTLTexture> t_preb = tex_mtl(&pre_b); drawn(t_preb);
+                    CHECK(t_prea && t_prea.heap && t_preb, "pre-eviction test target and writer allocated on placement heaps");
+                    pre_heap_sz = t_prea.heap.size;
+                }
+                rh_trim_n(1, NULL);
+                res_commit();
+                uint64_t res_before = atomic_load(&g_res_alloc_bytes);
+                atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+                id<MTLSharedEvent> pre_gate = [g_dev newSharedEvent];
+                mtl_wait_gl_event((__bridge void *)pre_gate, 1);
+                uint64_t f_pre = mtl_sub_commit();
+                CHECK(mtl_completed_fence() < f_pre, "pre-eviction setup submission starts in flight");
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    pre_gate.signaledValue = 1;
+                });
+                at(475);
+                g_tu_last = 465;
+                g_pm_skipped_since_tu = 0;
+                atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
+                // Periodic pass runs before critical mem_trim and moves pre_a into g_deferred behind in-flight f_pre.
+                tu_tick_step();
+                pthread_mutex_lock(&g_deferred_mu); unsigned long pre_queued = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+                CHECK(tex_get(pre_a.serial) == nil && tex_get(pre_b.serial) != nil && pre_queued > 0 && mtl_completed_fence() < f_pre,
+                      "earlier tu_tick_step evicts 32 MB placed target into g_deferred while f_pre is still in flight");
+                // Critical re-trim fires 1 s after previous trim (g_budget_trim_last == 465): tu_pass_pressure finds 0 new targets,
+                // so pend_bytes must recognize pre_a's placement heap in g_deferred and drain f_pre.
+                g_budget_trim_lv = 3; g_budget_trim_last = 465;
+                uint64_t mp_freed_before = atomic_load(&g_mp_freed);
+                atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
+                mtl_sub_begin();
+                uint64_t res_after = atomic_load(&g_res_alloc_bytes);
+                uint64_t mp_freed_delta = atomic_load(&g_mp_freed) - mp_freed_before;
+                pthread_mutex_lock(&g_deferred_mu); unsigned long pre_wait = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+                os_unfair_lock_lock(&g_rh_lk); unsigned pre_rh = g_rh_n; os_unfair_lock_unlock(&g_rh_lk);
+                CHECK(mtl_completed_fence() >= f_pre && pre_wait == 0 && pre_rh == 0 && res_after + (32ull << 20) <= res_before,
+                      "critical mem_trim counts pre-evicted placement heap in g_deferred, waits for f_pre, and drops g_res");
+                CHECK(pre_heap_sz >= (32ull << 20) && mp_freed_delta == pre_heap_sz,
+                      "critical mem_trim counts pre-evicted reclaimed placement heap once in g_mp_freed");
+                mtl_tex_release(&pre_a); mtl_tex_release(&pre_b);
             }
 
             mtl_reg_tex(tid, NULL, NULL);

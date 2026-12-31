@@ -1,0 +1,43 @@
+# Firewatch 1.0.0 (base v0), Unity 2017.4.4f1 IL2CPP, Wwise, Nintendo SDK 4.5.0, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100AC300919A000
+program_id	0100AC300919A000
+
+# ---- App ----
+name	Firewatch
+ipa	Firewatch.ipa
+app_category	public.app-category.adventure-games
+
+# ---- Versions ----
+build	v0	1.0.0	main=c0d5723a48563e40a276ef357aa3e075	subsdk0=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# Load order from the imports. subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/AssetBundles/Switch/fw_shared_bundle
+zip_store	.assets:.bnk:.dat:.png:.ress:.xml:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resources. Unity sets a 3.14 GB heap, which fits the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Frame rate ----
+# Menus and prologue text run at 60 fps natively; 3D gameplay sets present interval 2 (30 fps).
+# Unity's QualitySettings.vSyncCount is found automatically via unity_fps.py; 60 fps keeps normal delta-time speed.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Firewatch shaders
+
+# ---- Graphics ----
+# NVN initialization selects near=0 depth mode; offline pipeline prebuild uses main0_z entries.
+depth_mode	zero

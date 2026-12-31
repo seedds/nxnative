@@ -44495,9 +44495,41 @@ static void shot(id<MTLTexture> src, const char *path, int screen, const int cro
 // ---------- DM_NVN_TEXDUMP=frame number:path (see td_target_path for %d): save each color render target used by that frame as an image ----------
 // Diagnostic: before the first render pass of the next frame is opened, wait for the GPU to finish, then draw each one (the mip level used by that frame) by full-screen sampling into RGBA8 and save as PNG (float formats are clamped to [0,1])
 static long g_td_frame = -2; static const char *g_td_path; static NSMutableArray *g_td_list; static int g_td_done;
+static pthread_mutex_t g_td_req_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_td_req_pending;
+static char *g_td_req_path, *g_td_path_owned;
+static long g_td_req_frame;
 // DM_NVN_TEXDUMP=layers=<n>:path: the first frame with at least n draws into single layers of small (at most 64x64) array or cube texture levels, counted per pass or slice-merged layer
 // (Breath of the Wild's cube map filter frame, every tenth: about 150 against 20): its targets are kept frame by frame and dumped when such a frame ends, the same frame with or without DM_NVN_SLICE_MERGE
 static int g_td_layers, g_td_lcount; static long g_td_lframe = -1;
+static void td_arm_frame(long frame, const char *path) {
+    char *copy = path ? strdup(path) : NULL;
+    if (!copy) return;
+    pthread_mutex_lock(&g_td_req_mu);
+    free(g_td_req_path);
+    g_td_req_path = copy;
+    g_td_req_frame = frame;
+    atomic_store_explicit(&g_td_req_pending, 1, memory_order_release);
+    pthread_mutex_unlock(&g_td_req_mu);
+}
+static void td_apply_pending(void) {
+    if (!__builtin_expect(atomic_load_explicit(&g_td_req_pending, memory_order_acquire), 0)) return;
+    pthread_mutex_lock(&g_td_req_mu);
+    char *path = g_td_req_path; long frame = g_td_req_frame;
+    g_td_req_path = NULL;
+    atomic_store_explicit(&g_td_req_pending, 0, memory_order_release);
+    pthread_mutex_unlock(&g_td_req_mu);
+    if (!path) return;
+    free(g_td_path_owned);
+    g_td_path_owned = path;
+    g_td_path = path;
+    g_td_list = [NSMutableArray array];
+    g_td_done = 0;
+    g_td_layers = 0;   // otherwise layers= moves the target to each new frame
+    g_td_lcount = 0;
+    g_td_lframe = -1;
+    g_td_frame = frame;
+}
 static void td_layer_count(id<MTLTexture> t, NSUInteger lv) { if (t && (t.textureType == MTLTextureType2DArray || t.textureType == MTLTextureTypeCube) && MAX(t.width >> lv, 1ul) <= 64) g_td_lcount++; }
 static void td_joined(const fsm_draw *m) {
     if (g_td_layers && !g_td_done && g_td_frame == (long)atomic_load(&g_cur_frame)) td_layer_count(tex_made(m->rt.color[0]), m->level);
@@ -44511,6 +44543,7 @@ static void td_dump(void);
 // DM_NVN_TEXDUMP=size=WxH:path instead picks the frame by content: the first frame that opens a render pass whose first color attachment level is WxH (for one-off work whose frame differs between runs)
 static unsigned g_td_w, g_td_h;
 void td_note(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
+    td_apply_pending();
     if (g_td_frame == -2) { const char *e = getenv("DM_NVN_TEXDUMP"), *c = e ? strchr(e, ':') : NULL; g_td_frame = c ? atol(e) : -1; g_td_path = c ? c + 1 : NULL; g_td_list = [NSMutableArray array];
         if (c && !strncmp(e, "size=", 5) && sscanf(e + 5, "%ux%u", &g_td_w, &g_td_h) == 2) g_td_frame = LONG_MAX;
         if (c && !strncmp(e, "layers=", 7)) { g_td_layers = atoi(e + 7); g_td_frame = (long)atomic_load(&g_cur_frame); } }
@@ -44622,10 +44655,9 @@ void dm_gfx_addr_note(uint64_t a, char *note, size_t n) {
     { char vn[200]; void nvn_vpool_note(uint64_t, char *, size_t); nvn_vpool_note(a, vn, sizeof vn); NOTE("%s", vn); }
     #undef NOTE
 }
-// The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
+// The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): staged under g_td_req_mu and applied by td_note() on the replay thread
 void dm_gfx_texdump_next(const char *path) {
-    if (g_td_frame == -2) td_note(nil, 0);   // read DM_NVN_TEXDUMP first, so it does not override the request
-    g_td_path = strdup(path); g_td_list = [NSMutableArray array]; g_td_done = 0; g_td_frame = (long)atomic_load(&g_cur_frame) + 1;
+    td_arm_frame((long)atomic_load(&g_cur_frame) + 1, path);
 }
 // The decimal index has one digit each for layer and mip. Layer 10 would overwrite the next texture's layer 0.
 static int td_target_path(char *path, size_t cap, uint64_t ser, NSUInteger sl, NSUInteger lv, int pass) {

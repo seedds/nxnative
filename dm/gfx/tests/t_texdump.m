@@ -81,6 +81,80 @@ static void test_pass_color_serial_cpu(void) {
     R = rsave;
 }
 
+static void *stage_texdump_worker(void *arg) {
+    dm_gfx_texdump_next((const char *)arg);
+    return NULL;
+}
+
+static void test_texdump_next_cpu(void) {
+    const char *env_save = getenv("DM_NVN_TEXDUMP");
+    char *env_copy = env_save ? strdup(env_save) : NULL;
+    uint64_t cur_save = atomic_load(&g_cur_frame);
+
+    // 1. Live request before first td_note stages cleanly without calling td_note/td_dump on caller thread
+    //    and takes precedence over DM_NVN_TEXDUMP=0:... even when g_cur_frame > 0.
+    setenv("DM_NVN_TEXDUMP", "0:/tmp/env_%d.png", 1);
+    g_td_frame = -2; g_td_done = 0; g_td_layers = 0; g_td_lcount = 0; g_td_lframe = -1;
+    g_td_path = NULL; g_td_list = nil;
+    atomic_store(&g_cur_frame, 5);
+    dm_gfx_texdump_next("/tmp/live_%d.png");
+    CHECK(g_td_frame == -2 && g_td_done == 0 && atomic_load(&g_td_req_pending) == 1,
+          "dm_gfx_texdump_next stages request without mutating active state or running td_note on caller");
+    td_note(nil, 0);
+    CHECK(atomic_load(&g_td_req_pending) == 0 && g_td_frame == 6 && g_td_done == 0 && g_td_layers == 0 &&
+          g_td_path && !strcmp(g_td_path, "/tmp/live_%d.png"),
+          "td_note applies staged live request and ignores DM_NVN_TEXDUMP=0");
+
+    // 2. Live request overrides an active DM_NVN_TEXDUMP=layers= filter and clears layer state.
+    setenv("DM_NVN_TEXDUMP", "layers=999:/tmp/layer_%d.png", 1);
+    g_td_frame = -2; g_td_done = 0; g_td_layers = 0; g_td_lcount = 0; g_td_lframe = -1;
+    g_td_path = NULL; g_td_list = nil;
+    atomic_store(&g_cur_frame, 10);
+    td_note(nil, 0);
+    CHECK(g_td_layers == 999 && g_td_frame == 10 && g_td_lframe == 10,
+          "DM_NVN_TEXDUMP=layers arms layer selector on first td_note");
+    dm_gfx_texdump_next("/tmp/override_%d.png");
+    CHECK(g_td_layers == 999 && g_td_frame == 10,
+          "staging live request leaves active layer state intact until replay thread consumes it");
+    atomic_store(&g_cur_frame, 11);
+    td_note(nil, 0);
+    CHECK(g_td_layers == 0 && g_td_lcount == 0 && g_td_lframe == -1 && g_td_frame == 11 && g_td_done == 0 &&
+          g_td_path && !strcmp(g_td_path, "/tmp/override_%d.png"),
+          "td_note clears active layers= filter when applying live request");
+
+    // 3. Live request overrides an already-completed layers= dump (g_td_done=1, g_td_lcount>=g_td_layers),
+    //    and a second staged request replaces an unconsumed one cleanly.
+    g_td_layers = 5; g_td_lcount = 12; g_td_lframe = 11; g_td_frame = 11; g_td_done = 1;
+    atomic_store(&g_cur_frame, 20);
+    dm_gfx_texdump_next("/tmp/first_%d.png");
+    dm_gfx_texdump_next("/tmp/second_%d.png");
+    atomic_store(&g_cur_frame, 21);
+    td_note(nil, 0);
+    CHECK(g_td_layers == 0 && g_td_lcount == 0 && g_td_lframe == -1 && g_td_frame == 21 && g_td_done == 0 &&
+          g_td_path && !strcmp(g_td_path, "/tmp/second_%d.png"),
+          "td_note clears completed layers= state and takes newest staged request");
+
+    // 4. Cross-thread handoff from a DM_CTL-like background pthread to the replay thread.
+    g_td_layers = 7; g_td_lcount = 3; g_td_lframe = 21; g_td_frame = 21; g_td_done = 0;
+    atomic_store(&g_cur_frame, 30);
+    pthread_t th;
+    int rc = pthread_create(&th, NULL, stage_texdump_worker, (void *)"/tmp/thread_%d.png");
+    CHECK(rc == 0, "spawn background thread to stage live texdump request");
+    if (rc == 0) pthread_join(th, NULL);
+    atomic_store(&g_cur_frame, 31);
+    td_note(nil, 0);
+    CHECK(g_td_layers == 0 && g_td_frame == 31 && g_td_done == 0 &&
+          g_td_path && !strcmp(g_td_path, "/tmp/thread_%d.png"),
+          "background-staged live texdump request applies cleanly on replay thread");
+
+    // Restore clean state for subsequent tests.
+    free(g_td_path_owned); g_td_path_owned = NULL; g_td_path = NULL;
+    g_td_list = nil; g_td_frame = -2; g_td_done = 0; g_td_layers = 0; g_td_lcount = 0; g_td_lframe = -1;
+    atomic_store(&g_cur_frame, cur_save);
+    if (env_copy) { setenv("DM_NVN_TEXDUMP", env_copy, 1); free(env_copy); }
+    else unsetenv("DM_NVN_TEXDUMP");
+}
+
 typedef struct { uint8_t p[65536]; size_t n; } chain;
 static void emit(chain *c, unsigned op, const void *a, size_t n) {
     size_t sz = (8 + n + 7) & ~7ull;
@@ -372,6 +446,20 @@ static void test_metal_texdump(void) {
     run_chain(&work);
     CHECK(g_td_lcount == 9, "DM_NVN_TEXDUMP=layers counts 6 face-split + 3 MRT slice draws identically across merge modes");
 
+    // Verify a live dm_gfx_texdump_next request overrides the active layers=999 filter and dumps frame 21.
+    char live_path[512], live_png[1024], live_raw[1048];
+    snprintf(live_path, sizeof live_path, "%s/live_%%d.png", dir);
+    dm_gfx_texdump_next(live_path);
+    atomic_store(&g_cur_frame, 21);
+    run_chain(&next);
+    atomic_store(&g_cur_frame, 22);
+    run_chain(&next);
+    snprintf(live_png, sizeof live_png, "%s/live_%d.png", dir, (int)(trig.serial * 100));
+    snprintf(live_raw, sizeof live_raw, "%s.raw", live_png);
+    const uint8_t white[4] = {255, 255, 255, 255};
+    CHECK(g_td_layers == 0 && g_td_done == 1 && file_exists(live_png) && check_raw_rgba8(live_raw, 8, white),
+          "dm_gfx_texdump_next overrides active layers= filter and dumps next frame");
+
     // Verify ks_note records joined attachment serials from pass_color_serial.
     char ks_spec[512];
     snprintf(ks_spec, sizeof ks_spec, "td_six:0:1:%s", dir);
@@ -646,6 +734,7 @@ static void test_metal_texraw(void) {
 int main(int argc, char **argv) { @autoreleasepool {
     test_target_path_cpu();
     test_pass_color_serial_cpu();
+    test_texdump_next_cpu();
     if (argc > 1 && !strcmp(argv[1], "--metal")) {
         test_metal_texdump();
         test_metal_texraw();

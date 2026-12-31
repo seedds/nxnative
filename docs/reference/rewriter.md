@@ -540,6 +540,13 @@ To enroll a cut for any game's own module:
 - **Fix:** `patch_nso.py` divides those sites between the front and back areas in proportion to their reachable padding. Individual branches still go through the checked branch encoder and fail if no suitable padding exists. Offsets and executable sections keep their existing layout.
 - **Found on:** [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) 1.26.62, with 261.8 MiB of text and 39,859 emitted hops in the completed rewrite.
 
+### A back patch area no site takes
+
+- **Symptom:** `FATAL …/main.fixups.tsv: back patch area, but BACK_OFF / BACK_LEN missing or wrong` when the host loads a freshly rewritten module, before `nnMain`.
+- **Cause:** a module with two patch areas can have every site in the front one. With large data and bss after the text, few or no padding words are in the back area's reach, so the split above gives it nothing. `patch_nso.py` still wrote `BACK_OFF` with `BACK_LEN` 0, which `loader.c` refuses.
+- **Fix:** `patch_nso.py` writes the two fields only when the back area holds code. The loader and `gen_embed.py` already treat a header without them as having no back area.
+- **Found on:** Two Point Museum for Nintendo Switch 2 (12.0.242469, 186 MB of text) and Monster Hunter Wilds (1.0.3, 239 MB of text): `back 0` in both rewrites.
+
 ## Cuts and observation gates
 
 ### Observation gates on any relocatable instruction

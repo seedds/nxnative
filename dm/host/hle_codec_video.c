@@ -64,6 +64,7 @@ typedef struct {
     struct { uint8_t *data; uint64_t size; int64_t ts; uint8_t eos; } q[CV_HOLD]; uint32_t qhead, qcount;   // the packets taken and not yet decoded, in order (copies)
     cv_times st, all;                          // decode times of the current run of CV_STAT packets and of the runs before it
     uint64_t dec_ns;                           // last packet's decode time (under mu), passed to dm_movie_picture when a buffer waited for it
+    struct { uint8_t reg, acquire, empty, release, props, request, fill; } trace;
 } cv_dec;
 
 static cv_dec *g_cv[16];
@@ -84,6 +85,14 @@ static vpx_image_t *img_copy(const vpx_image_t *im) {   // an owned I420 copy of
     return c;
 }
 
+// Separate limits under the decoder lock, so a client polling one operation cannot exhaust the trace of the other side of the exchange.
+#define CV_TRACE_LIMIT 20
+#define CV_TRACE(d, op, idx, detail, ...) do { if ((d)->trace.op) { \
+    uint32_t i_ = (idx); (d)->trace.op--; \
+    LOG("[codec] %s decoder %u: " #op "[%d] buffer=%u gen=%u filled=%d nheld=%d pcount=%u" detail, k_cv_name[(d)->codec], (d)->id, CV_TRACE_LIMIT - (d)->trace.op, i_, \
+        (d)->buf[i_].gen, (d)->buf[i_].filled, (d)->nheld, (d)->pcount, ##__VA_ARGS__); \
+} } while (0)
+
 // Sync point events (nn::syncpt::sdk): the player's worker waits on one (in a MultiWait) for the sync handle of the picture it expects. Their library is set up by the graphics
 // initialisation the host replaces, so CreateSyncPointEvent jumped through its null table (pc 0). The event type (0x80 bytes in Bananza's layout) holds a SystemEvent the host
 // binds at +0 (0x30 bytes) and the awaited handle at +0x40; an armed one is signalled when its buffer is filled
@@ -91,12 +100,13 @@ typedef struct { uint32_t magic, armed; cv_sync want; } cv_spt;
 #define SPT(e) ((cv_spt *)((uint8_t *)(e) + 0x40))
 static void *g_spt[64];   // armed events (g_spt_mu)
 static pthread_mutex_t g_spt_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool sync_reached(const cv_sync *s);
 static void spt_fire(cv_dec *d, uint32_t i) {   // buffer i of d filled: signal the events waiting for it (decoder lock held)
+    unsigned signals = 0;
     pthread_mutex_lock(&g_spt_mu);
     for (int k = 0; k < 64; k++) { void *e = g_spt[k]; cv_spt *t = e ? SPT(e) : NULL;
-        if (t && t->want.dec == d->id && t->want.idx == i && d->buf[i].filled_gen >= t->want.gen) { t->armed = 0; g_spt[k] = NULL; hle_signal_system_event(e); } }
+        if (t && t->want.dec == d->id && t->want.idx == i && d->buf[i].filled_gen >= t->want.gen) { t->armed = 0; g_spt[k] = NULL; hle_signal_system_event(e); signals++; } }
     pthread_mutex_unlock(&g_spt_mu);
+    CV_TRACE(d, fill, i, " signals=%u", signals);
 }
 static void spt_unarm(void *e) { pthread_mutex_lock(&g_spt_mu); for (int k = 0; k < 64; k++) if (g_spt[k] == e) g_spt[k] = NULL; pthread_mutex_unlock(&g_spt_mu); SPT(e)->armed = 0; }
 
@@ -299,6 +309,7 @@ static void cv_open(cv_dec *d) {   // (re)creates the codec state: a new stream 
 static void *cv_worker(void *arg);
 static Result cv_dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in, uint32_t out, const void *csd, uint64_t csd_n) {
     cv_dec *d = calloc(1, sizeof *d);
+    if (getenv("DM_MOVIE_TRACE")) memset(&d->trace, CV_TRACE_LIMIT, sizeof d->trace);
     d->magic = CV_MAGIC; d->codec = codec; d->w = w; d->h = h; pthread_mutex_init(&d->mu, NULL); pthread_cond_init(&d->work, NULL);
     if (csd && csd_n && csd_n < (1u << 20)) { d->csd = malloc((size_t)csd_n); memcpy(d->csd, csd, (size_t)csd_n); d->csd_n = (size_t)csd_n; }
     cv_open(d);
@@ -350,6 +361,7 @@ static Result cv_dec_reg(void *t, uint32_t i, void *pool, uint32_t pidx) {
     if (d->pcount < CV_BUFS) { d->pend[(d->phead + d->pcount) % CV_BUFS] = i; d->pcount++; }
     cv_drop_index(d->fifo, &d->fhead, &d->fcount, 8, i);
     if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at register %u", i);
+    CV_TRACE(d, reg, i, "");
     int before = cv_pending(d);
     fill(d, 0); ready(d, before, 0);
     pthread_mutex_unlock(&d->mu);
@@ -516,9 +528,13 @@ static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t s
 static Result cv_dec_acq(uint32_t *idx, cv_sync *sync, void *t) {
     cv_dec *d = cv_of(t); if (!d) return CV_R(2004);
     dm_host_mutex_lock(&d->mu);
-    if (!d->fcount) { pthread_mutex_unlock(&d->mu); return CV_NONE; }
+    if (!d->fcount) {
+        if (d->trace.empty) { d->trace.empty = 0; LOG("[codec] %s decoder %u: acquire empty (3604) nheld=%d pcount=%u", k_cv_name[d->codec], d->id, d->nheld, d->pcount); }
+        pthread_mutex_unlock(&d->mu); return CV_NONE;
+    }
     uint32_t i = d->fifo[d->fhead]; d->fhead = (d->fhead + 1) % 8; d->fcount--;
     *idx = i; *sync = (cv_sync){CV_SYNC, d->id, i, d->buf[i].gen};
+    CV_TRACE(d, acquire, i, "");
     pthread_mutex_unlock(&d->mu);
     return 0;
 }
@@ -529,6 +545,7 @@ static void cv_dec_rel(void *t, uint32_t i, cv_sync sync) {
     cv_drop_index(d->pend, &d->phead, &d->pcount, CV_BUFS, i);   // an unfilled buffer may still sit in pend[]
     if (d->pcount < CV_BUFS) { d->pend[(d->phead + d->pcount) % CV_BUFS] = i; d->pcount++; }
     if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at release %u", i);
+    CV_TRACE(d, release, i, "");
     int before = cv_pending(d);
     fill(d, 0); ready(d, before, 0);
     pthread_mutex_unlock(&d->mu);
@@ -537,6 +554,7 @@ static Result cv_dec_props(uint16_t *w, uint16_t *h, uint16_t *cw, uint16_t *ch,
     cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS) return CV_R(2004);
     dm_host_mutex_lock(&d->mu);
     int ok = d->buf[i].filled;
+    CV_TRACE(d, props, i, "");
     if (ok) { *w = *cw = d->buf[i].w; *h = *ch = d->buf[i].h; *ts = d->buf[i].ts; *eos = d->buf[i].eos != 0; }
     pthread_mutex_unlock(&d->mu);
     return ok ? 0 : CV_NONE;
@@ -666,17 +684,23 @@ HLE_FORCE("_ZN2nn5codec3sdk34MakeDecodeImagePreferenceForCompatEttNS0_24VideoDec
     return (cv_pref){(uint16_t)w, (uint16_t)h, fmt, mode, CV_MAGIC, {0, 0}};
 }
 // The host's sync handles signal when their buffer holds the picture of that registration or release; a handle the host did not make (another nn::gs user) reads as signalled
-static bool sync_reached(const cv_sync *s) {
+static bool sync_reached(const cv_sync *s, bool request) {
     if (s->magic != CV_SYNC) { static int once; if (!once++ && (s->magic || s->dec)) LOG("[RED] nn::codec: a sync handle the host did not make (%#x): signalled", s->magic); return true; }
     dm_host_mutex_lock(&g_cv_mu);   // held until the decoder's lock is: FinalizeVp9Decoder cannot free it in between
     cv_dec *d = s->dec && s->dec <= 16 ? g_cv[s->dec - 1] : NULL;
     bool r = true;
-    if (d && s->idx < CV_BUFS) { dm_host_mutex_lock(&d->mu); r = d->buf[s->idx].filled && d->buf[s->idx].filled_gen >= s->gen; pthread_mutex_unlock(&d->mu); }
+    if (d && s->idx < CV_BUFS) {
+        dm_host_mutex_lock(&d->mu);
+        r = d->buf[s->idx].filled && d->buf[s->idx].filled_gen >= s->gen;
+        // The worker can fire between arming the event and this recheck.
+        if (request) CV_TRACE(d, request, s->idx, " want=%u ready=%d", s->gen, r);
+        pthread_mutex_unlock(&d->mu);
+    }
     pthread_mutex_unlock(&g_cv_mu);
     return r;
 }
 HLE_FORCE("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", "decoder sync handles are the host's (hle_codec_video.c)", bool, h_gs_trywait, const cv_sync *s) {
-    return sync_reached(s);
+    return sync_reached(s, false);
 }
 HLE_FORCE("_ZN2nn6syncpt3sdk20CreateSyncPointEventEPNS1_18SyncPointEventTypeE", "a host-bound SystemEvent inside the event type", Result, h_spt_create, void *e) {
     memset(e, 0, 0x58); hle_bind_system_event(e, 0); SPT(e)->magic = CV_SYNC;
@@ -692,7 +716,7 @@ HLE_FORCE("_ZN2nn6syncpt3sdk21RequestSyncPointEventEPNS1_18SyncPointEventTypeERK
     SPT(e)->want = *s; SPT(e)->armed = 1;
     pthread_mutex_lock(&g_spt_mu); int k = 0; while (k < 64 && g_spt[k]) k++; if (k < 64) g_spt[k] = e; pthread_mutex_unlock(&g_spt_mu);
     if (k == 64) { LOG("[RED] nn::syncpt: more than 64 armed events: signalled at once"); hle_signal_system_event(e); return 0; }
-    if (sync_reached(s)) { spt_unarm(e); hle_signal_system_event(e); }
+    if (sync_reached(s, true)) { spt_unarm(e); hle_signal_system_event(e); }
     return 0;
 }
 HLE_FORCE("_ZN2nn6syncpt3sdk20CancelSyncPointEventEPNS1_18SyncPointEventTypeE", "disarms the event", void, h_spt_cancel, void *e) { spt_unarm(e); hle_clear_system_event(e); }

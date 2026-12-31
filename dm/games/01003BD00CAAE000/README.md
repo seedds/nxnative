@@ -30,3 +30,4 @@ On an Apple M6 Mac with macOS 27.2.1 and Xcode 27.2 (Metal compiler 32023.928), 
 ## Found on this game
 
 - [id Tech IDCL v13 shader archives](../../../docs/reference/shaders.md#id-tech-idcl-v13-shader-archives) — standard `0x78`-byte IDCL v13 header layout alongside Motor's `0x88`-byte v13 layout in `dm/gfx/tools/idcl.py`.
+- [Deferred inline updates reach geometry-stage mesh bindings](../../../docs/reference/rendering.md#deferred-inline-updates-reach-geometry-stage-mesh-bindings) — the original iPhone report traced smearing during movement to a stage-2 uniform update.

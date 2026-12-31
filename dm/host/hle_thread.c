@@ -604,7 +604,7 @@ static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
 
 // DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every non-idle host thread (state and frame-pointer
 // chain, symbolized by dladdr) and every guest thread once per stall: priority, core and mask, what it waits on, its last SVC and call site, and where it is (pc, lr and the
-// frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25 when it runs guest code), read with each thread suspended for a moment. At most 24
+// frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x28 when it runs guest code), read with each thread suspended for a moment. At most 24
 // stalls per run. It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
 _Atomic uint64_t dm_present_ns;   // nvn_mtl.m present_enqueue (every graphics API): when the last present was made (host monotonic ns)
 typedef struct {   // what one dump line needs, copied under G so that a thread that exits meanwhile is not read
@@ -612,7 +612,7 @@ typedef struct {   // what one dump line needs, copied under G so that a thread 
     uint64_t mask, waddr, wkey, lr;
     char name[48];
     int have, npc, guest;   // have: the registers were read; guest: pc is in a guest module
-    uint64_t x[10], pc[24];   // x0-x2, x19-x25; the pc, the lr and the frame-pointer chain
+    uint64_t x[3], saved[10], pc[24];   // x0-x2, x19-x28; the pc, the lr and the frame-pointer chain
 } hitch_t;
 // Holding G (thr_free and the exit flag need it, so no thread in the list is freed or leaves meanwhile). Between the suspend and the resume only mach calls and memory reads
 // run: no malloc, no stdio, no dladdr (the suspended thread may hold their locks). The symbols are looked up after every thread runs again
@@ -629,7 +629,8 @@ static void hitch_grab(thr_t *t, hitch_t *h) {
     if (thread_get_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) {
         uint64_t pc = __darwin_arm_thread_state64_get_pc(st), fp = __darwin_arm_thread_state64_get_fp(st);
         h->have = 1; h->guest = module_of((void *)pc) != NULL;
-        h->x[0] = st.__x[0]; h->x[1] = st.__x[1]; h->x[2] = st.__x[2]; for (int i = 19; i <= 25; i++) h->x[3 + i - 19] = st.__x[i];
+        for (int i = 0; i < 3; i++) h->x[i] = st.__x[i];
+        for (int i = 19; i <= 28; i++) h->saved[i - 19] = st.__x[i];
         h->pc[h->npc++] = pc; h->pc[h->npc++] = __darwin_arm_thread_state64_get_lr(st);
         while (h->npc < 24) {
             uint64_t fr[2]; vm_size_t got = 0; if (!fp || vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &got) || got != 16) break;
@@ -640,10 +641,10 @@ static void hitch_grab(thr_t *t, hitch_t *h) {
 }
 static void hitch_log(const hitch_t *h) {
     static const char *kinds[] = {"run", "mutex", "condvar", "address", "sync"};
-    char w[900]; size_t q = 0, n = sizeof w; w[0] = 0;
+    char w[1024]; size_t q = 0, n = sizeof w; w[0] = 0;
     if (h->have) {
         if (h->guest) { q += (size_t)snprintf(w + q, n - q, " [x0=%#llx x1=%#llx x2=%#llx", (unsigned long long)h->x[0], (unsigned long long)h->x[1], (unsigned long long)h->x[2]);
-            for (int i = 0; i < 7; i++) q += (size_t)snprintf(w + q, n - q, " x%d=%#llx", 19 + i, (unsigned long long)h->x[3 + i]);
+            for (int i = 19; i <= 28; i++) q += (size_t)snprintf(w + q, n - q, " x%d=%#llx", i, (unsigned long long)h->saved[i - 19]);
             q += (size_t)snprintf(w + q, n - q, "]"); }
         for (int k = 0, g = 0; k < h->npc && g < 8 && q < n - 80; k++) {
             uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di;

@@ -20,6 +20,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md)
 - [BRIGANDINE ABYSS](dm/games/040010002804A000/README.md) — title, Story Mode opening and first tactical hex battle tested with the Mac development build
 - [Clive Barker's Hellraiser: Revival](dm/games/04001A3028890000/README.md) — title, opening sequence and Prologue first-person gameplay tested with the Mac development build
+- [Clubhouse Games: 51 Worldwide Classics](dm/games/040047700D540000/README.md) — menus, golf and a dice game tested on the Mac
 - [Cronos: The New Dawn](dm/games/040023502410A000/README.md) — opening sequence and third-person gameplay tested with the Mac development build
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [DAVE THE DIVER – Nintendo Switch 2 Edition](dm/games/040097F018538001/README.md) — title, boat and opening Blue Hole dive tested with the Mac development build

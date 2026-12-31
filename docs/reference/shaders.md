@@ -5105,11 +5105,11 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 
 ### id Tech IDCL v13 shader archives
 
-- **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` (or `unreadable` IDCL `.resources` / `.pack` files) on an id Tech 7+ / Motor title shipping IDCL version 13 archives.
-- **Cause:** `dm/gfx/tools/idcl.py` only supported earlier IDCL container versions and header/entry layouts, missing v13's extended archive header, compression flags, and NVN2 shader / ray-tracing module payloads.
-- **Fix:** general (`engine`, `structural`) in `dm/gfx/tools/idcl.py`, `dm/gfx/tools/shader_split.py`, `dm/games/profile_guess.py`, and `scripts/build_ipa_from_nsp.py`: parse IDCL v13 headers and entry tables, extract both ordinary NVN2 shaders and NVN2 ray-tracing modules from `.resources` / `.pack` containers, and wire IDCL detection into provisional profiling and NSP splitting.
+- **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` (or `unreadable` IDCL `.resources` / `.pack` files with `IDCL directory or name tables outside the archive` or `truncated IDCL header`) on an id Tech 6 / 7+ / Motor title shipping IDCL version 13 archives.
+- **Cause:** `dm/gfx/tools/idcl.py` initially missed v13's extended `0x88`-byte Motor header (directory pointer at `+0x54`) and then assumed every `IDCL` v13 archive used that `0x88` layout, rejecting Wolfenstein: Youngblood's v13 archives that retain the standard `0x78`-byte layout (directory pointer at `+0x58`, including `0x84`-byte empty archives).
+- **Fix:** general (`engine`, `structural`) in `dm/gfx/tools/idcl.py`, `dm/gfx/tools/shader_split.py`, `dm/games/profile_guess.py`, and `scripts/build_ipa_from_nsp.py`: select Motor's `0x88`-byte v13 layout only when `+0x58` is not `0x78`, parse both standard `0x78` and extended `0x88` IDCL v13 headers and entry tables, extract NVN, ordinary NVN2, and NVN2 ray-tracing shader payloads from `.resources` / `.pack` containers, and wire IDCL detection into provisional profiling and NSP splitting.
 - **Check:** `dm/tools/tests/test_split_idcl.py`.
-- **Found on:** [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game) (`v0` / `1.0.3`): extracts 7,055 shaders (6,939 ordinary + 116 RT modules) from 400 IDCL v13 archives with 0 unreadable files.
+- **Found on:** [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game) (`v0` / `1.0.3`): extracts 7,055 shaders (6,939 ordinary + 116 RT modules) from 400 IDCL v13 archives with 0 unreadable files; [Wolfenstein: Youngblood](../../dm/games/01003BD00CAAE000/README.md#found-on-this-game) (`v393216` / `1.6`): extracts 6,627 NVN shaders (3,780 Oodle-compressed `renderProgResource` members across 4 of 53 archives) with 0 unreadable files.
 
 ### NVN2 ray-tracing sharded VFT dispatch, null SBT records, and lazy active-membership compilation
 

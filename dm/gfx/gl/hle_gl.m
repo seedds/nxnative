@@ -792,7 +792,9 @@ typedef struct { MTLPixelFormat pf; uint8_t bytes, bw, bh, kind; MTLTextureSwizz
 enum { F_RGBA8, F_BGRA8, F_SRGBA8, F_R8, F_RG8, F_L8, F_A8, F_LA8, F_RGBA16F, F_RGBA32F, F_R16F, F_RG16F, F_R32F, F_RG32F, F_RG11B10F, F_RGB10A2, F_RGBA16,
        F_D16, F_D32F, F_D32FS8, F_S8, F_BC1_RGB, F_BC1, F_BC2, F_BC3, F_BC1_SRGB, F_BC2_SRGB, F_BC3_SRGB, F_BC4, F_BC4S, F_BC5, F_BC5S, F_BC7, F_BC7_SRGB, F_BC6S, F_BC6U,
        F_ETC2_RGB8, F_ETC2_SRGB8, F_ETC2_RGB8A1, F_ETC2_SRGB8A1, F_EAC_RGBA8, F_EAC_SRGBA8, F_EAC_R11, F_EAC_R11S, F_EAC_RG11, F_EAC_RG11S,
-       F_ASTC4, F_ASTC4_SRGB, F_R16UI, F_RG32UI, F_RGBA32UI, F_RG16, F_N };
+       F_ASTC4x4, F_ASTC5x4, F_ASTC5x5, F_ASTC6x5, F_ASTC6x6, F_ASTC8x5, F_ASTC8x6, F_ASTC8x8, F_ASTC10x5, F_ASTC10x6, F_ASTC10x8, F_ASTC10x10, F_ASTC12x10, F_ASTC12x12,
+       F_ASTC4x4_SRGB, F_ASTC5x4_SRGB, F_ASTC5x5_SRGB, F_ASTC6x5_SRGB, F_ASTC6x6_SRGB, F_ASTC8x5_SRGB, F_ASTC8x6_SRGB, F_ASTC8x8_SRGB, F_ASTC10x5_SRGB, F_ASTC10x6_SRGB, F_ASTC10x8_SRGB, F_ASTC10x10_SRGB, F_ASTC12x10_SRGB, F_ASTC12x12_SRGB,
+       F_R16UI, F_RG32UI, F_RGBA32UI, F_RG16, F_N };
 static const fmt_t g_fmt[F_N] = {
     [F_RGBA8] = {MTLPixelFormatRGBA8Unorm, 4, 1, 1, K_COL, SW0, "RGBA8"}, [F_BGRA8] = {MTLPixelFormatBGRA8Unorm, 4, 1, 1, K_COL, SW0, "BGRA8"},
     [F_SRGBA8] = {MTLPixelFormatRGBA8Unorm_sRGB, 4, 1, 1, K_COL, SW0, "SRGB8_ALPHA8"},
@@ -821,7 +823,20 @@ static const fmt_t g_fmt[F_N] = {
     [F_EAC_RGBA8] = {MTLPixelFormatEAC_RGBA8, 16, 4, 4, K_BLOCK, SW0, "EAC RGBA8"}, [F_EAC_SRGBA8] = {MTLPixelFormatEAC_RGBA8_sRGB, 16, 4, 4, K_BLOCK, SW0, "EAC sRGBA8"},
     [F_EAC_R11] = {MTLPixelFormatEAC_R11Unorm, 8, 4, 4, K_BLOCK, SW0, "EAC R11"}, [F_EAC_R11S] = {MTLPixelFormatEAC_R11Snorm, 8, 4, 4, K_BLOCK, SW0, "EAC R11 signed"},
     [F_EAC_RG11] = {MTLPixelFormatEAC_RG11Unorm, 16, 4, 4, K_BLOCK, SW0, "EAC RG11"}, [F_EAC_RG11S] = {MTLPixelFormatEAC_RG11Snorm, 16, 4, 4, K_BLOCK, SW0, "EAC RG11 signed"},
-    [F_ASTC4] = {MTLPixelFormatASTC_4x4_LDR, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4"}, [F_ASTC4_SRGB] = {MTLPixelFormatASTC_4x4_sRGB, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4 sRGB"},
+    [F_ASTC4x4] = {MTLPixelFormatASTC_4x4_LDR, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4"}, [F_ASTC5x4] = {MTLPixelFormatASTC_5x4_LDR, 16, 5, 4, K_BLOCK, SW0, "ASTC 5x4"},
+    [F_ASTC5x5] = {MTLPixelFormatASTC_5x5_LDR, 16, 5, 5, K_BLOCK, SW0, "ASTC 5x5"}, [F_ASTC6x5] = {MTLPixelFormatASTC_6x5_LDR, 16, 6, 5, K_BLOCK, SW0, "ASTC 6x5"},
+    [F_ASTC6x6] = {MTLPixelFormatASTC_6x6_LDR, 16, 6, 6, K_BLOCK, SW0, "ASTC 6x6"}, [F_ASTC8x5] = {MTLPixelFormatASTC_8x5_LDR, 16, 8, 5, K_BLOCK, SW0, "ASTC 8x5"},
+    [F_ASTC8x6] = {MTLPixelFormatASTC_8x6_LDR, 16, 8, 6, K_BLOCK, SW0, "ASTC 8x6"}, [F_ASTC8x8] = {MTLPixelFormatASTC_8x8_LDR, 16, 8, 8, K_BLOCK, SW0, "ASTC 8x8"},
+    [F_ASTC10x5] = {MTLPixelFormatASTC_10x5_LDR, 16, 10, 5, K_BLOCK, SW0, "ASTC 10x5"}, [F_ASTC10x6] = {MTLPixelFormatASTC_10x6_LDR, 16, 10, 6, K_BLOCK, SW0, "ASTC 10x6"},
+    [F_ASTC10x8] = {MTLPixelFormatASTC_10x8_LDR, 16, 10, 8, K_BLOCK, SW0, "ASTC 10x8"}, [F_ASTC10x10] = {MTLPixelFormatASTC_10x10_LDR, 16, 10, 10, K_BLOCK, SW0, "ASTC 10x10"},
+    [F_ASTC12x10] = {MTLPixelFormatASTC_12x10_LDR, 16, 12, 10, K_BLOCK, SW0, "ASTC 12x10"}, [F_ASTC12x12] = {MTLPixelFormatASTC_12x12_LDR, 16, 12, 12, K_BLOCK, SW0, "ASTC 12x12"},
+    [F_ASTC4x4_SRGB] = {MTLPixelFormatASTC_4x4_sRGB, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4 sRGB"}, [F_ASTC5x4_SRGB] = {MTLPixelFormatASTC_5x4_sRGB, 16, 5, 4, K_BLOCK, SW0, "ASTC 5x4 sRGB"},
+    [F_ASTC5x5_SRGB] = {MTLPixelFormatASTC_5x5_sRGB, 16, 5, 5, K_BLOCK, SW0, "ASTC 5x5 sRGB"}, [F_ASTC6x5_SRGB] = {MTLPixelFormatASTC_6x5_sRGB, 16, 6, 5, K_BLOCK, SW0, "ASTC 6x5 sRGB"},
+    [F_ASTC6x6_SRGB] = {MTLPixelFormatASTC_6x6_sRGB, 16, 6, 6, K_BLOCK, SW0, "ASTC 6x6 sRGB"}, [F_ASTC8x5_SRGB] = {MTLPixelFormatASTC_8x5_sRGB, 16, 8, 5, K_BLOCK, SW0, "ASTC 8x5 sRGB"},
+    [F_ASTC8x6_SRGB] = {MTLPixelFormatASTC_8x6_sRGB, 16, 8, 6, K_BLOCK, SW0, "ASTC 8x6 sRGB"}, [F_ASTC8x8_SRGB] = {MTLPixelFormatASTC_8x8_sRGB, 16, 8, 8, K_BLOCK, SW0, "ASTC 8x8 sRGB"},
+    [F_ASTC10x5_SRGB] = {MTLPixelFormatASTC_10x5_sRGB, 16, 10, 5, K_BLOCK, SW0, "ASTC 10x5 sRGB"}, [F_ASTC10x6_SRGB] = {MTLPixelFormatASTC_10x6_sRGB, 16, 10, 6, K_BLOCK, SW0, "ASTC 10x6 sRGB"},
+    [F_ASTC10x8_SRGB] = {MTLPixelFormatASTC_10x8_sRGB, 16, 10, 8, K_BLOCK, SW0, "ASTC 10x8 sRGB"}, [F_ASTC10x10_SRGB] = {MTLPixelFormatASTC_10x10_sRGB, 16, 10, 10, K_BLOCK, SW0, "ASTC 10x10 sRGB"},
+    [F_ASTC12x10_SRGB] = {MTLPixelFormatASTC_12x10_sRGB, 16, 12, 10, K_BLOCK, SW0, "ASTC 12x10 sRGB"}, [F_ASTC12x12_SRGB] = {MTLPixelFormatASTC_12x12_sRGB, 16, 12, 12, K_BLOCK, SW0, "ASTC 12x12 sRGB"},
     [F_RG32UI] = {MTLPixelFormatRG32Uint, 8, 1, 1, K_COL, SW0, "RG32UI"}, [F_RGBA32UI] = {MTLPixelFormatRGBA32Uint, 16, 1, 1, K_COL, SW0, "RGBA32UI"},
     [F_R16UI] = {MTLPixelFormatR16Uint, 2, 1, 1, K_COL, SW0, "R16UI"},
 };
@@ -899,8 +914,10 @@ static int fmt_pick(GLint ifmt, GLenum format, GLenum type, int *cv) {
         case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: return F_ETC2_SRGB8A1;
         case GL_COMPRESSED_RGBA8_ETC2_EAC: return F_EAC_RGBA8;
         case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: return F_EAC_SRGBA8;
-        case GL_COMPRESSED_RGBA_ASTC_4x4: return F_ASTC4;
-        case GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4: return F_ASTC4_SRGB;
+        case GL_COMPRESSED_RGBA_ASTC_4x4 ... GL_COMPRESSED_RGBA_ASTC_4x4 + 13:
+            return F_ASTC4x4 + (ifmt - GL_COMPRESSED_RGBA_ASTC_4x4);
+        case GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 ... GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 + 13:
+            return F_ASTC4x4_SRGB + (ifmt - GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4);
     }
     return -1;
 }
@@ -2427,12 +2444,30 @@ static GLint framebuffer_component_bits(unsigned component) {
     int format = attachment_format(a);
     return format >= 0 ? g_format_bits[format][component] : 0;
 }
+// Compressed formats supported by fmt_pick (BC1-7, RGTC, ETC2/EAC, and all 14 KHR_texture_compression_astc_ldr LDR/sRGB block sizes).
+static const GLint g_compressed_fmts[] = {
+    GL_COMPRESSED_RGB_S3TC_DXT1, GL_COMPRESSED_RGBA_S3TC_DXT1, GL_COMPRESSED_RGBA_S3TC_DXT3, GL_COMPRESSED_RGBA_S3TC_DXT5,
+    GL_COMPRESSED_SRGB_S3TC_DXT1, GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1, GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3, GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5,
+    GL_COMPRESSED_RED_RGTC1, GL_COMPRESSED_SIGNED_RED_RGTC1, GL_COMPRESSED_RG_RGTC2, GL_COMPRESSED_SIGNED_RG_RGTC2,
+    GL_COMPRESSED_RGBA_BPTC_UNORM, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT,
+    GL_COMPRESSED_R11_EAC, GL_COMPRESSED_SIGNED_R11_EAC, GL_COMPRESSED_RG11_EAC, GL_COMPRESSED_SIGNED_RG11_EAC,
+    GL_COMPRESSED_RGB8_ETC2, GL_COMPRESSED_SRGB8_ETC2, GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2, GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2,
+    GL_COMPRESSED_RGBA8_ETC2_EAC, GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC,
+    GL_COMPRESSED_RGBA_ASTC_4x4, 0x93b1, 0x93b2, 0x93b3, 0x93b4, 0x93b5, 0x93b6, 0x93b7, 0x93b8, 0x93b9, 0x93ba, 0x93bb, 0x93bc, 0x93bd,
+    GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4, 0x93d1, 0x93d2, 0x93d3, 0x93d4, 0x93d5, 0x93d6, 0x93d7, 0x93d8, 0x93d9, 0x93da, 0x93db, 0x93dc, 0x93dd,
+};
+#define NCOMPRESSED_FMTS (int)(sizeof g_compressed_fmts / sizeof *g_compressed_fmts)
+
 GL(glGetIntegerv, void, GLenum p, GLint *v) {
     switch (p) {
         case GL_NUM_EXTENSIONS: *v = NEXTS; return;
         case GL_SHADER_COMPILER: *v = 1; return;   // GLSL sources are translated to Metal
         case GL_NUM_SHADER_BINARY_FORMATS: *v = 0; return;
         case GL_SHADER_BINARY_FORMATS: return;   // the list is empty
+        case 0x87fe /* NUM_PROGRAM_BINARY_FORMATS */: *v = 0; return;
+        case 0x87ff /* PROGRAM_BINARY_FORMATS */: return;   // the list is empty
+        case 0x86a2 /* NUM_COMPRESSED_TEXTURE_FORMATS */: if (v) *v = NCOMPRESSED_FMTS; return;
+        case 0x86a3 /* COMPRESSED_TEXTURE_FORMATS */: if (v) memcpy(v, g_compressed_fmts, sizeof g_compressed_fmts); return;
         case 0xd52: case 0xd53: case 0xd54: case 0xd55: case 0xd56: case 0xd57:
             *v = framebuffer_component_bits(p - 0xd52); return;   // RED_BITS through STENCIL_BITS
         case GL_MAJOR_VERSION: *v = g_ctx_es ? g_ctx_es->major : 4; return;
@@ -2459,6 +2494,8 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_MAX_TEXTURE_IMAGE_UNITS: *v = 32; return;
         case 0x8b4c: *v = 16; return;   // MAX_VERTEX_TEXTURE_IMAGE_UNITS: the slots a translated shader's table can name (gl_shaders.py)
         case 0x8871: *v = 8; return;   // MAX_TEXTURE_COORDS: the compatibility profile's texture coordinate sets
+        case 0x8a2b: case 0x8a2c: case 0x8a2d: *v = 16; return;   // MAX_VERTEX / GEOMETRY / FRAGMENT_UNIFORM_BLOCKS
+        case 0x8a2e: *v = NUBO; return;   // MAX_COMBINED_UNIFORM_BLOCKS
         case 0x8a2f: *v = NUBO; return;   // MAX_UNIFORM_BUFFER_BINDINGS
         case 0x8a30: *v = 65536; return;   // MAX_UNIFORM_BLOCK_SIZE
         case 0x8a34: *v = 256; return;   // UNIFORM_BUFFER_OFFSET_ALIGNMENT, as NVIDIA's driver reports it
@@ -2520,7 +2557,7 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
     static GLenum seen[32]; static int n;
     int known = 0; for (int i = 0; i < n; i++) known |= seen[i] == p;
     if (!known && n < 32) { seen[n++] = p; GLOG("[RED] glGetIntegerv(%#x) not implemented (0)", p); }
-    *v = 0;
+    if (v) *v = 0;
 }
 GL(glGetIntegeri_v, void, GLenum target, GLuint index, GLint *v) {
     switch (target) {
@@ -2538,7 +2575,10 @@ GL(glGetIntegeri_v, void, GLenum target, GLuint index, GLint *v) {
 }
 GL(glGetBooleanv, void, GLenum p, uint8_t *v) {
     switch (p) {
-        case GL_SHADER_BINARY_FORMATS: return;
+        case GL_SHADER_BINARY_FORMATS: case 0x87ff /* PROGRAM_BINARY_FORMATS */: return;
+        case 0x86a3 /* COMPRESSED_TEXTURE_FORMATS */:
+            if (v) for (int i = 0; i < NCOMPRESSED_FMTS; i++) v[i] = g_compressed_fmts[i] != 0;
+            return;
         case 0x0b72: *v = S.dmask; return;   // DEPTH_WRITEMASK
         case 0x0c23: for (int i = 0; i < 4; i++) v[i] = S.cmask[0] >> i & 1; return;   // COLOR_WRITEMASK
         case GL_FRAMEBUFFER_SRGB: *v = S.srgb; return;
@@ -2548,8 +2588,11 @@ GL(glGetBooleanv, void, GLenum p, uint8_t *v) {
 }
 GL(glGetFloatv, void, GLenum p, GLfloat *v) {
     switch (p) {
-        case GL_NUM_SHADER_BINARY_FORMATS: *v = 0; return;
-        case GL_SHADER_BINARY_FORMATS: return;
+        case GL_NUM_SHADER_BINARY_FORMATS: case 0x87fe /* NUM_PROGRAM_BINARY_FORMATS */: *v = 0; return;
+        case GL_SHADER_BINARY_FORMATS: case 0x87ff /* PROGRAM_BINARY_FORMATS */: return;
+        case 0x86a3 /* COMPRESSED_TEXTURE_FORMATS */:
+            if (v) for (int i = 0; i < NCOMPRESSED_FMTS; i++) v[i] = (GLfloat)g_compressed_fmts[i];
+            return;
         case 0x0b70: v[0] = S.dnear; v[1] = S.dfar; return;   // DEPTH_RANGE
         case GL_MAX_TEXTURE_LOD_BIAS: *v = 15; return;
         case GL_MAX_TEXTURE_MAX_ANISOTROPY: *v = 16; return;

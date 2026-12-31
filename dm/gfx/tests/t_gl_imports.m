@@ -4228,6 +4228,49 @@ int main(int argc, char **argv) {
         }
     assert(count > 100);
     test_rg16_upload();
+    // Program binary, uniform block, compressed texture format queries, and non-4x4 ASTC storage/upload
+    {
+        GLint v = -1;
+        h_glGetIntegerv(0x87fe, &v); assert(v == 0);   // GL_NUM_PROGRAM_BINARY_FORMATS
+        h_glGetIntegerv(0x87ff, NULL);                 // GL_PROGRAM_BINARY_FORMATS (empty list, NULL safe)
+        h_glGetIntegerv(0x8a2b, &v); assert(v == 16);  // GL_MAX_VERTEX_UNIFORM_BLOCKS
+        h_glGetIntegerv(0x8a2c, &v); assert(v == 16);  // GL_MAX_GEOMETRY_UNIFORM_BLOCKS
+        h_glGetIntegerv(0x8a2d, &v); assert(v == 16);  // GL_MAX_FRAGMENT_UNIFORM_BLOCKS
+        h_glGetIntegerv(0x8a2e, &v); assert(v == NUBO); // GL_MAX_COMBINED_UNIFORM_BLOCKS
+        GLint nfmt = 0;
+        h_glGetIntegerv(0x86a2, &nfmt); assert(nfmt == NCOMPRESSED_FMTS);
+        h_glGetIntegerv(0x86a3, NULL);                 // NULL-safe
+        GLint fmts[64] = {0};
+        assert(nfmt <= (GLint)(sizeof fmts / sizeof *fmts));
+        h_glGetIntegerv(0x86a3, fmts);
+        int has_astc65_srgb = 0, has_astc1212 = 0;
+        for (int i = 0; i < nfmt; i++) {
+            int cv = 0;
+            assert(fmt_pick(fmts[i], 0, 0, &cv) >= 0);
+            if (fmts[i] == 0x93d3) has_astc65_srgb = 1;
+            if (fmts[i] == 0x93bd) has_astc1212 = 1;
+        }
+        assert(has_astc65_srgb && has_astc1212);
+        uint8_t bfmts[64] = {0};
+        h_glGetBooleanv(0x86a3, bfmts);
+        assert(bfmts[0] == 1 && bfmts[nfmt - 1] == 1);
+        void (*tex_storage2d)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = import("glTexStorage2D");
+        void (*sub2d)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *) = import("glCompressedTexSubImage2D");
+        GLuint astc_tex = 0;
+        h_glGenTextures(1, &astc_tex); h_glBindTexture(GL_TEXTURE_2D, astc_tex);
+        tex_storage2d(GL_TEXTURE_2D, 2, 0x93d3 /* COMPRESSED_SRGB8_ALPHA8_ASTC_6x5 */, 12, 10);
+        assert(h_glGetError() == GL_NO_ERROR);
+        uint8_t astc_blocks[64];
+        for (unsigned i = 0; i < sizeof astc_blocks; i++) astc_blocks[i] = (uint8_t)(0x21 + i);
+        sub2d(GL_TEXTURE_2D, 0, 0, 0, 12, 10, 0x93d3, sizeof astc_blocks, astc_blocks);
+        assert(h_glGetError() == GL_NO_ERROR);
+        tex_t *at = tex_of(astc_tex);
+        assert(at && at->tex && at->tex.pixelFormat == MTLPixelFormatASTC_6x5_sRGB);
+        uint8_t got_astc[64] = {0};
+        [at->tex getBytes:got_astc bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 12, 10) mipmapLevel:0];
+        assert(!memcmp(got_astc, astc_blocks, sizeof astc_blocks));
+        h_glDeleteTextures(1, &astc_tex);
+    }
     assert(import("_glGetString") == import("glGetString"));
     assert(import("_glShaderSource") == import("glShaderSource"));
     assert(!hle_implements("_glMissingFunctionForTest"));

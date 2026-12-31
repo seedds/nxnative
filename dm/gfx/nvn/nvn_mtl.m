@@ -15094,7 +15094,8 @@ typedef struct {
     uint32_t tess_out_cp, tess_in_bytes, tess_md, tess_mask;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md / tess_mask: declared mode bits & presence mask (dmsh_tess.mode_bits_mask)
     uint32_t cbs_runs, ab_binst, vs_dev_gen;
     uint32_t ab_mtk_dim[3], ab_cs_dim[3];
-    uint32_t ub_fix_short[16], ub_fix_need[16];   // fixed-offset CBUF bindings with 4*fixw > 256: max short byte size ((need-1)&~255) and padded byte length
+    uint32_t ub_fix_short[16];   // largest short binding in bytes for each fixed-offset CBUF with 4*fixw > 256
+    uint16_t ub_fix_words[16];   // keep the reflected word count until the padding path needs bytes
     uint16_t tf_stride[4];
     uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader's workgroup threads and payload bytes (dmsh_meshstage.py)
     uint16_t dsr_ubo_mask, fb_texu_mask, ab_hu_mask, ab_cb_mask;
@@ -30764,7 +30765,7 @@ static __attribute__((noinline)) void ub_fix_init_sh(__unsafe_unretained NvShade
             uint32_t need = 4u * b->fixw;
             sh->ub_fix_reg[n] = (uint8_t)b->reg;
             sh->ub_fix_short[n] = (need - 1u) & ~255u;
-            sh->ub_fix_need[n] = need;
+            sh->ub_fix_words[n] = b->fixw;
             n++;
         }
     }
@@ -30802,7 +30803,7 @@ static __attribute__((noinline)) int ub_padded_prepare_sh_slow(__unsafe_unretain
     uint64_t pgen = pool_gen_cur();
     for (uint8_t i = 0; i < n; i++) {
         int reg = sh->ub_fix_reg[i];
-        uint32_t need = sh->ub_fix_need[i];
+        uint32_t need = 4u * sh->ub_fix_words[i];
         const p_bind_buf *u = &S.ubo[st][reg];
         if (!u->addr || (u->size - 1u) >= sh->ub_fix_short[i]) continue;
         if (ub_pad_cache_find(u->addr, u->size, need, pgen)) continue;

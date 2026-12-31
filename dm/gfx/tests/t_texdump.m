@@ -393,10 +393,162 @@ static void test_metal_texdump(void) {
     clean_dir(dir);
 }
 
+static void test_metal_texraw(void) {
+    mtl_init();
+    char dir[256];
+    snprintf(dir, sizeof dir, "/tmp/t_texraw_%d", (int)getpid());
+    clean_dir(dir);
+    CHECK(mkdir(dir, 0755) == 0, "create texraw temp dir");
+
+    // 1. 2D RGBA8 with 4 mips: distinct pixels per level; verify level 2 dump and out-of-range rejection.
+    MTLTextureDescriptor *d2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:YES];
+    d2.storageMode = MTLStorageModeShared;
+    id<MTLTexture> t2 = [g_dev newTextureWithDescriptor:d2];
+    CHECK(t2 != nil, "create 2D mipmapped texture for texraw");
+    if (t2) {
+        for (NSUInteger lv = 0; lv < 4; lv++) {
+            NSUInteger e = 8u >> lv;
+            uint8_t px[8 * 8 * 4];
+            for (NSUInteger i = 0; i < e * e; i++) {
+                px[i * 4 + 0] = (uint8_t)(0x10u + lv * 0x20u);
+                px[i * 4 + 1] = (uint8_t)(i + 1u);
+                px[i * 4 + 2] = (uint8_t)(0xA0u + lv);
+                px[i * 4 + 3] = 0xFFu;
+            }
+            [t2 replaceRegion:MTLRegionMake2D(0, 0, e, e) mipmapLevel:lv withBytes:px bytesPerRow:e * 4u];
+        }
+        serial_put(8201, t2);
+        char p_ok[512], p_oob[512];
+        snprintf(p_ok, sizeof p_ok, "%s/mip2.raw", dir);
+        snprintf(p_oob, sizeof p_oob, "%s/oob.raw", dir);
+        dm_gfx_texraw(8201, 2, p_ok);
+        dm_gfx_texraw(8201, 4, p_oob);
+        CHECK(!file_exists(p_oob), "texraw rejects out-of-range mip level without creating output file");
+        FILE *f = fopen(p_ok, "rb");
+        int ok = 0;
+        if (f) {
+            char hdr[128], end = 0;
+            unsigned long w = 0, h = 0, pf = 0, row = 0;
+            uint8_t data[64] = {0};
+            ok = fgets(hdr, sizeof hdr, f) &&
+                 sscanf(hdr, "%lu %lu %lu %lu%c", &w, &h, &pf, &row, &end) == 5 && end == '\n' &&
+                 w == 2 && h == 2 && pf == (unsigned long)MTLPixelFormatRGBA8Unorm && row == 32 &&
+                 fread(data, 1, sizeof data, f) == sizeof data;
+            fclose(f);
+            if (ok) {
+                const uint8_t want0[8] = {0x50, 1, 0xA2, 0xFF, 0x50, 2, 0xA2, 0xFF};
+                const uint8_t want1[8] = {0x50, 3, 0xA2, 0xFF, 0x50, 4, 0xA2, 0xFF};
+                ok = !memcmp(data, want0, 8) && !memcmp(data + 32, want1, 8);
+            }
+        }
+        CHECK(ok, "texraw dumps requested 2D mip level with exact padded header and pixels");
+        serial_del(8201);
+    }
+
+    // 2. 3D RGBA8 (4x4x4, 3 mips): level 1 shrinks depth to 2 planes.
+    MTLTextureDescriptor *d3 = [MTLTextureDescriptor new];
+    d3.textureType = MTLTextureType3D;
+    d3.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d3.width = 4; d3.height = 4; d3.depth = 4; d3.mipmapLevelCount = 3;
+    d3.storageMode = MTLStorageModeShared;
+    id<MTLTexture> t3 = [g_dev newTextureWithDescriptor:d3];
+    CHECK(t3 != nil, "create 3D mipmapped texture for texraw");
+    if (t3) {
+        uint8_t lv1[2 * 2 * 2 * 4];
+        for (NSUInteger z = 0; z < 2; z++)
+            for (NSUInteger i = 0; i < 4; i++) {
+                size_t o = (z * 4u + i) * 4u;
+                lv1[o + 0] = (uint8_t)(0x30u + z * 0x40u);
+                lv1[o + 1] = (uint8_t)(i + 1u);
+                lv1[o + 2] = 0xCCu;
+                lv1[o + 3] = 0xFFu;
+            }
+        [t3 replaceRegion:MTLRegionMake3D(0, 0, 0, 2, 2, 2) mipmapLevel:1 slice:0 withBytes:lv1 bytesPerRow:8 bytesPerImage:16];
+        serial_put(8202, t3);
+        char p3[512];
+        snprintf(p3, sizeof p3, "%s/3d_mip1.raw", dir);
+        dm_gfx_texraw(8202, 1, p3);
+        FILE *f = fopen(p3, "rb");
+        int ok = 0;
+        if (f) {
+            char hdr[128], end = 0;
+            unsigned long w = 0, h = 0, pf = 0, row = 0, ns = 0;
+            uint8_t data[128] = {0};
+            ok = fgets(hdr, sizeof hdr, f) &&
+                 sscanf(hdr, "%lu %lu %lu %lu %lu%c", &w, &h, &pf, &row, &ns, &end) == 6 && end == '\n' &&
+                 w == 2 && h == 2 && pf == (unsigned long)MTLPixelFormatRGBA8Unorm && row == 32 && ns == 2 &&
+                 fread(data, 1, sizeof data, f) == sizeof data;
+            fclose(f);
+            if (ok) {
+                const uint8_t z0r0[8] = {0x30, 1, 0xCC, 0xFF, 0x30, 2, 0xCC, 0xFF};
+                const uint8_t z1r1[8] = {0x70, 3, 0xCC, 0xFF, 0x70, 4, 0xCC, 0xFF};
+                ok = !memcmp(data, z0r0, 8) && !memcmp(data + 64 + 32, z1r1, 8);
+            }
+        }
+        CHECK(ok, "texraw shrinks 3D depth with mip level and writes every plane");
+        serial_del(8202);
+    }
+
+    // 3. 1x1 BC3 mip inside an NvPkg: row=16 holds the full 16-byte compressed block.
+    MTLTextureDescriptor *dbc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC3_RGBA width:4 height:4 mipmapped:YES];
+    dbc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tbc = [g_dev newTextureWithDescriptor:dbc];
+    CHECK(tbc != nil, "create BC3 mipmapped texture for texraw");
+    if (tbc) {
+        const uint8_t blk0[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+        const uint8_t blk2[16] = {0xA1,0xB2,0xC3,0xD4,0xE5,0xF6,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA};
+        [tbc replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:blk0 bytesPerRow:16];
+        [tbc replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:2 withBytes:blk2 bytesPerRow:16];
+        NvPkg *pk = [NvPkg new];
+        pk->tex = tbc;
+        serial_put(8203, pk);
+        char pbc[512];
+        snprintf(pbc, sizeof pbc, "%s/bc3_mip2.raw", dir);
+        dm_gfx_texraw(8203, 2, pbc);
+        FILE *f = fopen(pbc, "rb");
+        int ok = 0;
+        if (f) {
+            char hdr[128], end = 0;
+            unsigned long w = 0, h = 0, pf = 0, row = 0;
+            uint8_t data[16] = {0};
+            ok = fgets(hdr, sizeof hdr, f) &&
+                 sscanf(hdr, "%lu %lu %lu %lu%c", &w, &h, &pf, &row, &end) == 5 && end == '\n' &&
+                 w == 1 && h == 1 && pf == (unsigned long)MTLPixelFormatBC3_RGBA && row == 16 &&
+                 fread(data, 1, sizeof data, f) == sizeof data && !memcmp(data, blk2, 16);
+            fclose(f);
+        }
+        CHECK(ok, "texraw unwraps NvPkg and dumps a 1x1 BC3 mip block");
+        serial_del(8203);
+    }
+
+    // 4. Buffer texture is rejected cleanly instead of triggering a Metal blit validation error.
+    id<MTLBuffer> tb_buf = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *dtb = [MTLTextureDescriptor new];
+    dtb.textureType = MTLTextureTypeTextureBuffer;
+    dtb.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    dtb.width = 16; dtb.height = 1; dtb.depth = 1; dtb.mipmapLevelCount = 1;
+    dtb.storageMode = MTLStorageModeShared;
+    id<MTLTexture> ttb = tb_buf ? [tb_buf newTextureWithDescriptor:dtb offset:0 bytesPerRow:64] : nil;
+    CHECK(ttb != nil, "create TextureBuffer for texraw rejection check");
+    if (ttb) {
+        serial_put(8204, ttb);
+        char ptb[512];
+        snprintf(ptb, sizeof ptb, "%s/tbuf.raw", dir);
+        dm_gfx_texraw(8204, 0, ptb);
+        CHECK(!file_exists(ptb), "texraw rejects TextureBuffer without blitting or creating output file");
+        serial_del(8204);
+    }
+
+    clean_dir(dir);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     test_target_path_cpu();
     test_pass_color_serial_cpu();
-    if (argc > 1 && !strcmp(argv[1], "--metal")) test_metal_texdump();
+    if (argc > 1 && !strcmp(argv[1], "--metal")) {
+        test_metal_texdump();
+        test_metal_texraw();
+    }
     printf("t_texdump: %s (%d/%d checks)\n", failed ? "FAILED" : "ok", checks - failed, checks);
     return failed != 0;
 } }

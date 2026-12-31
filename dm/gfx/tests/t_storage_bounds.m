@@ -61,21 +61,24 @@ static id<MTLComputePipelineState> kernel_named(NSString *name) {
     if (!pso) fprintf(stderr, "%s: %s\n", name.UTF8String, error.localizedDescription.UTF8String);
     return pso;
 }
-// The binding of an address as the replay makes it (encode_args, NVN_RB_SBUFQ): the buffer that holds it and the offset there, or none, with its length table
+// As in encode_args, an address alone asks for unknown length. A sized binding across a hole binds the contiguous prefix directly.
 typedef struct { id<MTLBuffer> buf; uint64_t off; id<MTLBuffer> table, pages, later; uint32_t before, total; } binding;
 static binding bind_span(uint64_t addr, uint64_t size, uint64_t later) {
     binding b = {0}; void *mb; uint64_t mo, gpu;
     uint32_t t[DMSH_SBLEN_BYTES / sizeof(uint32_t)] = {0};
     nvn_rbind rb = {.kind = size ? NVN_RB_SBUFP : NVN_RB_SBUFQ, .sbx = SLOT + 1};
-    if (addr && mtl_gpu_addr(addr, 1, &mb, &mo, &gpu)) { b.buf = (__bridge id<MTLBuffer>)mb; b.off = mo; sblen_put(t, &rb, b.buf, mo); }
+    uint64_t len = size ? size : MTL_LEN_UNKNOWN, lo, hi;
+    if (size && mtl_pool_span(addr, &lo, &hi)) len = MIN(size, hi - addr);
+    if (addr && mtl_gpu_addr(addr, len, &mb, &mo, &gpu)) { b.buf = (__bridge id<MTLBuffer>)mb; b.off = mo; sblen_put(t, &rb, b.buf, mo); }
     else { b.buf = dummy_buf(); b.off = 0; sblen_put(t, &rb, nil, 0); }
     b.before = t[2 * SLOT]; b.total = t[2 * SLOT + 1];
+    // Resolve the later run for useResource before sbuf_sparse takes the pool generation. Making a cross-segment buffer advances it.
+    if (later && mtl_addr(later, MTL_LEN_UNKNOWN, &mb, &mo)) b.later = (__bridge id<MTLBuffer>)mb;
     if (sbuf_sparse(t, &rb, addr, size, (b.total - b.before) * 4ull)) {
         uint32_t *words = t + 2 * DMSH_SBLEN_SLOTS + 4 * SLOT;
         uint64_t address = words[0] | (uint64_t)words[1] << 32;
         for (int i = 0; i < SBUF_MAPS; i++) if (g_sbuf_maps[i].pages.gpuAddress == address) b.pages = g_sbuf_maps[i].pages;
     }
-    if (later && mtl_addr(later, 4, &mb, &mo)) b.later = (__bridge id<MTLBuffer>)mb;
     b.table = [g_dev newBufferWithBytes:t length:sizeof t options:MTLResourceStorageModeShared];
     return b;
 }
@@ -155,7 +158,10 @@ int main(void) { @autoreleasepool {
     NVNbufferAddress base = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&vp);   // an address taken first: the pool stays sparse
     map_req r = {.phys = (NVNmemoryPool *)&pp, .poff = 0, .voff = 0, .size = RUN};
     CHECK("map the run", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&vp, 1, (const NVNmappingRequest *)&r));
-    CHECK("sparse, one run", vp.vmode == 2 && vp.vp && vp.vp->nrun == 1);
+    // This 1 MiB reservation can straddle a 4 MiB segment boundary. Both pieces still form one mapped range.
+    int segments = 1 + (int)(vrun_seg_of(base, RUN - 1) - vrun_seg_of(base, 0));
+    uint64_t lo, hi;
+    CHECK("sparse, one contiguous run", vp.vmode == 2 && vp.vp && vp.vp->nrun == segments && mtl_pool_span(base, &lo, &hi) && lo == base && hi == base + RUN);
     binding s = bind_addr(base);
     CHECK("the run's buffer, from its start", s.buf && s.off == 0 && s.buf.length == RUN);
     CHECK("nothing before; the run's words in all", s.before == 0 && s.total == RUN / 4);

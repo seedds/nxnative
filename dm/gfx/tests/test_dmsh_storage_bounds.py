@@ -70,6 +70,10 @@ class StorageBounds(unittest.TestCase):
         self.assertIn('\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(', mesh)
         self.assertEqual(mesh.count('dm_sparse_off [[function_constant('), 1)
         self.assertEqual(mesh.count('if (!dm_sparse_live)'), 1)
+        many = msl + '// dmsh_sparse_storage_load(' * dmsh_rewrite.SPARSE_CALLS_MAX   # LLVM hangs inlining this many into one loop
+        self.assertIn('\nstatic __attribute__((noinline))\nuint dmsh_sparse_storage_load(', dmsh_rewrite.sparse_storage_inline(many, 'vs'))
+        self.assertIn('\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(', dmsh_rewrite.sparse_storage_inline(many, 'ms'))
+        self.assertEqual(dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.sparse_storage_inline(many, 'vs'), 'vs').count('if (!dm_sparse_live)'), 1)
         kinds = {b['kind'] for b in binds}
         self.assertIn(abi.KIND_SBLEN, kinds)
         ubo = [b for b in binds if b['kind'] == abi.KIND_SBUF_UBO]

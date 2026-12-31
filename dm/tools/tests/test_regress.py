@@ -154,7 +154,7 @@ class Regress(unittest.TestCase):
                     self.assertIn('set ' + missing + ':', result.stderr)
             self.assertEqual(list(Path(td).iterdir()), [])
 
-    def test_list_stops_without_games(self):   # as check and usage do; only list runs here, since they clean Metal's cache before they look
+    def test_list_stops_without_games(self):
         env = dict(regress.os.environ, REGRESS_ROOT='', REGRESS_GAMES='', REGRESS_SKIP='')
         with tempfile.TemporaryDirectory() as td:
             root, empty = Path(td) / 'harness', Path(td) / 'empty'; empty.mkdir()

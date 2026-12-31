@@ -1793,7 +1793,11 @@ static void test_fixed_function_caps(void) {
 // restore blending as GL_ZERO / GL_ZERO, an invalid equation and depth function, and stencil operations that zero the buffer
 static void test_state_queries(void) {
     dev_init();
-    const GLenum bsrc = S.bsrc, bdst = S.bdst, bsa = S.bsa, bda = S.bda, eqc = S.eqc, eqa = S.eqa, dfunc = S.dfunc;
+    GLenum bsrc[NGL_COLORS], bdst[NGL_COLORS], bsa[NGL_COLORS], bda[NGL_COLORS], eqc[NGL_COLORS], eqa[NGL_COLORS];
+    memcpy(bsrc, S.bsrc, sizeof bsrc); memcpy(bdst, S.bdst, sizeof bdst);
+    memcpy(bsa, S.bsa, sizeof bsa); memcpy(bda, S.bda, sizeof bda);
+    memcpy(eqc, S.eqc, sizeof eqc); memcpy(eqa, S.eqa, sizeof eqa);
+    const GLenum dfunc = S.dfunc;
     const stface_t st[2] = {S.st[0], S.st[1]};
     const GLuint bound_rb = S.rb.name;
     GLint v[4];
@@ -1843,7 +1847,7 @@ static void test_state_queries(void) {
     h_glStencilFuncSeparate(GL_BACK, (GLenum)got[14], got[15], (GLuint)got[16]);
     h_glStencilOpSeparate(GL_BACK, (GLenum)got[17], (GLenum)got[18], (GLenum)got[19]);
     h_glStencilMaskSeparate(GL_BACK, (GLuint)got[20]);
-    assert(S.bsrc == 0x302 && S.bdst == 0x303 && S.bsa == 1 && S.bda == 0x304 && S.eqc == 0x800a && S.eqa == 0x8008 && S.dfunc == 0x203);
+    assert(S.bsrc[0] == 0x302 && S.bdst[0] == 0x303 && S.bsa[0] == 1 && S.bda[0] == 0x304 && S.eqc[0] == 0x800a && S.eqa[0] == 0x8008 && S.dfunc == 0x203);
     assert(S.st[0].func == 0x202 && S.st[0].ref == 5 && S.st[0].mask == 0x0f && S.st[0].wmask == 0x3c);
     assert(S.st[0].fail == 0x1e01 && S.st[0].zfail == 0x1e02 && S.st[0].pass == 0x1e03);
     assert(S.st[1].func == 0x205 && S.st[1].ref == 7 && S.st[1].mask == 0xf0 && S.st[1].wmask == 0xc3);
@@ -1860,7 +1864,10 @@ static void test_state_queries(void) {
     h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_RGBA8);
     h_glBindRenderbuffer(GL_RENDERBUFFER, bound_rb); h_glDeleteRenderbuffers(1, &rb);
     assert(h_glGetError() == GL_NO_ERROR);
-    S.bsrc = bsrc; S.bdst = bdst; S.bsa = bsa; S.bda = bda; S.eqc = eqc; S.eqa = eqa; S.dfunc = dfunc; S.st[0] = st[0]; S.st[1] = st[1];
+    memcpy(S.bsrc, bsrc, sizeof bsrc); memcpy(S.bdst, bdst, sizeof bdst);
+    memcpy(S.bsa, bsa, sizeof bsa); memcpy(S.bda, bda, sizeof bda);
+    memcpy(S.eqc, eqc, sizeof eqc); memcpy(S.eqa, eqa, sizeof eqa);
+    S.dfunc = dfunc; S.st[0] = st[0]; S.st[1] = st[1];
     puts("GL blend, depth and stencil state queries: OK");
 }
 
@@ -4049,6 +4056,191 @@ static void test_core_gl_completeness(void) {
     puts("GL multi-bind, object queries, 10_10_10_2 vertex formats, RGB16F/32F, UBO queries and invalidation: OK");
 }
 
+static void test_indexed_blend_and_program_binary(int gpu) {
+    const uint8_t saved_blend = S.blend, saved_depth = S.depth, saved_cull = S.cull, saved_scissor = S.scissor;
+    uint8_t saved_cmask[NGL_COLORS];
+    GLenum saved_bsrc[NGL_COLORS], saved_bdst[NGL_COLORS], saved_bsa[NGL_COLORS], saved_bda[NGL_COLORS], saved_eqc[NGL_COLORS], saved_eqa[NGL_COLORS];
+    GLint saved_vp[4];
+    memcpy(saved_cmask, S.cmask, sizeof saved_cmask);
+    memcpy(saved_bsrc, S.bsrc, sizeof saved_bsrc); memcpy(saved_bdst, S.bdst, sizeof saved_bdst);
+    memcpy(saved_bsa, S.bsa, sizeof saved_bsa); memcpy(saved_bda, S.bda, sizeof saved_bda);
+    memcpy(saved_eqc, S.eqc, sizeof saved_eqc); memcpy(saved_eqa, S.eqa, sizeof saved_eqa);
+    memcpy(saved_vp, S.vp, sizeof saved_vp);
+
+    // Entry points and Khronos registry aliases (EXT_draw_buffers_indexed / ARB_draw_buffers_blend / OES_get_program_binary / KHR_debug)
+    void (*enable_i)(GLenum, GLuint) = import("glEnablei");
+    void (*disable_i)(GLenum, GLuint) = import("glDisablei");
+    uint32_t (*is_enabled_i)(GLenum, GLuint) = import("glIsEnabledi");
+    void (*bfunc_i)(GLuint, GLenum, GLenum) = import("glBlendFunci");
+    void (*bfunc_sep_i)(GLuint, GLenum, GLenum, GLenum, GLenum) = import("glBlendFuncSeparatei");
+    void (*beq_i)(GLuint, GLenum) = import("glBlendEquationi");
+    void (*beq_sep_i)(GLuint, GLenum, GLenum) = import("glBlendEquationSeparatei");
+    void (*get_bool_i)(GLenum, GLuint, uint8_t *) = import("glGetBooleani_v");
+    void (*get_prog_bin)(GLuint, GLsizei, GLsizei *, GLenum *, void *) = import("glGetProgramBinary");
+    void (*prog_bin)(GLuint, GLenum, const void *, GLsizei) = import("glProgramBinary");
+    void (*prog_param)(GLuint, GLenum, GLint) = import("glProgramParameteri");
+    assert(gl_lookup("glEnableiEXT") == (void *)enable_i && gl_lookup("glEnableIndexedEXT") == (void *)enable_i);
+    assert(gl_lookup("glDisableiEXT") == (void *)disable_i && gl_lookup("glDisableIndexedEXT") == (void *)disable_i);
+    assert(gl_lookup("glIsEnablediEXT") == (void *)is_enabled_i && gl_lookup("glIsEnabledIndexedEXT") == (void *)is_enabled_i);
+    assert(gl_lookup("glBlendFunciARB") == (void *)bfunc_i && gl_lookup("glBlendFunciEXT") == (void *)bfunc_i);
+    assert(gl_lookup("glBlendFuncSeparateiARB") == (void *)bfunc_sep_i && gl_lookup("glBlendFuncSeparateiEXT") == (void *)bfunc_sep_i);
+    assert(gl_lookup("glBlendEquationiARB") == (void *)beq_i && gl_lookup("glBlendEquationiEXT") == (void *)beq_i);
+    assert(gl_lookup("glBlendEquationSeparateiARB") == (void *)beq_sep_i && gl_lookup("glBlendEquationSeparateiEXT") == (void *)beq_sep_i);
+    assert(gl_lookup("glGetBooleanIndexedvEXT") == (void *)get_bool_i);
+    assert(gl_lookup("glGetProgramBinaryOES") == (void *)get_prog_bin && gl_lookup("glProgramBinaryOES") == (void *)prog_bin);
+    assert(gl_lookup("glProgramParameteriARB") == (void *)prog_param && gl_lookup("glProgramParameteriEXT") == (void *)prog_param);
+    assert(gl_lookup("glPushDebugGroupKHR") == gl_lookup("glPushDebugGroup") && gl_lookup("glPopDebugGroupKHR") == gl_lookup("glPopDebugGroup"));
+
+    // Indexed GL_BLEND enable/disable and non-indexed broadcast vs draw-buffer-0 queries (OpenGL 4.6 §17.3.6)
+    h_glDisable(GL_BLEND);
+    assert(S.blend == 0 && !h_glIsEnabled(GL_BLEND));
+    enable_i(GL_BLEND, 2);
+    assert(S.blend == (1u << 2) && !h_glIsEnabled(GL_BLEND) && !is_enabled_i(GL_BLEND, 0) && is_enabled_i(GL_BLEND, 2));
+    uint8_t bval = 99;
+    h_glGetBooleanv(GL_BLEND, &bval); assert(bval == 0);
+    get_bool_i(GL_BLEND, 2, &bval); assert(bval == 1);
+    h_glEnable(GL_BLEND);
+    assert(S.blend == 0xff && h_glIsEnabled(GL_BLEND));
+    disable_i(GL_BLEND, 0);
+    assert(S.blend == 0xfe && !h_glIsEnabled(GL_BLEND) && is_enabled_i(GL_BLEND, 1));
+    h_glGetBooleanv(GL_BLEND, &bval); assert(bval == 0);
+    get_bool_i(GL_BLEND, 1, &bval); assert(bval == 1);
+
+    // Indexed glColorMaski readback via glGetBooleani_v(GL_COLOR_WRITEMASK)
+    h_glColorMaski(3, 1, 0, 1, 0);
+    uint8_t cm[4] = {9, 9, 9, 9};
+    get_bool_i(0x0c23, 3, cm);
+    assert(cm[0] == 1 && cm[1] == 0 && cm[2] == 1 && cm[3] == 0);
+
+    // Per-draw-buffer blend factors and equations + glGetIntegeri_v queries
+    h_glBlendFunc(GL_ONE, GL_ZERO);
+    h_glBlendEquation(GL_FUNC_ADD);
+    bfunc_i(1, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    bfunc_sep_i(2, GL_DST_COLOR, GL_SRC_COLOR, GL_ONE, GL_ONE);
+    beq_i(1, GL_FUNC_SUBTRACT);
+    beq_sep_i(2, GL_FUNC_REVERSE_SUBTRACT, GL_MAX);
+    GLint iv = -1;
+    h_glGetIntegerv(0x80c9, &iv); assert(iv == GL_ONE);
+    h_glGetIntegeri_v(0x80c9, 1, &iv); assert(iv == GL_SRC_ALPHA);
+    h_glGetIntegeri_v(0x80c8, 1, &iv); assert(iv == GL_ONE_MINUS_SRC_ALPHA);
+    h_glGetIntegeri_v(0x80cb, 1, &iv); assert(iv == GL_SRC_ALPHA);
+    h_glGetIntegeri_v(0x80ca, 1, &iv); assert(iv == GL_ONE_MINUS_SRC_ALPHA);
+    h_glGetIntegeri_v(0x8009, 1, &iv); assert(iv == GL_FUNC_SUBTRACT);
+    h_glGetIntegeri_v(0x883d, 1, &iv); assert(iv == GL_FUNC_SUBTRACT);
+    h_glGetIntegeri_v(0x80c9, 2, &iv); assert(iv == GL_DST_COLOR);
+    h_glGetIntegeri_v(0x80c8, 2, &iv); assert(iv == GL_SRC_COLOR);
+    h_glGetIntegeri_v(0x80cb, 2, &iv); assert(iv == GL_ONE);
+    h_glGetIntegeri_v(0x80ca, 2, &iv); assert(iv == GL_ONE);
+    h_glGetIntegeri_v(0x8009, 2, &iv); assert(iv == GL_FUNC_REVERSE_SUBTRACT);
+    h_glGetIntegeri_v(0x883d, 2, &iv); assert(iv == GL_MAX);
+    assert(h_glGetError() == GL_NO_ERROR);
+
+    // Out-of-range buffer index errors
+    enable_i(GL_BLEND, NGL_COLORS); assert(h_glGetError() == GL_INVALID_VALUE);
+    disable_i(GL_BLEND, 99); assert(h_glGetError() == GL_INVALID_VALUE);
+    assert(!is_enabled_i(GL_BLEND, NGL_COLORS) && h_glGetError() == GL_INVALID_VALUE);
+    bfunc_i(NGL_COLORS, GL_ONE, GL_ZERO); assert(h_glGetError() == GL_INVALID_VALUE);
+    bfunc_sep_i(NGL_COLORS, GL_ONE, GL_ZERO, GL_ONE, GL_ZERO); assert(h_glGetError() == GL_INVALID_VALUE);
+    beq_i(NGL_COLORS, GL_FUNC_ADD); assert(h_glGetError() == GL_INVALID_VALUE);
+    beq_sep_i(NGL_COLORS, GL_FUNC_ADD, GL_FUNC_ADD); assert(h_glGetError() == GL_INVALID_VALUE);
+    h_glGetIntegeri_v(0x80c9, NGL_COLORS, &iv); assert(h_glGetError() == GL_INVALID_VALUE);
+    get_bool_i(GL_BLEND, NGL_COLORS, &bval); assert(h_glGetError() == GL_INVALID_VALUE);
+    get_bool_i(0x0c23, NGL_COLORS, cm); assert(h_glGetError() == GL_INVALID_VALUE);
+
+    // Null output pointer guards on scalar and indexed queries
+    h_glGetIntegerv(GL_VIEWPORT, NULL);
+    h_glGetIntegeri_v(0x80c9, 0, NULL);
+    h_glGetBooleanv(GL_BLEND, NULL);
+    get_bool_i(GL_BLEND, 0, NULL);
+    get_bool_i(0x0c23, 0, NULL);
+    h_glGetFloatv(GL_BLEND_COLOR, NULL);
+    assert(h_glGetError() == GL_NO_ERROR);
+
+    // Program binary queries and entry points advertise 0 binary formats so engines fall back to GLSL source
+    GLint npb = -1;
+    h_glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &npb); assert(npb == 0);
+    npb = 77;
+    h_glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, &npb); assert(npb == 77);
+    GLfloat fp = -1;
+    h_glGetFloatv(GL_NUM_PROGRAM_BINARY_FORMATS, &fp); assert(fp == 0);
+    GLuint pr = h_glCreateProgram();
+    prog_param(pr, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, 1); assert(h_glGetError() == GL_NO_ERROR);
+    prog_param(pr, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, 2); assert(h_glGetError() == GL_INVALID_VALUE);
+    prog_param(pr, 0xdead, 0); assert(h_glGetError() == GL_INVALID_ENUM);
+    GLint pbl = -1;
+    h_glGetProgramiv(pr, GL_PROGRAM_BINARY_LENGTH, &pbl); assert(pbl == 0 && h_glGetError() == GL_NO_ERROR);
+    GLsizei out_len = 99; GLenum out_fmt = 99; uint8_t dummy[8] = {0};
+    get_prog_bin(pr, -1, &out_len, &out_fmt, dummy); assert(h_glGetError() == GL_INVALID_VALUE);
+    get_prog_bin(pr, sizeof dummy, &out_len, &out_fmt, dummy); assert(h_glGetError() == GL_INVALID_OPERATION);
+    prog_of(pr)->linked = 1;
+    prog_bin(pr, 0x1234, dummy, -1); assert(h_glGetError() == GL_INVALID_VALUE && prog_of(pr)->linked == 1);
+    prog_bin(pr, 0x1234, dummy, sizeof dummy); assert(h_glGetError() == GL_INVALID_ENUM && prog_of(pr)->linked == 1);
+    prog_of(pr)->linked = 0;
+    h_glDeleteProgram(pr);
+    assert(h_glGetError() == GL_NO_ERROR);
+
+    if (gpu) {
+        // MRT draw with distinct blend enable, blend factors, and blend equations per draw buffer
+        static const char *mrt_msl =
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct FOut { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };\n"
+            "vertex float4 mrt_vs(uint vid [[vertex_id]]) { float2 p[3] = {{-1,-1},{3,-1},{-1,3}}; return float4(p[vid], 0, 1); }\n"
+            "fragment FOut mrt_fs() { return {float4(0.5, 0.25, 1.0, 0.5), float4(0.5, 0.25, 0.0, 0.5)}; }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(mrt_msl) options:nil error:&err]; assert(lib);
+        static shinfo vsi = {.key = "mrt_vs", .ub_slot = -1, .arg_slot = -1};
+        static shinfo fsi = {.key = "mrt_fs", .frag = 1, .ub_slot = -1, .arg_slot = -1};
+        GLuint vs = h_glCreateShader(GL_VERTEX_SHADER), fs = h_glCreateShader(GL_FRAGMENT_SHADER), mpr = h_glCreateProgram();
+        shader_of(vs)->si = &vsi; shader_of(vs)->fn = [lib newFunctionWithName:@"mrt_vs"];
+        shader_of(fs)->si = &fsi; shader_of(fs)->fn = [lib newFunctionWithName:@"mrt_fs"];
+        h_glAttachShader(mpr, vs); h_glAttachShader(mpr, fs); h_glLinkProgram(mpr);
+        assert(prog_of(mpr)->linked);
+
+        GLuint rts[2] = {0}, fb = 0, vao = 0;
+        h_glGenTextures(2, rts); h_glGenFramebuffers(1, &fb); h_glGenVertexArrays(1, &vao);
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        for (int i = 0; i < 2; i++) {
+            h_glBindTexture(GL_TEXTURE_2D, rts[i]);
+            h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, rts[i], 0);
+        }
+        const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1};
+        h_glDrawBuffers(2, bufs);
+        h_glViewport(0, 0, 2, 2); h_glDisable(GL_SCISSOR_TEST); h_glDisable(GL_DEPTH_TEST); h_glDisable(GL_CULL_FACE);
+        h_glColorMask(1, 1, 1, 1);
+
+        const GLfloat base_col[4] = {0.25f, 0.5f, 0.0f, 1.0f};   // (64, 128, 0, 255)
+        h_glClearBufferfv(GL_COLOR, 0, base_col);
+        h_glClearBufferfv(GL_COLOR, 1, base_col);
+        disable_i(GL_BLEND, 0);   // attachment 0 overwrites -> (128, 64, 255, 128)
+        enable_i(GL_BLEND, 1);    // attachment 1 adds RGB and keeps dst alpha -> (192, 192, 0, 255)
+        bfunc_sep_i(1, GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+        beq_sep_i(1, GL_FUNC_ADD, GL_FUNC_ADD);
+        h_glBindVertexArray(vao); h_glUseProgram(mpr);
+        h_glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        uint8_t px0[16] = {0}, px1[16] = {0};
+        h_glReadBuffer(GL_COLOR_ATTACHMENT0); h_glReadPixels(0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px0);
+        h_glReadBuffer(GL_COLOR_ATTACHMENT0 + 1); h_glReadPixels(0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px1);
+        assert(abs((int)px0[0] - 128) <= 2 && abs((int)px0[1] - 64) <= 2 && px0[2] == 255 && abs((int)px0[3] - 128) <= 2);
+        assert(abs((int)px1[0] - 192) <= 2 && abs((int)px1[1] - 192) <= 2 && px1[2] == 0 && px1[3] == 255);
+
+        h_glBindTexture(GL_TEXTURE_2D, 0);
+        h_glBindFramebuffer(GL_FRAMEBUFFER, 0); h_glBindVertexArray(0); h_glUseProgram(0);
+        h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(2, rts); h_glDeleteVertexArrays(1, &vao);
+        h_glDeleteProgram(mpr); h_glDeleteShader(vs); h_glDeleteShader(fs);
+        assert(h_glGetError() == GL_NO_ERROR);
+    }
+
+    S.blend = saved_blend; S.depth = saved_depth; S.cull = saved_cull; S.scissor = saved_scissor;
+    memcpy(S.cmask, saved_cmask, sizeof saved_cmask);
+    memcpy(S.bsrc, saved_bsrc, sizeof saved_bsrc); memcpy(S.bdst, saved_bdst, sizeof saved_bdst);
+    memcpy(S.bsa, saved_bsa, sizeof saved_bsa); memcpy(S.bda, saved_bda, sizeof saved_bda);
+    memcpy(S.eqc, saved_eqc, sizeof saved_eqc); memcpy(S.eqa, saved_eqa, sizeof saved_eqa);
+    memcpy(S.vp, saved_vp, sizeof saved_vp);
+    puts("GL indexed draw-buffer blend state and program binary stubs: OK");
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--srgb")) return test_framebuffer_srgb();
     if (argc == 2 && !strcmp(argv[1], "--capture")) return test_capture_shaders();
@@ -4207,6 +4399,7 @@ int main(int argc, char **argv) {
     test_active_attributes();
     test_uniform_block_reflection();
     test_core_gl_completeness();
+    test_indexed_blend_and_program_binary(!cpu);
     test_fate_calls();
     test_fixed_function(!cpu);
     test_clip_control(!cpu);

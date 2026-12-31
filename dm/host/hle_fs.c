@@ -1144,10 +1144,14 @@ HLE_FORCE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", "fsp-srv; save d
 }
 // The largest account save data the game may extend to (Octopath Traveler 0, SDK 19: Unreal's save system asks before its first save, about 13 minutes in; the SDK's version read the
 // fsp-srv object the host never made, SIGSEGV at GetSaveDataSizeMax+0xbc): UserAccountSaveDataSizeMax / JournalSizeMax (s64 at 0x3148 / 0x3150, clamped >= base), else
-// UserAccountSaveDataSize / JournalSize (0x3080 / 0x3088) when the title declares no separate max, else 512 MB data + 256 MB journal
+// 0 / 0 when the control data has a base size and no max (Order of the Sinking Star, SDK 22, asserts both are 0 at boot), else 512 MB data + 256 MB journal
 HLE_FORCE("_ZN2nn2fs18GetSaveDataSizeMaxEPlS1_", "fsp-srv; largest save data size from control.nacp", Result, h_fs_SaveSizeMax, int64_t *size, int64_t *journal) {
     int64_t s = 0, j = 0; const char *from = NULL;
     save_size_max_limit(0, &s, &j, &from);
+    int64_t ms = 0, mj = 0;
+    if (nacp_size_pair(0x3080, &ms, &mj) == 0 && nacp_size_pair(0x3148, &ms, &mj) != 0) {   // Horizon reports the control data's max as it is: 0 when the title declares none
+        s = j = 0; from = "the control data declares no max";
+    }
     if (size) *size = s;
     if (journal) *journal = j;
     LOG("fs save data size max: %lld bytes, journal %lld (%s)", (long long)s, (long long)j, from);

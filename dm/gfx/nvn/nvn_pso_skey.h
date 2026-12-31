@@ -71,7 +71,7 @@ static inline int pso_skey_parse(const char *hex, pso_skey *out) {
     // Reject non-zero struct padding and unknown flag values:
     // keeping them would prewarm pipelines under keys live draws can never match.
     for (size_t i = offsetof(pso_skey, fz_desc) + sizeof out->fz_desc; i < offsetof(pso_skey, k); i++) if (p[i]) return -1;
-    if (out->merged > 1 || out->fz > 1 || out->k.atest > 1 || out->k.logic > 1 || out->k.border > 1 ||
+    if (out->merged > 1 || out->fz > 1 || out->k.a2c > 1 || out->k.atest > 1 || out->k.logic > 1 || out->k.border > 1 ||
         out->k.sb_checked > 1 || out->k.gmem_wide > 1 || out->k.icb > 1 ||
         out->k.early_read_only > 1 || out->k.pool_mark_off > 1 || out->k.sparse > 2 || out->k.bias_clamp > 3) return -1;
     if (out->k.sparse == 1) out->k.sparse = 0;

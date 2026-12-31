@@ -18,21 +18,28 @@ On 2026-12-31, a windowed development run (`DM_WINDOW=1 DM_AUDIO=1 DM_METAL_HUD=
 
 ### Frame rate
 
-The game creates a `1920 × 1080` swapchain with DLSS temporal upscaling from `1280 × 720` (handled by MetalFX's temporal scaler) and sets present interval `1 → 2` at boot (`main+0x182f6ac`, native 30 fps; no frame-rate patch applied). Measured standing in Chapter 1 (cemetery, **Visit the Graves**, 1,500 frames: `22,801`–`24,300`, five consecutive 300-frame windows):
+The game creates a `1920 × 1080` swapchain with DLSS temporal upscaling from `1280 × 720` (handled by MetalFX's temporal scaler) and ships with Dragon Engine's native `uint32_t` FPS mode global (`main+0x1e07680` in `2.13`) initialized to `4` (30 fps, present interval `2` at `main+0x182f6ac`). Overriding `DM_PRESENT_INTERVAL=display` alone runs at double speed because the engine clamps `dt` up to `33,333,333 ns` in mode `4`. Instead, `fps_target 60` uses the structural [Dragon Engine FPS mode locator](../../../docs/reference/frame-rate.md#dragon-engines-native-fps-mode-global-dragon_fps_mode) (`DRAGON_FPS_MODE`, `engine`/`structural`) to switch the global to `3` (60 fps: native present interval `1`, `16,666,666 ns` minimum/fixed `dt`, pipelined present path) while preserving `DM_FPS_TARGET=30` (`4`).
 
-| Scene | Settled FPS | Frame time p50 / p95 / p99 | Submit+present p50 / p95 | GPU p50 / p95 | CPU / Energy |
+Measured standing in Chapter 1 (cemetery, **Visit the Graves**, 1,500 frames each across five consecutive 300-frame windows on Apple M6 16 GB, macOS 27.3.1, Xcode 27.3 build 27C47):
+
+| Mode / Scene | Settled FPS | Frame time p50 / p95 / p99 | Submit+present p50 / p95 | GPU p50 / p95 | CPU / Energy |
 |---|---:|---:|---:|---:|---:|
-| Chapter 1 cemetery (`1280 × 720` → `1920 × 1080` MetalFX) | 30.0 | 33.37–33.39 / 33.82–33.89 / 34.08–34.35 ms | 4.22–4.43 / 5.02–5.11 ms | 9.45–9.93 / 13.00–13.56 ms | 49–52%, 0.31–0.35 W |
+| Stock 30 fps (`DM_FPS_TARGET=0`, frames `22,801`–`24,300`, chain `75a951a8fad8`) | 30.0 | 33.37–33.39 / 33.82–33.89 / 34.08–34.35 ms | 4.22–4.43 / 5.02–5.11 ms | 9.45–9.93 / 13.00–13.56 ms | 49–52%, 0.31–0.35 W |
+| Native 60 fps (`fps_target 60`, frames `6,601`–`8,100`, chain `dae97bef2523`) | 59.6–60.0 | 16.67 / 16.91–18.42 / 17.80–19.72 ms | 2.03–2.35 / 2.64–3.31 ms | 8.55–9.21 / 9.64–10.16 ms | 67–74%, 1.13–1.46 W |
 
-Resident memory stabilized at `3,684 MB` with `1,090 MB` GPU allocated (`2,561` draws per frame).
+A paired 2.0-second straight walk (`LUp~2.0`) from the same Chapter 1 autosave spawn landed on the exact same paving-stone seam at 30 fps and native 60 fps (confirming 1.00× real-time speed), and `DM_FPS_TARGET=30` kept native 30 fps pacing (`33.33 ms` p50). In the 60 fps run, resident memory stabilized at `2,682 MB` with `939 MB` GPU allocated (`26,000` audio callbacks, `0` underruns, zero missing shaders).
 
 ### Known notes and remaining validation
 
 - **Known `[RED]` lines (no visible defect observed):**
   - `nvnCommandBufferSetFloatBlendClamp 1` logged once ([Float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), Metal platform limit).
   - Six Dragon Engine compute shaders (`cs_dof_taa_lp` `9bd8922f62d3b6dc`, `cs_cinedof_taa_q3` `b69b85dae6e347a9`, `cs_particle_vs_b_lx` `77e939b6dbda3bbb`, `cs_particle_vs_m_lx` `3bbb3eaf602c640d`, `cs_particle_vs_b_lt` `443c6422873364d7`, `cs_particle_vs_m_lt` `faad5f3b03150ca2`) issue Ampere `TLD.MS` sample-0 fetches (`texture2d_ms<float>`) on slots 129, 130, or 131 while the game binds regular 1-sample `NVN_TEXTURE_TARGET_2D` textures in DLSS/TAA mode, logging `texture type mismatch ... declares slot ... as Metal type 4, texture ID ... is type 2 ...; bound as is` once per shader/slot. Depth of field and particles rendered without visible artifacts in the tested scenes.
-- Kamurocho street exploration, combat, later chapters, minigames (including the three RomFS NROs), save reload, and iPhone/iPad remain untested. Final Mac `.app` and iOS `.ipa` builds were skipped.
+- Kamurocho street exploration, combat, later chapters, minigames (including the three RomFS NROs), and iPhone/iPad remain untested. Final Mac `.app` and iOS `.ipa` builds were skipped.
 
 ## Running on the Mac
 
 Run the [build script](../../../scripts/build_ipa_from_nsp.py) on the NUP folder with `--platform mac`, then launch the `dmhost` command it prints. On the keyboard, press **J** for **A**, **Return** for **+**, and **WASD** for the left stick.
+
+## Found on this game
+
+- [Dragon Engine's native FPS mode global (`DRAGON_FPS_MODE`)](../../../docs/reference/frame-rate.md#dragon-engines-native-fps-mode-global-dragon_fps_mode).

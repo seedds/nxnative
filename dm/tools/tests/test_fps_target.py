@@ -964,5 +964,100 @@ class CryEngineFpsTest(unittest.TestCase):
         self.assertTrue(why2.startswith('[RED] '), why2)
 
 
+class DragonEngineFpsTest(unittest.TestCase):
+    def make_image(self, *, mode_va=0xa680, init_val=4, mode_reg=8, idx_reg=19,
+                   with_t4=True, with_t5=True, with_all_imms=True, with_udiv=True,
+                   use_add=False, duplicate=False):
+        img = bytearray(END)
+        t4_va = RO + 0x110
+        t5_va = RO + 0x220
+        if with_t4:
+            struct.pack_into('<4I', img, t4_va, 8333333, 11111111, 16666666, 33333333)
+        if with_t5:
+            struct.pack_into('<5I', img, t5_va, 8333333, 8333333, 11111111, 16666666, 33333333)
+        struct.pack_into('<I', img, mode_va, init_val)
+        if duplicate:
+            struct.pack_into('<I', img, mode_va + 8, init_val)
+
+        def emit_fn(at, va, mr, ir):
+            words = []
+            p = lambda: at + len(words) * 4
+            if use_add:
+                words.extend([
+                    ADRP(mr, p(), va),
+                    0x91000000 | (mr << 5) | mr | ((va & 0xfff) << 10),   # add xM, xM, #lo
+                    0xb9400000 | (mr << 5) | mr,                           # ldr wM, [xM]
+                ])
+            else:
+                words.extend([
+                    ADRP(mr, p(), va),
+                    0xb9400000 | (mr << 5) | mr | (((va & 0xfff) // 4) << 10),  # ldr wM, [xM, #lo]
+                ])
+            # Scene-cap clamps (csel + csinc) preserving mr
+            words.extend([
+                0x1a8b0000 | (mr << 5) | mr,                               # csel wM, wM, w11, eq
+                0x1a9f8400 | (mr << 5) | mr,                               # csinc wM, wM, wzr, hi
+                0x51000400 | (mr << 5) | ir,                               # sub wIdx, wM, #1
+                0x52800f0a,                                                # mov w10, #120
+                0x52800b4a,                                                # mov w10, #90
+                0x5280078a,                                                # mov w10, #60
+            ])
+            if with_all_imms:
+                words.append(0x528003ca)                                   # mov w10, #30
+            # T4 lookup: adrp x12, t4; add x12, x12, #lo; ldr w12, [x12, wIdx, sxtw #2]
+            words.extend([
+                ADRP(12, p(), t4_va),
+                0x9100018c | ((t4_va & 0xfff) << 10),
+                0xb860d98c | (ir << 16),
+            ])
+            # T5 lookup: adrp x9, t5; add x9, x9, #lo; ldr w23, [x9, wM, sxtw #2]
+            words.extend([
+                ADRP(9, p(), t5_va),
+                0x91000129 | ((t5_va & 0xfff) << 10),
+                0xb860d937 | (mr << 16),
+            ])
+            if with_udiv:
+                words.extend([
+                    0x52800788,                                            # mov w8, #60
+                    0x1aca0914,                                            # udiv w20, w8, w10
+                ])
+            words.append(RET)
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        emit_fn(0x1000, mode_va, mode_reg, idx_reg)
+        if duplicate:
+            emit_fn(0x2000, mode_va + 8, 9, 20)
+        return bytes(img)
+
+    def test_finds_direct_add_and_shifted_registers(self):
+        got, why = fps_target.find_dragon_fps_mode(self.make_image(), TEXT, RO, DATA, END)
+        self.assertEqual(got, 0xa680, why)
+        got2, why2 = fps_target.find_dragon_fps_mode(
+            self.make_image(use_add=True, mode_reg=11, idx_reg=22, mode_va=0xa704), TEXT, RO, DATA, END
+        )
+        self.assertEqual(got2, 0xa704, why2)
+
+    def test_rejects_missing_invariants_or_bad_initial_value(self):
+        cases = (
+            ('no_t4', self.make_image(with_t4=False)),
+            ('no_t5', self.make_image(with_t5=False)),
+            ('missing_imm', self.make_image(with_all_imms=False)),
+            ('no_udiv', self.make_image(with_udiv=False)),
+            ('init_0', self.make_image(init_val=0)),
+            ('init_5', self.make_image(init_val=5)),
+        )
+        for name, img in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    fps_target.find_dragon_fps_mode(img, TEXT, RO, DATA, END),
+                    (None, ''),
+                )
+
+    def test_multiple_candidates_fail_closed(self):
+        got, why = fps_target.find_dragon_fps_mode(self.make_image(duplicate=True), TEXT, RO, DATA, END)
+        self.assertIsNone(got)
+        self.assertTrue(why.startswith('[RED] '), why)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -23,7 +23,7 @@
 // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
 // Also: a frame time in ticks as a uint32 (scale / frame rate: 19,200,000 for the Switch's 19.2 MHz system tick), a frame step in seconds as a float (1 / frame rate), and a mode
 // switch an engine reads before it takes those fields at all (written 1 at any target)
-enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8, FPS_MODE_U8, FPS_MODE_I32, CAP_SECS_F32 };
+enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8, FPS_MODE_U8, FPS_MODE_I32, DRAGON_FPS_MODE_U32, CAP_SECS_F32 };
 #define MS_MARGIN 0.5f
 static float ms_want(int fps) { return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
 typedef struct { const char *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t scale; uint32_t flag; } lock_t;   // flag: byte offset << 8 | bit mask the object must have set for the write (0: none)
@@ -370,6 +370,11 @@ static int target_row(const module_t *m, lock_t *out) {
         *out = (lock_t){ "Katana FPS mode", 0, (uint32_t)mode32, FPS_MODE_I32, 1 };
         return 1;
     }
+    uint64_t dmode = m->dragon_fps_mode;
+    if (dmode && dmode >= m->data_off && dmode <= m->guest_size - 4 && !(dmode & 3) && dmode <= UINT32_MAX) {
+        *out = (lock_t){ "Dragon Engine FPS mode", 0, (uint32_t)dmode, DRAGON_FPS_MODE_U32, 1 };
+        return 1;
+    }
     if (!m->fps_target_ptr) return 0;
     uint8_t copies = m->fps_target_copies > 1 && m->fps_target_copies <= 4 ? m->fps_target_copies : 1;
     *out = (lock_t){ "target frame rate", m->fps_target_ptr, m->fps_target_field,
@@ -661,6 +666,15 @@ void dm_fps_lock_tick(void) {
             uint64_t a = obj + L->field;
             uint32_t cur, want = target >= 120 ? 3 : target >= 60 ? 2 : 1;
             if (!rd(a, &cur, sizeof cur) || cur == want || cur > 8) continue;
+            uint32_t *p = (uint32_t *)(uintptr_t)a;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }
+            continue;
+        }
+        if (L->kind == DRAGON_FPS_MODE_U32) {
+            uint64_t a = obj + L->field;
+            uint32_t cur, want = target >= 120 ? 1 : target >= 60 ? 3 : 4;
+            if (!rd(a, &cur, sizeof cur) || cur == want || cur < 1 || cur > 4) continue;
             uint32_t *p = (uint32_t *)(uintptr_t)a;
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
             if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }

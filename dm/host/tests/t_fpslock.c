@@ -159,6 +159,42 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 106) {
+        // 106..111: Dragon Engine uint32 FPS mode enum (1=120, 2=90, 3=60, 4=30 fps, guard 1..4):
+        // 106 = 60 fps (4 -> 3, re-applied if reset to 4); 107 = 30 fps (3 -> 4);
+        // 108 = 120 fps (4 -> 1, follows hold 60 -> 3 and 120 -> 1); 109 = 0 (untouched);
+        // 110 = invalid (0 or 5) untouched; 111 = out-of-range offset ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].dragon_fps_mode = which == 111 ? len : 0x6040;
+        uint32_t *m = (uint32_t *)(base + 0x6040);
+        m[-1] = 0x55555555u; m[1] = 0xaaaaaaaau;
+        *m = which == 107 ? 3u : which == 110 ? 5u : 4u;
+        if (which == 107) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 108) setenv("DM_FPS_TARGET", "120", 1);
+        else if (which == 109) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 111));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 106) {
+            assert(*m == 3u && writes == 1);
+            *m = 4u; dm_fps_lock_tick();
+            assert(*m == 3u && writes == 2);
+        } else if (which == 107) {
+            assert(*m == 4u && writes == 1);
+        } else if (which == 108) {
+            assert(*m == 1u && writes == 1);
+            test_high = 60; dm_fps_lock_tick(); assert(*m == 3u && writes == 2);
+            test_high = 120; dm_fps_lock_tick(); assert(*m == 1u && writes == 3);
+        } else if (which == 109 || which == 111) {
+            assert(*m == 4u && writes == 0);
+        } else {
+            assert(*m == 5u && writes == 0);
+            *m = 0u; dm_fps_lock_tick();
+            assert(*m == 0u && writes == 0);
+        }
+        assert(m[-1] == 0x55555555u && m[1] == 0xaaaaaaaau);
+        munmap(base, len); return;
+    }
     if (which >= 102) {
         // 102..105: Frostbite out-of-line TypeInfo constructor registration (adrp/add x1 = rec, x0 = ti, bl):
         // 102 = mov x0, x20; 103 = direct adrp/add x0, ti; 104 = wrong record pointer in [ti] rejected; 105 = ambiguous two ti rejected.
@@ -699,7 +735,7 @@ int main(void) {
     if (!bss) { check_frostbite_bss(); _exit(0); }
     int bss_status; assert(waitpid(bss, &bss_status, 0) == bss); assert(WIFEXITED(bss_status) && WEXITSTATUS(bss_status) == 0);
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 106; i++) {
+    for (int i = 0; i < 112; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

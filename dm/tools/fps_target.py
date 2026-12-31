@@ -1809,6 +1809,190 @@ def find_cryengine_fps(img, text_end, ro_off, data_off, data_end=None):
     return (maxfps_va, period_va), desc
 
 
+def find_dragon_fps_mode(img, text_end, ro_off, data_off, data_end=None):
+    """Locate Ryu Ga Gotoku Studio's Dragon Engine uint32 FPS mode global (1=120, 2=90, 3=60, 4=30 fps).
+
+    Anchors on Dragon Engine's two nanosecond period tables in rodata:
+      T4 = (8333333, 11111111, 16666666, 33333333) indexed by (mode - 1) for min_dt clamping,
+      T5 = (8333333, 8333333, 11111111, 16666666, 33333333) indexed by mode for fixed-dt fallback.
+    Finds the single frame-clock function referencing both tables, verifies the 120/90/60/30 fps
+    immediates and 60 / fps udiv present-interval computation, and traces the mode register backward
+    through scene-cap clamps (csel/csinc) to its writable uint32 global in data (initial 1..4).
+    """
+    end_limit = len(img) if data_end is None else data_end
+    t5_pat = struct.pack('<5I', 8333333, 8333333, 11111111, 16666666, 33333333)
+    t4_pat = struct.pack('<4I', 8333333, 11111111, 16666666, 33333333)
+
+    t5_pos = img.find(t5_pat, ro_off, data_off)
+    if t5_pos < 0:
+        return None, ''
+    if img.find(t5_pat, t5_pos + 1, data_off) >= 0:
+        return None, '[RED] multiple Dragon Engine 5-entry FPS period tables qualify'
+
+    # T4 is also a suffix of T5 at t5_pos + 4; locate the standalone 4-entry table.
+    t4_hits = []
+    pos = ro_off
+    while True:
+        p = img.find(t4_pat, pos, data_off)
+        if p < 0:
+            break
+        if p != t5_pos + 4:
+            t4_hits.append(p)
+        pos = p + 4
+    if not t4_hits:
+        return None, ''
+    if len(t4_hits) > 1:
+        return None, '[RED] multiple Dragon Engine 4-entry FPS period tables qualify'
+    t4_pos = t4_hits[0]
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    rel = relocated(img)
+
+    def find_table_loads(table_va):
+        """Return [(pc, idx_reg)] for adrp+add referencing table_va followed by ldr wD, [xT, wIdx, ext #2]."""
+        tpage, tlo = table_va & ~0xfff, table_va & 0xfff
+        out = []
+        for pc in range(0, text_end - 8, 4):
+            w = word(pc)
+            if not is_adrp(w) or adrp_page(w, pc) != tpage:
+                continue
+            tr = w & 31
+            add_pc = None
+            treg = None
+            for k in range(pc + 4, min(text_end, pc + 24), 4):
+                u = word(k)
+                if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == tr and ((u >> 10) & 0xfff) == tlo:
+                    add_pc = k
+                    treg = u & 31
+                    break
+                if writes(u) == tr:
+                    break
+            if add_pc is None:
+                continue
+            for k in range(add_pc + 4, min(text_end, add_pc + 24), 4):
+                u = word(k)
+                # ldr wD, [xT, wIdx, uxtw/sxtw #2] or [xT, xIdx, lsl #2]: size=10, V=0, opc=01, bit12=1(scale)
+                if (u & 0xffe01c00) == 0xb8601800 and ((u >> 5) & 31) == treg:
+                    option = (u >> 13) & 7
+                    if option in (2, 3, 6):  # uxtw, lsl, sxtw
+                        out.append((pc, (u >> 16) & 31))
+                        break
+                if writes(u) == treg:
+                    break
+        return out
+
+    def resolve_global_load(lo, ldr_pc, base_reg, imm_bytes):
+        """Resolve a writable global address from ldr wM, [xBase, #imm_bytes] via adrp / adrp+add / GOT."""
+        r, off = base_reg, imm_bytes
+        for j in range(ldr_pc - 4, lo - 4, -4):
+            u = word(j)
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + off
+            if (u & 0xffc00000) == 0x91000000 and (u & 31) == r:
+                off += (u >> 10) & 0xfff
+                r = (u >> 5) & 31
+                continue
+            if (u & 0xffc00000) == 0xf9400000 and (u & 31) == r and off == 0:
+                got_off = ((u >> 10) & 0xfff) * 8
+                b = (u >> 5) & 31
+                for j2 in range(j - 4, lo - 4, -4):
+                    v = word(j2)
+                    if is_adrp(v) and (v & 31) == b:
+                        return rel.get(adrp_page(v, j2) + got_off)
+                    if writes(v) == b:
+                        return None
+                return None
+            if writes(u) == r:
+                return None
+        return None
+
+    t4_loads = find_table_loads(t4_pos)
+    t5_loads = find_table_loads(t5_pos)
+    if not t4_loads or not t5_loads:
+        return None, ''
+
+    cands = {}
+    for p4, idx4 in t4_loads:
+        for p5, idx5 in t5_loads:
+            if not (0 < p5 - p4 < 0x600):
+                continue
+            win_lo = max(0, p4 - 0x180)
+            win_hi = min(text_end, p5 + 0x60)
+
+            # Verify target FPS immediates (120, 90, 60, 30) and 60 / fps udiv in the same window.
+            fps_imms = set()
+            has_udiv_60 = False
+            for k in range(max(0, p4 - 0x100), win_hi, 4):
+                u = word(k)
+                z = movz_w(u)
+                if z and z[1] in (30, 60, 90, 120):
+                    fps_imms.add(z[1])
+                if k >= p5 and (u & 0xffe0fc00) == 0x1ac00800:  # udiv wD, wN, wM
+                    wn = (u >> 5) & 31
+                    for j in range(k - 4, max(p5 - 8, k - 24), -4):
+                        z2 = movz_w(word(j))
+                        if z2 and z2 == (wn, 60):
+                            has_udiv_60 = True
+                            break
+                        if writes(word(j)) == wn:
+                            break
+            if fps_imms != {30, 60, 90, 120} or not has_udiv_60:
+                continue
+
+            # Find sub wIdx4, wMode, #1 before p4 (typically right before the jump table switch).
+            sub_pc, mode_reg = None, None
+            for k in range(p4 - 4, max(-4, p4 - 0x100), -4):
+                u = word(k)
+                if (u & 0xffc00000) == 0x51000000 and (u & 31) == idx4 and ((u >> 10) & 0xfff) == 1:
+                    sub_pc = k
+                    mode_reg = (u >> 5) & 31
+                    break
+            if sub_pc is None or mode_reg != idx5:
+                continue
+
+            # Trace mode_reg backward through scene-cap csel/csinc clamps to its ldr wMode, [xBase, #imm].
+            cur_reg = mode_reg
+            for k in range(sub_pc - 4, win_lo - 4, -4):
+                u = word(k)
+                if writes(u) != cur_reg:
+                    continue
+                # csel / csinc / csinv / csneg wD, wN, wM, cond: keep tracing wN if wN == cur_reg
+                if (u & 0x3fe00800) == 0x1a800000:
+                    rn = (u >> 5) & 31
+                    rm = (u >> 16) & 31
+                    if rn == cur_reg or rm == cur_reg:
+                        continue
+                    break
+                # mov wD, wM
+                if (u & 0x7fe0ffe0) == 0x2a0003e0:
+                    rm = (u >> 16) & 31
+                    if rm != 31:
+                        cur_reg = rm
+                        continue
+                    break
+                # ldr wD, [xBase, #imm]
+                if (u & 0xffc00000) == 0xb9400000:
+                    base_reg = (u >> 5) & 31
+                    imm_b = ((u >> 10) & 0xfff) * 4
+                    va = resolve_global_load(max(0, k - 48), k, base_reg, imm_b)
+                    if va is not None and data_off <= va <= end_limit - 4 and (va & 3) == 0:
+                        if va + 4 <= len(img):
+                            init_val = struct.unpack_from('<I', img, va)[0]
+                            if init_val not in (1, 2, 3, 4):
+                                break
+                        else:
+                            init_val = 0
+                        cands[va] = init_val
+                break
+
+    if len(cands) > 1:
+        return None, '[RED] multiple Dragon Engine FPS mode globals qualify'
+    if not cands:
+        return None, ''
+    va, init_val = next(iter(cands.items()))
+    return va, f'Dragon Engine FPS mode at main+{va:#x} (initial {init_val})'
+
+
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import nso
@@ -1828,12 +2012,15 @@ if __name__ == '__main__':
                     kt, kt_why = find_katana_fps_table_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
                     if kt_why: why = kt_why
                     else:
-                        cr, cr_why = find_cryengine_fps(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
-                        if cr_why: why = cr_why
+                        dr, dr_why = find_dragon_fps_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                        if dr_why: why = dr_why
                         else:
-                            t, t_why = find_nlg_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0])
-                            if t_why: why = t_why
+                            cr, cr_why = find_cryengine_fps(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                            if cr_why: why = cr_why
                             else:
-                                c, c_why = find_criterion_timing(img, m.text_end, m.segments[2][0], len(img) + m.bss)
-                                if c_why: why = c_why
+                                t, t_why = find_nlg_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0])
+                                if t_why: why = t_why
+                                else:
+                                    c, c_why = find_criterion_timing(img, m.text_end, m.segments[2][0], len(img) + m.bss)
+                                    if c_why: why = c_why
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

@@ -326,6 +326,11 @@ FPS_MODE_I32, fps_mode_i32_why = (
     if NAME == 'main' and not HAS_FRAME_STEP and FPS_INTERVAL_U8 is None and FPS_MODE_U8 is None else (None, ''))
 if FPS_MODE_I32 is not None: print(f'{NAME}: {fps_mode_i32_why} (fps_target.py)')
 elif fps_mode_i32_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_mode_i32_why[6:]}: the host cannot write it')
+DRAGON_FPS_MODE, dragon_fps_why = (
+    fps_target.find_dragon_fps_mode(ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if NAME == 'main' and not HAS_FRAME_STEP and FPS_INTERVAL_U8 is None and FPS_MODE_U8 is None and FPS_MODE_I32 is None else (None, ''))
+if DRAGON_FPS_MODE is not None: print(f'{NAME}: {dragon_fps_why} (fps_target.py)')
+elif dragon_fps_why.startswith('[RED] '): print(f'[RED] {NAME}: {dragon_fps_why[6:]}: the host cannot write it')
 FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
     fps_target.fromsoft_flipper_table(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
     if NAME == 'main' and not HAS_FRAME_STEP else (None, 0, ''))
@@ -2728,6 +2733,7 @@ with open(P('fixups.tsv'), 'w') as f:
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
     if FPS_MODE_U8 is not None: f.write(f'# FPS_MODE_U8\t{FPS_MODE_U8:#x}\n')
     if FPS_MODE_I32 is not None: f.write(f'# FPS_MODE_I32\t{FPS_MODE_I32:#x}\n')
+    if DRAGON_FPS_MODE is not None: f.write(f'# DRAGON_FPS_MODE\t{DRAGON_FPS_MODE:#x}\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
     if NLG_LIMIT_MS is not None: f.write(f'# NLG_LIMIT_MS\t{NLG_LIMIT_MS:#x}\n')
     if CRITERION_TIMING is not None:

@@ -32039,6 +32039,13 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
     }
     return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
 }
+// The shader selects the array index. Name each possible source even when B rows are limited to the first encode.
+static __attribute__((noinline, cold)) void passdump_tex_array(int stage, const char *kind, int k, int tid, int real, int bl) {
+    if (tid < 0) return;
+    uint64_t ser = real && tid < g_ntreg ? g_treg[tid].t.serial : 0;
+    if (ser) PD("R %llu st%d %s [%d] ser=%llu", g_stat_pass, stage, kind, k, ser);
+    if (bl) PD("B %llu st%d %s [%d] tid=%d %s ser=%llu", g_stat_pass, stage, kind, k, tid, real ? "real" : "dummy", ser);
+}
 static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt, NSUInteger arg_len, int render_binding) {
     int gmem_aid = -1; id<MTLBuffer> raw_map = nil; int gml_taken = 0;   // the slot that holds the raw pool table (gmem_slot_note), and the table this block's log and table slot share
     // Fill the validated Metal layout in its submission arena, as on the patch paths. Two c2 texture/sampler pairs alone take 1,204 entries.
@@ -32047,7 +32054,8 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     #define USE(r, u) do { (void)(u); if (__builtin_expect(g_res_check_on, 0)) res_check((r), sh->key, reg); } while (0)
     // DM_NVN_PASSDUMP: on the first new encode per pass per stage, records the shader key (K) and the actual source of each binding (B: UBO address / length / first 4 floats, texture ID and serial, or "dummy")
     static uint64_t bl_pass[NVN_RESOURCE_STAGES]; static int bl_all = -1; if (bl_all < 0) bl_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;   // Record on every new encode (otherwise only the first time per pass per stage)
-    int bl = passdump() && (bl_all || g_kd_force || bl_pass[nvn_stage] != g_stat_pass);
+    int dump = passdump();
+    int bl = dump && (bl_all || g_kd_force || bl_pass[nvn_stage] != g_stat_pass);
     if (bl) { bl_pass[nvn_stage] = g_stat_pass; PD("K %llu st%d key=%s nb=%d", g_stat_pass, nvn_stage, sh->key[0] ? sh->key : sh->builtin ? sh->builtin : "?", sh->rf.nb); }
     uint32_t bmask = 0; float bk[DMSH_BORDER_SAMPLERS][4];   // the border colour block (see nvn_border.h): the twins that correct, their factors
     // The offset table (dmsh_abi.h DMSH_TBIAS_BANK), as long as the shader declares it: each buffer image's and buffer texture's element offset (tbuf_lead), an array's one per element;
@@ -32157,8 +32165,8 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                 if (t && !treg_fam_valid(tid, t)) { t = nil; trid = 0; }
                 if (t && vtt == MTLTextureTypeTextureBuffer && b->dtt == MTLTextureType2D && b->f1d) { uint64_t r2 = 0; void *rv = tbuf_rows_fast(tid, tv, b, k, tbias, &r2, &vtt, NULL); if (rv) { t = (__bridge id<MTLTexture>)rv; trid = r2; } }
                 if (t && vtt != b->dtt) { uint64_t r2 = 0; id<MTLTexture> v = tex_fit_view(tid, t, (MTLTextureType)b->dtt, &r2); t = v; trid = v ? r2 : 0; }   // a handle the shader does not pick here may be another kind
+                if (dump) passdump_tex_array(nvn_stage, "texu", k, tid, t != nil, bl);
                 if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; } else real |= 1ull << k;
-                if (bl && tid >= 0) PD("B %llu st%d texu [%d] tid=%d %s", g_stat_pass, nvn_stage, k, tid, tv ? "real" : "dummy");
                 if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) t = tbuf_shadow(tid, t, &trid);   // see tbuf_shadow
                 slots[aid + k] = trid;
                 USE(t, MTLResourceUsageRead);
@@ -32312,8 +32320,9 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                     if (t && vtt != b->dtt) { uint64_t r2 = 0; id<MTLTexture> v = tex_fit_view(tid, t, (MTLTextureType)b->dtt, &r2); t = v; trid = v ? r2 : 0; }
                     if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; }
                 }
-                if (bl && tid >= 0) PD("B %llu st%d texd [%d] tid=%d %s", g_stat_pass, nvn_stage, k, tid, tv ? "real" : "dummy");
-                if (tv && trid && trid != g_dummy_tbuf_rid[b->dpf & 3] && trid != g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]) real |= 1ull << k;
+                int bound = tv && trid && trid != g_dummy_tbuf_rid[b->dpf & 3] && trid != g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3];
+                if (bound) real |= 1ull << k;
+                if (dump) passdump_tex_array(nvn_stage, "texd", k, tid, bound, bl);
                 slots[aid + k] = trid;
                 USE(t, MTLResourceUsageRead);
             }
@@ -32378,8 +32387,8 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                 if (t && !treg_fam_valid(tid, t)) { t = nil; trid = 0; }
                 if (t && vtt == MTLTextureTypeTextureBuffer && b->dtt == MTLTextureType2D && b->f1d) { uint64_t r2 = 0; void *rv = tbuf_rows_fast(tid, tv, b, k, tbias, &r2, &vtt, NULL); if (rv) { t = (__bridge id<MTLTexture>)rv; trid = r2; } }
                 if (t && vtt != b->dtt) { uint64_t r2 = 0; id<MTLTexture> v = tex_fit_view(tid, t, (MTLTextureType)b->dtt, &r2); t = v; trid = v ? r2 : 0; }   // an element the shader does not pick here may be another kind
+                if (dump) passdump_tex_array(nvn_stage, "texa", k, tid, t != nil, bl);
                 if (!t) { t = dummy_tex(b->dtt, b->dpf); trid = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; } else if (k < 64) real |= 1ull << k;
-                if (bl && tid >= 0) PD("B %llu st%d texa [%d] tid=%d %s", g_stat_pass, nvn_stage, k, tid, tv ? "real" : "dummy");
                 if (b->dtt == (uint8_t)MTLTextureTypeTextureBuffer) {
                     if (b->tbx) { if (tbias) tbias[b->tbx - 1 + k] = tbuf_lead(tid, t); }   // in place, element k's entry (tbuf_lead; 0 for a dummy)
                     else t = tbuf_shadow(tid, t, &trid);   // see tbuf_shadow

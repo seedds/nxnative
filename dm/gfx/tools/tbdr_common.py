@@ -29,7 +29,8 @@ TBPP = {
 
 _P_BODY_RE = re.compile(r'(c\d+|d|s) ser=(\d+) fmt=(\d+) (\d+)x(\d+)(?: ms(\d+))?(?:.*? lv(\d+))?(?:.*? sl(\d+))?.*?\b(clear|load|dontcare)')
 _P_LINE_RE = re.compile(r'\[pass\] F(\d+) P (\d+) (.+)$')
-_R_LINE_RE = re.compile(r'\[pass\] F(\d+) R (\d+) st(\d+) ser=(\d+)\b')
+# An indexed binding is a possible dependency. Only scalar R rows enter the sampling estimate.
+_R_LINE_RE = re.compile(r'\[pass\] F(\d+) R (\d+) st(\d+) (?:tex[adu] \[\d+\] )?ser=(\d+)\b')
 _W_LINE_RE = re.compile(r'\[pass\] F(\d+) W (\d+) st(\d+) reg\d+ tid=\d+ real ser=([1-9]\d*)\b')
 _TRANSFER_RE = re.compile(r'\[pass\] F(\d+) (?:X ser=|T src=|T mip_batch ser=|U cpu_read ser=)(\d+)\b')
 _BUFFER_RE = re.compile(r'\[pass\] F(\d+) A (\d+) alias: (c\d+|d0|s0) [^:]*: buffer-backed\b')

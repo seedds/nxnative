@@ -170,15 +170,20 @@ int crash_fmt_addr(char *buf, size_t cap, const char *tag, uint64_t a, const mod
     }
     return snprintf(buf, cap, " %s%s%#llx", tag, sep, (unsigned long long)a);
 }
-static void crash_off_to(FILE *f, const char *tag, uint64_t a, int is_ra) {
+enum { CRASH_FIELD = 256 };
+static char *crash_field(FILE *f, char buf[CRASH_FIELD], const char *tag, uint64_t a, int is_ra) {
     module_t *m = module_of((void *)a);
     Dl_info di;
     // Return addresses point one instruction past the call (bl/blr); for a noreturn call at the end of a function
     // (die/abort, diag_abort), a lands at +0 of the next symbol in .text, so look up a - 1 for host symbolization.
     int have = !m && dladdr((void *)(is_ra && a ? a - 1 : a), &di);
-    char b[256];
-    crash_fmt_addr(b, sizeof b, tag, a, m, have ? &di : NULL);
-    fputs(b, f);
+    crash_fmt_addr(buf, CRASH_FIELD, tag, a, m, have ? &di : NULL);
+    fputs(buf, f);
+    return buf + strlen(buf);
+}
+static void crash_off_to(FILE *f, const char *tag, uint64_t a, int is_ra) {
+    char b[CRASH_FIELD];
+    crash_field(f, b, tag, a, is_ra);
 }
 void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
 #define off crash_off
@@ -305,7 +310,13 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
     funlockfile(stderr);
     fprintf(stderr, "[dm] CRASH sig=%d", sig);
-    off("addr", (uint64_t)si->si_addr); off("pc", uc->uc_mcontext->__ss.__pc); crash_off_to(stderr, "lr", uc->uc_mcontext->__ss.__lr, 1);
+    // A log tail can contain only other threads (#4760). Save each field as we print it. Only the owner in crash_gate reaches here.
+    static char tail[64 + 3 * CRASH_FIELD];
+    snprintf(tail, 64, "[dm] end of crash dump: sig=%d", sig);
+    char *end = crash_field(stderr, tail + strlen(tail), "addr", (uint64_t)si->si_addr, 0);
+    end = crash_field(stderr, end, "pc", uc->uc_mcontext->__ss.__pc, 0);
+    end = crash_field(stderr, end, "lr", uc->uc_mcontext->__ss.__lr, 1);
+    *end++ = '\n';
     fprintf(stderr, " sp=%#llx\n", uc->uc_mcontext->__ss.__sp);
     for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? "\n" : " ");
     fprintf(stderr, "\n");
@@ -349,6 +360,8 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
     dm_vm_census(stderr);
     if (g_dump_hook) g_dump_hook();
+    // Avoid acquiring the stderr lock or resolving symbols again after inspecting the other threads.
+    if (write(STDERR_FILENO, tail, (size_t)(end - tail)) < 0) {}
     _exit(128 + sig);
 }
 // The signal alternate stack is per thread: every guest thread must call this when it starts running (only then can the crash state be printed on the alternate stack on a stack overflow)

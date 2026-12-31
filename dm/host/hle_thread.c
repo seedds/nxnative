@@ -1341,8 +1341,8 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
     if (me->srun_svc != me->nsvc || now - me->spin_ret > SPIN_GAP_NS) me->srun_t0 = now;   // a new wait
     me->srun_svc = me->nsvc; me->nspin++;
     if (site != me->spin_site || !me->spin_mod) { const module_t *m = module_of((void *)gate); me->spin_mod = m ? m->name : "?"; me->spin_site = site; }
-    if (g_spin_on && now - me->srun_t0 >= g_spin_poll_ns) { me->nyield++; yield_for(me, now - me->srun_t0, 0); }
-    me->spin_ret = now_ns();
+    if (g_spin_on && now - me->srun_t0 >= g_spin_poll_ns) { me->nyield++; yield_for(me, now - me->srun_t0, 0); me->spin_ret = now_ns(); }
+    else me->spin_ret = now;
 }
 // Pure clock-polling spin loops (cntpct_el0 / svc GetSystemTick with no YieldThread or spin-wait gate):
 // a guest loop that polls the system counter without yielding burns a host core and, on fast Apple Silicon, can read

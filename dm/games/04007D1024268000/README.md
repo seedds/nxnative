@@ -25,7 +25,8 @@ Measured standing in Chapter 1 (cemetery, **Visit the Graves**, 1,500 frames eac
 | Mode / Scene | Settled FPS | Frame time p50 / p95 / p99 | Submit+present p50 / p95 | GPU p50 / p95 | CPU / Energy |
 |---|---:|---:|---:|---:|---:|
 | Stock 30 fps (`DM_FPS_TARGET=0`, frames `22,801`–`24,300`, chain `75a951a8fad8`) | 30.0 | 33.37–33.39 / 33.82–33.89 / 34.08–34.35 ms | 4.22–4.43 / 5.02–5.11 ms | 9.45–9.93 / 13.00–13.56 ms | 49–52%, 0.31–0.35 W |
-| Native 60 fps (`fps_target 60`, frames `6,601`–`8,100`, chain `dae97bef2523`) | 59.6–60.0 | 16.67 / 16.91–18.42 / 17.80–19.72 ms | 2.03–2.35 / 2.64–3.31 ms | 8.55–9.21 / 9.64–10.16 ms | 67–74%, 1.13–1.46 W |
+| Native 60 fps (`fps_target 60`, baseline, frames `6,601`–`8,100`, chain `dae97bef2523`) | 59.6–60.0 | 16.67 / 16.91–18.42 / 17.80–19.72 ms | 2.03–2.35 / 2.64–3.31 ms | 8.55–9.21 / 9.64–10.16 ms | 67–74%, 1.13–1.46 W |
+| Native 60 fps (`fps_target 60`, post-optimization, frames `4,200`–`4,500`, chain `dae97bef2523`) | 60.0 | 16.66 / 16.84–16.87 / 17.09–17.24 ms | 1.79 / 2.54 ms | 7.97–8.01 / 8.94–8.99 ms | 111 passes, 93/316 MB att. |
 
 A paired 2.0-second straight walk (`LUp~2.0`) from the same Chapter 1 autosave spawn landed on the exact same paving-stone seam at 30 fps and native 60 fps (confirming 1.00× real-time speed), and `DM_FPS_TARGET=30` kept native 30 fps pacing (`33.33 ms` p50). In the 60 fps run, resident memory stabilized at `2,682 MB` with `939 MB` GPU allocated (`26,000` audio callbacks, `0` underruns, zero missing shaders).
 
@@ -43,3 +44,4 @@ Run the [build script](../../../scripts/build_ipa_from_nsp.py) on the NUP folder
 ## Found on this game
 
 - [Dragon Engine's native FPS mode global (`DRAGON_FPS_MODE`)](../../../docs/reference/frame-rate.md#dragon-engines-native-fps-mode-global-dragon_fps_mode).
+- [Lazy `OP_CLEAR_TEX` folding, deferred unused target switches, 3-vertex strip load elision, and replay hot-path overhead](../../../docs/reference/frame-rate.md#lazy-op_clear_tex-folding-deferred-unused-target-switches-3-vertex-strip-load-elision-and-replay-hot-path-overhead).

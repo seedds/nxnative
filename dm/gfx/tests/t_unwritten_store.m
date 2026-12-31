@@ -655,7 +655,8 @@ int main(int argc,char **argv) { @autoreleasepool {
             // 1: UBO scale=0.5 (partial coverage) -> keeps load
             // 2: UBO pending GPU write hazard -> keeps load
             // 3: indexed fullscreen quad strip -> elides load
-            for (int variant = 0; variant < 4; variant++) {
+            // 4: indexed 3-vertex fullscreen triangle strip -> elides load
+            for (int variant = 0; variant < 5; variant++) {
                 static uint64_t f3 = 2000; mtl_set_frame(++f3);
                 state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
                 S.ds = (ds_st){0};
@@ -675,7 +676,7 @@ int main(int argc,char **argv) { @autoreleasepool {
                 code.pr = (p_bind_program){&pe_prog, 3};
                 code.draw_h = (op_hdr){OP_DRAW_IDX, sizeof(op_hdr) + sizeof(p_draw_idx)};
                 code.draw = (p_draw_idx){
-                    .prim = variant == 3 ? NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP : NVN_DRAW_PRIMITIVE_TRIANGLES,
+                    .prim = (variant == 3 || variant == 4) ? NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP : NVN_DRAW_PRIMITIVE_TRIANGLES,
                     .itype = 1, .count = variant == 3 ? 4 : 3, .instances = 1,
                     .ibuf = (uint64_t)(uintptr_t)ib,
                 };
@@ -688,7 +689,7 @@ int main(int argc,char **argv) { @autoreleasepool {
                 [blit() copyFromTexture:tex_mtl(&color) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
                 CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pos_expr load elision submission completes");
                 const uint8_t *px = rb.contents;
-                if (variant == 0 || variant == 3) {
+                if (variant == 0 || variant == 3 || variant == 4) {
                     CHECK(loaded == 0, "opaque indexed pos_expr fullscreen draw elides color attachment load");
                     int all_red = 1; for (int i = 0; i < 64; i++) all_red &= (px[4*i]==255 && px[4*i+1]==0 && px[4*i+2]==0 && px[4*i+3]==255);
                     CHECK(all_red, "opaque indexed pos_expr fullscreen draw writes all 64 pixels");

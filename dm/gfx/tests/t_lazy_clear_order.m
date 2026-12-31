@@ -787,6 +787,47 @@ static void color_clean_clear_elision(void) {
     mtl_tex_release(&c); mtl_tex_release(&other);
 }
 
+static void clear_tex_lazy_fold(void) {
+    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99895,
+        .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+    MTLTextureDescriptor *d = tex_desc(&t, 0); d.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+    CHECK(mt != nil, "clear_tex lazy fold target allocates");
+    if (!mt) return;
+    res_add(mt); mtl_tex_init(&t); serial_put(t.serial, mt);
+    const size_t snap_off = (sizeof(p_clear_tex) + 7) & ~(size_t)7;
+    nops = 0;
+    p_clear_tex *cl = op(OP_CLEAR_TEX, snap_off + sizeof(tex_t));
+    tex_t *snap = (void *)((uint8_t *)cl + snap_off);
+    *snap = t;
+    *cl = (p_clear_tex){.tex = snap, .r = {0, 0, 0, 8, 8, 1}, .mask = 0xf, .c.f = {0.25f, 0.5f, 0.75f, 1.0f}};
+    p_set_rt *rt = op(OP_SET_RT, sizeof(p_set_rt));
+    rt->n = 1; rt->color[0] = &t;
+    // Partial scissor clear after OP_SET_RT opens the render pass on t and should adopt the waiting OP_CLEAR_TEX clear.
+    p_scissor *sc = op(OP_SCISSOR, sizeof(p_scissor));
+    *sc = (p_scissor){0, 0, 4, 8};
+    p_clear_color *cc = op(OP_CLEAR_COLOR, sizeof(p_clear_color));
+    *cc = (p_clear_color){.index = 0, .mask = 0xf, .rgba = {1.0f, 0.0f, 0.0f, 1.0f}};
+    op(OP_END, 0);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+    int enc0 = g_cm_enc;
+    mtl_exec(ops);
+    mtl_lc_stats(&t1, &l1);
+    CHECK(t1 - t0 == 1 && l1 - l0 == 0, "whole-level OP_CLEAR_TEX folds into the following render pass");
+    CHECK(g_cm_enc == enc0 + 1, "folded OP_CLEAR_TEX + render pass uses 1 encoder");
+    id<MTLBuffer> out = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared]; res_add(out);
+    enc_b_copy_texture_buffer(blit(), mt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, 0, 256, 2048);
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "clear_tex lazy fold completes cleanly");
+    int ok = 1;
+    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+        const uint8_t *px = (const uint8_t *)out.contents + y * 256 + x * 4;
+        if (x < 4) ok &= px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255;
+        else ok &= abs(px[0] - 64) <= 1 && abs(px[1] - 128) <= 1 && abs(px[2] - 191) <= 1 && px[3] == 255;
+    }
+    CHECK(ok, "clear_tex lazy fold preserves clear colour outside scissored region and writes inside");
+    mtl_tex_release(&t);
+}
 int main(void) { @autoreleasepool {
     mtl_init();
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
@@ -926,6 +967,7 @@ int main(void) { @autoreleasepool {
     pending_clear_before_clear_tex_and_b2t();
     rt_dims_defers_materialization();
     color_clean_clear_elision();
+    clear_tex_lazy_fold();
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

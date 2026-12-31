@@ -670,6 +670,27 @@ int main(void) { @autoreleasepool {
     leading_subset(&pg,&green_pg,lib,pr->sh[0]);
     large_render_area(&pg,&green_pg,&t);
     subviewport_4k_and_ds_cc(&pg,&green_pg);
+    // Non-empty unused target switch + ORDER_FRAGMENTS|INVALIDATE_TEXTURE barrier (0x12) keeps the open pass
+    // when the original targets are rebound, while ORDER_PRIMITIVES lands the deferred target switch.
+    for (int full_bar = 0; full_bar < 2; full_bar++) {
+        chain c = {0};
+        p_set_rt rt = {.n = 1}; rt.color[0] = &t;
+        p_set_rt other = {.n = 1}; other.color[0] = &cp;
+        p_bind_program bind = {&pg, 3};
+        p_scissor left = {.w = 4, .h = 8}, right = {.x = 4, .w = 4, .h = 8};
+        emit(&c, OP_SET_RT, &rt, sizeof rt); emit(&c, OP_BIND_PROGRAM, &bind, sizeof bind);
+        emit(&c, OP_SCISSOR, &left, sizeof left); triangle(&c);
+        emit(&c, OP_SET_RT, &other, sizeof other);
+        uint32_t bits = full_bar ? NVN_BARRIER_ORDER_PRIMITIVES_BIT : (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        emit(&c, OP_BARRIER, &bits, sizeof bits);
+        emit(&c, OP_SET_RT, &rt, sizeof rt);
+        emit(&c, OP_SCISSOR, &right, sizeof right); triangle(&c);
+        uint64_t before = g_stat_pass; run(&c);
+        CHECK(g_stat_pass - before == (full_bar || !rtc_on() || !unb_on() ? 2 : 1),
+              full_bar ? "ORDER_PRIMITIVES barrier lands deferred non-empty target switch"
+                       : "unused non-empty target switch + fragment/texture barrier continues one pass");
+        pixels(&t, 255, 0, "non-empty deferred target switch writes both halves of original target");
+    }
     mtl_tex_release(&t); mtl_tex_release(&cp);
     mtl_tex_release(&depth); mtl_tex_release(&other);
     printf("render target unbind: %d checks, %d failed\n",checks,failed); return failed!=0;

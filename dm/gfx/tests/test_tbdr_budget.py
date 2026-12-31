@@ -148,6 +148,14 @@ class TbdrAnalysisTools(unittest.TestCase):
         out = self._run_tool('tbdr_store_dead.py', log)
         self.assertIn('frame 30: attachment stores 3, 13.0 MB; provably unneeded 1, 4.0 MB (31%)', out)
 
+    def test_store_dead_keeps_presented_snapshot_source(self):
+        log = '''[pass] F30 P 1 c0 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 X ser=3 snapshot=2305843009213693953
+[pass] F31 P 2 c0 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+'''
+        out = self._run_tool('tbdr_store_dead.py', log)
+        self.assertIn('frame 30: attachment stores 1, 4.0 MB; provably unneeded 0, 0.0 MB (0%)', out)
+
     def test_prefixed_mtl_rows_stencil_only_and_empty_logs(self):
         log = '''12:00:00 [pass] F40 P 1 c0 ser=10 fmt=70 1000x1000 ms1 lv0 sl0 load mtl=0xdeadbeef
 12:00:00 [pass] F40 P 1 s ser=11 fmt=260 1000x1000 load (stencil only)

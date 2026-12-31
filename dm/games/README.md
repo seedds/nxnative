@@ -341,6 +341,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hyrule Warriors: Age of Imprisonment](04003F40232DE000/README.md) | `04003F40232DE000` | v196608 (Switch 2) | 20.5.15 (Ounce) | Koei Tecmo's KTGL | NVN2 | — |
 | [Hyrule Warriors: Definitive Edition](0100AE00096EA000/README.md) | `0100AE00096EA000` | 1.0.1 | 3.5.1 | Koei Tecmo's KTGL | NVN | — |
 | [I am an Air Traffic Controller AIRPORT HERO Centrair 20TH ANNIVERSARY](01004D8020468000/README.md) | `01004D8020468000` | 1.0.7 (Mac Stage 1 verified) | 18.3.2 | Unity 2022.3.33f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](01004D8020468000/README.md#frame-rate) |
+| [I am an Airtraffic Controller AIRPORT HERO HANEDA ALLSTARS](01002EE01BAE0000/README.md) | `01002EE01BAE0000` | 1.0.10 (Mac Stage 1 verified) | 15.3.2 | Unity 2021.3.20f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](01002EE01BAE0000/README.md#frame-rate) |
 | [Iconoclasts](0100BC60099FE000/README.md) | `0100BC60099FE000` | 1.15p | 5.3.0 | its own engine | NVN | — |
 | [Ikaruga](01009F20086A0000/README.md) | `01009F20086A0000` | 1.0.2 (Mac Chapter 1 verified) | 3.5.0 | Treasure's engine, NintendoWare Atk | NVN | — |
 | [Immortals Fenyx Rising](01004A600EC0A000/README.md) | `01004A600EC0A000` | 1.3.4 (Mac prologue verified) | 10.4.0 | Ubisoft Anvil, Havok, Wwise | NVN | [60 fps target](01004A600EC0A000/README.md#frame-rate) |

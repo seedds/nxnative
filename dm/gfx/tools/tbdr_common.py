@@ -77,7 +77,7 @@ def parse_buffer_attachment(line):
 
 def parse_texture_read(line):
     """Return (frame, render pass or None, serial) for a possible read of the texture."""
-    # W records a storage image binding without the shader's access mode. It can be read-only.
+    # Older W rows omit access. Even a write-only image can leave part of the texture intact.
     m = _R_LINE_RE.search(line) or _W_LINE_RE.search(line)
     if m:
         frame, p, stage, ser = map(int, m.groups())

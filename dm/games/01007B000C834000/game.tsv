@@ -1,0 +1,34 @@
+# Asphalt 9: Legends 3.2.2d (Switch v1638400). Gameloft Jet Engine, OpenGL ES 3.2 (EGL), Nintendo SDK 14.3.0.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01007B000C834000
+program_id	01007B000C834000
+
+# ---- App ----
+name	Asphalt 9: Legends
+ipa	Asphalt9Legends.ipa
+app_category	public.app-category.racing-games
+
+# ---- Versions ----
+build	v1638400	3.2.2d	main=f2a11058e7cc8b53363092dc42dd0df6	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v1638400
+shader_versions	v1638400
+
+# ---- Files ----
+# The host supplies EGL and OpenGL ES; subsdk0 (NintendoSDK_OpenGL) and subsdk1 (NintendoSDK_Vulkan) are not loaded.
+modules	main sdk
+romfs_marker	main.pack
+zip_store	.pack:.metallib
+
+# ---- Memory ----
+# The NPDM declares 4 MiB of system resource. The 3.14 GiB startup heap fits the 3.25 GiB heap region.
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x400000
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	Asphalt 9: Legends shaders

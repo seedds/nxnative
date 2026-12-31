@@ -90,6 +90,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Arcade Archives TETRIS THE ABSOLUTE THE GRAND MASTER 2 PLUS](0100EE601A408000/README.md) | `0100EE601A408000` | 1.0.1 (Mac tested) | 14.3.0 | HAMSTER's Arcade Archives emulator | NVN | — |
 | [ARMS](01009B500007C000/README.md) | `01009B500007C000` | 5.5.1 (Mac opening verified) | 4.4.3 | Nintendo EPD (sead / agl / gsys) | NVN | — |
 | [art of rally](0100A88012504000/README.md) | `0100A88012504000` | 1.1.9 (Mac opening verified) | 13.3.2 | Unity 2019.4.40f1 IL2CPP, FMOD | NVN | — |
+| [Asphalt 9: Legends](01007B000C834000/README.md) | `01007B000C834000` | 3.2.2d (Mac Offline Mode race verified) | 14.3.0 | Gameloft Jet Engine | OpenGL ES | — |
 | [Assassin's Creed III Remastered](01007F600B134000/README.md) | `01007F600B134000` | 1.0.0 (provisional Mac profile) | 5.4.0 | Ubisoft Scimitar / Anvil | NVN | [60 fps target](01007F600B134000/README.md#frame-rate) |
 | [Assassin's Creed Shadows](04008150213A2000/README.md) | `04008150213A2000` | 1.0.21 (Switch 2, Mac opening verified) | 21.4.3 (Ounce) | Ubisoft Anvil, Havok, Wwise, Oodle, DLSS | NVN2 | 60 fps target |
 | [Assassin's Creed The Ezio Collection](0100670014482000/README.md) | `0100670014482000` | 1.3 (partial Mac validation) | 11.4.3 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN | [60 fps target](0100670014482000/README.md#frame-rate), <!-- frame-rate-note --> [Revelations and The Lost Archive 60 fps target](0100670014482000/README.md#frame-rate) |

@@ -53,11 +53,12 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `game` → `host` | `runtime` | present snapshots | rendering | kept: 97 of 98 profiles run cleanly with DM_PRESENT_SNAP=0; enabling snapshots host-wide adds up to 1 frame of latency, 2 extra swapchain textures + GPU copies, and disables late latch, standing-frame drain, DM_PRESENT_SCREEN, and 60 Hz windowed links at 30 fps (2026-12-15) | checked: Breath of the Wild measured on iPhone 17 Pro Max (74 ms vs 46–60 ms without) and audited against nvn_mtl.m late latch, drain, and 30 fps windowed 60 Hz link paths (2026-12-15) | 1 | `present_snap`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | keeps a 2-image swapchain from idling between frames on iPhone 17 Pro Max (Breath of the Wild 30 → 60 fps), at the cost of extra memory and display latency |
 | `build` → `engine` | `fixed` | Halley audio output readiness | race | kept: the base game has a different implementation. This cut covers the verified update | checked: Wargroove 2.1.7: failing and successful starts traced through both sides of StartAudioOut | 1 | [Wargroove](../../dm/games/01000F0002BB6000/README.md) | the audio worker relies on its engine-owned started flag. A host audio API cannot publish that flag for the engine |
 | `build` → `game` | `fixed` | 60 fps frame step (112 sites) | frame rate | kept: 1.0.1 (2019) is the last update; a function match would serve no other build of this game | checked: nso_fnmap of its 112 sites into those four mains (2026-11-09) | 1 | [ASTRAL CHAIN](../../dm/games/01007300020FA000/README.md) | the game's own clock and timers (a community 60 fps mod on the host's frame step). PlatinumGames' other games do not share them: none of its 15 functions has an exact match in Bayonetta, Bayonetta 2, Bayonetta 3 or NieR:Automata |
+| `build` → `game` | `fixed` | BusinessLogicAdapter falls back to built-in A9-business.gdb when save gamedb.bin is missing or stale | runtime | kept: 3.2.2d (v1638400) is the final pre-Unite Switch 1 Asphalt 9 update verified here; a structural locator for readStateFromDisk can be added if an earlier update is registered | checked: Asphalt 9: Legends 3.2.2d (v1638400) on Mac with both a missing save://gamedb.bin and a stale v3.0.3a gamedb.bin (schema 0x239c738d4741b46b vs 0x26f561d41c4ec3f0), reaching Offline Mode, 3D garage, and a full Himalayas race | 1 | [Asphalt 9: Legends](../../dm/games/01007B000C834000/README.md) | BusinessLogicAdapter::readStateFromDisk requires save://gamedb.bin matching the current Clara binary schema hash before offering Offline Mode when Gameloft servers are unreachable; falling back to the built-in /business-logic/A9-business.claraproject/|/A9-business.gdb allows offline play with an existing synced user_state.bin and config.bin, including saves whose gamedb.bin came from an older update |
 | `build` → `game` | `fixed` | Hagi coroutine stack region 1 GB → 64 MB | memory | kept: 1.1.4 is the last update; a match over Hagi would serve no other build of this game | checked: the final build 1.1.4 (the only one the profile packs), 2026-11-04 | 1 | [Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md) | a size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot |
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 97 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 97 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -67,6 +68,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding | Locator |
 |---|---|---|---|---|---|---|---|
 | [Advance Wars 1+2: Re-Boot Camp](#advance-wars-12-re-boot-camp) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Asphalt 9: Legends](#asphalt-9-legends) | 0 | 0 | 1 | 0 | 0 | `build` → `game` | `fixed` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` | `fixed` |
 | [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [Batman: Arkham Knight](#batman-arkham-knight) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
@@ -173,6 +175,15 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: 1.0.0 selector disassembly, stock and patched Troop Orders on Mac, rewrite with a synthetic build ID: Advance Wars battle map renders at 60 fps. Advance Wars chooses to render every second Unity update in its map mode. The host sees a one-refresh present interval, and Unity honors the requested render interval.
 
 - **function-matched** (`fingerprint`, `main` of builds without CUTS): Advance Wars battle map renders at 60 fps: 1 function, 1 cut
+
+### Asphalt 9: Legends
+
+[Asphalt 9: Legends](../../dm/games/01007B000C834000/README.md), `01007B000C834000`, [patches.py](../../dm/games/01007B000C834000/patches.py).
+
+- **`build` → `game`**, runtime, kept: 3.2.2d (v1638400) is the final pre-Unite Switch 1 Asphalt 9 update verified here; a structural locator for readStateFromDisk can be added if an earlier update is registered, checked: Asphalt 9: Legends 3.2.2d (v1638400) on Mac with both a missing save://gamedb.bin and a stale v3.0.3a gamedb.bin (schema 0x239c738d4741b46b vs 0x26f561d41c4ec3f0), reaching Offline Mode, 3D garage, and a full Himalayas race: BusinessLogicAdapter falls back to built-in A9-business.gdb when save gamedb.bin is missing or stale. BusinessLogicAdapter::readStateFromDisk requires save://gamedb.bin matching the current Clara binary schema hash before offering Offline Mode when Gameloft servers are unreachable; falling back to the built-in /business-logic/A9-business.claraproject/|/A9-business.gdb allows offline play with an existing synced user_state.bin and config.bin, including saves whose gamedb.bin came from an older update
+
+- **3.2.2d `main`** `f2a11058…` ([patches.py:34](../../dm/games/01007B000C834000/patches.py#L34))
+  - stub `+0x166c698`: BusinessLogicAdapter falls back to built-in A9-business.gdb when save gamedb.bin is missing or stale
 
 ### ASTRAL CHAIN
 

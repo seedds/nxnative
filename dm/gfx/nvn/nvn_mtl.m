@@ -1483,7 +1483,7 @@ static void shader_missing_note(const char *key) {
 // How far a pool entry's buffer reaches (BIG_MIN / sparse segmentation): REACH_WHOLE a large pool's whole-pool buffer; REACH_END to its pool's end (an ordinary pool, or a chunk that reaches the end);
 // REACH_SHORT a chunk or segmented sparse run that ends before its contiguous pool does (answers only lookups with a known length in pc_holds); REACH_SPAN a cross-segment zero-copy buffer over contiguous sparse segments
 enum { REACH_WHOLE, REACH_END, REACH_SHORT, REACH_SPAN };
-typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; const uint8_t *cpu; uint64_t gpu; const void *key; int res; uint64_t born; uintptr_t end; int reach; uint32_t n_tex_reads, n_other; uint64_t blen; uint32_t flags; int gmem_skip; uint8_t shcode; } pool_ent;   // res: already in the residency set (on demand, see pool_res); born: when it was added (ns); end: where the buffer ends, reach: how far that is (a large pool's chunk or sparse segment); n_tex_reads / n_other: lookups by texture uploads / by anything else (mem_census); blen: buf.length cached when the buffer is created; flags: NVN memory pool flags (diagnostic); gmem_skip: 1 when gmem_map excluded this texture-only or shader-code-only pool; shcode: 1 once nvnProgramSetShaders placed shader code in this SHADER_CODE pool
+typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; const void *key; int res; uint64_t born; uintptr_t end; int reach; uint32_t n_tex_reads, n_other; uint64_t blen; uint32_t flags; int gmem_skip; uint8_t shcode; } pool_ent;   // res: already in the residency set (on demand, see pool_res); born: when it was added (ns); end: where the buffer ends, reach: how far that is (a large pool's chunk or sparse segment); n_tex_reads / n_other: lookups by texture uploads / by anything else (mem_census); blen: buf.length cached when the buffer is created; flags: NVN memory pool flags (diagnostic); gmem_skip: 1 when gmem_map excluded this texture-only or shader-code-only pool; shcode: 1 once nvnProgramSetShaders placed shader code in this SHADER_CODE pool
 static pool_ent *g_pools; static int g_npool, g_cap;
 static int *g_pidx; static uintptr_t *g_pidx_maxhi; static int g_pidx_cap;
 static int g_pidx_ok, g_plast = -1, g_nspan;   // whether the address→pool index is valid, the last hit (pool_find), count of REACH_SPAN entries
@@ -1706,7 +1706,7 @@ static NSHashTable *g_dead_pools;
 enum { PC_BITS = 10, PC_RECENT = 8 };
 static _Atomic uint64_t g_pool_gen = 1;
 static _Atomic uint64_t g_vbuf_gen = 1;   // bumped on g_vbuf mutations; invalidates only virtual-pool MTL_LEN_UNKNOWN lookups in pc_holds without forcing gmem_map rebuilds
-typedef struct { uintptr_t lo, hi, base; __unsafe_unretained id<MTLBuffer> buf; const uint8_t *cpu; uint64_t gpu, blen, vbuf_gen; uintptr_t end; int reach; uint32_t flags; uint8_t whole_ord; } pc_ent;
+typedef struct { uintptr_t lo, hi, base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu, blen, vbuf_gen; uintptr_t end; int reach; uint32_t flags; uint8_t whole_ord; } pc_ent;
 // A second table direct-mapped by 64 KB region (w), looked at after the last hit: a pool of megabytes is found from any page of a region already seen, where the page table needs each of its
 // pages seen once and, with 1,024 slots, kept, so a game binding from thousands of pools kept falling through to g_mu and the pool index (pool_held;
 // docs/reference/frame-rate.md, "Pool lookups by page missed with thousands of pools"). Pools that share a region take turns in its slot and are found in the page table as before.
@@ -1762,7 +1762,7 @@ static void pc_put_ex(int i, uint64_t addr, uintptr_t lo, uintptr_t hi, uintptr_
     if (T->gen != gen) { T->last = (pc_ent){0}; memset(T->r, 0, sizeof T->r); memset(T->e, 0, sizeof T->e); memset(T->w, 0, sizeof T->w); T->gen = gen; }
     uint64_t vgen = ((g_pools[i].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (g_pools[i].reach == REACH_SHORT && reach == REACH_END))
                     ? atomic_load_explicit(&g_vbuf_gen, memory_order_relaxed) : 0;
-    pc_ent c = {lo, hi, g_pools[i].base, g_pools[i].buf, g_pools[i].cpu, g_pools[i].gpu, g_pools[i].blen, vgen, end, reach, g_pools[i].flags, (uint8_t)(whole_ord != 0)};
+    pc_ent c = {lo, hi, g_pools[i].base, g_pools[i].buf, g_pools[i].gpu, g_pools[i].blen, vgen, end, reach, g_pools[i].flags, (uint8_t)(whole_ord != 0)};
     T->last = c; T->e[pc_slot(addr)] = c; T->w[pc_slot_w(addr)] = c; T->r[T->next++ % PC_RECENT] = c;
 }
 static void pc_put(int i, uint64_t addr) {
@@ -2525,7 +2525,6 @@ static void pool_materialize(pool_ent *p) {   // caller holds g_mu
     id<MTLBuffer> buf = pool_buf_made(p->key, p->hi - p->lo, p->base, end);
     [g_keep addObject:buf];
     p->buf = buf;
-    p->cpu = (const uint8_t *)buf.contents;
     p->gpu = buf.gpuAddress;
     p->blen = buf.length;
 }
@@ -2550,7 +2549,7 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the per-thread caches are invalid (pool_find, pc_get)
-    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, NULL, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0, 0};   // buffer materialized on first residency (pool_res / gmem_map)
+    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0, 0};   // buffer materialized on first residency (pool_res / gmem_map)
     pidx_insert_locked(g_npool - 1);
     g_pool_adds++;
 }
@@ -2715,7 +2714,7 @@ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end, int r
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
-    g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, (const uint8_t *)buf.contents, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 0, 0};
+    g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 0, 0};
     [g_keep addObject:buf];
     return g_npool - 1;
 }
@@ -2890,7 +2889,7 @@ static int vspan_get_locked(uintptr_t lo, uintptr_t hi) {
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
     g_nspan++;
-    g_pools[g_npool++] = (pool_ent){lo, hi, a, buf, (const uint8_t *)buf.contents, buf.gpuAddress, NULL, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), hi, REACH_SPAN, 0, 0, buf.length, NVN_MEMORY_POOL_FLAGS_VIRTUAL, 0, 0};
+    g_pools[g_npool++] = (pool_ent){lo, hi, a, buf, buf.gpuAddress, NULL, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), hi, REACH_SPAN, 0, 0, buf.length, NVN_MEMORY_POOL_FLAGS_VIRTUAL, 0, 0};
     [g_keep addObject:buf];
     return g_npool - 1;
 }
@@ -3122,16 +3121,6 @@ static int mtl_lookup_why(uint64_t addr, uint64_t len, const char *why, void **b
 }
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     return mtl_lookup_why(addr, len, NULL, buf, off, NULL, NULL);
-}
-static inline const uint8_t *mtl_cpu_addr(uint64_t addr, uint64_t len) {
-    const pc_ent *c = pc_get(addr, len);
-    if (__builtin_expect(c != NULL, 1)) return c->cpu ? c->cpu + (addr - c->base) : NULL;
-    void *mb; uint64_t mo;
-    if (!mtl_addr(addr, len, &mb, &mo)) return NULL;
-    c = pc_get(addr, len);
-    if (c) return c->cpu ? c->cpu + (addr - c->base) : NULL;
-    const uint8_t *src = [(__bridge id<MTLBuffer>)mb contents];
-    return src ? src + mo : NULL;
 }
 int mtl_gpu_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off, uint64_t *gpu) {
     return mtl_lookup_why(addr, len, NULL, buf, off, gpu, NULL);
@@ -19037,9 +19026,13 @@ static const uint8_t *index_cpu_view_(const p_draw_idx *di, int after_drain) {
     if (nvn_sparse_read_alias(addr, end)) {
         if (!after_drain || g_pend_over || !drw_valid() || drw_hits_backing(addr, bytes) || index_reports_pending(addr, bytes)) return NULL;
     } else if (pend_hits(addr, bytes) || g_sbw_over || sbw_hits(addr, end) || hw_sub_hits(addr, end) || gw_live(addr, end)) return NULL;
-    const uint8_t *src = mtl_cpu_addr(addr, bytes);
-    if (!src || !nvn_host_readable(addr, bytes)) return NULL;
-    return src;
+    // As in ubo_read, the pool wraps the guest bytes in place. Asking for buf.contents even once at creation
+    // makes ARC retain the buffer until the creating thread drains its autorelease pool, possibly past the last fence.
+    if (__builtin_expect(!pc_get(addr, bytes), 0)) {
+        void *mb; uint64_t mo;
+        if (!mtl_addr(addr, bytes, &mb, &mo)) return NULL;
+    }
+    return nvn_host_readable(addr, bytes) ? (const uint8_t *)(uintptr_t)addr : NULL;
 }
 static const uint8_t *index_cpu_view(const p_draw_idx *di) { return index_cpu_view_(di, 0); }
 // A failed full-stream lookup can recover a prefix for a direct indexed draw when the CPU can see the same indices the GPU will read.

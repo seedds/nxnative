@@ -9,7 +9,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
     static class Optimizer
     {
-        public static void RunPass(ref TransformContext context, bool hasGlobalWrite)
+        public static void RunPass(ref TransformContext context, bool hasGlobalWrite, bool isMain = false)
         {
             NarrowDirectedFmulRz(context.Blocks, context.Stage);
 
@@ -36,6 +36,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 DirectCbeWrites.RunPass(context.Blocks, context.Definitions, context.GpuAccessor);
                 RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+            }
+
+            // nxnative: NVN2 inline Ampere fragment shader interlock (SR_ORDERING_TICKET + c[0][0x650] counter buffer -> FSIBegin / raster_order_group)
+            if (context.Ampere && context.Stage == ShaderStage.Fragment && context.UsedFeatures.HasFlag(FeatureFlags.OrderingTicket))
+            {
+                if (AmpereInterlock.RunPass(context.Blocks, isMain))
+                {
+                    RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
+                }
             }
 
             // TODO: Some of those are not optimizations and shouldn't be here.

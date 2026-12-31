@@ -58,8 +58,10 @@ typedef struct own_res {
     uint32_t pins;
     uint32_t direct;
     uint32_t treg;
+    uint32_t treg_noser;
     void *retire_obj;
     CFMutableSetRef ghost_serials;
+    CFMutableBagRef treg_serials;
 } own_res_t;
 enum { OWN_HOLD_LIVE = 0, OWN_HOLD_GHOST = 1, OWN_HOLD_ALIAS = 2 };
 static nvn_hmap g_res_tbl = {.klen = sizeof(uintptr_t)};   // object address → own_res_t *
@@ -82,7 +84,7 @@ static own_res_t *own_res_get_or_new(const void *o) {
 }
 static inline int own_res_held(const own_res_t *r) { return r && (r->live || r->ghost || r->alias_held); }
 static inline void own_res_maybe_free(const void *o, own_res_t *r) {
-    if (!r || r->live || r->ghost || r->alias_held || r->alias_direct || r->pins || r->direct || r->treg || r->retire_obj || r->ghost_serials) return;
+    if (!r || r->live || r->ghost || r->alias_held || r->alias_direct || r->pins || r->direct || r->treg || r->treg_noser || r->retire_obj || r->ghost_serials || r->treg_serials) return;
     uintptr_t k = (uintptr_t)o;
     nvn_hm_del(&g_res_tbl, &k);
     free(r);
@@ -125,22 +127,44 @@ typedef struct { unsigned refs; void *object; } tex_pin;
 static nvn_hmap g_tex_pins = {.klen = 8};
 
 // Active g_treg buffer-texture roots (treg_t.view_tbuf_root): retired buffer textures stay in g_alias without g_ghost entries, so alias_take_over uses this refcount to spare
-// still-registered buffer textures while reclaiming dead transient ones whose descriptor slots were overwritten. Updated under g_smu (safe under g_rmu per g_rmu → g_smu).
-void own_treg_hold(const void *o, int d) {
+// still-registered buffer textures while reclaiming dead transient ones whose descriptor slots were overwritten, and own_upgrade / own_drop_object use treg_serials to emit
+// targeted serial notes instead of own_epoch(). Updated under g_smu (safe under g_rmu per g_rmu → g_smu).
+void own_treg_hold_serial(const void *o, int d, uint64_t serial) {
     if (!o || !d) return;
     os_unfair_lock_lock(&g_smu);
     if (d > 0) {
         own_res_t *r = own_res_get_or_new(o);
         r->treg++;
+        if (serial) {
+            if (!r->treg_serials) {
+                r->treg_serials = CFBagCreateMutable(NULL, 0, NULL);
+                if (!r->treg_serials) ODIE("the buffer-texture descriptor serial bag");
+            }
+            CFBagAddValue(r->treg_serials, (const void *)(uintptr_t)serial);
+        } else {
+            r->treg_noser++;
+        }
     } else {
         own_res_t *r = own_res_get(o);
         if (r && r->treg) {
             r->treg--;
+            if (serial) {
+                if (r->treg_serials) {
+                    CFBagRemoveValue(r->treg_serials, (const void *)(uintptr_t)serial);
+                    if (!CFBagGetCount(r->treg_serials)) {
+                        CFRelease(r->treg_serials);
+                        r->treg_serials = NULL;
+                    }
+                }
+            } else if (r->treg_noser) {
+                r->treg_noser--;
+            }
             own_res_maybe_free(o, r);
         }
     }
     os_unfair_lock_unlock(&g_smu);
 }
+void own_treg_hold(const void *o, int d) { own_treg_hold_serial(o, d, 0); }
 static int treg_table_holds(const void *o) { const own_res_t *r = own_res_get(o); return r && r->treg > 0; }
 
 int serial_table_holds(const void *o) { const own_res_t *r = own_res_get(o); return r && r->live > 0; }
@@ -891,8 +915,30 @@ int own_view_drop_stale(uint64_t k, id view) {
     os_unfair_lock_unlock(&g_smu); return stale;
 }
 
-int own_rename_locked(id from, id to, uint64_t serial) {
-    nvn_hmap *tables[] = {&g_by_serial, &g_ghost}; int named = 0;
+typedef struct { uint32_t noted; CFMutableSetRef seen; } treg_note_ctx;
+static void treg_note_one(const void *v, void *c) {
+    treg_note_ctx *ctx = c;
+    if (ctx->seen) {
+        if (CFSetContainsValue(ctx->seen, v)) return;
+        CFSetAddValue(ctx->seen, v);
+    }
+    own_note((uint64_t)(uintptr_t)v);
+    ctx->noted++;
+}
+static uint32_t treg_note_held_locked(const void *o, int *need_epoch) {
+    const own_res_t *r = own_res_get(o);
+    if (!r || !r->treg) return 0;
+    if (r->treg_noser) { if (need_epoch) *need_epoch = 1; return 0; }
+    if (!r->treg_serials) return 0;
+    CFIndex m = CFBagGetCount(r->treg_serials);
+    treg_note_ctx ctx = {0, m > 1 ? CFSetCreateMutable(NULL, m, NULL) : NULL};
+    CFBagApplyFunction(r->treg_serials, treg_note_one, &ctx);
+    if (ctx.seen) CFRelease(ctx.seen);
+    return ctx.noted;
+}
+
+static int own_rename_ex_locked(id from, id to, uint64_t serial, id put, int emit_notes, uint32_t *noted_out) {
+    nvn_hmap *tables[] = {&g_by_serial, &g_ghost}; int named = 0; uint32_t noted = 0;
     for (unsigned j = 0; j < 2; j++) for (uint32_t i = 0; i < tables[j]->cap; i++) {
         void *old = tables[j]->vals[i]; if (!old) continue;
         id repl = nil;
@@ -915,7 +961,10 @@ int own_rename_locked(id from, id to, uint64_t serial) {
         if (j == 1) ghost_name(k, (__bridge void *)repl, 1);
         own_res_hold((__bridge id)old, kind, -1, 0);
         if (old != (__bridge void *)from) own_hook_drop((__bridge id)old, 1);   // keep replaced child views alive until the submission in flight completes
-        CFRelease(old); named |= (k == serial && old == (__bridge void *)from);
+        CFRelease(old);
+        int is_named = (k == serial && old == (__bridge void *)from);
+        named |= is_named;
+        if (emit_notes && !(k == serial && put && !(is_named && put == to))) { own_note(k); noted++; }
     }
     for (uint32_t i = 0; i < g_tex_pins.cap; i++) if (g_tex_pins.vals[i]) { tex_pin *pin = g_tex_pins.vals[i]; if (pin->object == (__bridge void *)from) tex_pin_set(pin, to); }
     for (uint32_t i = 0; i < g_alias.cap; i++) {   // the sharing table: values replaced in place (its keys, cells and last lookups stay)
@@ -927,15 +976,23 @@ int own_rename_locked(id from, id to, uint64_t serial) {
         CFRelease(old);
     }
     gone_note((__bridge const void *)from);
+    if (noted_out) *noted_out = noted;
     return named;
 }
+int own_rename_locked(id from, id to, uint64_t serial) { return own_rename_ex_locked(from, to, serial, nil, 0, NULL); }
 // The rename and the asking serial's new object in one hold: published after g_smu was let go (as the upgrade did), a reader in between found the serial's old view, of a parent no
-// longer shared
+// longer shared. Emits targeted serial notes for every renamed live/ghost serial and every registered buffer-texture serial holding `from`, avoiding own_epoch() pool-table rebuilds
+// on sparse buffer-texture refreshes and format-view upgrades.
 int own_upgrade(id from, id to, uint64_t serial, id put) {
     os_unfair_lock_lock(&g_smu);
-    int named = own_rename_locked(from, to, serial);
-    own_epoch();   // every serial that named `from` resolves to `to` now: no one note
-    if (put && !(named && put == to)) tex_put_locked(serial, put);
+    uint32_t noted = 0;
+    int named = own_rename_ex_locked(from, to, serial, put, 1, &noted);
+    int need_epoch = 0;
+    noted += treg_note_held_locked((__bridge const void *)from, &need_epoch);
+    int will_put = put && !(named && put == to);
+    if (need_epoch) own_epoch();
+    else if (!noted && !will_put) own_note(0);
+    if (will_put) tex_put_locked(serial, put);
     os_unfair_lock_unlock(&g_smu); return named;
 }
 
@@ -1045,7 +1102,10 @@ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also) {
     CFRelease(gone);
     alias_del_batch(ks, n);
     free(ks); g_alias_evicted += n; g_alias_pool_entries += dropped;
-    if (n) own_epoch();   // no note for the sharing table: the IDs of the pool's textures are many, and its finalize marks them gone besides (each serial entry that went has its note)
+    // Callers (mtl_alias_drop_pool -> treg_finalize_pool) already marked every g_treg ID on this pool gone via reg_bump(id, 0),
+    // and every live/ghost serial naming a texture of this pool already emitted own_note(serial) above. Avoid own_epoch() so
+    // streaming pool finalizations patch only the affected IDs instead of dropping retired views and rebuilding all pool tables whole.
+    if (n && !dropped) own_note(0);
     return n;
 }
 // Sparse virtual pool unmap/overwrite of [lo, hi) (nvnMemoryPoolMapVirtual): detaching or replacing the physical backing of a virtual range invalidates non-sparse shared textures
@@ -1139,7 +1199,19 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias
         uint64_t *ks = NULL; uint32_t nk = 0; drop_entries_naming_locked(dead, 1, 1, &ks, &nk);
         for (uint32_t j = 0; j < nv; j++) {
             id o = hm_get_id(&g_alias, &vk[j]);
-            if ([o respondsToSelector:@selector(allocatedSize)]) st.bytes += ((id<MTLTexture>)o).allocatedSize;
+            if ([o respondsToSelector:@selector(allocatedSize)]) {
+                id<MTLTexture> t = o;
+                uint64_t b = t.allocatedSize;
+                st.bytes += b;
+                // Count standalone backing once (matching res_bytes); placed targets are accounted for when their heap is reclaimed (rh_trim_n).
+                if (!view_parent(o) &&
+                    !([o respondsToSelector:@selector(buffer)] && t.buffer) &&
+                    (![o respondsToSelector:@selector(heap)] || !t.heap)) {
+                    const own_res_t *r = own_res_get((__bridge const void *)o);
+                    if (!r || (!r->live && !r->ghost && !r->pins && !r->treg && r->alias_held <= 1))
+                        st.standalone_bytes += b;
+                }
+            }
         }
         alias_del_batch(vk, nv);
         st.n = nv; st.serials = nk; *serials = ks; *nserials = nk;
@@ -1388,7 +1460,11 @@ void own_drop_object(id obj) {
         if (ks[j].d.target == NVN_TEXTURE_TARGET_BUFFER && treg_table_holds((__bridge const void *)obj)) dropped_held_buf = 1;
     }
     alias_del_batch(ks, n);
-    if (dropped_held_buf) own_epoch();
+    if (dropped_held_buf) {
+        int need_epoch = 0;
+        uint32_t noted = treg_note_held_locked((__bridge const void *)obj, &need_epoch);
+        if (need_epoch || !noted) own_epoch();
+    }
     free(ks);
     os_unfair_lock_unlock(&g_smu);
 }
@@ -1455,8 +1531,12 @@ int own_check_locked(char *why, size_t n) {
         const own_res_t *r = g_res_tbl.vals[i]; if (!r) continue;
         uintptr_t k; memcpy(&k, g_res_tbl.keys + (size_t)i * g_res_tbl.klen, sizeof k);
         const void *p = (const void *)k;
-        if (!r->live && !r->ghost && !r->alias_held && !r->alias_direct && !r->pins && !r->direct && !r->treg && !r->retire_obj && !r->ghost_serials) {
+        if (!r->live && !r->ghost && !r->alias_held && !r->alias_direct && !r->pins && !r->direct && !r->treg && !r->treg_noser && !r->retire_obj && !r->ghost_serials && !r->treg_serials) {
             snprintf(why, n, "empty own_res_t zombie for %#lx", (unsigned long)k); ok = 0; break;
+        }
+        uint32_t bag_n = r->treg_serials ? (uint32_t)CFBagGetCount(r->treg_serials) : 0;
+        if (r->treg != r->treg_noser + bag_n) {
+            snprintf(why, n, "treg count of %#lx: %u != noser %u + serials %u", (unsigned long)k, r->treg, r->treg_noser, bag_n); ok = 0; break;
         }
         if ((uintptr_t)r->live != (uintptr_t)CFDictionaryGetValue(live, p)) { snprintf(why, n, "live count of %#lx: %u, the tables say %lu", (unsigned long)k, r->live, (unsigned long)(uintptr_t)CFDictionaryGetValue(live, p)); ok = 0; break; }
         if ((uintptr_t)r->ghost != (uintptr_t)CFDictionaryGetValue(ghost, p)) { snprintf(why, n, "ghost count of %#lx: %u, the tables say %lu", (unsigned long)k, r->ghost, (unsigned long)(uintptr_t)CFDictionaryGetValue(ghost, p)); ok = 0; break; }

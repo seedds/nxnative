@@ -430,9 +430,12 @@ int main(void) { @autoreleasepool {
         own_alias_stats before = ast();
         uint64_t g0 = atomic_load(&g_ser_gen), noted = 0;
         os_unfair_lock_lock(&g_smu); uint32_t gone = own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); os_unfair_lock_unlock(&g_smu);
-        uint64_t g1 = atomic_load(&g_ser_gen); int s7_noted = 0;
-        for (uint64_t g = g0 + 1; g < g1; g++) if (own_note_at(g, &noted) && noted == s7.serial) s7_noted = 1;
-        CHECK(g1 > g0 + 1 && s7_noted && !own_note_at(g1, &noted), "a pool drop notes each serial whose entry went with a texture of the pool, then makes a new epoch");
+        uint64_t g1 = atomic_load(&g_ser_gen); int s7_noted = 0, all_noted = 1;
+        for (uint64_t g = g0 + 1; g <= g1; g++) {
+            if (!own_note_at(g, &noted)) all_noted = 0;
+            else if (noted == s7.serial) s7_noted = 1;
+        }
+        CHECK(g1 >= g0 + 1 && s7_noted && all_noted, "a pool drop notes each serial whose entry went with a texture of the pool without forcing an epoch reset");
         own_alias_stats after = ast();
         CHECK(gone == before.n - 1 && after.n == 1 && has(&kq) && after.evicted == before.evicted + gone, "a pool drop takes the pool's entries, counted, and leaves another pool's");
         CHECK(!own_alias_take(s7.serial + 100, &ka) && !serial_get(s7.serial) && !live_holds(a3) && !shared(a3) && after.pool_entries > before.pool_entries, "after it a lookup finds nothing, and the serial that held a texture of the pool holds it no more");
@@ -486,7 +489,7 @@ int main(void) { @autoreleasepool {
             id<MTLTexture> nv = [up newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
             uint64_t u0 = atomic_load(&g_ser_gen), us = 0;
             int named = own_upgrade(pt, up, twin.serial, nv);
-            CHECK(atomic_load(&g_ser_gen) == u0 + 2 && !own_note_at(u0 + 1, &us) && own_note_at(u0 + 2, &us) && us == twin.serial, "an upgrade is a new epoch, then the twin's note");
+            CHECK(atomic_load(&g_ser_gen) == u0 + 2 && own_note_at(u0 + 1, &us) && us == base.serial && own_note_at(u0 + 2, &us) && us == twin.serial, "an upgrade emits targeted serial notes for renamed serials, then the twin's note");
             CHECK(named == 0 && serial_get(twin.serial) == nv && serial_get(base.serial) == up && shared(up) && !shared(pt) && !holds(pt),
                   "an upgrade through the twin: every name of the parent moves, the twin's serial gets its new view, the old parent is held by nothing");
             CHECK(own_view_drop_stale(twin.serial, nv) == 0, "and the new view is valid");

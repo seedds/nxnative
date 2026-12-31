@@ -855,6 +855,76 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&spool);
     }
 
+    // Streaming pool finalization and retired buffer-texture own_upgrade must patch pool tables via targeted notes
+    // without bumping g_treg_ep or triggering whole-table rebuilds.
+    {
+        pool_t pfin = {0}, pbuf = {0};
+        void *mf = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        void *mg = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        pool_builder_t pbf = {.mem = mf, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        pool_builder_t pbg = {.mem = mg, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pfin, (const NVNmemoryPoolBuilder *)&pbf), "targeted-finalize pool initialized");
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pbuf, (const NVNmemoryPoolBuilder *)&pbg), "targeted-upgrade buffer pool initialized");
+
+        NVNtexture tfin = {0};
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&tb, 8); h_nvnTextureBuilderSetHeight(&tb, 8);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pfin, 0);
+        CHECK(h_nvnTextureInitialize(&tfin, &tb), "targeted-finalize texture initialized");
+        mtl_reg_tex(16, (const tex_t *)&tfin, NULL);
+        id<MTLBuffer> b_before = table();
+        CHECK(entry(b_before, 16) != dummy_of(b_before), "ID 16 populated before pool finalization");
+
+        uint64_t ep_before = g_treg_ep, builds_before = g_stat_pool_builds;
+        h_nvnTextureFinalize(&tfin);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pfin);
+        id<MTLBuffer> b_after = table();
+        CHECK(entry(b_after, 16) == dummy_of(b_after), "ID 16 reverts to dummy after pool finalization");
+        CHECK(g_treg_ep == ep_before && g_stat_pool_builds == builds_before,
+              "pool finalization with shared textures patches pool table without bumping g_treg_ep or rebuilding whole");
+        mtl_reg_tex(16, NULL, NULL);
+
+        // Retired TARGET_BUFFER upgraded via own_upgrade (e.g. sparse_buf_tex_refresh) must notify its registered ID without own_epoch().
+        NVNtextureBuilder bb = {0};
+        h_nvnTextureBuilderSetDefaults(&bb);
+        h_nvnTextureBuilderSetTarget(&bb, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetFormat(&bb, NVN_FORMAT_R32F);
+        h_nvnTextureBuilderSetWidth(&bb, 64);
+        h_nvnTextureBuilderSetStorage(&bb, (NVNmemoryPool *)&pbuf, 0x10000);
+        NVNtexture tbu = {0};
+        CHECK(h_nvnTextureInitialize(&tbu, &bb), "retired buffer texture for upgrade initialized");
+        uint64_t sbu = ((const tex_t *)&tbu)->serial;
+        mtl_reg_tex(17, (const tex_t *)&tbu, NULL);
+        h_nvnTextureFinalize(&tbu);
+        id<MTLBuffer> tb_before = tbuf_table();
+        uint64_t rid_old = entry(tb_before, 17);
+        CHECK(rid_old != dummy_of(tb_before) && g_treg[17].view && own_peek_ref(sbu) == NULL,
+              "retired buffer texture ID 17 populated without g_ghost");
+
+        id<MTLTexture> old_root = (__bridge id<MTLTexture>)g_treg[17].view;
+        while (old_root.parentTexture) old_root = old_root.parentTexture;
+        id<MTLBuffer> new_buf = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        res_add(new_buf);
+        MTLTextureDescriptor *nd = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Float width:64 resourceOptions:new_buf.resourceOptions usage:MTLTextureUsageShaderRead];
+        id<MTLTexture> new_root = [new_buf newTextureWithDescriptor:nd offset:0 bytesPerRow:256];
+        res_add(new_root);
+
+        ep_before = g_treg_ep; builds_before = g_stat_pool_builds;
+        own_upgrade(old_root, new_root, sbu, nil);
+        id<MTLBuffer> tb_after = tbuf_table();
+        uint64_t rid_new = entry(tb_after, 17);
+        CHECK(rid_new == new_root.gpuResourceID._impl && rid_new != rid_old,
+              "own_upgrade updates retired buffer texture ID 17 to the new resource ID");
+        CHECK(g_treg_ep == ep_before && g_stat_pool_builds == builds_before,
+              "own_upgrade on retired buffer texture patches pool table without bumping g_treg_ep or rebuilding whole");
+
+        mtl_reg_tex(17, NULL, NULL);
+        defer_obj_release(new_root); defer_obj_release(new_buf);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pbuf);
+        munmap(mf, LEN); munmap(mg, LEN);
+    }
+
     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);
     printf("t_pool_notes: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

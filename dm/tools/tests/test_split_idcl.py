@@ -152,6 +152,22 @@ class Idcl(unittest.TestCase):
         self.assertEqual(loose, [])
         self.assertEqual(len(plan), 2)
 
+    def test_v13_standard_header_and_empty_archive(self):
+        packed = b'\x8c\x06compressed'
+        contents = archive(packed, len(self.raw), version=13)
+        self.path.write_bytes(contents)
+        self.assertEqual(idcl.shaders(self.path), [('program', len(contents) - len(packed), len(packed), len(self.raw))])
+        self.assertTrue(idcl.needs_oodle(self.path))
+        self.assertEqual(profile_guess.decoder_archives([self.root])['oodle_idcl'], 1)
+
+        empty = bytearray(0x84)
+        empty[:8] = idcl.MAGIC_V13
+        struct.pack_into('<6Q', empty, 0x48, 0x78, 0x80, 0x78, 0x80, 0x80, 0xc0)
+        empty[0x80:] = b'IDCL'
+        self.path.write_bytes(empty)
+        self.assertEqual(idcl.shaders(self.path), [])
+        self.assertEqual(jobs(self.root, self.path), ([], []))
+
     def test_other_version_is_left_to_loose_scan(self):
         self.path.write_bytes(archive(self.raw, len(self.raw), version=14))
         self.assertFalse(idcl.needs_oodle(self.path))

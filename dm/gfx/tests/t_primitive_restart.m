@@ -365,6 +365,38 @@ int main(void) { @autoreleasepool {
         }
     }
 
+    // Clean trst_prescan skips re-scanning across unrelated OP_UPDATE_UB epoch bumps, and re-arms on scan-stop boundaries.
+    {
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        uint64_t ub_dst = (uint64_t)mem + page + 256;
+        struct { op_hdr h; p_draw_idx d; } cmd_draw = {{OP_DRAW_IDX, sizeof(op_hdr) + sizeof(p_draw_idx)},
+            {.prim = 4, .count = 6, .itype = 1, .ibuf = (uint64_t)mem, .instances = 1}};
+        struct { op_hdr h; uint64_t dst, bytes; uint32_t v[2]; } cmd_ub = {{OP_UPDATE_UB, sizeof(op_hdr) + 24}, ub_dst, 8, {1, 2}};
+        op_hdr cmd_end = {OP_END, sizeof(op_hdr)};
+        uint8_t stream[256]; size_t pos = 0;
+        memcpy(stream + pos, &cmd_ub, sizeof cmd_ub); pos += sizeof cmd_ub;
+        memcpy(stream + pos, &cmd_draw, sizeof cmd_draw); pos += sizeof cmd_draw;
+        memcpy(stream + pos, &cmd_end, sizeof cmd_end); pos += sizeof cmd_end;
+        S.restart = (p_prim_restart){1, 0xffff};
+        g_exec_next = stream; g_ret_n = 0;
+        g_trst_pre_clean = 0; g_trst_n = 0; g_wr_epoch++;
+        trst_prescan();
+        CHECK(g_trst_pre_clean == 1 && g_trst_n == 0, "clean trst_prescan marks empty span clean");
+        // Put a GPU-written draw into the stream without advancing g_trst_scan_gen: an unrelated OP_UPDATE_UB epoch bump must keep the clean span cached.
+        uint64_t dirty_ib = (uint64_t)mem + page;
+        mtl_sub_update(cmd_ub.v, ub_dst, 8); ubd_land();
+        cmd_draw.d.ibuf = dirty_ib;
+        pend_add(dirty_ib, 12, 2);
+        memcpy(stream + sizeof cmd_ub, &cmd_draw, sizeof cmd_draw);
+        trst_prescan();
+        CHECK(g_trst_n == 0, "unrelated OP_UPDATE_UB does not force quadratic trst_prescan re-scan");
+        g_trst_scan_gen++; g_wr_epoch++;
+        trst_prescan();
+        CHECK(g_trst_n == 1 && g_trst[0].ibuf == dirty_ib, "scan-stop boundary re-arms trst_prescan");
+        g_exec_next = NULL;
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "trst_prescan test submission completes");
+    }
+
     nvn_dirty_remove_range(mem); mtl_pool_del(mem); mtl_drain(); free(mem);
     printf("primitive restart: %d checks, %d failed\n", checks, failed);
     return failed != 0;

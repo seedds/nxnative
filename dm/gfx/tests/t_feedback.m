@@ -2030,6 +2030,39 @@ static void vertex_read_case(void) {
     fb_prepare(fp); fb_prepare(fp); CHECK(g_enc && !(g_fb_wmask & 1), "a discarding draw records no colour write");
     S.rast_discard = 0; fb_prepare(fp); CHECK(g_fb_wmask & 1, "and the next rasterized one does");
     rp_end();
+    // Pre-fragment depth self-feedback while writing depth (e.g. Pre-Z geometry culling):
+    // fb_prepare snapshots the depth attachment once and reuses it across draws until a texture-cache barrier,
+    // so vtx_feedback_split keeps the pass open while read-only pre-fragment reads still split.
+    R.rt.n = 0; R.rt.depth = &depth; g_setrt_n++;
+    S.tex[0][0] = tid_other; S.tex[2][0] = tid_depth;
+    S.ds.dt = 1; S.ds.dw = 1;
+    g_geo_mesh.on = 1; g_geo_mesh.lean = v;
+    uint64_t ds0 = g_fb_dsnaps, vs0 = g_vtx_split, vgen0 = g_args_gen[0];
+    fb_prepare(plain);
+    CHECK(!g_enc && g_fb_n == 1 && (g_fb_stages & (1u << 2)) != 0 && g_fb_dsnaps == ds0 + 1, "pre-fragment depth writer takes one depth snapshot");
+    CHECK(fb_snapshot_slot(2, dt, MTLTextureType2D) == 0 && fb_snapshot_slot(0, dt, MTLTextureType2D) < 0, "snapshot substitution is scoped to the sampling stage");
+    CHECK(g_args_gen[0] == vgen0, "per-stage feedback rebind does not dirty unrelated stages");
+    vtx_feedback_split(plain);
+    CHECK(g_vtx_split == vs0, "substituted pre-fragment depth snapshot prevents vtx_feedback_split");
+    CHECK(rp_begin() != nil, "depth-only pass opens after pre-fragment snapshot");
+    id<MTLTexture> first_snap = g_fb_use[0];
+    clr_note(-1, 1, 0);
+    fb_prepare(plain);
+    CHECK(g_enc != nil && g_fb_n == 1 && g_fb_use[0] == first_snap && g_fb_dsnaps == ds0 + 1, "next pre-fragment depth writer reuses live snapshot without ending the pass");
+    vtx_feedback_split(plain);
+    CHECK(g_enc != nil && g_vtx_split == vs0, "reused pre-fragment depth snapshot keeps pass open across vtx_feedback_split");
+    fbd_written(dt);   // simulate depth write before barrier (real draws call fbd_draw_note)
+    g_fb_tex_bar++;
+    fb_prepare(plain);
+    CHECK(!g_enc && g_fb_n == 1 && g_fb_dsnaps == ds0 + 2, "texture-cache barrier refreshes pre-fragment depth snapshot");
+    CHECK(rp_begin() != nil, "pass reopens after barriered pre-fragment depth snapshot");
+    clr_note(-1, 1, 0);
+    S.ds.dw = 0;
+    fb_prepare(plain);
+    CHECK(g_enc != nil && g_fb_n == 0 && g_fb_dsnaps == ds0 + 2, "read-only pre-fragment depth draw takes no writer snapshot");
+    vtx_feedback_split(plain);
+    CHECK(!g_enc && g_vtx_split == vs0 + 1, "read-only pre-fragment depth draw still splits after a pass write");
+    g_geo_mesh.on = 0; g_geo_mesh.lean = nil; S.tex[2][0] = 0; S.ds.dt = 0;
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "vertex read submission completed");
     mtl_tex_release(&source); mtl_tex_release(&other); mtl_tex_release(&depth);
 }

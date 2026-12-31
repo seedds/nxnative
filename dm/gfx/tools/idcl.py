@@ -3,9 +3,10 @@
 Each 0x90-byte directory entry's +0x20 indexes a type/name pair of u64 string
 indices. The pairs can be at odd indices (Wolfenstein II's base archive). The
 string offsets are relative to the end of their table. The layouts put the
-archive counts and table pointers at different offsets in the header (v12
-standard 0x78, v12 extended 0x7c, v13 0x88 with 16-byte extra records before
-the 4-byte dependency indices and 8-byte string references).
+archive counts and table pointers at different offsets in the header (standard
+0x78 used by v12 and Wolfenstein: Youngblood's v13, v12 extended 0x7c, and
+Motor's v13 0x88 with 16-byte extra records before the 4-byte dependency
+indices and 8-byte string references).
 Only renderProgResource / renderprogresource / renderprogdxrpipeline members
 hold the renderer's GLSLC outputs. Their index gives file offset, stored size
 and decoded size at +0x38. Compressed shader members are bare Oodle streams.
@@ -41,7 +42,7 @@ def _shader_entries(archive, path):
     if len(archive) < HEADER_SIZE:
         raise ValueError(f'{path}: truncated IDCL header')
     magic = bytes(archive[:len(MAGIC)])
-    if magic == MAGIC_V13:
+    if magic == MAGIC_V13 and struct.unpack_from('<Q', archive, 0x58)[0] != HEADER_SIZE:
         if len(archive) < V13_HEADER_SIZE:
             raise ValueError(f'{path}: truncated IDCL header')
         header_size = V13_HEADER_SIZE
@@ -53,10 +54,11 @@ def _shader_entries(archive, path):
                 and names + 8 <= names_end <= ids <= refs <= refs + 8 * ref_count == refs_end <= min(data, len(archive))):
             raise ValueError(f'{path}: IDCL directory or name tables outside the archive')
     else:
-        # The extended layout places its directory start at +0x50. The earlier
-        # layout puts the name table's end there, which is at least 0x80 even
-        # when its directory is empty.
-        if struct.unpack_from('<Q', archive, 0x50)[0] == EXTENDED_HEADER_SIZE:
+        # The extended v12 layout places its directory start at +0x50. The
+        # standard 0x78 layout (v12 and Wolfenstein: Youngblood's v13) puts the
+        # name table's end there (at least 0x80 even when its directory is empty)
+        # and its directory start at +0x58.
+        if magic == MAGIC and struct.unpack_from('<Q', archive, 0x50)[0] == EXTENDED_HEADER_SIZE:
             header_size = EXTENDED_HEADER_SIZE
             count, _, id_count, ref_count = struct.unpack_from('<4I', archive, 0x20)
             names, names_end, directory, _, ids, data = struct.unpack_from('<6Q', archive, 0x40)

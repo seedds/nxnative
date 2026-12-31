@@ -216,6 +216,73 @@ class GlobalMemory(unittest.TestCase):
                     self.assertIn('ATOM.CAS at 0x', result.stderr)
                     self.assertFalse((work / (name + '.spv')).exists())
 
+    def test_prmt_constant_selector(self):
+        # Constant-selector PRMT must fold into shift+mask ops with zero extract_bits (air.ubfe)
+        # and produce bit-exact results across generic packs, identity, zero-source, sign-extension, and F4E mode.
+        base = encoder()
+        prmt_base = int('001101101100' + '0' * 52, 2)   # InstEmit.PrmtI (InstTable.cs row 239)
+        def ldc(r, off): return base('Ldc') | (4 << 48) | (off << 20) | (7 << 16) | (255 << 8) | r
+        def ldg(rd, rbase, disp): return base('Ldg') | (4 << 48) | (1 << 45) | ((disp & 0xffffff) << 20) | (7 << 16) | (rbase << 8) | rd
+        def stg(rval, rbase, disp): return base('Stg') | (4 << 48) | (1 << 45) | ((disp & 0xffffff) << 20) | (7 << 16) | (rbase << 8) | rval
+        def prmti(rd, ra, imm16, rc, mode=0):
+            return prmt_base | ((mode & 0xf) << 48) | (rc << 39) | ((imm16 & 0xffff) << 20) | (7 << 16) | (ra << 8) | rd
+
+        # Load two runtime words from buffer[0] and buffer[1] (so constant folding cannot erase them):
+        # INIT[0] = 0xabcd0000, INIT[1] = 0xabcd0001
+        a_val, b_val = INIT[0], INIT[1]
+        cases = [
+            (0x7610, 0, False),  # half2 low/high pack: (a & 0xffff) | (b & 0xffff0000)
+            (0x5410, 0, False),  # (a & 0xffff) | (b << 16)
+            (0x7632, 0, False),  # (a >> 16) | (b & 0xffff0000)
+            (0x5432, 0, False),  # (a >> 16) | (b << 16)
+            (0x3210, 0, False),  # identity low
+            (0x7654, 0, False),  # identity high
+            (0x8880, 0, False),  # sign-extend byte 0 of a (0x00 -> 0x00)
+            (0xbbb3, 0, False),  # sign-extend byte 3 of a (0xab -> 0xff)
+            (0x4440, 0, True),   # high = RZ (constant 0) -> a & 0xff
+            (0x0001, 1, False),  # F4E s=1 -> bytes 1,2,3 of a + byte 0 of b
+            (0x0002, 2, False),  # B4E s=2 -> bytes 2,1,0 of a + byte 7 of b
+        ]
+        def ref_prmt(lo, hi, sel, mode):
+            out = 0
+            for i in range(4):
+                if mode == 0: k = (sel >> (i * 4)) & 0xf
+                elif mode == 1: k = (sel & 3) + i
+                elif mode == 2: k = ((sel & 3) - i) & 7
+                else: raise ValueError(mode)
+                src = hi if (k & 4) else lo
+                bv = (src >> ((k & 3) * 8)) & 0xff
+                if k & 8: bv = 0xff if (bv & 0x80) else 0
+                out |= bv << (i * 8)
+            return out
+
+        ops = [ldc(2, 0x140), ldc(3, 0x144), ldg(4, 2, 0), ldg(5, 2, 4)]
+        want = list(INIT)
+        for idx, (sel, mode, high_zero) in enumerate(cases):
+            rc = 255 if high_zero else 5
+            ops.append(prmti(6, 4, sel, rc, mode))
+            ops.append(stg(6, 2, (16 + idx) * 4))
+            want[16 + idx] = ref_prmt(a_val, 0 if high_zero else b_val, sel, mode)
+        ops.append(base('Exit') | (7 << 16) | 15)
+        words = []
+        for i, o in enumerate(ops):
+            if i % 3 == 0: words.append(0)
+            words.append(o)
+        code = struct.pack('<%dQ' % len(words), *words)
+
+        with tempfile.TemporaryDirectory(prefix='dm-prmt-const-') as tmp:
+            work = Path(tmp)
+            result = self.translate(work, 'prmt_const', code)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            spv = work / 'prmt_const.spv'
+            subprocess.run(['spirv-val', str(spv)], check=True)
+            msl = work / 'prmt_const.metal'
+            subprocess.run([str(SPIRV_CROSS), str(spv), *XC, '--output', str(msl)], check=True)
+            msl_text = msl.read_text()
+            self.assertNotIn('extract_bits', msl_text)
+            res = json.loads((work / 'prmt_const.res.json').read_text())
+            self.metal(work, 'prmt_const', msl, res['sbufs'], {0x140: 0, 0x144: 0, 0x148: 4096}, want, [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -359,7 +359,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Options.Flags.HasFlag(TranslationFlags.Ampere),
                         ref usedFeatures);
 
-                    Optimizer.RunPass(ref context, hasGlobalWrite);
+                    Optimizer.RunPass(ref context, hasGlobalWrite, isMain: i == 0);
                     TransformPasses.RunPass(context);
 
                     funcs[i] = new Function(context.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);

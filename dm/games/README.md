@@ -134,6 +134,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [BioShock 2 Remastered](01002620102C6000/README.md) | `01002620102C6000` | 1.0.2 (provisional Mac profile) | 9.3.1 | Unreal Engine 3 (Blind Squirrel), Scaleform, Bink | NVN | [60 fps target](01002620102C6000/README.md#frame-rate) |
 | [BioShock Infinite: The Complete Edition](0100D560102C8000/README.md) | `0100D560102C8000` | 1.0.2 (provisional Mac profile) | 9.3.1 | Unreal Engine 3 (Blind Squirrel), Wwise, Bink | NVN | [60 fps target](0100D560102C8000/README.md#frame-rate) |
 | [Biped](010053B0117F8000/README.md) | `010053B0117F8000` | 1.1.0 (Mac opening verified) | 9.4.1 | Unity 2017.4.37f1 IL2CPP, Wwise, FMOD, NintendoSDK_movie | NVN | — |
+| [Biped (010067E01198A000)](010067E01198A000/README.md) | `010067E01198A000` | 2.0.0 (Mac tested) | 17.5.4 | Unity 2022.3.20f1 IL2CPP, Wwise, FMOD, NintendoSDK_movie | NVN | [60 fps target](010067E01198A000/README.md#frame-rate) |
 | [Biped 2](01004240237F6000/README.md) | `01004240237F6000` | 2.0.1 (Mac opening verified) | 20.5.15 | Unity 6000.1.14f1 IL2CPP, Wwise, FMOD, NintendoSDK_movie | NVN | [60 fps target](01004240237F6000/README.md#frame-rate) |
 | [Blasphemous](0100698009C6E000/README.md) | `0100698009C6E000` | 1.0.8 | 8.3.1 | Unity 2017.4.28f1 IL2CPP, FMOD | NVN | — |
 | [Blasphemous 2](010040801A4C8000/README.md) | `010040801A4C8000` | 1.0.8 | 15.3.2 | Unity 2021.3.20f1 IL2CPP, FMOD | NVN | — |
@@ -341,6 +342,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hyrule Warriors: Age of Imprisonment](04003F40232DE000/README.md) | `04003F40232DE000` | v196608 (Switch 2) | 20.5.15 (Ounce) | Koei Tecmo's KTGL | NVN2 | — |
 | [Hyrule Warriors: Definitive Edition](0100AE00096EA000/README.md) | `0100AE00096EA000` | 1.0.1 | 3.5.1 | Koei Tecmo's KTGL | NVN | — |
 | [I am an Air Traffic Controller AIRPORT HERO Centrair 20TH ANNIVERSARY](01004D8020468000/README.md) | `01004D8020468000` | 1.0.7 (Mac Stage 1 verified) | 18.3.2 | Unity 2022.3.33f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](01004D8020468000/README.md#frame-rate) |
+| [I am an Airtraffic Controller AIRPORT HERO HANEDA ALLSTARS](01002EE01BAE0000/README.md) | `01002EE01BAE0000` | 1.0.10 (Mac Stage 1 verified) | 15.3.2 | Unity 2021.3.20f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](01002EE01BAE0000/README.md#frame-rate) |
 | [Iconoclasts](0100BC60099FE000/README.md) | `0100BC60099FE000` | 1.15p | 5.3.0 | its own engine | NVN | — |
 | [Ikaruga](01009F20086A0000/README.md) | `01009F20086A0000` | 1.0.2 (Mac Chapter 1 verified) | 3.5.0 | Treasure's engine, NintendoWare Atk | NVN | — |
 | [Immortals Fenyx Rising](01004A600EC0A000/README.md) | `01004A600EC0A000` | 1.3.4 (Mac prologue verified) | 10.4.0 | Ubisoft Anvil, Havok, Wwise | NVN | [60 fps target](01004A600EC0A000/README.md#frame-rate) |
@@ -802,6 +804,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [WITCH ON THE HOLY NIGHT](0100751018DBA000/README.md) | `0100751018DBA000` | 1.0.3 (Mac prologue verified) | 14.3.0 | its own (not named) | NVN | — |
 | [Wo Long Fallen Dynasty Complete Edition](04009360204A8000/README.md) | `04009360204A8000` | 1.0.1 (Switch 2, Mac opening verified) | 21.4.2 (Ounce) | Koei Tecmo / Team Ninja's Katana Engine / KTGL, NintendoSDK_movie | NVN2 | — |
 | [Wolfenstein II: The New Colossus](01009040091E0000/README.md) | `01009040091E0000` | 1.2 (Mac opening verified) | 4.4.0 | id Tech 6, Havok, Wwise, Bink 2 | NVN | <!-- frame-rate-note --> [60 fps target](01009040091E0000/README.md#frame-rate) |
+| [Wolfenstein: Youngblood](01003BD00CAAE000/README.md) | `01003BD00CAAE000` | 1.6 (Mac opening verified) | 8.2.0 | id Tech 6, Havok, Wwise, Bink 2 | NVN | <!-- frame-rate-note --> [60 fps target](01003BD00CAAE000/README.md#frame-rate) |
 | [WORLD OF FINAL FANTASY MAXIMA](010072000BD32000/README.md) | `010072000BD32000` | 1.0.1 | 4.5.0 | OROCHI, YEBIS, CRIWARE | NVN | — |
 | [World War Z](010099F013898000/README.md) | `010099F013898000` | 1.0.8 | 10.4.1 | Saber's engine, Havok, FMOD | NVN | [60 fps target](010099F013898000/README.md#frame-rate) |
 | [WRC Generations - The FIA WRC Official Game](0100041018810000/README.md) | `0100041018810000` | 1.2.2 (Mac rally verified) | 13.3.0 | KT Engine, FMOD | NVN | <!-- frame-rate-note --> [60 fps target](0100041018810000/README.md#frame-rate) |

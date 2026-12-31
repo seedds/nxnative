@@ -154,17 +154,29 @@ class Regress(unittest.TestCase):
                     self.assertIn('set ' + missing + ':', result.stderr)
             self.assertEqual(list(Path(td).iterdir()), [])
 
-    def test_list_stops_without_games(self):   # as check and usage do; only list runs here, since they clean Metal's cache before they look
+    def test_game_commands_stop_without_games(self):
         env = dict(regress.os.environ, REGRESS_ROOT='', REGRESS_GAMES='', REGRESS_SKIP='')
         with tempfile.TemporaryDirectory() as td:
             root, empty = Path(td) / 'harness', Path(td) / 'empty'; empty.mkdir()
             (empty / 'no-build').mkdir()   # an NSP folder without a Mac build
+            populated = Path(td) / 'populated'
+            build = populated / 'Example [0100000000000001]' / '0100000000000001_build'
+            (build / 'tools').mkdir(parents=True); (build / 'tools/dmhost').write_bytes(b'host')
+            (build / 'patched_v0').mkdir(); (build / 'shader/pkg').mkdir(parents=True)
             command = [regress.sys.executable, REPO / 'scripts/regress.py', '--root', root]
-            for games in (Path(td) / 'mistyped', empty):
-                with self.subTest(games=games.name):
-                    result = regress.sh([*command, '--games-dir', games, 'list'], cwd=td, env=env)
+            game_cmds = ('baseline', 'check', 'chain', 'capture', 'replay', 'usage')
+            for games, cmds in ((Path(td) / 'mistyped', ('list', 'check')), (empty, ('list', *game_cmds))):
+                for cmd in cmds:
+                    with self.subTest(games=games.name, cmd=cmd):
+                        result = regress.sh([*command, '--games-dir', games, cmd], cwd=td, env=env)
+                        self.assertEqual(result.returncode, 2)
+                        self.assertEqual(result.stderr, f'[RED] regress.py: no game with a Mac build under {games}\n')
+                        self.assertEqual(result.stdout, '')
+            for cmd in game_cmds:
+                with self.subTest(games='missing-id', cmd=cmd):
+                    result = regress.sh([*command, '--games-dir', populated, cmd, '--games', '0100000000000002'], cwd=td, env=env)
                     self.assertEqual(result.returncode, 2)
-                    self.assertEqual(result.stderr, f'[RED] regress.py: no game with a Mac build under {games}\n')
+                    self.assertEqual(result.stderr, f'[RED] regress.py: no Mac build of 0100000000000002 under {populated} (found: 0100000000000001)\n')
                     self.assertEqual(result.stdout, '')
             self.assertFalse(root.exists())
 
@@ -471,7 +483,6 @@ class Regress(unittest.TestCase):
             root = Path(td)
             a = NS(baseline='base', candidate='cand', no_smoke=True, rewrite=False, quick=False)
             stack.enter_context(patch.object(regress, 'Tree', return_value=NS(id='tree')))
-            stack.enter_context(patch.object(regress, 'select', return_value=[NS(id='game', name='game')]))
             stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
             baseline = {'kind': 'nvn', 'ok': 1, 'total': 1, 'failed': 0, 'shaders': {'0123456789abcdef': {'st': 'ok'}}}
             candidate = {'kind': 'nvn', 'ok': 1, 'total': 1, 'failed': 0, 'shaders': {'0123456789abcdef': {'st': 'ok', 'lost': {'layer': 1}}}}
@@ -479,7 +490,7 @@ class Regress(unittest.TestCase):
             stack.enter_context(patch.object(regress, 'new_report', return_value={'games': {}}))
             finish = stack.enter_context(patch.object(regress, 'finish', return_value=1))
             stack.enter_context(patch.object(regress, 'say'))
-            regress.cmd_check(a)
+            regress.cmd_check(a, [NS(id='game', name='game')])
             gr = finish.call_args.args[0]['games']['game']
             self.assertEqual(gr['status'], 'NEW-FAIL')
             md = regress.report_md({'baseline': None, 'candidate': None, 'command': 'chain', 'mode': 'chain', 'status': 'NEW-FAIL', 'machine': {'chip': 'x', 'macos': 'x', 'xcode': 'x'}, 'secs': 1, 'games': {'game': {'secs': {}, **gr}}})
@@ -644,7 +655,7 @@ class Regress(unittest.TestCase):
     def test_selection_keeps_games_without_routes(self):
         games = [NS(id='a', name='routed', kind='nvn', derived=False, route=lambda: {'save': 'new'}), NS(id='b', name='unrouted', kind='nvn', derived=False, route=lambda: None)]
         with patch.object(regress, 'find_games', return_value=games), patch.object(regress, 'say'):
-            self.assertEqual(regress.select(NS(games=None), smoke=True), games)
+            self.assertEqual(regress.select(NS(games=None)), games)
 
     def test_no_smoke_checks_every_chain_without_building_hosts(self):
         route = {'save': 'new', 'keys': '1:A', 'secs': 20, 'quick': 10, 'reach': (1, 5)}
@@ -655,7 +666,6 @@ class Regress(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             stack.enter_context(patch.object(regress, 'ROOT', Path(td)))
             stack.enter_context(patch.object(regress, 'Tree', return_value=tree))
-            stack.enter_context(patch.object(regress, 'select', return_value=games))
             stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
             chain = stack.enter_context(patch.object(regress, 'chain_build', return_value=(manifest, Path(td))))
             hosts = stack.enter_context(patch.object(regress, 'artifacts', side_effect=AssertionError('a static check built a host')))
@@ -663,7 +673,7 @@ class Regress(unittest.TestCase):
             stack.enter_context(patch.object(regress, 'new_report', return_value={'games': {}}))
             finish = stack.enter_context(patch.object(regress, 'finish', return_value=0))
             stack.enter_context(patch.object(regress, 'say'))
-            self.assertEqual(regress.cmd_check(a), 0)
+            self.assertEqual(regress.cmd_check(a, games), 0)
             self.assertEqual(chain.call_count, 4)
             hosts.assert_not_called(); smoke.assert_not_called()
             self.assertEqual([g['status'] for g in finish.call_args.args[0]['games'].values()], ['PASS', 'PASS'])
@@ -1291,7 +1301,6 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             good = {'exit': None, 'max_frame': 500, 'shots': {}}
             stack.enter_context(patch.object(regress, 'ROOT', root))
             stack.enter_context(patch.object(regress, 'Tree', return_value=tree))
-            stack.enter_context(patch.object(regress, 'select', return_value=[g]))
             stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
             stack.enter_context(patch.object(regress, 'artifacts', return_value=art))
             stack.enter_context(patch.object(regress, 'new_report', side_effect=lambda *args, **kwargs: {'games': {}, 'machine': {}}))
@@ -1299,11 +1308,11 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             stack.enter_context(patch.object(regress, 'say'))
             context = stack.enter_context(patch.object(regress, 'smoke_context', return_value={'settings': 'a'}))
             smoke = stack.enter_context(patch.object(regress, 'smoke_series', return_value=[good]))
-            regress.cmd_check(a)
+            regress.cmd_check(a, [g])
             self.assertEqual(smoke.call_count, 2)   # baseline and candidate
-            smoke.reset_mock(); regress.cmd_check(a)
+            smoke.reset_mock(); regress.cmd_check(a, [g])
             self.assertEqual(smoke.call_count, 1)   # candidate only
-            smoke.reset_mock(); context.return_value = {'settings': 'b'}; regress.cmd_check(a)
+            smoke.reset_mock(); context.return_value = {'settings': 'b'}; regress.cmd_check(a, [g])
             self.assertEqual(smoke.call_count, 2)   # changed settings record a fresh baseline
 
     def test_legacy_split_tables_and_package_follow_the_imported_reader(self):
@@ -1601,7 +1610,6 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             tree = NS(id='tree'); g = NS(id='game', name='game')
             a = NS(baseline='base', candidate='cand', no_smoke=True, rewrite=False, quick=False)
             stack.enter_context(patch.object(regress, 'Tree', return_value=tree))
-            stack.enter_context(patch.object(regress, 'select', return_value=[g]))
             stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
             baseline = {'kind': 'vk', 'shaders': {'key': {'st': 'ok'}}, 'failed': 0}
             candidate = {'kind': 'vk', 'shaders': {}, 'failed': 0, 'build_failed': True}
@@ -1609,7 +1617,7 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             stack.enter_context(patch.object(regress, 'new_report', return_value={'games': {}}))
             finish = stack.enter_context(patch.object(regress, 'finish', return_value=1))
             stack.enter_context(patch.object(regress, 'say'))
-            regress.cmd_check(a)
+            regress.cmd_check(a, [g])
             self.assertEqual(finish.call_args.args[0]['games']['game']['status'], 'NEW-FAIL')
 
     def test_vk_manifest_matches_multi_entry_and_single_entry_reflections(self):
@@ -1718,6 +1726,9 @@ class InterfaceCheck(unittest.TestCase):
             g = NS(id='0100000000000000', build=root / 'build',
                    profile_dir=lambda tree: prof, env=lambda tree: dict(os.environ))
             path0 = list(sys.path)
+            # Discovery can already have imported dmsh_abi for another test.
+            missing = object()
+            modules = {name: sys.modules.get(name, missing) for name in ('pso_offline', 'dmsh_abi', 'lazy_helper')}
             self.assertIn('romfs', sys.modules)
             for order in (('base', 'cand'), ('cand', 'base')):
                 res = {name: regress.interface_check(trees[name], g, out) for name in order}
@@ -1726,8 +1737,8 @@ class InterfaceCheck(unittest.TestCase):
                 self.assertEqual(res['cand']['not_in_archive'], 0)
                 self.assertEqual(res['cand']['bad'], [{'vs': vs, 'entry': 'main0', 'ps': ps, 'missing': ['locn1'], 'type': ['locn2 float4/int4']}])
             self.assertEqual(sys.path, path0)
-            for modname in ('pso_offline', 'dmsh_abi', 'lazy_helper'):
-                self.assertNotIn(modname, sys.modules)
+            for name, original in modules.items():
+                self.assertIs(sys.modules.get(name, missing), original, name)
 
 
 class Validated(unittest.TestCase):
@@ -1822,7 +1833,6 @@ class Validated(unittest.TestCase):
             a = NS(rev='test', no_smoke=False, quick=True, rewrite=False, runs=1, record=True, out=str(root / 'report'))
             stack.enter_context(patch.object(regress, 'REPO', root))
             stack.enter_context(patch.object(regress, 'Tree', return_value=tree))
-            stack.enter_context(patch.object(regress, 'select', return_value=[game]))
             stack.enter_context(patch.object(regress, 'artifacts', return_value={'manifest': manifest}))
             stack.enter_context(patch.object(regress, 'smoke_series', return_value=[{'exit': None, 'max_frame': 180}]))
             stack.enter_context(patch.object(regress, 'smoke_context', return_value={}))
@@ -1834,7 +1844,7 @@ class Validated(unittest.TestCase):
                 return write_text(path, text, *args, **kwargs)
             stack.enter_context(patch.object(Path, 'write_text', fail_record))
             with self.assertRaisesRegex(regress.HarnessError, 'regression report was saved'):
-                regress.cmd_baseline(a)
+                regress.cmd_baseline(a, [game])
             self.assertEqual(json.loads((root / 'report/report.json').read_text())['status'], 'PASS')
             self.assertIn('game `g1`: PASS', (root / 'report/report.md').read_text())
 
@@ -2164,13 +2174,12 @@ class HostAndGL(unittest.TestCase):
             with ExitStack() as stack:
                 ca = NS(baseline='base', candidate='cand', no_smoke=True, rewrite=False, quick=False)
                 stack.enter_context(patch.object(regress, 'Tree', return_value=NS(id='tree')))
-                stack.enter_context(patch.object(regress, 'select', return_value=[g]))
                 stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
                 stack.enter_context(patch.object(regress, 'chain_build', side_effect=[(ok_m, mixed_out), (fail_m, fail_out)]))
                 stack.enter_context(patch.object(regress, 'new_report', return_value={'games': {}}))
                 finish = stack.enter_context(patch.object(regress, 'finish', return_value=1))
                 stack.enter_context(patch.object(regress, 'say'))
-                regress.cmd_check(ca)
+                regress.cmd_check(ca, [g])
                 gr = finish.call_args.args[0]['games'][g.id]
                 self.assertEqual(gr['status'], 'NEW-FAIL')
                 self.assertTrue(any('GL shader build failed' in r for r in gr['reasons']), gr['reasons'])
@@ -2756,7 +2765,6 @@ class ShaderExtractionReuse(unittest.TestCase):
                 with ExitStack() as stack:
                     stack.enter_context(patch.object(regress, 'REPO', base_tree.path))
                     stack.enter_context(patch.object(regress, 'Tree', side_effect=[base_tree, cand_tree]))
-                    stack.enter_context(patch.object(regress, 'select', return_value=[game_obj]))
                     stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
                     cb = stack.enter_context(patch.object(regress, 'chain_build', return_value=(manifest, root)))
                     stack.enter_context(patch.object(regress, 'new_report', return_value={
@@ -2765,7 +2773,7 @@ class ShaderExtractionReuse(unittest.TestCase):
                     }))
                     finish = stack.enter_context(patch.object(regress, 'finish', return_value=0))
                     stack.enter_context(patch.object(regress, 'say'))
-                    regress.cmd_check(a, smoke=False)
+                    regress.cmd_check(a, [game_obj])
                     rep = finish.call_args.args[0]
                     return rep['games'][game_obj.id], regress.report_md(rep), cb.call_count
 

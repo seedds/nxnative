@@ -257,6 +257,30 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         self.assertEqual((t['kind'], t['elem'], t['reg'], t['off'], t['arg_id'], t.get('soff')), (abi.KIND_TEX_HTAB, 'texture2d_array<float>', 1, 0, 0, 0x570))
         self.assertEqual((s['kind'], s['reg'], s['off'], s['arg_id'], s['soff'], s['sreg']), (abi.KIND_SAMP_HTAB, 1, 0, 1, 0x570, abi.SREG_C2))
 
+    def test_r1d_hoist_unswitch_cap(self):
+        hdr = ('#include <metal_stdlib>\nusing namespace metal;\n'
+               'struct spvDescriptorSetBuffer0\n{\n'
+               '    array<texture2d<float>, 1048576> cp_t2d_cb0_40000001 [[id(0)]];\n'
+               '};\n')
+        loop = ('    do\n    {\n'
+                '        float4 a = spvDescriptorSet0.cp_t2d_cb0_40000001[h].read(uint2(k, 0u), 0u);\n'
+                '        float4 b = spvDescriptorSet0.cp_t2d_cb0_40000001[h].read(uint2(k + 1u, 0u), 0u);\n'
+                '        float4 c = spvDescriptorSet0.cp_t2d_cb0_40000001[h].read(uint2(k + 2u, 0u), 0u);\n'
+                '        float4 d = spvDescriptorSet0.cp_t2d_cb0_40000001[h].read(uint2(k + 3u, 0u), 0u);\n'
+                '        acc += a + b + c + d; k += 4u;\n'
+                '    } while (k < n);\n')
+        one_src = hdr + 'kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint h, uint n)\n{\n    uint k = 0u; float4 acc = float4(0.0);\n' + loop + '}\n'
+        one_out = NS['hoist_pool_read_1d'](NS['pool_arrays'](one_src), 'cs')
+        self.assertIn('dm_r1d_resolve(', one_out)
+        self.assertIn('dm_r1d_read_buf(', one_out)
+        self.assertIn('dm_r1d_read_cold(', one_out)
+        four_src = hdr + 'kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint h, uint n)\n{\n    uint k = 0u; float4 acc = float4(0.0);\n' + (loop * 4) + '}\n'
+        four_out = NS['hoist_pool_read_1d'](NS['pool_arrays'](four_src), 'cs')
+        self.assertEqual(four_out.count('dm_r1d_resolve('), 5)   # 1 definition + 4 hoisted loops
+        self.assertEqual(four_out.count('dm_r1d_read_buf('), 1)  # definition only (not unswitched in main0)
+        self.assertEqual(four_out.count('dm_r1d_read_cold('), 1) # definition only (no cold-loop duplication)
+        self.assertGreaterEqual(four_out.count('dm_r1d_read('), 17)  # 1 definition + 16 reads across 4 compact loops
+
     def test_unreadable_member(self):
         with self.assertRaises(ValueError): NS['reflect']('k', 'ps', MSL.replace('raster_order_group(0)', 'raster_order_group'), {'sbufs': [], 'cbufs': []})
 

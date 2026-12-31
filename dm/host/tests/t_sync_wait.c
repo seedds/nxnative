@@ -206,7 +206,8 @@ static void query_close(void) {
     for (int round = 0; round < 200; round++) {
         thr_t *t = new_thread(); t->exited = 1; t->id = 0x51 + round;
         pthread_t pt; assert(!pthread_create(&pt, NULL, query_body, (void *)(uintptr_t)t->handle));
-        for (int i = 0; i < round % 8; i++) sched_yield();
+        // Let the query run even at lower priority. Darwin's sched_yield can cost a full 10 ms quantum on each of the 700 yields.
+        for (int i = 0; i < round % 8; i++) thread_switch(MACH_PORT_NULL, SWITCH_OPTION_DEPRESS, 1);
         close_handle(t->handle);
         assert(!pthread_join(pt, NULL));
     }

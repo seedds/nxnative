@@ -326,8 +326,16 @@ namespace Ryujinx.Graphics.Shader.Decoders
                     case 0xf8c:
                         context.SetUsedFeature(FeatureFlags.SharedMemory);
                         break;
+                    case 0x919:
+                    case 0x9c3:
+                        if (definitions.Stage == ShaderStage.Fragment && a.Bits(72, 80) == (int)SReg.OrderingTicket)
+                        {
+                            context.SetUsedFeature(FeatureFlags.OrderingTicket);
+                        }
+                        break;
                     case 0x986:
                     case 0x386:
+                    case 0x385:
                     case 0x98e:
                     case 0x9a8:
                     case 0x3a8:

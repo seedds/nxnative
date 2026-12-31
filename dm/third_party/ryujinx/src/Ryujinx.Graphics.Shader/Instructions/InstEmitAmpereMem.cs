@@ -26,10 +26,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             x(0x981, InstName.Ldg, ALdg, N);
             x(0x381, InstName.Ldg, ALdg, N);
+            x(0x980, InstName.Ldg, ALdg, N);
             x(0x8b8, InstName.Ldg, AUldg, N, uniform: true);
             x(0xf8c, InstName.Atoms, AAtoms, N);
             x(0x986, InstName.Stg, AStg, N, writesRd: false);
             x(0x386, InstName.Stg, AStg, N, writesRd: false);
+            x(0x385, InstName.Stg, AStg, N, writesRd: false);
             x(0x98e, InstName.Red, ARed, N, writesRd: false);
             x(0x9a8, InstName.Atom, AAtomg, N);
             x(0x3a8, InstName.Atom, AAtomg, N);
@@ -379,9 +381,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // traces back to a storage buffer table entry in c[0].
         private static (Operand Low, Operand High) AGlobalAddress(EmitterContext context, AmpereOp x, int raPairBit, int urLo, int extraOffset, int descBit)
         {
-            bool uniformForm = x.Bit(91);
+            // LD / ST (0x980 / 0x385) take a generic address, here always a global one, with a 32-bit offset and no uniform register
+            bool generic = x.Opcode is 0x980 or 0x385;
+            bool uniformForm = !generic && x.Bit(91);
             bool raPair = uniformForm ? x.Bit(raPairBit) : x.Bit(72);
-            int offset = (int)x.SignedField(40, 64) + extraOffset;
+            int offset = (int)(generic ? x.SignedField(32, 64) : x.SignedField(40, 64)) + extraOffset;
 
             Operand lo = Register(x.Ra, RegisterType.Gpr);
             Operand hi = raPair && x.Ra != RegisterConsts.RegisterZeroIndex ? Register(x.Ra + 1, RegisterType.Gpr) : Const(0);
@@ -602,10 +606,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
-        // STG [Ra + UR + offset], Rb: UR at 64 in the uniform form (0x986)
+        // STG [Ra + UR + offset], Rb: UR at 64 in the uniform form (0x986). ST [Ra + offset], Rc (0x385)
         public static void AStg(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            int source = x.Opcode == 0x385 ? x.Rc : x.Rb;
             LsSize size = (LsSize)x.Bits(73, 76);
 
             if (size > LsSize.B128)
@@ -624,8 +629,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             for (int index = 0; index < count; index++)
             {
-                bool isRz = x.Rb + index >= RegisterConsts.RegisterZeroIndex;
-                Operand value = isRz ? Const(0) : Register(x.Rb + index, RegisterType.Gpr);
+                bool isRz = source + index >= RegisterConsts.RegisterZeroIndex;
+                Operand value = isRz ? Const(0) : Register(source + index, RegisterType.Gpr);
 
                 (Operand lo, Operand hi) = AGlobalAddress(context, x, 90, 64, index * 4, 76);
 

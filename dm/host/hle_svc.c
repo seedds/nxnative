@@ -554,6 +554,27 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
 }
 
 #if !TARGET_OS_IPHONE
+// SDK 0 (36-bit process layout) omits address bits 36+ in HIPC descriptors, while macOS places >=2 GB reservations
+// above 2^36 (>=0x7000000000). Place the guest block inside a single 64 GB window with low 36 bits >= 8 GB
+// (0x200000000..0x1000000000) so it never wraps modulo 2^36 and never collides with loaded modules or host thread
+// stacks (~0x100000000..0x180000000) when bits 36+ are stripped.
+static uint8_t *reserve_sdk0_unambiguous(size_t total, uint64_t max_top) {
+    const uint64_t low_floor = UINT64_C(8) << 30;
+    const uint64_t low_mask = (UINT64_C(1) << 36) - 1;
+    if (!total || (uint64_t)total > (UINT64_C(1) << 36) - low_floor) return MAP_FAILED;
+    for (uint64_t h = 7; h < (max_top >> 36); h++) {
+        uint64_t hint = (h << 36) | low_floor;
+        if (hint > max_top - (uint64_t)total) break;
+        uint8_t *p = mmap((void *)(uintptr_t)hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) continue;
+        uint64_t lo = (uint64_t)(uintptr_t)p, hi = lo + (uint64_t)total;
+        if (hi >= lo && hi <= max_top && (lo >> 36) == ((hi - 1) >> 36) && (lo & low_mask) >= low_floor)
+            return p;
+        munmap(p, total);
+    }
+    return MAP_FAILED;
+}
+
 // mem_39bit: a game that keeps tags at bit 39 and above of its pointers (CryEngine's lock-free lists in Crysis 1-3 Remastered keep `pointer & 0x7fffffffff`
 // beside a counter) cuts every address past 2^39. The console's 64 GB alias region cannot fit below 2^39 on macOS 27, so the block takes the largest alias
 // region of `want`, 32, 16, 8, 4, 2 GB and `floor` (bounded by [floor, want]) that fits below 2^39. XNU's non-fixed mmap with a 4 GB hint returns the lowest
@@ -605,8 +626,24 @@ static void mem_init_once(void) {
     // DM_ALIAS_SIZE=<bytes> and DM_STACK_SIZE=<bytes> set other sizes while keeping the heap as the profile says; the profile's values reproduce an unentitled iPhone's layout on the Mac.
     size_t heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
     size_t stack_offset = 0x10000000 + heap_cap;
+    int sdk0 = dm_sdk_major() == 0;
     size_t base_stack = dm_stack_size(), stack = base_stack;
     size_t base_alias = dm_alias_size_for(dm_sdk_ounce()), alias = base_alias;
+#if !TARGET_OS_IPHONE
+    if (sdk0) {
+        const char *as_env = getenv("DM_ALIAS_SIZE");
+        if (!(as_env && *as_env)) {
+            // Horizon's 36-bit process layout (SDK 0) has a 4 GB alias region and a 64 GB total address space.
+            // Keep the Mac block within 2^36 so no two guest allocations can collide modulo 2^36 when SDK 0
+            // truncates HIPC buffer addresses to 36 bits.
+            base_alias = DM_GAME_MEM_ALIAS > DM_SWITCH_ALIAS_36 ? DM_GAME_MEM_ALIAS : DM_SWITCH_ALIAS_36;
+            size_t max_alias = stack_offset < (UINT64_C(1) << 36) && base_stack < (UINT64_C(1) << 36) - stack_offset
+                ? ((UINT64_C(1) << 36) - stack_offset - base_stack) & ~(pg - 1) : 0;
+            if (max_alias >= 0x10000000 && base_alias > max_alias) base_alias = max_alias;
+            alias = base_alias;
+        }
+    }
+#endif
     size_t padding = alignment ? alignment - pg : 0;
 #if TARGET_OS_IPHONE
     int expand_stack = ios_stack_expand_allowed(getenv("DM_STACK_SIZE"), base_stack);
@@ -617,7 +654,14 @@ static void mem_init_once(void) {
     g_as = MAP_FAILED;
     int below_39 = 0;
 #if !TARGET_OS_IPHONE
-    if (DM_GAME_MEM_39BIT) {
+    if (sdk0 && stack_offset <= SIZE_MAX - stack &&
+        alias <= SIZE_MAX - (stack_offset + stack) &&
+        padding <= SIZE_MAX - (stack_offset + stack + alias)) {
+        uint64_t max_top = DM_GAME_MEM_39BIT ? (UINT64_C(1) << 39) : (UINT64_C(1) << 40);
+        g_as = reserve_sdk0_unambiguous(stack_offset + stack + alias + padding, max_top);
+        if (g_as != MAP_FAILED && DM_GAME_MEM_39BIT) below_39 = 1;
+    }
+    if (g_as == MAP_FAILED && DM_GAME_MEM_39BIT) {
         const char *as = getenv("DM_ALIAS_SIZE");
         size_t floor = (as && *as) ? base_alias : (DM_GAME_MEM_ALIAS < base_alias ? DM_GAME_MEM_ALIAS : base_alias);
         g_as = reserve_below_2_39(stack_offset + base_stack, padding, base_alias, floor, &alias);
@@ -1156,26 +1200,53 @@ static int transfer_source_backed(uintptr_t address, size_t size) {
     return backed;
 }
 
-// SDK 0 (36-bit process layout) omits address bits 36+ from HIPC buffer descriptors. Restore them from backed guest memory
-// (live heap, mapped stack/shared memory, or mapped alias pages), handling Mac guest blocks that span >64 GB cleanly.
-uint64_t dm_guest_as_resolve_36(uint64_t a36, uint64_t size) {
-    if (!g_as || !g_reserve || !a36 || (a36 >> 36)) return a36;
+static int guest_as_range_backed_locked(uint64_t cand, uint64_t len) {
+    if (memory_contains((uintptr_t)g_heap, g_heap_cur, cand, len)) return 1;
+    int k = map_find(cand, len);
+    if (k && memory_contains(g_map[k - 1].base, g_map[k - 1].size, cand, len)) return 1;
+    if (memory_contains((uintptr_t)g_alias, g_alias_cap, cand, len) && !alias_unmapped(cand - (uintptr_t)g_alias, len)) return 1;
+    return 0;
+}
+
+// SDK 0 (36-bit process layout) omits address bits 36+ from HIPC buffer descriptors. Search every h<<36 slot
+// overlapping [g_as, g_as + g_reserve) for backed guest memory (live heap, mapped stack/shared memory, or mapped
+// alias pages). Returns 1 (*out = resolved) when a single backed candidate matches, 0 (*out = a36) when none does,
+// or -1 (*out = 0) when multiple backed candidates share the same low 36 bits (ambiguous).
+int dm_guest_as_resolve_36(uint64_t a36, uint64_t size, uint64_t *out) {
+    if (out) *out = a36;
+    if (!g_as || !g_reserve || !a36 || (a36 >> 36)) return 0;
     uint64_t as_lo = (uintptr_t)g_as, as_hi = as_lo + g_reserve;
     uint64_t h_lo = as_lo >> 36, h_hi = (as_hi - 1) >> 36;
     uint64_t check_len = size ? size : 1;
+    int any_in_as = 0;
+    for (uint64_t h = h_lo; h <= h_hi; h++) {
+        uint64_t cand = a36 | (h << 36);
+        if (memory_contains(as_lo, g_reserve, cand, check_len)) { any_in_as = 1; break; }
+    }
+    if (!any_in_as) return 0;
+    uint64_t found = 0, second = 0;
     pthread_mutex_lock(&g_map_lock);
     for (uint64_t h = h_lo; h <= h_hi; h++) {
         uint64_t cand = a36 | (h << 36);
         if (!memory_contains(as_lo, g_reserve, cand, check_len)) continue;
-        if (memory_contains((uintptr_t)g_heap, g_heap_cur, cand, check_len)) { pthread_mutex_unlock(&g_map_lock); return cand; }
-        int k = map_find(cand, check_len);
-        if (k && memory_contains(g_map[k - 1].base, g_map[k - 1].size, cand, check_len)) { pthread_mutex_unlock(&g_map_lock); return cand; }
-        if (memory_contains((uintptr_t)g_alias, g_alias_cap, cand, check_len) && !alias_unmapped(cand - (uintptr_t)g_alias, check_len)) {
-            pthread_mutex_unlock(&g_map_lock); return cand;
-        }
+        if (!guest_as_range_backed_locked(cand, check_len)) continue;
+        if (!found) found = cand;
+        else { second = cand; break; }
     }
     pthread_mutex_unlock(&g_map_lock);
-    return a36;
+    if (second) {
+        static _Atomic int nred;
+        if (atomic_fetch_add(&nred, 1) < 8)
+            LOG("[RED] [mem] SDK 0 36-bit IPC address %#llx (+%#llx) is ambiguous between backed guest ranges %#llx and %#llx",
+                (unsigned long long)a36, (unsigned long long)size, (unsigned long long)found, (unsigned long long)second);
+        if (out) *out = 0;
+        return -1;
+    }
+    if (found) {
+        if (out) *out = found;
+        return 1;
+    }
+    return 0;
 }
 
 int hle_map_transfer_memory(hle_transfer_mapping *mapping, uint32_t handle, uint64_t size, uint32_t owner_perm) {

@@ -25,6 +25,7 @@ static _Noreturn void heap_abort(void);
 module_t *g_mod;
 int g_nmod;
 struct dm_flags g_flag;
+int dm_sdk_major(void) { return 16; }   // No SDK module is loaded in this fixture.
 int dm_sdk_ounce(void) { return 0; }   // No SDK module is loaded in this fixture.
 void hlecount_svc(int num) { (void)num; }
 int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }

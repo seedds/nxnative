@@ -126,6 +126,8 @@ int dm_exl_view_source_ok(uint64_t src, uint64_t size) { (void)src; (void)size; 
 void dm_exl_code_prepare(uint64_t src) { (void)src; }
 int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
 int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
+static int test_sdk_major = 16;
+int dm_sdk_major(void) { return test_sdk_major; }
 int dm_sdk_ounce(void) {
 #ifdef TEST_SDK_OUNCE
     return TEST_SDK_OUNCE;
@@ -1526,6 +1528,30 @@ int main(int argc, char **argv) {
       if (!p) { uint64_t regs[31] = {0}; svc_dispatch(0x07, regs, 0); _exit(99); }
       int st = 0; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
+#if !TARGET_OS_IPHONE
+    if (!getenv("DM_ALIAS_SIZE")) {
+        // SDK 0 (36-bit process layout): Mac reservation uses the 4 GB 36-bit alias floor, stays within 2^36,
+        // and (outside ASan) stays in one 64 GB window with low 36 bits >= 8 GB so modules/host stacks cannot collide.
+        pid_t p = fork(); assert(p >= 0);
+        if (!p) {
+            test_sdk_major = 0;
+            mem_init();
+            size_t want_alias = DM_GAME_MEM_ALIAS > DM_SWITCH_ALIAS_36 ? DM_GAME_MEM_ALIAS : DM_SWITCH_ALIAS_36;
+            size_t cap_alias = ((UINT64_C(1) << 36) - ((uintptr_t)g_alias - (uintptr_t)g_as)) & ~((size_t)getpagesize() - 1);
+            if (want_alias > cap_alias) want_alias = cap_alias;
+            assert(info(I_AliasSize) == want_alias);
+            assert(g_reserve <= (UINT64_C(1) << 36));
+#if !__has_feature(address_sanitizer)
+            uint64_t lo = (uint64_t)(uintptr_t)g_as, hi = lo + (uint64_t)g_reserve;
+            assert(hi <= (UINT64_C(1) << 40));
+            assert((lo >> 36) == ((hi - 1) >> 36));
+            assert((lo & ((UINT64_C(1) << 36) - 1)) >= (UINT64_C(8) << 30));
+#endif
+            _exit(0);
+        }
+        int st = 0; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+#endif
     pthread_t threads[8]; uint64_t addresses[8];
     for (unsigned i = 0; i < 8; ++i) assert(!pthread_create(&threads[i], NULL, init_worker, &addresses[i]));
     for (unsigned i = 0; i < 8; ++i) { assert(!pthread_join(threads[i], NULL)); assert(addresses[i] == addresses[0]); }
@@ -1594,45 +1620,62 @@ int main(int argc, char **argv) {
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
     // dm_guest_regions and SDK 0 36-bit HIPC address resolution: resolves backed heap, mapped stack, and mapped alias
-    // addresses (including disambiguating a >64 GB block where two h<<36 slots fall inside g_as), leaving unbacked pointers unchanged.
+    // addresses when unique, leaves unbacked pointers unchanged, and rejects ambiguous 64 GB collisions.
     {
         uint64_t reg_as = 0, reg_as_n = 0, reg_stack = 0, reg_stack_n = 0;
         dm_guest_regions(&reg_as, &reg_as_n, &reg_stack, &reg_stack_n);
         assert(reg_as == (uintptr_t)g_as && reg_as_n == g_reserve && reg_stack == stack && reg_stack_n == info(I_StackSize));
 
-        uint64_t low_mask = (UINT64_C(1) << 36) - 1;
+        uint64_t low_mask = (UINT64_C(1) << 36) - 1, out = 0;
         assert(!resize(0x200000));
         uint64_t h_ptr = heap + 0x1234;
-        assert(dm_guest_as_resolve_36(h_ptr & low_mask, 0x100) == h_ptr);
-        assert(dm_guest_as_resolve_36((heap + g_heap_cur + 0x1000) & low_mask, 0x100) == ((heap + g_heap_cur + 0x1000) & low_mask));
+        assert(dm_guest_as_resolve_36(h_ptr & low_mask, 0x100, &out) == 1 && out == h_ptr);
+        uint64_t h_unbacked = (heap + g_heap_cur + 0x1000) & low_mask;
+        assert(dm_guest_as_resolve_36(h_unbacked, 0x100, &out) == 0 && out == h_unbacked);
 
         assert(!pages(1, alias, 0x20000));
         uint64_t a_ptr = alias + 0x4560;
-        assert(dm_guest_as_resolve_36(a_ptr & low_mask, 0x100) == a_ptr);
-        assert(dm_guest_as_resolve_36((alias + 0x30000) & low_mask, 0x100) == ((alias + 0x30000) & low_mask));
+        assert(dm_guest_as_resolve_36(a_ptr & low_mask, 0x100, &out) == 1 && out == a_ptr);
+        uint64_t a_unbacked = (alias + 0x30000) & low_mask;
+        assert(dm_guest_as_resolve_36(a_unbacked, 0x100, &out) == 0 && out == a_unbacked);
 
         uint64_t s_dst = dm_stack_alloc(0x10000, P, 0, 0x4000);
         assert(s_dst && !map(s_dst, alias, 0x10000));
-        assert(dm_guest_as_resolve_36((s_dst + 0x800) & low_mask, 0x80) == s_dst + 0x800);
+        assert(dm_guest_as_resolve_36((s_dst + 0x800) & low_mask, 0x80, &out) == 1 && out == s_dst + 0x800);
         assert(!unmap(s_dst, alias, 0x10000));
         assert(!pages(0, alias, 0x20000));
         assert(!resize(0));
 
-        // Synthetic >64 GB block check: when the same low 36-bit offset lands in unallocated heap (h=7)
-        // and mapped alias tail (h=8), backing selects h=8 rather than unmapped h=7.
+        // Synthetic >64 GB block check: unique backed candidates resolve, unbacked stay unchanged,
+        // and two backed candidates separated by 64 GB (e.g. live heap at h=7 and mapped alias at h=8,
+        // or mapped stack at h=7 and mapped alias at h=8) are rejected as ambiguous (-1, out=0).
         uint8_t *orig_as = g_as, *orig_heap = g_heap, *orig_alias = g_alias;
         size_t orig_res = g_reserve, orig_hcur = g_heap_cur, orig_acap = g_alias_cap;
         g_as = (uint8_t *)(uintptr_t)0x7000000000ull;
         g_reserve = 0x1160000000ull;
         g_heap = (uint8_t *)(uintptr_t)0x7010000000ull;
         g_heap_cur = 0x1000000ull;
-        g_alias = (uint8_t *)(uintptr_t)0x8020000000ull;
+        g_alias = (uint8_t *)(uintptr_t)0x8010000000ull;
         g_alias_cap = orig_acap;
-        atomic_store(&g_alias_bits[0], 1ull);   // first 4 KiB page of alias (0x8020000000..0x8020001000) mapped
-        assert(dm_guest_as_resolve_36(0x010000100ull, 0x40) == 0x7010000100ull);   // backed heap at h=7
-        assert(dm_guest_as_resolve_36(0x020000100ull, 0x40) == 0x8020000100ull);   // unallocated at h=7, backed alias at h=8
-        assert(dm_guest_as_resolve_36(0x020004100ull, 0x40) == 0x020004100ull);    // unbacked at both h=7 and h=8 -> unchanged
+        uint64_t alias_pg_12 = 0x02000000ull >> 12;   // 0x8012000000 (within 256 MB minimum alias cap)
+        atomic_store(&g_alias_bits[alias_pg_12 >> 6], UINT64_C(1) << (alias_pg_12 & 63));
+        assert(dm_guest_as_resolve_36(0x010000100ull, 0x40, &out) == 1 && out == 0x7010000100ull);   // unique backed heap at h=7
+        assert(dm_guest_as_resolve_36(0x012000100ull, 0x40, &out) == 1 && out == 0x8012000100ull);   // unallocated at h=7, unique backed alias at h=8
+        assert(dm_guest_as_resolve_36(0x012004100ull, 0x40, &out) == 0 && out == 0x012004100ull);    // unbacked at both h=7 and h=8 -> unchanged
+        assert(dm_guest_as_resolve_36(0x0f0000100ull, 0x40, &out) == 0 && out == 0x0f0000100ull);    // outside g_as at every h -> unchanged
+        // Exact collision repro: live heap at 0x7010000100 and mapped alias at 0x8010000100 both serialize to 0x10000100.
+        atomic_store(&g_alias_bits[0], 1ull);
+        assert(dm_guest_as_resolve_36(0x010000100ull, 0x40, &out) == -1 && out == 0);                // ambiguous: heap at h=7 vs alias at h=8
+        g_heap_cur = 0;
+        assert(dm_guest_as_resolve_36(0x010000100ull, 0x40, &out) == 1 && out == 0x8010000100ull);   // unambiguous once heap is unbacked
+        // Stack/shared mapping at h=7 colliding with mapped alias at h=8 is also rejected.
+        int orig_nmap = g_nmap;
+        g_map[0] = (typeof(g_map[0])){.base = 0x7012000000ull, .size = 0x10000ull, .src = 0x7010000000ull, .state = 0x0B};
+        g_nmap = 1;
+        assert(dm_guest_as_resolve_36(0x012000100ull, 0x40, &out) == -1 && out == 0);
+        g_nmap = orig_nmap;
         atomic_store(&g_alias_bits[0], 0ull);
+        atomic_store(&g_alias_bits[alias_pg_12 >> 6], 0ull);
         g_as = orig_as; g_reserve = orig_res; g_heap = orig_heap; g_heap_cur = orig_hcur; g_alias = orig_alias; g_alias_cap = orig_acap;
     }
     snowdrop_pools_gate();

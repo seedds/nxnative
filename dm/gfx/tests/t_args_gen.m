@@ -890,5 +890,59 @@ int main(void) { @autoreleasepool {
             CHECK(out2[0] == 50u + 0u + 20u + 5u, "patched push dispatch read updated push + null SBUFQ dummy + CBUF + DRV0");
         }
     }
+    // Compute stage (stage 5) slot patching with DRV0 + DRV2 + SBLEN + SBUFP + CBUF:
+    // changing dispatch grid dims, SSBO, and UBO takes encode_args_patch_slots (with incremental drv0_cs + sblen patching),
+    // and args_dirty_all() invalidates the incremental drv0_cs cache cleanly.
+    {
+        id<MTLLibrary> lib_cs = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct ArgsCs { device uint *dst [[id(0)]]; constant uint *cb [[id(1)]]; constant uint *sblen [[id(2)]]; constant uint *d0 [[id(3)]]; constant uint *d2 [[id(4)]]; };\n"
+            "kernel void vcs(constant ArgsCs &a [[buffer(0)]]) { a.dst[0] = a.cb[0] + a.d0[0x200/4] + (a.sblen[0] > 0u ? 1000u : 0u); }\n" options:nil error:&error];
+        CHECK(lib_cs != nil, "synthetic compute drv0+drv2+sblen shader compiles");
+        NvShader *sc = [NvShader new]; sc->stage = 5; sc->fn = [lib_cs newFunctionWithName:@"vcs"]; sc->rf.nb = 5;
+        sc->rf.drv_read[0] = 1; sc->rf.drv_read[2] = 1; sc->rf.sblen = 1;
+        snprintf(sc->key, sizeof sc->key, "72000000000000b1_c");
+        sc->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0, .sbx = 1};
+        sc->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+        sc->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBLEN, .aid = 2};
+        sc->rf.b[3] = (nvn_rbind){.kind = NVN_RB_DRV0, .aid = 3};
+        sc->rf.b[4] = (nvn_rbind){.kind = NVN_RB_DRV2, .aid = 4};
+        id<MTLComputePipelineState> psc = [g_dev newComputePipelineStateWithFunction:sc->fn error:&e];
+        CHECK(psc != nil, "compute drv0+drv2+sblen pipeline");
+        if (psc) {
+            uint32_t *o1 = (uint32_t *)(data + 20480), *o2 = (uint32_t *)(data + 24576), *o3 = (uint32_t *)(data + 28672);
+            o1[0] = 0; o2[0] = 0; o3[0] = 0; u1[0] = 11; u2[0] = 22;
+            mtl_sub_begin(); state_reset();
+            id<MTL4ComputeCommandEncoder> encs = enc_c_begin(); args_dirty_all();
+            g_dispatch_ind = 0; g_dispatch_dim[0] = 3; g_dispatch_dim[1] = 1; g_dispatch_dim[2] = 1;
+            p_bind_buf bs = {.stage = 5, .index = 0, .addr = (uint64_t)(uintptr_t)o1, .size = 64};
+            p_bind_buf bu = {.stage = 5, .index = 0, .addr = (uint64_t)(uintptr_t)u1, .size = 16};
+            state_op(OP_BIND_SSBO, &bs); state_op(OP_BIND_UBO, &bu);
+            uint64_t ec0 = enc_n(), pc0 = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)encs, sc, 5, 0), "compute drv0+drv2+sblen initial encode");
+            CHECK(enc_n() == ec0 + 1, "compute drv0+drv2+sblen initial encode uses full path");
+            enc_c_pso(encs, psc); enc_c_dispatch(encs, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [encs barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Change dispatch grid dims, SSBO, and UBO -> must take encode_args_patch_slots
+            g_dispatch_dim[0] = 7;
+            bs.addr = (uint64_t)(uintptr_t)o2; bs.size = 128; state_op(OP_BIND_SSBO, &bs);
+            bu.addr = (uint64_t)(uintptr_t)u2; state_op(OP_BIND_UBO, &bu);
+            ec0 = enc_n(); pc0 = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)encs, sc, 5, 0), "compute drv0+drv2+sblen slot-patched encode");
+            CHECK(enc_n() == ec0 && patch_n() == pc0 + 1, "compute drv0+drv2+sblen took incremental slot-patch path");
+            enc_c_dispatch(encs, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [encs barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // args_dirty_all() must invalidate incremental drv0_cs cache and rebuild cleanly
+            args_dirty_all();
+            g_dispatch_dim[0] = 9;
+            bs.addr = (uint64_t)(uintptr_t)o3; bs.size = 64; state_op(OP_BIND_SSBO, &bs);
+            CHECK(encode_args((id<MTLCommandEncoder>)encs, sc, 5, 0), "compute drv0+drv2+sblen after args_dirty_all");
+            enc_c_dispatch(encs, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            enc_c_end(encs);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "compute drv0+drv2+sblen submission completed"); mtl_drain();
+            CHECK(o1[0] == 11u + 3u + 1000u, "first compute dispatch read u1 + dim 3 + sblen");
+            CHECK(o2[0] == 22u + 7u + 1000u, "slot-patched compute dispatch read u2 + dim 7 + patched sblen");
+            CHECK(o3[0] == 22u + 9u + 1000u, "post-dirty compute dispatch read u2 + dim 9 + sblen");
+        }
+    }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

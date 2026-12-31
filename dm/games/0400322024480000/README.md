@@ -28,6 +28,19 @@ Measured during live Arcade Stage 1 combat (Akira vs. Goh, seven consecutive set
 
 Across the broader Stage 1 run (`30,001`–`34,200`), frame rate held 59.8–60.0 fps in 12 of 14 windows (one dip to 58.6 fps on a single 46.3 ms GPU frame at `33,001`–`33,300` and one 59.4 fps window at `30,001`–`30,300`). Resident memory stabilized at `4,003`–`4,085 MB` with `992`–`1,068 MB` GPU allocated.
 
+Free Training on Aurora (Akira vs. Jacky, 842 draws/frame, 132 encoders / 121 render passes, 50.6 MB load / 135.6 MB store, Apple M6 16 GB, macOS 27.3.1, 60 fps) before vs. after the general [async MetalFX DLSS submission and replay hot-path optimizations](../../../docs/reference/frame-rate.md#async-metalfx-dlss-submission-computegraphics-driver-segment-slot-patching-ub_padded-caching-and-pass-bounded-trst_prescan) (medians across 6 baseline windows vs. 9 candidate windows; visual parity `MAE 4.07/255`):
+
+| Metric | Baseline (`155bc624b`) | Optimized | Delta |
+|---|---:|---:|---:|
+| Replay instructions / draw | `23,183` (`19.52 M`/frame) | `21,474` (`18.08 M`/frame) | `-7.4%` |
+| Replay cycles / CPU time | `4.68 Mcyc` / `1.50 ms` (`3.14 GHz`) | `4.50 Mcyc` / `1.48 ms` (`3.13 GHz`) | `-3.8%` cycles |
+| Encode thread (`dm-encode`) | `3.32 Mcyc` / `1.04 ms` (`3.19 GHz`) | `2.51 Mcyc` / `0.81 ms` (`3.13 GHz`) | `-24.4%` cycles (`-22.1%` ms) |
+| GPU p50 (DVFS-dependent at 60 fps) | `8.48–10.12 ms` (med `9.69 ms`) | `6.25–10.57 ms` (`6.39–10.36 ms` by P-state) | DVFS-bound (`~6.4–10.4 ms`) |
+
+### Found on this game
+
+- [Async MetalFX DLSS submission, compute/graphics driver-segment slot patching, `ub_padded` caching, and pass-bounded `trst_prescan`](../../../docs/reference/frame-rate.md#async-metalfx-dlss-submission-computegraphics-driver-segment-slot-patching-ub_padded-caching-and-pass-bounded-trst_prescan): offloaded MetalFX temporal scaler commit off `dm-encode` / `g_res_commit_mu` onto a dedicated serial queue with local residency sets, enabled direct compute `drv0`/`drv2`/`sblen` and inline texture-fit slot patching with incremental `drv0`/`drv0_cs`/`drv2` caches, cached `ub_padded` per submission across prepare and bind, sped up `lc_resolve_stage_ex`, and bounded `trst_prescan` to the current pass when no GPU primitive assembly is needed.
+
 ### Known notes and remaining validation
 
 - **Known `[RED]` lines (no visible defect observed):**

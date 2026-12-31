@@ -1018,7 +1018,7 @@ def hoist_pool_read_1d(src, stage='cs'):
     if 'dm_pool_read_1d(' not in src or ROW_POOL_READ not in src:
         return src
     code = _R1D_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), src)
-    edits = []
+    candidates = []
     hoisted_any = False
     for m in _R1D_DO.finditer(code):
         brace_open = m.end() - 1
@@ -1101,13 +1101,20 @@ def hoist_pool_read_1d(src, stage='cs'):
         if len(matched) < 2:
             continue
         hoisted_any = True
+        candidates.append((loop_start, brace_open, brace_close, loop_end, body_src, calls, slots, matched))
+    # Duplicating the loop body into fast+cold paths wins on shaders with 1-3 hoisted loops (e.g. a single hot
+    # ray-triangle loop), but shaders with 4+ unrolled loops inside a large outer loop pay heavy code-size and
+    # noinline-call bloat; keep dm_r1d_slot hoisting there while emitting a single compact dm_r1d_read loop.
+    allow_unswitch = len(candidates) <= 3
+    edits = []
+    for loop_start, brace_open, brace_close, loop_end, body_src, calls, slots, matched in candidates:
         im_indent = re.match(r'[ \t]*', src[src.rfind('\n', 0, loop_start) + 1:loop_start])
         indent = im_indent.group(0) if im_indent else ''
         prelude = ''.join(
             f'{indent}    dm_r1d_slot _dm_r1d_{sk} = dm_r1d_resolve({p_arg}, {c_idx});\n'
             for sk, (p_arg, c_idx) in enumerate(slots)
         )
-        if len(slots) <= 4 and len(matched) >= 4:
+        if allow_unswitch and len(slots) <= 4 and len(matched) >= 4:
             cond = ' && '.join(f'_dm_r1d_{sk}.kind == 0u' for sk in range(len(slots)))
             fast = _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, 'dm_r1d_read_buf', drop_lod=True)
             cold = _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, 'dm_r1d_read_cold', drop_lod=False)

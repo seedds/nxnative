@@ -397,15 +397,178 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return (bestPre, liftedLoops);
         }
 
+        private static bool IsHoistablePureAlu(Instruction inst)
+        {
+            return inst is Instruction.Copy
+                or Instruction.Add
+                or Instruction.Subtract
+                or Instruction.Multiply
+                or Instruction.ShiftLeft
+                or Instruction.ShiftRightU32
+                or Instruction.ShiftRightS32
+                or Instruction.BitwiseAnd
+                or Instruction.BitwiseOr
+                or Instruction.BitwiseExclusiveOr
+                or Instruction.BitwiseNot
+                or Instruction.BitfieldExtractU32
+                or Instruction.BitfieldExtractS32
+                or Instruction.BitfieldInsert
+                or Instruction.CompareEqual
+                or Instruction.CompareNotEqual
+                or Instruction.CompareLess
+                or Instruction.CompareLessU32
+                or Instruction.CompareLessOrEqual
+                or Instruction.CompareLessOrEqualU32
+                or Instruction.CompareGreater
+                or Instruction.CompareGreaterU32
+                or Instruction.CompareGreaterOrEqual
+                or Instruction.CompareGreaterOrEqualU32
+                or Instruction.ConditionalSelect
+                or Instruction.Negate
+                or Instruction.LogicalAnd
+                or Instruction.LogicalOr
+                or Instruction.LogicalNot;
+        }
+
+        // Collect a small pure + read-only SSBO/CB expression DAG inside `loopBody` so a base pointer loaded
+        // from a known storage buffer with a loop-invariant offset can be hoisted to `pre` for dmsh_raw_inv_base.
+        private static bool TryCollectHoistableExpr(
+            GtsContext gtsContext,
+            Operand op,
+            BasicBlock pre,
+            HashSet<BasicBlock> loopBody,
+            bool loopReadOnly,
+            Dictionary<Operand, BasicBlock> defBlock,
+            bool hasDom,
+            List<Operation> toClone,
+            HashSet<Operation> visited,
+            HashSet<Operation> visiting,
+            ref int memLoads,
+            int depth)
+        {
+            if (op == null || OperandDominates(op, pre, defBlock, hasDom))
+            {
+                return true;
+            }
+            if (depth > 8 || toClone.Count >= 16 || op.Type != OperandType.LocalVariable || op.AsgOp is not Operation defOp)
+            {
+                return false;
+            }
+            if (visited.Contains(defOp))
+            {
+                return true;
+            }
+            if (!defBlock.TryGetValue(op, out BasicBlock db) || !loopBody.Contains(db) || !visiting.Add(defOp))
+            {
+                return false;
+            }
+
+            bool ok = false;
+            if (defOp.Inst == Instruction.Load && defOp.StorageKind == StorageKind.ConstantBuffer)
+            {
+                ok = true;
+            }
+            else if (defOp.Inst == Instruction.Load && defOp.StorageKind == StorageKind.GlobalMemory)
+            {
+                if (loopReadOnly && memLoads < 2 &&
+                    FindUniqueBaseAddressCb(gtsContext, db, defOp.GetSource(0), needsOffset: false, defOp.GetSource(1)).Found)
+                {
+                    memLoads++;
+                    ok = true;
+                }
+            }
+            else if (defOp.StorageKind == StorageKind.None && IsHoistablePureAlu(defOp.Inst))
+            {
+                ok = true;
+            }
+
+            if (ok)
+            {
+                for (int i = 0; i < defOp.SourcesCount; i++)
+                {
+                    if (!TryCollectHoistableExpr(gtsContext, defOp.GetSource(i), pre, loopBody, loopReadOnly, defBlock, hasDom, toClone, visited, visiting, ref memLoads, depth + 1))
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+
+            visiting.Remove(defOp);
+            if (!ok)
+            {
+                return false;
+            }
+            visited.Add(defOp);
+            toClone.Add(defOp);
+            return true;
+        }
+
+        private static bool TryCollectHoistableBasePair(
+            GtsContext gtsContext,
+            Operand bLo,
+            Operand bHi,
+            BasicBlock pre,
+            HashSet<BasicBlock> loopBody,
+            bool loopReadOnly,
+            Dictionary<Operand, BasicBlock> defBlock,
+            bool hasDom,
+            out List<Operation> toClone)
+        {
+            toClone = [];
+            HashSet<Operation> visited = [];
+            HashSet<Operation> visiting = [];
+            int memLoads = 0;
+            if (!TryCollectHoistableExpr(gtsContext, bLo, pre, loopBody, loopReadOnly, defBlock, hasDom, toClone, visited, visiting, ref memLoads, 0) ||
+                !TryCollectHoistableExpr(gtsContext, bHi, pre, loopBody, loopReadOnly, defBlock, hasDom, toClone, visited, visiting, ref memLoads, 0))
+            {
+                toClone = null;
+                return false;
+            }
+            return true;
+        }
+
+        private static (Operand Lo, Operand Hi) CloneHoistExprToPreheader(
+            List<Operation> toClone,
+            Operand bLo,
+            Operand bHi,
+            BasicBlock pre,
+            Dictionary<Operand, BasicBlock> defBlock)
+        {
+            if (toClone == null || toClone.Count == 0)
+            {
+                return (bLo, bHi);
+            }
+            Dictionary<Operand, Operand> map = [];
+            foreach (Operation orig in toClone)
+            {
+                Operand[] srcs = new Operand[orig.SourcesCount];
+                for (int i = 0; i < orig.SourcesCount; i++)
+                {
+                    Operand s = orig.GetSource(i);
+                    srcs[i] = map.TryGetValue(s, out Operand mapped) ? mapped : s;
+                }
+                Operand dest = Local();
+                Operation cloned = new(orig.Inst, orig.StorageKind, dest, srcs);
+                pre.Append(cloned);
+                defBlock[dest] = pre;
+                map[orig.Dest] = dest;
+            }
+            Operand outLo = map.TryGetValue(bLo, out Operand mLo) ? mLo : bLo;
+            Operand outHi = map.TryGetValue(bHi, out Operand mHi) ? mHi : bHi;
+            return (outLo, outHi);
+        }
+
         // nxnative: natural-loop LICM for coalesced dmsh_raw_base groups + base-invariant (inv_base + varying_idx)
-        // pre-resolution for strided-array loops, capped at <= 2 hoisted bases per loop for AGX register-pressure safety.
+        // pre-resolution for strided-array loops, capped at <= 3 hoisted bases per compact loop (<= 64 raw ops)
+        // for AGX register-pressure safety.
         private static void OptimizeLoopRawHoisting(
             GtsContext gtsContext,
             BasicBlock[] blocks,
             Dictionary<Operand, BasicBlock> defBlock,
             bool hasDom)
         {
-            const int MaxHoistedBasesPerLoop = 2;
+            const int MaxHoistedBasesPerLoop = 3;
             const int MaxLoopRawOpsForHoist = 64;
 
             if (!hasDom || defBlock == null || blocks.Length < 2)
@@ -438,8 +601,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return headers;
             }
 
-            // Count raw global ops per loop to avoid hoisting out of giant (>64) guarded loops.
+            // Count raw global ops and detect memory writes/barriers per loop.
             Dictionary<BasicBlock, int> rawOpsPerLoop = [];
+            HashSet<BasicBlock> loopsWithMemWrite = [];
             foreach (BasicBlock block in blocks)
             {
                 List<BasicBlock> enc = GetEnclosingLoops(block);
@@ -448,11 +612,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     continue;
                 }
                 int blockRawOps = 0;
+                bool blockHasWrite = false;
                 for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
                 {
-                    if (node.Value is Operation op && IsGlobalMemory(op.StorageKind))
+                    if (node.Value is Operation op)
                     {
-                        blockRawOps++;
+                        if (IsGlobalMemory(op.StorageKind))
+                        {
+                            blockRawOps++;
+                            if (op.Inst != Instruction.Load)
+                            {
+                                blockHasWrite = true;
+                            }
+                        }
+                        else if ((op.StorageKind == StorageKind.StorageBuffer && op.Inst != Instruction.Load) ||
+                                 op.Inst is Instruction.Barrier or Instruction.MemoryBarrier or Instruction.Call)
+                        {
+                            blockHasWrite = true;
+                        }
                     }
                 }
                 if (blockRawOps > 0)
@@ -460,6 +637,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     foreach (BasicBlock h in enc)
                     {
                         rawOpsPerLoop[h] = rawOpsPerLoop.GetValueOrDefault(h) + blockRawOps;
+                    }
+                }
+                if (blockHasWrite)
+                {
+                    foreach (BasicBlock h in enc)
+                    {
+                        loopsWithMemWrite.Add(h);
                     }
                 }
             }
@@ -511,14 +695,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             // 2. Base-invariant (inv_base + varying_idx) pre-resolution for strided arrays in loops.
-            var invCandidates = new Dictionary<(Operand BaseLo, Operand BaseHi, BasicBlock Pre, bool Bindless), (List<BasicBlock> Loops, int Weight, List<RawCoalesceGroup> Groups, List<Operation> Ops)>();
+            var invCandidates = new Dictionary<(Operand BaseLo, Operand BaseHi, BasicBlock Pre, bool Bindless), (List<BasicBlock> Loops, int Weight, List<RawCoalesceGroup> Groups, List<Operation> Ops, List<Operation> CloneOps)>();
 
-            void AddInvCandidate(Operand bLo, Operand bHi, BasicBlock pre, bool bindless, List<BasicBlock> loops, int weight, RawCoalesceGroup grp, Operation op)
+            void AddInvCandidate(Operand bLo, Operand bHi, BasicBlock pre, bool bindless, List<BasicBlock> loops, int weight, RawCoalesceGroup grp, Operation op, List<Operation> cloneOps = null)
             {
                 var k = (bLo, bHi, pre, bindless);
                 if (!invCandidates.TryGetValue(k, out var entry))
                 {
-                    entry = ([.. loops], 0, [], []);
+                    entry = ([.. loops], 0, [], [], cloneOps);
                 }
                 entry.Weight += weight;
                 if (grp != null) entry.Groups.Add(grp);
@@ -528,7 +712,47 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             bool LoopRawOpsOk(BasicBlock h) => rawOpsPerLoop.GetValueOrDefault(h) <= MaxLoopRawOpsForHoist;
 
-            // 2a. In-loop RawCoalesceGroups whose DynOff is loop-varying but (BaseLo, BaseHi) is loop-invariant.
+            (BasicBlock BestPre, List<BasicBlock> LiftedLoops, List<Operation> CloneOps) FindOutermostInvBasePreheader(
+                List<BasicBlock> enc,
+                int startIdx,
+                Operand bLo,
+                Operand bHi,
+                bool allowClone)
+            {
+                BasicBlock bestPre = null;
+                List<BasicBlock> liftedLoops = [];
+                List<Operation> bestClone = null;
+                for (int li = startIdx; li < enc.Count; li++)
+                {
+                    BasicBlock h = enc[li];
+                    BasicBlock pre = h.ImmediateDominator;
+                    if (pre == null || pre == h || !LoopRawOpsOk(h))
+                    {
+                        break;
+                    }
+                    if (OperandDominates(bLo, pre, defBlock, hasDom) && OperandDominates(bHi, pre, defBlock, hasDom))
+                    {
+                        bestPre = pre;
+                        liftedLoops.Add(h);
+                        bestClone = null;
+                    }
+                    else if (allowClone &&
+                             TryCollectHoistableBasePair(gtsContext, bLo, bHi, pre, loopBodies[h], !loopsWithMemWrite.Contains(h), defBlock, hasDom, out List<Operation> cloneOps))
+                    {
+                        bestPre = pre;
+                        liftedLoops.Add(h);
+                        bestClone = cloneOps;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                return (bestPre, liftedLoops, bestClone);
+            }
+
+            // 2a. In-loop RawCoalesceGroups whose DynOff is loop-varying but (BaseLo, BaseHi) is loop-invariant
+            // (directly dominating the preheader or loaded from a read-only SSBO/CB with loop-invariant offset).
             foreach (RawCoalesceGroup g in sortedGroups)
             {
                 if (g.MemberCount > MaxLoopRawOpsForHoist || g.DynOff == null || g.BaseLo.Type != OperandType.LocalVariable)
@@ -546,10 +770,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     continue;
                 }
 
-                var (bestPre, liftedLoops) = FindOutermostHoistPreheader(enc, 0, LoopRawOpsOk, defBlock, hasDom, g.BaseLo, g.BaseHi);
+                var (bestPre, liftedLoops, cloneOps) = FindOutermostInvBasePreheader(enc, 0, g.BaseLo, g.BaseHi, allowClone: !g.ReconstructBindlessBase);
                 if (bestPre != null)
                 {
-                    AddInvCandidate(g.BaseLo, g.BaseHi, bestPre, g.ReconstructBindlessBase, liftedLoops, g.MemberCount, g, null);
+                    AddInvCandidate(g.BaseLo, g.BaseHi, bestPre, g.ReconstructBindlessBase, liftedLoops, g.MemberCount, g, null, cloneOps);
                 }
             }
 
@@ -607,33 +831,52 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     Operand invLo = null;
                     Operand invHi = null;
+                    BasicBlock bestPre = null;
+                    List<BasicBlock> liftedLoops = null;
+                    List<Operation> cloneOps = null;
 
-                    if (addrLo.Type == OperandType.LocalVariable &&
-                        OperandDominates(addrLo, innerPre, defBlock, hasDom) &&
-                        OperandDominates(addrHi, innerPre, defBlock, hasDom))
+                    if (addrLo.Type == OperandType.LocalVariable)
                     {
-                        invLo = addrLo;
-                        invHi = addrHi;
+                        var r = FindOutermostInvBasePreheader(enc, 0, addrLo, addrHi, allowClone: true);
+                        if (r.BestPre != null)
+                        {
+                            invLo = addrLo;
+                            invHi = addrHi;
+                            bestPre = r.BestPre;
+                            liftedLoops = r.LiftedLoops;
+                            cloneOps = r.CloneOps;
+                        }
                     }
-                    else if (addrLo is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } loAdd })
+
+                    if (invLo == null && addrLo is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } loAdd })
                     {
                         Operand a = PeelCopy(loAdd.GetSource(0));
                         Operand bOp = PeelCopy(loAdd.GetSource(1));
                         if (TryMatchHiCarry(addrHi, addrLo, a, bOp, out Operand baseHi))
                         {
-                            if (a.Type == OperandType.LocalVariable &&
-                                OperandDominates(a, innerPre, defBlock, hasDom) &&
-                                OperandDominates(baseHi, innerPre, defBlock, hasDom))
+                            if (a.Type == OperandType.LocalVariable)
                             {
-                                invLo = a;
-                                invHi = baseHi;
+                                var r = FindOutermostInvBasePreheader(enc, 0, a, baseHi, allowClone: true);
+                                if (r.BestPre != null)
+                                {
+                                    invLo = a;
+                                    invHi = baseHi;
+                                    bestPre = r.BestPre;
+                                    liftedLoops = r.LiftedLoops;
+                                    cloneOps = r.CloneOps;
+                                }
                             }
-                            else if (bOp.Type == OperandType.LocalVariable &&
-                                     OperandDominates(bOp, innerPre, defBlock, hasDom) &&
-                                     OperandDominates(baseHi, innerPre, defBlock, hasDom))
+                            if (invLo == null && bOp.Type == OperandType.LocalVariable)
                             {
-                                invLo = bOp;
-                                invHi = baseHi;
+                                var r = FindOutermostInvBasePreheader(enc, 0, bOp, baseHi, allowClone: true);
+                                if (r.BestPre != null)
+                                {
+                                    invLo = bOp;
+                                    invHi = baseHi;
+                                    bestPre = r.BestPre;
+                                    liftedLoops = r.LiftedLoops;
+                                    cloneOps = r.CloneOps;
+                                }
                             }
                         }
                     }
@@ -643,11 +886,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         continue;
                     }
 
-                    var (outerPre, outerLoops) = FindOutermostHoistPreheader(enc, 1, LoopRawOpsOk, defBlock, hasDom, invLo, invHi);
-                    BasicBlock bestPre = outerPre ?? innerPre;
-                    List<BasicBlock> liftedLoops = [innerH, .. outerLoops];
-
-                    AddInvCandidate(invLo, invHi, bestPre, false, liftedLoops, 1, null, op);
+                    AddInvCandidate(invLo, invHi, bestPre, false, liftedLoops, 1, null, op, cloneOps);
                 }
             }
 
@@ -675,7 +914,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     continue;
                 }
 
-                LoopInvBase invBase = new(kv.Key.BaseLo, kv.Key.BaseHi, kv.Key.Pre, kv.Key.Bindless);
+                var (hoistedLo, hoistedHi) = CloneHoistExprToPreheader(kv.Value.CloneOps, kv.Key.BaseLo, kv.Key.BaseHi, kv.Key.Pre, defBlock);
+                LoopInvBase invBase = new(hoistedLo, hoistedHi, kv.Key.Pre, kv.Key.Bindless);
                 foreach (RawCoalesceGroup g in kv.Value.Groups)
                 {
                     g.InvBase = invBase;

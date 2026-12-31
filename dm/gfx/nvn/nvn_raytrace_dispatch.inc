@@ -68,6 +68,28 @@ static int rtd_err_acquire(id<MTLBuffer> *out) {
     }
     MDIE("[RED] ray-tracing error buffer ring exhausted");
 }
+// The scene of a program that names no AS slot: the one built top-level structure whose address its bound uniform buffers hold. The kernel compares the address the shader traces with
+// this one and faults (7) when they differ, so a stale or unrelated match is never traced. The buffers are read as the GPU will see them (ubp_shadow); when a shader wrote to one of
+// their pages, from memory with the inline updates still queued or running laid over.
+static uint64_t rtd_scene_root(int *found) {
+    static uint64_t words[0x10000 / 8];   // the submission thread's
+    uint64_t root = 0; *found = 0;
+    for (unsigned i = 0; i < 16; i++) {
+        const p_bind_buf *u = &S.ubo[NVN_RT_RESOURCE_STAGE][i];
+        size_t n = MIN((size_t)u->size, sizeof words) & ~(size_t)7;
+        if (!u->addr || !n) continue;
+        uint64_t gpu; const uint8_t *cpu;
+        if (ubp_shadow(u->addr, u->addr + n, &gpu, &cpu)) { ubc_wait(g_ubp_ready); memcpy(words, cpu, n); }
+        else {
+            uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire); int kind;   // before the copy (um_overlay)
+            if (!rtp_read(u->addr, words, n)) continue;
+            if (um_hits(u->addr, u->addr + n, done)) um_overlay(u->addr, u->addr + n, (uint8_t *)words, done);
+            if (pend_hits(u->addr, n)) for (size_t k = 0; k < n / 8; k++) pend_read(u->addr + k * 8, 8, &words[k], &kind);
+        }
+        root = as_tlas_in(words, n, root, found);
+    }
+    return root;
+}
 static void dispatch_rays(const p_rt_dispatch *dp) {
     if (!dp->width || !dp->height || !dp->depth) return;
     unsigned xb = rtd_bits(dp->width), zb = rtd_bits(dp->depth);
@@ -91,7 +113,9 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
     // attachment clears must land before the descriptor table is consumed.
     sub_flush_passes();
     image_prepare_shader(shader, NVN_RT_RESOURCE_STAGE);
-    uint64_t root = mtl_as_bound_address(8, (unsigned)rt->asSlot);
+    int scenes = 1;
+    uint64_t root = rt->asSlot >= 0 ? mtl_as_bound_address(8, (unsigned)rt->asSlot) : rtd_scene_root(&scenes);
+    if (scenes != 1) MDIE("[RED] ray-tracing dispatch: the program names no AS slot and its uniform buffers hold the addresses of %d built top-level structures, not one", scenes);
     nvn_as_binding scene;
     if (!mtl_as_acquire(root, &scene) || scene.type != NVN_AS_BINDING_TLAS || !scene.resource_id || !scene.instance_sbt_offsets)
         MDIE("[RED] ray-tracing dispatch requires a built top-level AS at slot %d", rt->asSlot);

@@ -62,6 +62,16 @@ static int waiting(int end) {   // the game's acquire blocks for a tick (end: fo
 }
 static int next_wakes(void) { pthread_mutex_lock(&g_link_mu); int r = g_link_waiter && g_link_tick_n + 1 >= g_link_waiter; pthread_mutex_unlock(&g_link_mu); return r; }   // the next callback wakes the acquire
 static void frame_start(int ticks, int delay_us) { g_ticks = ticks; g_delay_us = delay_us; dispatch_semaphore_signal(t_go); }
+static int before_wake(int delay_us) {
+    frame_start(2, delay_us);
+    if (waiting(0)) {
+        if (!next_wakes()) tick();   // at most one intervening tick for a two-tick acquire
+        if (next_wakes()) return 1;
+    }
+    // Once the acquire returns, only another frame_start can arm a waiter. More ticks cannot wake it.
+    fprintf(stderr, "FAIL: no waiter for the two-tick acquire (present delay %d us)\n", delay_us);
+    return 0;
+}
 static int frame_done(void) { return dispatch_semaphore_wait(t_done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0; }
 static uint64_t queued(void) { pthread_mutex_lock(&g_pq_mu); uint64_t n = g_pq_in - g_pq_read; pthread_mutex_unlock(&g_pq_mu); return n; }
 static void hold_case_step(int mode, int screen_hz, int fps, double step, int callbacks, const char *name) {
@@ -161,8 +171,7 @@ int main(void) { @autoreleasepool {
     g_gap = 0.030;
     #define NO_DRAIN() do { atomic_store(&g_link_drain_req, 0); g_link_drain.run = g_link_drain.erun = 0; } while (0)
     for (int i = 0; g_link_latch_misses < LINK_LATCH_GIVE_UP && i < 3 * LINK_LATCH_GIVE_UP; i++) {
-        NO_DRAIN(); frame_start(2, 22000); waiting(0);
-        while (!next_wakes()) tick();   // the tick in between takes the frame that stands
+        NO_DRAIN(); if (!before_wake(22000)) return 1;
         tick(); to += frame_done();     // the woken one: its present comes 22 ms after the wake, past the wait (14.4 ms), and stands
     }
     snprintf(name, sizeof name, "%d presents 22 ms after their wake: %llu timeouts (%u in a row), %llu dropped", to, (unsigned long long)(g_link_latch_out - out0), g_link_latch_misses, (unsigned long long)g_link_dropped);
@@ -170,8 +179,7 @@ int main(void) { @autoreleasepool {
     // Given up: woken callbacks with an empty queue do not wait, until the LINK_LATCH_PROBE-th one; a prompt present there is latched and ends the give-up
     int waited_early = 0, n = 0; latched0 = g_link_latched;
     while (g_link_latched == latched0 && n < LINK_LATCH_PROBE + 2) {
-        NO_DRAIN(); frame_start(2, 1000); waiting(0);
-        while (!next_wakes()) tick();
+        NO_DRAIN(); if (!before_wake(1000)) return 1;
         out0 = g_link_latch_out; tick(); n++; frame_done();
         waited_early += g_link_latch_out != out0;
     }

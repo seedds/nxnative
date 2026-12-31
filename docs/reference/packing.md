@@ -594,6 +594,13 @@
 - **Check:** `dm/tools/tests/test_smash_arc.py` covers launch regional files, redirect deduplication, shared-data resolution, invalid shared/redirect/bounds/region rejections, compressed current-table parity, and end-to-end `nro_collect.py` collection. On base game 1.0.0 ([PR #4141](https://github.com/seedds/nxnative/pull/4141), M4 Pro, macOS 27.2.1): rewrote `main`, `subsdk0`, `sdk` and 84 NROs, prepared 27,689/27,689 Mac shaders, and completed a 2:30 match on Mac.
 - **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md#found-on-this-game), base game 1.0.0.
 
+### A Mac variant launcher cannot enter the run folder
+
+- **Symptom:** the 60 fps `.command` exits with `cd: …_build/run: No such file or directory` before the host starts.
+- **Cause:** `--platform mac` creates `run/save` and `run/temp` in `mac_run`. The `mac-app` path returns before that step. Both variant launchers assumed those folders already existed.
+- **Fix:** `prepare_acnh_60.py` and `prepare_ff7_60.py` create both folders when writing the launcher. Existing saves stay in place. The packaged app keeps its own save in Application Support.
+- **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md#mac) ([#4774](https://github.com/seedds/nxnative/issues/4774)). The [FINAL FANTASY VII](../../dm/games/0100A5B00BDC6000/README.md#optional-native-60-fps-on-mac) launcher used the same command.
+
 ## Diagnostic reports
 
 ### A large log can retain key material after redaction

@@ -37,6 +37,8 @@ sys.exit(0 if ff7nx_60fps.run(args) else 1)
 
 def write_launcher(stage, build, extracted, out):
     run = build / 'run'
+    for name in ('save', 'temp'):
+        (run / name).mkdir(parents=True, exist_ok=True)
     env = dict(DM_ROOT=build, DM_ROMFS=extracted / 'RomFS.img', DM_ROMFS_OVERLAY=out / 'romfs',
                DM_SAVE=run / 'save', DM_TEMP=run / 'temp', DM_OBSOLETE=build / 'obsolete',
                DM_MSL_DIR=build / 'shader', DM_FONT_DIR=build / 'font', DM_LANG='en-US',

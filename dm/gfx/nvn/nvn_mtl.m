@@ -44505,6 +44505,7 @@ void dm_gfx_addr_note(uint64_t a, char *note, size_t n) {
 }
 void dm_gfx_texdump_next(const char *path) {
     if (g_td_frame == -2) td_note(nil, 0);   // read DM_NVN_TEXDUMP first, so it does not override the request
+    g_td_layers = 0;   // otherwise layers= moves the target to each new frame
     g_td_path = strdup(path); g_td_list = [NSMutableArray array]; g_td_done = 0; g_td_frame = (long)atomic_load(&g_cur_frame) + 1;
 }
 // The decimal index has one digit each for layer and mip. Layer 10 would overwrite the next texture's layer 0.

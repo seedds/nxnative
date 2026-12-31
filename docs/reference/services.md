@@ -2812,6 +2812,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Found on:** [Star Fox](../../dm/games/0400E88025B1A000/README.md): 33 `nn::chat` imports.
 - **The local camera's zoom and the members' audio streams:** `CRASH sig=11 addr=0 pc=sdk+0x639208` in `nn::chat::AttachToLocalCameraZoomMagnificationChangedEvent` (SDK 20), at boot from `main+0x237060`. Hooked the same way: the zoom event is bound manual-clear and never signaled, the zoom getter returns what the game last set (1.0 at start), the camera play support applet is not shown, `ReadAudioStream` reads nothing, and stopping a member's audio recording (`void`) or releasing the audio work buffer (`void`) is a no-op. `t_pctl` checks them. Found on Super Mario Party Jamboree – Nintendo Switch 2 Edition (`0400965017338001`, 2.3.0 and 2.4.0; only 2.4.0 imports `ShowCameraPlaySupport`).
 
+### GameChat's screen sharing disallow list
+
+- **Symptom:** `CRASH sig=11 addr=0 pc=sdk+0x634618` in `nn::chat::ClearScreenSharingDisallowList()` (SDK 20.5.3), as the game leaves one of its minigames, right after it saves.
+- **Cause:** a game names the chat members who must not see its shared screen. `SetScreenSharingDisallowList` and `ClearScreenSharingDisallowList` call the service object that `nn::chat::Initialize` makes, which the hooked `Initialize` ([GameChat at boot](#gamechat-at-boot)) does not.
+- **Fix:** both are hooked as calls that do nothing (`hle_misc.c`): there is no chat to share a screen with. They return `void`; the SDK's own abort on an error.
+- **Found on:** Clubhouse Games: 51 Worldwide Classics, Switch 2 version (`040047700D540000` 2.0.1; no profile in the repository yet): `main+0x3e6400`, under `main+0x41a32c`, from the module `gam003.nro`.
+- **Check:** `t_pctl` resolves both takeovers and calls them.
+
 ### The camera through the graphics system
 
 - **Symptom:** `nn::diag abort` in `gs::sdk::CheckGraphicsSystemInitialized`, or a failed `camera::sdk::CreateCameraContext` (0x3af3), at boot.

@@ -299,6 +299,8 @@ HLE_FORCE("_ZN2nn10streamplay18GetGuestJcmsStatesEPNS0_14GuestJcmsStateEiRKNS0_1
 HLE_FORCE("_ZN2nn4chat10InitializeEv", "GameChat (chat:u): ready, no chat", void, h_chat_Init, void) {}
 HLE_FORCE("_ZN2nn4chat10IsChattingEv", "GameChat: not chatting", unsigned, h_chat_IsChatting, void) { return 0; }
 HLE_FORCE("_ZN2nn4chat20SetScreenSharingModeENS0_17ScreenSharingModeE", "GameChat screen sharing mode: no chat to share with", void, h_chat_ShareMode, int mode) { (void)mode; }
+HLE_FORCE("_ZN2nn4chat28SetScreenSharingDisallowListEPKNS_7account23NetworkServiceAccountIdEi", "GameChat members not to share the screen with: no chat to share with", void, h_chat_SetDisallow, const void *ids, int n) { (void)ids; (void)n; }
+HLE_FORCE("_ZN2nn4chat30ClearScreenSharingDisallowListEv", "GameChat members not to share the screen with, cleared (no chat)", void, h_chat_ClearDisallow, void) {}
 HLE_FORCE("_ZN2nn4chat28AttachToRoomInfoChangedEventEPNS_2os11SystemEventE", "GameChat room info event: bound, never signaled (no chat room)", Result, h_chat_RoomEvent, void *ev) {
     hle_bind_system_event(ev, 0); return RES_OK;
 }

@@ -217,6 +217,11 @@ int main(void) {
               "local camera mode writes 1-byte default without clobbering adjacent bytes");
         CHECK(cam_mode_get(NULL) == RES_OK, "local camera mode tolerates null out pointer");
     }
+    // The members a game keeps its screen from, with no chat: the SDK's own read the service object Initialize would have made
+    void (*set_disallow)(const void *, int) = hook("_ZN2nn4chat28SetScreenSharingDisallowListEPKNS_7account23NetworkServiceAccountIdEi");
+    void (*clear_disallow)(void) = hook("_ZN2nn4chat30ClearScreenSharingDisallowListEv");
+    CHECK(set_disallow && clear_disallow, "the GameChat screen sharing disallow list takeovers");
+    if (set_disallow && clear_disallow) { uint64_t ids[2] = {1, 2}; set_disallow(ids, 2); set_disallow(NULL, 0); clear_disallow(); }
     // GameChat's local camera zoom, the camera play support applet and the members' audio streams, with no camera and no chat
     Result (*zoom_ev)(void *) = hook("_ZN2nn4chat48AttachToLocalCameraZoomMagnificationChangedEventEPNS_2os11SystemEventE");
     float (*zoom_get)(void) = hook("_ZN2nn4chat31GetLocalCameraZoomMagnificationEv");

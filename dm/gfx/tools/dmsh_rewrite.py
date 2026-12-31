@@ -631,12 +631,19 @@ def _check_do_iv(body, begin, inside, iv, step, min_init=0):
     before = body[min_init:begin]
     inits = list(re.finditer(rf'\b(?:u?int)[ \t]+{re.escape(iv)}[ \t]*=[ \t]*(\d+)u?;', before))
     if len(inits) != 1: return None
-    if re.search(rf'\b{re.escape(iv)}\b[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)', before[inits[0].end():]): return None
+    tail = before[inits[0].end():]
+    if re.search(rf'\b{re.escape(iv)}\b[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?:\+\+|--)[ \t]*{re.escape(iv)}\b|\b{re.escape(iv)}[ \t]*(?:\+\+|--)|&[ \t]*{re.escape(iv)}\b', tail):
+        return None
+    depth = 0
+    for b in BRACE.finditer(tail):
+        depth += 1 if b.group() == '{' else -1
+        if depth < 0: return None
     c0 = int(inits[0][1])
     return c0 if c0 < LOOP_ABORT_EVERY else None
 
 def _short_loop_bound(body, begin, inside, iv_eval, loop_cond='true', min_init=0):
-    """Return `(max_iters, charge_expr)` for a `do { ... } while (loop_cond);` loop in main0 proven to execute < LOOP_ABORT_EVERY iterations per entry, or None."""
+    """Return `(max_iters, charge_expr)` for a `do { ... } while (loop_cond);` loop in main0 proven to execute < LOOP_ABORT_EVERY iterations per entry, or None.
+    `charge_expr` is the exact original `dm_lg_go` back-edge count (executed iterations - 1) after the loop exits, or None when exact accounting cannot be proven."""
     if _LOOP.search(inside) or re.search(r'\b(?:continue|goto)\b', inside): return None
     stmts = _loop_top_stmts(inside)
     decls = {}   # var -> (kind, rhs, idx)
@@ -654,7 +661,7 @@ def _short_loop_bound(body, begin, inside, iv_eval, loop_cond='true', min_init=0
     if loop_cond == 'true':
         for neg, cond, eidx in exits:
             c = decls.get(cond)
-            if not c or c[0] != 'cmp' or c[2] >= eidx: continue
+            if not c or c[0] != 'cmp' or c[2] >= eidx or not _single_write_in(inside, cond): continue
             next_v, op, bound = c[1]
             if not neg and op in ('>=', '>'): checks.append((next_v, op == '>', bound, c[2]))
             elif neg and op in ('<', '<='): checks.append((next_v, op == '<=', bound, c[2]))
@@ -663,36 +670,36 @@ def _short_loop_bound(body, begin, inside, iv_eval, loop_cond='true', min_init=0
         if cm:
             checks.append((cm[1] or cm[2], cm[3] == '<=', cm[4] or cm[5], len(stmts)))
         elif re.fullmatch(r'_\d+', loop_cond):
-            if loop_cond in decls and decls[loop_cond][0] == 'cmp':
+            if loop_cond in decls and decls[loop_cond][0] == 'cmp' and _single_write_in(inside, loop_cond):
                 next_v, op, bound = decls[loop_cond][1]
                 if op in ('<', '<='): checks.append((next_v, op == '<=', bound, decls[loop_cond][2]))
             elif loop_cond in neg_assigns and _single_write_in(inside, loop_cond):
                 rhs, nidx = neg_assigns[loop_cond]
                 c = decls.get(rhs)
-                if c and c[0] == 'cmp' and c[2] < nidx:
+                if c and c[0] == 'cmp' and c[2] < nidx and _single_write_in(inside, rhs):
                     next_v, op, bound = c[1]
                     if op in ('>=', '>'): checks.append((next_v, op == '>', bound, c[2]))
             elif loop_cond in assigns and _single_write_in(inside, loop_cond):
                 rhs, aidx = assigns[loop_cond]
                 c = decls.get(rhs)
-                if c and c[0] == 'cmp' and c[2] < aidx:
+                if c and c[0] == 'cmp' and c[2] < aidx and _single_write_in(inside, rhs):
                     next_v, op, bound = c[1]
                     if op in ('<', '<='): checks.append((next_v, op == '<=', bound, c[2]))
     for next_v, gt, bound, cmp_idx in checks:
         # Handle either `while (next_v < bound)` (next_v is the incremented temp) or `while (iv < bound)` (next_v is iv itself after `iv = inc_v`)
         inc_v = assigns[next_v][0] if (next_v in assigns and next_v not in decls) else next_v
         inc = decls.get(inc_v)
-        if not inc or inc[0] != 'inc' or inc[2] >= cmp_idx: continue
+        if not inc or inc[0] != 'inc' or inc[2] >= cmp_idx or not _single_write_in(inside, inc_v): continue
         cur_v, step = inc[1]
         cp = decls.get(cur_v)
-        if cp and cp[0] == 'copy' and cp[2] < inc[2]:
+        if cp and cp[0] == 'copy' and cp[2] < inc[2] and _single_write_in(inside, cur_v):
             iv = cp[1]
         elif cur_v in assigns and assigns[cur_v][1] < inc[2] and _single_write_in(inside, cur_v):
             iv = assigns[cur_v][0]
         else:
             iv = cur_v
         asg = assigns.get(iv)
-        if not asg or asg[0] != inc_v: continue
+        if not asg or asg[0] != inc_v or inc[2] >= asg[1]: continue
         if next_v != inc_v and asg[1] >= cmp_idx: continue   # `iv` compared before `iv = inc_v` reads the pre-increment value (+1 iteration)
         c0 = _check_do_iv(body, begin, inside, iv, step, min_init=min_init)
         if c0 is None: continue
@@ -701,12 +708,22 @@ def _short_loop_bound(body, begin, inside, iv_eval, loop_cond='true', min_init=0
         span = (hi + (1 if gt else 0)) - c0
         iters = max(1, (span + step - 1) // step) if span > 0 else 1
         if iters < LOOP_ABORT_EVERY:
-            charge = f'uint({iv}) + 1u' if (c0 == 0 and step == 1) else f'((uint({iv}) - {c0}u) / {step}u) + 1u'
+            # Original `while ((cond) && dm_lg_go(...))` calls dm_lg_go only on taken back-edges (K - 1 for K executed iterations).
+            # When no `break` precedes `iv = inc_v`, every non-returning exit has executed `iv = inc_v` on all K >= 1 iterations, so `iv == c0 + K * step`.
+            if re.search(r'\bbreak\b', '\n'.join(stmts[:asg[1]])):
+                charge = None
+            elif iters == 1:
+                charge = '0u'
+            elif step == 1:
+                charge = f'uint({iv}) - {c0 + 1}u'
+            else:
+                charge = f'((uint({iv}) - {c0}u) / {step}u) - 1u'
             return iters, charge
     return None
 
 def _short_for_bound(header, inside, iv_eval):
-    """Return `(max_iters, charge_expr)` for a counted `for (T iv = c0; iv < bound; iv += k)` loop in main0 proven < LOOP_ABORT_EVERY iterations per entry, or None."""
+    """Return `(max_iters, charge_expr)` for a counted `for (T iv = c0; iv < bound; iv += k)` loop in main0 proven < LOOP_ABORT_EVERY iterations per entry, or None.
+    `charge_expr` is the exact original `dm_lg_go` count (executed iterations) after the loop exits, or None when exact accounting cannot be proven."""
     if _LOOP.search(inside) or re.search(r'\b(?:continue|goto)\b', inside): return None
     parts = [p.strip() for p in header.split(';')]
     if len(parts) != 3: return None
@@ -726,8 +743,17 @@ def _short_for_bound(header, inside, iv_eval):
     span = (hi + (1 if mc[3] == '<=' else 0)) - c0
     iters = (span + step - 1) // step if span > 0 else 0
     if iters < LOOP_ABORT_EVERY:
-        n = max(1, iters)
-        return n, f'{n}u'
+        charge = None
+        if not re.search(r'\bbreak\b', inside):
+            if lo == hi:
+                charge = f'{iters}u'
+            elif re.fullmatch(r'_\d+', bound) and bound in iv_eval.definitions and not re.search(rf'&[ \t]*{re.escape(bound)}\b', inside):
+                if c0 == 0 and step == 1:
+                    charge = f'uint({bound})' if mc[3] == '<' else f'uint({bound}) + 1u'
+                else:
+                    end_e = f'(uint({bound}) + 1u)' if mc[3] == '<=' else f'uint({bound})'
+                    charge = f'({end_e} > {c0}u ? (({end_e} - {c0}u - 1u) / {step}u + 1u) : 0u)'
+        return iters, charge
     return None
 
 def compute_loops(msl):
@@ -766,6 +792,10 @@ def compute_loops(msl):
     if not loops: return msl, []
     if re.search(rf'\[\[buffer\({abi.LOOP_SLOT}\)\]\]', msl): raise ValueError(f'compute buffer {abi.LOOP_SLOT} is taken')
     barriers = grow({n for n in names if re.search(r'\b(?:threadgroup|simdgroup)_barrier\s*\(', bodies[n])}, lambda n, s: bool(calls[n] & s))
+    ref_helpers = {
+        fn for fn, _, fop, fclose, _, _ in fns
+        if any('&' in p and re.search(r'\bthread\b', p) and not re.search(r'\bconst\b', p) for p in split_params(msl[fop + 1:fclose]))
+    }
     # Skip main0 loops proven to execute < LOOP_ABORT_EVERY iterations total when no helper has loops (so dm_lg can never reach an abort poll or LOOP_CAP).
     main_only = loops == {'main0'}
     edits, sites = [], []
@@ -828,7 +858,7 @@ def compute_loops(msl):
                 parents = [p for p, (_, _, _, _, ob, oe, _, _) in enumerate(fn_loops) if ob < begin and end < oe]
                 if any(fn_barriers[p] for p in parents): continue   # keep barrier loop budgets uniform across threads
                 context = masked[loop.end():lclose] + inside
-                if any(uses(context, c) for c in guarded): continue
+                if any(uses(context, c) for c in guarded | ref_helpers): continue
                 out_cond = body[lo:hi].strip() or 'true'
                 min_init = max((fn_loops[p][4] for p in parents), default=0)
                 if is_do:
@@ -840,9 +870,11 @@ def compute_loops(msl):
                 if res is None: continue
                 bound, charge = res
                 if parents:
+                    if charge is None: continue
                     skip_loops.add(idx)
-                    nested_charges[idx] = charge
-                    any_nested_charge = True
+                    if charge != '0u':
+                        nested_charges[idx] = charge
+                        any_nested_charge = True
                 elif total_short + bound < LOOP_ABORT_EVERY:
                     total_short += bound
                     skip_loops.add(idx)

@@ -224,7 +224,7 @@ kernel void main0(constant Args& a [[buffer(0)]])
 '''
         out, sites = rewrite.compute_loops(src)
         self.assertEqual(len(sites), 1)
-        self.assertIn('} while (_15); dm_lg_add(dm_lg, dm_loop, uint(_14) + 1u); }', out)
+        self.assertIn('} while (_15); dm_lg_add(dm_lg, dm_loop, uint(_14) - 1u); }', out)
         self.assertIn('} while ((_11) && dm_lg_go(dm_lg, dm_loop, 1u)', out)
         # If the outer loop contains a barrier, the inner loop MUST stay guarded so barrier budgets remain uniform.
         with_barrier = src.replace('_10--;', 'threadgroup_barrier(mem_flags::mem_threadgroup);\n        _10--;')
@@ -234,6 +234,70 @@ kernel void main0(constant Args& a [[buffer(0)]])
         outer_iv = src.replace('    bool _11 = true;\n    do\n    {', '    int _14 = 0;\n    bool _11 = true;\n    do\n    {').replace('        int _14 = 0;\n', '')
         _, sites_o = rewrite.compute_loops(outer_iv)
         self.assertEqual(len(sites_o), 2)
+        # If _14 is initialized only in a closed sibling block (not the enclosing scope of `do`), inner loop MUST stay guarded.
+        closed_iv = src.replace('    bool _11 = true;\n    do\n    {', '    int _14 = 500;\n    bool _11 = true;\n    do\n    {').replace('        int _14 = 0;\n', '        if (_10 == 0u) { int _14 = 0; }\n')
+        _, sites_c = rewrite.compute_loops(closed_iv)
+        self.assertEqual(len(sites_c), 2)
+        # If an early `break` precedes `_14 = _17`, post-loop `_14` cannot give exact back-edge accounting without underflow; keep guard.
+        early_brk = src.replace('            int _16 = _14;\n', '            if (_13 == 0) { break; }\n            int _16 = _14;\n')
+        _, sites_eb = rewrite.compute_loops(early_brk)
+        self.assertEqual(len(sites_eb), 2)
+        # Non-zero c0 and step > 1 charge exact taken back-edges `((uint(iv) - c0) / step) - 1u`.
+        stepped = src.replace('int _14 = 0;', 'int _14 = 2;').replace('_16 + 1;', '_16 + 3;')
+        out_st, sites_st = rewrite.compute_loops(stepped)
+        self.assertEqual(len(sites_st), 1)
+        self.assertIn('dm_lg_add(dm_lg, dm_loop, ((uint(_14) - 2u) / 3u) - 1u);', out_st)
+        # A helper taking a non-const `thread T&` could mutate loop state; keep inner loop guarded.
+        ref_helper = src.replace('static inline float helper_read(device uint* p, uint i)', 'static inline float helper_read(device uint* p, thread int& i)').replace('uint(_16)', '_16')
+        _, sites_rh = rewrite.compute_loops(ref_helper)
+        self.assertEqual(len(sites_rh), 2)
+
+    def test_nested_for_loop_exact_accounting_and_early_break_guard(self):
+        # Nested `for` loop with early `break` MUST keep its guard rather than charging its static upper bound.
+        for_break = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]])
+{
+    uint outer = a.buf[0];
+    for (uint i = 0u; i < outer; i++)
+    {
+        for (uint j = 0u; j < 1023u; j++)
+        {
+            if (a.buf[1] == 0u) { break; }
+            a.buf[2] += j;
+        }
+    }
+}
+'''
+        out_fb, sites_fb = rewrite.compute_loops(for_break)
+        self.assertEqual(len(sites_fb), 2)
+        self.assertNotIn('dm_lg_add', out_fb)
+        # Nested `for` loop with dynamic SSA bound and no `break` charges exact runtime count, not the static upper bound.
+        for_dyn = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]])
+{
+    uint outer = a.buf[0];
+    uint _10 = min(a.buf[1], 1023u);
+    for (uint i = 0u; i < outer; i++)
+    {
+        for (uint j = 0u; j < _10; j++)
+        {
+            a.buf[2] += j;
+        }
+    }
+}
+'''
+        out_fd, sites_fd = rewrite.compute_loops(for_dyn)
+        self.assertEqual(len(sites_fd), 1)
+        self.assertIn('dm_lg_add(dm_lg, dm_loop, uint(_10));', out_fd)
+        # Non-SSA dynamic bound expression keeps the guard (cannot safely re-evaluate after loop body).
+        for_expr = for_dyn.replace('uint _10 = min(a.buf[1], 1023u);\n', '').replace('j < _10;', 'j < min(a.buf[1],1023u);')
+        _, sites_fe = rewrite.compute_loops(for_expr)
+        self.assertEqual(len(sites_fe), 2)
+        # Constant zero-trip nested `for` loop skips guard without emitting dm_lg_add.
+        for_zero = for_break.replace('j < 1023u', 'j < 0u').replace('if (a.buf[1] == 0u) { break; }\n', '')
+        out_fz, sites_fz = rewrite.compute_loops(for_zero)
+        self.assertEqual(len(sites_fz), 1)
+        self.assertNotIn('dm_lg_add', out_fz)
 
     def test_proven_short_for_and_counted_do_while_skip_guard(self):
         # Counted `for` loop with proven < 1024 bound skips guard completely

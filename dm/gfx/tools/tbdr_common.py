@@ -31,7 +31,12 @@ _P_BODY_RE = re.compile(r'(c\d+|d|s) ser=(\d+) fmt=(\d+) (\d+)x(\d+)(?: ms(\d+))
 _P_LINE_RE = re.compile(r'\[pass\] F(\d+) P (\d+) (.+)$')
 _R_LINE_RE = re.compile(r'\[pass\] F(\d+) R (\d+) st(\d+) ser=(\d+)\b')
 _W_LINE_RE = re.compile(r'\[pass\] F(\d+) W (\d+) st(\d+) reg\d+ tid=\d+ real ser=([1-9]\d*)\b')
-_TRANSFER_RE = re.compile(r'\[pass\] F(\d+) (?:X ser=|T src=|T mip_batch ser=|U cpu_read ser=)(\d+)\b')
+# Compressed alias fills name the source second. Uncompressed rows with ",z" copy from a zero buffer.
+_TRANSFER_RE = re.compile(
+    r'\[pass\] F(\d+) (?:X ser=|T src=|T mip_batch ser=|U cpu_read ser=|'
+    r't compressed alias: ser=|t compressed alias fill: ser=\d+ from ser=|'
+    r't uncompressed alias \(\d+\): ser=)(\d+)\b'
+)
 _BUFFER_RE = re.compile(r'\[pass\] F(\d+) A (\d+) alias: (c\d+|d0|s0) [^:]*: buffer-backed\b')
 _D_LINE_RE = re.compile(
     r'\[pass\] F(\d+) D (\d+) prim=(\d+) vc=(\d+) inst=(\d+) blend=(\S+) wm=(\S+) '

@@ -206,6 +206,17 @@ class CompileDatabase(unittest.TestCase):
             (REPO / 'dm/gfx/tests', ''),
         ])
 
+    def test_order_files_counts_included_inc_size(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            small_tu = d / 'nvn_mtl.m'
+            big_inc = d / 'nvn_args.inc'
+            med_tu = d / 'hle_nvn.c'
+            big_inc.write_text('x' * 5000)
+            small_tu.write_text('#include "nvn_args.inc"\n')
+            med_tu.write_text('y' * 1000)
+            self.assertEqual(lint.order_files([str(med_tu), str(small_tu)]), [str(small_tu), str(med_tu)])
+
 
 class Against(unittest.TestCase):
     """--against: the baseline may not grow over the base's, unless LLVM_VERSION was raised."""

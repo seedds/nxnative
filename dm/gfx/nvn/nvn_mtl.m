@@ -532,7 +532,15 @@ void mtl_sparse_alias_delta(int delta) {
     else if (delta < 0) atomic_fetch_sub(&g_sparse_n, (unsigned)(-delta));
 }
 // Residency churn by call site (the power line every 300 frames, mtl_res_stats): each commit with changes is a kernel call whose cost grows with what was added or removed
-enum { RS_SITES = 16 }; static struct { int line; uint64_t n, bytes; } g_rs_site[RS_SITES]; static uint64_t g_rs_rm, g_rs_commits, g_rs_commit_ns;
+enum { RS_SITES = 16 }; static struct { const char *file; int line; uint64_t n, bytes; } g_rs_site[RS_SITES]; static uint64_t g_rs_rm, g_rs_commits, g_rs_commit_ns;
+static const char *res_site_name(const char *file) {
+    if (!file) return "?";
+    const char *s = strrchr(file, '/');
+    return s ? s + 1 : file;
+}
+static inline int res_site_same(const char *a, const char *b) {
+    return a == b || (a && b && !strcmp(a, b));
+}
 // Bytes an allocation adds to residency breakdowns: a texture made over a buffer (a linear or buffer texture over its pool's buffer) shares that buffer's memory,
 // and a texture placed in a heap (a resolution family or recycled heap) shares its heap's memory; MTLResidencySet counts each backing once, though each texture's
 // allocatedSize reports the whole buffer or texture (Ocarina of Time's 31-64 linear targets over one 8 MB pool read 248-512 MB; Indiana Jones's 6,656 DRS family textures read +9 GB).
@@ -543,8 +551,8 @@ static uint64_t res_bytes(id<MTLAllocation> o) {
     }
     return o.allocatedSize;
 }
-#define res_add(r) res_add_at((r), __LINE__)
-#define tmp_res_add(r) tmp_res_add_at((r), __LINE__)
+#define res_add(r) res_add_at((r), __FILE__, __LINE__)
+#define tmp_res_add(r) tmp_res_add_at((r), __FILE__, __LINE__)
 // File pages under a shared buffer that joins the set are wired through the CPU's fault path (mlock) before the commit, and given back after it, when the commit holds them for the GPU.
 // The commit wires an added buffer's pages itself, and pages a file in from the GPU driver's wiring path (IOGPUResourceGroupUpdateResources → the VM → APFS pagein). With the guest's
 // memory in files (DM_GUEST_FILE) on the M1 iPad, that page-in waited for good on an APFS lock held for writing by a launchd thread (its background I/O queue), which itself had stopped
@@ -602,13 +610,13 @@ static void tmp_res_q_put(id<MTLAllocation> r, int add) {   // Caller holds g_re
     atomic_fetch_add_explicit(&g_res_want, 1, memory_order_release);
 }
 int dm_guest_file_active(void);   // 1 when DM_GUEST_FILE is active (hle_svc.c; weak stub in t_host_stubs.c)
-static void res_add_impl(id<MTLAllocation> allocation, int line, int transient) { @autoreleasepool {
+static void res_add_impl(id<MTLAllocation> allocation, const char *file, int line, int transient) { @autoreleasepool {
     if (!allocation) return;
     // A placed texture's heap covers storage; fragment sampling through its
     // views also needs the parent texture descriptor. Retire both through the
     // existing ownership and queued-residency paths, not a second heap queue.
     if ([(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap)
-        res_add_impl(((id<MTLResource>)allocation).heap, line, 0);
+        res_add_impl(((id<MTLResource>)allocation).heap, file, line, 0);
     id<MTLAllocation> r = allocation;
     if (transient && !g_tmp_res) transient = 0;
     int maybe_file = dm_guest_file_active()
@@ -630,14 +638,14 @@ static void res_add_impl(id<MTLAllocation> allocation, int line, int transient) 
             return;
         }
     }
-    { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += res_bytes(r); }
+    { const char *fname = res_site_name(file); int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && !(g_rs_site[k].line == line && res_site_same(g_rs_site[k].file, fname))) k++; g_rs_site[k].file = fname; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += res_bytes(r); }
     if (fw.p) file_wire_record(fw, fw_ns);
     if (transient) { tmp_res_q_put(r, 1); [g_tmp_res_objects addObject:r]; }
     else { res_q_put(r, 1); [g_res_objects addObject:r]; }
     os_unfair_lock_unlock(&g_res_mu);
 } }
-static void res_add_at(id<MTLAllocation> allocation, int line) { res_add_impl(allocation, line, 0); }
-static void tmp_res_add_at(id<MTLAllocation> allocation, int line) { res_add_impl(allocation, line, 1); }
+static void res_add_at(id<MTLAllocation> allocation, const char *file, int line) { res_add_impl(allocation, file, line, 0); }
+static void tmp_res_add_at(id<MTLAllocation> allocation, const char *file, int line) { res_add_impl(allocation, file, line, 1); }
 static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
     if (!r) return;
     os_unfair_lock_lock(&g_res_mu);
@@ -1212,7 +1220,7 @@ void mtl_res_stats(char *out, size_t n) {
     uint64_t tn = 0, tb = 0; for (int k = 0; k < RS_SITES; k++) { tn += g_rs_site[k].n; tb += g_rs_site[k].bytes; }
     size_t o = snprintf(out, n, "commits %llu / %.1f ms, added %llu, %.0f MB (", (unsigned long long)g_rs_commits, g_rs_commit_ns / 1e6, (unsigned long long)tn, tb / 1048576.0);
     for (int i = 0; i < 4 && o < n; i++) { int best = -1; for (int k = 0; k < RS_SITES; k++) if (g_rs_site[k].n && (best < 0 || g_rs_site[k].bytes > g_rs_site[best].bytes)) best = k;
-        if (best < 0) break; o += snprintf(out + o, n - o, "%sline %d: %llu, %.0f MB", i ? ", " : "", g_rs_site[best].line, (unsigned long long)g_rs_site[best].n, g_rs_site[best].bytes / 1048576.0); g_rs_site[best].n = 0; }
+        if (best < 0) break; o += snprintf(out + o, n - o, "%s%s:%d: %llu, %.0f MB", i ? ", " : "", g_rs_site[best].file ? g_rs_site[best].file : "?", g_rs_site[best].line, (unsigned long long)g_rs_site[best].n, g_rs_site[best].bytes / 1048576.0); g_rs_site[best].n = 0; }
     if (o < n) o += snprintf(out + o, n - o, "), removed %llu, %lu allocations in the set (%.0f MB)", (unsigned long long)g_rs_rm, set_n, set_mb);
     if (snap_mb > 0 && o < n) o += snprintf(out + o, n - o, " (+%.1f MB snapshots)", snap_mb);
     if (o < n) snprintf(out + o, n - o, ", named on %llu command buffers in %.2f ms, longest %.2f ms", (unsigned long long)atomic_exchange(&g_res_names, 0), atomic_exchange(&g_res_name_ns, 0) / 1e6, atomic_exchange(&g_res_name_max, 0) / 1e6);

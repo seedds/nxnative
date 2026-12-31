@@ -177,23 +177,54 @@ def host_sources(root=REPO, rev=None):
     return files
 
 
+INC = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
+
+
+def _tu_peers(by_rel):
+    """Map each file to the files sharing its translation unit through #include "..." of .inc files."""
+    inc_edges = collections.defaultdict(set)
+    for rel, text in by_rel.items():
+        base = os.path.dirname(rel)
+        for target in INC.findall(text):
+            if not target.endswith('.inc'): continue
+            joined = os.path.normpath(os.path.join(base, target)).replace(os.sep, '/')
+            if joined in by_rel: inc_edges[rel].add(joined)
+    peers = {rel: {rel} for rel in by_rel}
+    for rel in by_rel:
+        if rel.endswith(('.h', '.inc')): continue
+        tu, stack = {rel}, [rel]
+        while stack:
+            cur = stack.pop()
+            for nxt in inc_edges.get(cur, ()):
+                if nxt not in tu: tu.add(nxt); stack.append(nxt)
+        for f in tu: peers[f] |= tu
+    return peers
+
+
 def host_graph(root=REPO, rev=None):
     """(callers: {(file, function): {(file, function) calling it}}, roots: {(file, function): {('nvn' | 'hle', name)}}, defs: {function: [files]}). A call resolves to the function
-    of the same name in the calling file when there is one (static functions of the same name in several files), else to every file that defines it; a function defined in a
-    header (static inline ones included) is visible to every file, as to the files that include it"""
+    of the same name in the calling file when there is one (static functions of the same name in several files), then to .inc peers in the same translation unit, else to every
+    non-local definition; a function defined in a header (static inline ones included) is visible to every file, as to the files that include it"""
+    sources = host_sources(root, rev)
+    peers = _tu_peers(dict(sources))
     defs, bodies, roots, local = collections.defaultdict(list), {}, collections.defaultdict(set), set()
-    for rel, text in host_sources(root, rev):
+    for rel, text in sources:
         lines = text.splitlines()
         for name, a, b in functions(rel, text):
             defs[name].append(rel); bodies[rel, name] = '\n'.join(lines[a - 1:b])
-            if not rel.endswith('.h') and re.match(r'(static|NVN|HLE)\b', lines[a - 1]): local.add((rel, name))   # file-local: not called from other files
+            if not rel.endswith('.h') and re.match(r'(static|NVN|HLE)\b', lines[a - 1]): local.add((rel, name))   # TU-local: visible only within its translation unit
             if rel.endswith('/hle_nvn.c') and name.startswith('nvn'): roots[rel, name].add(('nvn', name))
         for sym, fn in TABLE.findall(text) + [(m.group(1), m.group(2)) for rx in (HLE_DEF, HLE_FORCE_DEF) for m in rx.finditer(text)]: roots[rel, fn].add(('hle', sym))
     callers = collections.defaultdict(set)
     for (rel, name), body in bodies.items():
+        tu = peers.get(rel, {rel})
         for c in set(CALL.findall(body)) - KEYWORDS - {name}:
             if c not in defs: continue
-            for f in ([rel] if rel in defs[c] else [x for x in defs[c] if (x, c) not in local]): callers[f, c].add((rel, name))
+            if rel in defs[c]: targets = [rel]
+            else:
+                in_tu = [x for x in defs[c] if x in tu]
+                targets = in_tu or [x for x in defs[c] if (x, c) not in local]
+            for f in targets: callers[f, c].add((rel, name))
     return callers, roots, defs
 
 

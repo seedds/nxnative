@@ -770,6 +770,8 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
                 if p.startswith('dm/gfx/tests/rt_api/'):
                     selected.update(('dm/gfx/tests/test_nvn_rt_api.py', 'dm/gfx/tests/test_nvn_rt_program.py'))
             tokens = [p] if name in ('Makefile', '.gitignore') else [p, name]
+            if p.startswith('dm/gfx/nvn/') and p.endswith('.inc'):
+                tokens.extend(('dm/gfx/nvn/nvn_mtl.m', 'nvn_mtl.m'))
             selected.update(find_tests_mentioning(tokens, NON_GFX_TEST_DIRS, texts=get_texts(), repo=repo))
             continue
 

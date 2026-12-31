@@ -265,12 +265,31 @@ def sdk_identity():
     return f'{r.stdout.strip()}|{p.stdout.strip()}'
 
 
+INC_RE = re.compile(r'^\s*#\s*include\s+"([^"]+\.inc)"', re.M)
+
+
 def order_files(files):
-    # Largest translation units first (e.g. nvn_mtl.m) so heavy files start immediately instead of trailing at the end.
-    def size_of(f):
-        try: return os.path.getsize(f)
-        except OSError: return 0
-    return sorted(files, key=lambda f: (-size_of(f), f))
+    # Largest translation units first (e.g. nvn_mtl.m, including its transitively included .inc files) so heavy files start immediately instead of trailing at the end.
+    memo = {}
+
+    def size_of(f, seen):
+        p = os.path.realpath(f)
+        if p in seen: return 0
+        if p in memo: return memo[p]
+        seen.add(p)
+        try:
+            st = os.path.getsize(p)
+            txt = pathlib.Path(p).read_text(errors='replace')
+        except OSError:
+            return 0
+        total = st
+        base = os.path.dirname(p)
+        for target in INC_RE.findall(txt):
+            total += size_of(os.path.join(base, target), seen)
+        memo[p] = total
+        return total
+
+    return sorted(files, key=lambda f: (-size_of(f, set()), f))
 
 def parse_diags(text):
     # clang-tidy's findings in dm/host and dm/gfx as (file, line, column, check, message); a finding of several checks counts for each

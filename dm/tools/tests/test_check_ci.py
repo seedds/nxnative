@@ -151,6 +151,13 @@ class JobSelection(unittest.TestCase):
         self.assertIn('dm/tools/tests/test_dmsh_abi.py', nvn_plan.files)
         self.assertTrue(all(not f.startswith('dm/gfx/tests/test_dmsh_') for f in nvn_plan.files))
 
+        inc_plan = check_ci.select_tool_tests(['dm/gfx/nvn/nvn_geometry.inc'])
+        self.assertEqual(inc_plan.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_residency_naming.py', inc_plan.files)
+        self.assertIn('dm/tools/tests/test_dmsh_abi.py', inc_plan.files)
+        self.assertIn('dm/tools/tests/test_launcher_settings.py', inc_plan.files)
+        self.assertTrue(all(not f.startswith('dm/gfx/tests/test_dmsh_') for f in inc_plan.files))
+
         rt_plan = check_ci.select_tool_tests(['dm/gfx/nvn/hle_nvn.c'])
         self.assertIn('dm/gfx/tests/test_nvn_rt_api.py', rt_plan.files)
         self.assertIn('dm/gfx/tests/test_nvn_rt_program.py', rt_plan.files)

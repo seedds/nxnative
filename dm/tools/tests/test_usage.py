@@ -44,6 +44,23 @@ class Usage(unittest.TestCase):
             self.assertEqual(usage.reach({('dm/gfx/nvn/f.h', 'step')}, callers, roots)[0], {('nvn', 'nvnQueuePresentTexture')})
             self.assertEqual(usage.reach({('dm/gfx/nvn/f.h', 'step')}, *usage.host_graph(Path(d))[:2])[0], set())
 
+    def test_static_visibility_across_inc_files(self):   # static helpers in .inc files share visibility within their owning TU but stay private from unrelated TUs
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *c: subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *c], cwd=d, check=True, capture_output=True)
+            (Path(d) / 'dm/gfx/nvn').mkdir(parents=True); run('init', '-q')
+            (Path(d) / 'dm/gfx/nvn/hle_nvn.c').write_text('NVN(nvnQueueSubmitCommands, void, int n) {\n    mtl_exec(n);\n}\n')
+            (Path(d) / 'dm/gfx/nvn/nvn_mtl.m').write_text('#include "a.inc"\n#include "b.inc"\nvoid mtl_exec(int n) {\n    a_step(n);\n}\n')
+            (Path(d) / 'dm/gfx/nvn/a.inc').write_text('#include "c.inc"\nstatic void a_step(int n) {\n    b_helper(n);\n}\n')
+            (Path(d) / 'dm/gfx/nvn/b.inc').write_text('static void b_helper(int n) {\n    c_leaf(n);\n}\n')
+            (Path(d) / 'dm/gfx/nvn/c.inc').write_text('static void c_leaf(int n) {\n    (void)n;\n}\n')
+            (Path(d) / 'dm/gfx/nvn/other.c').write_text('static void c_leaf(int n) {\n    (void)n;\n}\n')
+            run('add', '.'); run('commit', '-qm', '1')
+            for rev in (None, 'HEAD'):
+                callers, roots, _ = usage.host_graph(Path(d), rev=rev)
+                self.assertEqual(usage.reach({('dm/gfx/nvn/c.inc', 'c_leaf')}, callers, roots)[0], {('nvn', 'nvnQueueSubmitCommands')}, rev)
+                self.assertEqual(usage.reach({('dm/gfx/nvn/b.inc', 'b_helper')}, callers, roots)[0], {('nvn', 'nvnQueueSubmitCommands')}, rev)
+                self.assertEqual(usage.reach({('dm/gfx/nvn/other.c', 'c_leaf')}, callers, roots)[0], set(), rev)
+
     def test_rule_precedence(self):
         rules = usage.load_map()
         rs, mapped = usage.rules_for('dm/gfx/tools/dmsh_entry.py', {'fs_uint'}, rules)

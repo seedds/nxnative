@@ -172,6 +172,39 @@ int main(void) { @autoreleasepool {
 
     for (id<MTLBuffer> s in small) res_remove(s);
     res_remove(a); res_commit();
+
+    // Residency site stats distinguish identical line numbers across files, aggregate repeats, preserve overflow totals, and reset.
+    {
+        char rs[512];
+        mtl_res_stats(rs, sizeof rs);   // clear earlier test traffic
+        id<MTLBuffer> b1 = buf(2u << 20), b2 = buf(1u << 20), b3 = buf(1u << 20);
+        res_add_at(b1, "dir1/nvn_sparse.inc", 37);
+        res_add_at(b2, "dir2/nvn_texture_table.inc", 37);
+        res_add_at(b3, "other/nvn_texture_table.inc", 37);   // same basename and line: aggregates with b2
+        res_commit();
+        mtl_res_stats(rs, sizeof rs);
+        CHECK("same line in two files reports both sites without merging",
+              strstr(rs, "added 3, 4 MB") && strstr(rs, "nvn_sparse.inc:37: 1, 2 MB") && strstr(rs, "nvn_texture_table.inc:37: 2, 2 MB"));
+        res_remove(b1); res_remove(b2); res_remove(b3); res_commit();
+        mtl_res_stats(rs, sizeof rs);
+        CHECK("mtl_res_stats resets counters after reading", strstr(rs, "added 0, 0 MB") != NULL);
+
+        // Overflow past RS_SITES preserves total count and bytes in the final slot.
+        NSMutableArray *ov = [NSMutableArray array];
+        for (int i = 0; i < RS_SITES + 2; i++) {
+            id<MTLBuffer> x = buf(1u << 20);
+            [ov addObject:x];
+            res_add_at(x, "nvn_overflow.inc", 100 + i);
+        }
+        res_commit();
+        mtl_res_stats(rs, sizeof rs);
+        char want_tot[64];
+        snprintf(want_tot, sizeof want_tot, "added %d, %d MB", RS_SITES + 2, RS_SITES + 2);
+        CHECK("overflow past RS_SITES preserves total count and bytes", strstr(rs, want_tot) && strstr(rs, "nvn_overflow.inc:117: 3, 3 MB"));
+        for (id<MTLBuffer> x in ov) res_remove(x);
+        res_commit();
+    }
+
     printf("t_res_commit: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

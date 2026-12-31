@@ -46,6 +46,31 @@ def py_literals(text):   # the same for Python source
         if tok.type == tokenize.NUMBER and tok.string.lower().startswith('0x'): yield int(tok.string, 16)
 
 
+# Pre-existing raytracing .inc files carry NVN RT descriptor/SBT offsets that predate the ratchet; all other .inc files included by nvn_mtl.m share nvn_mtl.m's single combined allowance.
+PREEXISTING_RT_INC = frozenset({
+    'dm/gfx/nvn/nvn_accel.inc',
+    'dm/gfx/nvn/nvn_raytrace_dispatch.inc',
+    'dm/gfx/nvn/nvn_raytrace_program.inc',
+})
+INC_RE = re.compile(r'^\s*#\s*include\s+"([^"]+\.inc)"', re.M)
+
+
+def nvn_mtl_sources():   # nvn_mtl.m plus every non-RT .inc file transitively included from it
+    seen, stack = [], ['dm/gfx/nvn/nvn_mtl.m']
+    while stack:
+        cur = stack.pop(0)
+        if cur in seen or cur in PREEXISTING_RT_INC: continue
+        p = REPO / cur
+        if not p.is_file(): continue
+        seen.append(cur)
+        base = Path(cur).parent
+        for target in INC_RE.findall(p.read_text(errors='replace')):
+            nxt = (base / target).as_posix()
+            if nxt not in seen and nxt not in PREEXISTING_RT_INC:
+                stack.append(nxt)
+    return seen
+
+
 def abi_literals(path):
     text = (REPO / path).read_text()
     lits = py_literals(text) if path.endswith('.py') else c_literals(text)
@@ -155,10 +180,22 @@ class Ratchet(unittest.TestCase):
     def test_no_new_abi_literals(self):
         worse = {}
         for path, base in BASELINE.items():
-            now = abi_literals(path)
+            if path == 'dm/gfx/nvn/nvn_mtl.m':
+                now = collections.Counter()
+                for src in nvn_mtl_sources():
+                    now.update(abi_literals(src))
+            else:
+                now = abi_literals(path)
             more = {lit: f'{base.get(lit, 0)} -> {n}' for lit, n in now.items() if n > base.get(lit, 0)}
             if more: worse[path] = more
         self.assertEqual(worse, {}, 'ABI values written as literals: use the DMSH_* names of dm/gfx/nvn/dmsh_abi.h (dmsh_abi.<NAME> in Python)')
+
+    def test_nvn_mtl_sources_covers_included_inc_files(self):
+        srcs = nvn_mtl_sources()
+        self.assertEqual(srcs[0], 'dm/gfx/nvn/nvn_mtl.m')
+        self.assertIn('dm/gfx/nvn/nvn_geometry.inc', srcs)
+        for rt in PREEXISTING_RT_INC:
+            self.assertNotIn(rt, srcs)
 
 
 if __name__ == '__main__':

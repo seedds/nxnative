@@ -4,6 +4,8 @@
 import argparse
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass
+import hashlib
 from http.client import HTTPException
 from itertools import islice
 from pathlib import Path
@@ -14,6 +16,8 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 import merge_prewarm_seeds as seeds
+from nvdisasm_shader import records
+from shader_binary import NVN2_KEY_CTL, nvn2_ctl
 
 # MacNativeGames games/<folder> to nxnative program ID. The two Zelda editions run program 1.
 TITLES = {
@@ -50,6 +54,62 @@ HEX = re.compile(rb'[0-9a-f]*')
 STATE_SIZE = 384
 KEY_SIZE = 2 * 24 + STATE_SIZE
 A2C = 108  # byte offset within that shared state, after the write mask
+NVN2_RULE = b'nvn2-ctl48-zero-08-20-30'
+
+
+@dataclass
+class Shader:
+    key: bytes
+    builds: set[Path]
+
+
+ShaderNames = dict[tuple[bytes, str], Shader | None]
+
+
+def nvn2_keys(control: bytes, code: bytes) -> tuple[bytes, bytes]:
+    # shader_split.key_ctl clears the section length. MacNativeGames also
+    # clears the words that Pokopia rewrites before binding a shader.
+    header = bytearray(control[:NVN2_KEY_CTL])
+    header[0x30:0x34] = bytes(4)
+    native = hashlib.sha256(header)
+    native.update(code)
+    header[0x08:0x0c] = bytes(4)
+    header[0x20:0x28] = bytes(8)
+    source = hashlib.sha256(header)
+    source.update(code)
+    return source.hexdigest().encode(), native.hexdigest()[:16].encode()
+
+
+def nvn2_names(title: str, profile: seeds.Game | None, folders: list[Path]) -> ShaderNames:
+    names: ShaderNames = {}
+    registered = profile.builds() if profile else {}
+    for folder in folders:
+        packages = folder.parent.parent / 'shader' / 'pkg'
+        if folder.parent.name != 'profile' or not packages.is_dir():
+            continue
+        local = seeds.Game(folder)
+        if local.get('title_id', '').upper() != title or not seeds.covered_versions(local, registered):
+            continue
+        stages = seeds.read_shader_map(local)
+        if not stages:
+            continue
+        for prefix, stage in (('vs', 'vertex'), ('ps', 'pixel')):
+            for path in sorted(packages.glob(prefix + '_*.bin')):
+                for index, key, code, ctl in records(path):
+                    if stages.get(key + '_b') != stage or not nvn2_ctl(ctl):
+                        continue
+                    source, native = nvn2_keys(ctl, code)
+                    if native != key.encode():
+                        raise ValueError(f'{path.name}:{index}: shader does not match its split key')
+                    # Several native shaders can share one name under the broader rule.
+                    shader = names.setdefault((source, stage), Shader(native, set()))
+                    if shader is None:
+                        continue
+                    if shader.key == native:
+                        shader.builds.add(folder)
+                    else:
+                        names[source, stage] = None
+    return names
 
 
 def read_list(game: str, source: Path | None, revision: str) -> bytes:
@@ -82,7 +142,7 @@ def unpack_state(packed: bytes) -> bytes:
     return bytes(state)
 
 
-def render_row(key: bytes) -> str | None:
+def render_row(key: bytes, names: ShaderNames | None, counts: Counter[str]) -> str | None:
     if len(key) == 2 * (160 + STATE_SIZE) and HEX.fullmatch(key):
         raw = bytes.fromhex(key.decode('ascii'))
         vs, fs = raw[:80].rstrip(b'\0'), raw[80:160].rstrip(b'\0')
@@ -98,13 +158,21 @@ def render_row(key: bytes) -> str | None:
         raise ValueError('unexpected shader stages')
     # Only bit zero means alpha-to-coverage. Other bits select MacNativeGames variants.
     if int.from_bytes(state[A2C:A2C + 4], 'little') > 1:
+        counts['rows with extra a2c bits'] += 1
         return None
+    if names is not None:
+        v = names.get((vs[:64], 'vertex'))
+        f = names.get((fs[:64], 'pixel')) if fs else None
+        if v is None or (fs and (f is None or v.builds.isdisjoint(f.builds))):
+            counts['rows without a unique match in one build'] += 1
+            return None
+        vs, fs = v.key, f.key if f else b''
     vertex = (vs[:16] + b'_b').ljust(24, b'\0')
     fragment = (fs[:16] + b'_b' if fs else b'').ljust(24, b'\0')
     return 'R\t' + (vertex + fragment + state).hex()
 
 
-def render_rows(data: bytes, counts: Counter[str]) -> Iterator[str]:
+def render_rows(data: bytes, counts: Counter[str], names: ShaderNames | None) -> Iterator[str]:
     for line in data.splitlines():
         if not line.startswith(b'R\t'):
             continue
@@ -113,13 +181,11 @@ def render_rows(data: bytes, counts: Counter[str]) -> Iterator[str]:
             _, key, flags = line.split(b'\t')
             if flags not in (b't', b'm', b'tm'):
                 raise ValueError('unknown warm-up flags')
-            row = render_row(key)
+            row = render_row(key, names, counts)
         except ValueError:
             counts['unsupported rows'] += 1
             continue
-        if row is None:
-            counts['rows with extra a2c bits'] += 1
-        else:
+        if row is not None:
             yield row
 
 
@@ -134,10 +200,16 @@ def plan_game(game: str, data: bytes, parser: seeds.PipelineParser,
     directory = seeds.GAMES / title
     label = f'{game} ({title})'
     rule = re.search(rb'^# Shader key rule:[ \t]*(.*)$', data, re.MULTILINE)
-    if rule:
+    profile = seeds.load_repo_profile(directory)
+    names = None
+    if rule and rule[1].strip() == NVN2_RULE and title.startswith('04'):
+        names = nvn2_names(title, profile, local_profiles.get(title, []))
+        if not names:
+            print(f'{label}: skipped, need a local Switch 2 build with shader/pkg and profile (--games-dir)')
+            return None
+    elif rule:
         print(f'{label}: skipped, unsupported shader key rule {rule[1].decode("ascii", "replace").strip()}')
         return None
-    profile = seeds.load_repo_profile(directory)
     shaders, _ = seeds.validation_tables(title, profile, set(), local_profiles)
     path, original, seed, _, remove, remove_original = seeds.load_manifest(directory)
 
@@ -152,7 +224,7 @@ def plan_game(game: str, data: bytes, parser: seeds.PipelineParser,
     counts: Counter[str] = Counter()
     unique: set[bytes] = set()
     additions: list[str] = []
-    for batch in batches(render_rows(data, counts)):
+    for batch in batches(render_rows(data, counts, names)):
         parsed = parser.parse_many(batch)
         for row in batch:
             info = parsed[row]

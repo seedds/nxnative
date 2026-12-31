@@ -832,9 +832,12 @@ Use [import_macnativegames.py](../scripts/import_macnativegames.py) to preview t
 ```sh
 python3 scripts/import_macnativegames.py totk botw oot odyssey wonder
 python3 scripts/import_macnativegames.py totk --source /path/to/MacNativeGames --apply
+python3 scripts/import_macnativegames.py totk2 --games-dir /path/to/0400F2C0115B6001_build
 ```
 
-Only `--apply` writes the local manifests. It preserves row order and appends new `R` rows in the 432-byte format. The tool shortens each shader name to its first 16 hex digits plus `_b`, drops the bind-state suffix and skips pipelines with extra `a2c` flags. It skips lists with a different shader naming rule, including the Switch 2 editions of both Zelda games. It uses the same native parser as the inbox importer to compare the shared fields, so unused blend settings do not create duplicates.
+Only `--apply` writes the local manifests. It preserves row order and appends new `R` rows in the 432-byte format. The tool normally shortens each shader name to its first 16 hex digits plus `_b`, drops the bind-state suffix and skips pipelines with extra `a2c` flags. It uses the same native parser as the inbox importer to compare the shared fields, so unused blend settings do not create duplicates.
+
+Some Switch 2 lists, including both Zelda editions, use `nvn2-ctl48-zero-08-20-30`. For those, point `--games-dir` at a local build with `profile/<program ID>/shader_map.tsv` and `shader/pkg`. The importer computes both names from the same shader and checks the native name against the package and map. Each stage must have one unambiguous match and the stages must occur together in at least one build. It skips unknown naming rules. Shader data stays in the build folder.
 
 Supply `--games-dir` as for the inbox importer to check shader names and stages against local maps. Without a map the preview checks the format and reports that limitation. The counts describe pipeline coverage. A larger list can increase preparation time, so check each game before distributing its manifest.
 

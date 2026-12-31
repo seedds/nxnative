@@ -98,10 +98,11 @@ def classify_stage(src):
     return 1
 
 
-def dxlib_glsl_sources(img):
+def dxlib_glsl_sources(img, *, spans=None):
     """Locate and decompress all DxLib LZ-compressed GLSL shader blobs in an executable image.
 
     Returns a list of (label, stage_enum, src_bytes) tuples deduplicated by (stage_enum, src_bytes).
+    When supplied, spans collects the half-open byte ranges of the blobs that contain shaders.
     """
     if b'#version ' not in img:
         return []
@@ -134,6 +135,8 @@ def dxlib_glsl_sources(img):
                 src = sm.group(0)
                 if not GLSL_ENTRY_RE.search(src):
                     continue
+                if spans is not None:
+                    spans.add((cand, cand + ssz))
                 stage = classify_stage(src)
                 key = (stage, src)
                 if key in seen_shaders:
@@ -144,6 +147,6 @@ def dxlib_glsl_sources(img):
     return out_list
 
 
-def dxlib_glsl_count(img):
+def dxlib_glsl_count(img, *, spans=None):
     """Count unique embedded DxLib LZ-compressed GLSL shader sources in an executable image."""
-    return len(dxlib_glsl_sources(img))
+    return len(dxlib_glsl_sources(img, spans=spans))

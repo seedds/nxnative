@@ -92,10 +92,24 @@ UNITY_READ = ('5.5', '5.6', '2017.1', '2017.2', '2017.4', '2018.1', '2018.2', '2
               '2021.2', '2021.3', '2022.3', '2023.2', '6000.0', '6000.1', '6000.3', '6000.4')
 
 
-def glsl_sources(img):
+def glsl_sources(img, packed=()):
     """Complete embedded GLSL strings, rather than a compiler's language preamble. Snowdrop ships a #version header with typedefs but no entry point, even when it uses only archived shaders.
     Three Houses embeds nine complete boot shaders. NRO callers that assemble shaders dynamically are detected separately by their glslcCompile import (build_sources)."""
-    return sum(bool(re.search(GL_ENTRY, s)) for s in re.findall(rb'#version [^\0]*', img))
+    def count(start, end):
+        return sum(1 for m in dxlib_shaders.GLSL_SOURCE_RE.finditer(img, start, end) if re.search(GL_ENTRY, m[0]))
+    # A compressed stream need not end in a zero byte. Stop each plain scan at the next blob.
+    total = start = 0
+    for lo, hi in sorted(packed):
+        total += count(start, lo)
+        start = max(start, hi)
+    return total + count(start, len(img))
+
+
+def glsl_counts(img, imports):
+    # A single compressed stream can leave both #version and void main in a literal run.
+    packed = set()
+    dxlib = dxlib_shaders.dxlib_glsl_count(img, spans=packed) if 'glslcCompile' in imports else 0
+    return glsl_sources(img, packed), dxlib
 
 
 def glsl_text(head):
@@ -185,8 +199,8 @@ def facts_of(exefs, romfs):
             if pat in img: F['markers'].setdefault(name, []).append(p.name)
         if p.name == 'main':
             F['unity'] = {v.decode() for v in UNITY_VERSION.findall(img)}
-            F['glslc'], F['glsl_src'], F['gl_names'] = img.count(GLSLC_MAGIC), glsl_sources(img), gl_name_count(img, m['imports'])
-            F['dxlib_glsl'] = dxlib_shaders.dxlib_glsl_count(img) if 'glslcCompile' in m['imports'] else 0
+            F['glslc'], F['gl_names'] = img.count(GLSLC_MAGIC), gl_name_count(img, m['imports'])
+            F['glsl_src'], F['dxlib_glsl'] = glsl_counts(img, m['imports'])
             F['gl_src'] = gl_sources(img)
             F['gl_fixed_calls'] = gl_fixed_calls(img, m['imports'])
             F['named_vulkan'] = named_vulkan(img, m['imports'])
@@ -348,7 +362,7 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
     # A main that imports nvnBootstrapLoader and compiles its own GLSL with GLSLC draws with NVN even when it also imports EGL and names glShaderSource: Rayman 30th Anniversary
     # Edition (Digital Eclipse, SDK 20) links both paths, never calls EGL on the Mac, and compiles the GLSL in its .shader files with subsdk2's glslcCompile; taken for OpenGL, it
     # got no GLSLC capture and drew nothing (black screen, sound and input working)
-    own_glslc = 'nvnBootstrapLoader' in imports and 'glslcCompile' in imports and bool(glsl_src) and bool(glslc_mods)
+    own_glslc = 'nvnBootstrapLoader' in imports and 'glslcCompile' in imports and bool(glsl_src or dxlib_glsl) and bool(glslc_mods)
     egl = not vulkan and not nro_nvn and has_egl
     legacy_gl = egl and gl_fixed_calls and 'nvnBootstrapLoader' not in imports
     shader_gl = bool(gl_names or gl_observed or (legacy_gl and (gl_src or gl_files or 'glShaderSource' in nro_imports)))
@@ -583,13 +597,13 @@ def build_sources(exefs, romfs, modules, *, captured_gl=False, graphics=''):
     if graphics not in ('', 'vulkan', 'nvn', 'gl'):
         raise ValueError(f'graphics must be vulkan, nvn or gl: {graphics}')
     exefs = Path(exefs); main = nso(exefs / 'main')[0]
-    imports = {s for s, defined, _ in nso_syms.dynsyms(main) if not defined}; glsl_src = glsl_sources(main); gl_names = gl_name_count(main, imports); gl_src = gl_sources(main)
+    imports = {s for s, defined, _ in nso_syms.dynsyms(main) if not defined}; gl_names = gl_name_count(main, imports); gl_src = gl_sources(main)
+    glsl_src, dxlib_glsl = glsl_counts(main, imports)
     fixed_calls = gl_fixed_calls(main, imports)
     nro_imp = romfs_nro_imports(romfs)
     defines = lambda m: (exefs / m).exists() and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso(exefs / m)[0]))
     # GLSL source files in the RomFS that the game compiles itself with GLSLC (Turrican Anthology Vol. I: shaders/*.vert / *.frag, no GLSL string in main)
     romfs_glsl = romfs_glsl_files(romfs) if 'glslcCompile' in imports and not glsl_src else 0
-    dxlib_glsl = dxlib_shaders.dxlib_glsl_count(main) if 'glslcCompile' in imports else 0
     glslc_mods = [m for m in modules if m != 'main' and (glsl_src or romfs_glsl or dxlib_glsl) and 'glslcCompile' in imports and defines(m)]
     if 'glslcCompile' in nro_imp:   # an NRO compiles (Portal's materialsystem.nro): the GLSLC module is one nro_modules adds to a provisional profile, so any of the ExeFS's counts
         glslc_mods = sorted({*glslc_mods, *(p.name for p in exefs.iterdir() if p.name.startswith('subsdk') and defines(p.name))}, key=load_order)

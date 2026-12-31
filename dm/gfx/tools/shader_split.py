@@ -7066,10 +7066,10 @@ def _read_exact_pipe(stream, n):
         buf.extend(chunk)
     return bytes(buf)
 
-def dxlib_glsl_shaders(img, label):
+def dxlib_glsl_shaders(img, label, *, spans=None):
     """Extract DxLib LZ-compressed GLSL sources from main and compile them offline through the game's own GLSLC module (DM_GLSLC_SERVE)."""
     import dxlib_shaders
-    sources = dxlib_shaders.dxlib_glsl_sources(img)
+    sources = dxlib_shaders.dxlib_glsl_sources(img, spans=spans)
     if not sources:
         return []
     host, mods = os.environ.get('DM_OODLE_HOST'), os.environ.get('DM_OODLE_MODULES')
@@ -9338,8 +9338,10 @@ def main():
             found += kha_shaders(img, 'main' + ('@' + tag if tag else ''))
         if b'KPKl' in img or b'bKPK' in img:
             found += keen_pak_shaders(img, 'main' + ('@' + tag if tag else ''))
-        if b'#version ' in img and 'glslcCompile' in main_imports(img) and glslc_module(os.path.dirname(os.path.abspath(mainnso))):
-            found += dxlib_glsl_shaders(img, 'main' + ('@' + tag if tag else ''))
+        packed_glsl = set()
+        uses_glslc = b'#version ' in img and 'glslcCompile' in main_imports(img) and glslc_module(os.path.dirname(os.path.abspath(mainnso))) is not None
+        if uses_glslc:
+            found += dxlib_glsl_shaders(img, 'main' + ('@' + tag if tag else ''), spans=packed_glsl)
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
         if CGSB in img: found += cgsb_scan(img, 'main' + ('@' + tag if tag else ''))   # FromSoftware Switch 2 embedded CGSB shaders in main
         found += raw_shaders(img, 'main' + ('@' + tag if tag else ''),
@@ -9352,7 +9354,7 @@ def main():
         # calls glslcCompile in a module it loads (Fire Emblem: Three Houses; profile_guess.py shader_sources). Captain Toad: Treasure Tracker imports it with agl's GLSL sources, but no module defines it
         cap = os.environ.get('DM_GLSLC_CAPTURE') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'glslc_capture')
         names = sorted(f for f in os.listdir(cap) if f.endswith('.glslc') and not f.startswith('._')) if os.path.isdir(cap) else []   # AppleDouble metadata beside captures on external drives
-        if not names and glsl_sources(img) and 'glslcCompile' in main_imports(img) and glslc_module(os.path.dirname(os.path.abspath(mainnso))):
+        if not names and uses_glslc and glsl_sources(img, packed_glsl):
             print(f'[RED] main holds GLSL sources and imports glslcCompile, but there are no captured GLSLC outputs in {cap}: the shaders the game compiles at run time will have no translation (the NSP script checks an empty capture against the offline split)', flush=True)
         for nm in names: found += glslc_shaders(open(os.path.join(cap, nm), 'rb').read(), f'/glslc_capture/{nm}')
         # Unreal Engine shader code archives decoded on the Mac (uepak.py): <version dir>/ue_shaders, or DM_UE_SHADERS; needed when the RomFS has Unreal paks

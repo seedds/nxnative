@@ -10,13 +10,14 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if not args:
         sys.exit('usage: tbdr_store_dead.py <log containing PASSDUMP>')
-    ev = []   # (frame, kind, pass, ser, load action, bytes, fmt, w, h, slot, (lv, sl, plane))
+    ev = []   # (frame, kind, pass, ser, load action, bytes, fmt, w, h, slot, (lv, plane), [first layer, end))
     with open(args[0], errors='replace') as src:
         for line in src:
             p_row = parse_p_line(line)
             if p_row is not None:
-                f, p, slot, s, fmt, w, h, lv, sl, act = p_row
-                ev.append((f, 'P', p, s, act, att_bytes(w, h, lv, fmt, slot), fmt, max(w >> lv, 1), max(h >> lv, 1), slot, (lv, sl, slot[0])))
+                f, p, slot, s, fmt, _w, _h, lv, sl, act, samples, area = p_row
+                b = att_bytes(area, fmt, samples, slot)
+                ev.append((f, 'P', p, s, act, b, fmt, *area[:2], slot, (lv, slot[0]), (sl, sl + area[2])))
                 continue
             r_row = parse_r_line(line)
             if r_row is not None:
@@ -47,11 +48,15 @@ def main(argv=None):
             if g[1] in ('R', 'X'):
                 need = True
                 break
-            if g[1] == 'P' and g[10] != e[10]:
-                continue          # a clear of another level, layer or plane leaves this one intact
             if g[1] == 'P':
+                lo, hi = e[11]
+                start, end = g[11]
+                if g[10] != e[10] or end <= lo or start >= hi:
+                    continue      # different mip, plane or disjoint layers
                 if g[4] == 'dontcare':
                     continue      # an unused plane skips both load and store, preserving the earlier contents
+                if g[4] == 'clear' and (start > lo or end < hi or g[7] < e[7] or g[8] < e[8]):
+                    continue      # only a clear covering the full area and every layer can kill the store
                 need = g[4] == 'load'
                 break
         if not need:

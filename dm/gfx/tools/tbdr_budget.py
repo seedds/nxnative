@@ -42,9 +42,9 @@ for l in open(log, errors='replace'):
     if k == 'P':
         a = parse_p_body(r)
         if not a: continue
-        slot, ser, fmt, w, h, lv, sl, act = a
+        slot, ser, fmt, w, h, lv, sl, act, samples, area = a
         if slot == 'ds': slot = 'd'   # Retain the old budget for logs without a separate stencil action.
-        b = att_bytes(w, h, lv, fmt)
+        b = att_bytes(area, fmt, samples)
         if fmt == 260: b = b // 5 * (4 if slot == 'd' else 1)
         e['att'].append((slot, ser, lv, sl, b, act))
         att_desc[p].append(r)

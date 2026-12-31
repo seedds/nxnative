@@ -14277,45 +14277,65 @@ static void *rp_begin_ex_(int clear_only) {
             if (cover_dc & (1u << 8)) pd.depthAttachment.loadAction = MTLLoadActionDontCare;
         }
     }
-    // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
-    int nload = 0, natt = 0; uint64_t pass_att_bytes = 0;
+    // Layered rendering: a vertex shader that writes the layer selects the attachment layer per primitive only when the pass has renderTargetArrayLength; without it every layer went to the
+    // attached one. Pokémon Legends: Z-A builds its 32x32x32 colour grading LUT this way (b29f08619f379a83, one instance per depth plane) and tone-maps through it: only plane 0 was written and the
+    // whole picture came out black. The pass gets every layer the attachments have from their attached one on (3D: depth planes); the pass is split when the next draw's shader differs (draw)
+    if (g_rp_layered) {
+        NSUInteger nl = NSUIntegerMax;
+        for (uint32_t m = att_mask & AD_MASK_COLOR; m; m &= m - 1) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[__builtin_ctz(m)]; id<MTLTexture> t = c.texture; if (!t) continue;
+            NSUInteger have = t.textureType == MTLTextureType3D ? MAX(t.depth >> c.level, 1u) - c.depthPlane : t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) - c.slice;
+            if (have < nl) nl = have; }
+        if (att_mask & AD_MASK_DEPTH) { id<MTLTexture> t = pd.depthAttachment.texture; NSUInteger have = t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) - pd.depthAttachment.slice; if (have < nl) nl = have; }
+        if (nl != NSUIntegerMax && nl > 1) { pd.renderTargetArrayLength = nl; PD("L %llu layered pass: %lu layers", g_stat_pass + 1, (unsigned long)nl); }
+    }
+    // The bandwidth ledger covers the full attachment. Keep the pass split heuristic in bytes per layer.
+    NSUInteger layer_count = (g_rp_layered || g_rp.sm_pass || g_rp.fsp_pass) ? MAX(pd.renderTargetArrayLength, 1u) : 1;
+    int nload = 0, natt = 0; uint64_t pass_att_bytes = 0, color_bytes[8] = {0}, db = 0, sb = 0;
+    char extent[80]; extent[0] = '\0';
+    if ((g_rp_aw || layer_count > 1) && passdump()) {
+        if (g_rp_aw) snprintf(extent, sizeof extent, " area=%lux%lu", (unsigned long)g_rp_aw, (unsigned long)g_rp_ah);
+        if (layer_count > 1) {
+            size_t used = strlen(extent);
+            snprintf(extent + used, sizeof extent - used, " layers=%lu", (unsigned long)layer_count);
+        }
+    }
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         if (!(att_mask >> i & 1)) continue;
         MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
         if (!c.texture) continue;
-        uint64_t b = att_bytes_area(c.texture, c.level, g_rp_aw, g_rp_ah); natt++; pass_att_bytes += b; g_bw_store += b; if (c.loadAction == MTLLoadActionLoad) { g_bw_load += b; nload++; }
+        uint64_t b = att_bytes_area(c.texture, c.level, g_rp_aw, g_rp_ah); natt++; pass_att_bytes += b;
+        color_bytes[i] = b * layer_count; g_bw_store += color_bytes[i]; if (c.loadAction == MTLLoadActionLoad) { g_bw_load += color_bytes[i]; nload++; }
         if (R.rt.has_cview[i] && R.rt.cview[i].set_format) PD("V %llu c%d view format %#x (base texture NVN format %#x)", g_stat_pass + 1, i, R.rt.cview[i].format, R.rt.color[i]->d.format);
-        PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms%lu lv%lu sl%lu %s mtl=%p", g_stat_pass + 1, i, R.rt.color[i]->serial, (unsigned long)c.texture.pixelFormat,
+        PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms%lu lv%lu sl%lu %s mtl=%p%s", g_stat_pass + 1, i, R.rt.color[i]->serial, (unsigned long)c.texture.pixelFormat,
            (unsigned long)c.texture.width, (unsigned long)c.texture.height, (unsigned long)c.texture.sampleCount, (unsigned long)c.level, (unsigned long)color_layer(c),
-           c.loadAction == MTLLoadActionClear ? "clear" : c.loadAction == MTLLoadActionDontCare ? "dontcare" : "load", (__bridge void *)(c.texture.parentTexture ? c.texture.parentTexture : c.texture));
+           c.loadAction == MTLLoadActionClear ? "clear" : c.loadAction == MTLLoadActionDontCare ? "dontcare" : "load", (__bridge void *)(c.texture.parentTexture ? c.texture.parentTexture : c.texture), extent);
     }
     if (att_mask & (AD_MASK_DEPTH | AD_MASK_STENCIL)) {   // Depth and stencil planes are counted separately (combined format 5 bytes = depth 4 + stencil 1; when only one is attached only that one is counted)
         id<MTLTexture> dt = (att_mask & AD_MASK_DEPTH) ? pd.depthAttachment.texture : nil, stt = (att_mask & AD_MASK_STENCIL) ? pd.stencilAttachment.texture : nil;
         uint64_t whole = att_bytes_area(dt ? dt : stt, dt ? pd.depthAttachment.level : pd.stencilAttachment.level, g_rp_aw, g_rp_ah);
         int comb = (dt ? dt : stt).pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
-        uint64_t db = dt ? (comb ? whole / 5 * 4 : whole) : 0, sb = stt && stt != dt ? (comb ? whole / 5 : whole) : stt ? whole - db : 0;
-        if (dt) { natt++; pass_att_bytes += db; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
-        if (stt) { natt += !dt; pass_att_bytes += sb; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
-        if (dt) PD("P %llu d ser=%llu fmt=%lu %lux%lu lv%lu sl%lu %s plane=depth", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)dt.pixelFormat,
-                   (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)pd.depthAttachment.level, (unsigned long)pd.depthAttachment.slice,
-                   pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.depthAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
-        if (stt) PD("P %llu s ser=%llu fmt=%lu %lux%lu lv%lu sl%lu %s plane=stencil", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)stt.pixelFormat,
-                    (unsigned long)stt.width, (unsigned long)stt.height, (unsigned long)pd.stencilAttachment.level, (unsigned long)pd.stencilAttachment.slice,
-                    pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.stencilAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
+        db = dt ? (comb ? whole / 5 * 4 : whole) : 0;
+        sb = stt && stt != dt ? (comb ? whole / 5 : whole) : stt ? whole - db : 0;
+        if (dt) { natt++; pass_att_bytes += db; db *= layer_count; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
+        if (stt) { natt += !dt; pass_att_bytes += sb; sb *= layer_count; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
+        if (dt) PD("P %llu d ser=%llu fmt=%lu %lux%lu ms%lu lv%lu sl%lu %s plane=depth%s", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)dt.pixelFormat,
+                   (unsigned long)dt.width, (unsigned long)dt.height, (unsigned long)dt.sampleCount, (unsigned long)pd.depthAttachment.level, (unsigned long)pd.depthAttachment.slice,
+                   pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.depthAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load", extent);
+        if (stt) PD("P %llu s ser=%llu fmt=%lu %lux%lu ms%lu lv%lu sl%lu %s plane=stencil%s", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)stt.pixelFormat,
+                    (unsigned long)stt.width, (unsigned long)stt.height, (unsigned long)stt.sampleCount, (unsigned long)pd.stencilAttachment.level, (unsigned long)pd.stencilAttachment.slice,
+                    pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.stencilAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load", extent);
     }
     if (natt && nload == natt) g_pass_full_rw++;
     g_nsd = 0; g_sd_pend = 0; g_sd_dup_mask = dup_omit;
     {
         // A standalone clear has already stored before this pass; only a clear load action here writes this pass's tiles.
         for (int i = 0; i < R.rt.n && i < 8; i++) { if (!(att_mask >> i & 1)) continue; MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; if (!c.texture || bcrt_is(c.texture)) continue;
-            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.color[i]->serial; g_sd[g_nsd].bytes = att_bytes_area(c.texture, c.level, g_rp_aw, g_rp_ah); g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = (uint32_t)color_layer(c); g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i] || (unused_dc >> i & 1); g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture;
+            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.color[i]->serial; g_sd[g_nsd].bytes = color_bytes[i]; g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = (uint32_t)color_layer(c); g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i] || (unused_dc >> i & 1); g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture;
             if (!g_sd[g_nsd].wrote || !g_sd[g_nsd].rast) g_sd_pend |= 1u << i;
             g_sd_pend |= 1u << 10;
             g_nsd++;
             c.storeAction = MTLStoreActionUnknown; }
         id<MTLTexture> dt = (att_mask & AD_MASK_DEPTH) ? pd.depthAttachment.texture : nil, stt = (att_mask & AD_MASK_STENCIL) ? pd.stencilAttachment.texture : nil;
-        uint64_t db = dt ? att_bytes_area(dt, pd.depthAttachment.level, g_rp_aw, g_rp_ah) : 0, sb = 0;
-        if (stt) { int comb = stt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8; sb = att_bytes_area(stt, pd.stencilAttachment.level, g_rp_aw, g_rp_ah) / (comb ? 5 : 1); if (stt == dt) db -= sb; }   // Combined format 5 bytes = depth 4 + stencil 1 (when only stencil is attached, only 1 is counted)
         if (dt) { g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.depth->serial; g_sd[g_nsd].bytes = db; g_sd[g_nsd].lv = (uint32_t)pd.depthAttachment.level; g_sd[g_nsd].sl = (uint32_t)pd.depthAttachment.slice; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 1; g_sd[g_nsd].load = pd.depthAttachment.loadAction == MTLLoadActionLoad || fam_san_d || (unused_dc >> 8 & 1); g_sd[g_nsd].wrote = R.clear_d != 0; g_sd[g_nsd].fam_san = fam_san_d; g_sd[g_nsd].fam_tex = (__bridge void *)dt;
                   if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 8;
                   g_sd_pend |= 1u << 10;
@@ -14363,18 +14383,7 @@ static void *rp_begin_ex_(int clear_only) {
         pd.visibilityResultBuffer = g_vis;
     }
     g_rp.vis = 0; g_rp.has_vis = g_vis_on;
-    // Layered rendering: a vertex shader that writes the layer selects the attachment layer per primitive only when the pass has renderTargetArrayLength; without it every layer went to the
-    // attached one. Pokémon Legends: Z-A builds its 32x32x32 colour grading LUT this way (b29f08619f379a83, one instance per depth plane) and tone-maps through it: only plane 0 was written and the
-    // whole picture came out black. The pass gets every layer the attachments have from their attached one on (3D: depth planes); the pass is split when the next draw's shader differs (draw)
     g_pass.layered = g_rp_layered;   // what the pass was opened for, even when the attachments have one layer (then the draws need no split)
-    if (g_rp_layered) {
-        NSUInteger nl = NSUIntegerMax;
-        for (uint32_t m = att_mask & AD_MASK_COLOR; m; m &= m - 1) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[__builtin_ctz(m)]; id<MTLTexture> t = c.texture; if (!t) continue;
-            NSUInteger have = t.textureType == MTLTextureType3D ? MAX(t.depth >> c.level, 1u) - c.depthPlane : t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) - c.slice;
-            if (have < nl) nl = have; }
-        if (att_mask & AD_MASK_DEPTH) { id<MTLTexture> t = pd.depthAttachment.texture; NSUInteger have = t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) - pd.depthAttachment.slice; if (have < nl) nl = have; }
-        if (nl != NSUIntegerMax && nl > 1) { pd.renderTargetArrayLength = nl; PD("L %llu layered pass: %lu layers", g_stat_pass + 1, (unsigned long)nl); }
-    }
     g_fsm_na = 0;
     if (g_fsm_np) { if (g_rp.fsp_pass) { fsm_attach(pd); if (g_fsm_na > 0) att_mask |= ((1u << g_fsm_na) - 1u) << 1; } g_fsm_np = 0; }   // later face-split draws of the same level size moved into this pass (fsm_plan)
     if (g_nrtm) rt_mirror_layers(pd);   // after fsm_attach so joined CPU-visible targets also take renderTargetArrayLength
@@ -35817,9 +35826,9 @@ static void fsm_attach(MTL4RenderPassDescriptor *pd) {
         c.slice = m->slice; c.loadAction = MTLLoadActionLoad; c.storeAction = MTLStoreActionStore;
         rt_mirror_add(m->rt.color[0], t, c.level, m->slice, k + 1);
         if (c.level == 0) { ua_before_read(m->rt.color[0], t); ua_pend_add(m->rt.color[0], t, 1, 0, 0, g_fb_bar); }
-        uint64_t b = att_bytes(t, c.level); g_bw_load += b; g_bw_store += b;
-        PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms1 lv%lu sl%lu load mtl=%p", g_stat_pass + 1, k + 1, (unsigned long long)m->ser, (unsigned long)t.pixelFormat, (unsigned long)t.width,
-           (unsigned long)t.height, (unsigned long)c.level, (unsigned long)c.slice, (__bridge void *)t);
+        uint64_t b = att_bytes(t, c.level) * nl; g_bw_load += b; g_bw_store += b;
+        PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms1 lv%lu sl%lu load mtl=%p layers=%lu", g_stat_pass + 1, k + 1, (unsigned long long)m->ser, (unsigned long)t.pixelFormat, (unsigned long)t.width,
+           (unsigned long)t.height, (unsigned long)c.level, (unsigned long)c.slice, (__bridge void *)t, (unsigned long)nl);
         g_fsm_na = k + 1;
     }
     if (!g_fsm_na) return;

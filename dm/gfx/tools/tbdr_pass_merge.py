@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Adjacent passes with the same set of attachments (serial + mip level + layer) where the later one loads all of them: if the split in between is not necessary, merging saves one full load and one full store
+# Adjacent passes with the same set of attachments (serial + mip level + layer range + render area) where the later one loads all of them: if the split in between is not necessary, merging saves one full load and one full store
 import collections, sys
 from tbdr_common import att_bytes, parse_p_line, parse_r_line
 
@@ -16,7 +16,7 @@ def main(argv=None):
         for line in src:
             p_row = parse_p_line(line)
             if p_row is not None:
-                f, p, slot, s, fmt, w, h, lv, sl, act = p_row
+                f, p, slot, s, fmt, _w, _h, lv, sl, act, samples, area = p_row
                 if FA is None:
                     FA = f
                 if f != FA:
@@ -24,7 +24,7 @@ def main(argv=None):
                 if p not in passes:
                     passes[p] = []
                     order.append(p)
-                passes[p].append((slot, s, lv, sl, act, att_bytes(w, h, lv, fmt, slot)))
+                passes[p].append((slot, s, lv, sl, act, att_bytes(area, fmt, samples, slot), area))
                 continue
             r_row = parse_r_line(line)
             if r_row is not None and FA is not None and r_row[0] == FA:
@@ -32,7 +32,7 @@ def main(argv=None):
     if FA is None:
         print('no [pass] P rows found')
         return
-    key = lambda p: tuple(sorted((a[0], a[1], a[2], a[3]) for a in passes[p]))
+    key = lambda p: tuple(sorted((a[0], a[1], a[2], a[3], a[6]) for a in passes[p]))
     n = sv = 0
     ex = []
     for a, b in zip(order, order[1:]):

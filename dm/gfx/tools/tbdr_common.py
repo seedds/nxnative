@@ -13,7 +13,7 @@ BPP = {
     90: 4, 91: 4, 92: 4, 93: 4, 94: 4,
     103: 8, 104: 8, 105: 8, 110: 8, 112: 8, 113: 8, 114: 8, 115: 8,
     123: 16, 124: 16, 125: 16,
-    250: 2, 252: 4, 253: 1, 255: 4, 260: 5,
+    250: 2, 252: 4, 253: 1, 255: 4, 260: 5, 261: 1,
 }
 
 # Sampled texture bytes/texel: shares BPP for uncompressed formats, adds BC1–BC7
@@ -27,7 +27,7 @@ TBPP = {
     260: 4,
 }
 
-_P_BODY_RE = re.compile(r'(c\d+|d|s) ser=(\d+) fmt=(\d+) (\d+)x(\d+)(?:.*? lv(\d+))?(?:.*? sl(\d+))?.*?\b(clear|load|dontcare)')
+_P_BODY_RE = re.compile(r'(c\d+|d|s) ser=(\d+) fmt=(\d+) (\d+)x(\d+)(?: ms(\d+))?(?:.*? lv(\d+))?(?:.*? sl(\d+))?.*?\b(clear|load|dontcare)')
 _P_LINE_RE = re.compile(r'\[pass\] F(\d+) P (\d+) (.+)$')
 _R_LINE_RE = re.compile(r'\[pass\] F(\d+) R (\d+) st\d+ ser=(\d+)')
 _X_LINE_RE = re.compile(r'\[pass\] F(\d+) X ser=(\d+)')
@@ -38,27 +38,35 @@ _D_LINE_RE = re.compile(
 )
 
 
-def att_bytes(w, h, lv, fmt, slot=None):
-    """Estimated byte footprint of one attachment level from its pixel dimensions and format."""
+def att_bytes(extent, fmt, samples, slot=None):
+    """Load or store footprint of the active part of one attachment level."""
+    w, h, layers = extent
     bpp = BPP.get(fmt, 4)
     if fmt == 260 and slot in ('d', 's'):
         bpp = 4 if slot == 'd' else 1
-    return max(int(w) >> lv, 1) * max(int(h) >> lv, 1) * bpp
+    return w * h * layers * samples * bpp
 
 
 def parse_p_body(body):
-    """Parse the body of a `[pass] ... P <pass>` line into `(slot, ser, fmt, w, h, lv, sl, act)` or `None`."""
+    """Missing counts default to one sample and one layer, missing area to the full mip."""
     m = _P_BODY_RE.match(body)
     if not m:
         return None
-    slot, ser, fmt, w, h, lv, sl, act = m.groups()
+    slot, ser, fmt, w, h, ms, lv, sl, act = m.groups()
+    w, h, lv = int(w), int(h), int(lv or 0)
+    extent = max(w >> lv, 1), max(h >> lv, 1)
+    a = re.search(r' area=(\d+)x(\d+)', body)
+    if a:
+        extent = min(extent[0], int(a[1])), min(extent[1], int(a[2]))
+    span = re.search(r' layers=(\d+)', body)
+    extent = (*extent, int(span[1]) if span else 1)
     if slot == 'd' and fmt == '260' and ' plane=depth' not in body:
         slot = 'ds'   # Legacy d rows can cover both planes, with only the depth load action recorded.
-    return slot, int(ser), int(fmt), int(w), int(h), int(lv or 0), int(sl or 0), act
+    return slot, int(ser), int(fmt), w, h, lv, int(sl or 0), act, int(ms or 1), extent
 
 
 def parse_p_line(line):
-    """Parse a full `[pass] F<frame> P <pass> ...` line into `(frame, pass_id, slot, ser, fmt, w, h, lv, sl, act)`."""
+    """Return the frame, pass, slot, serial, format, base size, level, layer, action, samples and active (width, height, layers)."""
     m = _P_LINE_RE.search(line.strip())
     if not m:
         return None

@@ -396,21 +396,33 @@ class RawVector(Translated):
 class RawVectorPair(Translated):
     """Two LDG.128 in one block (lunks on PR #1813): the first's words 1..3 unused, the second's word 0 unused and its word 2 used. The first load's follower scan took the
     second's word 2 as its own (same word count, word > 0), so it read the first load's gmem_vec and the second load's memory was never read. Each LDG's words now carry
-    their own group (Operation.GlobalVectorGroup): the first is one vector call, the second's word a scalar lookup of its own address"""
-    def msl(self):
+    their own group (Operation.GlobalVectorGroup): whether uncoalesced (>4 KiB apart: vector helper + scalar helper) or coalesced (<=4 KiB apart: one dmsh_raw_base +
+    LoadRawOff_v4 + scalar LoadRawOff), the second load's word 2 is never read from the first load's gmem_vec."""
+    def msl(self, disp=0x2000):
         a = (LDG128[0] & ~0xf, LDG128[1])   # predicate PT (64..67 = 0, stored as 7 - P): no branch around the load, so both loads are in one block
-        b = (a[0], (a[1] & ~(0xff << 16) & ~(0xffffff << 40)) | 16 << 16 | 0x40 << 40)   # LDG.E.128 R16, [R5.64 + UR4 + 0x40]
+        b = (a[0], (a[1] & ~(0xff << 16) & ~(0xffffff << 40)) | 16 << 16 | disp << 40)   # LDG.E.128 R16, [R5.64 + UR4 + disp]
         code = (s2r_tid(9), s2r_tid(5), a, b, sts(12, 0), sts(18, 4))
         return self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
 
     def test_a_word_of_the_next_load_is_not_read_from_this_ones_vector(self):
-        msl = self.msl()
+        # >4 KiB apart: uncoalesced vector helper + standalone scalar helper
+        msl = self.msl(0x2000)
         vec, scalar = VEC_HELPER.search(msl), HELPER.search(msl)
         self.assertTrue(vec, msl[:3000])
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(vec.group(1) + r'\(', main)), 1, main[:3000])
         self.assertNotRegex(main, re.escape(vec.group(3)) + r'\[\d\]', 'a word was read from the vector call\'s gmem_vec')
         self.assertTrue(scalar and len(re.findall(scalar.group(1) + r'\(', main)) == 1, 'the second load\'s word 2 has no lookup of its own:\n' + main[:3000])
+
+        # <=4 KiB apart: coalesced onto one dmsh_raw_base, still with separate LoadRawOff_v4 + scalar LoadRawOff and no gmem_vec read
+        msl_coal = self.msl(0x40)
+        main_coal = msl_coal[msl_coal.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main_coal)), 1, main_coal[:3000])
+        gmem_vec = re.search(r'spvUnsafeArray<uint, 3>\s+(_\d+);', main_coal)
+        self.assertTrue(gmem_vec, main_coal[:3000])
+        self.assertNotRegex(main_coal, re.escape(gmem_vec.group(1)) + r'\[\d\]', 'a word was read from the coalesced vector call\'s gmem_vec')
+        scalar_off = _find_off_helper(msl_coal)
+        self.assertTrue(scalar_off and len(re.findall(scalar_off.group(1) + r'\(', main_coal)) == 1, 'the second load\'s word 2 has no scalar LoadRawOff:\n' + main_coal[:3000])
 
 
 # Unpredicated LDG.E [R5.64 + URZ + imm]: PT (bits 64..67 = 0) so loads live in one basic block, UR = URZ (63 in bits 32..37) so all share R5.64 directly.

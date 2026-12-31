@@ -2,10 +2,12 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "../dm.h"
@@ -13,8 +15,20 @@
 
 int crash_fmt_addr(char *buf, size_t cap, const char *tag, uint64_t a, const module_t *m, const Dl_info *di);
 void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp);
+void crash_install(void);
+void crash_set_dump_hook(void (*fn)(void));
 void dm_backtrace_to(FILE *f, uint64_t fp);
 void dm_vm_census(FILE *f);
+
+static void t_tail_dump_hook(void) {
+    for (int i = 0; i < 60; i++)
+        fprintf(stderr, "[dm] host thread 0x%x: __workq_kernreturn+0x8\n", 0x1000 + i);
+}
+
+__attribute__((noinline)) void t_trigger_abort_for_tail(void) {
+    __asm__ volatile("" ::: "memory");
+    abort();
+}
 
 // Adjacent global functions in .text: a return address from a noreturn bl at the end of t_bt_caller equals t_bt_next.
 __asm__(
@@ -285,6 +299,90 @@ int main(void) { @autoreleasepool {
             failed++;
             fprintf(stderr, "exact lookup for t_bt_next failed: got %s\n", next_di.dli_sname ? next_di.dli_sname : "(null)");
         }
+    }
+
+    // 10. Full crash dump keeps the fault location and backtrace in the tail after g_dump_hook (issues #4760, #4719)
+    {
+        FILE *logf = tmpfile();
+        if (!logf) {
+            fputs("tmpfile for crash tail test failed\n", stderr);
+            return 2;
+        }
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid < 0) {
+            fclose(logf);
+            fputs("fork for crash tail test failed\n", stderr);
+            return 2;
+        }
+        if (pid == 0) {
+            dup2(fileno(logf), STDERR_FILENO);
+            fclose(logf);
+            crash_set_dump_hook(t_tail_dump_hook);
+            crash_install();
+            t_trigger_abort_for_tail();
+            _exit(0);
+        }
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) {}
+        checks++;
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 128 + SIGABRT) {
+            failed++;
+            fprintf(stderr, "crash tail child exited unexpectedly: status=%#x\n", status);
+        }
+        char *dump = read_tmpfile(logf);
+        if (!dump) {
+            fputs("could not read crash tail output\n", stderr);
+            return 2;
+        }
+        const char *hdr = strstr(dump, "[dm] CRASH sig=6");
+        const char *last_thread = strstr(dump, "[dm] host thread 0x103b: __workq_kernreturn+0x8\n");
+        const char *tail_hdr = strstr(dump, "[dm] end of crash dump: sig=6");
+        const char *tail_bt = strstr(dump, "[dm] crash bt:");
+        checks++;
+        if (!hdr || !last_thread || !tail_hdr || !tail_bt) {
+            failed++;
+            fprintf(stderr, "crash tail missing expected sections (hdr=%d thread=%d tail=%d bt=%d)\n",
+                    hdr != NULL, last_thread != NULL, tail_hdr != NULL, tail_bt != NULL);
+        } else {
+            checks++;
+            if (!(hdr < last_thread && last_thread < tail_hdr && tail_hdr < tail_bt)) {
+                failed++;
+                fprintf(stderr, "crash tail ordering wrong: hdr=%td thread=%td tail=%td bt=%td\n",
+                        hdr - dump, last_thread - dump, tail_hdr - dump, tail_bt - dump);
+            }
+            // Header still appears once so log parsers matching "CRASH sig=" see only the header.
+            const char *hdr_nl = strchr(hdr, '\n');
+            checks++;
+            if (!hdr_nl || strstr(hdr_nl, "CRASH sig=") != NULL) {
+                failed++;
+                fputs("CRASH sig= appeared more than once\n", stderr);
+            }
+            // Tail fields match the header's addr/pc/lr fields verbatim.
+            const char *hdr_addr = strstr(hdr, " addr=");
+            const char *hdr_sp = hdr_addr ? strstr(hdr_addr, " sp=") : NULL;
+            const char *tail_addr = strstr(tail_hdr, " addr=");
+            const char *tail_nl = tail_addr ? strchr(tail_addr, '\n') : NULL;
+            checks++;
+            if (!hdr_addr || !hdr_sp || !tail_addr || !tail_nl ||
+                (size_t)(hdr_sp - hdr_addr) != (size_t)(tail_nl - tail_addr) ||
+                memcmp(hdr_addr, tail_addr, (size_t)(hdr_sp - hdr_addr)) != 0) {
+                failed++;
+                fprintf(stderr, "crash tail fields do not match header:\nhdr:  %.*s\ntail: %.*s\n",
+                        hdr_addr && hdr_sp ? (int)(hdr_sp - hdr_addr) : 0, hdr_addr ? hdr_addr : "",
+                        tail_addr && tail_nl ? (int)(tail_nl - tail_addr) : 0, tail_addr ? tail_addr : "");
+            }
+            // Tail backtrace identifies the aborting caller (not only __pthread_kill).
+            const char *bt_nl = strchr(tail_bt, '\n');
+            const char *caller = strstr(tail_bt, "t_trigger_abort_for_tail");
+            checks++;
+            if (!bt_nl || !caller || caller > bt_nl) {
+                failed++;
+                fprintf(stderr, "crash tail bt missing t_trigger_abort_for_tail:\n%s\n", tail_bt);
+            }
+        }
+        free(dump);
     }
 
     printf("t_crash_diag: %d checks, %d failed\n", checks, failed);

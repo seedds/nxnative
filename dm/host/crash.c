@@ -170,7 +170,26 @@ int crash_fmt_addr(char *buf, size_t cap, const char *tag, uint64_t a, const mod
     }
     return snprintf(buf, cap, " %s%s%#llx", tag, sep, (unsigned long long)a);
 }
-static void crash_off_to(FILE *f, const char *tag, uint64_t a, int is_ra) {
+typedef struct {
+    char *p;
+    size_t len, cap;
+} crash_buf_t;
+static void crash_buf_append(crash_buf_t *cb, const char *s) {
+    if (!cb || !s || cb->cap < 2 || cb->len >= cb->cap - 2) return;
+    size_t room = (cb->cap - 2) - cb->len;
+    size_t n = strnlen(s, room);
+    memcpy(cb->p + cb->len, s, n);
+    cb->len += n;
+    cb->p[cb->len] = '\0';
+}
+static void crash_buf_finish_line(crash_buf_t *cb) {
+    if (!cb || cb->cap < 2) return;
+    size_t at = cb->len < cb->cap - 1 ? cb->len : cb->cap - 2;
+    cb->p[at] = '\n';
+    cb->p[at + 1] = '\0';
+    cb->len = at + 1;
+}
+static void crash_off_capture(FILE *f, crash_buf_t *cb, const char *tag, uint64_t a, int is_ra) {
     module_t *m = module_of((void *)a);
     Dl_info di;
     // Return addresses point one instruction past the call (bl/blr); for a noreturn call at the end of a function
@@ -179,6 +198,10 @@ static void crash_off_to(FILE *f, const char *tag, uint64_t a, int is_ra) {
     char b[256];
     crash_fmt_addr(b, sizeof b, tag, a, m, have ? &di : NULL);
     fputs(b, f);
+    crash_buf_append(cb, b);
+}
+static void crash_off_to(FILE *f, const char *tag, uint64_t a, int is_ra) {
+    crash_off_capture(f, NULL, tag, a, is_ra);
 }
 void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
 #define off crash_off
@@ -187,18 +210,24 @@ void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
 // Frame pointer backtrace: x29 chain [fp]=previous frame's fp, [fp+8]=return address; only 8-byte aligned, monotonically increasing frames are walked.
 // Each frame is read with vm_read_overwrite, which fails instead of faulting: code built without frame pointers keeps data in x29 (STEINS;GATE RE:BOOT's main+0x38921c: x29 = 0x430),
 // and a probe's backtrace there used to crash the host
-void dm_backtrace_to(FILE *f, uint64_t fp) {
+static void dm_backtrace_capture(FILE *f, crash_buf_t *cb, uint64_t fp) {
     fputs("[dm] bt:", f);
+    int cap_bt = cb && cb->cap >= 2 && cb->len < cb->cap - 2;
+    int frames = 0;
     for (int i = 0; i < 32 && fp && !(fp & 7); i++) {
         uint64_t w[2]; vm_size_t got = 0;
         if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) break;
         uint64_t nfp = w[0], ra = w[1];
-        crash_off_to(f, "", ra, 1);
+        if (!frames && cap_bt) crash_buf_append(cb, "[dm] crash bt:");
+        frames++;
+        crash_off_capture(f, cap_bt ? cb : NULL, "", ra, 1);
         if (nfp <= fp) break;
         fp = nfp;
     }
     fputc('\n', f);
+    if (frames && cap_bt) crash_buf_finish_line(cb);
 }
+void dm_backtrace_to(FILE *f, uint64_t fp) { dm_backtrace_capture(f, NULL, fp); }
 void dm_backtrace(uint64_t fp) { dm_backtrace_to(stderr, fp); }
 // ---------- Page fault hooks (write-protect dirty page tracking) ----------
 // Called in registration order before on_crash prints the crash state; returning 1 = handled (return directly and re-execute the faulting instruction); the crash path is taken only when all return 0.
@@ -305,7 +334,16 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
     funlockfile(stderr);
     fprintf(stderr, "[dm] CRASH sig=%d", sig);
-    off("addr", (uint64_t)si->si_addr); off("pc", uc->uc_mcontext->__ss.__pc); crash_off_to(stderr, "lr", uc->uc_mcontext->__ss.__lr, 1);
+    // A log tail can contain only other threads (#4760, #4719). Save the fault summary and backtrace as we print them. Only the owner in crash_gate reaches here.
+    static char tail[3072];
+    crash_buf_t tail_buf = {tail, 0, sizeof tail};
+    char hdr[64];
+    snprintf(hdr, sizeof hdr, "[dm] end of crash dump: sig=%d", sig);
+    crash_buf_append(&tail_buf, hdr);
+    crash_off_capture(stderr, &tail_buf, "addr", (uint64_t)si->si_addr, 0);
+    crash_off_capture(stderr, &tail_buf, "pc", uc->uc_mcontext->__ss.__pc, 0);
+    crash_off_capture(stderr, &tail_buf, "lr", uc->uc_mcontext->__ss.__lr, 1);
+    crash_buf_finish_line(&tail_buf);
     fprintf(stderr, " sp=%#llx\n", uc->uc_mcontext->__ss.__sp);
     for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? "\n" : " ");
     fprintf(stderr, "\n");
@@ -344,11 +382,15 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
             fputc('\n', stderr);
         }
     }
-    dm_backtrace(uc->uc_mcontext->__ss.__fp);
+    dm_backtrace_capture(stderr, &tail_buf, uc->uc_mcontext->__ss.__fp);
     crash_dump_stack(stderr, uc->uc_mcontext->__ss.__fp, uc->uc_mcontext->__ss.__sp);
     // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
     dm_vm_census(stderr);
     if (g_dump_hook) g_dump_hook();
+    // Avoid acquiring the stderr lock or resolving symbols again after inspecting the other threads.
+    int fd = fileno(stderr);
+    if (fd < 0) fd = STDERR_FILENO;
+    if (write(fd, tail, tail_buf.len) < 0) {}
     _exit(128 + sig);
 }
 // The signal alternate stack is per thread: every guest thread must call this when it starts running (only then can the crash state be printed on the alternate stack on a stack overflow)

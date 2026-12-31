@@ -240,6 +240,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Double Dragon & Kunio-kun: Retro Brawler Bundle](0100C0E00F0AC000/README.md) | `0100C0E00F0AC000` | 1.0.0 | 6.4.2 | Unity 2018.2.21f1 IL2CPP, FMOD | NVN | — |
 | [Double Dragon Gaiden: Rise of the Dragons](01005D001AE48000/README.md) | `01005D001AE48000` | 1.0.15 (Mac opening verified) | 14.3.1 | Unity 2021.3.16f1 IL2CPP, FMOD, EOS | NVN | — |
 | [Downwell](010093D00C726000/README.md) | `010093D00C726000` | 1.0.2 (Mac opening verified) | 5.4.0 | GameMaker | OpenGL ES | — |
+| [Drag x Drive](040041601D83A000/README.md) | `040041601D83A000` | v196608 (Switch 2, Mac opening tutorial verified) | 20.5.6 (Ounce) | Nintendo EPD (sead / agl / gsys, Phive, Havok) | NVN2 | — |
 | [DRAGON BALL FighterZ](0100A250097F0000/README.md) | `0100A250097F0000` | 01.50 | 4.5.0 | Unreal Engine 4.19.1 | NVN | — |
 | [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](010078D000F88000/README.md) | `010078D000F88000` | 1.26.01 | 10.4.1 | Dimps' engine, Havok, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps patch](010078D000F88000/README.md#frame-rate) |
 | [DRAGON BALL: Sparking! ZERO](010035F022078000/README.md) | `010035F022078000` | 2.0.76 | 14.3.0 | Unreal Engine 5.1.1, CRIWARE | NVN | 60 fps target, [120 fps option](010035F022078000/README.md#frame-rate) |

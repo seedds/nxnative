@@ -1568,7 +1568,8 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes((REPO / rel).read_bytes())
             rev1 = regress.rewriter_key(tree)
-            for rel in ('dm/tools/nso_syms.py', 'dm/tools/exefs_patch.py', 'dm/tools/decomp.py', 'dm/tools/native_c.py', 'dm/tools/patches/__init__.py'):
+            for rel in ('dm/tools/nso_syms.py', 'dm/tools/exefs_patch.py', 'dm/tools/decomp.py', 'dm/tools/native_c.py',
+                        'dm/tools/patches/__init__.py', 'dm/tools/patches/common.py', 'dm/tools/patches/engine_misc.py'):
                 p = root / rel; old = p.read_bytes()
                 p.write_bytes(old + b'\n')
                 self.assertNotEqual(regress.rewriter_key(tree), rev1, rel)

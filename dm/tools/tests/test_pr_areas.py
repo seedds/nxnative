@@ -33,6 +33,7 @@ class Labels(unittest.TestCase):
         self.assertEqual(self.names('dm/host/hle_fs.c'), {'host'})
         self.assertEqual(self.names('dm/host/front_mac.m'), {'host', 'mac'})
         self.assertEqual(self.names('dm/gfx/tools/dmsh_build.py'), {'shader chain'})
+        self.assertEqual(self.names('dm/gfx/tools/split/mgfx.py'), {'packing', 'shader chain'})
         self.assertEqual(self.names('dm/gfx/nvn/dmsh_chain.h'), {'nvn', 'shader chain'})
         self.assertEqual(self.names('dm/gfx/nvn/dmsh_abi.h'), {'nvn', 'shader chain'})   # in DMSH_CHAIN's files
         self.assertEqual(self.names('dm/ios/tools/ios_metal.py'), {'ios', 'shader chain'})

@@ -62,6 +62,13 @@ class Header(Base):
         r = subprocess.run([sys.executable, str(REPO / 'dm/gfx/tools/dmsh_chain.py')], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(nsp.chain_of(REPO), r.stdout.split()[-1], 'dm/gfx/nvn/dmsh_chain.h is stale: run dm/gfx/tools/dmsh_chain.py --header and commit it')
 
+    def test_split_package_files_listed_in_chain(self):
+        import dmsh_chain
+        pkg_files = sorted(p.relative_to(REPO / 'dm/gfx').as_posix() for p in (REPO / 'dm/gfx/tools/split').glob('*.py'))
+        self.assertIn('tools/split/__init__.py', pkg_files)
+        for rel in pkg_files:
+            self.assertEqual(dmsh_chain.FILES.count(rel), 1, rel)
+
     def test_stale_rewritten(self):
         want = nsp.chain_of(REPO)
         self.h.write_text('#define DMSH_CHAIN "000000000000"\n')

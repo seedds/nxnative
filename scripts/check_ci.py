@@ -87,6 +87,7 @@ PROD_GLOBS = (
     'dm/tools/patches/*.py',
     'dm/tools/*.sh',
     'dm/gfx/tools/*.py',
+    'dm/gfx/tools/split/*.py',
     'dm/games/*.py',
     'dm/mac/*.py',
     'dm/ios/tools/*.py',

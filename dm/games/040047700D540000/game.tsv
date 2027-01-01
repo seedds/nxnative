@@ -1,0 +1,40 @@
+# Clubhouse Games: 51 Worldwide Classics (Switch 2, version 2.0.1 = v0 in the NUP, SDK 20.5.3 Ounce, NVN2).
+
+# ---- Identity ----
+title_id	040047700D540000
+program_id	040047700D540000
+
+# ---- App ----
+name	Clubhouse Games: 51 Worldwide Classics
+ipa	ClubhouseGames51WorldwideClassicsSwitch2.ipa
+app_category	public.app-category.board-games
+
+# ---- Versions ----
+# The supplied NUP stores 2.0.1 in its base package (v0).
+build	v0	2.0.1	main=3af66a112f661813cccedc44dc0c942b	subsdk0=efe7a07f46e71fb737269526146d4586	subsdk1=a1e121e5112ba78663f6836cae50a54c	sdk=9991a23dba542324e4c5473e4fb07f15
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	Archive/menu2.ounce.bea
+zip_store	.bea:.bfstm:.webm:.nro:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests an 8.94 GiB heap in the 9 GiB Switch 2 heap region.
+sys_resource	0x0
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Mode ----
+# Handheld mode keeps native 1920x1080 on Switch 2 while enabling touchscreen input for menus and board games.
+op_mode	handheld
+
+# ---- Shader split ----
+shader_groups	/stream/=stream /Archive/=archive /nro/=nro /movie/=movie /.nrr/=nrr
+shader_note	Clubhouse Games: 51 Worldwide Classics Switch 2 shaders

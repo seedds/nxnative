@@ -66,6 +66,7 @@ LINT_C_SKIP = ('dm/third_party/', 'dm/host/gen/', 'dm/gfx/nvn/include/')
 PREWARM_MANIFEST_RE = re.compile(r'dm/games/[0-9A-Fa-f]{16}/pso_manifest\.tsv\.gz')
 GAME_FILE_RE = re.compile(r'dm/games/([0-9A-Fa-f]{16})/(.+)')
 TEST_FILE_RE = re.compile(r'dm/(?:tools|ios|gfx)/tests/test_[^/]+\.py')
+TEST_HELPER_RE = re.compile(r'dm/(?:tools|ios|gfx)/tests/(?!test_)[^/]+\.py')
 PY_TEST_DIRS = ('dm/tools/tests', 'dm/ios/tests', 'dm/gfx/tests')
 NON_GFX_TEST_DIRS = ('dm/tools/tests', 'dm/ios/tests')
 CHAIN_C_HEADERS = ('dm/gfx/nvn/dmsh_abi.h', 'dm/gfx/nvn/dmsh_chain.h')
@@ -585,6 +586,10 @@ def reverse_test_importers(test_paths: list[str], *, texts: dict[str, str] | Non
     by_stem: dict[str, list[str]] = {}
     for rel in corpus:
         by_stem.setdefault(Path(rel).stem, []).append(rel)
+    for rel in test_paths:
+        stems = by_stem.setdefault(Path(rel).stem, [])
+        if rel not in stems:
+            stems.append(rel)
     rev: dict[str, set[str]] = {}
     for rel, txt in corpus.items():
         for stem in _imported_stems(txt):
@@ -728,7 +733,12 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
                 selected.update(find_tests_mentioning([gid], NON_GFX_TEST_DIRS, case_insensitive=True, texts=get_texts(), repo=repo))
                 continue
             if rel_name == 'patches.py':
-                selected.update(('dm/tools/tests/test_docs.py', 'dm/tools/tests/test_patches.py'))
+                selected.update((
+                    'dm/tools/tests/test_docs.py',
+                    'dm/tools/tests/test_patches.py',
+                    'dm/tools/tests/test_profile_patches.py',
+                    'dm/tools/tests/test_shared_game_patches.py',
+                ))
                 selected.update(find_tests_mentioning([gid], NON_GFX_TEST_DIRS, case_insensitive=True, texts=get_texts(), repo=repo))
                 continue
             if rel_name in ('smoke.tsv', 'validated.tsv'):
@@ -750,6 +760,13 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
             changed_tests.append(p)
             selected.add('dm/tools/tests/test_run_tool_tests.py')
             continue
+
+        if TEST_HELPER_RE.fullmatch(p):
+            consumers = [t for t in reverse_test_importers([p], texts=get_texts(), repo=repo) if t != p]
+            if consumers:
+                changed_tests.extend(consumers)
+                selected.add('dm/tools/tests/test_run_tool_tests.py')
+                continue
 
         if is_c_host_or_gfx_path(p):
             selected.update(C_INVARIANT_TESTS)

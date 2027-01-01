@@ -227,10 +227,12 @@ class JobSelection(unittest.TestCase):
         self.assertEqual(del_plan.profile_headers, [])
         self.assertIn('dm/tools/tests/test_docs.py', del_plan.files)
 
-        # Game patches dynamically pick up game-specific tests referencing that ID.
+        # Game patches dynamically pick up game-specific tests referencing that ID plus profile/shared suites.
         oot_plan = check_ci.select_tool_tests(['dm/games/0400486024DEC000/patches.py'])
         self.assertEqual(oot_plan.mode, 'focused')
         self.assertIn('dm/tools/tests/test_patches.py', oot_plan.files)
+        self.assertIn('dm/tools/tests/test_profile_patches.py', oot_plan.files)
+        self.assertIn('dm/tools/tests/test_shared_game_patches.py', oot_plan.files)
         self.assertIn('dm/tools/tests/test_frame_ratio_stub.py', oot_plan.files)
         self.assertIn('dm/tools/tests/test_ocarina_drs.py', oot_plan.files)
 
@@ -245,14 +247,31 @@ class JobSelection(unittest.TestCase):
         self.assertEqual(check_ci.select_tool_tests(['dm/games/01007EF00011E000/usage.tsv']).files, ['dm/tools/tests/test_usage.py'])
 
         # Patch package modules under dm/tools/patches/ trigger Python lint + focused non-gfx tool tests without Metal warmup.
-        for path in ('dm/tools/patches/__init__.py', 'dm/tools/patches/common.py', 'dm/tools/patches/engine_misc.py', 'dm/tools/patches/game_misc.py'):
+        for path, want in (
+            ('dm/tools/patches/__init__.py', ('dm/tools/tests/test_patches.py',)),
+            ('dm/tools/patches/common.py', ('dm/tools/tests/test_patches.py', 'dm/tools/tests/test_engine_patches.py', 'dm/tools/tests/test_shared_game_patches.py')),
+            ('dm/tools/patches/engine_misc.py', ('dm/tools/tests/test_patches.py', 'dm/tools/tests/test_engine_patches.py')),
+            ('dm/tools/patches/game_misc.py', ('dm/tools/tests/test_patches.py', 'dm/tools/tests/test_shared_game_patches.py')),
+        ):
             self.assertEqual(check_ci.select_jobs([path]), ['lint-python', 'tool-tests'], path)
             plan = check_ci.select_tool_tests([path])
             self.assertEqual(plan.mode, 'focused', path)
-            self.assertIn('dm/tools/tests/test_patches.py', plan.files, path)
-            self.assertIn('dm/tools/tests/test_patch_classify.py', plan.files, path)
-            self.assertIn('dm/tools/tests/test_docs.py', plan.files, path)
+            for suite in (*want, 'dm/tools/tests/test_patch_classify.py', 'dm/tools/tests/test_docs.py'):
+                self.assertIn(suite, plan.files, (path, suite))
             self.assertFalse(plan.include_kpka, path)
+
+        # Shared non-test helper modules under dm/tools/tests/ trigger every consuming test suite without falling back to full CI.
+        helper_plan = check_ci.select_tool_tests(['dm/tools/tests/patch_fixtures.py'])
+        self.assertEqual(helper_plan.mode, 'focused')
+        for suite in (
+            'dm/tools/tests/test_patches.py',
+            'dm/tools/tests/test_engine_patches.py',
+            'dm/tools/tests/test_shared_game_patches.py',
+            'dm/tools/tests/test_profile_patches.py',
+            'dm/tools/tests/test_run_tool_tests.py',
+        ):
+            self.assertIn(suite, helper_plan.files, suite)
+        self.assertFalse(helper_plan.warm_metal)
 
     def test_test_only_edits_use_reverse_import_closure(self):
         single = check_ci.select_tool_tests(['dm/tools/tests/test_check_ci.py'])

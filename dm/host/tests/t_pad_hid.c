@@ -156,6 +156,15 @@ int main(void) {
     pad_hid_init(&h, NULL, pad_hid_layout_for(0, 0x20d6, 0xa711, wired));
     { static const uint64_t want[] = {DM_BTN_Y, DM_BTN_B, DM_BTN_A, DM_BTN_X, DM_BTN_L, DM_BTN_R, DM_BTN_ZL, DM_BTN_ZR, DM_BTN_MINUS, DM_BTN_PLUS, DM_BTN_LS, DM_BTN_RS};
       for (unsigned i = 0; i < sizeof want / sizeof *want; i++) { h.buttons = 1u << i; CHECK(pad_hid_buttons(&h) == want[i]); } }
+    // Hekate / Nyx USB gamepad mode (11ec:a7e1, PR #4793) uses Nintendo's button order (1 B, 2 A, 3 Y, 4 X). Other Hekate PIDs (UMS a7e0, Touchpad a7e2) and other VIDs keep the default.
+    CHECK(pad_hid_layout_for(0, 0x11ec, 0xa7e1, wired) == PAD_HID_NINTENDO);
+    CHECK(pad_hid_layout_for(0, 0x11ec, 0xa7e0, wired) == PAD_HID_DEFAULT);
+    CHECK(pad_hid_layout_for(0, 0x11ec, 0xa7e2, wired) == PAD_HID_DEFAULT);
+    CHECK(pad_hid_layout_for(0, 0x2dc8, 0xa7e1, wired) == PAD_HID_DEFAULT);
+    pad_hid_init(&h, NULL, pad_hid_layout_for(0, 0x11ec, 0xa7e1, wired));
+    { static const uint64_t want[] = {DM_BTN_B, DM_BTN_A, DM_BTN_Y, DM_BTN_X, DM_BTN_L, DM_BTN_R, DM_BTN_ZL, DM_BTN_ZR, DM_BTN_MINUS, DM_BTN_PLUS, DM_BTN_LS, DM_BTN_RS};
+      for (unsigned i = 0; i < sizeof want / sizeof *want; i++) { h.buttons = 1u << i; CHECK(pad_hid_buttons(&h) == want[i]); } }
+    pad_hid_init(&h, "A=1,B=2", pad_hid_layout_for(0, 0x11ec, 0xa7e1, wired)); h.buttons = 1u << 0; CHECK(pad_hid_buttons(&h) == DM_BTN_A);   // DM_HID_MAP still replaces entries
     // DM_PAD_LETTERS: the default and Xbox 360 maps by an Xbox pad's letters (usage 1 A bottom, 2 B right); Nintendo's report and the Switch wired layout keep their map;
     // DM_HID_MAP still replaces entries
     setenv("DM_PAD_LETTERS", "1", 1); dm_pad_letters_reset();

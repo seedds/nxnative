@@ -603,7 +603,43 @@ static void hid_layouts(void) {
     push_value(stick, ps4_buttons[0], 0); assert(buttons == 0);
     for (TestDev *d in @[drum, stick]) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
     assert(!attached && !g_hidpads && !g_hidpads_gc && !g_hidpads_waiting);
-    puts("t_pad_hid_mac: Xbox axis matching, Nintendo report precedence and Taiko Drum layout passed");
+
+    // Hekate / Nyx USB gamepad mode (11ec:a7e1, PR #4793): report-0x3F button order (1 B, 2 A, 3 Y, 4 X) with calibrated 8-bit 0..255 axes (no report 0x3F raw-axis rescaling).
+    NSMutableArray *hekate_buttons = [NSMutableArray array];
+    for (uint32_t u = 1; u <= 12; u++) [hekate_buttons addObject:elem(0, 0, kHIDPage_Button, u)];
+    TestElem *hx = elem(0, 0, 1, 0x30), *hy = elem(0, 0, 1, 0x31), *hz = elem(0, 0, 1, 0x32), *hrz = elem(0, 0, 1, 0x35), *hhat = elem(0, 0, 1, 0x39);
+    for (TestElem *a in @[hx, hy, hz, hrz]) { a.min = 0; a.max = 255; a.reportSize = 8; }
+    hhat.min = 0; hhat.max = 7; hhat.reportSize = 4;
+    TestDev *hekate = virtual_pad(@"Nyx Joy-Con", 0x11ec, 118);
+    hekate.pid = 0xa7e1; hekate.virtualDevice = nil;
+    hekate.elements = [@[hx, hy, hz, hrz, hhat] arrayByAddingObjectsFromArray:hekate_buttons];
+    // Report 0x3F simple pad keeps raw-axis rescaling (rest + 0.7 initial reach).
+    TestElem *rx3f = elem(0, 0x3F, 1, 0x30); rx3f.min = 0; rx3f.max = 255; rx3f.reportSize = 8;
+    TestDev *raw3f = virtual_pad(@"Report 3F Pad", 0x0000, 119);
+    raw3f.pid = 0x0000; raw3f.virtualDevice = nil;
+    raw3f.elements = @[rx3f, elem(0, 0x3F, 9, 1)];
+    for (TestDev *d in @[hekate, raw3f]) hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
+    wait_ms(2200);
+    hid_pad *hp = find(hekate), *rp = find(raw3f);
+    assert(hp && hp->st.layout == PAD_HID_NINTENDO && !(hp->nin & PAD_NIN_SIMPLE) && !hp->proto);
+    assert(rp && rp->st.layout == PAD_HID_NINTENDO && (rp->nin & PAD_NIN_SIMPLE) && !rp->proto);
+    { static const uint64_t want[12] = {DM_BTN_B, DM_BTN_A, DM_BTN_Y, DM_BTN_X, DM_BTN_L, DM_BTN_R, DM_BTN_ZL, DM_BTN_ZR, DM_BTN_MINUS, DM_BTN_PLUS, DM_BTN_LS, DM_BTN_RS};
+      for (unsigned i = 0; i < 12; i++) {
+          push_value(hekate, hekate_buttons[i], 1); assert(buttons == want[i]);
+          push_value(hekate, hekate_buttons[i], 0); assert(buttons == 0);
+      } }
+    push_value(hekate, hhat, 2); assert(buttons == DM_BTN_RIGHT);
+    push_value(hekate, hhat, 15); assert(buttons == 0);
+    // Calibrated 8-bit axis: an initial offset of ~+0.20 (153/255) is NOT latched as rest, and +0.50 (191/255) is NOT inflated by 1/0.7.
+    push_value(hekate, hx, 153); assert(fabsf(hp->st.axis[PH_X] - pad_hid_norm(153, 0, 255)) < 1e-5f);
+    push_value(hekate, hx, 191); assert(fabsf(hp->st.axis[PH_X] - pad_hid_norm(191, 0, 255)) < 1e-5f);
+    push_value(hekate, hx, 127); assert(fabsf(hp->st.axis[PH_X] - pad_hid_norm(127, 0, 255)) < 1e-5f);
+    // Report 0x3F still rescales via pad_hid_raw_axis (rest latched at 153 -> 0; 191 scaled over initial 0.7 reach).
+    push_value(raw3f, rx3f, 153); assert(fabsf(rp->st.axis[PH_X]) < 1e-5f);
+    push_value(raw3f, rx3f, 191); assert(fabsf(rp->st.axis[PH_X] - (pad_hid_norm(191, 0, 255) - pad_hid_norm(153, 0, 255)) / PAD_HID_RAW_REACH) < 1e-5f);
+    for (TestDev *d in @[hekate, raw3f]) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+    assert(!attached && !g_hidpads && !g_hidpads_gc && !g_hidpads_waiting);
+    puts("t_pad_hid_mac: Xbox axis matching, Nintendo report precedence, Taiko Drum and Hekate layouts passed");
 }
 
 static void push_ignored_value(TestDev *d, TestElem *element, CFIndex value) {

@@ -135,7 +135,7 @@ static void hidpad_value(void *ctx, IOReturn result, void *sender, IOHIDValueRef
         int a = pad_hid_axis_of(page, usage); if (a < 0) return;
         a = pad_hid_axis_for(d->st.layout, a);
         float n = pad_hid_norm_bits(x, min, max, IOHIDElementGetReportSize(e));
-        d->st.axis[a] = d->st.layout == PAD_HID_NINTENDO ? pad_hid_raw_axis(&d->st, a, n) : n;
+        d->st.axis[a] = (d->nin & PAD_NIN_SIMPLE) ? pad_hid_raw_axis(&d->st, a, n) : n;
     }
     if (!d->observing) hidpad_read(d);
 }
@@ -433,7 +433,9 @@ static void hidpad_use(hid_pad *d) {
     else hidpad_lights(d, hidpad_player(d));
     // HID has no standard button numbering: the default map is 8BitDo's, so another vendor's pad may have its buttons in other places
     if (d->st.layout == PAD_HID_NINTENDO) {
-        if (!d->proto) LOG("controller '%s' (HID, %04x:%04x): buttons in Nintendo's report 0x3F: read with its numbering", d->name, d->vid, d->pid);
+        if (!d->proto) LOG("controller '%s' (HID, %04x:%04x): %s", d->name, d->vid, d->pid,
+            (d->nin & PAD_NIN_SIMPLE) ? "buttons in Nintendo's report 0x3F: read with its numbering"
+                                      : "Nintendo HID layout (1 B, 2 A, 3 Y, 4 X)");
     } else if (d->st.layout == PAD_HID_X360)
         LOG("controller '%s' (HID, %04x:%04x): Xbox 360 layout (Z / Rz triggers, Rx / Ry right stick)", d->name, d->vid, d->pid);
     else if (d->st.layout == PAD_HID_SWITCH_WIRED)

@@ -12,6 +12,7 @@
 // Steam Link's virtual Xbox 360 pad, GamePad-N (045e:028e, GitHub issue #2465), delivers Xbox button usages and six Generic Desktop axes:
 // X / Y left stick, Rx / Ry right stick, Z / Rz the two triggers (pad_hid_axis_for). Select that layout only for the matching ID and axes.
 // HORI's Taiko Drum for Switch (0f0d:00f0, PR #3061), PDP's Wired Fight Pad Pro for Switch (0e6f:0185, GitHub issue #3290) and PowerA's Core (Plus) Wired Controller (20d6:a711, PR #4029) report buttons in the Switch wired HID order (pad_hid_switch_wired_map).
+// Hekate / Nyx's USB gamepad mode (11ec:a7e1, PR #4793) reports calibrated 8-bit axes and buttons in Nintendo's report 0x3F order (pad_hid_nin_map), without report 0x3F's raw sticks.
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -65,6 +66,7 @@ static enum pad_hid_layout pad_hid_layout_for(int nin, int vid, int pid, const u
     if (vid == 0x0f0d && pid == 0x00f0) return PAD_HID_SWITCH_WIRED;   // the PS4-mode HORI Fighting Stick Alpha also declares 14 button usages
     if (vid == 0x0e6f && pid == 0x0185) return PAD_HID_SWITCH_WIRED;   // PDP Wired Fight Pad Pro (#3290): reporter measured 1 Y, 2 B, 3 A, 4 X, 5 L, 6 R; matched by verified ID as other PDP pads differ
     if (vid == 0x20d6 && pid == 0xa711) return PAD_HID_SWITCH_WIRED;   // PowerA Core (Plus) Wired Controller (PR #4029): verified live with the Switch wired order; other PowerA pads (e.g. Xbox) differ
+    if (vid == 0x11ec && pid == 0xa7e1) return PAD_HID_NINTENDO;       // Hekate / Nyx USB gamepad mode (PR #4793): 1 B, 2 A, 3 Y, 4 X; calibrated sticks (raw-axis scaling stays gated on PAD_NIN_SIMPLE)
     return PAD_HID_DEFAULT;
 }
 

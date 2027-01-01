@@ -38530,7 +38530,7 @@ static int csh_refuse(__unsafe_unretained NvShader *cs, const nvn_rbind *b, enum
     PD("M %llu compute hoist stopped at dispatch %s (%s) kind=%d reg=%d", g_stat_pass + 1, cs && cs->key[0] ? cs->key : "-", csh_reason_name[why], b ? b->kind : -1, b ? b->reg : -1);
     return 0;
 }
-static enum csh_reason csh_add(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
+static enum csh_reason csh_add_reason(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
     if (!a) return CSH_OK;
     if (!sz || sz > UINT64_MAX - a || *n >= CSH_RN) return CSH_RANGE;
     // Sparse virtual addresses can name the same storage through different
@@ -38538,27 +38538,30 @@ static enum csh_reason csh_add(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
     if (nvn_sparse_alias(a, a + sz)) return CSH_SPARSE;
     r[(*n)++] = (csh_rng){a, a + sz}; return CSH_OK;
 }
+static int csh_add(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
+    return csh_add_reason(r, n, a, sz) == CSH_OK;
+}
 // A range a draw reads, listed once: the scan's first draw has what every draw shares, the last ones their emitter's (the first and last 32 are looked at)
 static int csh_read(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
     for (int i = 0; i < *n; i++) { if (i == 32 && *n > 64) i = *n - 32; if (r[i].lo == a && r[i].hi == a + sz) return 1; }
-    return csh_add(r, n, a, sz) == CSH_OK;
+    return csh_add(r, n, a, sz);
 }
 static int csh_hit(const csh_rng *a, int na, const csh_rng *b, int nb) { for (int i = 0; i < na; i++) for (int j = 0; j < nb; j++) if (a[i].lo < b[j].hi && b[j].lo < a[i].hi) return 1; return 0; }
 static enum csh_reason csh_buffer(const p_bind_buf *u, int storage, csh_rng *w, int *nw) {
     if (!u->addr) return CSH_OK;
     if (!u->size) return storage ? CSH_ZERO_STORAGE : CSH_ZERO_UNIFORM;
     csh_rng access[1]; int na = 0;
-    enum csh_reason why = csh_add(access, &na, u->addr, u->size);
+    enum csh_reason why = csh_add_reason(access, &na, u->addr, u->size);
     if (why) return why;
     for (int k = 0; k < 9; k++) {
         const tex_t *t = k == 8 ? R.rt.depth : k < R.rt.n ? R.rt.color[k] : NULL;
         if (!t || !t->mem) continue;
         csh_rng attachment[1]; int ns = 0;
-        why = csh_add(attachment, &ns, (uint64_t)t->mem, t->L.size);
+        why = csh_add_reason(attachment, &ns, (uint64_t)t->mem, t->L.size);
         if (why) return why;
         if (csh_hit(access, na, attachment, ns)) return CSH_ATTACHMENT;
     }
-    return storage ? csh_add(w, nw, u->addr, u->size) : CSH_OK;
+    return storage ? csh_add_reason(w, nw, u->addr, u->size) : CSH_OK;
 }
 // The memory a draw reads besides textures; 0 when it cannot be listed or the draw may write memory
 static int csh_draw_reads(NvProg *pr, const p_draw *dw, const p_draw_idx *di, csh_rng *r, int *n) {

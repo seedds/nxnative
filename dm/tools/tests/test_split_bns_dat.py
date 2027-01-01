@@ -77,7 +77,7 @@ class BnsDatTest(unittest.TestCase):
             dat_path = Path(tmp) / 'DISC.DAT'
             dat_path.write_bytes(dat_bytes)
             files = [(str(dat_path), 'DISC.DAT')]
-            with mock.patch.object(ss, 'nso_image', return_value=bytes(img)):
+            with mock.patch.object(ss._comp, 'nso_image', return_value=bytes(img)):
                 jobs, claimed = ss.bns_dat_jobs(files, ['/fake/main'])
             self.assertEqual(claimed, {str(dat_path)})
             self.assertTrue(jobs)

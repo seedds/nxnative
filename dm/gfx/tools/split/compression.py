@@ -462,3 +462,8 @@ def aplib_decompress(src, max_out):
 def whole(d):
     """A file's bytes, read whole from its mapping (scan_file_in's generic path): for a reader that takes the file by its header"""
     return d if isinstance(d, bytes) else d[:]
+
+
+def nso_image(path):   # an NSO's image (dm/tools/nso.py); nso.Error (a ValueError) on a damaged file
+    import nso
+    with open(path, 'rb') as f: return bytes(nso.load(f.read(), path).image)

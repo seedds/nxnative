@@ -12,6 +12,7 @@ from split.compression import _oodle_close
 
 RGXD = b'rgxd'
 CGSB = b'CGSB'
+SHAD = b'SHADSHAD'
 
 
 def mshd_shaders(d, label):

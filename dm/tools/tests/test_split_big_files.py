@@ -31,7 +31,7 @@ class Reads:
         def noted(size=-1):
             data = read(size)
             if size is None or size < 0: self.whole.append(Path(path).name)
-            elif size == ss.SCAN_CHUNK: self.chunked += len(data)
+            elif size == ss._blob.SCAN_CHUNK: self.chunked += len(data)
             return data
         proxy = MagicMock(wraps=f)
         proxy.read, proxy.__enter__.return_value = noted, proxy
@@ -51,7 +51,7 @@ class BigFiles(unittest.TestCase):
         def whole(d, real=ss.whole):
             if not isinstance(d, bytes): taken.append(len(d))
             return real(d)
-        with patch.object(ss, 'GENERIC_READ_MAX', limit), patch.object(ss, 'SCAN_CHUNK', chunk), patch.object(ss, 'open', reads), patch.object(ss._comp, 'whole', whole):
+        with patch.object(ss._blob, 'GENERIC_READ_MAX', limit), patch.object(ss._blob, 'SCAN_CHUNK', chunk), patch.object(ss, 'open', reads), patch.object(ss._comp, 'whole', whole):
             try: result = ss.scan_file_in((str(path), name))
             except SystemExit as e: result = str(e)
         return result, bool(reads.whole or taken), reads.chunked
@@ -125,13 +125,13 @@ class BigFiles(unittest.TestCase):
         cases |= {'inside: ' + magic.hex(): b'ROM2' + bytes(99) + magic for magic in (b'BNSH\0\0\0\0', b'BAHS', b'\x91\x68\x86\x19', b'MGFX', b'HNSHV002', b'Ninty_NX' + bytes(8), b'NVNsh\0', b'NSGZ    ')}
         for limit in (LIMIT, 1 << 20):
             for name, data in cases.items():
-                with self.subTest(name, limit=limit), patch.object(ss, 'scan_blob') as scan:
+                with self.subTest(name, limit=limit), patch.object(ss._blob, 'scan_blob') as scan:
                     self.scan('x.bin', data + bytes(LIMIT), limit); scan.assert_called_once()
             for name, data in (('plain', b'ROM2'), ('SARC with nothing packed', b'SARC'), ('NARC of another byte order', b'NARC\0\1'), ('a magic cut short', b'ROM2' + b'BNSH\0\0\1\0')):
-                with self.subTest(name, limit=limit), patch.object(ss, 'scan_blob') as scan:
+                with self.subTest(name, limit=limit), patch.object(ss._blob, 'scan_blob') as scan:
                     self.scan('x.bin', data + bytes(LIMIT), limit); scan.assert_not_called()
 
-        with patch.object(ss._nvn, 'roulibr_table', return_value=True), patch.object(ss, 'scan_blob') as scan:
+        with patch.object(ss._nvn, 'roulibr_table', return_value=True), patch.object(ss._blob, 'scan_blob') as scan:
             self.scan('x.bin', bytes(LIMIT + 1), LIMIT); scan.assert_called_once()
 
     def test_mapping_is_closed_on_return_and_on_error(self):

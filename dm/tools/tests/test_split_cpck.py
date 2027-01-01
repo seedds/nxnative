@@ -101,7 +101,7 @@ class BackslashZip(unittest.TestCase):
             with zipfile.ZipFile(p, 'w') as z:
                 z.writestr('tile0_0.raw', struct.pack('<II', 64, 64) + bytes(64 * 64 * 3))
                 z.writestr('tile0_1.raw', struct.pack('<II', 64, 64) + bytes(12))
-            with patch.object(ss, 'scan_blob') as scan:
+            with patch.object(ss._blob, 'scan_blob') as scan:
                 ss.zip_shaders(p, p.name, ['tile0_0.raw', 'tile0_1.raw'], [])
                 self.assertEqual(scan.call_count, 1)
                 self.assertTrue(scan.call_args.args[1].endswith('/tile0_1.raw'))

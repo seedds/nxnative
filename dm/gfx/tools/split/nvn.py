@@ -12,6 +12,8 @@ from split.compression import ZLIB_HEAD
 from split.glslc import GLSLC_MAGIC, adrp_targets, glslc_layout
 from split.records import STAGES, skey
 
+PGDAT = b'DAT\0'
+
 
 def bnsh_shaders(d, base, label):
     where = f'{label} BNSH @{base:#x}'

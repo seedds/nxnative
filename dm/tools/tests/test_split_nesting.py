@@ -44,7 +44,7 @@ def fanout(member, n=8, pad=0):
 class Nesting(unittest.TestCase):
     def scan(self, d):
         out = []
-        with mock.patch.object(ss, 'scan_blob', wraps=ss.scan_blob) as calls: ss.scan_blob(d, '/UI/EUde/race.sarc', out)
+        with mock.patch.object(ss._blob, 'scan_blob', wraps=ss._blob.scan_blob) as calls: ss._blob.scan_blob(d, '/UI/EUde/race.sarc', out)
         return out, calls.call_count
 
     def test_compressed_member_is_not_overlap(self):
@@ -66,8 +66,8 @@ class Nesting(unittest.TestCase):
         for _ in range(6): d = fanout(yaz0(d), pad=0x4000)
         calls = []
         with self.assertRaisesRegex(SystemExit, 'more than 16 times the file'):
-            with mock.patch.object(ss, 'scan_blob', wraps=ss.scan_blob) as m:
-                try: ss.scan_blob(d, '/fanout', [])
+            with mock.patch.object(ss._blob, 'scan_blob', wraps=ss._blob.scan_blob) as m:
+                try: ss._blob.scan_blob(d, '/fanout', [])
                 finally: calls.append(m.call_count)
         self.assertLess(calls[0], 200)
 
@@ -208,9 +208,9 @@ class NestedZstd(unittest.TestCase):
     def test_overlapping_compressed_members_still_stop(self):
         data = bytes(0x4000)
         for _ in range(6): data = fanout(self.pack(data), pad=0x4000)
-        with mock.patch.object(ss, 'scan_blob', wraps=ss.scan_blob) as calls:
+        with mock.patch.object(ss._blob, 'scan_blob', wraps=ss._blob.scan_blob) as calls:
             with self.assertRaisesRegex(SystemExit, 'more than 16 times the file'):
-                self.scan(data)
+                ss._blob.scan_blob(data, '/models.pack', [])
             self.assertLess(calls.call_count, 200)
 
 

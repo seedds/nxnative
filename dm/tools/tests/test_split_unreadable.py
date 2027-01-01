@@ -82,14 +82,14 @@ class ScanFile(unittest.TestCase):
 
     def test_exception_of_a_reader(self):
         p = self.tmp / 'a.dict'; p.write_bytes(index(1, 1))
-        with mock.patch.object(ss, 'nlg_shaders', side_effect=IndexError('list index out of range')):
+        with mock.patch.object(ss._cont, 'nlg_shaders', side_effect=IndexError('list index out of range')):
             (_, _, _, extra), out = self.scan(p, 'a.dict')
         self.assertEqual(extra, ('unreadable', 'a.dict: IndexError: list index out of range', 1))
         self.assertEqual(out, '[RED] a.dict: IndexError: list index out of range (its shaders are left out)\n')
 
     def test_interrupt_is_not_taken(self):
         p = self.tmp / 'a.dict'; p.write_bytes(index(1, 1))
-        with mock.patch.object(ss, 'nlg_shaders', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt): self.scan(p, 'a.dict')
+        with mock.patch.object(ss._cont, 'nlg_shaders', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt): self.scan(p, 'a.dict')
 
     def test_split_goes_on(self):   # the whole split: the unreadable archive is reported once more at the end, the tables are written and the split exits 0
         rom = self.tmp / 'RomFS'; (rom / 'sub').mkdir(parents=True)

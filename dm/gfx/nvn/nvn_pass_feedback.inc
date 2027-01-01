@@ -661,7 +661,8 @@ static void fb_depth_rule(ubo_local_rc *urc, __unsafe_unretained NvShader *fs, u
         }
     }
     earlier = g_enc ? g_fb_dwrote : (R.clear_d ? FB_DS_DEPTH : 0) | (R.clear_s ? FB_DS_STENCIL : 0);
-    if (direct & earlier & ~dsw) {
+    // An unlanded pending clear (!g_enc) must always flush to DRAM before a direct read, even if this draw also writes that plane.
+    if (direct & earlier & (g_enc ? ~dsw : FB_DS_BOTH)) {
         g_fb_split++; g_fb_dsplit++; rp_flush(); fb_pass_sync();
         g_fb_dsplit_ser = dser; g_fb_dsplit_root = fb_rt_root(R.rt.depth, &droot); g_fb_dsplit_bar = g_fb_tex_bar; g_fb_dsplit_sub = g_sub_serial;
         if (g_fb_dsplit == 1 || g_fb_dsplit == 1000 || g_fb_dsplit % 100000 == 0)
@@ -1084,22 +1085,31 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             fbc_keepable = 0;
             if (!image && !texu && (tile[b->reg >> 6] >> (b->reg & 63) & 1)) { PD("N %llu same-pass feedback sampling: slot %d reads attachment %d ser=%llu from the tile", g_stat_pass + !g_enc, b->reg, k, (unsigned long long)cser[k]); continue; }   // fb_tile_plan
             uint64_t aser; int lv, sl; rt_sub(&R.rt, k, &aser, &lv, &sl);
+            int img_unsnap = 0;
             os_unfair_lock_lock(&g_rmu);
             id<MTLTexture> t;
             if (image) {
                 int real; uint64_t rid;
                 t = img_binding(tid, b, &rid, &real);
-                if (!real || !fb_image_view(tid, b, t)) t = nil;
+                if (!real) t = nil;
+                else if (!fb_image_view(tid, b, t)) { img_unsnap = 1; t = nil; }
             } else {
                 void *tv = NULL; tex_fast_rid(tid, &tv); t = (__bridge id<MTLTexture>)tv;
             }
             os_unfair_lock_unlock(&g_rmu);
-            if (!t) continue;
+            if (!t) {
+                if (img_unsnap && !g_enc && R.clear_c[k]) {
+                    if (g_nlc && lc_overlaps_tex(R.rt.color[k])) lc_land_tex(R.rt.color[k]);
+                    rp_flush(); fb_pass_sync();
+                }
+                continue;
+            }
             int dup = 0; for (int q = 0; q < g_fb_n; q++) dup |= g_fb_src[q] == t && (g_fb_dtt[q] == 0xff || g_fb_dtt[q] == b->dtt); if (dup) continue;
             NSUInteger tl = 0, ts = 0; id<MTLTexture> base = fb_mtl_root_off(t, &tl, &ts);
             if (tl + t.mipmapLevelCount <= (NSUInteger)lv || tl > (NSUInteger)lv) continue;   // the sampled levels do not include the attachment's level (mip generation etc.): not feedback
             NSUInteger tn = t.textureType == MTLTextureType2DArray || t.textureType == MTLTextureTypeCubeArray || t.textureType == MTLTextureType2DMultisampleArray ? t.arrayLength * (t.textureType == MTLTextureTypeCubeArray ? 6 : 1) : t.textureType == MTLTextureTypeCube ? 6 : 1;
-            if (ts + tn <= (NSUInteger)sl || ts > (NSUInteger)sl) continue;   // nor its layer: not feedback
+            uint32_t an = rt_view_layers(R.rt.color[k], &R.rt.cview[k], R.rt.has_cview[k], lv, sl);
+            if (!g_rp.sm_pass && !g_rp.fsp_pass && base.textureType != MTLTextureType3D && (ts + tn <= (NSUInteger)sl || ts >= (NSUInteger)sl + an)) continue;   // nor any of its layers: not feedback
             // What the draw is given depends on the levels it reads (fb_reach), a: the attachment's level in the view. The attachment's level read through a texture holds no defined data
             // on Apple's GPUs while its pass renders it, and a linear mip filter fetches the level above an integer LOD even at weight 0: Donkey Kong Bananza's environment cube (128x128,
             // 8 levels, R11G11B10F, levels 1..7 each drawn from the one above with an explicit level) got NaN texels from sampling its full view; its reflections spread them over the scene
@@ -1135,11 +1145,15 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
                 continue;
             }
             // The snapshot has the view's type; the draw samples a view of it in the type the shader declares (the host holds cube maps as 2D arrays: encode_args would fit one)
-            int single = n == 1 && tn == 1, ty = (int)t.textureType, vt = b->dtt;
+            int single = n == 1 && tn == 1 && t.textureType == MTLTextureType2D, ty = (int)t.textureType, vt = b->dtt;
             int fits = vt == ty || (ty == MTLTextureType2DArray && ((vt == MTLTextureTypeCube && tn == 6) || (vt == MTLTextureTypeCubeArray && tn % 6 == 0)))
                 || ((ty == MTLTextureTypeCube || ty == MTLTextureTypeCubeArray) && vt == MTLTextureType2DArray);
             if (t.sampleCount != 1 || !fits || (single ? ty != MTLTextureType2D :
                     ty != MTLTextureType2D && ty != MTLTextureType2DArray && ty != MTLTextureTypeCube && ty != MTLTextureTypeCubeArray)) {
+                if (!g_enc && R.clear_c[k]) {
+                    if (g_nlc && lc_overlaps_tex(R.rt.color[k])) lc_land_tex(R.rt.color[k]);
+                    rp_flush(); fb_pass_sync();
+                }
                 RED_ONCE(80, "same-pass feedback sampling: a sampled view the snapshot cannot stand in for (type %lu as %u, levels %lu+%d, layers %lu+%lu, attachment level %d layer %d, shader %s); left as is",
                          (unsigned long)t.textureType, (unsigned)b->dtt, (unsigned long)tl, n, (unsigned long)ts, (unsigned long)tn, lv, sl, fs->key);
                 continue; }

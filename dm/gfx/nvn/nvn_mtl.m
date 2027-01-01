@@ -3571,6 +3571,7 @@ static cbs_list *cbs_take(void);
 static void cbs_feedback(cbs_list *l, NSError *err, const char *where);
 static void cbs_fly_report(uint64_t fence); static void cbs_fly_put(uint64_t fence, const cbs_list *l); static void ind_fly_put(const char *key, uint64_t ind, uint64_t off, void *buf);
 static void lc_land(void); static void lc_take_rt(uint8_t cmask); static void lc_land_tex(const tex_t *t); static void lc_land_storage_backed(void); static int lc_overlaps_tex(const tex_t *t); static int g_lc_landing;   // lazy clears (lc_push): land / take the waiting ones, and how many wait
+static uint32_t rt_view_layers(const tex_t *t, const view_t *v, int has_v, int lv, int sl);
 static void sub_haz_range_(uint64_t lo, uint64_t hi, unsigned flags) {
     if ((flags & SUB_HAZ_LC) && g_nlc) lc_land_storage_range(lo, hi);
     if ((flags & SUB_HAZ_RTMD) && g_nrtmd && !g_rtmd_flushing && rtmd_hits_range(lo, hi)) rt_mirror_drain();
@@ -6307,6 +6308,15 @@ static void lc_push(void) {
     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
     lc_push_group(&ng);
 }
+// Whether any waiting clear targets a storage-backed texture (which SSBO / GMEM / buffer-image writes can alias).
+static int lc_has_storage_backed(void) {
+    for (int gi = 0; gi < g_nlc; gi++) {
+        const lc_group *g = &g_lc[gi];
+        for (int k = 0; k < 8; k++) if (g->clear_c[k] && lc_storage_backed(g->rt.color[k])) return 1;
+        if ((g->clear_d || g->clear_s) && lc_storage_backed(g->rt.depth)) return 1;
+    }
+    return 0;
+}
 // Read-only predicate (for cs_hoist_try): whether stage st of shader sh would conflict with any waiting clear
 static int lc_stage_conflicts(NvShader *sh, int st) {
     if (!g_nlc || !sh || sh->stage >= 6) return 0;
@@ -6333,21 +6343,13 @@ static int lc_stage_conflicts(NvShader *sh, int st) {
             }
             case NVN_RB_IMGP:
                 if (b->dtt != MTLTextureTypeTextureBuffer) return 1;
-                for (int gi = 0; gi < g_nlc; gi++) {
-                    const lc_group *g = &g_lc[gi];
-                    for (int k = 0; k < 8; k++) if (g->clear_c[k] && (tex_from_storage(g->rt.color[k]) || gsb_target(g->rt.color[k]))) return 1;
-                    if ((g->clear_d || g->clear_s) && (tex_from_storage(g->rt.depth) || gsb_target(g->rt.depth))) return 1;
-                }
+                if (lc_has_storage_backed()) return 1;
                 break;
             case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_TEXH: case NVN_RB_TEXP: case NVN_RB_TBUFU:
                 if (any_bar) return 1;
                 break;
             case NVN_RB_GMEM: case NVN_RB_SBUFP: case NVN_RB_SBUFU: case NVN_RB_SBUFQ:
-                for (int gi = 0; gi < g_nlc; gi++) {
-                    const lc_group *g = &g_lc[gi];
-                    for (int k = 0; k < 8; k++) if (g->clear_c[k] && (tex_from_storage(g->rt.color[k]) || gsb_target(g->rt.color[k]))) return 1;
-                    if ((g->clear_d || g->clear_s) && (tex_from_storage(g->rt.depth) || gsb_target(g->rt.depth))) return 1;
-                }
+                if (lc_has_storage_backed()) return 1;
                 break;
             case NVN_RB_TEXU: {
                 int n = b->n ? b->n : 1;
@@ -6369,15 +6371,6 @@ static int lc_stage_conflicts(NvShader *sh, int st) {
             }
             default: break;
         }
-    }
-    return 0;
-}
-// Whether any waiting clear targets a storage-backed texture (which SSBO / GMEM / buffer-image writes can alias).
-static int lc_has_storage_backed(void) {
-    for (int gi = 0; gi < g_nlc; gi++) {
-        const lc_group *g = &g_lc[gi];
-        for (int k = 0; k < 8; k++) if (g->clear_c[k] && (tex_from_storage(g->rt.color[k]) || gsb_target(g->rt.color[k]))) return 1;
-        if ((g->clear_d || g->clear_s) && (tex_from_storage(g->rt.depth) || gsb_target(g->rt.depth))) return 1;
     }
     return 0;
 }
@@ -6543,29 +6536,90 @@ static void lc_take_rt(uint8_t cmask) {
     }
     if (any_taken || any_landed) lc_compact();
 }
-// Whether fb_prepare / vtx_feedback_split inspects every texture/image binding of pr so matching R.rt clears can be absorbed
-// into R.clear_* first (letting mip-chain downsamples clear their target level as MTLLoadActionClear while sampling lower levels).
+// Whether fb_prepare / vtx_feedback_split provably covers every texture/image/storage hazard of pr for the single-layer
+// matching R.rt clears in g_lc so those clears can be absorbed into R.clear_* before stage resolution (letting mip-chain
+// downsamples clear their target level as MTLLoadActionClear while sampling lower levels). Multi-layer, 3D, MSAA,
+// storage-buffer-aliased, or cross-serial-aliased cases fall back to resolve-first in lc_take.
 static int lc_prog_fb_covered(NvProg *pr) {
-    if (!pr || !fb_mode()) return 0;
+    if (!pr || !fb_mode() || !fb_depth_on() || g_mtk.on || g_geo_mesh.on || !R.has_rt || rt_dup_has(&R.rt)) return 0;
+    const tex_t *mtex[9]; int nm = 0; uint8_t cmatch = 0; int dmatch = 0;
+    uint64_t dser = R.rt.depth ? R.rt.depth->serial : 0;
+    for (int gi = g_nlc - 1; gi >= 0; gi--) {
+        const lc_group *g = &g_lc[gi];
+        for (int i = 0; i < 8; i++) if (g->clear_c[i]) {
+            for (int j = 0; j < R.rt.n && j < 8; j++) if (R.rt.color[j] && !nvn_fmt_bc(R.rt.color[j]->d.format) && lc_same(&g->rt, i, &R.rt, j)) {
+                const tex_t *t = R.rt.color[j];
+                uint64_t s; int lv, sl; rt_sub(&R.rt, j, &s, &lv, &sl);
+                if (t->d.target == NVN_TEXTURE_TARGET_3D || t->d.samples > 1 ||
+                    rt_view_layers(t, &R.rt.cview[j], R.rt.has_cview[j], lv, sl) != 1 ||
+                    (dser && t->serial == dser)) return 0;
+                if (!(cmatch >> j & 1)) { cmatch |= (uint8_t)(1u << j); mtex[nm++] = t; }
+                break;
+            }
+        }
+        if ((g->clear_d || g->clear_s) && R.rt.depth && lc_same(&g->rt, 8, &R.rt, 8)) {
+            const tex_t *t = R.rt.depth;
+            uint64_t s; int lv, sl; rt_sub(&R.rt, 8, &s, &lv, &sl);
+            if (t->d.target == NVN_TEXTURE_TARGET_3D || t->d.samples > 1 ||
+                rt_view_layers(t, &R.rt.dview, R.rt.has_dview, lv, sl) != 1) return 0;
+            if (!dmatch) { dmatch = 1; mtex[nm++] = t; }
+        }
+    }
+    if (!nm || __builtin_popcount(cmatch) > 4) return 0;
+    int has_storage = -1;
+    int tids[64], ntids = 0;
     for (int st = 0; st < 5; st++) {
         __unsafe_unretained NvShader *sh = pr->sh[st];
         if (!sh) continue;
+        if (sh->stage >= 6) return 0;
         sh_lists(sh);
+        if (sh->buf_n && (has_storage < 0 ? (has_storage = lc_has_storage_backed()) : has_storage)) {
+            for (int bi = 0; bi < sh->buf_n; bi++) {
+                uint8_t k = sh->rf.b[sh->buf_idx[bi]].kind;
+                if (k == NVN_RB_SBUFP || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ || k == NVN_RB_GMEM) return 0;
+            }
+        }
         if (st == 1) {
             if (!sh->fb_texu_ok) return 0;
             for (int ti = 0; ti < sh->tex_n; ti++) {
                 const nvn_rbind *b = &sh->rf.b[sh->tex_idx[ti]];
-                if (b->kind == NVN_RB_TEXU && b->n) return 0;
-                if (b->kind == NVN_RB_IMG && (b->rw || b->atom || b->reg >= 32)) return 0;
-                if (b->kind == NVN_RB_TBUF || b->kind == NVN_RB_TBUFU) return 0;
+                int tid = -1;
+                if (b->kind == NVN_RB_TEXU) {
+                    if (b->n) return 0;
+                    tid = ubo_tex_id(ubo_bind_handle(st, b));
+                } else if (b->kind == NVN_RB_IMG) {
+                    if (b->rw || b->atom || b->reg >= 32) return 0;
+                    tid = bound_tex_id(bound_img(sh->stage, b->reg));
+                } else if (b->kind == NVN_RB_TEX && b->reg < NTEX) {
+                    tid = bound_tex_id(bound_tex(sh->stage, b->reg));
+                } else {
+                    return 0;
+                }
+                if (tid >= 0) { if (ntids >= 64) return 0; tids[ntids++] = tid; }
             }
         } else {
             if (sh->rf.dyn || sh->rf.pool || sh->rf.htab) return 0;
             for (int ti = 0; ti < sh->tex_n; ti++) {
                 const nvn_rbind *b = &sh->rf.b[sh->tex_idx[ti]];
                 if (b->kind != NVN_RB_TEX || b->reg >= NTEX) return 0;
+                int tid = bound_tex_id(bound_tex(sh->stage, b->reg));
+                if (tid >= 0) { if (ntids >= 64) return 0; tids[ntids++] = tid; }
             }
         }
+    }
+    if (ntids) {
+        int alias_hit = 0;
+        os_unfair_lock_lock(&g_rmu);
+        for (int k = 0; k < ntids && !alias_hit; k++) {
+            int tid = tids[k];
+            if (tid >= g_ntreg || !g_treg[tid].ok) continue;
+            const tex_t *bt = &g_treg[tid].t;
+            for (int q = 0; q < nm; q++) {
+                if (bt->serial != mtex[q]->serial && tex_storage_overlap(bt, mtex[q])) { alias_hit = 1; break; }
+            }
+        }
+        os_unfair_lock_unlock(&g_rmu);
+        if (alias_hit) return 0;
     }
     return 1;
 }

@@ -828,6 +828,137 @@ static void clear_tex_lazy_fold(void) {
     CHECK(ok, "clear_tex lazy fold preserves clear colour outside scissored region and writes inside");
     mtl_tex_release(&t);
 }
+static void layered_clear_feedback_case(void) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct L { float4 p [[position]]; uint l [[render_target_array_index]]; };\n"
+        "vertex L vl(uint i [[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return {float4(p[i],0,1),0u}; }\n"
+        "struct A { texture2d<float, access::read> src [[id(0)]]; };\n"
+        "fragment float4 fl(float4 p [[position]], constant A &a [[buffer(0)]]) { return a.src.read(uint2(p.xy)); }\n"
+        options:nil error:&err];
+    CHECK(lib != nil, "layered clear feedback shaders compile");
+    if (!lib) return;
+
+    // 1. Both layers of a 2-layer 2D array start green, receive a lazy red clear across both layers,
+    //    then a layered draw writes layer 0 while its fragment shader reads layer 1: layer 0 must read red.
+    tex_t arr = {.magic = MAGIC('T','E','X',0), .serial = 99930,
+        .d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 2, .levels = 1, .samples = 1}};
+    nvn_tex_layout(&arr.d, &arr.L);
+    MTLTextureDescriptor *ad = tex_desc(&arr, 0); ad.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:ad];
+    CHECK(mt != nil && mt.arrayLength == 2, "2-layer array target allocates");
+    if (!mt) return;
+    res_add(mt); mtl_tex_init(&arr); serial_put(arr.serial, mt);
+    const int tid_l1 = 740;
+    view_t v_l1 = {.set_target = 1, .target = NVN_TEXTURE_TARGET_2D, .set_layers = 1, .min_layer = 1, .nlayers = 1};
+    mtl_reg_tex(tid_l1, &arr, &v_l1);
+
+    prog_t pg = {.serial = 99931};
+    NvProg *pr = [NvProg new]; pr->sh[0] = [NvShader new]; pr->sh[1] = [NvShader new];
+    pr->sh[0]->fn = [lib newFunctionWithName:@"vl"]; pr->sh[0]->layer_out = 1;
+    pr->sh[1]->fn = [lib newFunctionWithName:@"fl"]; pr->sh[1]->stage = 1; strcpy(pr->sh[1]->key, "1a7e2edc1ea20001");
+    pr->sh[1]->ae = [pr->sh[1]->fn newArgumentEncoderWithBufferIndex:0]; pr->sh[1]->arg_len = pr->sh[1]->ae.encodedLength;
+    pr->sh[1]->rf.nb = 1; pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .aid = 0, .dtt = MTLTextureType2D};
+    pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 1;
+    serial_put(pg.serial, pr);
+
+    // Seed both layers green first.
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    p_set_rt rt_all = {.n = 1, .color = {&arr}};
+    nops = 0;
+    *(p_set_rt *)op(OP_SET_RT, sizeof rt_all) = rt_all;
+    *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){.index = 0, .mask = 0xf, .rgba = {0, 1, 0, 1}};
+    op(OP_END, 0);
+    mtl_exec(ops);
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "layered array green seed completes");
+
+    // Queue a lazy red clear over both layers (SET_RT + CLEAR_COLOR + SET_RT), then draw layer 0 reading layer 1.
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+    nops = 0;
+    *(p_set_rt *)op(OP_SET_RT, sizeof rt_all) = rt_all;
+    *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){.index = 0, .mask = 0xf, .rgba = {1, 0, 0, 1}};
+    *(p_set_rt *)op(OP_SET_RT, sizeof rt_all) = rt_all;
+    *(p_bind_program *)op(OP_BIND_PROGRAM, sizeof(p_bind_program)) = (p_bind_program){.prog = &pg, .stages = 3};
+    p_bind_tex1 *bt = op(OP_BIND_TEX1, sizeof(p_bind_tex1));
+    bt->stage = 1; bt->slot = 0; bt->h = (uint64_t)tid_l1;
+    *(p_draw *)op(OP_DRAW, sizeof(p_draw)) = (p_draw){.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
+    op(OP_END, 0);
+    mtl_exec(ops);
+    mtl_lc_stats(&t1, &l1);
+    CHECK(l1 > l0, "multi-layer lazy clear resolves before draw instead of absorbing ahead of shader reads");
+    id<MTLBuffer> out = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared]; res_add(out);
+    for (int s = 0; s < 2; s++)
+        enc_b_copy_texture_buffer(blit(), mt, (NSUInteger)s, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, (NSUInteger)s * 2048, 256, 2048);
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "layered clear feedback submission completes without GPU error");
+    const uint8_t red[4] = {255, 0, 0, 255};
+    int bad0 = 0, bad1 = 0;
+    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+        bad0 += memcmp((const uint8_t *)out.contents + y * 256 + x * 4, red, 4) != 0;
+        bad1 += memcmp((const uint8_t *)out.contents + 2048 + y * 256 + x * 4, red, 4) != 0;
+    }
+    CHECK(!bad0 && !bad1, "layered lazy clear: layer 0 reads red from layer 1 (not stale green) and layer 1 is red");
+    mtl_tex_release(&arr);
+
+    // 2. Single-layer 2D mip-chain downsample still absorbs its target-level clear into R.clear_c[0].
+    tex_t mip = {.magic = MAGIC('T','E','X',0), .serial = 99932,
+        .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 2, .samples = 1}};
+    MTLTextureDescriptor *md = tex_desc(&mip, 0); md.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> mmt = [g_dev newTextureWithDescriptor:md];
+    CHECK(mmt != nil, "mip-chain target allocates");
+    if (mmt) {
+        res_add(mmt); mtl_tex_init(&mip); serial_put(mip.serial, mmt);
+        const int tid_m0 = 741;
+        view_t v_m0 = {.set_levels = 1, .base_level = 0, .nlevels = 1};
+        mtl_reg_tex(tid_m0, &mip, &v_m0);
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        p_set_rt rt_m1 = {.n = 1, .color = {&mip}, .has_cview = {1}, .cview = {{.set_levels = 1, .base_level = 1, .nlevels = 1}}};
+        R.rt = rt_m1; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
+        lc_push();
+        R.rt = rt_m1; R.has_rt = 1; S.tex[1][0] = tid_m0;
+        mtl_lc_stats(&t0, &l0);
+        lc_take(pr);
+        mtl_lc_stats(&t1, &l1);
+        CHECK(R.clear_c[0] == 1 && t1 - t0 == 1 && l1 == l0, "single-layer 2D mip-chain downsample still absorbs target-level clear");
+        R.clear_c[0] = 0;
+        mtl_sub_commit(); mtl_drain();
+        mtl_tex_release(&mip);
+    }
+
+    // 3. Storage-backed linear RT with overlapping SSBO falls back to resolve-first in lc_take.
+    void *smem = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(smem != MAP_FAILED, "SSBO resolve-first pool allocates");
+    if (smem != MAP_FAILED) {
+        pool_t spool = {.magic = MAGIC('P','O','O','L'), .mem = smem, .size = 0x10000, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        mtl_pool_add(smem, 0x10000);
+        tex_t lin = {.magic = MAGIC('T','E','X',0), .serial = 99933, .mem = smem, .pool = &spool, .off = 0,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1,
+                  .flags = NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, .stride = 256}};
+        nvn_tex_layout(&lin.d, &lin.L);
+        mtl_tex_init(&lin);
+        id<MTLTexture> lmt = tex_mtl(&lin);
+        CHECK(lmt != nil, "SSBO resolve-first linear target allocates");
+        if (lmt) {
+            NvProg *pr_sb = [NvProg new]; pr_sb->sh[1] = [NvShader new]; pr_sb->sh[1]->stage = 1;
+            pr_sb->sh[1]->rf.nb = 1; pr_sb->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            p_set_rt rt_lin = {.n = 1, .color = {&lin}};
+            R.rt = rt_lin; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 1, 1);
+            lc_push();
+            R.rt = rt_lin; R.has_rt = 1;
+            S.ssbo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)smem, .size = 4096};
+            mtl_lc_stats(&t0, &l0);
+            lc_take(pr_sb);
+            mtl_lc_stats(&t1, &l1);
+            CHECK(R.clear_c[0] == 0 && l1 - l0 == 1 && g_nlc == 0, "storage-backed clear with overlapping SSBO lands via resolve-first in lc_take");
+            mtl_sub_commit(); mtl_drain();
+            mtl_tex_release(&lin);
+        }
+        mtl_pool_del(smem);
+        munmap(smem, 0x10000);
+    }
+    serial_del(pg.serial);
+}
 int main(void) { @autoreleasepool {
     mtl_init();
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
@@ -968,6 +1099,7 @@ int main(void) { @autoreleasepool {
     rt_dims_defers_materialization();
     color_clean_clear_elision();
     clear_tex_lazy_fold();
+    layered_clear_feedback_case();
 
     // Interleaved same-dimension color + depth clears batch in lc_land(), and mtl_exec_keep_lc(1) preserves
     // queued clears across OP_END so the next command buffer in a coalesced submission can adopt them.

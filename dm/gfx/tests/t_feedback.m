@@ -2282,6 +2282,94 @@ static void aliased_feedback_case(id<MTLLibrary> lib) {
     mtl_tex_release(&depth_other); mtl_tex_release(&col_att); mtl_tex_release(&col_alias);
     (void)lib;
 }
+// Layered render target feedback: a fragment read of layer 1 while layers 0..1 are attached must be detected as feedback
+// (flushing a pending direct clear and snapshotting layer 1), including for a 1-slice 2D-array view, and an unlanded
+// pending depth clear must flush on a direct TEXU depth read even when the draw also writes depth.
+static void layered_attachment_feedback_case(id<MTLLibrary> lib) {
+    int before = failed;
+    tex_t arr = {.magic=MAGIC('T','E','X',0), .serial=99835};
+    arr.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D_ARRAY, .format=NVN_FORMAT_RGBA8, .width=4, .height=4, .depth=2, .levels=1, .samples=1};
+    MTLTextureDescriptor *ad = tex_desc(&arr, 0); ad.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:ad];
+    CHECK(mt != nil && mt.arrayLength == 2, "layered feedback 2-layer target allocates");
+    if (!mt) return;
+    res_add(mt); mtl_tex_init(&arr); serial_put(arr.serial, mt);
+
+    const int tid_2d_l1 = 730, tid_arr1_l1 = 731;
+    view_t v2d_l1 = {.set_target=1, .target=NVN_TEXTURE_TARGET_2D, .set_layers=1, .min_layer=1, .nlayers=1};
+    view_t varr1_l1 = {.set_target=1, .target=NVN_TEXTURE_TARGET_2D_ARRAY, .set_layers=1, .min_layer=1, .nlayers=1};
+    mtl_reg_tex(tid_2d_l1, &arr, &v2d_l1);
+    mtl_reg_tex(tid_arr1_l1, &arr, &varr1_l1);
+
+    NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
+    fs->stage = 1; strcpy(fs->key, "1a7e2fb000000001");
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
+    fs->rf.color_known = 1; fs->rf.color_mask = 1;
+
+    id<MTLBuffer> out = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared]; res_add(out);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    for (int i = 0; i < 8; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
+
+    // Seed both layers green.
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &arr;
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
+    rp_flush();
+
+    // Direct (non-lazy) red clear on layers 0..1, then fragment shader reads layer 1 via 2D view.
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
+    S.chmask.mask = 0xfu; S.tex[1][0] = tid_2d_l1; args_dirty(1);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && !R.clear_c[0] && g_fb_use[0] != nil,
+          "layered attachment feedback detects layer 1 read and flushes direct clear");
+    if (g_fb_n == 1 && g_fb_use[0]) readback(g_fb_use[0], out, 0);
+
+    // 1-slice 2DArray view of layer 1 also snapshots cleanly (no RED_ONCE(80) skip).
+    NvProg *pr_a = [NvProg new]; NvShader *fs_a = [NvShader new]; pr_a->sh[1] = fs_a;
+    fs_a->stage = 1; strcpy(fs_a->key, "1a7e2fb000000002");
+    fs_a->rf.nb = 1; fs_a->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2DArray};
+    fs_a->rf.color_known = 1; fs_a->rf.color_mask = 1;
+    tex_bar();
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
+    S.tex[1][0] = tid_arr1_l1; args_dirty(1);
+    fb_prepare(pr_a);
+    CHECK(g_fb_n == 1 && !g_enc && !R.clear_c[0] && g_fb_use[0] && g_fb_use[0].textureType == MTLTextureType2DArray,
+          "1-slice 2DArray view of layer 1 flushes pending clear and takes 2DArray snapshot");
+    if (g_fb_n == 1 && g_fb_use[0]) {
+        blit_barrier();
+        enc_b_copy_texture_buffer(blit(), g_fb_use[0], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(4, 4, 1), out, 1024, 256, 1024);
+    }
+
+    // Unlanded R.clear_d + direct TEXU depth read while writing depth (dsw != 0) must flush R.clear_d.
+    tex_t dtex = {.magic=MAGIC('T','E','X',0), .serial=99836};
+    dtex.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    MTLTextureDescriptor *dd = tex_desc(&dtex, 0); dd.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:dd];
+    CHECK(dt != nil, "direct TEXU depth clear target allocates");
+    if (dt) {
+        res_add(dt); mtl_tex_init(&dtex); serial_put(dtex.serial, dt);
+        const int tid_d = 732;
+        mtl_reg_tex(tid_d, &dtex, NULL);
+        NvProg *upr = [NvProg new]; NvShader *ufs = [NvShader new]; upr->sh[1] = ufs;
+        ufs->stage = 1; strcpy(ufs->key, "1a7e2fb000000003");
+        ufs->rf.bindless = 1; ufs->rf.nb = 1;
+        ufs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEXU, .reg=0, .off=0, .dtt=MTLTextureType2D};
+        g_ubo_words[0] = (uint32_t)tid_d; g_ubo_words[1] = 0;
+        S.ubo[1][0] = (p_bind_buf){.addr=(uint64_t)(uintptr_t)g_ubo_words, .size=64};
+        R.rt.n = 0; R.rt.depth = &dtex; R.clear_d = 1; R.cd = 0.25; g_setrt_n++;
+        S.ds.dt = 1; S.ds.dw = 1; args_dirty(1);
+        fb_prepare(upr);
+        CHECK(!g_enc && !R.clear_d, "unlanded R.clear_d flushes on direct TEXU depth read even when dsw != 0");
+    }
+
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "layered feedback submission completed");
+    CHECK(!mtl_last_commit_error(), "layered feedback submission has no error");
+    pixels(out, 0, (const uint8_t[]){255, 0, 0, 255}, "layer 1 snapshot holds flushed red clear (not stale green)");
+    pixels(out, 1024, (const uint8_t[]){0, 0, 255, 255}, "1-slice 2DArray layer 1 snapshot holds flushed blue clear");
+    printf("layered attachment feedback: %s\n", before == failed ? "PASS" : "FAIL");
+    mtl_tex_release(&arr);
+    if (dt) mtl_tex_release(&dtex);
+    (void)lib;
+}
 int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_NVN_GPU_TS", "segment", 1);
     mtl_init(); NSError *error = nil;
@@ -2359,6 +2447,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     vertex_read_view_case();
     vertex_read_draw_case();
     aliased_feedback_case(lib);
+    layered_attachment_feedback_case(lib);
     printf("feedback snapshot: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

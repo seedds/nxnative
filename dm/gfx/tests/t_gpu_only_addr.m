@@ -100,8 +100,13 @@ int main(void) { @autoreleasepool {
         uint64_t base = (uint64_t)(uintptr_t)m;
         CHECK("a 305 MB pool is tracked in chunks (BIG_MIN <= 256 MB)", big_of(base) >= 0);
         void *mb = NULL; uint64_t mo = 0;
-        CHECK("a 200 KB lookup resolves in one chunk", mtl_addr(base + (64u << 20), 200u << 10, &mb, &mo));
-        CHECK("that chunk is smaller than the whole 305 MB pool", mb && ((__bridge id<MTLBuffer>)mb).length <= 2u * BIG_S);
+        const uint64_t addr = base + (64u << 20), len = 200u << 10;
+        CHECK("a 200 KB lookup resolves in one chunk", mtl_addr(addr, len, &mb, &mo));
+        // The lookup starts on a pool-relative stride. big_lookup rounds the absolute end, then adds one stride.
+        const uint64_t rounded = (addr + len + BIG_S - 1) / BIG_S * BIG_S;
+        id<MTLBuffer> chunk = (__bridge id<MTLBuffer>)mb;
+        CHECK("the chunk covers the lookup through one stride past its rounded end",
+              chunk && mo == 0 && (uintptr_t)chunk.contents == addr && chunk.length == rounded + BIG_S - addr);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
         munmap(m, sz);
     }

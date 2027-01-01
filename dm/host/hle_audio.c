@@ -485,8 +485,29 @@ static OSStatus au_create(aout *a, int route) {   // route: dm_audio_output_chan
                                    .componentSubType = kAudioUnitSubType_DefaultOutput,
 #endif
                                    .componentManufacturer = kAudioUnitManufacturer_Apple};
-    AudioComponent c = AudioComponentFindNext(NULL, &d);
-    a->au = NULL; if (!c || AudioComponentInstanceNew(c, &a->au)) { a->au = NULL; return -1; }
+    a->au = NULL;
+#if !TARGET_OS_IPHONE
+    // DefaultOutput follows every macOS default-output change even after CurrentDevice is set (switching AirPods <-> speakers pulls a DM_AUDIO_DEVICE
+    // game off its pinned TV/device). HALOutput stays bound to the pinned AudioDeviceID; fall back to DefaultOutput only if it cannot open or bind.
+    AudioDeviceID pinned = env_out_device();
+    if (pinned != kAudioObjectUnknown) {
+        AudioComponentDescription hd = d;
+        hd.componentSubType = kAudioUnitSubType_HALOutput;
+        AudioComponent hc = AudioComponentFindNext(NULL, &hd);
+        if (hc && !AudioComponentInstanceNew(hc, &a->au)) {
+            OSStatus pst = AudioUnitSetProperty(a->au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &pinned, sizeof pinned);
+            if (pst) {
+                LOG("[RED] audio: cannot use the DM_AUDIO_DEVICE output (status %d): the default output plays", (int)pst);
+                AudioComponentInstanceDispose(a->au);
+                a->au = NULL;
+            }
+        }
+    }
+#endif
+    if (!a->au) {
+        AudioComponent c = AudioComponentFindNext(NULL, &d);
+        if (!c || AudioComponentInstanceNew(c, &a->au)) { a->au = NULL; return -1; }
+    }
     a->dev_ch = unit_channels(a, route);
     unsigned ch = (unsigned)a->dev_ch;
     AudioStreamBasicDescription f = {.mSampleRate = a->rate ? a->rate : RATE, .mFormatID = kAudioFormatLinearPCM,
@@ -495,11 +516,6 @@ static OSStatus au_create(aout *a, int route) {   // route: dm_audio_output_chan
                                      .mChannelsPerFrame = ch, .mBitsPerChannel = 16};
     AURenderCallbackStruct cb = {au_render, a};
 #if !TARGET_OS_IPHONE
-    AudioDeviceID pinned = env_out_device();
-    if (pinned != kAudioObjectUnknown) {
-        OSStatus st = AudioUnitSetProperty(a->au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &pinned, sizeof pinned);
-        if (st) LOG("[RED] audio: cannot use the DM_AUDIO_DEVICE output (status %d): the default output plays", (int)st);
-    }
     const AudioUnitPropertyID props[] = {kAudioOutputUnitProperty_CurrentDevice, kAudioUnitProperty_StreamFormat};
     for (unsigned i = 0; i < sizeof props / sizeof *props; i++) {
         OSStatus st = AudioUnitAddPropertyListener(a->au, props[i], au_device_changed, NULL);

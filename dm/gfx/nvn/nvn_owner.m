@@ -78,6 +78,12 @@ static void own_drop_dispatch(id o, int keep_resident) {
     defer_obj_at(o, keep_resident, defer_fence_now());
 }
 
+static void defer_drain_end(void) {
+    pthread_mutex_lock(&g_deferred_mu);
+    if (!--g_deferred_draining) pthread_cond_broadcast(&g_deferred_cv);
+    pthread_mutex_unlock(&g_deferred_mu);
+}
+
 int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
     NSMutableArray<NvDeferredRelease *> *ready = [NSMutableArray array];
     pthread_mutex_lock(&g_deferred_mu);
@@ -127,7 +133,7 @@ int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
         obj = nil;
         t_defer_in = prev_in; t_defer_fence = prev_f;
     }
-} if (draining) { pthread_mutex_lock(&g_deferred_mu); if (!--g_deferred_draining) pthread_cond_broadcast(&g_deferred_cv); pthread_mutex_unlock(&g_deferred_mu); }
+} if (draining) defer_drain_end();
 defer_post_drain_fn_t post = atomic_load_explicit(&g_defer_post_drain_fn, memory_order_acquire);
 if (post) post();
 return back; }
@@ -175,6 +181,9 @@ void defer_drain_buffers(CFSetRef bufs) { @autoreleasepool {
     if (!bufs || !CFSetGetCount(bufs)) return;
     NSMutableArray<NvDeferredRelease *> *ready = [NSMutableArray array];
     pthread_mutex_lock(&g_deferred_mu);
+    // Dropping the views can kick a worker even after the GPU wait. Let it
+    // retire or requeue its batch before looking for the old chunks here.
+    while (g_deferred_draining) pthread_cond_wait(&g_deferred_cv, &g_deferred_mu);
     if (g_deferred.count) {
         NSMutableArray<NvDeferredRelease *> *keep = [NSMutableArray arrayWithCapacity:g_deferred.count];
         for (NvDeferredRelease *d in g_deferred) {
@@ -184,7 +193,7 @@ void defer_drain_buffers(CFSetRef bufs) { @autoreleasepool {
             if ((obj && CFSetContainsValue(bufs, (__bridge const void *)obj)) || (rb && CFSetContainsValue(bufs, (__bridge const void *)rb)) || (asrc && CFSetContainsValue(bufs, (__bridge const void *)asrc))) [ready addObject:d];
             else [keep addObject:d];
         }
-        if (ready.count) g_deferred = keep;
+        if (ready.count) { g_deferred = keep; g_deferred_draining++; }
     }
     pthread_mutex_unlock(&g_deferred_mu);
     if (!ready.count) return;
@@ -204,7 +213,7 @@ void defer_drain_buffers(CFSetRef bufs) { @autoreleasepool {
         obj = nil;
         t_defer_in = prev_in; t_defer_fence = prev_f;
     }
-} }
+} defer_drain_end(); }
 
 void defer_kick(void) {
     static _Atomic int queued;

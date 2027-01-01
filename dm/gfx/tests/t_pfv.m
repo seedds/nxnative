@@ -168,6 +168,7 @@ int main(void) {
     id<MTLTexture> base = [g_dev newTextureWithDescriptor:d];
     uint8_t bytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     id<MTLBuffer> src = [g_dev newBufferWithBytes:bytes length:sizeof bytes options:MTLResourceStorageModeShared];
+    if (!base || !src) abort();
     mtl_sub_begin();
     res_add(src); res_add(base);   // Metal 4: both ends of a copy must be in the residency set
     id fill = blit();   // copies on the main command buffer go through the host wrapper (which carries its own barrier)

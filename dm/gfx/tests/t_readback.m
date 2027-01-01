@@ -538,7 +538,8 @@ static void sib_read(NVNcommandBuffer *cmd, const NVNtexture *x, int level, int 
 }
 static int sib_bad(const uint8_t *p, size_t n, uint8_t want) { int bad = 0; for (size_t i = 0; i < n; i++) bad += p[i] != want; return bad; }
 static void sib_run(NVNcommandHandle h, const char *what) {
-    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(nvn_rec_linear(h, NULL)); mtl_sub_commit();
+    uint8_t *rec = nvn_rec_linear(h, NULL);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(rec); free(rec); mtl_sub_commit();
     mtl_finish_gpu(); EXPECT(what, 0, mtl_last_commit_error());
 }
 static void copy_sibling(void) { @autoreleasepool {

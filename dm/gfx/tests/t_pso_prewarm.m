@@ -193,7 +193,7 @@ static int sb_run(NSString *dir, const char *start) {
         op_hdr end = {OP_END, 8}; memcpy(mem + used, &end, 8);
         if (mesh) mtl_sub_begin();
         state_reset(); memset(&R, 0, sizeof R); mtl_exec(mem);
-        id<MTLBuffer> out = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared]; res_add(out);
+        id<MTLBuffer> out = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared]; if (!out) abort(); res_add(out);
         [blit() copyFromTexture:tex_mtl(&rt) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
         EXPECT("sb: the draw ran", 1, mtl_wait(mtl_sub_commit(), 20000000000ull) && !mtl_last_commit_error());
         const uint8_t *px = (const uint8_t *)out.contents + 4 * 32 + 16;

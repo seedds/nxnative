@@ -59,6 +59,9 @@ static dispatch_data_t sh_data_subrange(dispatch_data_t d, size_t off, size_t sz
 static kern_return_t sh_task_info(task_name_t task, task_flavor_t flavor, task_info_t out, mach_msg_type_number_t *n) {
     return g_sh_io.task_info_fn ? g_sh_io.task_info_fn(task, flavor, out, n) : task_info(task, flavor, out, n);
 }
+static kern_return_t sh_vm_region(vm_map_t task, vm_address_t *a, vm_size_t *size, natural_t *depth, vm_region_recurse_info_t info, mach_msg_type_number_t *n) {
+    return g_sh_io.vm_region_fn ? g_sh_io.vm_region_fn(task, a, size, depth, info, n) : vm_region_recurse_64(task, a, size, depth, info, n);
+}
 static int sh_image_map(const romfs_img *m, const img_ent *x, msl_map *out) {
     if (!x->b) { errno = EINVAL; return 0; }
     uint64_t delta = x->a % (uint64_t)getpagesize();
@@ -379,7 +382,7 @@ int arch_vm_room(uint64_t *free_bytes, uint64_t *largest) {
     *free_bytes = *largest = 0;
     while ((uint64_t)a < hi) {
         natural_t depth = 0; vm_region_submap_info_data_64_t info; count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &a, &size, &depth, (vm_region_recurse_info_t)&info, &count);
+        kern_return_t kr = sh_vm_region(mach_task_self(), &a, &size, &depth, (vm_region_recurse_info_t)&info, &count);
         if (kr == KERN_INVALID_ADDRESS) break;
         if (kr != KERN_SUCCESS || !size || size > UINT64_MAX - (uint64_t)a) return 0;
         uint64_t start = MIN((uint64_t)a, hi), end = MIN((uint64_t)a + size, hi);

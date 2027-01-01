@@ -2,13 +2,7 @@
 // rejected set must never reach Metal, create a serializer, or retire a usable file. Each case runs in a fresh process (pso4_init is dispatch_once).
 #import <Metal/Metal.h>
 #include <mach/mach.h>
-static kern_return_t admission_task_info(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t *);
-static kern_return_t admission_region(vm_map_t, vm_address_t *, vm_size_t *, natural_t *, vm_region_recurse_info_t, mach_msg_type_number_t *);
-#define task_info admission_task_info
-#define vm_region_recurse_64 admission_region
 #include "../nvn/nvn_mtl.m"
-#undef task_info
-#undef vm_region_recurse_64
 
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -105,6 +99,11 @@ static uint32_t pack_ver(NSInteger maj, NSInteger min, NSInteger pat) {
 
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc != 2) return 2;
+    static const nvn_shader_io_ops io_ops = {
+        .task_info_fn = admission_task_info,
+        .vm_region_fn = admission_region,
+    };
+    nvn_shader_set_io_ops(&io_ops);
     const uint64_t G = 1ull << 30;
     NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
     const uint32_t host_plat = PLATFORM_MACOS;

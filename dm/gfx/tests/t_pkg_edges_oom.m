@@ -4,14 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-
-static void *edge_test_malloc(size_t n);
-static void edge_test_free(void *p);
-#define malloc edge_test_malloc
-#define free edge_test_free
 #include "../nvn/nvn_mtl.m"
-#undef malloc
-#undef free
 
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -68,6 +61,7 @@ static void edge_test_free(void *p) {
 void crash_install(void);
 
 int main(void) { @autoreleasepool {
+    nvn_tex_set_edge_alloc(edge_test_malloc, edge_test_free);
     crash_install();
     size_t pg = (size_t)getpagesize();
     size_t pool_len = pg * 6;

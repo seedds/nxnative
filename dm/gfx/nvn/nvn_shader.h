@@ -38,6 +38,7 @@ typedef struct {
     dispatch_data_t (*data_create_fn)(const void *, size_t, dispatch_queue_t, dispatch_block_t);
     dispatch_data_t (*data_subrange_fn)(dispatch_data_t, size_t, size_t);
     kern_return_t (*task_info_fn)(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t *);
+    kern_return_t (*vm_region_fn)(vm_map_t, vm_address_t *, vm_size_t *, natural_t *, vm_region_recurse_info_t, mach_msg_type_number_t *);
 } nvn_shader_io_ops;
 void nvn_shader_set_io_ops(const nvn_shader_io_ops *ops);
 

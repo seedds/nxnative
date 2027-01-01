@@ -1196,6 +1196,84 @@ class FragmentInterlock(Translated):
         self.assertNotRegex(msl, r'\b(for|while)\s*\(')
         self.assertNotIn('atomic_fetch_add', msl)
 
+    @staticmethod
+    def _pred(op, p):   # guard an instruction with @P<p> (predicate field at bits 12..15)
+        return (op[0], (op[1] & ~0xf000) | ((p & 0xf) << 12))
+
+    def test_predicated_register_reuse_keeps_real_store(self):
+        # R6:R7 first holds the interlock counter address, then @P1 overwrites R6:R7 with storage buffer 0 (c[3][0x10]) and @P1 ST writes 123u.
+        # In SSA R6 is Phi(counter, sb0); AmpereInterlock must not delete the store when a feasible path targets a real buffer.
+        mov_r2 = (0x000fe20000000f00, 0x00c0000000027a02)        # MOV R2, c[3][0x0]
+        isetp_p1 = (0x000fe20003f25070, 0x000000ff0200720c)      # ISETP.NE.U32.AND P1, PT, R2, RZ, PT
+        mov_r6_sb0 = (0x000fe20000000f00, 0x00c0040000067a02)    # MOV R6, c[3][0x10]
+        mov_r7_sb0 = (0x000fe20000000f00, 0x00c0050000077a02)    # MOV R7, c[3][0x14]
+        mov_r4 = (0x000fe20000000f00, 0x0000007b00047802)        # MOV R4, 0x7b
+        st_r6 = (0x0001e8000010e904, 0x0000000006007385)         # ST.E.STRONG.GPU [R6.64], R4
+        msl = self.pixel(
+            self.TICKET, self.LOW, self.HIGH, self.WAIT, self.ADD,
+            mov_r2, isetp_p1,
+            self._pred(mov_r6_sb0, 1), self._pred(mov_r7_sb0, 1),
+            mov_r4, self._pred(st_r6, 1),
+        )
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertRegex(msl, r'fp_s0\)?\._m0\[[^\n]*\] = 123u;')
+        self.assertNotIn('atomic_fetch_add', msl)
+        self.assertNotIn('fp_c0', msl)
+
+    def test_sel_merging_real_buffer_and_counter_keeps_real_store(self):
+        # SEL selects between storage buffer 0 (R2:R3) and the counter address (R6:R7) under P1; neither a guarded nor an unguarded ST may be deleted.
+        mov_r1 = (0x000fe20000000f00, 0x00c0000000017a02)        # MOV R1, c[3][0x0]
+        isetp_p1 = (0x000fe20003f25070, 0x000000ff0100720c)      # ISETP.NE.U32.AND P1, PT, R1, RZ, PT
+        mov_r2 = (0x000fe20000000f00, 0x00c0040000027a02)        # MOV R2, c[3][0x10]
+        mov_r3 = (0x000fe20000000f00, 0x00c0050000037a02)        # MOV R3, c[3][0x14]
+        sel_r6 = (0x000fe20000800000, 0x0000000602067207)        # SEL R6, R2, R6, P1
+        sel_r7 = (0x000fe20000800000, 0x0000000703077207)        # SEL R7, R3, R7, P1
+        mov_r4 = (0x000fe20000000f00, 0x0000007b00047802)        # MOV R4, 0x7b
+        st_r6 = (0x0001e8000010e904, 0x0000000006007385)         # ST.E.STRONG.GPU [R6.64], R4
+        for guarded in (True, False):
+            with self.subTest(guarded=guarded):
+                msl = self.pixel(
+                    self.TICKET, self.LOW, self.HIGH, self.WAIT, self.ADD,
+                    mov_r1, isetp_p1, mov_r2, mov_r3, sel_r6, sel_r7, mov_r4,
+                    self._pred(st_r6, 1) if guarded else st_r6,
+                )
+                self.assertRegex(msl, r'\b123u?\b')
+                self.assertNotIn('atomic_fetch_add', msl)
+                self.assertNotIn('fp_c0', msl)
+
+    def test_guarded_interlock_reusing_earlier_register_still_removes_release(self):
+        # R6:R7 first holds storage buffer 0, then @P1 computes the counter address and runs @P1 WAIT; after the critical section, @P1 ADD
+        # reads R6 through Phi(!P1: sb0, P1: counter). Under dominating P1 == true, the !P1 edge is infeasible so @P1 ADD is still eliminated.
+        mov_r2 = (0x000fe20000000f00, 0x00c0000000027a02)        # MOV R2, c[3][0x0]
+        isetp_p1 = (0x000fe20003f25070, 0x000000ff0200720c)      # ISETP.NE.U32.AND P1, PT, R2, RZ, PT
+        mov_r6_sb0 = (0x000fe20000000f00, 0x00c0040000067a02)    # MOV R6, c[3][0x10]
+        mov_r7_sb0 = (0x000fe20000000f00, 0x00c0050000077a02)    # MOV R7, c[3][0x14]
+        msl = self.pixel(
+            mov_r2, isetp_p1, mov_r6_sb0, mov_r7_sb0,
+            self._pred(self.TICKET, 1), self._pred(self.LOW, 1), self._pred(self.HIGH, 1), self._pred(self.WAIT, 1),
+            self.UR4, self.LOAD, self.STORE,
+            self._pred(self.ADD, 1),
+        )
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertNotIn('atomic_fetch_add', msl)
+        self.assertNotIn('fp_c0', msl)
+
+    def test_guarded_interlock_undef_entry_removes_release_under_different_predicate(self):
+        # R6:R7 is unassigned before @P1 sets the counter address, then @P2 releases it: Phi(Undef, counter) has no real buffer on any defined path.
+        mov_r2 = (0x000fe20000000f00, 0x00c0000000027a02)        # MOV R2, c[3][0x0]
+        mov_r3 = (0x000fe20000000f00, 0x00c0010000037a02)        # MOV R3, c[3][0x4]
+        isetp_p1 = (0x000fe20003f25070, 0x000000ff0200720c)      # ISETP.NE.U32.AND P1, PT, R2, RZ, PT
+        isetp_p2 = (0x000fe20003f45070, 0x000000ff0300720c)      # ISETP.NE.U32.AND P2, PT, R3, RZ, PT
+        msl = self.pixel(
+            mov_r2, mov_r3, isetp_p1, isetp_p2,
+            self._pred(self.TICKET, 1), self._pred(self.LOW, 1), self._pred(self.HIGH, 1), self._pred(self.WAIT, 1),
+            self.UR4, self.LOAD, self.STORE,
+            self._pred(self.ADD, 2),
+        )
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertNotIn('atomic_fetch_add', msl)
+        self.assertNotIn('fp_c0', msl)
+
 
 if __name__ == '__main__':
     unittest.main()

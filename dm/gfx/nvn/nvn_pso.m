@@ -841,6 +841,24 @@ id<MTL4Compiler> g_comp4;
 // g_arch4: the files that may hold bases with a vertex layout, g_arch4p: the files that hold none (p<seq>.mtl4a: the prebuild's, and any flush whose bases all read their vertices
 // themselves). A base with a layout is looked up in g_arch4 alone: each file a lookup misses in costs about 0.06 ms, and a cold start's misses were for such bases, in the 13 prebuilt files
 NSArray<id<MTL4Archive>> *g_arch4, *g_arch4p; NSString *g_arch_dir; static int g_arch_seq;
+// Keep device pipeline archives out of iOS device backups (Documents/pso_archive is a large GPU- and OS-bound cache; pso_user.tsv stays backed up).
+static void arch_exclude_backup(NSString *dir) {
+#if !TARGET_OS_OSX
+    if (!dir.length) return;
+    NSURL *u = [NSURL fileURLWithPath:dir isDirectory:YES];
+    NSError *e = nil;
+    if (![u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e])
+        MLOG("pipeline archive: %s could not be excluded from backup: %s",
+             dir.UTF8String, e.localizedDescription.UTF8String ?: "no reason given");
+#else
+    (void)dir;
+#endif
+}
+static void arch_ensure_dir(NSString *dir) {
+    if (!dir.length) return;
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    arch_exclude_backup(dir);
+}
 // Compaction: every start writes a file or more (each flush captures only what is new), Breath of the Wild 5-7 per start, Ocarina of Time 13-273 in a play session. A file with
 // an index (see arch_key) costs a lookup nothing, one without (written before the index) about 0.06 ms for each lookup it misses, and a start opens every file (about 15 ms each,
 // in parallel) and the disk keeps them. Run files are taken by size tier (arch_tier, from the pipeline count in the name), each PSO_ARCH_COMPACT times the one below; a full
@@ -1198,6 +1216,7 @@ static void arch_compat_save(void) {
     }
     os_unfair_lock_unlock(&g_arch_compat_lock);
     if (dir) {
+        arch_ensure_dir(dir);
         NSString *body = keys.count ? [[keys componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] : @"";
         NSString *dst = [dir stringByAppendingPathComponent:@"arch_compat.tsv"];
         NSString *tmp = [dst stringByAppendingString:@".tmp"];
@@ -2482,6 +2501,7 @@ static void pso4_init_once(void) {
         pso_bundle_open(archp, plan);   // first: it holds every pair's base
         pso_bundle_open_prewarm(arch, plan);   // then the prewarm lists' pipelines made at build time (the prebuild tool's bundle form, --prebake), before the device's files
         if (g_arch_dir) {
+            if ([NSFileManager.defaultManager fileExistsAtPath:g_arch_dir]) arch_exclude_backup(g_arch_dir);
             g_arch_q = dispatch_queue_create("dm.nvn.pso-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
             g_arch_pending = dispatch_group_create();
             NSString *gd = nvn_gpuarchiver_app_dir();
@@ -2886,7 +2906,7 @@ static void arch_write_batch(int gate_held) {
     }
     if (!work.count) { ser_end(); return; }
     NSUInteger nw = work.count;
-    [NSFileManager.defaultManager createDirectoryAtPath:g_arch_dir withIntermediateDirectories:YES attributes:nil error:nil];
+    arch_ensure_dir(g_arch_dir);
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:nw], *tmps = [NSMutableArray arrayWithCapacity:nw];
     int any_compact = 0;
     for (NSUInteger i = 0; i < nw; i++) {
@@ -4088,11 +4108,16 @@ int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
         int missing = arch_pkg_on() ? arch_pkg_recover() : 0;
         int intact = arch_pkg_on() ? !missing && !atomic_load(&g_arch_cap_off) : atomic_load(&g_arch_discarded) == disc0 && !atomic_load(&g_arch_cap_off);
         NSMutableArray<NSString *> *fails = [NSMutableArray arrayWithArray:g_pre_known.allValues]; [fails addObjectsFromArray:g_pre_fails];
-        if (fails.count) [[NSString stringWithFormat:@"# pipeline prebuild: pairs whose base failed to build on this system build, left to the draws until it or the stamp changes (nvn_mtl.m, pre_fail_load)\n%@%@\n",
+        if (fails.count) {
+            arch_ensure_dir(g_arch_dir);
+            [[NSString stringWithFormat:@"# pipeline prebuild: pairs whose base failed to build on this system build, left to the draws until it or the stamp changes (nvn_mtl.m, pre_fail_load)\n%@%@\n",
                             pre_fail_head(want), [fails componentsJoinedByString:@"\n"]] writeToFile:failp atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        else unlink(failp.fileSystemRepresentation);
+        } else unlink(failp.fileSystemRepresentation);
         // a prebuild the process's end cut short, or whose archive dropped a period: no stamp, so the next start builds what is left (the rest it finds in the archive)
-        if (atomic_load(&g_pre_next) >= n && !g_pre_later_n && intact) [pre_device_stamp(want) writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (atomic_load(&g_pre_next) >= n && !g_pre_later_n && intact) {
+            arch_ensure_dir(g_arch_dir);
+            [pre_device_stamp(want) writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
         MLOG("pipeline prebuild done: %d pairs, %d bases built, %d already archived, %d left to the draws, %d failed, %.1f s; %d times a pair was put back while another capture had one of its shader functions (fn_claim)",
              n, (int)g_pre_built, (int)g_pre_archived, (int)g_pre_skipped, (int)g_pre_failed, (bp_now() - t0) / 1e9, (int)g_pre_deferred);
         if (g_pre_done - done0 == n && !atomic_load(&g_warm_stop)) { atomic_store(&g_sweep_pairs, 1); arch_sweep(); }   // every pair's base was asked for
@@ -4618,6 +4643,7 @@ static void warm_keys_save(NSArray<WarmKeyRec *> *recs) {
         if (r->keys.length) [buf appendData:r->keys];
         if (nab) [buf appendData:r->non_arch_text];
     }
+    arch_ensure_dir(dst.stringByDeletingLastPathComponent);
     NSString *tmp = [dst stringByAppendingString:@".tmp"];
     if ([buf writeToFile:tmp atomically:NO]) rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation);
 }

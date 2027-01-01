@@ -64,6 +64,7 @@ dm/gfx/nvn/nvn_mtl.m:atomic|imga	shader:image_atomic*	image atomics on Metal
 dm/gfx/nvn/nvn_mtl.m:warm_|prepare|prebuild|front_progress	present:pipeline_prepare	the prepare step and the prebuild before the first frame
 dm/gfx/nvn/nvn_mtl.m:pso_arch|arch_|pso_bundle	present:pipeline_archive	the pipeline archive
 dm/gfx/nvn/nvn_arch_trim.*	present:pipeline_archive	the pipeline archive's files without their shader bitcode
+dm/gfx/nvn/nvn_arch_file.*	present:pipeline_archive	pipeline archive container and OS validation
 dm/gfx/nvn/nvn_gpuarchiver.*	present:pipeline_archive	Metal compiler cache directory cleanup
 dm/gfx/nvn/nvn_mtl.m:^tf_|xfb	shader:transform_feedback	transform feedback
 dm/gfx/nvn/nvn_mtl.m:^geo_|^gs_	shader:stage:gs	geometry shaders

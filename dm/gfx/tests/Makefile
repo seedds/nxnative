@@ -818,6 +818,8 @@ t_vs_unit: t_vs_unit.m ../tools/dmsh_side.py ../tools/dmsh_pull.py ../tools/dmsh
 check_t_vs_unit: RUN_ENV = MTL_DEBUG_LAYER=1
 t_gpuarchiver: t_gpuarchiver.m ../nvn/nvn_gpuarchiver.h ../nvn/nvn_gpuarchiver.m
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_gpuarchiver.m ../nvn/nvn_gpuarchiver.m -framework Foundation
+t_arch_file: t_arch_file.m ../nvn/nvn_arch_file.h ../nvn/nvn_arch_file.m
+	clang -O1 -g -Wall -fobjc-arc -o $@ t_arch_file.m ../nvn/nvn_arch_file.m -framework Foundation
 t_pso_archive: $(OBJ_DIR)/t/t_pso_archive.m.o $(OBJ_DIR)/up2/host/hle_lifecycle.c.o $(MTL_T_OBJ) | t_gpuarchiver
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_pso_archive

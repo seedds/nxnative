@@ -83,6 +83,7 @@ PROD_GLOBS = (
     'scripts/*.py',
     'scripts/*.sh',
     'dm/tools/*.py',
+    'dm/tools/patches/*.py',
     'dm/tools/*.sh',
     'dm/gfx/tools/*.py',
     'dm/games/*.py',
@@ -795,6 +796,9 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
                 needs_non_gfx_all = True
             continue
         if p.startswith('scripts/') or (p.startswith('dm/mac/') and p != 'dm/mac/min_os.mk'):
+            needs_non_gfx_all = True
+            continue
+        if p.startswith('dm/tools/patches/') and p.endswith('.py'):
             needs_non_gfx_all = True
             continue
         if p.startswith('dm/tools/') and p.count('/') == 2 and p.endswith('.py'):

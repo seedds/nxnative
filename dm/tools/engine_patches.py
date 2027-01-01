@@ -4,7 +4,13 @@
 # patches.py holds what only that game needs; sdk_patches.py holds Nintendo's SDK. Profiles can also import a shared rule to opt in.
 
 import bisect
+import os
 import struct
+import sys
+
+_tools_dir = os.path.dirname(os.path.abspath(__file__))
+if _tools_dir not in sys.path:
+    sys.path.insert(0, _tools_dir)
 
 import nso_asm
 import snowdrop_pools

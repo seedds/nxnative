@@ -129,6 +129,21 @@ class Registry(unittest.TestCase):
             self.assertNotEqual(module, 'sdk', "Nintendo's SDK fixes belong in sdk_patches.py")
             for rule in rules: validate_stub(rule)
 
+    def test_engine_patches_import_and_path_loader_parity(self):
+        import engine_patches
+        import tool_inputs
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        for tbl in ('MATCH_CUTS', 'MATCH_STUBS'):
+            imp_tbl = getattr(engine_patches, tbl)
+            path_tbl = m[tbl]
+            self.assertEqual(list(imp_tbl), list(path_tbl), tbl)
+            for mod in imp_tbl:
+                self.assertEqual([r['name'] for r in imp_tbl[mod]], [r['name'] for r in path_tbl[mod]], (tbl, mod))
+        tracked = set(tool_inputs.rewriter_tool_files(REPO))
+        pkg_files = set((REPO / 'dm/tools/patches').glob('*.py'))
+        self.assertIn(REPO / 'dm/tools/patches/__init__.py', pkg_files)
+        self.assertTrue(pkg_files <= tracked, sorted(pkg_files - tracked))
+
     def test_gsys_model_cmd_pool_round_stub(self):
         import types
         import nso_asm

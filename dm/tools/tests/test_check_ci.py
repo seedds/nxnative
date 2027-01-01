@@ -244,6 +244,16 @@ class JobSelection(unittest.TestCase):
         self.assertEqual(check_ci.select_tool_tests(['dm/games/01007EF00011E000/bench.tsv']).files, ['dm/tools/tests/test_bench.py'])
         self.assertEqual(check_ci.select_tool_tests(['dm/games/01007EF00011E000/usage.tsv']).files, ['dm/tools/tests/test_usage.py'])
 
+        # Patch package modules under dm/tools/patches/ trigger Python lint + focused non-gfx tool tests without Metal warmup.
+        for path in ('dm/tools/patches/__init__.py', 'dm/tools/patches/common.py', 'dm/tools/patches/engine_misc.py', 'dm/tools/patches/game_misc.py'):
+            self.assertEqual(check_ci.select_jobs([path]), ['lint-python', 'tool-tests'], path)
+            plan = check_ci.select_tool_tests([path])
+            self.assertEqual(plan.mode, 'focused', path)
+            self.assertIn('dm/tools/tests/test_patches.py', plan.files, path)
+            self.assertIn('dm/tools/tests/test_patch_classify.py', plan.files, path)
+            self.assertIn('dm/tools/tests/test_docs.py', plan.files, path)
+            self.assertFalse(plan.include_kpka, path)
+
     def test_test_only_edits_use_reverse_import_closure(self):
         single = check_ci.select_tool_tests(['dm/tools/tests/test_check_ci.py'])
         self.assertEqual(single.mode, 'focused')

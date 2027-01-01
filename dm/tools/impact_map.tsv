@@ -155,6 +155,8 @@ dm/tools/jump_solver.py	*:*	jump-table proofs in the shared rewriter
 dm/tools/nso_*.py	*:*	the rewriter: every game's code
 dm/tools/nso.py	*:*	NSO and NRO module loader: every game's code
 dm/tools/sdk_patches.py	*:*	the SDK modules' patches (by build ID)
+dm/tools/engine_patches.py	*:*	engine-wide and shared-game rewriter patch registry
+dm/tools/patches/*	*:*	engine-wide and shared-game rewriter patch implementations
 dm/tools/romfs_image.py	*:*	RomFS image packing: every game's files
 dm/tools/romfs.py	*:*	RomFS image input: every game's build tools
 dm/tools/decomp.py	*:*	zstd and LZ4 decompression helpers shared by archive and module build tools

@@ -44,6 +44,7 @@ def layer_tool_files(repo, api):   # transitive repo imports of dm/gfx/tools/<ap
 def rewriter_tool_files(repo, extra_entries=()):   # transitive repo imports of patch_nso.py, shared patch modules, and caller-selected patch files
     repo = Path(repo)
     entries = ['dm/tools/patch_nso.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', *extra_entries]
+    entries.extend(p.relative_to(repo) for p in sorted((repo / 'dm/tools/patches').glob('*.py')))
     seen = set()
     for entry in entries:
         seen.update(python_tool_files(repo, entry, ('dm/tools',)))

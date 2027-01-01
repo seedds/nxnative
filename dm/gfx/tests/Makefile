@@ -824,6 +824,8 @@ t_device: t_device.m ../nvn/nvn_device.h ../nvn/nvn_device.m
 	clang -O1 -g -Wall -fobjc-arc -I../../host -o $@ t_device.m ../nvn/nvn_device.m -framework Metal -framework Foundation
 t_mem: t_mem.m ../nvn/nvn_mem.h ../nvn/nvn_mem.m ../nvn/nvn_owner.h ../nvn/nvn_owner.m ../nvn/nvn_device.h ../nvn/nvn_device.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_hmap.h ../nvn/nvn_obj.h $(GAME_H)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_mem.m ../nvn/nvn_mem.m ../nvn/nvn_owner.m ../nvn/nvn_device.m ../nvn/nvn_tex.c -framework Metal -framework Foundation
+t_shader: t_shader.m ../nvn/nvn_shader.h ../nvn/nvn_shader.m ../nvn/nvn_live.inc ../nvn/nvn_refl.h ../nvn/nvn_refl.m ../nvn/dmsh_chain.c ../nvn/nvn_mem.h ../nvn/nvn_mem.m ../nvn/nvn_owner.h ../nvn/nvn_owner.m ../nvn/nvn_device.h ../nvn/nvn_device.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_hmap.h ../nvn/nvn_obj.h ../../host/game_profile.c $(GAME_H)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_shader.m ../nvn/nvn_shader.m ../nvn/nvn_refl.m ../nvn/dmsh_chain.c ../nvn/nvn_mem.m ../nvn/nvn_owner.m ../nvn/nvn_device.m ../nvn/nvn_tex.c ../../host/game_profile.c -framework Metal -framework Foundation
 t_pso_archive: $(OBJ_DIR)/t/t_pso_archive.m.o $(OBJ_DIR)/up2/host/hle_lifecycle.c.o $(MTL_T_OBJ) | t_gpuarchiver
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_pso_archive

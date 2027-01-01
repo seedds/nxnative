@@ -2,22 +2,7 @@
 #import <Metal/Metal.h>
 #include <mach/mach.h>
 #include <sys/mman.h>
-static void *library_map(void *, size_t, int, int, int, off_t);
-static int library_unmap(void *, size_t);
-static dispatch_data_t library_data_create(const void *, size_t, dispatch_queue_t, dispatch_block_t);
-static dispatch_data_t library_data_subrange(dispatch_data_t, size_t, size_t);
-static kern_return_t library_task_info(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t *);
-#define mmap library_map
-#define munmap library_unmap
-#define dispatch_data_create library_data_create
-#define dispatch_data_create_subrange library_data_subrange
-#define task_info library_task_info
 #include "../nvn/nvn_mtl.m"
-#undef mmap
-#undef munmap
-#undef dispatch_data_create
-#undef dispatch_data_create_subrange
-#undef task_info
 
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -67,6 +52,14 @@ static kern_return_t library_task_info(task_name_t task, task_flavor_t flavor, t
 @end
 
 int main(void) { @autoreleasepool {
+    static const nvn_shader_io_ops io_ops = {
+        .mmap_fn = library_map,
+        .munmap_fn = library_unmap,
+        .data_create_fn = library_data_create,
+        .data_subrange_fn = library_data_subrange,
+        .task_info_fn = library_task_info,
+    };
+    nvn_shader_set_io_ops(&io_ops);
     char tmp[] = "/tmp/t_library_data.XXXXXX"; if (!mkdtemp(tmp)) return 2;
     NSString *root = @(tmp), *folder = [root stringByAppendingPathComponent:@"msl"];
     NSString *file = [folder stringByAppendingPathComponent:@"fixture.metallib"];
@@ -83,7 +76,7 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 128; i++) { @autoreleasepool {
         id lib = lib_from_file(file, NULL);
         EXPECT("every library loads under a one-library mapping budget", 1, lib != nil);
-        EXPECT("library keeps its content digest", 1, [objc_getAssociatedObject(lib, &g_lib_tag) isEqual:lib_digest(bytes.bytes, bytes.length)]);
+        EXPECT("library keeps its content digest", 1, lib && [objc_getAssociatedObject(lib, &g_lib_tag) isEqual:lib_digest(bytes.bytes, bytes.length)]);
     } }
     EXPECT("peak source mappings fit one library", map_budget, peak_bytes);
     reject_library = 1; NSError *error = nil;

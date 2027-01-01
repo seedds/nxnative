@@ -58,6 +58,7 @@ dm/gfx/hle_nv.c	hle:_ZN2nv*	graphics-library lifecycle and memory-query exports
 dm/gfx/nvn/*	api:nvn	NVN on Metal: every NVN game
 dm/gfx/nvn/nvn_device.*	api:nvn	Metal device, queues, and residency primitives: every NVN game
 dm/gfx/nvn/nvn_mem.*	api:nvn	Guest memory pools, zero-copy buffers, GPU write history, submit-time snapshots, and scratch arenas: every NVN game
+dm/gfx/nvn/nvn_shader.*	api:nvn	Shader maps, packed library I/O, reflection/specialization, c1 constant banks, side libraries, and builtins: every NVN game
 dm/gfx/msl/*	*:*	the host's own Metal shaders (clears, copies, the present, the GPU deswizzle, the OpenGL clear quad): every game
 dm/gfx/tools/host_msl.py	*:*	builds the host's own Metal shaders into the host: every game
 dm/gfx/nvn/dmsh_chain.h	shader:stage:*	the chain version: every game's NVN shader libraries

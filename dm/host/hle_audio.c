@@ -341,8 +341,10 @@ static AudioDeviceID env_out_device(void) {
     AudioObjectPropertyAddress pa = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     UInt32 sz = 0; AudioDeviceID found = kAudioObjectUnknown;
     if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, NULL, &sz) || !sz) return kAudioObjectUnknown;
-    AudioDeviceID *ids = malloc(sz);
+    UInt32 cap = sz;
+    AudioDeviceID *ids = malloc(cap);
     if (!ids || AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, NULL, &sz, ids)) { free(ids); return kAudioObjectUnknown; }
+    if (sz > cap) sz = cap;
     for (UInt32 i = 0; i < sz / sizeof *ids && found == kAudioObjectUnknown; i++) {
         AudioObjectPropertyAddress na = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
         CFStringRef name = NULL; UInt32 nsz = sizeof(CFStringRef); char buf[256] = {0};

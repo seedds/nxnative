@@ -74,6 +74,8 @@ Render conditions, which the host evaluates for every game ([Conditional renderi
 
 ## Found on this game
 
+- [The 60 fps Mac launcher prepares its run folder](../../../docs/reference/packing.md#a-mac-variant-launcher-cannot-enter-the-run-folder).
+
 General host changes first needed here; each applies to every game:
 
 - **The host's shaders compiled when the host is built** (`dm/gfx/msl`, `host_msl_lib`): the HUD's `Compiled 2 shaders … 102.70ms` in play on an iPhone 17 Pro Max came from clear-triangle libraries compiled from source when a new room first issued a scissored clear; [The host's own shaders compiled from source at run time](../../../docs/reference/shaders.md#the-hosts-own-shaders-compiled-from-source-at-run-time).

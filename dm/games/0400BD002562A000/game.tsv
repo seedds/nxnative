@@ -1,0 +1,40 @@
+# RIICHI MAHJONG (Switch 2, base v0, display version 1.0.2). Plays on the Mac: see README.md
+# Unity 6000.0.52f1 IL2CPP with FMOD and statically linked NintendoSDK_movie, Nintendo SDK 20.5.17 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	0400BD002562A000
+program_id	0400BD002562A000
+
+# ---- App ----
+name	RIICHI MAHJONG
+ipa	RiichiMahjong.ipa
+app_category	public.app-category.board-games
+
+# ---- Versions ----
+build	v0	1.0.2	main=3d129576cd5b02f5150db209f51663f6	sdk=32a9ac1480a6f0e9e2e8a813ae9cd731
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.bin:.bundle:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Boot reached alias +3.85 GB and entering a 3D Mahjong
+# match peaked at alias +5.04 GB (3.01 GB mapped at once, settling at 2.98 GB), so size the
+# alias region to 6 GiB (with the standard 640 MiB reserve alongside it) for headroom.
+mem_reserve	0x1a8000000
+mem_alias	0x180000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Unity calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	RIICHI MAHJONG shaders

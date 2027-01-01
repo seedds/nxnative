@@ -45,6 +45,14 @@ void nvn_tex_set_edge_alloc(void *(*alloc_fn)(size_t), void (*free_fn)(void *)) 
 }
 static void *edge_malloc(size_t n) { return g_edge_alloc_fn ? g_edge_alloc_fn(n) : malloc(n); }
 static void edge_free(void *p) { if (g_edge_free_fn) g_edge_free_fn(p); else free(p); }
+static void *edge_realloc(void *p, size_t old_n, size_t new_n) {
+    if (!g_edge_alloc_fn) return realloc(p, new_n);
+    void *nv = g_edge_alloc_fn(new_n);
+    if (!nv) return NULL;
+    if (p && old_n) memcpy(nv, p, old_n < new_n ? old_n : new_n);
+    if (p) edge_free(p);
+    return nv;
+}
 
 static uint64_t tx_sub_serial(void) { return g_tex_hooks.sub_serial ? g_tex_hooks.sub_serial() : 0; }
 static int tx_on_sub_thread(void) { return g_tex_hooks.on_sub_thread ? g_tex_hooks.on_sub_thread() : 1; }
@@ -407,13 +415,14 @@ static os_unfair_lock g_pkg_hot_mu = OS_UNFAIR_LOCK_INIT;
 static void **g_pkg_hot;
 static size_t g_npkg_hot, g_cpkg_hot;
 static _Atomic size_t g_pkg_hot_live;
-static void pkg_hot_add(NvPkg *pk) {
+static int pkg_hot_add(NvPkg *pk) {
     os_unfair_lock_lock(&g_pkg_hot_mu);
     if (!pk->hot_pos) {
         if (g_npkg_hot == g_cpkg_hot) {
             size_t nc = g_cpkg_hot ? g_cpkg_hot * 2 : 16;
-            void **nv = realloc(g_pkg_hot, nc * sizeof *nv);
-            if (!nv) { os_unfair_lock_unlock(&g_pkg_hot_mu); return; }
+            void **nv = nc > g_cpkg_hot && nc <= SIZE_MAX / sizeof *nv
+                      ? edge_realloc(g_pkg_hot, g_cpkg_hot * sizeof *g_pkg_hot, nc * sizeof *nv) : NULL;
+            if (!nv) { os_unfair_lock_unlock(&g_pkg_hot_mu); return 0; }
             g_pkg_hot = nv; g_cpkg_hot = nc;
         }
         g_pkg_hot[g_npkg_hot++] = (__bridge void *)pk;
@@ -421,6 +430,7 @@ static void pkg_hot_add(NvPkg *pk) {
         atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
     }
     os_unfair_lock_unlock(&g_pkg_hot_mu);
+    return 1;
 }
 static void pkg_hot_del(NvPkg *pk) {
     if (!pk->hot_pos && !atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
@@ -544,7 +554,9 @@ int pkg_hot_edges_changed(const NvPkg *pk, const tex_t *t) {
 }
 void pkg_hot_edges_poll(void) {
     if (!atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
-    uintptr_t dirty[64][2]; int ndirty = 0, over = 0;
+    uintptr_t stack_dirty[64][2];
+    uintptr_t (*dirty)[2] = stack_dirty;
+    size_t ndirty = 0, cap = sizeof stack_dirty / sizeof stack_dirty[0];
     os_unfair_lock_lock(&g_pkg_hot_mu);
     for (size_t k = 0; k < g_npkg_hot; k++) {
         __unsafe_unretained NvPkg *pk = (__bridge NvPkg *)g_pkg_hot[k];
@@ -554,14 +566,35 @@ void pkg_hot_edges_poll(void) {
         for (int i = 0; i < 2; i++) {
             if (!(pk->hot_edge & (1u << i)) || !pk->edge_n[i] || !r[i][0]) continue;
             if (!pk->edge[i] || memcmp(pk->edge[i], (const void *)r[i][0], pk->edge_n[i])) {
-                if (ndirty < 64) { dirty[ndirty][0] = r[i][0]; dirty[ndirty][1] = pk->edge_n[i]; ndirty++; }
-                else over = 1;
+                if (ndirty == cap) {
+                    size_t nc = cap <= SIZE_MAX / 2 ? cap * 2 : 0;
+                    uintptr_t (*nb)[2] = NULL;
+                    if (nc && nc <= SIZE_MAX / sizeof *nb) {
+                        if (dirty == stack_dirty) {
+                            nb = edge_malloc(nc * sizeof *nb);
+                            if (nb) memcpy(nb, stack_dirty, ndirty * sizeof *nb);
+                        } else {
+                            nb = edge_realloc(dirty, cap * sizeof *nb, nc * sizeof *nb);
+                        }
+                    }
+                    if (nb) {
+                        dirty = nb;
+                        cap = nc;
+                    } else {
+                        // OOM growing the deferred list: flush the current batch under g_pkg_hot_mu
+                        // (g_pkg_hot_mu -> g_slot_mu is acyclic; do not drop g_pkg_hot_mu mid-scan
+                        // because pkg_hot_del swap-removes entries).
+                        for (size_t j = 0; j < ndirty; j++) nvn_dirty_gpu_written(dirty[j][0], dirty[j][1]);
+                        ndirty = 0;
+                    }
+                }
+                dirty[ndirty][0] = r[i][0]; dirty[ndirty][1] = pk->edge_n[i]; ndirty++;
             }
         }
     }
     os_unfair_lock_unlock(&g_pkg_hot_mu);
-    for (int i = 0; i < ndirty; i++) nvn_dirty_gpu_written(dirty[i][0], dirty[i][1]);
-    if (over) nvn_dirty_touch();
+    for (size_t i = 0; i < ndirty; i++) nvn_dirty_gpu_written(dirty[i][0], dirty[i][1]);
+    if (dirty != stack_dirty) edge_free(dirty);
 }
 int pkg_edges_clean(NvPkg *pk, const tex_t *t) {   // the covered pages were written since the upload: 1 = only edge pages, and the texture's bytes there are as uploaded
     if (!pk->span || (!pk->edge_n[0] && !pk->edge_n[1])) return 0;
@@ -579,16 +612,16 @@ int pkg_edges_clean(NvPkg *pk, const tex_t *t) {   // the covered pages were wri
         if (!pk->edge[i] || !r[i][0] || memcmp(pk->edge[i], (const void *)r[i][0], pk->edge_n[i])) return 0;
     }
     // Demote shared edge pages that repeatedly take writes beside the texture without changing it (Clubhouse Games Switch 2: 2 faults/frame forever).
-    int promoted = 0;
+    uint8_t promote = 0;
     for (int i = 0; i < 2; i++) {
-        if (d[i] && pk->edge_n[i] && ++pk->edge_skips[i] >= PKG_HOT_EDGE_THRESH) {
-            pk->hot_edge |= (uint8_t)(1u << i);
-            promoted = 1;
+        if (d[i] && pk->edge_n[i]) {
+            if (pk->edge_skips[i] < PKG_HOT_EDGE_THRESH) pk->edge_skips[i]++;
+            if (pk->edge_skips[i] >= PKG_HOT_EDGE_THRESH) promote |= (uint8_t)(1u << i);
         }
     }
-    if (promoted) {
+    if (promote) {
         if (!pk->mem) { pk->mem = (uintptr_t)t->mem; pk->size = t->L.size; }
-        pkg_hot_add(pk);
+        if (pkg_hot_add(pk)) pk->hot_edge |= promote;
     }
     uintptr_t plo, phi; pkg_prot_span(pk, t, &plo, &phi);
     uint64_t st = nvn_dirty_now();
